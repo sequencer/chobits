@@ -1,63 +1,127 @@
 # Misakas
 
-Misakas is a local Rust conversation server. **Studio (`studio/`) is its only browser UI.** The current harness is Codex app-server over stdio, not the Meka CLI. Studio assets are served, but its agent protocol is only partially implemented: the version gate stays closed and end-to-end Studio chat is not available yet. See the [endpoint inventory](docs/studio-endpoints.md).
+Misakas is a Rust and PostgreSQL agent federation server implementing [docs/harness-design.md](docs/harness-design.md).
+Each site owns its own PostgreSQL database (`fed_*` in
+[sql/002_federation_harness.sql](sql/002_federation_harness.sql)); peers exchange ML-DSA-44-signed envelopes over HTTP,
+humans control execution via stop-control gates, and worker adapters claim turns over
+[the federation HTTP API](src/federation/http.rs) instead of touching SQL.
 
-## Run
+**Studio (`studio/`)** is the frontend codebase being adapted onto `/fed/v1/*`; when present, `misakas` serves static
+assets from `studio/dist` (or `MISAKAS_STUDIO_DIST`) alongside `/fed/v1/*`.
 
-From the repository root on Linux:
+- [`misakas`](src/main.rs) — site HTTP server (`/fed/v1/*`, optional static `studio/dist`), outbox dispatcher, lease sweeper.
+- [`misaka-codex`](src/bin/misaka-codex.rs) — worker polling HTTP and running `codex app-server --listen stdio://`.
+- [`misaka-meka`](src/bin/misaka-meka.rs) — worker polling HTTP and driving Meka's `/v1/sessions` API.
+- [`misaka-directory`](src/bin/misaka-directory.rs) — shared resource directory server (`SharedDirectoryService`).
+- [`misaka-bao-mcp`](src/bin/misaka-bao-mcp.rs) — standalone SPIFFE + OpenBao Streamable HTTP MCP daemon (`bao_list`, `bao_exec`).
+- [`misaka-bao-gate`](src/bin/misaka-bao-gate.rs) — standalone OpenBao `control_group` ↔ human IM approval bridge.
 
-```sh
-nix develop
-(cd studio && npm ci && npm run build)
-codex login status
-cargo run --locked
+## Configuration
+
+All six Misakas binaries load settings once at startup. Point `MISAKAS_CONFIG_FILE` to a
+JSON file. For example, run `MISAKAS_CONFIG_FILE=./site.json misakas` with this configuration:
+
+```json
+{
+  "site": {
+    "id": "workstation",
+    "database_url": "host=/run/postgresql dbname=misakas",
+    "http": { "listen_addr": "127.0.0.1:8787", "max_body_bytes": 16777216 },
+    "compaction": { "max_turns": 20 }
+  },
+  "worker": {
+    "server_url": "http://127.0.0.1:8787",
+    "mcp": { "servers": [{ "name": "tools", "url": "http://127.0.0.1:8792/mcp" }] }
+  },
+  "logging": { "filter": "info,misakas::federation=debug" }
+}
 ```
 
-Open <http://127.0.0.1:8787>. The server serves `studio/dist` at the same origin as its APIs. Rebuild it after frontend changes, or set `MISAKAS_STUDIO_DIST` to an existing build. `MISAKAS_LISTEN_ADDR` must be loopback. `MISAKAS_STATE_DIR` defaults to `.misakas`.
+The top-level sections are `site`, `directory`, `worker`, `spiffe`, `sandbox`, `openbao`, and
+`logging`. Environment variables override individual fields, and omitted fields use the service
+defaults. The site HTTP request body limit defaults to 16 MiB and can also be set with
+`MISAKAS_MAX_BODY_BYTES`. Logs go to stderr. `RUST_LOG` overrides `logging.filter`, which
+defaults to `info`. The [configuration schema and environment mappings](src/config/schema.rs)
+list the available fields. Use environment or systemd credential injection for secrets when
+child processes can read the configuration file.
 
-## PostgreSQL prompt journal
+## NixOS
 
-Set `MISAKAS_DATABASE_URL` to enable database-first submission. The Rust server creates `misakas_prompt_submissions` at startup and commits the source session, request ID, trimmed prompt, model, revision target, instance name, and receipt time before contacting the adapter. Each browser retry with the same request ID and payload reuses the row. A conflicting payload returns HTTP 409. A journal write failure returns HTTP 503 before dispatch.
+The flake exports `nixosModules.misakas` (`nixosModules.default`) and `nixosModules.bao`:
 
-The journal starts with new submissions. A row records receipt of input. Codex still owns conversation history, local request receipts track acknowledgements, and the existing handler delivers prompts. If the process stops between insertion and dispatch, retry the original request ID to continue. Clients omitting the optional request ID create a separate row for each POST.
+```nix
+# In your NixOS flake configuration (inputs.misakas.url = "github:xinpian-tech/misakas"):
+imports = [
+  inputs.misakas.nixosModules.default
+  inputs.misakas.nixosModules.bao # optional: standalone OpenBao MCP & IM approval gate
+];
 
-The Nix shell includes PostgreSQL 16. For an existing local database, set the connection string and start the harness:
+services.misaka-directory.enable = true;
 
-```sh
-export MISAKAS_DATABASE_URL='host=/run/postgresql dbname=misakas'
-export MISAKAS_INSTANCE_ID=workstation
-cargo run --locked
+services.misakas = {
+  enable = true;
+  siteId = "workstation";
+  directoryUrl = "http://127.0.0.1:8700";
+  workerTokenFile = "/run/secrets/misakas-worker-token"; # or environmentFile / spiffe.enable
+
+  # Dedicated Codex accounts (each gets its own harnessName and isolated CODEX_HOME):
+  codexWorkers.work = { };
+  codexWorkers.personal = { };
+};
 ```
 
-Use a stable, distinct instance name for each state directory sharing a database. The default name is `local`. The client supports Unix sockets and non-TLS TCP. Leave the connection variable unset for file-backed operation.
+For multi-host federation, `mekaWorker`, external `mcpServers`, `spiffe`, and `autoCompact.{maxTurns,maxChars}`, see all
+options in [nix/module.nix](nix/module.nix) and [nix/bao-module.nix](nix/bao-module.nix).
 
-To create a private development database from the repository root inside `nix develop`, run the following once:
+## Run locally
+
+Inside `nix develop` (provides Rust, PostgreSQL 16, Node 24, `codex`, and `bubblewrap`):
 
 ```sh
+# 1. Start a local PostgreSQL 16 cluster once
 export PGDATA="$PWD/.misakas/postgres"
 export PGHOST="$PWD/.misakas/pgsocket"
 mkdir -p -m 700 "$PGHOST"
 initdb -D "$PGDATA" --auth-local=peer --auth-host=reject
 pg_ctl -D "$PGDATA" -l "$PGDATA/server.log" -o "-k '$PGHOST' -c listen_addresses=''" start
 createdb misakas
-export MISAKAS_DATABASE_URL="host='$PGHOST' dbname=misakas"
-cargo run --locked
+
+# 2. Run directory, site server, and a dedicated Codex worker in separate shells
+cargo run --locked --bin misaka-directory
+
+MISAKAS_DATABASE_URL="host='$PGHOST' dbname=misakas" \
+MISAKAS_SITE_ID=workstation \
+MISAKAS_DIRECTORY_URL=http://127.0.0.1:8700 \
+MISAKAS_WORKER_TOKEN=dev-token \
+cargo run --locked --bin misakas
+
+# Run `CODEX_HOME="$PWD/.misakas/codex-work" codex login` once before starting the worker
+CODEX_HOME="$PWD/.misakas/codex-work" \
+MISAKAS_HARNESS_NAME=codex-work \
+MISAKAS_WORKER_ID=codex-work-local \
+MISAKAS_WORKER_TOKEN=dev-token \
+cargo run --locked --bin misaka-codex
 ```
 
-Stop the database with `pg_ctl -D "$PGDATA" stop`. On subsequent runs, set the variables and start the existing cluster with the same `pg_ctl ... start` command.
-
-## Backend direction
-
-Today `src/chat.rs` defines an in-process adapter, `src/codex.rs` launches Codex, and Studio history reads persisted Codex rollouts. The optional PostgreSQL journal above is **not** a conversation store or worker queue. See the [multi-harness proposal](docs/harness-design.md) before extending those APIs. The old backend submission and snapshot endpoints remain available during migration; they do not have a separate UI.
+Optional static Studio build: `(cd studio && npm ci && npm run build)` (or set `MISAKAS_STUDIO_DIST`). Compaction
+checkpoints live in `fed_compactions` (triggered via `/compact [instructions]`,
+`POST /fed/v1/conversations/{address}/compact`, or `MISAKAS_AUTO_COMPACT_MAX_{TURNS,CHARS}`).
 
 ## Verify
 
 ```sh
 nix develop -c cargo test --locked
-# Inside nix develop after npm ci:
+# Inside nix develop after `(cd studio && npm ci)`:
 (cd studio && npm test)
+
+# NixOS VM tests:
+nix build --no-link -L .#checks.x86_64-linux.local-deployment
+nix build --no-link -L .#checks.x86_64-linux.federation-demo
+nix build --no-link -L .#checks.x86_64-linux.spiffe-openbao
+nix run .#federation-demo-interactive
 ```
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE). See [Studio provenance](studio/IMPORT.md) and [third-party notices](studio/THIRD-PARTY.md).
+[AGPL-3.0-or-later](LICENSE). See [studio/IMPORT.md](studio/IMPORT.md) and
+[studio/THIRD-PARTY.md](studio/THIRD-PARTY.md).

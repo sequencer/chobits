@@ -136,11 +136,15 @@ async fn spawn_site(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let endpoint = format!("http://{addr}");
-    let mut cfg = SiteConfig::new(site_id, endpoint.clone(), db_url);
-    cfg.shared_directory_url = shared_dir_url;
-    cfg.signing_seed_b64 = seed_b64;
-    cfg.outbox_poll_interval = Duration::from_millis(60);
-    cfg.lease_sweep_interval = Duration::from_millis(200);
+    let cfg = SiteConfig::builder()
+        .site_id(site_id)
+        .endpoint(endpoint.clone())
+        .database_url(db_url)
+        .shared_directory_url(shared_dir_url)
+        .signing_seed_b64(seed_b64)
+        .outbox_poll_interval(Duration::from_millis(60))
+        .lease_sweep_interval(Duration::from_millis(200))
+        .build();
     let engine = FederationEngine::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
     let router = misakas::federation::http::routes(engine.clone());
@@ -195,7 +199,19 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
             .unwrap();
         tokio::spawn(conn);
         client
-            .batch_execute(include_str!("../sql/001_prompt_journal.sql"))
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS misakas_prompt_submissions (
+                    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    instance_id text NOT NULL,
+                    source_session bigint NOT NULL,
+                    request_id text,
+                    prompt text NOT NULL,
+                    model text,
+                    edit_turn text,
+                    received_at timestamptz NOT NULL DEFAULT now(),
+                    UNIQUE (instance_id, source_session, request_id)
+                );",
+            )
             .await
             .unwrap();
         client
@@ -647,7 +663,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
 }
 
 /// Milestone 2 (`docs/harness-design.md` Section 7.2 & Section 6 sequence diagram):
-/// - Two sites (A and B) over HTTP with Ed25519 signing and SHA-256 attachment verification.
+/// - Two sites (A and B) over HTTP with ML-DSA-44 signing and SHA-256 attachment verification.
 /// - Drop Site B's HTTP acknowledgement of M1 -> Site A outbox retries -> Site B deduplicates:
 ///   EXACTLY ONE child conversation `review-1@site-b`, ONE turn, ONE terminal Result M2,
 ///   ONE Alice copy per message (with declared artifacts only), NO `review@site-b` copied back,
@@ -820,7 +836,7 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
     let good_env = engine_a
         .identity
         .sign_envelope(misakas::federation::types::Envelope {
-            version: 1,
+            version: misakas::federation::types::ENVELOPE_VERSION,
             origin_site: "site-a".into(),
             message_id: "forged-1".into(),
             from: planner_addr.clone(),
@@ -2048,8 +2064,12 @@ async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts()
     // -------------------------------------------------------------------------
     // Part B: Automatic compaction threshold (`auto_compact_max_turns = Some(2)`)
     // -------------------------------------------------------------------------
-    let mut cfg_b = SiteConfig::new("site-b", "http://127.0.0.1:0", db_b);
-    cfg_b.auto_compact_max_turns = Some(2);
+    let cfg_b = SiteConfig::builder()
+        .site_id("site-b")
+        .endpoint("http://127.0.0.1:0")
+        .database_url(db_b)
+        .auto_compact_max_turns(2)
+        .build();
     let engine_b = FederationEngine::open(cfg_b).await.unwrap();
     let alice_b = engine_b
         .ensure_human_user("idp", "alice", "alice", "Alice B")

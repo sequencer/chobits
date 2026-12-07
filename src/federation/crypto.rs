@@ -1,14 +1,19 @@
-//! Canonical JSON hashing and Ed25519 envelope signing/verification for Misakas federation.
+//! Canonical JSON hashing and ML-DSA-44 envelope signing/verification for Misakas federation.
 
 use crate::federation::types::{
     Address, AttachmentManifest, DeliveryReceipt, Envelope, SignedEnvelope,
 };
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ml_dsa::{EncodedVerifyingKey, Generate, MlDsa44, Seed, Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::io::{ErrorKind, Write};
+use zeroize::Zeroizing;
+
+const ENVELOPE_CONTEXT: &[u8] = b"misakas/envelope/v2";
+const RECEIPT_CONTEXT: &[u8] = b"misakas/receipt/v2";
 
 /// Signed asynchronous receipt pushed from a destination site to an origin site upon deferred
 /// admission (e.g. after an inbound hold is released or a queued request advances).
@@ -19,68 +24,83 @@ pub struct SignedReceipt {
     pub signature_b64: String,
 }
 
-/// A site's Ed25519 signing identity.
+/// A site's ML-DSA-44 signing identity.
 #[derive(Clone)]
 pub struct SiteIdentity {
     pub site_id: String,
-    signing_key: SigningKey,
+    signing_key: SigningKey<MlDsa44>,
 }
 
 impl SiteIdentity {
-    /// Generate a fresh random Ed25519 keypair for a site.
+    /// Generate a fresh random ML-DSA-44 keypair for a site.
     pub fn generate(site_id: impl Into<String>) -> Self {
-        let mut secret = [0u8; 32];
-        rand::fill(&mut secret);
         Self {
             site_id: site_id.into(),
-            signing_key: SigningKey::from_bytes(&secret),
+            signing_key: SigningKey::generate_from_rng(&mut rand::rng()),
         }
     }
 
-    /// Construct from a 32-byte base64-encoded Ed25519 seed.
+    /// Construct from a 32-byte base64-encoded ML-DSA-44 seed.
     pub fn from_seed_b64(site_id: impl Into<String>, seed_b64: &str) -> Result<Self> {
-        let bytes = STANDARD
-            .decode(seed_b64.trim())
-            .context("Invalid base64 site signing key")?;
-        let seed: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Site signing key must be 32 bytes"))?;
+        let bytes = Zeroizing::new(
+            STANDARD
+                .decode(seed_b64.trim())
+                .context("Invalid base64 site signing key")?,
+        );
+        let seed =
+            <&Seed>::try_from(bytes.as_slice()).context("ML-DSA-44 seed must be 32 bytes")?;
         Ok(Self {
             site_id: site_id.into(),
-            signing_key: SigningKey::from_bytes(&seed),
+            signing_key: SigningKey::from_seed(seed),
         })
     }
 
-    /// Load an existing Ed25519 seed from `path`, or create and persist a new one atomically.
+    /// Load the ML-DSA seed, or atomically publish a new private seed on first startup.
     pub fn load_or_create(site_id: impl Into<String>, path: &std::path::Path) -> Result<Self> {
         let site_id = site_id.into();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            return Self::from_seed_b64(site_id, &text);
+        let read_seed = || std::fs::read_to_string(path).map(Zeroizing::new);
+        match read_seed() {
+            Ok(seed) => return Self::from_seed_b64(&site_id, &seed),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
-        let identity = Self::generate(site_id);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let identity = Self::generate(&site_id);
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(Zeroizing::new(identity.seed_b64()).as_bytes())?;
+        tmp.as_file().sync_all()?;
+        match tmp.persist_noclobber(path) {
+            Ok(_) => Ok(identity),
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
+                Self::from_seed_b64(site_id, &read_seed()?)
+            }
+            Err(err) => Err(err.error.into()),
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, identity.seed_b64())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(tmp, path)?;
-        Ok(identity)
     }
 
     pub fn seed_b64(&self) -> String {
-        STANDARD.encode(self.signing_key.to_bytes())
+        STANDARD.encode(self.signing_key.as_seed())
     }
 
     pub fn public_key_b64(&self) -> String {
-        STANDARD.encode(self.signing_key.verifying_key().to_bytes())
+        STANDARD.encode(self.signing_key.as_ref().encode())
     }
 
-    /// Sign a V1 envelope over its canonical JSON serialization.
+    fn sign(&self, canonical: &[u8], context: &[u8]) -> Result<String> {
+        let signature = self
+            .signing_key
+            .expanded_key()
+            .sign_randomized(canonical, context, &mut rand::rngs::SysRng)
+            .context("ML-DSA-44 signing failed")?;
+        Ok(STANDARD.encode(signature.encode()))
+    }
+
+    /// Sign a V2 envelope over its canonical JSON serialization.
     pub fn sign_envelope(&self, envelope: Envelope) -> Result<SignedEnvelope> {
         envelope.validate()?;
         anyhow::ensure!(
@@ -91,11 +111,10 @@ impl SiteIdentity {
         );
         let canonical = canonical_bytes(&envelope)?;
         let content_hash = sha256_hex(&canonical);
-        let sig = self.signing_key.sign(&canonical);
         Ok(SignedEnvelope {
             envelope,
             content_hash,
-            signature_b64: STANDARD.encode(sig.to_bytes()),
+            signature_b64: self.sign(&canonical, ENVELOPE_CONTEXT)?,
         })
     }
 
@@ -108,11 +127,10 @@ impl SiteIdentity {
             self.site_id
         );
         let canonical = canonical_bytes(&receipt)?;
-        let sig = self.signing_key.sign(&canonical);
         Ok(SignedReceipt {
             signer_site: self.site_id.clone(),
             receipt,
-            signature_b64: STANDARD.encode(sig.to_bytes()),
+            signature_b64: self.sign(&canonical, RECEIPT_CONTEXT)?,
         })
     }
 }
@@ -125,58 +143,56 @@ pub fn verify_signed_receipt(signed: &SignedReceipt, public_key_b64: &str) -> Re
         signed.signer_site,
         signed.receipt.local_recipient
     );
-    let key_bytes = STANDARD
+    verify_signature(
+        public_key_b64,
+        &signed.signature_b64,
+        &canonical_bytes(&signed.receipt)?,
+        RECEIPT_CONTEXT,
+    )
+    .context("Receipt signature verification failed")
+}
+
+fn verify_signature(
+    public_key_b64: &str,
+    signature_b64: &str,
+    canonical: &[u8],
+    context: &[u8],
+) -> Result<()> {
+    let key = STANDARD
         .decode(public_key_b64.trim())
         .context("Invalid base64 public key")?;
-    let key_arr: [u8; 32] = key_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Ed25519 public key must be 32 bytes"))?;
-    let verifying_key = VerifyingKey::from_bytes(&key_arr).context("Invalid Ed25519 public key")?;
-
-    let sig_bytes = STANDARD
-        .decode(signed.signature_b64.trim())
+    let encoded_key = <&EncodedVerifyingKey<MlDsa44>>::try_from(key.as_slice())
+        .context("Invalid ML-DSA-44 public key length")?;
+    let signature = STANDARD
+        .decode(signature_b64.trim())
         .context("Invalid base64 signature")?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Ed25519 signature must be 64 bytes"))?;
-    let signature = Signature::from_bytes(&sig_arr);
-
-    let canonical = canonical_bytes(&signed.receipt)?;
-    verifying_key
-        .verify(&canonical, &signature)
-        .context("Receipt signature verification failed")?;
+    let signature = Signature::<MlDsa44>::try_from(signature.as_slice())
+        .context("Invalid ML-DSA-44 signature encoding")?;
+    anyhow::ensure!(
+        VerifyingKey::<MlDsa44>::decode(encoded_key)
+            .verify_with_context(canonical, context, &signature),
+        "Invalid ML-DSA-44 signature"
+    );
     Ok(())
 }
 
-/// Verify a signed envelope against the origin site's published Ed25519 public key.
+/// Verify a signed envelope against the origin site's published ML-DSA-44 public key.
 /// Also verifies that `origin_site` can speak for `from`, and recomputes `content_hash`.
 pub fn verify_signed_envelope(signed: &SignedEnvelope, public_key_b64: &str) -> Result<String> {
     signed.envelope.validate()?;
-    let key_bytes = STANDARD
-        .decode(public_key_b64.trim())
-        .context("Invalid base64 public key")?;
-    let key_arr: [u8; 32] = key_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Ed25519 public key must be 32 bytes"))?;
-    let verifying_key = VerifyingKey::from_bytes(&key_arr).context("Invalid Ed25519 public key")?;
-
-    let sig_bytes = STANDARD
-        .decode(signed.signature_b64.trim())
-        .context("Invalid base64 signature")?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Ed25519 signature must be 64 bytes"))?;
-    let signature = Signature::from_bytes(&sig_arr);
-
     let canonical = canonical_bytes(&signed.envelope)?;
     let computed_hash = sha256_hex(&canonical);
     anyhow::ensure!(
         computed_hash == signed.content_hash,
         "Envelope content_hash mismatch"
     );
-    verifying_key
-        .verify(&canonical, &signature)
-        .context("Origin signature verification failed")?;
+    verify_signature(
+        public_key_b64,
+        &signed.signature_b64,
+        &canonical,
+        ENVELOPE_CONTEXT,
+    )
+    .context("Origin signature verification failed")?;
     Ok(computed_hash)
 }
 
@@ -217,10 +233,8 @@ pub fn attachments_hash(attachments: &[AttachmentManifest]) -> Result<String> {
 fn sort_value(value: Value) -> Value {
     match value {
         Value::Object(map) => {
-            let mut entries: Vec<(String, Value)> = map
-                .into_iter()
-                .map(|(k, v)| (k, sort_value(v)))
-                .collect();
+            let mut entries: Vec<(String, Value)> =
+                map.into_iter().map(|(k, v)| (k, sort_value(v))).collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             let mut sorted = Map::with_capacity(entries.len());
             for (k, v) in entries {
@@ -243,7 +257,7 @@ mod tests {
     fn sign_and_verify_envelope_detects_tampering() {
         let id = SiteIdentity::generate("site-a");
         let env = Envelope {
-            version: 1,
+            version: crate::federation::types::ENVELOPE_VERSION,
             origin_site: "site-a".into(),
             message_id: "msg-1".into(),
             from: "planner@site-a".parse().unwrap(),
@@ -269,12 +283,69 @@ mod tests {
         let mut signed = id.sign_envelope(env).unwrap();
         assert!(verify_signed_envelope(&signed, &id.public_key_b64()).is_ok());
 
+        assert_eq!(STANDARD.decode(id.public_key_b64()).unwrap().len(), 1312);
+        assert_eq!(STANDARD.decode(&signed.signature_b64).unwrap().len(), 2420);
+        let mut legacy = signed.clone();
+        legacy.envelope.version = 1;
+        assert!(legacy.envelope.validate().is_err());
+        legacy = signed.clone();
+        legacy.signature_b64 = STANDARD.encode([0; 64]);
+        assert!(verify_signed_envelope(&legacy, &id.public_key_b64()).is_err());
+        assert!(verify_signed_envelope(&signed, &STANDARD.encode([0; 32])).is_err());
+
         // Wrong key fails
         let other = SiteIdentity::generate("site-a");
         assert!(verify_signed_envelope(&signed, &other.public_key_b64()).is_err());
 
         // Tampered text fails
         signed.envelope.payload.text = "Tampered".into();
+        signed.content_hash = canonical_hash(&signed.envelope).unwrap();
         assert!(verify_signed_envelope(&signed, &id.public_key_b64()).is_err());
+    }
+
+    #[test]
+    fn receipt_requires_its_own_signing_context_and_original_contents() {
+        let id = SiteIdentity::generate("site-b");
+        let receipt = DeliveryReceipt {
+            receipt_id: uuid::Uuid::new_v4(),
+            origin_site: "site-a".into(),
+            message_id: "msg-1".into(),
+            local_recipient: "review@site-b".parse().unwrap(),
+            delivery_role: "to".into(),
+            content_hash: "hash".into(),
+            status: "held".into(),
+            pending_request_id: None,
+            bound_child_address: None,
+            admitted_turn_id: None,
+            hold_id: None,
+            received_at: Utc::now(),
+        };
+        let mut signed = id.sign_receipt(receipt).unwrap();
+        let public_key = id.public_key_b64();
+        verify_signed_receipt(&signed, &public_key).unwrap();
+        let canonical = canonical_bytes(&signed.receipt).unwrap();
+        assert!(
+            verify_signature(
+                &public_key,
+                &signed.signature_b64,
+                &canonical,
+                ENVELOPE_CONTEXT
+            )
+            .is_err()
+        );
+        signed.receipt.status = "admitted".into();
+        assert!(verify_signed_receipt(&signed, &public_key).is_err());
+    }
+
+    #[test]
+    fn persisted_identity_survives_restart_and_rejects_invalid_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site-ml-dsa-44.key");
+        let original = SiteIdentity::load_or_create("site-a", &path).unwrap();
+        let reloaded = SiteIdentity::load_or_create("site-a", &path).unwrap();
+        assert_eq!(original.public_key_b64(), reloaded.public_key_b64());
+        std::fs::write(&path, "invalid seed").unwrap();
+        assert!(SiteIdentity::load_or_create("site-a", &path).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid seed");
     }
 }

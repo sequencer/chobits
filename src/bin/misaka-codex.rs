@@ -1,41 +1,21 @@
 //! Standalone `misaka-codex` worker binary.
 //!
-//! Talks exclusively to a Misakas site server over HTTP (`MISAKAS_SERVER_URL`) and translates
-//! Codex app-server stdio JSON-RPC into the Misakas worker contract.
+//! Talks exclusively to a Misakas site server over HTTP/SPIFFE mTLS (`MISAKAS_SERVER_URL`) and
+//! translates Codex app-server stdio JSON-RPC into the Misakas worker contract.
 
 use anyhow::Result;
-use misakas::federation::types::Address;
-use misakas::worker::codex_adapter::CodexWorkerAdapter;
-use misakas::worker::{WorkerClient, WorkerRunner};
-use std::str::FromStr;
-use std::time::Duration;
+use misakas::config::Settings;
+use misakas::spiffe::SpiffeTransport;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let server_url = std::env::var("MISAKAS_SERVER_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:8787".into());
-    let worker_id = std::env::var("MISAKAS_WORKER_ID")
-        .unwrap_or_else(|_| format!("misaka-codex-{}", std::process::id()));
-    let token = std::env::var("MISAKAS_WORKER_TOKEN").ok();
-    let client = WorkerClient::new(&server_url, token)?;
-    let adapter = CodexWorkerAdapter::default();
-    let harness_name = adapter.harness_name.clone();
-    let mut runner = WorkerRunner::new(worker_id.clone(), client, adapter);
-    if let Ok(addr_str) = std::env::var("MISAKAS_CONVERSATION_ADDRESS")
-        && !addr_str.trim().is_empty()
-    {
-        runner.conversation_filter = Some(Address::from_str(addr_str.trim())?);
-    }
-    if let Ok(ms) = std::env::var("MISAKAS_RENEW_INTERVAL_MS")
-        && let Ok(ms) = ms.parse::<u64>()
-    {
-        runner.renew_interval = Duration::from_millis(ms);
-    }
-    if let Ok(ms) = std::env::var("MISAKAS_POLL_INTERVAL_MS")
-        && let Ok(ms) = ms.parse::<u64>()
-    {
-        runner.poll_interval = Duration::from_millis(ms);
-    }
-    eprintln!("misaka-codex ({worker_id}, harness={harness_name}) polling {server_url}");
-    runner.run_forever().await
+    let config = Settings::load()?;
+    misakas::init_logging(config.log_filter())?;
+    let worker = config.worker("codex")?;
+    let adapter = config.codex()?;
+    let transport = SpiffeTransport::initialize(&config).await?;
+    tracing::info!(worker_id = %worker.worker_id, harness = %adapter.harness_name, "Worker polling site");
+    misakas::worker::WorkerRunner::from_settings(worker, transport, adapter)?
+        .run_forever()
+        .await
 }

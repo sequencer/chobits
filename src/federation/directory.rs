@@ -125,7 +125,9 @@ impl FederationEngine {
             // Best-effort publish to shared directory if configured.
             if let Some(dir_url) = &self.config.shared_directory_url {
                 let url = format!("{}/fed/v1/directory/resources", dir_url.trim_end_matches('/'));
-                let _ = self.http_client.post(&url).json(&resource).send().await;
+                if let Ok(client) = self.http_client_for_spiffe_path(&self.config.directory_spiffe_path) {
+                    let _ = client.post(&url).json(&resource).send().await;
+                }
             }
         }
         Ok(resource)
@@ -197,8 +199,8 @@ impl FederationEngine {
             return Ok(0);
         };
         let url = format!("{}/fed/v1/directory/resources", base.trim_end_matches('/'));
-        let resp = self
-            .http_client
+        let client = self.http_client_for_spiffe_path(&self.config.directory_spiffe_path)?;
+        let resp = client
             .get(&url)
             .send()
             .await
@@ -301,7 +303,7 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Resolve a peer site's endpoint and Ed25519 public key (trying local cache first,
+    /// Resolve a peer site's endpoint and ML-DSA-44 public key (trying local cache first,
     /// then syncing from shared directory if unknown so newly published sites work seamlessly).
     pub async fn resolve_peer_site(&self, target_site: &str) -> FedResult<PeerSiteInfo> {
         if target_site == self.site_id() {

@@ -9,7 +9,7 @@ use std::str::FromStr;
 use uuid::Uuid;
 
 /// Current version of the federation JSON envelope.
-pub const ENVELOPE_VERSION: u32 = 1;
+pub const ENVELOPE_VERSION: u32 = 2;
 
 /// An addressable correspondent: `<local>@<site>` (e.g. `review@site-b`, `review-42@site-b`, `alice@site-a`).
 /// A conversation address is NOT a worker process, OS account, or credential.
@@ -201,7 +201,7 @@ impl FromStr for TurnOutcome {
     }
 }
 
-/// Typed payload carried inside a V1 envelope.
+/// Typed payload carried inside a V2 envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Payload {
     pub text: String,
@@ -223,7 +223,7 @@ pub struct Payload {
     pub metadata: Option<Value>,
 }
 
-/// V1 versioned JSON envelope (unsigned core signed by the origin site's Ed25519 key).
+/// V2 versioned JSON envelope (unsigned core signed by the origin site's ML-DSA-44 key).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     pub version: u32,
@@ -247,7 +247,7 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// Validate V1 envelope invariants.
+    /// Validate V2 envelope invariants.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.version == ENVELOPE_VERSION,
@@ -307,7 +307,7 @@ impl Envelope {
     }
 }
 
-/// Envelope paired with its origin Ed25519 signature over the canonical JSON representation.
+/// Envelope paired with its origin ML-DSA-44 signature over the canonical JSON representation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedEnvelope {
     pub envelope: Envelope,
@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn reply_all_removes_responder_duplicates_and_parent_service() {
         let env = Envelope {
-            version: 1,
+            version: ENVELOPE_VERSION,
             origin_site: "site-a".into(),
             message_id: "m1".into(),
             from: "planner@site-a".parse().unwrap(),
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn job_request_requires_exactly_one_direct_target() {
         let mut env = Envelope {
-            version: 1,
+            version: ENVELOPE_VERSION,
             origin_site: "site-a".into(),
             message_id: "m1".into(),
             from: "planner@site-a".parse().unwrap(),

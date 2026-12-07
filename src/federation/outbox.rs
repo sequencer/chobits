@@ -78,8 +78,16 @@ impl FederationEngine {
                 }
             };
 
-            let resp = self
-                .http_client
+            let http_client = match self.http_client_for_spiffe_path(&format!("/site/{target_site}")) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.schedule_outbox_retry(outbox_id, attempts, &err.to_string())
+                        .await?;
+                    retried += 1;
+                    continue;
+                }
+            };
+            let resp = http_client
                 .post(&url)
                 .header("x-misakas-peer-site", self.site_id())
                 .json(&payload_json)

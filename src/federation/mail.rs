@@ -302,7 +302,7 @@ impl FederationEngine {
             }
         }
 
-        // 2. Build & sign versioned V1 JSON envelope.
+        // 2. Build & sign versioned V2 JSON envelope.
         let message_id = Uuid::new_v4().to_string();
         let envelope = Envelope {
             version: ENVELOPE_VERSION,
@@ -551,7 +551,7 @@ impl FederationEngine {
     ///
     /// Verifies:
     /// 1. Peer is known and not blocked; origin_site matches authenticated peer if asserted.
-    /// 2. Ed25519 signature over canonical JSON envelope matches origin site's public key.
+    /// 2. ML-DSA-44 signature over canonical JSON envelope matches origin site's public key.
     /// 3. Origin site can speak for `From` (`from.site == origin_site`).
     /// 4. Target recipient belongs to this site.
     /// 5. Attachment bytes match the SHA-256 digests in the signed manifest.
@@ -612,7 +612,7 @@ impl FederationEngine {
             )));
         }
 
-        // Verify origin Ed25519 signature + canonical hash + From site authority.
+        // Verify origin ML-DSA-44 signature + canonical hash + From site authority.
         verify_signed_envelope(&payload.signed_envelope, &peer.public_key_b64)
             .map_err(|e| FedError::Forbidden(format!("Envelope verification failed: {e}")))?;
 

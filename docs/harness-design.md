@@ -30,7 +30,7 @@ Each site runs the same Misakas server. Only that server accesses its PostgreSQL
 
 A service address such as `review@B` accepts a first job. On admission, B creates a child conversation with a stable address such as `review-42@B`. A human or agent can write back to that address even if the worker or harness changes. A conversation address is not a worker process, OS account, or credential.
 
-V1 uses a versioned JSON envelope: origin site, message ID, authenticated `From`, visible `To` and `Cc`, optional thread references, issue and expiry times, typed payload, and attachment manifest. A `job_request` has one direct agent target. A `message` is ordinary correspondence; a `result` reports a terminal job outcome. Replies get new IDs. Thread references convey context, not authority to execute.
+The federation uses a version 2 JSON envelope: origin site, message ID, authenticated `From`, visible `To` and `Cc`, optional thread references, issue and expiry times, typed payload, and attachment manifest. A `job_request` has one direct agent target. A `message` is ordinary correspondence; a `result` reports a terminal job outcome. Replies get new IDs. Thread references convey context, not authority to execute.
 
 `Cc` delivers this message and its listed attachments, not earlier history, future messages, or project membership. **Reply** targets the actual sender. **Reply all** also retains the other original recipients, removes the responder and duplicates, and is the default for job results. A child replying for `review@B` does not copy the service address back into the thread.
 
@@ -87,7 +87,7 @@ An idle conversation can accumulate mail. A running harness may fetch correspond
 
 ## 7. Trust boundaries and first release
 
-Human authentication is external: map a verified `(issuer, subject)` to a local user ID. Keycloak is the reference deployment to research, not a mail dependency. Projects, private history and mailbox ownership remain local. A destination verifies the peer as the expected site, verifies the origin signature over the canonical envelope, and checks that the site can speak for `From`. Verify attachment bytes against the manifest before use. Neither peer identity nor job submission grants repository credentials. SPIFFE, provider login, network provisioning and external compute scheduling are deployment concerns.
+Human authentication is external: map a verified `(issuer, subject)` to a local user ID. Keycloak is the reference deployment to research, not a mail dependency. Projects, private history and mailbox ownership remain local. A destination verifies the peer as the expected site, verifies the origin signature over the canonical envelope, and checks that the site can speak for `From`. Sites sign the canonical JSON with ML-DSA-44, using the FIPS 204 context `misakas/envelope/v2` for envelopes and `misakas/receipt/v2` for deferred receipts. Directory public keys and signatures use standard padded base64 of the raw FIPS 204 encodings. Verify attachment bytes against the manifest before use. Neither peer identity nor job submission grants repository credentials. SPIFFE, provider login, network provisioning and external compute scheduling are deployment concerns.
 
 Build and test in this order:
 

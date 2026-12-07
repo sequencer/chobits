@@ -27,6 +27,10 @@ pkgs.testers.runNixOSTest {
       group = "users";
     };
 
+    environment.etc."misakas/site.json".text = builtins.toJSON {
+      site.http.max_body_bytes = 4096;
+    };
+
     services.misaka-directory = {
       enable = true;
       package = misakasPkg;
@@ -40,6 +44,7 @@ pkgs.testers.runNixOSTest {
       siteId = "workstation";
       directoryUrl = "http://127.0.0.1:8700";
       environmentFile = "/etc/misakas/local.env";
+      extraEnvironment.MISAKAS_CONFIG_FILE = "/etc/misakas/site.json";
     };
   };
 
@@ -96,6 +101,15 @@ pkgs.testers.runNixOSTest {
         headers={"Authorization": "Bearer local-env-secret"},
     )
     assert status_good_auth == 204, status_good_auth
+
+    # JSON whitespace pads the same valid claim to the exact HTTP limit and one byte over.
+    for size, expected in [(4096, "204"), (4097, "413")]:
+        padded = json.dumps(claim_body).ljust(size)
+        cmd = ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
+               "-H", "Content-Type: application/json", "-H", "Authorization: Bearer local-env-secret",
+               "--data-binary", padded, "http://127.0.0.1:8787/fed/v1/worker/claim"]
+        py = f"import subprocess; print(subprocess.check_output({cmd!r}).decode())"
+        assert workstation.succeed(f"python3 -c {json.dumps(py)}").strip() == expected
 
     # Register and publish a local correspondent to the shared directory.
     status, pub = http_call(

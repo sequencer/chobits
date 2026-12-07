@@ -5,7 +5,7 @@
   outputs = { self, nixpkgs, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
-      forEachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forEachSystem = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
     in {
       packages = forEachSystem (pkgs:
         let
@@ -23,8 +23,7 @@
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
-            # The NixOS VM test (`checks.<system>.federation-demo`) and `cargo test`
-            # cover end-to-end verification; unit tests reading `studio/public` are skipped here.
+            # Unit & integration tests run via `cargo test` and NixOS VMs (`checks.<system>.*`).
             doCheck = false;
           };
         in {
@@ -34,6 +33,7 @@
 
       nixosModules = {
         misakas = import ./nix/module.nix { inherit self; };
+        bao = import ./nix/bao-module.nix { inherit self; };
         default = self.nixosModules.misakas;
       };
 
@@ -48,6 +48,13 @@
           inherit pkgs;
           misakasPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.misakas;
           misakasModule = self.nixosModules.misakas;
+        };
+
+        spiffe-openbao = import ./nix/spiffe-openbao-test.nix {
+          inherit pkgs;
+          misakasPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.misakas;
+          misakasModule = self.nixosModules.misakas;
+          baoModule = self.nixosModules.bao;
         };
       });
 

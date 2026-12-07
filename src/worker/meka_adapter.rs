@@ -6,7 +6,7 @@
 
 use crate::federation::types::TurnOutcome;
 use crate::worker::{
-    ExecutionControl, HarnessAdapter, TurnExecutionContext, TurnExecutionOutput,
+    ExecutionControl, HarnessAdapter, TurnExecutionContext, TurnExecutionOutput, WorkerMcpServer,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 /// Configuration for the `misaka-meka` adapter speaking Meka's `/v1/sessions` HTTP API.
 #[derive(Debug, Clone)]
-pub struct MekaWorkerAdapter {
+pub struct MekaConfig {
     pub harness_name: String,
     /// Base URL of a running `meka serve` instance (e.g. `http://127.0.0.1:4100`).
     pub meka_url: String,
@@ -25,31 +25,25 @@ pub struct MekaWorkerAdapter {
     /// Meka's HTTP API queues inbox messages for subsequent turns rather than steering an
     /// active execution, so steering defaults truthfully to `false`.
     pub enable_steer: bool,
+    pub mcp_servers: Vec<WorkerMcpServer>,
+}
+
+#[derive(Clone)]
+pub struct MekaWorkerAdapter {
+    config: MekaConfig,
     http: reqwest::Client,
 }
 
 impl MekaWorkerAdapter {
-    pub fn new(meka_url: impl Into<String>) -> Result<Self> {
+    pub fn new(config: MekaConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
             .build()?;
-        Ok(Self {
-            harness_name: std::env::var("MISAKAS_HARNESS_NAME").unwrap_or_else(|_| "meka".into()),
-            meka_url: meka_url.into().trim_end_matches('/').to_owned(),
-            bearer_token: std::env::var("MISAKAS_MEKA_TOKEN").ok(),
-            profile: std::env::var("MISAKAS_MEKA_PROFILE").ok(),
-            permission: std::env::var("MISAKAS_MEKA_PERMISSION")
-                .unwrap_or_else(|_| "read".into()),
-            working_directory: std::env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned()),
-            enable_steer: false,
-            http,
-        })
+        Ok(Self { config, http })
     }
 
     fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(tok) = &self.bearer_token {
+        if let Some(tok) = &self.config.bearer_token {
             req.bearer_auth(tok)
         } else {
             req
@@ -58,17 +52,17 @@ impl MekaWorkerAdapter {
 
     async fn create_meka_session(&self) -> Result<String> {
         let mut body = json!({
-            "permission": self.permission,
+            "permission": self.config.permission,
             "approvals": false,
         });
-        if let Some(profile) = &self.profile {
+        if let Some(profile) = &self.config.profile {
             body["profile"] = json!(profile);
         }
-        if let Some(wd) = &self.working_directory {
+        if let Some(wd) = &self.config.working_directory {
             body["working_directory"] = json!(wd);
         }
         let resp = self
-            .auth(self.http.post(format!("{}/v1/sessions", self.meka_url)))
+            .auth(self.http.post(format!("{}/v1/sessions", self.config.meka_url)))
             .json(&body)
             .send()
             .await
@@ -119,14 +113,14 @@ impl MekaWorkerAdapter {
         &self,
         ctx: &TurnExecutionContext,
     ) -> Result<TurnExecutionOutput> {
-        if !ctx.needs_portable_handoff(&self.harness_name)
+        if !ctx.needs_portable_handoff(&self.config.harness_name)
             && let Some(sid) = ctx
                 .turn
                 .harness_binding
                 .get("meka_session_id")
                 .and_then(Value::as_str)
         {
-            let compact_url = format!("{}/v1/sessions/{sid}/compact", self.meka_url);
+            let compact_url = format!("{}/v1/sessions/{sid}/compact", self.config.meka_url);
             let compact_body = json!({
                 "instructions": ctx.compaction_instructions(),
                 "keep_recent": false,
@@ -149,7 +143,7 @@ impl MekaWorkerAdapter {
                 if let Some(summary_text) = summary_opt {
                     let binding = json!({
                         "meka_session_id": sid,
-                        "bound_harness": self.harness_name,
+                        "bound_harness": self.config.harness_name,
                         "bound_worker_id": ctx.worker_id,
                     });
                     return Ok(TurnExecutionOutput {
@@ -166,7 +160,7 @@ impl MekaWorkerAdapter {
 
         // Fallback: open a temporary Meka session (never saved) and generate a plaintext summary.
         let tmp_sid = self.create_meka_session().await?;
-        let turn_url = format!("{}/v1/sessions/{tmp_sid}/turns", self.meka_url);
+        let turn_url = format!("{}/v1/sessions/{tmp_sid}/turns", self.config.meka_url);
         let resp = self
             .auth(self.http.post(&turn_url))
             .json(&json!({
@@ -211,11 +205,11 @@ impl MekaWorkerAdapter {
 
 impl HarnessAdapter for MekaWorkerAdapter {
     fn harness_name(&self) -> &str {
-        &self.harness_name
+        &self.config.harness_name
     }
 
     fn supports_steer(&self) -> bool {
-        self.enable_steer
+        self.config.enable_steer
     }
 
     async fn execute_turn(&self, mut ctx: TurnExecutionContext) -> Result<TurnExecutionOutput> {
@@ -225,7 +219,7 @@ impl HarnessAdapter for MekaWorkerAdapter {
 
         // 1. Reuse existing Meka session ONLY if harness/worker/compaction state match;
         //    otherwise open a fresh Meka session seeded with portable canonical history.
-        let handoff = ctx.needs_portable_handoff(&self.harness_name);
+        let handoff = ctx.needs_portable_handoff(&self.config.harness_name);
         let existing_session = if !handoff {
             ctx.turn
                 .harness_binding
@@ -242,7 +236,7 @@ impl HarnessAdapter for MekaWorkerAdapter {
         };
         let mut binding = json!({
             "meka_session_id": session_id,
-            "bound_harness": self.harness_name,
+            "bound_harness": self.config.harness_name,
             "bound_worker_id": ctx.worker_id,
         });
         if let Some(comp) = &ctx.turn.latest_compaction {
@@ -252,7 +246,7 @@ impl HarnessAdapter for MekaWorkerAdapter {
         ctx.checkpoint(
             "harness_bound",
             json!({
-                "harness": self.harness_name,
+                "harness": self.config.harness_name,
                 "worker_id": ctx.worker_id,
                 "session_id": session_id,
                 "portable_handoff": handoff,
@@ -263,13 +257,21 @@ impl HarnessAdapter for MekaWorkerAdapter {
 
         // 2. Submit turn to Meka HTTP API (`POST /v1/sessions/{id}/turns`).
         let prompt_text = ctx.build_portable_prompt(handoff);
-        let turn_url = format!("{}/v1/sessions/{session_id}/turns", self.meka_url);
-        let cancel_url = format!("{}/v1/sessions/{session_id}/cancel", self.meka_url);
-        let turn_body = json!({
+        let turn_url = format!("{}/v1/sessions/{session_id}/turns", self.config.meka_url);
+        let cancel_url = format!("{}/v1/sessions/{session_id}/cancel", self.config.meka_url);
+        let mut turn_body = json!({
             "message": prompt_text,
             "stream": false,
             "detach": false,
         });
+        if !self.config.mcp_servers.is_empty() {
+            turn_body["mcp_servers"] = json!(
+                self.config.mcp_servers
+                    .iter()
+                    .map(|m| json!({ "name": m.name, "url": m.url }))
+                    .collect::<Vec<_>>()
+            );
+        }
 
         let req_fut = self.auth(self.http.post(&turn_url)).json(&turn_body).send();
         tokio::pin!(req_fut);

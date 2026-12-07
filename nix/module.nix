@@ -11,6 +11,105 @@ let
     else
       pkgs.misakas;
 
+  spiffeOptions = {
+    enable = lib.mkEnableOption "SPIFFE X.509-SVID mTLS identity via SPIRE Workload API";
+
+    socketPath = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/spire/agent/public/api.sock";
+      description = "SPIRE Agent Workload API Unix socket path (`MISAKAS_SPIFFE_SOCKET`).";
+    };
+
+    trustDomains = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = ''
+        Allowed SPIFFE trust domains (`MISAKAS_SPIFFE_TRUST_DOMAINS`). When empty, defaults
+        to the trust domain of the workload's own X.509-SVID.
+      '';
+    };
+  };
+
+  spiffeEnv =
+    spCfg:
+    lib.optionalAttrs spCfg.enable (
+      {
+        MISAKAS_SPIFFE_SOCKET = spCfg.socketPath;
+      }
+      // lib.optionalAttrs (spCfg.trustDomains != [ ]) {
+        MISAKAS_SPIFFE_TRUST_DOMAINS = lib.concatStringsSep "," spCfg.trustDomains;
+      }
+    );
+
+  sandboxWorkerOptions = {
+    sandboxIsolateSpire = lib.mkOption {
+      type = lib.types.bool;
+      default = cfg.spiffe.enable;
+      defaultText = lib.literalExpression "config.services.misakas.spiffe.enable";
+      description = ''
+        Wrap the inner harness subprocess in `bubblewrap` masking runtime secret/identity
+        directories so sandboxed commands never access host SPIFFE sockets or OpenBao state.
+      '';
+    };
+
+    bwrapPackage = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.bubblewrap;
+      defaultText = lib.literalExpression "pkgs.bubblewrap";
+      description = "Bubblewrap package used when `sandboxIsolateSpire = true`.";
+    };
+
+    sandboxMaskPaths = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [
+        "/run/spire"
+        "/run/openbao"
+      ];
+      description = "Directories overmounted with an empty tmpfs inside the inner `bwrap` sandbox.";
+    };
+  };
+
+  mcpServerSubmodule =
+    { name, ... }:
+    {
+      options = {
+        url = lib.mkOption {
+          type = lib.types.str;
+          description = "Streamable HTTP MCP endpoint URL (`mcpServers.${name}.url`).";
+        };
+
+        toolTimeoutSecs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = 210;
+          description = "Optional tool timeout in seconds advertised to the harness (`tool_timeout_sec`).";
+        };
+      };
+    };
+
+  sandboxWorkerEnv =
+    wCfg:
+    lib.optionalAttrs wCfg.sandboxIsolateSpire {
+      MISAKAS_BWRAP_BIN = "${wCfg.bwrapPackage}/bin/bwrap";
+      MISAKAS_SANDBOX_MASK_PATHS = lib.concatStringsSep ":" wCfg.sandboxMaskPaths;
+    };
+
+  mcpServersEnv =
+    mcpServers:
+    lib.optionalAttrs (mcpServers != { }) {
+      MISAKAS_MCP_SERVERS = builtins.toJSON (
+        lib.mapAttrsToList (
+          name: mcfg:
+          {
+            inherit name;
+            url = mcfg.url;
+          }
+          // lib.optionalAttrs (mcfg.toolTimeoutSecs != null) {
+            tool_timeout_secs = mcfg.toolTimeoutSecs;
+          }
+        ) mcpServers
+      );
+    };
+
   formatHost =
     host:
     if lib.hasInfix ":" host && !(lib.hasPrefix "[" host) then "[${host}]" else host;
@@ -112,9 +211,13 @@ let
 
         serverUrl = lib.mkOption {
           type = lib.types.str;
-          default = "http://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
-          defaultText = lib.literalExpression ''"http://<listenAddress>:<port>"'';
-          description = "Misakas HTTP base URL polled by this worker (`MISAKAS_SERVER_URL`).";
+          default =
+            let
+              scheme = if cfg.spiffe.enable then "https" else "http";
+            in
+            "${scheme}://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
+          defaultText = lib.literalExpression ''"<http|https>://<listenAddress>:<port>"'';
+          description = "Misakas HTTP(S) base URL polled by this worker (`MISAKAS_SERVER_URL`).";
         };
 
         codexPackage = lib.mkOption {
@@ -204,7 +307,13 @@ let
           default = { };
           description = "Additional environment variables passed to `misaka-codex-${name}.service`.";
         };
-      };
+
+        mcpServers = lib.mkOption {
+          type = lib.types.attrsOf (lib.types.submodule mcpServerSubmodule);
+          default = { };
+          description = "External Streamable HTTP MCP servers wired into `codex app-server` (`MISAKAS_MCP_SERVERS`).";
+        };
+      } // sandboxWorkerOptions;
     };
 in
 {
@@ -251,13 +360,6 @@ in
       description = "Federation site identifier (`MISAKAS_SITE_ID`, e.g. `workstation` or `site-a`).";
     };
 
-    instanceId = lib.mkOption {
-      type = lib.types.str;
-      default = cfg.siteId;
-      defaultText = lib.literalExpression "config.services.misakas.siteId";
-      description = "Instance identifier recorded in the legacy prompt journal (`MISAKAS_INSTANCE_ID`).";
-    };
-
     siteEndpoint = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -275,7 +377,7 @@ in
     stateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/misakas";
-      description = "State directory storing the site Ed25519 keypair and local runtime state (`MISAKAS_STATE_DIR`).";
+      description = "State directory storing the site ML-DSA-44 keypair and local runtime state (`MISAKAS_STATE_DIR`).";
     };
 
     workingDirectory = lib.mkOption {
@@ -339,6 +441,26 @@ in
         type = lib.types.nullOr lib.types.ints.positive;
         default = null;
         description = "Optional automatic compaction threshold by uncompacted canonical history characters (`MISAKAS_AUTO_COMPACT_MAX_CHARS`).";
+      };
+    };
+
+    spiffe = spiffeOptions // {
+      requireForPeers = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Require verified SPIFFE `/site/<origin_site>` mTLS on `/fed/v1/inbox` and `/fed/v1/peer/*`.";
+      };
+
+      requireForWorkers = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Require verified SPIFFE `/worker/<site_id>/<name>` mTLS on `/fed/v1/worker/*`.";
+      };
+
+      directorySpiffePath = lib.mkOption {
+        type = lib.types.str;
+        default = "/directory";
+        description = "Expected SPIFFE URI path when dialing `directoryUrl` (`MISAKAS_DIRECTORY_SPIFFE_PATH`).";
       };
     };
 
@@ -409,9 +531,13 @@ in
 
       serverUrl = lib.mkOption {
         type = lib.types.str;
-        default = "http://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
-        defaultText = lib.literalExpression ''"http://<listenAddress>:<port>"'';
-        description = "Misakas HTTP base URL polled by `misaka-meka` (`MISAKAS_SERVER_URL`).";
+        default =
+          let
+            scheme = if cfg.spiffe.enable then "https" else "http";
+          in
+          "${scheme}://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
+        defaultText = lib.literalExpression ''"<http|https>://<listenAddress>:<port>"'';
+        description = "Misakas HTTP(S) base URL polled by `misaka-meka` (`MISAKAS_SERVER_URL`).";
       };
 
       mekaUrl = lib.mkOption {
@@ -476,6 +602,12 @@ in
         default = { };
         description = "Additional environment variables passed to `misaka-meka.service`.";
       };
+
+      mcpServers = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.submodule mcpServerSubmodule);
+        default = { };
+        description = "External Streamable HTTP MCP servers wired into Meka turns (`MISAKAS_MCP_SERVERS`).";
+      };
     };
   };
 
@@ -511,6 +643,14 @@ in
       type = lib.types.attrsOf lib.types.str;
       default = { };
       description = "Additional environment variables passed to `misaka-directory.service`.";
+    };
+
+    spiffe = spiffeOptions // {
+      requireRead = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Require SPIFFE client certs on `GET /fed/v1/directory/resources` as well as `POST`.";
+      };
     };
   };
 
@@ -609,10 +749,12 @@ in
             [ "network-online.target" ]
             ++ lib.optional cfg.database.createLocally "postgresql.target"
             ++ lib.optional needsDbOwnerInit "misakas-db-init.service"
-            ++ lib.optional dirCfg.enable "misaka-directory.service";
+            ++ lib.optional dirCfg.enable "misaka-directory.service"
+            ++ lib.optional cfg.spiffe.enable "spire-agent.service";
           wants =
             [ "network-online.target" ]
-            ++ lib.optional dirCfg.enable "misaka-directory.service";
+            ++ lib.optional dirCfg.enable "misaka-directory.service"
+            ++ lib.optional cfg.spiffe.enable "spire-agent.service";
           requires =
             lib.optional cfg.database.createLocally "postgresql.target"
             ++ lib.optional needsDbOwnerInit "misakas-db-init.service";
@@ -621,7 +763,6 @@ in
             {
               MISAKAS_LISTEN_ADDR = "${formatHost cfg.listenAddress}:${toString cfg.port}";
               MISAKAS_SITE_ID = cfg.siteId;
-              MISAKAS_INSTANCE_ID = cfg.instanceId;
               MISAKAS_STATE_DIR = cfg.stateDir;
             }
             // lib.optionalAttrs cfg.allowNonLoopback {
@@ -644,6 +785,12 @@ in
             }
             // lib.optionalAttrs (cfg.autoCompact.maxChars != null) {
               MISAKAS_AUTO_COMPACT_MAX_CHARS = toString cfg.autoCompact.maxChars;
+            }
+            // spiffeEnv cfg.spiffe
+            // lib.optionalAttrs cfg.spiffe.enable {
+              MISAKAS_REQUIRE_SPIFFE_PEERS = if cfg.spiffe.requireForPeers then "1" else "0";
+              MISAKAS_REQUIRE_SPIFFE_WORKERS = if cfg.spiffe.requireForWorkers then "1" else "0";
+              MISAKAS_DIRECTORY_SPIFFE_PATH = cfg.spiffe.directorySpiffePath;
             }
             // cfg.extraEnvironment;
           serviceConfig =
@@ -676,14 +823,17 @@ in
           after =
             [ "network-online.target" ]
             ++ lib.optional cfg.enable "misakas.service"
+            ++ lib.optional cfg.spiffe.enable "spire-agent.service"
             ++ cfg.mekaWorker.afterServices;
           wants =
             [ "network-online.target" ]
             ++ lib.optional cfg.enable "misakas.service"
+            ++ lib.optional cfg.spiffe.enable "spire-agent.service"
             ++ cfg.mekaWorker.afterServices;
           wantedBy = [ "multi-user.target" ];
           environment =
             {
+              MISAKAS_SITE_ID = cfg.siteId;
               MISAKAS_SERVER_URL = cfg.mekaWorker.serverUrl;
               MISAKAS_HARNESS_NAME = cfg.mekaWorker.harnessName;
               MISAKAS_MEKA_URL = cfg.mekaWorker.mekaUrl;
@@ -702,6 +852,11 @@ in
             // lib.optionalAttrs (cfg.mekaWorker.pollIntervalMs != null) {
               MISAKAS_POLL_INTERVAL_MS = toString cfg.mekaWorker.pollIntervalMs;
             }
+            // spiffeEnv cfg.spiffe
+            // lib.optionalAttrs cfg.spiffe.enable {
+              MISAKAS_SERVER_SPIFFE_PATH = "/site/${cfg.siteId}";
+            }
+            // mcpServersEnv cfg.mekaWorker.mcpServers
             // cfg.mekaWorker.extraEnvironment;
           serviceConfig =
             {
@@ -728,42 +883,64 @@ in
 
         misaka-directory = lib.mkIf dirCfg.enable {
           description = "Misakas shared federation directory";
-          after = [ "network-online.target" ];
-          wants = [ "network-online.target" ];
+          after =
+            [ "network-online.target" ]
+            ++ lib.optional dirCfg.spiffe.enable "spire-agent.service";
+          wants =
+            [ "network-online.target" ]
+            ++ lib.optional dirCfg.spiffe.enable "spire-agent.service";
           wantedBy = [ "multi-user.target" ];
           environment =
             {
               MISAKAS_DIRECTORY_LISTEN_ADDR = "${formatHost dirCfg.listenAddress}:${toString dirCfg.port}";
             }
+            // spiffeEnv dirCfg.spiffe
+            // lib.optionalAttrs dirCfg.spiffe.enable {
+              MISAKAS_DIRECTORY_REQUIRE_SPIFFE_READ = if dirCfg.spiffe.requireRead then "1" else "0";
+            }
             // dirCfg.extraEnvironment;
-          serviceConfig = {
-            DynamicUser = true;
-            ExecStart = "${dirCfg.package}/bin/misaka-directory";
-            Restart = "on-failure";
-            RestartSec = "1s";
-            NoNewPrivileges = true;
-            PrivateTmp = true;
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            RestrictAddressFamilies = [
-              "AF_INET"
-              "AF_INET6"
-            ];
-          };
+          serviceConfig =
+            {
+              DynamicUser = true;
+              ExecStart = "${dirCfg.package}/bin/misaka-directory";
+              Restart = "on-failure";
+              RestartSec = "1s";
+              NoNewPrivileges = true;
+              PrivateTmp = true;
+              ProtectSystem = "strict";
+              ProtectHome = true;
+              RestrictAddressFamilies =
+                [
+                  "AF_INET"
+                  "AF_INET6"
+                ]
+                ++ lib.optional dirCfg.spiffe.enable "AF_UNIX";
+            }
+            // lib.optionalAttrs dirCfg.spiffe.enable {
+              BindReadOnlyPaths = [ "-${builtins.dirOf dirCfg.spiffe.socketPath}" ];
+            };
         };
       }
       (lib.mapAttrs' (
         name: wcfg:
         lib.nameValuePair "misaka-codex-${name}" {
           description = "Misakas Codex worker adapter (${name} / ${cfg.siteId})";
-          after = [ "network-online.target" ] ++ lib.optional cfg.enable "misakas.service";
-          wants = [ "network-online.target" ] ++ lib.optional cfg.enable "misakas.service";
+          after =
+            [ "network-online.target" ]
+            ++ lib.optional cfg.enable "misakas.service"
+            ++ lib.optional cfg.spiffe.enable "spire-agent.service";
+          wants =
+            [ "network-online.target" ]
+            ++ lib.optional cfg.enable "misakas.service"
+            ++ lib.optional cfg.spiffe.enable "spire-agent.service";
           wantedBy = [ "multi-user.target" ];
           path =
             lib.optional (wcfg.codexPackage != null) wcfg.codexPackage
+            ++ lib.optional wcfg.sandboxIsolateSpire wcfg.bwrapPackage
             ++ wcfg.extraPackages;
           environment =
             {
+              MISAKAS_SITE_ID = cfg.siteId;
               MISAKAS_SERVER_URL = wcfg.serverUrl;
               MISAKAS_HARNESS_NAME = wcfg.harnessName;
               MISAKAS_WORKER_ID = wcfg.workerId;
@@ -779,6 +956,12 @@ in
             // lib.optionalAttrs (wcfg.pollIntervalMs != null) {
               MISAKAS_POLL_INTERVAL_MS = toString wcfg.pollIntervalMs;
             }
+            // spiffeEnv cfg.spiffe
+            // lib.optionalAttrs cfg.spiffe.enable {
+              MISAKAS_SERVER_SPIFFE_PATH = "/site/${cfg.siteId}";
+            }
+            // sandboxWorkerEnv wcfg
+            // mcpServersEnv wcfg.mcpServers
             // wcfg.extraEnvironment;
           serviceConfig =
             {

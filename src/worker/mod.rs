@@ -16,6 +16,7 @@ use crate::federation::worker_api::{
 };
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::sync::Arc;
@@ -36,11 +37,19 @@ impl WorkerClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self {
+        Ok(Self::new_with_http(base_url, token, http))
+    }
+
+    pub fn new_with_http(
+        base_url: impl Into<String>,
+        token: Option<String>,
+        http: reqwest::Client,
+    ) -> Self {
+        Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             token,
             http,
-        })
+        }
     }
 
     fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -448,6 +457,32 @@ pub struct WorkerRunner<A: HarnessAdapter> {
 }
 
 impl<A: HarnessAdapter> WorkerRunner<A> {
+    pub fn from_settings(
+        settings: crate::config::WorkerSettings,
+        transport: crate::spiffe::SpiffeTransport,
+        adapter: A,
+    ) -> Result<Self> {
+        let client = match transport.svid {
+            Some(svid) => {
+                let http = crate::spiffe::build_reqwest_client(
+                    &svid,
+                    transport.domains,
+                    settings.server_path,
+                    Duration::from_secs(30),
+                )?;
+                WorkerClient::new_with_http(settings.server_url, settings.token, http)
+            }
+            None => WorkerClient::new(settings.server_url, settings.token)?,
+        };
+        let runner = WorkerRunner::new(settings.worker_id, client, adapter);
+        Ok(WorkerRunner {
+            conversation_filter: settings.filter,
+            renew_interval: settings.renew.unwrap_or(runner.renew_interval),
+            poll_interval: settings.poll.unwrap_or(runner.poll_interval),
+            ..runner
+        })
+    }
+
     pub fn new(worker_id: impl Into<String>, client: WorkerClient, adapter: A) -> Self {
         Self {
             worker_id: worker_id.into(),
@@ -556,10 +591,19 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
                 Ok(Some(_)) => {}
                 Ok(None) => tokio::time::sleep(self.poll_interval).await,
                 Err(err) => {
-                    eprintln!("[{}] worker error: {err:#}", self.worker_id);
+                    tracing::warn!(worker_id = %self.worker_id, error = %format_args!("{err:#}"), "Worker poll failed");
                     tokio::time::sleep(self.poll_interval).await;
                 }
             }
         }
     }
+}
+
+/// External Streamable HTTP MCP server entry attached to a worker harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerMcpServer {
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_timeout_secs: Option<u64>,
 }

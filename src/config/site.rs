@@ -1,0 +1,59 @@
+use super::{Settings, TextSetting};
+use anyhow::{Context, Result};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+pub struct SiteSettings {
+    pub listen_addr: SocketAddr,
+    pub max_body_bytes: usize,
+    pub state_dir: PathBuf,
+    pub studio_dist: Option<PathBuf>,
+    pub(crate) site_id: String,
+    pub(crate) endpoint: Option<String>,
+    pub(crate) database_url: String,
+    pub(crate) directory_url: Option<String>,
+    pub(crate) worker_token: Option<String>,
+    pub(crate) compact_turns: Option<usize>,
+    pub(crate) compact_chars: Option<usize>,
+    pub(crate) require_peers: bool,
+    pub(crate) require_workers: bool,
+    pub(crate) directory_path: Option<String>,
+}
+
+impl Settings {
+    pub fn site(&self) -> Result<SiteSettings> {
+        let listen_addr = self
+            .site
+            .http
+            .listen_addr
+            .addr("127.0.0.1:8787", "MISAKAS_LISTEN_ADDR")?;
+        anyhow::ensure!(
+            listen_addr.ip().is_loopback() || self.site.http.allow_non_loopback.unwrap_or(false),
+            "MISAKAS_LISTEN_ADDR requires a loopback address"
+        );
+        Ok(SiteSettings {
+            listen_addr,
+            max_body_bytes: self.site.http.max_body_bytes.unwrap_or(16 * 1024 * 1024),
+            state_dir: self
+                .site
+                .state_dir
+                .clone()
+                .unwrap_or_else(|| ".misakas".into()),
+            studio_dist: self.site.studio_dist.clone(),
+            site_id: self.site.id.trimmed().unwrap_or("local").to_owned(),
+            endpoint: self.site.http.public_url.clone(),
+            database_url: self
+                .site
+                .database_url
+                .clone()
+                .context("MISAKAS_DATABASE_URL must be set to start the Misakas server")?,
+            directory_url: self.site.directory_url.clone(),
+            worker_token: self.worker.token.clone(),
+            compact_turns: self.site.compaction.max_turns,
+            compact_chars: self.site.compaction.max_chars,
+            require_peers: self.site.require_spiffe_peers.unwrap_or(true),
+            require_workers: self.site.require_spiffe_workers.unwrap_or(true),
+            directory_path: self.site.directory_spiffe_path.trimmed_string(),
+        })
+    }
+}

@@ -5,8 +5,9 @@
 //! portable canonical history rather than replayed tool calls.
 
 use crate::federation::types::TurnOutcome;
+use crate::sandbox::scrub_sensitive_child_env;
 use crate::worker::{
-    ExecutionControl, HarnessAdapter, TurnExecutionContext, TurnExecutionOutput,
+    ExecutionControl, HarnessAdapter, TurnExecutionContext, TurnExecutionOutput, WorkerMcpServer,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const CODEX_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -27,17 +28,24 @@ pub struct CodexWorkerAdapter {
     pub sandbox: String,
     pub approval_policy: String,
     pub enable_steer: bool,
+    pub bwrap_bin: Option<String>,
+    pub sandbox_mask_paths: Vec<PathBuf>,
+    pub mcp_servers: Vec<WorkerMcpServer>,
 }
 
 impl Default for CodexWorkerAdapter {
     fn default() -> Self {
+        let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
-            harness_name: std::env::var("MISAKAS_HARNESS_NAME").unwrap_or_else(|_| "codex".into()),
-            codex_bin: std::env::var("MISAKAS_CODEX_BIN").unwrap_or_else(|_| "codex".into()),
-            working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            harness_name: "codex".into(),
+            codex_bin: "codex".into(),
+            working_dir,
             sandbox: "read-only".into(),
             approval_policy: "never".into(),
             enable_steer: true,
+            bwrap_bin: None,
+            sandbox_mask_paths: Vec::new(),
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -107,6 +115,38 @@ impl CodexWire {
 }
 
 impl CodexWorkerAdapter {
+    fn spawn_codex_process(&self) -> Result<Child> {
+        let mut cmd = if let Some(bwrap) = &self.bwrap_bin {
+            let mut c = Command::new(bwrap);
+            c.args(["--bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+            for mask in &self.sandbox_mask_paths {
+                if mask.exists() {
+                    c.arg("--tmpfs").arg(mask);
+                }
+            }
+            c.args(["--die-with-parent", "--", &self.codex_bin]);
+            c
+        } else {
+            Command::new(&self.codex_bin)
+        };
+        cmd.args(["app-server", "--listen", "stdio://"]);
+        for mcp in &self.mcp_servers {
+            cmd.arg("-c")
+                .arg(format!("mcp_servers.{}.url={:?}", mcp.name, mcp.url));
+            if let Some(t) = mcp.tool_timeout_secs {
+                cmd.arg("-c")
+                    .arg(format!("mcp_servers.{}.tool_timeout_sec={t}", mcp.name));
+            }
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        scrub_sensitive_child_env(&mut cmd);
+        cmd.spawn()
+            .with_context(|| format!("Launching {} app-server", self.codex_bin))
+    }
+
     async fn execute_compaction_turn(
         &self,
         ctx: &mut TurnExecutionContext,
@@ -321,14 +361,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
     }
 
     async fn execute_turn(&self, mut ctx: TurnExecutionContext) -> Result<TurnExecutionOutput> {
-        let mut child = Command::new(&self.codex_bin)
-            .args(["app-server", "--listen", "stdio://"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("Launching {} app-server", self.codex_bin))?;
+        let mut child = self.spawn_codex_process()?;
 
         let mut wire = CodexWire {
             stdin: child.stdin.take().context("missing codex stdin")?,

@@ -34,7 +34,7 @@ impl FedDb {
             .context("Connecting to federation PostgreSQL database")?;
         tokio::spawn(async move {
             if let Err(error) = connection.await {
-                eprintln!("Federation PostgreSQL connection ended: {error}");
+                tracing::error!(%error, "Federation PostgreSQL connection ended");
             }
         });
         Ok(client)
