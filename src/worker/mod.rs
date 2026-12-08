@@ -32,10 +32,21 @@ pub struct WorkerClient {
     http: reqwest::Client,
 }
 
+#[derive(Debug)]
+struct LeaseTerminated(String);
+
+impl std::fmt::Display for LeaseTerminated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LeaseTerminated {}
+
 impl WorkerClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(40))
             .build()?;
         Ok(Self::new_with_http(base_url, token, http))
     }
@@ -113,6 +124,11 @@ impl WorkerClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            if matches!(status, StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
+                return Err(anyhow::Error::new(LeaseTerminated(format!(
+                    "renew terminated ({status}): {text}"
+                ))));
+            }
             bail!("renew failed ({status}): {text}");
         }
         Ok(resp.json().await?)
@@ -468,7 +484,7 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
                     &svid,
                     transport.domains,
                     settings.server_path,
-                    Duration::from_secs(30),
+                    Duration::from_secs(40),
                 )?;
                 WorkerClient::new_with_http(settings.server_url, settings.token, http)
             }
@@ -498,12 +514,20 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
     /// Claim and execute at most ONE turn. Returns `Ok(Some(finish_response))` if a turn was
     /// claimed and finished, or `Ok(None)` if no matching queued turn was available.
     pub async fn run_once(&self) -> Result<Option<FinishTurnResponse>> {
+        self.run_once_with_wait(None).await
+    }
+
+    pub async fn run_once_with_wait(
+        &self,
+        wait_ms: Option<u64>,
+    ) -> Result<Option<FinishTurnResponse>> {
         let claim_req = ClaimTurnRequest {
             worker_id: self.worker_id.clone(),
             harness: self.adapter.harness_name().to_owned(),
             supports_steer: self.adapter.supports_steer(),
             lease_seconds: self.lease_seconds,
             conversation_address: self.conversation_filter.clone(),
+            wait_ms,
         };
         let Some(turn) = self.client.claim(&claim_req).await? else {
             return Ok(None);
@@ -517,6 +541,7 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
         let renew_client = self.client.clone();
         let renew_interval = self.renew_interval;
         let lease_seconds = self.lease_seconds;
+        let worker_id = self.worker_id.clone();
         let renew_task = tokio::spawn(async move {
             let mut cancel_sent = false;
             loop {
@@ -535,7 +560,13 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
                                 .await;
                         }
                     }
-                    Err(_) => return,
+                    Err(err) if err.is::<LeaseTerminated>() => {
+                        tracing::warn!(%attempt_id, %worker_id, error = %err, "Lease terminated; stopping renewal");
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%attempt_id, %worker_id, error = %format_args!("{err:#}"), "Transient lease renewal failure; will retry");
+                    }
                 }
             }
         });
@@ -584,12 +615,11 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
         Ok(Some(finished))
     }
 
-    /// Run the worker loop indefinitely until cancelled.
+    /// Run the worker loop indefinitely until cancelled, using long-polling on `/claim`.
     pub async fn run_forever(&self) -> Result<()> {
         loop {
-            match self.run_once().await {
-                Ok(Some(_)) => {}
-                Ok(None) => tokio::time::sleep(self.poll_interval).await,
+            match self.run_once_with_wait(Some(25_000)).await {
+                Ok(Some(_)) | Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(worker_id = %self.worker_id, error = %format_args!("{err:#}"), "Worker poll failed");
                     tokio::time::sleep(self.poll_interval).await;

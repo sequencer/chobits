@@ -435,8 +435,8 @@ impl From<anyhow::Error> for FedError {
     }
 }
 
-impl From<tokio_postgres::Error> for FedError {
-    fn from(value: tokio_postgres::Error) -> Self {
+impl From<sqlx::Error> for FedError {
+    fn from(value: sqlx::Error) -> Self {
         Self::Internal(value.into())
     }
 }

@@ -53,6 +53,7 @@ pub(super) struct SiteCompactionOptions {
 pub(super) struct DirectoryOptions {
     pub(super) listen_addr: Option<String>,
     pub(super) require_spiffe_read: Option<bool>,
+    pub(super) database_path: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -238,6 +239,10 @@ impl Settings {
         env.flag(
             "MISAKAS_DIRECTORY_REQUIRE_SPIFFE_READ",
             &mut self.directory.require_spiffe_read,
+        );
+        env.string(
+            "MISAKAS_DIRECTORY_DB_PATH",
+            &mut self.directory.database_path,
         );
         env.string("MISAKAS_SERVER_URL", &mut self.worker.server_url);
         env.string("MISAKAS_WORKER_ID", &mut self.worker.id);

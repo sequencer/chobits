@@ -23,6 +23,8 @@
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.sqlite ];
             # Unit & integration tests run via `cargo test` and NixOS VMs (`checks.<system>.*`).
             doCheck = false;
           };
@@ -70,7 +72,7 @@
 
       devShells = forEachSystem (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc rustfmt nodejs_24 codex bubblewrap postgresql_16 ];
+          packages = with pkgs; [ cargo rustc rustfmt nodejs_24 codex bubblewrap sqlite ];
         };
       });
     };

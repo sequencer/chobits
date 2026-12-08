@@ -1,5 +1,5 @@
 use super::{Settings, TextSetting};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -31,22 +31,24 @@ impl Settings {
             listen_addr.ip().is_loopback() || self.site.http.allow_non_loopback.unwrap_or(false),
             "MISAKAS_LISTEN_ADDR requires a loopback address"
         );
+        let state_dir: PathBuf = self
+            .site
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| ".misakas".into());
+        let database_url = self
+            .site
+            .database_url
+            .trimmed_string()
+            .unwrap_or_else(|| state_dir.join("site.db").to_string_lossy().into_owned());
         Ok(SiteSettings {
             listen_addr,
             max_body_bytes: self.site.http.max_body_bytes.unwrap_or(16 * 1024 * 1024),
-            state_dir: self
-                .site
-                .state_dir
-                .clone()
-                .unwrap_or_else(|| ".misakas".into()),
+            state_dir,
             studio_dist: self.site.studio_dist.clone(),
             site_id: self.site.id.trimmed().unwrap_or("local").to_owned(),
             endpoint: self.site.http.public_url.clone(),
-            database_url: self
-                .site
-                .database_url
-                .clone()
-                .context("MISAKAS_DATABASE_URL must be set to start the Misakas server")?,
+            database_url,
             directory_url: self.site.directory_url.clone(),
             worker_token: self.worker.token.clone(),
             compact_turns: self.site.compaction.max_turns,

@@ -2,9 +2,9 @@
 #
 # Verifies:
 #   - Loopback-only binding with default `allowNonLoopback = false`
-#   - Custom Unix user (`alice`) + PostgreSQL 16 peer authentication + `misakas-db-init` ownership
+#   - Custom Unix user (`alice`) + zero-setup embedded SQLite storage (`<stateDir>/site.db`)
 #   - Runtime `environmentFile` (`MISAKAS_WORKER_TOKEN`) enforcement on worker HTTP endpoints
-#   - Local shared `misaka-directory` registration, discovery, and durability across restart
+#   - Local shared `misaka-directory` registration, discovery, and SQLite durability across restart
 { pkgs, misakasPkg, misakasModule ? import ./module.nix { } }:
 
 pkgs.testers.runNixOSTest {
@@ -65,8 +65,6 @@ pkgs.testers.runNixOSTest {
 
     workstation.start()
     for unit in [
-        "postgresql.target",
-        "misakas-db-init.service",
         "misaka-directory.service",
         "misakas.service",
     ]:
@@ -128,7 +126,14 @@ pkgs.testers.runNixOSTest {
     assert status == 200
     assert [r["address"] for r in dir_res] == ["assistant@workstation"], dir_res
 
-    # Restart misakas.service and verify PostgreSQL persistence and site key stability.
+    # Restart misaka-directory.service and verify SQLite-backed directory persistence.
+    workstation.succeed("systemctl restart misaka-directory.service")
+    workstation.wait_for_unit("misaka-directory.service")
+    workstation.wait_for_open_port(8700)
+    status, dir_res_after = http_call("GET", "http://127.0.0.1:8700/fed/v1/directory/resources")
+    assert status == 200 and [r["address"] for r in dir_res_after] == ["assistant@workstation"], (status, dir_res_after)
+
+    # Restart misakas.service and verify SQLite persistence and site key stability.
     pubkey_before = site["public_key_b64"]
     workstation.succeed("systemctl restart misakas.service")
     workstation.wait_for_unit("misakas.service")

@@ -163,17 +163,6 @@ let
     (anySiteUnitEnabled && cfg.group == "misakas")
     || lib.any (w: w.group == "misakas") (lib.attrValues enabledCodexWorkers);
 
-  effectiveDatabaseUrl =
-    if cfg.database.url != null then
-      cfg.database.url
-    else if cfg.database.createLocally then
-      "host=/run/postgresql user=${cfg.database.user} dbname=${cfg.database.name}"
-    else
-      null;
-
-  needsDbOwnerInit =
-    cfg.enable && cfg.database.createLocally && cfg.database.user != cfg.database.name;
-
   codexWorkerSubmodule =
     { name, config, ... }:
     let
@@ -464,38 +453,13 @@ in
       };
     };
 
-    database = {
-      createLocally = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = ''
-          Whether to enable a local PostgreSQL service on this host and provision the
-          database and peer-authenticated role automatically.
-        '';
-      };
-
-      name = lib.mkOption {
-        type = lib.types.str;
-        default = "misakas";
-        description = "PostgreSQL database name when `createLocally = true`.";
-      };
-
-      user = lib.mkOption {
-        type = lib.types.str;
-        default = cfg.user;
-        defaultText = lib.literalExpression "config.services.misakas.user";
-        description = "PostgreSQL role name used by `misakas.service`.";
-      };
-
-      url = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        example = "postgres://misakas@127.0.0.1:5432/misakas";
-        description = ''
-          Explicit `MISAKAS_DATABASE_URL`. When `null` and `createLocally = true`, defaults to
-          local Unix socket peer authentication (`host=/run/postgresql user=<database.user> dbname=<database.name>`).
-        '';
-      };
+    databasePath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Optional SQLite database path (`MISAKAS_DATABASE_URL`). When `null`, defaults
+        to `<stateDir>/site.db`.
+      '';
     };
 
     codexWorkers = lib.mkOption {
@@ -645,6 +609,12 @@ in
       description = "Additional environment variables passed to `misaka-directory.service`.";
     };
 
+    databasePath = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/misaka-directory/directory.db";
+      description = "SQLite database path for `misaka-directory` (`MISAKAS_DIRECTORY_DB_PATH`).";
+    };
+
     spiffe = spiffeOptions // {
       requireRead = lib.mkOption {
         type = lib.types.bool;
@@ -662,16 +632,6 @@ in
           message = ''
             services.misakas.listenAddress (${cfg.listenAddress}) is not a loopback address.
             Set services.misakas.allowNonLoopback = true to expose Misakas outside localhost.
-          '';
-        }
-        {
-          assertion =
-            (cfg.enable && cfg.database.createLocally && cfg.database.url == null)
-            -> (cfg.database.user == cfg.user);
-          message = ''
-            Local PostgreSQL peer authentication requires services.misakas.database.user
-            (${cfg.database.user}) to match services.misakas.user (${cfg.user}), or set
-            services.misakas.database.url explicitly.
           '';
         }
       ]
@@ -706,58 +666,18 @@ in
         _: wcfg: "d '${wcfg.codexHome}' 0700 ${wcfg.user} ${wcfg.group} -"
       ) enabledCodexWorkers;
 
-    services.postgresql = lib.mkIf (cfg.enable && cfg.database.createLocally) {
-      enable = true;
-      ensureDatabases = [ cfg.database.name ];
-      ensureUsers = [
-        {
-          name = cfg.database.user;
-          ensureDBOwnership = cfg.database.user == cfg.database.name;
-        }
-      ];
-    };
-
     systemd.services = lib.mkMerge [
       {
-        misakas-db-init = lib.mkIf needsDbOwnerInit {
-          description = "Ensure Misakas PostgreSQL database ownership";
-          after = [ "postgresql.target" ];
-          requires = [ "postgresql.target" ];
-          before = [ "misakas.service" ];
-          wantedBy = [ "misakas.service" ];
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            User = config.services.postgresql.superUser;
-            Group = config.services.postgresql.superUser;
-          };
-          script = ''
-            ${config.services.postgresql.finalPackage}/bin/psql \
-              -d postgres \
-              -v ON_ERROR_STOP=1 \
-              -v db=${lib.escapeShellArg cfg.database.name} \
-              -v owner=${lib.escapeShellArg cfg.database.user} \
-              <<'SQL'
-            ALTER DATABASE :"db" OWNER TO :"owner";
-            SQL
-          '';
-        };
-
         misakas = lib.mkIf cfg.enable {
           description = "Misakas federation site server (${cfg.siteId})";
           after =
             [ "network-online.target" ]
-            ++ lib.optional cfg.database.createLocally "postgresql.target"
-            ++ lib.optional needsDbOwnerInit "misakas-db-init.service"
             ++ lib.optional dirCfg.enable "misaka-directory.service"
             ++ lib.optional cfg.spiffe.enable "spire-agent.service";
           wants =
             [ "network-online.target" ]
             ++ lib.optional dirCfg.enable "misaka-directory.service"
             ++ lib.optional cfg.spiffe.enable "spire-agent.service";
-          requires =
-            lib.optional cfg.database.createLocally "postgresql.target"
-            ++ lib.optional needsDbOwnerInit "misakas-db-init.service";
           wantedBy = [ "multi-user.target" ];
           environment =
             {
@@ -774,8 +694,8 @@ in
             // lib.optionalAttrs (cfg.directoryUrl != null) {
               MISAKAS_DIRECTORY_URL = cfg.directoryUrl;
             }
-            // lib.optionalAttrs (effectiveDatabaseUrl != null) {
-              MISAKAS_DATABASE_URL = effectiveDatabaseUrl;
+            // lib.optionalAttrs (cfg.databasePath != null) {
+              MISAKAS_DATABASE_URL = cfg.databasePath;
             }
             // lib.optionalAttrs (cfg.studioDist != null) {
               MISAKAS_STUDIO_DIST = toString cfg.studioDist;
@@ -893,6 +813,7 @@ in
           environment =
             {
               MISAKAS_DIRECTORY_LISTEN_ADDR = "${formatHost dirCfg.listenAddress}:${toString dirCfg.port}";
+              MISAKAS_DIRECTORY_DB_PATH = dirCfg.databasePath;
             }
             // spiffeEnv dirCfg.spiffe
             // lib.optionalAttrs dirCfg.spiffe.enable {
@@ -902,6 +823,8 @@ in
           serviceConfig =
             {
               DynamicUser = true;
+              StateDirectory = "misaka-directory";
+              StateDirectoryMode = "0750";
               ExecStart = "${dirCfg.package}/bin/misaka-directory";
               Restart = "on-failure";
               RestartSec = "1s";

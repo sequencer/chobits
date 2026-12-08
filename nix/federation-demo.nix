@@ -3,9 +3,9 @@
 #
 # Spins up four isolated NixOS VMs:
 #   - `directory`: Shared federation directory (`misaka-directory` on :8700)
-#   - `siteA`:     PostgreSQL 16 + `misakas` (`site-a`) + `misaka-codex` + `misaka-meka`
-#   - `siteB`:     PostgreSQL 16 + `misakas` (`site-b`) + `misaka-codex`
-#   - `siteC`:     PostgreSQL 16 + `misakas` (`site-c`) + `misaka-meka` (joins dynamically!)
+#   - `siteA`:     SQLite + `misakas` (`site-a`) + `misaka-codex` + `misaka-meka`
+#   - `siteB`:     SQLite + `misakas` (`site-b`) + `misaka-codex`
+#   - `siteC`:     SQLite + `misakas` (`site-c`) + `misaka-meka` (joins dynamically!)
 #
 # Both `misaka-codex` and `misaka-meka` are the REAL compiled worker binaries speaking their
 # real native protocols (Codex app-server stdio JSON-RPC and Meka `/v1/sessions` HTTP API)
@@ -384,7 +384,7 @@ pkgs.testers.runNixOSTest {
             time.sleep(0.25)
         raise AssertionError(f"Timed out waiting for: {desc}")
 
-    print("=== Scene 1: Boot directory, siteA, and siteB (isolated PostgreSQL 16 per VM) ===")
+    print("=== Scene 1: Boot directory, siteA, and siteB (isolated SQLite per VM) ===")
     directory.start()
     siteA.start()
     siteB.start()
@@ -393,8 +393,8 @@ pkgs.testers.runNixOSTest {
     directory.wait_for_open_port(8700)
 
     for node, units in [
-        (siteA, ["postgresql.service", "misakas.service", "misaka-codex-work.service", "misaka-codex-personal.service", "mock-meka.service", "misaka-meka.service"]),
-        (siteB, ["postgresql.service", "misakas.service", "misaka-codex-review.service"]),
+        (siteA, ["misakas.service", "misaka-codex-work.service", "misaka-codex-personal.service", "mock-meka.service", "misaka-meka.service"]),
+        (siteB, ["misakas.service", "misaka-codex-review.service"]),
     ]:
         for u in units:
             node.wait_for_unit(u)
@@ -711,7 +711,7 @@ pkgs.testers.runNixOSTest {
 
     print("=== Scene 5: Dynamic 101st site (siteC) joins fleet with zero edits to siteA/siteB ===")
     siteC.start()
-    for u in ["postgresql.service", "misakas.service", "mock-meka.service", "misaka-meka.service"]:
+    for u in ["misakas.service", "mock-meka.service", "misaka-meka.service"]:
         siteC.wait_for_unit(u)
     siteC.wait_for_open_port(8787)
 

@@ -6,6 +6,7 @@ use crate::federation::crypto::{
     SignedReceipt, attachments_hash, canonical_hash, recipients_hash, sha256_hex,
     verify_signed_envelope, verify_signed_receipt,
 };
+use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, parse_uuid, to_json};
 use crate::federation::types::{
     Actor, Address, AttachmentManifest, AttachmentUpload, CorrespondentKind, DeliveryReceipt,
     ENVELOPE_VERSION, Envelope, FedError, FedResult, MessageKind, Payload, SenderState,
@@ -15,9 +16,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use tokio_postgres::Transaction;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,25 +203,24 @@ pub(crate) fn verify_attachments(
 }
 
 pub(crate) async fn store_attachments_tx(
-    tx: &Transaction<'_>,
+    tx: &mut SqliteConnection,
     site_id: &str,
     attachments: &[VerifiedAttachment],
 ) -> FedResult<()> {
     for att in attachments {
         let size = i64::try_from(att.manifest.size_bytes)
             .map_err(|_| FedError::BadRequest("Attachment size overflow".into()))?;
-        tx.execute(
+        sqlx::query(
             "INSERT INTO fed_attachments (site_id, sha256, media_type, size_bytes, bytes)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (site_id, sha256) DO NOTHING",
-            &[
-                &site_id,
-                &att.manifest.sha256,
-                &att.manifest.media_type,
-                &size,
-                &att.bytes,
-            ],
         )
+        .bind(site_id)
+        .bind(&att.manifest.sha256)
+        .bind(&att.manifest.media_type)
+        .bind(size)
+        .bind(&att.bytes)
+        .execute(&mut *tx)
         .await?;
     }
     Ok(())
@@ -273,8 +273,7 @@ impl FederationEngine {
             "hold_outbound": req.hold_outbound,
         }))?;
 
-        let mut client = self.db.connect().await?;
-        let tx = client.transaction().await?;
+        let mut tx = self.db.begin_write().await?;
 
         // 1. Check idempotency key if supplied.
         if let Some(key) = req.idempotency_key.as_deref() {
@@ -282,13 +281,15 @@ impl FederationEngine {
             if key.is_empty() || key.len() > 128 {
                 return Err(FedError::BadRequest("Invalid idempotency_key length".into()));
             }
-            if let Some(existing) = tx
-                .query_opt(
-                    "SELECT intent_hash, message_id FROM fed_idempotency_keys
-                     WHERE site_id = $1 AND sender_address = $2 AND idempotency_key = $3",
-                    &[&self.site_id(), &actor.address.as_canonical(), &key],
-                )
-                .await?
+            if let Some(existing) = sqlx::query(
+                "SELECT intent_hash, message_id FROM fed_idempotency_keys
+                 WHERE site_id = $1 AND sender_address = $2 AND idempotency_key = $3",
+            )
+            .bind(self.site_id())
+            .bind(actor.address.as_canonical())
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?
             {
                 let old_intent: String = existing.get(0);
                 let old_msg_id: String = existing.get(1);
@@ -325,55 +326,55 @@ impl FederationEngine {
             .map_err(|e| FedError::BadRequest(e.to_string()))?;
 
         // 3. Persist envelope, attachments, and idempotency key.
-        let env_json = serde_json::to_value(&signed.envelope).map_err(anyhow::Error::from)?;
-        tx.execute(
+        let env_json_str = to_json(&signed.envelope)?;
+        let issued_ms = dt_to_ms(signed.envelope.issued_at);
+        let expires_ms = signed.envelope.expires_at.map(dt_to_ms);
+        sqlx::query(
             "INSERT INTO fed_envelopes
                 (site_id, origin_site, message_id, content_hash, envelope_json, signature_b64,
                  from_address, kind, in_reply_to, issued_at, expires_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-            &[
-                &self.site_id(),
-                &signed.envelope.origin_site,
-                &signed.envelope.message_id,
-                &signed.content_hash,
-                &env_json,
-                &signed.signature_b64,
-                &signed.envelope.from.as_canonical(),
-                &signed.envelope.kind.as_str(),
-                &signed.envelope.in_reply_to,
-                &signed.envelope.issued_at,
-                &signed.envelope.expires_at,
-            ],
         )
+        .bind(self.site_id())
+        .bind(&signed.envelope.origin_site)
+        .bind(&signed.envelope.message_id)
+        .bind(&signed.content_hash)
+        .bind(&env_json_str)
+        .bind(&signed.signature_b64)
+        .bind(signed.envelope.from.as_canonical())
+        .bind(signed.envelope.kind.as_str())
+        .bind(&signed.envelope.in_reply_to)
+        .bind(issued_ms)
+        .bind(expires_ms)
+        .execute(&mut *tx)
         .await?;
 
-        store_attachments_tx(&tx, self.site_id(), &verified_atts).await?;
+        store_attachments_tx(&mut *tx, self.site_id(), &verified_atts).await?;
 
         if let Some(key) = req.idempotency_key.as_deref() {
-            tx.execute(
+            sqlx::query(
                 "INSERT INTO fed_idempotency_keys
                     (site_id, sender_address, idempotency_key, intent_hash, message_id)
                  VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    &self.site_id(),
-                    &actor.address.as_canonical(),
-                    &key.trim(),
-                    &intent_hash,
-                    &message_id,
-                ],
             )
+            .bind(self.site_id())
+            .bind(actor.address.as_canonical())
+            .bind(key.trim())
+            .bind(&intent_hash)
+            .bind(&message_id)
+            .execute(&mut *tx)
             .await?;
         }
 
         // 4. Check outbound sender pause at home site.
-        let sender_paused: Option<String> = tx
-            .query_opt(
-                "SELECT reason FROM fed_sender_pauses
-                 WHERE site_id = $1 AND sender_address = $2 AND paused = true",
-                &[&self.site_id(), &actor.address.as_canonical()],
-            )
-            .await?
-            .map(|r| r.get(0));
+        let sender_paused: Option<String> = sqlx::query_scalar(
+            "SELECT reason FROM fed_sender_pauses
+             WHERE site_id = $1 AND sender_address = $2 AND paused = 1",
+        )
+        .bind(self.site_id())
+        .bind(actor.address.as_canonical())
+        .fetch_optional(&mut *tx)
+        .await?;
 
         let should_hold = req.hold_outbound || sender_paused.is_some();
         let hold_reason = req
@@ -401,35 +402,36 @@ impl FederationEngine {
 
         // 5. Record per-recipient origin deliveries BEFORE dispatch, and dispatch local or enqueue outbox.
         let mut enqueued_remote = false;
+        let mut admitted_local = false;
         for (recipient, role) in recipients {
-            let delivery_id = Uuid::new_v4();
+            let delivery_id = Uuid::new_v4().to_string();
             let recip_canonical = recipient.as_canonical();
 
             // Check if this specific recipient is blocked in our local directory.
-            let is_blocked: bool = tx
-                .query_opt(
-                    "SELECT blocked FROM fed_directory_resources
-                     WHERE site_id = $1 AND address = $2",
-                    &[&self.site_id(), &recip_canonical],
-                )
-                .await?
-                .map(|r| r.get(0))
-                .unwrap_or(false);
+            let is_blocked: bool = sqlx::query_scalar::<_, i64>(
+                "SELECT blocked FROM fed_directory_resources
+                 WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&recip_canonical)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0)
+                != 0;
 
             if is_blocked {
-                tx.execute(
+                sqlx::query(
                     "INSERT INTO fed_origin_deliveries
                         (id, site_id, message_id, recipient_address, recipient_site, role, status, last_error)
                      VALUES ($1, $2, $3, $4, $5, $6, 'rejected', 'Recipient is blocked by local policy')",
-                    &[
-                        &delivery_id,
-                        &self.site_id(),
-                        &message_id,
-                        &recip_canonical,
-                        &recipient.site,
-                        &role,
-                    ],
                 )
+                .bind(&delivery_id)
+                .bind(self.site_id())
+                .bind(&message_id)
+                .bind(&recip_canonical)
+                .bind(&recipient.site)
+                .bind(role)
+                .execute(&mut *tx)
                 .await?;
                 continue;
             }
@@ -442,47 +444,45 @@ impl FederationEngine {
                 "pending_delivery"
             };
 
-            tx.execute(
+            sqlx::query(
                 "INSERT INTO fed_origin_deliveries
                     (id, site_id, message_id, recipient_address, recipient_site, role, status)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                &[
-                    &delivery_id,
-                    &self.site_id(),
-                    &message_id,
-                    &recip_canonical,
-                    &recipient.site,
-                    &role,
-                    &initial_status,
-                ],
             )
+            .bind(&delivery_id)
+            .bind(self.site_id())
+            .bind(&message_id)
+            .bind(&recip_canonical)
+            .bind(&recipient.site)
+            .bind(role)
+            .bind(initial_status)
+            .execute(&mut *tx)
             .await?;
 
             if should_hold {
-                let hold_id = Uuid::new_v4();
-                tx.execute(
+                let hold_id = Uuid::new_v4().to_string();
+                sqlx::query(
                     "INSERT INTO fed_holds
                         (id, site_id, direction, message_id, origin_delivery_id, target_address,
                          revision, content_hash, recipients_hash, attachments_hash, reason, status)
                      VALUES ($1, $2, 'outbound', $3, $4, $5, 1, $6, $7, $8, $9, 'pending')",
-                    &[
-                        &hold_id,
-                        &self.site_id(),
-                        &message_id,
-                        &delivery_id,
-                        &recip_canonical,
-                        &signed.content_hash,
-                        &recip_hash,
-                        &att_hash,
-                        &hold_reason,
-                    ],
                 )
+                .bind(&hold_id)
+                .bind(self.site_id())
+                .bind(&message_id)
+                .bind(&delivery_id)
+                .bind(&recip_canonical)
+                .bind(&signed.content_hash)
+                .bind(&recip_hash)
+                .bind(&att_hash)
+                .bind(&hold_reason)
+                .execute(&mut *tx)
                 .await?;
             } else if recipient.site == self.site_id() {
                 // Local recipient: call destination operation directly in the same transaction.
                 match self
                     .record_delivery_tx(
-                        &tx,
+                        &mut *tx,
                         &signed,
                         &recipient,
                         role,
@@ -491,8 +491,11 @@ impl FederationEngine {
                     .await
                 {
                     Ok(receipt) => {
+                        if receipt.admitted_turn_id.is_some() {
+                            admitted_local = true;
+                        }
                         Self::apply_receipt_to_origin_delivery_tx(
-                            &tx,
+                            &mut *tx,
                             self.site_id(),
                             &message_id,
                             &recip_canonical,
@@ -502,39 +505,42 @@ impl FederationEngine {
                     }
                     Err(err) => {
                         let msg = err.to_string();
-                        tx.execute(
+                        sqlx::query(
                             "UPDATE fed_origin_deliveries
-                             SET status = 'rejected', last_error = $4, updated_at = now()
+                             SET status = 'rejected', last_error = $4,
+                                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
                              WHERE site_id = $1 AND message_id = $2 AND recipient_address = $3",
-                            &[&self.site_id(), &message_id, &recip_canonical, &msg],
                         )
+                        .bind(self.site_id())
+                        .bind(&message_id)
+                        .bind(&recip_canonical)
+                        .bind(&msg)
+                        .execute(&mut *tx)
                         .await?;
                     }
                 }
             } else {
                 // Remote recipient: durable outbox entry.
-                let outbox_id = Uuid::new_v4();
+                let outbox_id = Uuid::new_v4().to_string();
                 let inbox_payload = PeerInboxPayload {
                     signed_envelope: signed.clone(),
                     target_recipient: recipient.clone(),
                     delivery_role: role.to_owned(),
                     attachments: req.attachments.clone(),
                 };
-                let payload_json =
-                    serde_json::to_value(&inbox_payload).map_err(anyhow::Error::from)?;
-                tx.execute(
+                let payload_json = to_json(&inbox_payload)?;
+                sqlx::query(
                     "INSERT INTO fed_outbox
                         (id, site_id, kind, target_site, target_recipient, message_id, payload_json)
                      VALUES ($1, $2, 'envelope', $3, $4, $5, $6)",
-                    &[
-                        &outbox_id,
-                        &self.site_id(),
-                        &recipient.site,
-                        &recip_canonical,
-                        &message_id,
-                        &payload_json,
-                    ],
                 )
+                .bind(&outbox_id)
+                .bind(self.site_id())
+                .bind(&recipient.site)
+                .bind(&recip_canonical)
+                .bind(&message_id)
+                .bind(&payload_json)
+                .execute(&mut *tx)
                 .await?;
                 enqueued_remote = true;
             }
@@ -543,6 +549,9 @@ impl FederationEngine {
         tx.commit().await?;
         if enqueued_remote {
             self.notify_outbox();
+        }
+        if admitted_local {
+            self.notify_turn_queued();
         }
         self.get_message_status(&message_id).await
     }
@@ -622,11 +631,10 @@ impl FederationEngine {
             Some(&payload.signed_envelope.envelope.attachments),
         )?;
 
-        let mut client = self.db.connect().await?;
-        let tx = client.transaction().await?;
+        let mut tx = self.db.begin_write().await?;
         let receipt = self
             .record_delivery_tx(
-                &tx,
+                &mut *tx,
                 &payload.signed_envelope,
                 &payload.target_recipient,
                 &payload.delivery_role,
@@ -634,6 +642,9 @@ impl FederationEngine {
             )
             .await?;
         tx.commit().await?;
+        if receipt.admitted_turn_id.is_some() {
+            self.notify_turn_queued();
+        }
         Ok(receipt)
     }
 
@@ -647,7 +658,7 @@ impl FederationEngine {
     /// in the same transaction before acknowledging. `Cc` receipts NEVER enter admission.
     pub(crate) async fn record_delivery_tx(
         &self,
-        tx: &Transaction<'_>,
+        tx: &mut SqliteConnection,
         signed: &SignedEnvelope,
         local_recipient: &Address,
         delivery_role: &str,
@@ -657,14 +668,17 @@ impl FederationEngine {
         let recip_canonical = local_recipient.as_canonical();
 
         // 1. Check deduplication by (site_id, origin_site, message_id, local_recipient).
-        if let Some(existing) = tx
-            .query_opt(
-                "SELECT seq, receipt_id, content_hash, delivery_role, bound_child_address, received_at
-                 FROM fed_mailbox_deliveries
-                 WHERE site_id = $1 AND origin_site = $2 AND message_id = $3 AND local_recipient = $4",
-                &[&self.site_id(), &env.origin_site, &env.message_id, &recip_canonical],
-            )
-            .await?
+        if let Some(existing) = sqlx::query(
+            "SELECT seq, receipt_id, content_hash, delivery_role, bound_child_address, received_at
+             FROM fed_mailbox_deliveries
+             WHERE site_id = $1 AND origin_site = $2 AND message_id = $3 AND local_recipient = $4",
+        )
+        .bind(self.site_id())
+        .bind(&env.origin_site)
+        .bind(&env.message_id)
+        .bind(&recip_canonical)
+        .fetch_optional(&mut *tx)
+        .await?
         {
             let existing_hash: String = existing.get(2);
             if existing_hash != signed.content_hash {
@@ -672,13 +686,13 @@ impl FederationEngine {
                     "Message ID already delivered with different content",
                 ));
             }
-            let receipt_id: Uuid = existing.get(1);
+            let receipt_id = parse_uuid(existing.get::<&str, _>(1))?;
             let existing_role: String = existing.get(3);
             let bound_child: Option<String> = existing.get(4);
-            let received_at: DateTime<Utc> = existing.get(5);
+            let received_at = ms_to_dt(existing.get(5));
             return self
                 .build_receipt_from_existing_tx(
-                    tx,
+                    &mut *tx,
                     receipt_id,
                     &env.origin_site,
                     &env.message_id,
@@ -692,85 +706,82 @@ impl FederationEngine {
         }
 
         // 2. Verify local recipient exists.
-        let recip_row = tx
-            .query_opt(
-                "SELECT kind, hold_inbound FROM fed_correspondents
-                 WHERE site_id = $1 AND address = $2
-                 FOR UPDATE",
-                &[&self.site_id(), &recip_canonical],
-            )
-            .await?
-            .ok_or_else(|| {
-                FedError::NotFound(format!("Unknown local recipient: {recip_canonical}"))
-            })?;
-        let recip_kind = CorrespondentKind::from_str(recip_row.get::<_, &str>(0))?;
-        let hold_inbound: bool = recip_row.get(1);
+        let recip_row = sqlx::query(
+            "SELECT kind, hold_inbound FROM fed_correspondents
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&recip_canonical)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Unknown local recipient: {recip_canonical}")))?;
+        let recip_kind = CorrespondentKind::from_str(recip_row.get::<&str, _>(0))?;
+        let hold_inbound: bool = recip_row.get::<i64, _>(1) != 0;
 
         // 3. Persist envelope and verified attachments on destination.
-        let env_json = serde_json::to_value(env).map_err(anyhow::Error::from)?;
-        if let Some(existing_env) = tx
-            .query_opt(
-                "SELECT content_hash FROM fed_envelopes
-                 WHERE site_id = $1 AND origin_site = $2 AND message_id = $3",
-                &[&self.site_id(), &env.origin_site, &env.message_id],
-            )
-            .await?
+        let env_json_str = to_json(env)?;
+        if let Some(existing_hash) = sqlx::query_scalar::<_, String>(
+            "SELECT content_hash FROM fed_envelopes
+             WHERE site_id = $1 AND origin_site = $2 AND message_id = $3",
+        )
+        .bind(self.site_id())
+        .bind(&env.origin_site)
+        .bind(&env.message_id)
+        .fetch_optional(&mut *tx)
+        .await?
         {
-            let old_hash: String = existing_env.get(0);
-            if old_hash != signed.content_hash {
+            if existing_hash != signed.content_hash {
                 return Err(FedError::conflict(
                     "Envelope ID already exists with different content",
                 ));
             }
         } else {
-            tx.execute(
+            sqlx::query(
                 "INSERT INTO fed_envelopes
                     (site_id, origin_site, message_id, content_hash, envelope_json, signature_b64,
                      from_address, kind, in_reply_to, issued_at, expires_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-                &[
-                    &self.site_id(),
-                    &env.origin_site,
-                    &env.message_id,
-                    &signed.content_hash,
-                    &env_json,
-                    &signed.signature_b64,
-                    &env.from.as_canonical(),
-                    &env.kind.as_str(),
-                    &env.in_reply_to,
-                    &env.issued_at,
-                    &env.expires_at,
-                ],
             )
+            .bind(self.site_id())
+            .bind(&env.origin_site)
+            .bind(&env.message_id)
+            .bind(&signed.content_hash)
+            .bind(&env_json_str)
+            .bind(&signed.signature_b64)
+            .bind(env.from.as_canonical())
+            .bind(env.kind.as_str())
+            .bind(&env.in_reply_to)
+            .bind(dt_to_ms(env.issued_at))
+            .bind(env.expires_at.map(dt_to_ms))
+            .execute(&mut *tx)
             .await?;
         }
-        store_attachments_tx(tx, self.site_id(), verified_atts).await?;
+        store_attachments_tx(&mut *tx, self.site_id(), verified_atts).await?;
 
         // 4. Record mailbox delivery (receipt). Misakas NEVER marks mail read.
         let receipt_id = Uuid::new_v4();
-        let delivery_row = tx
-            .query_one(
-                "INSERT INTO fed_mailbox_deliveries
-                    (receipt_id, site_id, origin_site, message_id, local_recipient,
-                     delivery_role, content_hash, from_address, kind, in_reply_to)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                 RETURNING seq, received_at",
-                &[
-                    &receipt_id,
-                    &self.site_id(),
-                    &env.origin_site,
-                    &env.message_id,
-                    &recip_canonical,
-                    &delivery_role,
-                    &signed.content_hash,
-                    &env.from.as_canonical(),
-                    &env.kind.as_str(),
-                    &env.in_reply_to,
-                ],
-            )
-            .await?;
+        let receipt_id_str = receipt_id.to_string();
+        let delivery_row = sqlx::query(
+            "INSERT INTO fed_mailbox_deliveries
+                (receipt_id, site_id, origin_site, message_id, local_recipient,
+                 delivery_role, content_hash, from_address, kind, in_reply_to)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             RETURNING seq, received_at",
+        )
+        .bind(&receipt_id_str)
+        .bind(self.site_id())
+        .bind(&env.origin_site)
+        .bind(&env.message_id)
+        .bind(&recip_canonical)
+        .bind(delivery_role)
+        .bind(&signed.content_hash)
+        .bind(env.from.as_canonical())
+        .bind(env.kind.as_str())
+        .bind(&env.in_reply_to)
+        .fetch_one(&mut *tx)
+        .await?;
         let delivery_seq: i64 = delivery_row.get(0);
-        let received_at: DateTime<Utc> = delivery_row.get(1);
+        let received_at = ms_to_dt(delivery_row.get(1));
 
         // 5. Handle direct JobRequest admission (Cc receipts NEVER enter admission!).
         if delivery_role == "to" && env.kind == MessageKind::JobRequest {
@@ -780,8 +791,9 @@ impl FederationEngine {
                 )));
             }
             let request_id = Uuid::new_v4();
-            let payload_json = serde_json::to_value(&env.payload).map_err(anyhow::Error::from)?;
-            let atts_json = serde_json::to_value(&env.attachments).map_err(anyhow::Error::from)?;
+            let req_id_str = request_id.to_string();
+            let payload_json_str = to_json(&env.payload)?;
+            let atts_json_str = to_json(&env.attachments)?;
             let eff_att_hash = attachments_hash(&env.attachments)?;
             let recip_hash = recipients_hash(&env.to, &env.cc)?;
             let conv_addr: Option<String> = if recip_kind == CorrespondentKind::Conversation {
@@ -791,90 +803,92 @@ impl FederationEngine {
             };
             let req_status = if hold_inbound { "held" } else { "waiting" };
 
-            tx.execute(
+            sqlx::query(
                 "INSERT INTO fed_pending_requests
                     (id, site_id, delivery_seq, origin_site, message_id, target_address,
                      conversation_address, current_revision, effective_payload, effective_attachments,
                      effective_content_hash, effective_attachments_hash, recipients_hash,
                      status, expires_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11, $12, $13, $14)",
-                &[
-                    &request_id,
-                    &self.site_id(),
-                    &delivery_seq,
-                    &env.origin_site,
-                    &env.message_id,
-                    &recip_canonical,
-                    &conv_addr,
-                    &payload_json,
-                    &atts_json,
-                    &signed.content_hash,
-                    &eff_att_hash,
-                    &recip_hash,
-                    &req_status,
-                    &env.expires_at,
-                ],
             )
+            .bind(&req_id_str)
+            .bind(self.site_id())
+            .bind(delivery_seq)
+            .bind(&env.origin_site)
+            .bind(&env.message_id)
+            .bind(&recip_canonical)
+            .bind(&conv_addr)
+            .bind(&payload_json_str)
+            .bind(&atts_json_str)
+            .bind(&signed.content_hash)
+            .bind(&eff_att_hash)
+            .bind(&recip_hash)
+            .bind(req_status)
+            .bind(env.expires_at.map(dt_to_ms))
+            .execute(&mut *tx)
             .await?;
 
             // Record immutable revision 1.
-            let rev_id = Uuid::new_v4();
-            tx.execute(
+            let rev_id = Uuid::new_v4().to_string();
+            sqlx::query(
                 "INSERT INTO fed_request_revisions
                     (id, request_id, revision, payload_json, attachments_json,
                      content_hash, attachments_hash, edited_by)
                  VALUES ($1, $2, 1, $3, $4, $5, $6, $7)",
-                &[
-                    &rev_id,
-                    &request_id,
-                    &payload_json,
-                    &atts_json,
-                    &signed.content_hash,
-                    &eff_att_hash,
-                    &env.from.as_canonical(),
-                ],
             )
+            .bind(&rev_id)
+            .bind(&req_id_str)
+            .bind(&payload_json_str)
+            .bind(&atts_json_str)
+            .bind(&signed.content_hash)
+            .bind(&eff_att_hash)
+            .bind(env.from.as_canonical())
+            .execute(&mut *tx)
             .await?;
 
             let mut hold_id_out = None;
             if hold_inbound {
                 let hold_id = Uuid::new_v4();
-                tx.execute(
+                let hold_id_str = hold_id.to_string();
+                sqlx::query(
                     "INSERT INTO fed_holds
                         (id, site_id, direction, message_id, pending_request_id, target_address,
                          revision, content_hash, recipients_hash, attachments_hash, reason, status)
                      VALUES ($1, $2, 'inbound', $3, $4, $5, 1, $6, $7, $8, $9, 'pending')",
-                    &[
-                        &hold_id,
-                        &self.site_id(),
-                        &env.message_id,
-                        &request_id,
-                        &recip_canonical,
-                        &signed.content_hash,
-                        &recip_hash,
-                        &eff_att_hash,
-                        &"Inbound hold enabled on target resource",
-                    ],
                 )
+                .bind(&hold_id_str)
+                .bind(self.site_id())
+                .bind(&env.message_id)
+                .bind(&req_id_str)
+                .bind(&recip_canonical)
+                .bind(&signed.content_hash)
+                .bind(&recip_hash)
+                .bind(&eff_att_hash)
+                .bind("Inbound hold enabled on target resource")
+                .execute(&mut *tx)
                 .await?;
                 hold_id_out = Some(hold_id);
             } else {
                 // Attempt immediate admission inside the same transaction before acknowledging!
                 // Receipt is returned synchronously to the caller, so no async receipt push needed.
-                self.try_admit_next_tx(tx, &recip_canonical, false).await?;
+                self.try_admit_next_tx(&mut *tx, &recip_canonical, false).await?;
             }
 
             // Re-read post-admission state of this pending request for the receipt.
-            let row = tx
-                .query_one(
-                    "SELECT status, conversation_address, admitted_turn_id
-                     FROM fed_pending_requests WHERE id = $1",
-                    &[&request_id],
-                )
-                .await?;
+            let row = sqlx::query(
+                "SELECT status, conversation_address, admitted_turn_id
+                 FROM fed_pending_requests WHERE id = $1",
+            )
+            .bind(&req_id_str)
+            .fetch_one(&mut *tx)
+            .await?;
             let status: String = row.get(0);
             let conv_out: Option<String> = row.get(1);
-            let turn_id: Option<Uuid> = row.get(2);
+            let turn_id = row
+                .get::<Option<String>, _>(2)
+                .as_deref()
+                .map(parse_uuid)
+                .transpose()?;
             let bound_child = if recip_kind == CorrespondentKind::Service {
                 conv_out.as_deref().map(Address::from_str).transpose()?
             } else {
@@ -898,7 +912,7 @@ impl FederationEngine {
 
         // 6. Handle Result correlation on origin when delivered directly (`to`).
         if env.kind == MessageKind::Result && delivery_role == "to" {
-            self.correlate_result_tx(tx, env).await?;
+            self.correlate_result_tx(&mut *tx, env).await?;
         }
 
         Ok(DeliveryReceipt {
@@ -921,7 +935,7 @@ impl FederationEngine {
     #[allow(clippy::too_many_arguments)]
     async fn build_receipt_from_existing_tx(
         &self,
-        tx: &Transaction<'_>,
+        tx: &mut SqliteConnection,
         receipt_id: Uuid,
         origin_site: &str,
         message_id: &str,
@@ -931,38 +945,42 @@ impl FederationEngine {
         bound_child: Option<String>,
         received_at: DateTime<Utc>,
     ) -> FedResult<DeliveryReceipt> {
-        let req_row = tx
-            .query_opt(
-                "SELECT id, status, conversation_address, admitted_turn_id
-                 FROM fed_pending_requests
-                 WHERE site_id = $1 AND origin_site = $2 AND message_id = $3 AND target_address = $4",
-                &[
-                    &self.site_id(),
-                    &origin_site,
-                    &message_id,
-                    &local_recipient.as_canonical(),
-                ],
-            )
-            .await?;
+        let req_row = sqlx::query(
+            "SELECT id, status, conversation_address, admitted_turn_id
+             FROM fed_pending_requests
+             WHERE site_id = $1 AND origin_site = $2 AND message_id = $3 AND target_address = $4",
+        )
+        .bind(self.site_id())
+        .bind(origin_site)
+        .bind(message_id)
+        .bind(local_recipient.as_canonical())
+        .fetch_optional(&mut *tx)
+        .await?;
 
         if let Some(row) = req_row {
-            let request_id: Uuid = row.get(0);
+            let req_id_str: String = row.get(0);
+            let request_id = parse_uuid(&req_id_str)?;
             let status: String = row.get(1);
             let conv: Option<String> = row.get(2);
-            let admitted_turn_id: Option<Uuid> = row.get(3);
-            let hold_id: Option<Uuid> = tx
-                .query_opt(
-                    "SELECT id FROM fed_holds
-                     WHERE site_id = $1 AND pending_request_id = $2 AND status = 'pending'
-                     ORDER BY created_at DESC LIMIT 1",
-                    &[&self.site_id(), &request_id],
-                )
-                .await?
-                .map(|r| r.get(0));
+            let admitted_turn_id = row
+                .get::<Option<String>, _>(3)
+                .as_deref()
+                .map(parse_uuid)
+                .transpose()?;
+            let hold_id = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM fed_holds
+                 WHERE site_id = $1 AND pending_request_id = $2 AND status = 'pending'
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&req_id_str)
+            .fetch_optional(&mut *tx)
+            .await?
+            .as_deref()
+            .map(parse_uuid)
+            .transpose()?;
             let child_addr = bound_child
-                .or_else(|| {
-                    conv.filter(|c| c != &local_recipient.as_canonical())
-                })
+                .or_else(|| conv.filter(|c| c != &local_recipient.as_canonical()))
                 .as_deref()
                 .map(Address::from_str)
                 .transpose()?;
@@ -1009,17 +1027,20 @@ impl FederationEngine {
     /// 3. Turn completion
     /// 4. Server restart recovery
     ///
-    /// Under the destination's database lock, selects the oldest eligible waiting request,
+    /// Under the destination's immediate write transaction, selects the oldest eligible waiting request,
     /// rechecks holds, expiry, and effective revision, snapshots unincluded mailbox
     /// correspondence (excluding the admitted request itself), and commits the pinned input
     /// and queued turn atomically — ONLY if the conversation has no active turn.
     pub async fn try_admit_next(&self, target_address: &str) -> FedResult<Option<Uuid>> {
-        let mut client = self.db.connect().await?;
-        let tx = client.transaction().await?;
-        let (admitted, pushed_receipt) = self.try_admit_next_tx(&tx, target_address, true).await?;
+        let mut tx = self.db.begin_write().await?;
+        let (admitted, pushed_receipt) =
+            self.try_admit_next_tx(&mut *tx, target_address, true).await?;
         tx.commit().await?;
         if pushed_receipt {
             self.notify_outbox();
+        }
+        if admitted.is_some() {
+            self.notify_turn_queued();
         }
         Ok(admitted)
     }
@@ -1030,96 +1051,103 @@ impl FederationEngine {
     /// updated receipt in `fed_outbox` so the origin learns `bound_child_address` & `admitted_turn_id`.
     pub(crate) async fn try_admit_next_tx(
         &self,
-        tx: &Transaction<'_>,
+        tx: &mut SqliteConnection,
         target_address: &str,
         push_deferred_receipt: bool,
     ) -> FedResult<(Option<Uuid>, bool)> {
-        let Some(target_row) = tx
-            .query_opt(
-                "SELECT kind, next_child_seq, mailbox_cursor, description
-                 FROM fed_correspondents
-                 WHERE site_id = $1 AND address = $2
-                 FOR UPDATE",
-                &[&self.site_id(), &target_address],
-            )
-            .await?
+        let Some(target_row) = sqlx::query(
+            "SELECT kind, next_child_seq, mailbox_cursor, description
+             FROM fed_correspondents
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(target_address)
+        .fetch_optional(&mut *tx)
+        .await?
         else {
             return Ok((None, false));
         };
-        let target_kind = CorrespondentKind::from_str(target_row.get::<_, &str>(0))?;
+        let target_kind = CorrespondentKind::from_str(target_row.get::<&str, _>(0))?;
         let next_child_seq: i64 = target_row.get(1);
         let conv_cursor: i64 = target_row.get(2);
 
         // Expire any waiting requests whose expiry timestamp has passed.
-        tx.execute(
+        sqlx::query(
             "UPDATE fed_pending_requests
-             SET status = 'expired', updated_at = now()
+             SET status = 'expired',
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE site_id = $1 AND target_address = $2 AND status = 'waiting'
-               AND expires_at IS NOT NULL AND expires_at <= now()",
-            &[&self.site_id(), &target_address],
+               AND expires_at IS NOT NULL
+               AND expires_at <= CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)",
         )
+        .bind(self.site_id())
+        .bind(target_address)
+        .execute(&mut *tx)
         .await?;
 
         if target_kind == CorrespondentKind::Conversation {
             // Check whether the conversation already has an active turn.
-            let active_exists: bool = tx
-                .query_one(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM fed_turns
-                        WHERE site_id = $1 AND conversation_address = $2
-                          AND status IN ('queued', 'claimed', 'running', 'reconciling')
-                    )",
-                    &[&self.site_id(), &target_address],
-                )
-                .await?
-                .get(0);
+            let active_exists: bool = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS (
+                    SELECT 1 FROM fed_turns
+                    WHERE site_id = $1 AND conversation_address = $2
+                      AND status IN ('queued', 'claimed', 'running', 'reconciling')
+                )",
+            )
+            .bind(self.site_id())
+            .bind(target_address)
+            .fetch_one(&mut *tx)
+            .await?
+                != 0;
             if active_exists {
                 return Ok((None, false));
             }
         }
 
         // Select the oldest eligible waiting request with no pending inbound hold.
-        let Some(req_row) = tx
-            .query_opt(
-                "SELECT pr.id, pr.delivery_seq, pr.origin_site, pr.message_id,
-                        pr.current_revision, pr.effective_payload, pr.effective_attachments,
-                        pr.effective_content_hash, md.from_address,
-                        md.receipt_id, md.delivery_role, md.content_hash, md.received_at
-                 FROM fed_pending_requests pr
-                 JOIN fed_mailbox_deliveries md ON md.seq = pr.delivery_seq
-                 WHERE pr.site_id = $1
-                   AND pr.target_address = $2
-                   AND pr.status = 'waiting'
-                   AND (pr.expires_at IS NULL OR pr.expires_at > now())
-                   AND NOT EXISTS (
-                       SELECT 1 FROM fed_holds h
-                       WHERE h.site_id = pr.site_id
-                         AND h.pending_request_id = pr.id
-                         AND h.status = 'pending'
-                   )
-                 ORDER BY pr.created_at ASC, pr.delivery_seq ASC
-                 LIMIT 1
-                 FOR UPDATE OF pr",
-                &[&self.site_id(), &target_address],
-            )
-            .await?
+        let Some(req_row) = sqlx::query(
+            "SELECT pr.id, pr.delivery_seq, pr.origin_site, pr.message_id,
+                    pr.current_revision, pr.effective_payload, pr.effective_attachments,
+                    pr.effective_content_hash, md.from_address,
+                    md.receipt_id, md.delivery_role, md.content_hash, md.received_at
+             FROM fed_pending_requests pr
+             JOIN fed_mailbox_deliveries md ON md.seq = pr.delivery_seq
+             WHERE pr.site_id = $1
+               AND pr.target_address = $2
+               AND pr.status = 'waiting'
+               AND (pr.expires_at IS NULL OR pr.expires_at > CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER))
+               AND NOT EXISTS (
+                   SELECT 1 FROM fed_holds h
+                   WHERE h.site_id = pr.site_id
+                     AND h.pending_request_id = pr.id
+                     AND h.status = 'pending'
+               )
+             ORDER BY pr.created_at ASC, pr.delivery_seq ASC
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(target_address)
+        .fetch_optional(&mut *tx)
+        .await?
         else {
             return Ok((None, false));
         };
 
-        let request_id: Uuid = req_row.get(0);
+        let req_id_str: String = req_row.get(0);
+        let request_id = parse_uuid(&req_id_str)?;
         let delivery_seq: i64 = req_row.get(1);
         let origin_site: String = req_row.get(2);
         let origin_message_id: String = req_row.get(3);
         let current_revision: i32 = req_row.get(4);
-        let effective_payload: Value = req_row.get(5);
-        let effective_attachments: Value = req_row.get(6);
+        let effective_payload = parse_json(req_row.get::<&str, _>(5))?;
+        let effective_attachments_str: String = req_row.get(6);
+        let effective_attachments = parse_json(&effective_attachments_str)?;
         let effective_content_hash: String = req_row.get(7);
         let from_address: String = req_row.get(8);
-        let md_receipt_id: Uuid = req_row.get(9);
+        let md_receipt_id = parse_uuid(req_row.get::<&str, _>(9))?;
         let md_delivery_role: String = req_row.get(10);
         let md_content_hash: String = req_row.get(11);
-        let md_received_at: DateTime<Utc> = req_row.get(12);
+        let md_received_at = ms_to_dt(req_row.get(12));
 
         // Determine the conversation that will execute this turn.
         // For a service address (`review@B`), first admission atomically creates and binds a child
@@ -1130,35 +1158,39 @@ impl FederationEngine {
             let child_addr =
                 Address::new(format!("{}-{}", service_addr.local, new_seq), service_addr.site)?;
             let child_canonical = child_addr.as_canonical();
-            let child_id = Uuid::new_v4();
+            let child_id = Uuid::new_v4().to_string();
 
-            tx.execute(
-                "UPDATE fed_correspondents SET next_child_seq = $3, updated_at = now()
+            sqlx::query(
+                "UPDATE fed_correspondents
+                 SET next_child_seq = $3,
+                     updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
                  WHERE site_id = $1 AND address = $2",
-                &[&self.site_id(), &target_address, &new_seq],
             )
+            .bind(self.site_id())
+            .bind(target_address)
+            .bind(new_seq)
+            .execute(&mut *tx)
             .await?;
 
-            tx.execute(
+            sqlx::query(
                 "INSERT INTO fed_correspondents
                     (id, site_id, address, kind, description, parent_service_address, published)
-                 VALUES ($1, $2, $3, 'conversation', $4, $5, false)",
-                &[
-                    &child_id,
-                    &self.site_id(),
-                    &child_canonical,
-                    &format!("Child conversation for {target_address}"),
-                    &target_address,
-                ],
+                 VALUES ($1, $2, $3, 'conversation', $4, $5, 0)",
             )
+            .bind(&child_id)
+            .bind(self.site_id())
+            .bind(&child_canonical)
+            .bind(format!("Child conversation for {target_address}"))
+            .bind(target_address)
+            .execute(&mut *tx)
             .await?;
 
             // Bind receipt and pending request to the child conversation atomically.
-            tx.execute(
-                "UPDATE fed_mailbox_deliveries SET bound_child_address = $2 WHERE seq = $1",
-                &[&delivery_seq, &child_canonical],
-            )
-            .await?;
+            sqlx::query("UPDATE fed_mailbox_deliveries SET bound_child_address = $2 WHERE seq = $1")
+                .bind(delivery_seq)
+                .bind(&child_canonical)
+                .execute(&mut *tx)
+                .await?;
 
             (child_canonical, 0i64)
         } else {
@@ -1167,43 +1199,41 @@ impl FederationEngine {
 
         // Collect new unincluded mailbox correspondence after the conversation's cursor,
         // STRICTLY EXCLUDING `delivery_seq` (do not include the admitted request twice!).
-        let corr_rows = tx
-            .query(
-                "SELECT md.seq, md.receipt_id, md.origin_site, md.message_id, md.from_address,
-                        md.delivery_role, md.kind, md.in_reply_to, e.envelope_json, md.received_at
-                 FROM fed_mailbox_deliveries md
-                 JOIN fed_envelopes e
-                   ON e.site_id = md.site_id
-                  AND e.origin_site = md.origin_site
-                  AND e.message_id = md.message_id
-                 WHERE md.site_id = $1
-                   AND md.local_recipient = $2
-                   AND md.seq > $3
-                   AND md.seq <> $4
-                 ORDER BY md.seq ASC",
-                &[
-                    &self.site_id(),
-                    &conversation_address,
-                    &mailbox_cursor,
-                    &delivery_seq,
-                ],
-            )
-            .await?;
+        let corr_rows = sqlx::query(
+            "SELECT md.seq, md.receipt_id, md.origin_site, md.message_id, md.from_address,
+                    md.delivery_role, md.kind, md.in_reply_to, e.envelope_json, md.received_at
+             FROM fed_mailbox_deliveries md
+             JOIN fed_envelopes e
+               ON e.site_id = md.site_id
+              AND e.origin_site = md.origin_site
+              AND e.message_id = md.message_id
+             WHERE md.site_id = $1
+               AND md.local_recipient = $2
+               AND md.seq > $3
+               AND md.seq <> $4
+             ORDER BY md.seq ASC",
+        )
+        .bind(self.site_id())
+        .bind(&conversation_address)
+        .bind(mailbox_cursor)
+        .bind(delivery_seq)
+        .fetch_all(&mut *tx)
+        .await?;
 
         let mut included_seqs = Vec::with_capacity(corr_rows.len());
         let mut correspondence = Vec::with_capacity(corr_rows.len());
         let mut cursor_after = mailbox_cursor;
         for row in corr_rows {
             let seq: i64 = row.get(0);
-            let receipt_id: Uuid = row.get(1);
+            let receipt_id = parse_uuid(row.get::<&str, _>(1))?;
             let c_origin: String = row.get(2);
             let c_msg_id: String = row.get(3);
             let c_from: String = row.get(4);
             let c_role: String = row.get(5);
             let c_kind: String = row.get(6);
             let c_in_reply_to: Option<String> = row.get(7);
-            let c_env: Value = row.get(8);
-            let c_received: DateTime<Utc> = row.get(9);
+            let c_env = parse_json(row.get::<&str, _>(8))?;
+            let c_received = ms_to_dt(row.get(9));
             included_seqs.push(seq);
             if seq > cursor_after {
                 cursor_after = seq;
@@ -1240,15 +1270,15 @@ impl FederationEngine {
                     .strip_prefix("/compact")
                     .is_some_and(|rest| rest.starts_with(char::is_whitespace)));
         let (turn_kind, compact_through_seq, compact_instructions) = if is_compact_cmd {
-            let max_seq: i64 = tx
-                .query_one(
-                    "SELECT COALESCE(MAX(seq), 0)
-                     FROM fed_canonical_history
-                     WHERE site_id = $1 AND conversation_address = $2",
-                    &[&self.site_id(), &conversation_address],
-                )
-                .await?
-                .get(0);
+            let max_seq: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0)
+                 FROM fed_canonical_history
+                 WHERE site_id = $1 AND conversation_address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&conversation_address)
+            .fetch_one(&mut *tx)
+            .await?;
             let instr = trimmed_prompt
                 .strip_prefix("/compact")
                 .map(str::trim)
@@ -1260,6 +1290,7 @@ impl FederationEngine {
         };
 
         let turn_id = Uuid::new_v4();
+        let turn_id_str = turn_id.to_string();
         let mut input_snapshot = json!({
             "request_id": request_id,
             "origin_site": origin_site,
@@ -1282,60 +1313,69 @@ impl FederationEngine {
             input_snapshot["instructions"] = json!(compact_instructions);
         }
 
+        let input_snapshot_str = to_json(&input_snapshot)?;
+        let included_seqs_str = to_json(&included_seqs)?;
+
         // Commit turn, pending request update, cursor advance, and canonical user message atomically!
-        tx.execute(
+        sqlx::query(
             "INSERT INTO fed_turns
                 (id, site_id, conversation_address, request_id, origin_site, origin_message_id,
                  input_snapshot, included_delivery_seqs, mailbox_cursor_after, turn_kind, status)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'queued')",
-            &[
-                &turn_id,
-                &self.site_id(),
-                &conversation_address,
-                &request_id,
-                &origin_site,
-                &origin_message_id,
-                &input_snapshot,
-                &included_seqs,
-                &cursor_after,
-                &turn_kind,
-            ],
         )
+        .bind(&turn_id_str)
+        .bind(self.site_id())
+        .bind(&conversation_address)
+        .bind(&req_id_str)
+        .bind(&origin_site)
+        .bind(&origin_message_id)
+        .bind(&input_snapshot_str)
+        .bind(&included_seqs_str)
+        .bind(cursor_after)
+        .bind(turn_kind)
+        .execute(&mut *tx)
         .await?;
 
-        tx.execute(
+        sqlx::query(
             "UPDATE fed_pending_requests
-             SET status = 'admitted', conversation_address = $2, admitted_turn_id = $3, updated_at = now()
+             SET status = 'admitted', conversation_address = $2, admitted_turn_id = $3,
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE id = $1",
-            &[&request_id, &conversation_address, &turn_id],
         )
+        .bind(&req_id_str)
+        .bind(&conversation_address)
+        .bind(&turn_id_str)
+        .execute(&mut *tx)
         .await?;
 
-        tx.execute(
+        sqlx::query(
             "UPDATE fed_correspondents
-             SET mailbox_cursor = GREATEST(mailbox_cursor, $3), updated_at = now()
+             SET mailbox_cursor = MAX(mailbox_cursor, $3),
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE site_id = $1 AND address = $2",
-            &[&self.site_id(), &conversation_address, &cursor_after],
         )
+        .bind(self.site_id())
+        .bind(&conversation_address)
+        .bind(cursor_after)
+        .execute(&mut *tx)
         .await?;
 
-        // Record canonical user turn input in PostgreSQL portable history for normal turns only
+        // Record canonical user turn input in SQLite portable history for normal turns only
         // (`/compact` is a control command and must not pollute canonical transcript).
         if !is_compact_cmd {
-            let user_msg_id = Uuid::new_v4();
-            tx.execute(
+            let user_msg_id = Uuid::new_v4().to_string();
+            sqlx::query(
                 "INSERT INTO fed_canonical_history
                     (id, site_id, conversation_address, turn_id, role, content, artifacts)
                  VALUES ($1, $2, $3, $4, 'user', $5, $6)",
-                &[
-                    &user_msg_id,
-                    &self.site_id(),
-                    &conversation_address,
-                    &turn_id,
-                    &prompt_text,
-                    &effective_attachments,
-                ],
             )
+            .bind(&user_msg_id)
+            .bind(self.site_id())
+            .bind(&conversation_address)
+            .bind(&turn_id_str)
+            .bind(&prompt_text)
+            .bind(&effective_attachments_str)
+            .execute(&mut *tx)
             .await?;
         }
 
@@ -1368,22 +1408,20 @@ impl FederationEngine {
                 .identity
                 .sign_receipt(updated_receipt)
                 .map_err(FedError::Internal)?;
-            let payload_json =
-                serde_json::to_value(&signed_receipt).map_err(anyhow::Error::from)?;
-            let outbox_id = Uuid::new_v4();
-            tx.execute(
+            let payload_json = to_json(&signed_receipt)?;
+            let outbox_id = Uuid::new_v4().to_string();
+            sqlx::query(
                 "INSERT INTO fed_outbox
                     (id, site_id, kind, target_site, target_recipient, message_id, payload_json)
                  VALUES ($1, $2, 'receipt', $3, $4, $5, $6)",
-                &[
-                    &outbox_id,
-                    &self.site_id(),
-                    &origin_site,
-                    &target_address,
-                    &origin_message_id,
-                    &payload_json,
-                ],
             )
+            .bind(&outbox_id)
+            .bind(self.site_id())
+            .bind(&origin_site)
+            .bind(target_address)
+            .bind(&origin_message_id)
+            .bind(&payload_json)
+            .execute(&mut *tx)
             .await?;
             pushed_receipt = true;
         }
@@ -1413,7 +1451,10 @@ impl FederationEngine {
             )));
         }
         let peer = self.resolve_peer_site(&signed.signer_site).await.map_err(|_| {
-            FedError::Forbidden(format!("Untrusted or unknown receipt signer: {}", signed.signer_site))
+            FedError::Forbidden(format!(
+                "Untrusted or unknown receipt signer: {}",
+                signed.signer_site
+            ))
         })?;
         if peer.blocked {
             return Err(FedError::Forbidden(format!(
@@ -1424,10 +1465,9 @@ impl FederationEngine {
         verify_signed_receipt(&signed, &peer.public_key_b64)
             .map_err(|e| FedError::Forbidden(format!("Receipt verification failed: {e}")))?;
 
-        let mut client = self.db.connect().await?;
-        let tx = client.transaction().await?;
+        let mut tx = self.db.begin_write().await?;
         Self::apply_receipt_to_origin_delivery_tx(
-            &tx,
+            &mut *tx,
             self.site_id(),
             &signed.receipt.message_id,
             &signed.receipt.local_recipient.as_canonical(),
@@ -1441,7 +1481,7 @@ impl FederationEngine {
     /// Edit a waiting or held pending request, creating a new immutable revision.
     ///
     /// - Never overwrites original signed mail.
-    /// - Serializes against admission via `SELECT ... FOR UPDATE`.
+    /// - Serializes against admission via immediate SQLite write transaction.
     /// - Invalidates any gate release bound to an older revision/content/attachments hash.
     /// - If admission already won, returns 409 Conflict with `admitted_turn_id`.
     pub async fn edit_pending_request(
@@ -1451,10 +1491,15 @@ impl FederationEngine {
         body: EditPendingRequestBody,
     ) -> FedResult<EditPendingResponse> {
         let verified_atts = verify_attachments(&body.attachments, None)?;
-        let mut client = self.db.connect().await?;
-        let tx = client.transaction().await?;
+        let mut tx = self.db.begin_write().await?;
         let resp = self
-            .edit_pending_request_tx(&tx, &actor.address, request_id, &body.payload, &verified_atts)
+            .edit_pending_request_tx(
+                &mut *tx,
+                &actor.address,
+                request_id,
+                &body.payload,
+                &verified_atts,
+            )
             .await?;
         tx.commit().await?;
         Ok(resp)
@@ -1462,28 +1507,33 @@ impl FederationEngine {
 
     pub(crate) async fn edit_pending_request_tx(
         &self,
-        tx: &Transaction<'_>,
+        tx: &mut SqliteConnection,
         editor: &Address,
         request_id: Uuid,
         new_payload: &Payload,
         verified_atts: &[VerifiedAttachment],
     ) -> FedResult<EditPendingResponse> {
-        let row = tx
-            .query_opt(
-                "SELECT pr.status, pr.current_revision, pr.admitted_turn_id, md.from_address,
-                        pr.target_address
-                 FROM fed_pending_requests pr
-                 JOIN fed_mailbox_deliveries md ON md.seq = pr.delivery_seq
-                 WHERE pr.site_id = $1 AND pr.id = $2
-                 FOR UPDATE OF pr",
-                &[&self.site_id(), &request_id],
-            )
-            .await?
-            .ok_or_else(|| FedError::NotFound(format!("Pending request {request_id} not found")))?;
+        let req_id_str = request_id.to_string();
+        let row = sqlx::query(
+            "SELECT pr.status, pr.current_revision, pr.admitted_turn_id, md.from_address,
+                    pr.target_address
+             FROM fed_pending_requests pr
+             JOIN fed_mailbox_deliveries md ON md.seq = pr.delivery_seq
+             WHERE pr.site_id = $1 AND pr.id = $2",
+        )
+        .bind(self.site_id())
+        .bind(&req_id_str)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Pending request {request_id} not found")))?;
 
         let status: String = row.get(0);
         let current_rev: i32 = row.get(1);
-        let admitted_turn_id: Option<Uuid> = row.get(2);
+        let admitted_turn_id = row
+            .get::<Option<String>, _>(2)
+            .as_deref()
+            .map(parse_uuid)
+            .transpose()?;
         let original_sender: String = row.get(3);
 
         if original_sender != editor.as_canonical() {
@@ -1515,11 +1565,11 @@ impl FederationEngine {
             }
         }
 
-        store_attachments_tx(tx, self.site_id(), verified_atts).await?;
+        store_attachments_tx(&mut *tx, self.site_id(), verified_atts).await?;
         let manifests: Vec<AttachmentManifest> =
             verified_atts.iter().map(|a| a.manifest.clone()).collect();
-        let payload_json = serde_json::to_value(new_payload).map_err(anyhow::Error::from)?;
-        let atts_json = serde_json::to_value(&manifests).map_err(anyhow::Error::from)?;
+        let payload_json_str = to_json(new_payload)?;
+        let atts_json_str = to_json(&manifests)?;
         let new_content_hash = canonical_hash(&json!({
             "revision": current_rev + 1,
             "payload": new_payload,
@@ -1528,95 +1578,92 @@ impl FederationEngine {
         let new_atts_hash = attachments_hash(&manifests)?;
         let next_rev = current_rev + 1;
 
-        let rev_id = Uuid::new_v4();
-        tx.execute(
+        let rev_id = Uuid::new_v4().to_string();
+        sqlx::query(
             "INSERT INTO fed_request_revisions
                 (id, request_id, revision, payload_json, attachments_json,
                  content_hash, attachments_hash, edited_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            &[
-                &rev_id,
-                &request_id,
-                &next_rev,
-                &payload_json,
-                &atts_json,
-                &new_content_hash,
-                &new_atts_hash,
-                &editor.as_canonical(),
-            ],
         )
+        .bind(&rev_id)
+        .bind(&req_id_str)
+        .bind(next_rev)
+        .bind(&payload_json_str)
+        .bind(&atts_json_str)
+        .bind(&new_content_hash)
+        .bind(&new_atts_hash)
+        .bind(editor.as_canonical())
+        .execute(&mut *tx)
         .await?;
 
-        tx.execute(
+        sqlx::query(
             "UPDATE fed_pending_requests
              SET current_revision = $2,
                  effective_payload = $3,
                  effective_attachments = $4,
                  effective_content_hash = $5,
                  effective_attachments_hash = $6,
-                 updated_at = now()
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE id = $1",
-            &[
-                &request_id,
-                &next_rev,
-                &payload_json,
-                &atts_json,
-                &new_content_hash,
-                &new_atts_hash,
-            ],
         )
+        .bind(&req_id_str)
+        .bind(next_rev)
+        .bind(&payload_json_str)
+        .bind(&atts_json_str)
+        .bind(&new_content_hash)
+        .bind(&new_atts_hash)
+        .execute(&mut *tx)
         .await?;
 
         // Changing content invalidates any existing release or hold bound to older revision/hashes!
         // If the request is currently held, create a fresh pending hold bound to the new revision/hashes
         // so stale bridge decisions cannot release modified content.
-        let invalidated = tx
-            .execute(
-                "UPDATE fed_holds
-                 SET status = 'invalidated', decided_at = now()
-                 WHERE site_id = $1 AND pending_request_id = $2
-                   AND status IN ('pending', 'released')
-                   AND (revision <> $3 OR content_hash <> $4 OR attachments_hash <> $5)",
-                &[
-                    &self.site_id(),
-                    &request_id,
-                    &next_rev,
-                    &new_content_hash,
-                    &new_atts_hash,
-                ],
-            )
-            .await?;
+        let invalidated = sqlx::query(
+            "UPDATE fed_holds
+             SET status = 'invalidated',
+                 decided_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+             WHERE site_id = $1 AND pending_request_id = $2
+               AND status IN ('pending', 'released')
+               AND (revision <> $3 OR content_hash <> $4 OR attachments_hash <> $5)",
+        )
+        .bind(self.site_id())
+        .bind(&req_id_str)
+        .bind(next_rev)
+        .bind(&new_content_hash)
+        .bind(&new_atts_hash)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
 
         if status == "held" {
-            let pr_row = tx
-                .query_one(
-                    "SELECT message_id, target_address, recipients_hash
-                     FROM fed_pending_requests WHERE id = $1",
-                    &[&request_id],
-                )
-                .await?;
+            let pr_row = sqlx::query(
+                "SELECT message_id, target_address, recipients_hash
+                 FROM fed_pending_requests WHERE id = $1",
+            )
+            .bind(&req_id_str)
+            .fetch_one(&mut *tx)
+            .await?;
             let msg_id: String = pr_row.get(0);
             let target_addr: String = pr_row.get(1);
             let recip_hash: String = pr_row.get(2);
-            let new_hold_id = Uuid::new_v4();
-            tx.execute(
+            let new_hold_id = Uuid::new_v4().to_string();
+            sqlx::query(
                 "INSERT INTO fed_holds
                     (id, site_id, direction, message_id, pending_request_id, target_address,
                      revision, content_hash, recipients_hash, attachments_hash, reason, status)
                  VALUES ($1, $2, 'inbound', $3, $4, $5, $6, $7, $8, $9,
                          'Re-held after revision edit; prior release invalidated', 'pending')",
-                &[
-                    &new_hold_id,
-                    &self.site_id(),
-                    &msg_id,
-                    &request_id,
-                    &target_addr,
-                    &next_rev,
-                    &new_content_hash,
-                    &recip_hash,
-                    &new_atts_hash,
-                ],
             )
+            .bind(&new_hold_id)
+            .bind(self.site_id())
+            .bind(&msg_id)
+            .bind(&req_id_str)
+            .bind(&target_addr)
+            .bind(next_rev)
+            .bind(&new_content_hash)
+            .bind(&recip_hash)
+            .bind(&new_atts_hash)
+            .execute(&mut *tx)
             .await?;
         }
 
@@ -1631,7 +1678,7 @@ impl FederationEngine {
 
     /// Withdraw a waiting or held pending request permanently.
     ///
-    /// - Serializes against admission via `SELECT ... FOR UPDATE`.
+    /// - Serializes against admission via immediate SQLite write transaction.
     /// - If withdrawal wins, retries of the original envelope CANNOT resurrect it.
     /// - If admission already won, returns 409 Conflict with `admitted_turn_id`.
     pub async fn withdraw_pending_request(
@@ -1639,10 +1686,9 @@ impl FederationEngine {
         actor: &Actor,
         request_id: Uuid,
     ) -> FedResult<WithdrawPendingResponse> {
-        let mut client = self.db.connect().await?;
-        let tx = client.transaction().await?;
+        let mut tx = self.db.begin_write().await?;
         let resp = self
-            .withdraw_pending_request_tx(&tx, &actor.address, request_id)
+            .withdraw_pending_request_tx(&mut *tx, &actor.address, request_id)
             .await?;
         tx.commit().await?;
         Ok(resp)
@@ -1650,24 +1696,29 @@ impl FederationEngine {
 
     pub(crate) async fn withdraw_pending_request_tx(
         &self,
-        tx: &Transaction<'_>,
+        tx: &mut SqliteConnection,
         requester: &Address,
         request_id: Uuid,
     ) -> FedResult<WithdrawPendingResponse> {
-        let row = tx
-            .query_opt(
-                "SELECT pr.status, pr.admitted_turn_id, md.from_address
-                 FROM fed_pending_requests pr
-                 JOIN fed_mailbox_deliveries md ON md.seq = pr.delivery_seq
-                 WHERE pr.site_id = $1 AND pr.id = $2
-                 FOR UPDATE OF pr",
-                &[&self.site_id(), &request_id],
-            )
-            .await?
-            .ok_or_else(|| FedError::NotFound(format!("Pending request {request_id} not found")))?;
+        let req_id_str = request_id.to_string();
+        let row = sqlx::query(
+            "SELECT pr.status, pr.admitted_turn_id, md.from_address
+             FROM fed_pending_requests pr
+             JOIN fed_mailbox_deliveries md ON md.seq = pr.delivery_seq
+             WHERE pr.site_id = $1 AND pr.id = $2",
+        )
+        .bind(self.site_id())
+        .bind(&req_id_str)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Pending request {request_id} not found")))?;
 
         let status: String = row.get(0);
-        let admitted_turn_id: Option<Uuid> = row.get(1);
+        let admitted_turn_id = row
+            .get::<Option<String>, _>(1)
+            .as_deref()
+            .map(parse_uuid)
+            .transpose()?;
         let original_sender: String = row.get(2);
 
         if original_sender != requester.as_canonical() {
@@ -1705,18 +1756,26 @@ impl FederationEngine {
             }
         }
 
-        tx.execute(
-            "UPDATE fed_pending_requests SET status = 'withdrawn', updated_at = now() WHERE id = $1",
-            &[&request_id],
+        sqlx::query(
+            "UPDATE fed_pending_requests
+             SET status = 'withdrawn',
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+             WHERE id = $1",
         )
+        .bind(&req_id_str)
+        .execute(&mut *tx)
         .await?;
 
         // Invalidate any pending holds for this withdrawn request.
-        tx.execute(
-            "UPDATE fed_holds SET status = 'invalidated', decided_at = now()
+        sqlx::query(
+            "UPDATE fed_holds
+             SET status = 'invalidated',
+                 decided_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE site_id = $1 AND pending_request_id = $2 AND status = 'pending'",
-            &[&self.site_id(), &request_id],
         )
+        .bind(self.site_id())
+        .bind(&req_id_str)
+        .execute(&mut *tx)
         .await?;
 
         Ok(WithdrawPendingResponse {
@@ -1736,24 +1795,22 @@ impl FederationEngine {
         if actor.address.site != self.site_id() {
             return Err(FedError::Forbidden("Actor not from this site".into()));
         }
-        let client = self.db.connect().await?;
         let outbox_id = Uuid::new_v4();
-        let payload_json = serde_json::to_value(&action).map_err(anyhow::Error::from)?;
-        client
-            .execute(
-                "INSERT INTO fed_outbox
-                    (id, site_id, kind, target_site, target_recipient, message_id, payload_json)
-                 VALUES ($1, $2, 'control', $3, $4, $5, $6)",
-                &[
-                    &outbox_id,
-                    &self.site_id(),
-                    &target_recipient.site,
-                    &target_recipient.as_canonical(),
-                    &message_id,
-                    &payload_json,
-                ],
-            )
-            .await?;
+        let outbox_id_str = outbox_id.to_string();
+        let payload_json = to_json(&action)?;
+        sqlx::query(
+            "INSERT INTO fed_outbox
+                (id, site_id, kind, target_site, target_recipient, message_id, payload_json)
+             VALUES ($1, $2, 'control', $3, $4, $5, $6)",
+        )
+        .bind(&outbox_id_str)
+        .bind(self.site_id())
+        .bind(&target_recipient.site)
+        .bind(target_recipient.as_canonical())
+        .bind(message_id)
+        .bind(&payload_json)
+        .execute(self.db.pool())
+        .await?;
         self.notify_outbox();
         Ok(json!({
             "status": "requested",
@@ -1769,8 +1826,7 @@ impl FederationEngine {
         peer_site: Option<&str>,
         action: PeerControlAction,
     ) -> FedResult<Value> {
-        let mut client = self.db.connect().await?;
-        let tx = client.transaction().await?;
+        let mut tx = self.db.begin_write().await?;
         let result = match action {
             PeerControlAction::Edit {
                 origin_site,
@@ -1788,23 +1844,21 @@ impl FederationEngine {
                 if edited_by.site != origin_site {
                     return Err(FedError::Forbidden("Origin cannot speak for editor".into()));
                 }
-                let req_id: Uuid = tx
-                    .query_opt(
-                        "SELECT id FROM fed_pending_requests
-                         WHERE site_id = $1 AND origin_site = $2 AND message_id = $3 AND target_address = $4",
-                        &[
-                            &self.site_id(),
-                            &origin_site,
-                            &message_id,
-                            &target_address.as_canonical(),
-                        ],
-                    )
-                    .await?
-                    .ok_or_else(|| FedError::NotFound("Pending request not found".into()))?
-                    .get(0);
+                let req_id_str: String = sqlx::query_scalar(
+                    "SELECT id FROM fed_pending_requests
+                     WHERE site_id = $1 AND origin_site = $2 AND message_id = $3 AND target_address = $4",
+                )
+                .bind(self.site_id())
+                .bind(&origin_site)
+                .bind(&message_id)
+                .bind(target_address.as_canonical())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| FedError::NotFound("Pending request not found".into()))?;
+                let req_id = parse_uuid(&req_id_str)?;
                 let verified = verify_attachments(&attachments, None)?;
                 let resp = self
-                    .edit_pending_request_tx(&tx, &edited_by, req_id, &payload, &verified)
+                    .edit_pending_request_tx(&mut *tx, &edited_by, req_id, &payload, &verified)
                     .await?;
                 serde_json::to_value(resp).map_err(anyhow::Error::from)?
             }
@@ -1822,22 +1876,20 @@ impl FederationEngine {
                 if requested_by.site != origin_site {
                     return Err(FedError::Forbidden("Origin cannot speak for requester".into()));
                 }
-                let req_id: Uuid = tx
-                    .query_opt(
-                        "SELECT id FROM fed_pending_requests
-                         WHERE site_id = $1 AND origin_site = $2 AND message_id = $3 AND target_address = $4",
-                        &[
-                            &self.site_id(),
-                            &origin_site,
-                            &message_id,
-                            &target_address.as_canonical(),
-                        ],
-                    )
-                    .await?
-                    .ok_or_else(|| FedError::NotFound("Pending request not found".into()))?
-                    .get(0);
+                let req_id_str: String = sqlx::query_scalar(
+                    "SELECT id FROM fed_pending_requests
+                     WHERE site_id = $1 AND origin_site = $2 AND message_id = $3 AND target_address = $4",
+                )
+                .bind(self.site_id())
+                .bind(&origin_site)
+                .bind(&message_id)
+                .bind(target_address.as_canonical())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| FedError::NotFound("Pending request not found".into()))?;
+                let req_id = parse_uuid(&req_id_str)?;
                 let resp = self
-                    .withdraw_pending_request_tx(&tx, &requested_by, req_id)
+                    .withdraw_pending_request_tx(&mut *tx, &requested_by, req_id)
                     .await?;
                 serde_json::to_value(resp).map_err(anyhow::Error::from)?
             }
@@ -1850,7 +1902,7 @@ impl FederationEngine {
     ///
     /// Section 6: "If the result arrives before the receipt identifying the child, store it and
     /// reconcile the link rather than dropping it or declaring an unverified completion."
-    async fn correlate_result_tx(&self, tx: &Transaction<'_>, env: &Envelope) -> FedResult<()> {
+    async fn correlate_result_tx(&self, tx: &mut SqliteConnection, env: &Envelope) -> FedResult<()> {
         let Some(req_msg_id) = env
             .payload
             .request_message_id
@@ -1865,36 +1917,35 @@ impl FederationEngine {
             .unwrap_or(TurnOutcome::Completed)
             .as_str()
             .to_owned();
-        let payload_json = serde_json::to_value(&env.payload).map_err(anyhow::Error::from)?;
+        let payload_json = to_json(&env.payload)?;
 
         // Record in fed_pending_correlations idempotently first (so it is never dropped).
-        let corr_id = Uuid::new_v4();
-        tx.execute(
+        let corr_id = Uuid::new_v4().to_string();
+        sqlx::query(
             "INSERT INTO fed_pending_correlations
                 (id, site_id, request_message_id, result_origin_site, result_message_id,
                  result_from, outcome, result_payload, reconciled)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
              ON CONFLICT (site_id, result_origin_site, result_message_id) DO NOTHING",
-            &[
-                &corr_id,
-                &self.site_id(),
-                &req_msg_id,
-                &env.origin_site,
-                &env.message_id,
-                &env.from.as_canonical(),
-                &outcome,
-                &payload_json,
-            ],
         )
+        .bind(&corr_id)
+        .bind(self.site_id())
+        .bind(req_msg_id)
+        .bind(&env.origin_site)
+        .bind(&env.message_id)
+        .bind(env.from.as_canonical())
+        .bind(&outcome)
+        .bind(&payload_json)
+        .execute(&mut *tx)
         .await?;
 
-        Self::try_reconcile_correlations_for_request_tx(tx, self.site_id(), req_msg_id).await
+        Self::try_reconcile_correlations_for_request_tx(&mut *tx, self.site_id(), req_msg_id).await
     }
 
     /// Apply a delivery receipt to `fed_origin_deliveries` and reconcile any out-of-order
     /// `Result` messages that arrived before the receipt identified the child conversation!
     pub(crate) async fn apply_receipt_to_origin_delivery_tx(
-        tx: &Transaction<'_>,
+        tx: &mut SqliteConnection,
         site_id: &str,
         message_id: &str,
         recipient_address: &str,
@@ -1914,71 +1965,73 @@ impl FederationEngine {
             .as_ref()
             .map(Address::as_canonical);
         let receipt_id_str = receipt.receipt_id.to_string();
+        let pending_req_str = receipt.pending_request_id.map(|u| u.to_string());
+        let admitted_turn_str = receipt.admitted_turn_id.map(|u| u.to_string());
 
         // Only update status if a verified result has not already finalized this delivery.
-        tx.execute(
+        sqlx::query(
             "UPDATE fed_origin_deliveries
-             SET status = CASE WHEN result_verified THEN status ELSE $4 END,
+             SET status = CASE WHEN result_verified != 0 THEN status ELSE $4 END,
                  remote_receipt_id = $5,
                  bound_child_address = COALESCE($6, bound_child_address),
                  pending_request_id = COALESCE($7, pending_request_id),
                  admitted_turn_id = COALESCE($8, admitted_turn_id),
                  last_error = NULL,
-                 updated_at = now()
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE site_id = $1 AND message_id = $2 AND recipient_address = $3",
-            &[
-                &site_id,
-                &message_id,
-                &recipient_address,
-                &mapped_status,
-                &receipt_id_str,
-                &child_str,
-                &receipt.pending_request_id,
-                &receipt.admitted_turn_id,
-            ],
         )
+        .bind(site_id)
+        .bind(message_id)
+        .bind(recipient_address)
+        .bind(mapped_status)
+        .bind(&receipt_id_str)
+        .bind(&child_str)
+        .bind(&pending_req_str)
+        .bind(&admitted_turn_str)
+        .execute(&mut *tx)
         .await?;
 
         // Reconcile any out-of-order result that arrived before this receipt!
-        Self::try_reconcile_correlations_for_request_tx(tx, site_id, message_id).await
+        Self::try_reconcile_correlations_for_request_tx(&mut *tx, site_id, message_id).await
     }
 
     /// Reconcile stored `fed_pending_correlations` against the origin delivery's expected responder
     /// (`bound_child_address`, or direct conversation `recipient_address` if no child was spawned).
     pub(crate) async fn try_reconcile_correlations_for_request_tx(
-        tx: &Transaction<'_>,
+        tx: &mut SqliteConnection,
         site_id: &str,
         request_message_id: &str,
     ) -> FedResult<()> {
-        let delivery = tx
-            .query_opt(
-                "SELECT id, recipient_address, bound_child_address, remote_receipt_id
-                 FROM fed_origin_deliveries
-                 WHERE site_id = $1 AND message_id = $2 AND role = 'to'
-                 FOR UPDATE",
-                &[&site_id, &request_message_id],
-            )
-            .await?;
+        let delivery = sqlx::query(
+            "SELECT id, recipient_address, bound_child_address, remote_receipt_id
+             FROM fed_origin_deliveries
+             WHERE site_id = $1 AND message_id = $2 AND role = 'to'",
+        )
+        .bind(site_id)
+        .bind(request_message_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(delivery) = delivery else {
             return Ok(());
         };
-        let delivery_id: Uuid = delivery.get(0);
+        let delivery_id: String = delivery.get(0);
         let target_address: String = delivery.get(1);
         let bound_child: Option<String> = delivery.get(2);
         let remote_receipt_id: Option<String> = delivery.get(3);
 
-        let pending_corrs = tx
-            .query(
-                "SELECT id, result_message_id, result_from
-                 FROM fed_pending_correlations
-                 WHERE site_id = $1 AND request_message_id = $2 AND reconciled = false
-                 ORDER BY created_at ASC",
-                &[&site_id, &request_message_id],
-            )
-            .await?;
+        let pending_corrs = sqlx::query(
+            "SELECT id, result_message_id, result_from
+             FROM fed_pending_correlations
+             WHERE site_id = $1 AND request_message_id = $2 AND reconciled = 0
+             ORDER BY created_at ASC",
+        )
+        .bind(site_id)
+        .bind(request_message_id)
+        .fetch_all(&mut *tx)
+        .await?;
 
         for corr in pending_corrs {
-            let corr_id: Uuid = corr.get(0);
+            let corr_id: String = corr.get(0);
             let result_msg_id: String = corr.get(1);
             let result_from: String = corr.get(2);
 
@@ -1990,20 +2043,21 @@ impl FederationEngine {
                 None => result_from == target_address && remote_receipt_id.is_some(),
             };
             if matches_expected {
-                tx.execute(
-                    "UPDATE fed_pending_correlations SET reconciled = true WHERE id = $1",
-                    &[&corr_id],
-                )
-                .await?;
-                tx.execute(
+                sqlx::query("UPDATE fed_pending_correlations SET reconciled = 1 WHERE id = $1")
+                    .bind(&corr_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
                     "UPDATE fed_origin_deliveries
                      SET status = 'finished',
                          result_message_id = $2,
-                         result_verified = true,
-                         updated_at = now()
+                         result_verified = 1,
+                         updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
                      WHERE id = $1",
-                    &[&delivery_id, &result_msg_id],
                 )
+                .bind(&delivery_id)
+                .bind(&result_msg_id)
+                .execute(&mut *tx)
                 .await?;
                 break;
             }
@@ -2013,57 +2067,69 @@ impl FederationEngine {
 
     /// Query sender-facing status of a message submitted on this site (`GET /fed/v1/messages/{id}`).
     pub async fn get_message_status(&self, message_id: &str) -> FedResult<SubmitMessageResponse> {
-        let client = self.db.connect().await?;
-        let env_row = client
-            .query_opt(
-                "SELECT origin_site, from_address, content_hash
-                 FROM fed_envelopes
-                 WHERE site_id = $1 AND origin_site = $1 AND message_id = $2",
-                &[&self.site_id(), &message_id],
-            )
-            .await?
-            .ok_or_else(|| FedError::NotFound(format!("Message {message_id} not found")))?;
+        let env_row = sqlx::query(
+            "SELECT origin_site, from_address, content_hash
+             FROM fed_envelopes
+             WHERE site_id = $1 AND origin_site = $1 AND message_id = $2",
+        )
+        .bind(self.site_id())
+        .bind(message_id)
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Message {message_id} not found")))?;
         let origin_site: String = env_row.get(0);
         let from_str: String = env_row.get(1);
         let content_hash: String = env_row.get(2);
 
-        let rows = client
-            .query(
-                "SELECT d.id, d.recipient_address, d.role, d.status, d.remote_receipt_id,
-                        d.bound_child_address, d.pending_request_id, d.admitted_turn_id,
-                        d.result_message_id, d.result_verified
-                 FROM fed_origin_deliveries d
-                 WHERE d.site_id = $1 AND d.message_id = $2
-                 ORDER BY d.created_at ASC",
-                &[&self.site_id(), &message_id],
-            )
-            .await?;
+        let rows = sqlx::query(
+            "SELECT d.id, d.recipient_address, d.role, d.status, d.remote_receipt_id,
+                    d.bound_child_address, d.pending_request_id, d.admitted_turn_id,
+                    d.result_message_id, d.result_verified
+             FROM fed_origin_deliveries d
+             WHERE d.site_id = $1 AND d.message_id = $2
+             ORDER BY d.created_at ASC",
+        )
+        .bind(self.site_id())
+        .bind(message_id)
+        .fetch_all(self.db.pool())
+        .await?;
 
         let mut deliveries = Vec::with_capacity(rows.len());
         for row in rows {
-            let delivery_id: Uuid = row.get(0);
+            let delivery_id_str: String = row.get(0);
+            let delivery_id = parse_uuid(&delivery_id_str)?;
             let recip_str: String = row.get(1);
             let role: String = row.get(2);
             let mut raw_status: String = row.get(3);
             let remote_receipt_id: Option<String> = row.get(4);
             let bound_child_str: Option<String> = row.get(5);
-            let pending_request_id: Option<Uuid> = row.get(6);
-            let mut admitted_turn_id: Option<Uuid> = row.get(7);
+            let pending_req_str: Option<String> = row.get(6);
+            let pending_request_id = pending_req_str.as_deref().map(parse_uuid).transpose()?;
+            let mut admitted_turn_id = row
+                .get::<Option<String>, _>(7)
+                .as_deref()
+                .map(parse_uuid)
+                .transpose()?;
             let result_message_id: Option<String> = row.get(8);
-            let result_verified: bool = row.get(9);
+            let result_verified = row.get::<i64, _>(9) != 0;
 
             // For local pending requests / turns, enrich live state directly from local tables.
-            if let Some(req_id) = pending_request_id
-                && let Some(pr) = client
-                    .query_opt(
-                        "SELECT status, admitted_turn_id FROM fed_pending_requests
-                         WHERE site_id = $1 AND id = $2",
-                        &[&self.site_id(), &req_id],
-                    )
-                    .await?
+            if let Some(req_id_s) = pending_req_str.as_deref()
+                && let Some(pr) = sqlx::query(
+                    "SELECT status, admitted_turn_id FROM fed_pending_requests
+                     WHERE site_id = $1 AND id = $2",
+                )
+                .bind(self.site_id())
+                .bind(req_id_s)
+                .fetch_optional(self.db.pool())
+                .await?
             {
                 let pr_status: String = pr.get(0);
-                admitted_turn_id = pr.get(1);
+                admitted_turn_id = pr
+                    .get::<Option<String>, _>(1)
+                    .as_deref()
+                    .map(parse_uuid)
+                    .transpose()?;
                 raw_status = match pr_status.as_str() {
                     "held" => "held_for_decision".into(),
                     "waiting" => "delivered_waiting".into(),
@@ -2075,14 +2141,14 @@ impl FederationEngine {
                 };
             }
             if let Some(turn_id) = admitted_turn_id
-                && let Some(turn_row) = client
-                    .query_opt(
-                        "SELECT status FROM fed_turns WHERE site_id = $1 AND id = $2",
-                        &[&self.site_id(), &turn_id],
-                    )
-                    .await?
+                && let Some(turn_status) = sqlx::query_scalar::<_, String>(
+                    "SELECT status FROM fed_turns WHERE site_id = $1 AND id = $2",
+                )
+                .bind(self.site_id())
+                .bind(turn_id.to_string())
+                .fetch_optional(self.db.pool())
+                .await?
             {
-                let turn_status: String = turn_row.get(0);
                 raw_status = match turn_status.as_str() {
                     "queued" | "claimed" => "admitted_waiting_for_worker".into(),
                     "running" | "reconciling" => "running".into(),
@@ -2091,16 +2157,20 @@ impl FederationEngine {
                 };
             }
 
-            let hold_id: Option<Uuid> = client
-                .query_opt(
-                    "SELECT id FROM fed_holds
-                     WHERE site_id = $1 AND status = 'pending'
-                       AND (origin_delivery_id = $2 OR pending_request_id = $3)
-                     ORDER BY created_at DESC LIMIT 1",
-                    &[&self.site_id(), &delivery_id, &pending_request_id],
-                )
-                .await?
-                .map(|r| r.get(0));
+            let hold_id = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM fed_holds
+                 WHERE site_id = $1 AND status = 'pending'
+                   AND (origin_delivery_id = $2 OR pending_request_id = $3)
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(&delivery_id_str)
+            .bind(&pending_req_str)
+            .fetch_optional(self.db.pool())
+            .await?
+            .as_deref()
+            .map(parse_uuid)
+            .transpose()?;
 
             let state = match raw_status.as_str() {
                 "held_for_decision" | "held" => SenderState::HeldForDecision,
@@ -2150,45 +2220,42 @@ impl FederationEngine {
         after_cursor: i64,
         limit: i64,
     ) -> FedResult<Vec<MailboxEntry>> {
-        let client = self.db.connect().await?;
         let limit = limit.clamp(1, 500);
-        let rows = client
-            .query(
-                "SELECT md.seq, md.receipt_id, md.origin_site, md.message_id, md.from_address,
-                        md.delivery_role, md.kind, md.in_reply_to, md.bound_child_address,
-                        e.envelope_json, md.received_at
-                 FROM fed_mailbox_deliveries md
-                 JOIN fed_envelopes e
-                   ON e.site_id = md.site_id
-                  AND e.origin_site = md.origin_site
-                  AND e.message_id = md.message_id
-                 WHERE md.site_id = $1
-                   AND md.local_recipient = $2
-                   AND md.seq > $3
-                 ORDER BY md.seq ASC
-                 LIMIT $4",
-                &[
-                    &self.site_id(),
-                    &local_recipient.as_canonical(),
-                    &after_cursor,
-                    &limit,
-                ],
-            )
-            .await?;
+        let rows = sqlx::query(
+            "SELECT md.seq, md.receipt_id, md.origin_site, md.message_id, md.from_address,
+                    md.delivery_role, md.kind, md.in_reply_to, md.bound_child_address,
+                    e.envelope_json, md.received_at
+             FROM fed_mailbox_deliveries md
+             JOIN fed_envelopes e
+               ON e.site_id = md.site_id
+              AND e.origin_site = md.origin_site
+              AND e.message_id = md.message_id
+             WHERE md.site_id = $1
+               AND md.local_recipient = $2
+               AND md.seq > $3
+             ORDER BY md.seq ASC
+             LIMIT $4",
+        )
+        .bind(self.site_id())
+        .bind(local_recipient.as_canonical())
+        .bind(after_cursor)
+        .bind(limit)
+        .fetch_all(self.db.pool())
+        .await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let env_json: Value = row.get(9);
-            let env: Envelope = serde_json::from_value(env_json).map_err(anyhow::Error::from)?;
+            let env_val = parse_json(row.get::<&str, _>(9))?;
+            let env: Envelope = serde_json::from_value(env_val).map_err(anyhow::Error::from)?;
             let bound_child: Option<String> = row.get(8);
             out.push(MailboxEntry {
                 seq: row.get(0),
-                receipt_id: row.get(1),
+                receipt_id: parse_uuid(row.get::<&str, _>(1))?,
                 origin_site: row.get(2),
                 message_id: row.get(3),
-                from: Address::from_str(row.get::<_, &str>(4))?,
+                from: Address::from_str(row.get::<&str, _>(4))?,
                 delivery_role: row.get(5),
-                kind: MessageKind::from_str(row.get::<_, &str>(6))?,
+                kind: MessageKind::from_str(row.get::<&str, _>(6))?,
                 in_reply_to: row.get(7),
                 bound_child_address: bound_child
                     .as_deref()
@@ -2196,7 +2263,7 @@ impl FederationEngine {
                     .transpose()?,
                 payload: env.payload,
                 attachments: env.attachments,
-                received_at: row.get(10),
+                received_at: ms_to_dt(row.get(10)),
             });
         }
         Ok(out)

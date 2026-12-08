@@ -780,8 +780,8 @@ pkgs.testers.runNixOSTest {
       control.succeed("bao audit enable http uri=http://127.0.0.1:8791/bao/audit hmac_accessor=false")
 
       for vm, units in [
-          (siteA, ["postgresql.service", "misakas.service", "misaka-codex-planner.service"]),
-          (siteB, ["postgresql.service", "misakas.service", "misaka-bao-mcp.service", "misaka-codex-deploy.service"]),
+          (siteA, ["misakas.service", "misaka-codex-planner.service"]),
+          (siteB, ["misakas.service", "misaka-bao-mcp.service", "misaka-codex-deploy.service"]),
       ]:
           vm.succeed(f"systemctl reset-failed {' '.join(units)} || true")
           vm.succeed(f"systemctl restart {' '.join(units)}")

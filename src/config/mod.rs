@@ -68,12 +68,25 @@ impl Settings {
     }
 
     pub fn directory(&self) -> Result<DirectorySettings> {
+        let default_db = self
+            .site
+            .state_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new(".misakas"))
+            .join("directory.db")
+            .to_string_lossy()
+            .into_owned();
         Ok(DirectorySettings {
             listen_addr: self
                 .directory
                 .listen_addr
                 .addr("127.0.0.1:8700", "MISAKAS_DIRECTORY_LISTEN_ADDR")?,
             require_read: self.directory.require_spiffe_read.unwrap_or(true),
+            database_path: self
+                .directory
+                .database_path
+                .trimmed_string()
+                .unwrap_or(default_db),
         })
     }
 
@@ -102,6 +115,7 @@ fn split_list(raw: &str, separator: char) -> impl Iterator<Item = &str> {
 pub struct DirectorySettings {
     pub listen_addr: SocketAddr,
     pub require_read: bool,
+    pub database_path: String,
 }
 
 #[cfg(test)]
@@ -214,7 +228,10 @@ mod tests {
             settings.worker("codex").unwrap().server_url,
             "http://127.0.0.1:8787"
         );
-        assert!(settings.site().is_err());
+        assert_eq!(
+            settings.site().unwrap().database_url,
+            ".misakas/site.db"
+        );
     }
 
     #[test]

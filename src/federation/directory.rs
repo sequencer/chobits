@@ -5,12 +5,14 @@
 //! endpoint dynamically unless explicitly blocked.
 
 use crate::federation::FederationEngine;
+use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, to_json};
 use crate::federation::types::{
     Address, CorrespondentKind, DirectoryResource, FedError, FedResult,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::Row;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,40 +68,38 @@ impl FederationEngine {
                 self.site_id()
             )));
         }
-        let client = self.db.connect().await?;
         let canonical = address.as_canonical();
-        let id = uuid::Uuid::new_v4();
+        let id = uuid::Uuid::new_v4().to_string();
         let caps = if capabilities.is_null() {
             serde_json::json!({})
         } else {
             capabilities
         };
-        let row = client
-            .query_one(
-                "INSERT INTO fed_correspondents
-                    (id, site_id, address, kind, description, capabilities, published, hold_inbound)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 ON CONFLICT (site_id, address) DO UPDATE SET
-                    kind = EXCLUDED.kind,
-                    description = EXCLUDED.description,
-                    capabilities = EXCLUDED.capabilities,
-                    published = EXCLUDED.published,
-                    hold_inbound = EXCLUDED.hold_inbound,
-                    updated_at = now()
-                 RETURNING updated_at",
-                &[
-                    &id,
-                    &self.site_id(),
-                    &canonical,
-                    &kind.as_str(),
-                    &description,
-                    &caps,
-                    &published,
-                    &hold_inbound,
-                ],
-            )
-            .await?;
-        let refreshed_at: DateTime<Utc> = row.get(0);
+        let caps_str = to_json(&caps)?;
+        let updated_ms: i64 = sqlx::query_scalar(
+            "INSERT INTO fed_correspondents
+                (id, site_id, address, kind, description, capabilities, published, hold_inbound)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (site_id, address) DO UPDATE SET
+                kind = excluded.kind,
+                description = excluded.description,
+                capabilities = excluded.capabilities,
+                published = excluded.published,
+                hold_inbound = excluded.hold_inbound,
+                updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+             RETURNING updated_at",
+        )
+        .bind(&id)
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(kind.as_str())
+        .bind(description)
+        .bind(&caps_str)
+        .bind(published)
+        .bind(hold_inbound)
+        .fetch_one(self.db.pool())
+        .await?;
+        let refreshed_at = ms_to_dt(updated_ms);
         let resource = DirectoryResource {
             address: address.clone(),
             site_id: self.site_id().to_owned(),
@@ -144,42 +144,40 @@ impl FederationEngine {
                 entry.site_id, entry.address
             )));
         }
-        let client = self.db.connect().await?;
         let canonical = entry.address.as_canonical();
         let caps = if entry.capabilities.is_null() {
             serde_json::json!({})
         } else {
             entry.capabilities.clone()
         };
+        let caps_str = to_json(&caps)?;
         let refreshed = entry.refreshed_at.unwrap_or_else(Utc::now);
-        let row = client
-            .query_one(
-                "INSERT INTO fed_directory_resources
-                    (site_id, address, resource_site, kind, description, capabilities,
-                     site_endpoint, site_public_key, refreshed_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT (site_id, address) DO UPDATE SET
-                    resource_site = EXCLUDED.resource_site,
-                    kind = EXCLUDED.kind,
-                    description = EXCLUDED.description,
-                    capabilities = EXCLUDED.capabilities,
-                    site_endpoint = EXCLUDED.site_endpoint,
-                    site_public_key = EXCLUDED.site_public_key,
-                    refreshed_at = EXCLUDED.refreshed_at
-                 RETURNING refreshed_at",
-                &[
-                    &self.site_id(),
-                    &canonical,
-                    &entry.site_id,
-                    &entry.kind.as_str(),
-                    &entry.description,
-                    &caps,
-                    &entry.site_endpoint,
-                    &entry.site_public_key,
-                    &refreshed,
-                ],
-            )
-            .await?;
+        let refreshed_ms: i64 = sqlx::query_scalar(
+            "INSERT INTO fed_directory_resources
+                (site_id, address, resource_site, kind, description, capabilities,
+                 site_endpoint, site_public_key, refreshed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (site_id, address) DO UPDATE SET
+                resource_site = excluded.resource_site,
+                kind = excluded.kind,
+                description = excluded.description,
+                capabilities = excluded.capabilities,
+                site_endpoint = excluded.site_endpoint,
+                site_public_key = excluded.site_public_key,
+                refreshed_at = excluded.refreshed_at
+             RETURNING refreshed_at",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(&entry.site_id)
+        .bind(entry.kind.as_str())
+        .bind(&entry.description)
+        .bind(&caps_str)
+        .bind(&entry.site_endpoint)
+        .bind(&entry.site_public_key)
+        .bind(dt_to_ms(refreshed))
+        .fetch_one(self.db.pool())
+        .await?;
         Ok(DirectoryResource {
             address: entry.address.clone(),
             site_id: entry.site_id.clone(),
@@ -188,7 +186,7 @@ impl FederationEngine {
             capabilities: caps,
             site_endpoint: entry.site_endpoint.clone(),
             site_public_key: entry.site_public_key.clone(),
-            refreshed_at: row.get(0),
+            refreshed_at: ms_to_dt(refreshed_ms),
         })
     }
 
@@ -240,18 +238,17 @@ impl FederationEngine {
         if self.config.shared_directory_url.is_some() {
             let _ = self.sync_shared_directory(None).await;
         }
-        let client = self.db.connect().await?;
         let q = query.unwrap_or("").trim().to_lowercase();
-        let rows = client
-            .query(
-                "SELECT address, resource_site, kind, description, capabilities,
-                        site_endpoint, site_public_key, refreshed_at
-                 FROM fed_directory_resources
-                 WHERE site_id = $1 AND NOT blocked
-                 ORDER BY address ASC",
-                &[&self.site_id()],
-            )
-            .await?;
+        let rows = sqlx::query(
+            "SELECT address, resource_site, kind, description, capabilities,
+                    site_endpoint, site_public_key, refreshed_at
+             FROM fed_directory_resources
+             WHERE site_id = $1 AND blocked = 0
+             ORDER BY address ASC",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
         let words: Vec<&str> = q.split_whitespace().collect();
         let mut results = Vec::new();
         for row in rows {
@@ -259,10 +256,10 @@ impl FederationEngine {
             let resource_site: String = row.get(1);
             let kind_str: String = row.get(2);
             let description: String = row.get(3);
-            let capabilities: Value = row.get(4);
+            let capabilities = parse_json(row.get::<&str, _>(4))?;
             let site_endpoint: String = row.get(5);
             let site_public_key: String = row.get(6);
-            let refreshed_at: DateTime<Utc> = row.get(7);
+            let refreshed_at = ms_to_dt(row.get(7));
 
             if !words.is_empty() {
                 let haystack = format!(
@@ -292,14 +289,15 @@ impl FederationEngine {
 
     /// Block or unblock a site or address in the local directory.
     pub async fn set_resource_blocked(&self, address: &Address, blocked: bool) -> FedResult<()> {
-        let client = self.db.connect().await?;
-        client
-            .execute(
-                "UPDATE fed_directory_resources SET blocked = $3
-                 WHERE site_id = $1 AND address = $2",
-                &[&self.site_id(), &address.as_canonical(), &blocked],
-            )
-            .await?;
+        sqlx::query(
+            "UPDATE fed_directory_resources SET blocked = $3
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(address.as_canonical())
+        .bind(blocked)
+        .execute(self.db.pool())
+        .await?;
         Ok(())
     }
 
@@ -329,23 +327,23 @@ impl FederationEngine {
     }
 
     async fn lookup_peer_site_cached(&self, target_site: &str) -> FedResult<Option<PeerSiteInfo>> {
-        let client = self.db.connect().await?;
-        let row = client
-            .query_opt(
-                "SELECT site_endpoint, site_public_key, bool_and(blocked)
-                 FROM fed_directory_resources
-                 WHERE site_id = $1 AND resource_site = $2
-                 GROUP BY site_endpoint, site_public_key
-                 ORDER BY max(refreshed_at) DESC
-                 LIMIT 1",
-                &[&self.site_id(), &target_site],
-            )
-            .await?;
+        let row = sqlx::query(
+            "SELECT site_endpoint, site_public_key, MIN(blocked) != 0
+             FROM fed_directory_resources
+             WHERE site_id = $1 AND resource_site = $2
+             GROUP BY site_endpoint, site_public_key
+             ORDER BY MAX(refreshed_at) DESC
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(target_site)
+        .fetch_optional(self.db.pool())
+        .await?;
         Ok(row.map(|r| PeerSiteInfo {
             site_id: target_site.to_owned(),
             endpoint: r.get(0),
             public_key_b64: r.get(1),
-            blocked: r.get(2),
+            blocked: r.get::<i64, _>(2) != 0,
         }))
     }
 }

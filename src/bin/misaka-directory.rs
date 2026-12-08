@@ -21,13 +21,16 @@ async fn main() -> Result<()> {
     if let Some(svid) = transport.svid {
         let trust_domains = transport.domains;
         let require_read = directory.require_read;
-        let app = SharedDirectoryService::new()
+        let app = SharedDirectoryService::open(&directory.database_path)
+            .await?
             .with_spiffe_auth(trust_domains.clone(), require_read)
             .router();
         tracing::info!(address = %local, protocol = "https", spiffe_id = %svid.current_spiffe_id(), "Directory listening");
         serve_axum_with_spiffe_mtls(listener, app, svid, trust_domains, require_read).await?;
     } else {
-        let app = SharedDirectoryService::new().router();
+        let app = SharedDirectoryService::open(&directory.database_path)
+            .await?
+            .router();
         tracing::info!(address = %local, protocol = "http", "Directory listening");
         axum::serve(listener, app).await?;
     }

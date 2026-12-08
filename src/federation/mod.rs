@@ -1,6 +1,6 @@
 //! Misakas Federation Agent Framework (`docs/harness-design.md`).
 //!
-//! One message model, one execution queue per site, PostgreSQL-backed durable state,
+//! One message model, one execution queue per site, SQLite-backed durable state,
 //! signed JSON envelopes over HTTP/HTTPS, human stop-control gates, fenced worker leases,
 //! and portable canonical history for cross-harness handoff (`misaka-codex` <-> `misaka-meka`).
 
@@ -15,13 +15,15 @@ pub mod types;
 pub mod worker_api;
 
 use crate::config::SiteSettings;
+use crate::federation::db::{dt_to_ms, ms_to_dt, open_sqlite_pool, parse_json, to_json};
 use crate::spiffe::SpiffeTransport;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use crypto::SiteIdentity;
 use db::FedDb;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -30,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast};
 use typed_builder::TypedBuilder;
-use types::{Actor, Address, CorrespondentKind, FedError, FedResult};
+use types::{Actor, Address, CorrespondentKind, DirectoryResource, FedError, FedResult};
 use uuid::Uuid;
 
 /// Configuration for a Misakas federation site server.
@@ -41,7 +43,7 @@ pub struct SiteConfig {
     /// Reachable base HTTP(S) URL peers use to reach this site (e.g. `http://127.0.0.1:8787`).
     #[builder(setter(into))]
     pub endpoint: String,
-    /// PostgreSQL connection string owned exclusively by this site server.
+    /// SQLite database path or connection string owned exclusively by this site server.
     #[builder(setter(into))]
     pub database_url: String,
     /// Optional shared directory / fleet manifest URL for dynamic resource discovery.
@@ -85,7 +87,7 @@ pub struct SiteConfig {
     pub directory_spiffe_path: String,
 }
 
-/// Live event broadcast on a conversation's SSE channel (ephemeral; durable state lives in PG).
+/// Live event broadcast on a conversation's SSE channel (ephemeral; durable state lives in SQLite).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveEvent {
     pub seq: i64,
@@ -129,8 +131,8 @@ impl SiteConfig {
     }
 }
 
-/// Site-scoped federation engine: owns this site's PostgreSQL access, ML-DSA-44 identity,
-/// durable outbox notifications, and ephemeral live event channels.
+/// Site-scoped federation engine: owns this site's SQLite access, ML-DSA-44 identity,
+/// durable outbox notifications, long-poll turn wakeups, and ephemeral live event channels.
 #[derive(Clone)]
 pub struct FederationEngine {
     pub config: Arc<SiteConfig>,
@@ -139,11 +141,12 @@ pub struct FederationEngine {
     pub http_client: reqwest::Client,
     peer_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     outbox_notify: Arc<Notify>,
+    turn_notify: Arc<Notify>,
     live_channels: Arc<Mutex<HashMap<String, broadcast::Sender<LiveEvent>>>>,
 }
 
 impl FederationEngine {
-    /// Open the site's PostgreSQL schema, initialize ML-DSA-44 identity, record site metadata,
+    /// Open the site's SQLite schema, initialize ML-DSA-44 identity, record site metadata,
     /// and run startup recovery (sweeping expired leases and admitting waiting requests).
     pub async fn open(mut config: SiteConfig) -> Result<Self> {
         if config.require_spiffe_peers || config.require_spiffe_workers {
@@ -179,26 +182,24 @@ impl FederationEngine {
             http_client,
             peer_clients: Arc::new(Mutex::new(HashMap::new())),
             outbox_notify: Arc::new(Notify::new()),
+            turn_notify: Arc::new(Notify::new()),
             live_channels: Arc::new(Mutex::new(HashMap::new())),
         };
 
         // Persist site config row.
-        let client = engine.db.connect().await?;
-        client
-            .execute(
-                "INSERT INTO fed_site_config (site_id, public_key_b64, endpoint)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (site_id) DO UPDATE SET
-                    public_key_b64 = EXCLUDED.public_key_b64,
-                    endpoint = EXCLUDED.endpoint,
-                    updated_at = now()",
-                &[
-                    &engine.site_id(),
-                    &engine.identity.public_key_b64(),
-                    &engine.config.endpoint,
-                ],
-            )
-            .await?;
+        sqlx::query(
+            "INSERT INTO fed_site_config (site_id, public_key_b64, endpoint)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (site_id) DO UPDATE SET
+                public_key_b64 = excluded.public_key_b64,
+                endpoint = excluded.endpoint,
+                updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)",
+        )
+        .bind(engine.site_id())
+        .bind(engine.identity.public_key_b64())
+        .bind(&engine.config.endpoint)
+        .execute(engine.db.pool())
+        .await?;
 
         // Run startup recovery: sweep expired leases & admit waiting requests.
         // Never touches legacy `misakas_prompt_submissions`.
@@ -216,6 +217,10 @@ impl FederationEngine {
 
     pub fn notify_outbox(&self) {
         self.outbox_notify.notify_one();
+    }
+
+    pub fn notify_turn_queued(&self) {
+        self.turn_notify.notify_waiters();
     }
 
     /// Return an HTTP client configured with SPIFFE mTLS pinning `expected_path` when SPIFFE
@@ -281,38 +286,40 @@ impl FederationEngine {
         let address = Address::new(local_name, self.site_id())
             .map_err(|e| FedError::BadRequest(e.to_string()))?;
         let canonical = address.as_canonical();
-        let mut client = self.db.connect().await?;
-        let tx = client.transaction().await?;
-        let user_id = Uuid::new_v4();
-        let row = tx
-            .query_one(
-                "INSERT INTO fed_users (id, site_id, issuer, subject, address, display_name)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (site_id, issuer, subject) DO UPDATE SET
-                    display_name = EXCLUDED.display_name
-                 RETURNING id, address",
-                &[
-                    &user_id,
-                    &self.site_id(),
-                    &issuer,
-                    &subject,
-                    &canonical,
-                    &display_name,
-                ],
-            )
-            .await?;
-        let resolved_id: Uuid = row.get(0);
+        let mut tx = self.db.begin_write().await?;
+        let user_id = Uuid::new_v4().to_string();
+        let row = sqlx::query(
+            "INSERT INTO fed_users (id, site_id, issuer, subject, address, display_name)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (site_id, issuer, subject) DO UPDATE SET
+                display_name = excluded.display_name
+             RETURNING id, address",
+        )
+        .bind(&user_id)
+        .bind(self.site_id())
+        .bind(issuer)
+        .bind(subject)
+        .bind(&canonical)
+        .bind(display_name)
+        .fetch_one(&mut *tx)
+        .await?;
+        let resolved_id_str: String = row.get(0);
+        let resolved_id = db::parse_uuid(&resolved_id_str)?;
         let resolved_addr_str: String = row.get(1);
         let resolved_addr = Address::from_str(&resolved_addr_str)?;
 
-        let corr_id = Uuid::new_v4();
-        tx.execute(
+        let corr_id = Uuid::new_v4().to_string();
+        sqlx::query(
             "INSERT INTO fed_correspondents
                 (id, site_id, address, kind, description, published)
-             VALUES ($1, $2, $3, 'human', $4, false)
+             VALUES ($1, $2, $3, 'human', $4, 0)
              ON CONFLICT (site_id, address) DO NOTHING",
-            &[&corr_id, &self.site_id(), &resolved_addr_str, &display_name],
         )
+        .bind(&corr_id)
+        .bind(self.site_id())
+        .bind(&resolved_addr_str)
+        .bind(display_name)
+        .execute(&mut *tx)
         .await?;
         tx.commit().await?;
 
@@ -329,18 +336,19 @@ impl FederationEngine {
         issuer: &str,
         subject: &str,
     ) -> FedResult<Option<Actor>> {
-        let client = self.db.connect().await?;
-        let row = client
-            .query_opt(
-                "SELECT id, address FROM fed_users
-                 WHERE site_id = $1 AND issuer = $2 AND subject = $3",
-                &[&self.site_id(), &issuer, &subject],
-            )
-            .await?;
+        let row = sqlx::query(
+            "SELECT id, address FROM fed_users
+             WHERE site_id = $1 AND issuer = $2 AND subject = $3",
+        )
+        .bind(self.site_id())
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(self.db.pool())
+        .await?;
         match row {
             Some(r) => Ok(Some(Actor {
-                user_id: Some(r.get(0)),
-                address: Address::from_str(r.get::<_, &str>(1))?,
+                user_id: Some(db::parse_uuid(r.get::<&str, _>(0))?),
+                address: Address::from_str(r.get::<&str, _>(1))?,
                 is_human: true,
             })),
             None => Ok(None),
@@ -356,25 +364,27 @@ impl FederationEngine {
                 self.site_id()
             )));
         }
-        let client = self.db.connect().await?;
-        let row = client
-            .query_opt(
-                "SELECT kind FROM fed_correspondents WHERE site_id = $1 AND address = $2",
-                &[&self.site_id(), &address.as_canonical()],
-            )
-            .await?
-            .ok_or_else(|| {
-                FedError::Unauthorized(format!("Unknown local actor: {address}"))
-            })?;
-        let kind = CorrespondentKind::from_str(row.get::<_, &str>(0))?;
+        let canonical = address.as_canonical();
+        let row = sqlx::query(
+            "SELECT kind FROM fed_correspondents WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or_else(|| FedError::Unauthorized(format!("Unknown local actor: {address}")))?;
+        let kind = CorrespondentKind::from_str(row.get::<&str, _>(0))?;
         let user_id = if kind == CorrespondentKind::Human {
-            client
-                .query_opt(
-                    "SELECT id FROM fed_users WHERE site_id = $1 AND address = $2",
-                    &[&self.site_id(), &address.as_canonical()],
-                )
-                .await?
-                .map(|r| r.get(0))
+            sqlx::query_scalar::<_, String>(
+                "SELECT id FROM fed_users WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&canonical)
+            .fetch_optional(self.db.pool())
+            .await?
+            .as_deref()
+            .map(db::parse_uuid)
+            .transpose()?
         } else {
             None
         };
@@ -388,6 +398,7 @@ impl FederationEngine {
     /// Subscribe to live ephemeral events for a conversation.
     pub fn subscribe_live(&self, conversation_address: &str) -> broadcast::Receiver<LiveEvent> {
         let mut map = self.live_channels.lock().unwrap();
+        map.retain(|k, tx| k == conversation_address || tx.receiver_count() > 0);
         let tx = map
             .entry(conversation_address.to_owned())
             .or_insert_with(|| broadcast::channel(256).0);
@@ -403,7 +414,8 @@ impl FederationEngine {
         kind: &str,
         payload: &Value,
     ) {
-        let map = self.live_channels.lock().unwrap();
+        let mut map = self.live_channels.lock().unwrap();
+        map.retain(|_, tx| tx.receiver_count() > 0);
         if let Some(tx) = map.get(conversation_address) {
             let _ = tx.send(LiveEvent {
                 seq,
@@ -416,19 +428,43 @@ impl FederationEngine {
     }
 }
 
-/// Lightweight shared federation directory / fleet manifest service.
+/// Persistent SQLite-backed shared federation directory / fleet manifest service ("yellow pages").
 /// Sites publish resources to `POST /fed/v1/directory/resources` and discover resources via
 /// `GET /fed/v1/directory/resources`. Adding a 101st site requires zero edits on existing peers!
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SharedDirectoryService {
-    entries: Arc<Mutex<HashMap<String, types::DirectoryResource>>>,
+    pool: SqlitePool,
     allowed_trust_domains: Vec<String>,
     require_spiffe_read: bool,
 }
 
 impl SharedDirectoryService {
-    pub fn new() -> Self {
-        Self::default()
+    pub async fn open(db_path: &str) -> Result<Self> {
+        let pool = open_sqlite_pool(db_path).await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS dir_resources (
+                address TEXT PRIMARY KEY,
+                site_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                description TEXT NOT NULL,
+                capabilities TEXT NOT NULL DEFAULT '{}',
+                site_endpoint TEXT NOT NULL,
+                site_public_key TEXT NOT NULL,
+                refreshed_at INTEGER NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .context("Initializing directory SQLite schema")?;
+        Ok(Self {
+            pool,
+            allowed_trust_domains: Vec::new(),
+            require_spiffe_read: false,
+        })
+    }
+
+    pub async fn open_in_memory() -> Result<Self> {
+        Self::open(":memory:").await
     }
 
     /// Require SPIFFE X.509-SVID mTLS on directory writes (binding `/site/<caller_site>` to
@@ -465,14 +501,34 @@ impl SharedDirectoryService {
                                 )));
                             }
                         }
-                        let list: Vec<_> = dir.entries.lock().unwrap().values().cloned().collect();
+                        let rows = sqlx::query(
+                            "SELECT address, site_id, kind, description, capabilities,
+                                    site_endpoint, site_public_key, refreshed_at
+                             FROM dir_resources
+                             ORDER BY address ASC",
+                        )
+                        .fetch_all(&dir.pool)
+                        .await?;
+                        let mut list = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            list.push(DirectoryResource {
+                                address: Address::from_str(row.get::<&str, _>(0))?,
+                                site_id: row.get(1),
+                                kind: CorrespondentKind::from_str(row.get::<&str, _>(2))?,
+                                description: row.get(3),
+                                capabilities: parse_json(row.get::<&str, _>(4))?,
+                                site_endpoint: row.get(5),
+                                site_public_key: row.get(6),
+                                refreshed_at: ms_to_dt(row.get(7)),
+                            });
+                        }
                         Ok::<_, FedError>(Json(list))
                     },
                 )
                 .post(
                     |State(dir): State<SharedDirectoryService>,
                      peer: Option<Extension<crate::spiffe::PeerSpiffeId>>,
-                     Json(mut resource): Json<types::DirectoryResource>| async move {
+                     Json(mut resource): Json<DirectoryResource>| async move {
                         if !dir.allowed_trust_domains.is_empty() {
                             let peer = peer.ok_or_else(|| {
                                 FedError::Forbidden(
@@ -498,10 +554,31 @@ impl SharedDirectoryService {
                             }
                         }
                         resource.refreshed_at = Utc::now();
-                        dir.entries
-                            .lock()
-                            .unwrap()
-                            .insert(resource.address.as_canonical(), resource.clone());
+                        let caps_str = to_json(&resource.capabilities)?;
+                        sqlx::query(
+                            "INSERT INTO dir_resources
+                                (address, site_id, kind, description, capabilities,
+                                 site_endpoint, site_public_key, refreshed_at)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                             ON CONFLICT (address) DO UPDATE SET
+                                site_id = excluded.site_id,
+                                kind = excluded.kind,
+                                description = excluded.description,
+                                capabilities = excluded.capabilities,
+                                site_endpoint = excluded.site_endpoint,
+                                site_public_key = excluded.site_public_key,
+                                refreshed_at = excluded.refreshed_at",
+                        )
+                        .bind(resource.address.as_canonical())
+                        .bind(&resource.site_id)
+                        .bind(resource.kind.as_str())
+                        .bind(&resource.description)
+                        .bind(&caps_str)
+                        .bind(&resource.site_endpoint)
+                        .bind(&resource.site_public_key)
+                        .bind(dt_to_ms(resource.refreshed_at))
+                        .execute(&dir.pool)
+                        .await?;
                         Ok::<_, FedError>(Json(resource))
                     },
                 ),

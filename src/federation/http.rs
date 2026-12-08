@@ -569,7 +569,7 @@ async fn worker_claim(
     Json(req): Json<ClaimTurnRequest>,
 ) -> FedResult<Response> {
     check_worker_auth(&engine, &headers, peer_spiffe.as_ref().map(|e| &e.0))?;
-    match engine.claim_turn(req).await? {
+    match engine.claim_turn_wait(req).await? {
         Some(turn) => Ok((StatusCode::OK, Json(turn)).into_response()),
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }

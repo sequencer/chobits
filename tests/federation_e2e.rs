@@ -1,9 +1,10 @@
-//! End-to-end PostgreSQL integration tests verifying Milestones 1, 2, and 3
+//! End-to-end SQLite integration tests verifying Milestones 1, 2, 3, and 4
 //! from `docs/harness-design.md` Section 7.
 
 use axum::Router;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use misakas::federation::crypto::sha256_hex;
+use misakas::federation::db::open_sqlite_pool;
 use misakas::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
 use misakas::federation::mail::{EditPendingRequestBody, PeerInboxPayload, SubmitMessageRequest};
 use misakas::federation::types::{
@@ -17,104 +18,29 @@ use misakas::worker::mock_adapter::ProgrammableAdapter;
 use misakas::worker::{WorkerClient, WorkerRunner};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use uuid::Uuid;
 
-/// Ephemeral PostgreSQL 16 cluster isolated in a temporary directory.
-struct EphemeralPg {
-    root: PathBuf,
-    socket_dir: PathBuf,
+/// Ephemeral SQLite database directory cleaned up automatically on drop.
+struct EphemeralDbDir {
+    dir: tempfile::TempDir,
 }
 
-impl EphemeralPg {
+impl EphemeralDbDir {
     fn start() -> Self {
-        let unique = format!(
-            "misakas-fed-e2e-{}-{}",
-            std::process::id(),
-            Uuid::new_v4().simple()
-        );
-        let root = std::env::temp_dir().join(unique);
-        let data = root.join("data");
-        let socket_dir = root.join("sock");
-        std::fs::create_dir_all(&socket_dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            dir: tempfile::tempdir().unwrap(),
         }
-        let init = Command::new("initdb")
-            .args([
-                "-D",
-                data.to_str().unwrap(),
-                "--auth-local=trust",
-                "--auth-host=reject",
-                "-U",
-                "postgres",
-            ])
-            .output()
-            .expect("initdb must be available inside nix develop");
-        assert!(
-            init.status.success(),
-            "initdb failed: {}",
-            String::from_utf8_lossy(&init.stderr)
-        );
-        let log = root.join("pg.log");
-        let opts = format!("-k {} -c listen_addresses=''", socket_dir.display());
-        let start = Command::new("pg_ctl")
-            .args([
-                "-D",
-                data.to_str().unwrap(),
-                "-l",
-                log.to_str().unwrap(),
-                "-o",
-                &opts,
-                "start",
-            ])
-            .output()
-            .expect("pg_ctl start");
-        assert!(
-            start.status.success(),
-            "pg_ctl start failed: {}",
-            String::from_utf8_lossy(&start.stderr)
-        );
-        Self { root, socket_dir }
     }
 
     fn create_db(&self, name: &str) -> String {
-        let out = Command::new("createdb")
-            .args([
-                "-h",
-                self.socket_dir.to_str().unwrap(),
-                "-U",
-                "postgres",
-                name,
-            ])
-            .output()
-            .expect("createdb");
-        assert!(
-            out.status.success(),
-            "createdb {name} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        format!(
-            "host={} user=postgres dbname={name}",
-            self.socket_dir.display()
-        )
-    }
-}
-
-impl Drop for EphemeralPg {
-    fn drop(&mut self) {
-        let data = self.root.join("data");
-        let _ = Command::new("pg_ctl")
-            .args(["-D", data.to_str().unwrap(), "-m", "immediate", "stop"])
-            .output();
-        let _ = std::fs::remove_dir_all(&self.root);
+        self.dir
+            .path()
+            .join(format!("{name}.db"))
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -189,39 +115,35 @@ where
 /// - Lease expiry before dispatch requeues; lease expiry AFTER dispatch enters reconciling -> uncertain.
 #[tokio::test]
 async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
-    let pg = EphemeralPg::start();
-    let db_url = pg.create_db("site_m1");
+    let db_dir = EphemeralDbDir::start();
+    let db_url = db_dir.create_db("site_m1");
 
     // 1. Seed legacy `misakas_prompt_submissions` BEFORE opening federation engine.
     {
-        let (client, conn) = tokio_postgres::connect(&db_url, tokio_postgres::NoTls)
-            .await
-            .unwrap();
-        tokio::spawn(conn);
-        client
-            .batch_execute(
-                "CREATE TABLE IF NOT EXISTS misakas_prompt_submissions (
-                    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-                    instance_id text NOT NULL,
-                    source_session bigint NOT NULL,
-                    request_id text,
-                    prompt text NOT NULL,
-                    model text,
-                    edit_turn text,
-                    received_at timestamptz NOT NULL DEFAULT now(),
-                    UNIQUE (instance_id, source_session, request_id)
-                );",
-            )
-            .await
-            .unwrap();
-        client
-            .execute(
-                "INSERT INTO misakas_prompt_submissions (instance_id, source_session, request_id, prompt)
-                 VALUES ('site-a', 1, 'legacy-1', 'old legacy receipt that must NEVER become a turn')",
-                &[],
-            )
-            .await
-            .unwrap();
+        let pool = open_sqlite_pool(&db_url).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS misakas_prompt_submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                instance_id TEXT NOT NULL,
+                source_session INTEGER NOT NULL,
+                request_id TEXT,
+                prompt TEXT NOT NULL,
+                model TEXT,
+                edit_turn TEXT,
+                received_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
+                UNIQUE (instance_id, source_session, request_id)
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO misakas_prompt_submissions (instance_id, source_session, request_id, prompt)
+             VALUES ('site-a', 1, 'legacy-1', 'old legacy receipt that must NEVER become a turn')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 
     let (engine, base_url, handles) = spawn_site("site-a", &db_url, None, None).await;
@@ -229,17 +151,14 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
 
     // Verify legacy journal receipt did NOT create any pending requests or queued turns!
     {
-        let client = engine.db.connect().await.unwrap();
-        let req_count: i64 = client
-            .query_one("SELECT count(*) FROM fed_pending_requests", &[])
+        let req_count: i64 = sqlx::query_scalar("SELECT count(*) FROM fed_pending_requests")
+            .fetch_one(engine.db.pool())
             .await
-            .unwrap()
-            .get(0);
-        let turn_count: i64 = client
-            .query_one("SELECT count(*) FROM fed_turns", &[])
+            .unwrap();
+        let turn_count: i64 = sqlx::query_scalar("SELECT count(*) FROM fed_turns")
+            .fetch_one(engine.db.pool())
             .await
-            .unwrap()
-            .get(0);
+            .unwrap();
         assert_eq!(req_count, 0);
         assert_eq!(turn_count, 0);
     }
@@ -444,15 +363,14 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
 
     // Verify original signed envelope in DB was NOT overwritten!
     {
-        let client = engine.db.connect().await.unwrap();
-        let orig_json: Value = client
-            .query_one(
-                "SELECT envelope_json FROM fed_envelopes WHERE site_id='site-a' AND message_id=$1",
-                &[&sub2.message_id],
-            )
-            .await
-            .unwrap()
-            .get(0);
+        let orig_json_str: String = sqlx::query_scalar(
+            "SELECT envelope_json FROM fed_envelopes WHERE site_id='site-a' AND message_id=$1",
+        )
+        .bind(&sub2.message_id)
+        .fetch_one(engine.db.pool())
+        .await
+        .unwrap();
+        let orig_json: Value = serde_json::from_str(&orig_json_str).unwrap();
         assert_eq!(orig_json["payload"]["text"], "Second prompt v1");
     }
 
@@ -471,6 +389,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
             supports_steer: true,
             lease_seconds: 1,
             conversation_address: None,
+            wait_ms: None,
         })
         .await
         .unwrap()
@@ -480,20 +399,17 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let _ = engine.sweep_expired_leases().await.unwrap();
     {
-        let client = engine.db.connect().await.unwrap();
-        let t_status: String = client
-            .query_one("SELECT status FROM fed_turns WHERE id = $1", &[&turn1_id])
+        let t_status: String = sqlx::query_scalar("SELECT status FROM fed_turns WHERE id = $1")
+            .bind(turn1_id.to_string())
+            .fetch_one(engine.db.pool())
             .await
-            .unwrap()
-            .get(0);
-        let a_status: String = client
-            .query_one(
-                "SELECT status FROM fed_turn_attempts WHERE id = $1",
-                &[&claimed_pre.attempt_id],
-            )
-            .await
-            .unwrap()
-            .get(0);
+            .unwrap();
+        let a_status: String =
+            sqlx::query_scalar("SELECT status FROM fed_turn_attempts WHERE id = $1")
+                .bind(claimed_pre.attempt_id.to_string())
+                .fetch_one(engine.db.pool())
+                .await
+                .unwrap();
         assert_eq!(t_status, "queued");
         assert_eq!(a_status, "expired_requeued");
     }
@@ -518,6 +434,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
             supports_steer: true,
             lease_seconds: 30,
             conversation_address: None,
+            wait_ms: None,
         })
         .await
         .unwrap()
@@ -565,6 +482,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
             supports_steer: true,
             lease_seconds: 1,
             conversation_address: None,
+            wait_ms: None,
         })
         .await
         .unwrap()
@@ -581,20 +499,17 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let _ = engine2.sweep_expired_leases().await.unwrap();
     {
-        let client = engine2.db.connect().await.unwrap();
-        let t_status: String = client
-            .query_one("SELECT status FROM fed_turns WHERE id = $1", &[&turn2_id])
+        let t_status: String = sqlx::query_scalar("SELECT status FROM fed_turns WHERE id = $1")
+            .bind(turn2_id.to_string())
+            .fetch_one(engine2.db.pool())
             .await
-            .unwrap()
-            .get(0);
-        let a_status: String = client
-            .query_one(
-                "SELECT status FROM fed_turn_attempts WHERE id = $1",
-                &[&claimed2.attempt_id],
-            )
-            .await
-            .unwrap()
-            .get(0);
+            .unwrap();
+        let a_status: String =
+            sqlx::query_scalar("SELECT status FROM fed_turn_attempts WHERE id = $1")
+                .bind(claimed2.attempt_id.to_string())
+                .fetch_one(engine2.db.pool())
+                .await
+                .unwrap();
         assert_eq!(t_status, "reconciling");
         assert_eq!(a_status, "expired_reconciling");
     }
@@ -608,6 +523,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
                 supports_steer: true,
                 lease_seconds: 30,
                 conversation_address: None,
+                wait_ms: None,
             })
             .await
             .unwrap()
@@ -674,12 +590,12 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
 ///   mail keeps flowing; editing held request invalidates stale release; exact-hash human release admits it.
 #[tokio::test]
 async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
-    let pg = EphemeralPg::start();
-    let db_a = pg.create_db("site_m2_a");
-    let db_b = pg.create_db("site_m2_b");
+    let db_dir = EphemeralDbDir::start();
+    let db_a = db_dir.create_db("site_m2_a");
+    let db_b = db_dir.create_db("site_m2_b");
 
     // Spin up shared directory.
-    let dir_svc = SharedDirectoryService::new();
+    let dir_svc = SharedDirectoryService::open_in_memory().await.unwrap();
     let (dir_addr, dir_handle) = spawn_router(dir_svc.router()).await;
     let dir_url = format!("http://{dir_addr}");
 
@@ -815,15 +731,14 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
     engine_a.sync_shared_directory(None).await.unwrap();
     engine_b.sync_shared_directory(None).await.unwrap();
     {
-        let client = engine_a.db.connect().await.unwrap();
-        client
-            .execute(
-                "UPDATE fed_directory_resources SET site_endpoint = $1
-                 WHERE site_id = 'site-a' AND resource_site = 'site-b'",
-                &[&proxy_url_b],
-            )
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE fed_directory_resources SET site_endpoint = $1
+             WHERE site_id = 'site-a' AND resource_site = 'site-b'",
+        )
+        .bind(&proxy_url_b)
+        .execute(engine_a.db.pool())
+        .await
+        .unwrap();
     }
 
     // Security check: forged signature & tampered attachment are rejected by Site B!
@@ -966,12 +881,10 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
 
     // Verify Site B created EXACTLY ONE child turn (deduplicated retry did NOT double-admit!).
     {
-        let client_b = engine_b.db.connect().await.unwrap();
-        let turns_b: i64 = client_b
-            .query_one("SELECT count(*) FROM fed_turns", &[])
+        let turns_b: i64 = sqlx::query_scalar("SELECT count(*) FROM fed_turns")
+            .fetch_one(engine_b.db.pool())
             .await
-            .unwrap()
-            .get(0);
+            .unwrap();
         assert_eq!(turns_b, 1, "Site B must admit exactly ONE child turn");
     }
 
@@ -1020,15 +933,13 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
 
     // Verify M2's envelope did NOT copy `review@site-b` back into To or Cc!
     {
-        let client_b = engine_b.db.connect().await.unwrap();
-        let m2_env: Value = client_b
-            .query_one(
-                "SELECT envelope_json FROM fed_envelopes WHERE site_id='site-b' AND kind='result' LIMIT 1",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
+        let m2_env_str: String = sqlx::query_scalar(
+            "SELECT envelope_json FROM fed_envelopes WHERE site_id='site-b' AND kind='result' LIMIT 1",
+        )
+        .fetch_one(engine_b.db.pool())
+        .await
+        .unwrap();
+        let m2_env: Value = serde_json::from_str(&m2_env_str).unwrap();
         let to_list = m2_env["to"].as_array().unwrap();
         let cc_list = m2_env["cc"].as_array().unwrap();
         assert_eq!(to_list, &[json!("planner@site-a")]);
@@ -1073,27 +984,26 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
 
     // Wait until Site B has admitted review-2@site-b while Site A still has no receipt (dropped ack!).
     wait_until(Duration::from_secs(5), || async {
-        let c = engine_b.db.connect().await.unwrap();
-        let n: i64 = c
-            .query_one(
-                "SELECT count(*) FROM fed_turns WHERE origin_message_id = $1",
-                &[&m_ooo.message_id],
-            )
-            .await
-            .unwrap()
-            .get(0);
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM fed_turns WHERE origin_message_id = $1",
+        )
+        .bind(&m_ooo.message_id)
+        .fetch_one(engine_b.db.pool())
+        .await
+        .unwrap();
         n == 1
     })
     .await;
 
     // Delay Site A's outbox retry for M_ooo so Result M_ooo_res arrives BEFORE M_ooo's receipt!
     {
-        let c = engine_a.db.connect().await.unwrap();
-        c.execute(
-            "UPDATE fed_outbox SET next_attempt_at = now() + interval '60 seconds'
+        sqlx::query(
+            "UPDATE fed_outbox
+             SET next_attempt_at = CAST((unixepoch('now', 'subsec') + 60) * 1000 AS INTEGER)
              WHERE site_id = 'site-a' AND message_id = $1 AND status = 'pending'",
-            &[&m_ooo.message_id],
         )
+        .bind(&m_ooo.message_id)
+        .execute(engine_a.db.pool())
         .await
         .unwrap();
     }
@@ -1101,18 +1011,16 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
     // Run Site B worker -> sends Result from review-2@site-b back to planner@site-a NOW!
     worker_b.run_once().await.unwrap().expect("run M_ooo turn");
 
-    // Wait for Result to arrive at Site A and sit in `fed_pending_correlations` (`reconciled = false`)!
+    // Wait for Result to arrive at Site A and sit in `fed_pending_correlations` (`reconciled = 0`)!
     wait_until(Duration::from_secs(5), || async {
-        let c = engine_a.db.connect().await.unwrap();
-        let n: i64 = c
-            .query_one(
-                "SELECT count(*) FROM fed_pending_correlations
-                 WHERE request_message_id = $1 AND reconciled = false",
-                &[&m_ooo.message_id],
-            )
-            .await
-            .unwrap()
-            .get(0);
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM fed_pending_correlations
+             WHERE request_message_id = $1 AND reconciled = 0",
+        )
+        .bind(&m_ooo.message_id)
+        .fetch_one(engine_a.db.pool())
+        .await
+        .unwrap();
         n == 1
     })
     .await;
@@ -1123,12 +1031,13 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
 
     // Now allow Site A's outbox retry to get B's receipt identifying `review-2@site-b`!
     {
-        let c = engine_a.db.connect().await.unwrap();
-        c.execute(
-            "UPDATE fed_outbox SET next_attempt_at = now()
+        sqlx::query(
+            "UPDATE fed_outbox
+             SET next_attempt_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE site_id = 'site-a' AND message_id = $1 AND status = 'pending'",
-            &[&m_ooo.message_id],
         )
+        .bind(&m_ooo.message_id)
+        .execute(engine_a.db.pool())
         .await
         .unwrap();
     }
@@ -1382,11 +1291,11 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
 ///   editing Site A's configuration or database!
 #[tokio::test]
 async fn milestone_3_codex_to_meka_handoff_steering_discovery_and_mailbox() {
-    let pg = EphemeralPg::start();
-    let db_a = pg.create_db("site_m3_a");
-    let db_c = pg.create_db("site_m3_c");
+    let db_dir = EphemeralDbDir::start();
+    let db_a = db_dir.create_db("site_m3_a");
+    let db_c = db_dir.create_db("site_m3_c");
 
-    let dir_svc = SharedDirectoryService::new();
+    let dir_svc = SharedDirectoryService::open_in_memory().await.unwrap();
     let (dir_addr, dir_handle) = spawn_router(dir_svc.router()).await;
     let dir_url = format!("http://{dir_addr}");
 
@@ -1779,9 +1688,9 @@ async fn milestone_3_codex_to_meka_handoff_steering_discovery_and_mailbox() {
 /// threshold, and dedicated account routing/pinning across multiple Codex accounts.
 #[tokio::test]
 async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts() {
-    let pg = EphemeralPg::start();
-    let db_a = pg.create_db("site_m4_a");
-    let db_b = pg.create_db("site_m4_b");
+    let db_dir = EphemeralDbDir::start();
+    let db_a = db_dir.create_db("site_m4_a");
+    let db_b = db_dir.create_db("site_m4_b");
 
     // -------------------------------------------------------------------------
     // Part A: Dedicated accounts + Option B `/compact` + manual summary invalidation
@@ -2152,6 +2061,129 @@ async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts()
 
     handle_b.abort();
     for h in handles_a {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn directory_persists_across_reopen() {
+    let db_dir = EphemeralDbDir::start();
+    let dir_db = db_dir.create_db("directory");
+
+    let dir1 = SharedDirectoryService::open(&dir_db).await.unwrap();
+    let (addr1, h1) = spawn_router(dir1.router()).await;
+    let client = reqwest::Client::new();
+    let resource = misakas::federation::types::DirectoryResource {
+        address: "assistant@site-p".parse().unwrap(),
+        site_id: "site-p".into(),
+        kind: CorrespondentKind::Conversation,
+        description: "Persistent assistant".into(),
+        capabilities: json!({ "harness": "codex" }),
+        site_endpoint: "http://127.0.0.1:8787".into(),
+        site_public_key: "pubkey-b64".into(),
+        refreshed_at: chrono::Utc::now(),
+    };
+    let post = client
+        .post(format!("http://{addr1}/fed/v1/directory/resources"))
+        .json(&resource)
+        .send()
+        .await
+        .unwrap();
+    assert!(post.status().is_success());
+    h1.abort();
+
+    let dir2 = SharedDirectoryService::open(&dir_db).await.unwrap();
+    let (addr2, h2) = spawn_router(dir2.router()).await;
+    let listed: Vec<misakas::federation::types::DirectoryResource> = client
+        .get(format!("http://{addr2}/fed/v1/directory/resources"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].address.as_canonical(), "assistant@site-p");
+    h2.abort();
+}
+
+#[tokio::test]
+async fn worker_long_poll_wakes_immediately_on_turn_admission() {
+    let db_dir = EphemeralDbDir::start();
+    let db_url = db_dir.create_db("long_poll");
+    let (engine, base_url, handles) = spawn_site("site-lp", &db_url, None, None).await;
+
+    let alice = engine
+        .ensure_human_user("idp", "alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let conv: Address = "assistant@site-lp".parse().unwrap();
+    engine
+        .register_correspondent(
+            &conv,
+            CorrespondentKind::Conversation,
+            "Long-poll conversation",
+            json!({}),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let worker_client = WorkerClient::new(&base_url, None).unwrap();
+    let started = std::time::Instant::now();
+    let claim_task = tokio::spawn(async move {
+        worker_client
+            .claim(&ClaimTurnRequest {
+                worker_id: "w-lp".into(),
+                harness: "codex".into(),
+                supports_steer: false,
+                lease_seconds: 30,
+                conversation_address: None,
+                wait_ms: Some(10_000),
+            })
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    engine
+        .submit_message(
+            &alice,
+            SubmitMessageRequest {
+                idempotency_key: Some("lp-1".into()),
+                to: vec![conv],
+                cc: vec![],
+                in_reply_to: None,
+                references: vec![],
+                expires_at: None,
+                kind: MessageKind::JobRequest,
+                payload: Payload {
+                    text: "Wake worker".into(),
+                    model: None,
+                    harness: Some("codex".into()),
+                    outcome: None,
+                    turn_id: None,
+                    request_message_id: None,
+                    canonical_message_id: None,
+                    metadata: None,
+                },
+                attachments: vec![],
+                hold_outbound: false,
+                hold_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let claimed = claim_task.await.unwrap().unwrap().expect("long-poll must claim admitted turn");
+    assert_eq!(claimed.input_snapshot["payload"]["text"], "Wake worker");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "long-poll took {:?} instead of waking immediately",
+        started.elapsed()
+    );
+
+    for h in handles {
         h.abort();
     }
 }
