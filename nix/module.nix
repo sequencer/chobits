@@ -741,6 +741,9 @@ in
               MISAKAS_REQUIRE_SPIFFE_PEERS = if cfg.spiffe.requireForPeers then "1" else "0";
               MISAKAS_DIRECTORY_SPIFFE_PATH = cfg.spiffe.directorySpiffePath;
             }
+            // {
+              MISAKAS_MANAGED_WORKERS = "0";
+            }
             // cfg.extraEnvironment;
           serviceConfig =
             {

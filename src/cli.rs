@@ -1,0 +1,585 @@
+//! CLI subcommands for `misakas` (`serve`, `configure`, help, version).
+
+use crate::config::{ManagedWorkerSpec, Settings, default_config_path, default_state_dir};
+use crate::supervisor::find_executable;
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+use std::ffi::OsString;
+use std::io::{BufRead, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServeArgs {
+    pub config: Option<PathBuf>,
+    pub listen: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    pub site_id: Option<String>,
+    pub no_workers: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConfigureArgs {
+    pub config: Option<PathBuf>,
+    pub site_id: Option<String>,
+    pub listen: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    pub workspaces_dir: Option<PathBuf>,
+    pub directory_url: Option<String>,
+    pub codex_wrapper: Option<String>,
+    pub codex_bin: Option<String>,
+    pub meka_wrapper: Option<String>,
+    pub meka_url: Option<String>,
+    pub non_interactive: bool,
+    pub print: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    Serve(ServeArgs),
+    Configure(ConfigureArgs),
+    Help,
+    Version,
+}
+
+pub fn help_text() -> &'static str {
+    "\
+Usage:
+  misakas [serve] [OPTIONS]
+  misakas configure [OPTIONS]
+
+Subcommands:
+  serve                Start the Misakas server, embedded WebUI, and local workers (default)
+  configure            Interactive/scripted wizard to write Misakas config JSON
+
+Serve Options:
+  --config <PATH>      Path to JSON config file (default: MISAKAS_CONFIG_FILE or XDG config)
+  --listen <ADDR>      Local HTTP listen IP:port (default: 127.0.0.1:8787)
+  --state-dir <PATH>   State/database directory (default: ~/.local/share/misakas)
+  --site-id <ID>       Local site identifier (default: local)
+  --no-workers         Do not spawn or supervise local worker wrappers
+
+Configure Options:
+  --config <PATH>            Target config file path
+  --site-id <ID>             Local site identifier
+  --listen <ADDR>            Local HTTP listen IP:port
+  --state-dir <PATH>         State/database directory
+  --workspaces-dir <PATH>    Per-conversation workspaces root directory
+  --directory-url <URL>      Optional federation directory URL
+  --codex-wrapper <PATH>     Codex worker wrapper executable or name
+  --codex-bin <PATH>         Codex CLI binary path or name
+  --meka-wrapper <PATH>      Meka worker wrapper executable or name
+  --meka-url <URL>           Optional Meka daemon URL
+  --non-interactive          Write configuration without interactive prompts
+  --print                    Print generated JSON config to stdout
+
+General Options:
+  -h, --help                 Show this help message
+  -V, --version              Print version information
+"
+}
+
+pub fn parse_args<I>(args: I) -> Result<CliCommand>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let items: Vec<String> = args
+        .into_iter()
+        .skip(1)
+        .map(|raw| {
+            raw.into_string()
+                .map_err(|s| anyhow::anyhow!("Non-UTF-8 CLI argument: {s:?}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    if items.is_empty() {
+        return Ok(CliCommand::Serve(ServeArgs::default()));
+    }
+
+    match items[0].as_str() {
+        "-h" | "--help" | "help" => Ok(CliCommand::Help),
+        "-V" | "--version" => Ok(CliCommand::Version),
+        "configure" => parse_configure(&items[1..]),
+        "serve" => parse_serve(&items[1..]),
+        first if first.starts_with('-') => parse_serve(&items),
+        other => bail!("Unknown subcommand '{other}'. Run `misakas --help` for usage."),
+    }
+}
+
+fn take_flag_value(
+    arg: &str,
+    items: &[String],
+    idx: &mut usize,
+) -> Result<Option<(String, String)>> {
+    if let Some((flag, value)) = arg.split_once('=') {
+        return Ok(Some((flag.to_owned(), value.to_owned())));
+    }
+    let Some(next) = items.get(*idx + 1) else {
+        bail!("Missing value for option {arg}");
+    };
+    *idx += 1;
+    Ok(Some((arg.to_owned(), next.clone())))
+}
+
+fn parse_serve(items: &[String]) -> Result<CliCommand> {
+    let mut parsed = ServeArgs::default();
+    let mut idx = 0usize;
+    while idx < items.len() {
+        let arg = &items[idx];
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "-V" | "--version" => return Ok(CliCommand::Version),
+            "--no-workers" => {
+                parsed.no_workers = true;
+            }
+            _ if arg.starts_with("--config")
+                || arg.starts_with("--listen")
+                || arg.starts_with("--state-dir")
+                || arg.starts_with("--site-id") =>
+            {
+                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
+                    unreachable!();
+                };
+                match flag.as_str() {
+                    "--config" => parsed.config = Some(PathBuf::from(val)),
+                    "--listen" => parsed.listen = Some(val),
+                    "--state-dir" => parsed.state_dir = Some(PathBuf::from(val)),
+                    "--site-id" => parsed.site_id = Some(val),
+                    _ => bail!("Unknown option '{flag}'. Run `misakas --help` for usage."),
+                }
+            }
+            other => bail!("Unknown option '{other}' for `misakas serve`."),
+        }
+        idx += 1;
+    }
+    Ok(CliCommand::Serve(parsed))
+}
+
+fn parse_configure(items: &[String]) -> Result<CliCommand> {
+    let mut parsed = ConfigureArgs::default();
+    let mut idx = 0usize;
+    while idx < items.len() {
+        let arg = &items[idx];
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "-V" | "--version" => return Ok(CliCommand::Version),
+            "--non-interactive" => parsed.non_interactive = true,
+            "--print" => parsed.print = true,
+            _ if arg.starts_with("--config")
+                || arg.starts_with("--site-id")
+                || arg.starts_with("--listen")
+                || arg.starts_with("--state-dir")
+                || arg.starts_with("--workspaces-dir")
+                || arg.starts_with("--directory-url")
+                || arg.starts_with("--codex-wrapper")
+                || arg.starts_with("--codex-bin")
+                || arg.starts_with("--meka-wrapper")
+                || arg.starts_with("--meka-url") =>
+            {
+                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
+                    unreachable!();
+                };
+                match flag.as_str() {
+                    "--config" => parsed.config = Some(PathBuf::from(val)),
+                    "--site-id" => parsed.site_id = Some(val),
+                    "--listen" => parsed.listen = Some(val),
+                    "--state-dir" => parsed.state_dir = Some(PathBuf::from(val)),
+                    "--workspaces-dir" => parsed.workspaces_dir = Some(PathBuf::from(val)),
+                    "--directory-url" => parsed.directory_url = Some(val),
+                    "--codex-wrapper" => parsed.codex_wrapper = Some(val),
+                    "--codex-bin" => parsed.codex_bin = Some(val),
+                    "--meka-wrapper" => parsed.meka_wrapper = Some(val),
+                    "--meka-url" => parsed.meka_url = Some(val),
+                    _ => bail!("Unknown option '{flag}'. Run `misakas --help` for usage."),
+                }
+            }
+            other => bail!("Unknown option '{other}' for `misakas configure`."),
+        }
+        idx += 1;
+    }
+    Ok(CliCommand::Configure(parsed))
+}
+
+pub fn runtime_wrapper_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.push(PathBuf::from("workers"));
+    dirs
+}
+
+fn prompt_value(
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+    label: &str,
+    default: &str,
+) -> Result<String> {
+    if default.is_empty() {
+        write!(writer, "{label}: ")?;
+    } else {
+        write!(writer, "{label} [{default}]: ")?;
+    }
+    writer.flush()?;
+    let mut line = String::new();
+    let bytes = reader.read_line(&mut line)?;
+    if bytes == 0 {
+        return Ok(default.to_owned());
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        Ok(default.to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+fn non_empty(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+pub fn run_configure(
+    args: ConfigureArgs,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<PathBuf> {
+    let env_cfg = std::env::var_os("MISAKAS_CONFIG_FILE")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let target_path = args
+        .config
+        .clone()
+        .or(env_cfg)
+        .or_else(default_config_path)
+        .unwrap_or_else(|| PathBuf::from(".misakas/config.json"));
+
+    let existing_site = if target_path.is_file() {
+        let input = std::fs::File::open(&target_path)
+            .with_context(|| format!("Reading existing config {}", target_path.display()))?;
+        let parsed: Settings = serde_json::from_reader(input)
+            .with_context(|| format!("Parsing existing config {}", target_path.display()))?;
+        Some(parsed.site()?)
+    } else {
+        None
+    };
+
+    let extra_dirs = runtime_wrapper_dirs();
+    let detected_codex_wrapper = find_executable("misaka-worker-codex", &extra_dirs);
+    let detected_codex_bin = find_executable("codex", &[]);
+    let detected_meka_wrapper = find_executable("misaka-worker-meka", &extra_dirs);
+    let detected_bwrap = find_executable("bwrap", &[]);
+
+    writeln!(writer, "Misakas configuration wizard")?;
+    writeln!(writer, "Target config: {}", target_path.display())?;
+    writeln!(
+        writer,
+        "Detected executables: misaka-worker-codex={}, codex={}, misaka-worker-meka={}, bwrap={}",
+        detected_codex_wrapper
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".into()),
+        detected_codex_bin
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".into()),
+        detected_meka_wrapper
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".into()),
+        detected_bwrap
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".into()),
+    )?;
+
+    let mut site_id = args
+        .site_id
+        .clone()
+        .or_else(|| existing_site.as_ref().map(|s| s.site_id.clone()))
+        .unwrap_or_else(|| "local".into());
+    let mut listen_addr = args
+        .listen
+        .clone()
+        .or_else(|| existing_site.as_ref().map(|s| s.listen_addr.to_string()))
+        .unwrap_or_else(|| "127.0.0.1:8787".into());
+    let mut state_dir = args
+        .state_dir
+        .clone()
+        .or_else(|| existing_site.as_ref().map(|s| s.state_dir.clone()))
+        .or_else(default_state_dir)
+        .unwrap_or_else(|| PathBuf::from(".misakas"));
+    let existing_codex = existing_site
+        .as_ref()
+        .and_then(|s| s.worker_entries.iter().find(|e| e.name == "codex"));
+    let existing_meka = existing_site
+        .as_ref()
+        .and_then(|s| s.worker_entries.iter().find(|e| e.name == "meka"));
+
+    let mut workspaces_dir = args
+        .workspaces_dir
+        .clone()
+        .or_else(|| existing_site.as_ref().map(|s| s.workspaces_dir.clone()))
+        .unwrap_or_else(|| state_dir.join("workspaces"));
+    let mut codex_wrapper = args
+        .codex_wrapper
+        .clone()
+        .or_else(|| existing_codex.and_then(|e| e.wrapper.clone()))
+        .unwrap_or_else(|| "misaka-worker-codex".into());
+    let mut codex_bin = args
+        .codex_bin
+        .clone()
+        .or_else(|| existing_codex.and_then(|e| e.harness_bin.clone()))
+        .unwrap_or_default();
+    let meka_wrapper = args
+        .meka_wrapper
+        .clone()
+        .or_else(|| existing_meka.and_then(|e| e.wrapper.clone()))
+        .unwrap_or_else(|| "misaka-worker-meka".into());
+    let mut meka_url = args
+        .meka_url
+        .clone()
+        .or_else(|| existing_meka.and_then(|e| e.meka_url.clone()))
+        .unwrap_or_default();
+    let mut directory_url = args
+        .directory_url
+        .clone()
+        .or_else(|| {
+            existing_site
+                .as_ref()
+                .and_then(|s| s.directory_url.clone())
+        })
+        .unwrap_or_default();
+
+    if !args.non_interactive {
+        site_id = prompt_value(reader, writer, "Site ID", &site_id)?;
+        loop {
+            let candidate = prompt_value(reader, writer, "Local HTTP listen address", &listen_addr)?;
+            if candidate.parse::<SocketAddr>().is_ok() {
+                listen_addr = candidate;
+                break;
+            }
+            writeln!(writer, "Invalid SocketAddr '{candidate}'; expected IP:port such as 127.0.0.1:8787.")?;
+        }
+        let state_raw = prompt_value(
+            reader,
+            writer,
+            "State directory",
+            &state_dir.to_string_lossy(),
+        )?;
+        let default_ws = if args.workspaces_dir.is_none()
+            && existing_site.is_none()
+            && PathBuf::from(&state_raw) != state_dir
+        {
+            PathBuf::from(&state_raw).join("workspaces")
+        } else {
+            workspaces_dir.clone()
+        };
+        state_dir = PathBuf::from(state_raw);
+        workspaces_dir = PathBuf::from(prompt_value(
+            reader,
+            writer,
+            "Workspaces directory",
+            &default_ws.to_string_lossy(),
+        )?);
+        codex_wrapper = prompt_value(reader, writer, "Codex wrapper path or command", &codex_wrapper)?;
+        codex_bin = prompt_value(
+            reader,
+            writer,
+            "Codex CLI binary (leave empty to auto-find `codex` in PATH)",
+            &codex_bin,
+        )?;
+        meka_url = prompt_value(
+            reader,
+            writer,
+            "Optional Meka server URL (leave empty to disable)",
+            &meka_url,
+        )?;
+        directory_url = prompt_value(
+            reader,
+            writer,
+            "Optional federation directory URL (leave empty for standalone local mode)",
+            &directory_url,
+        )?;
+    }
+
+    let parsed_addr: SocketAddr = listen_addr
+        .parse()
+        .with_context(|| format!("Invalid listen address '{listen_addr}'"))?;
+
+    let codex_bin_opt = non_empty(Some(codex_bin));
+    let meka_url_opt = non_empty(Some(meka_url));
+    let directory_url_opt = non_empty(Some(directory_url));
+
+    let mut entries: Vec<ManagedWorkerSpec> = Vec::new();
+    if codex_bin_opt.is_some() || codex_wrapper != "misaka-worker-codex" {
+        entries.push(ManagedWorkerSpec {
+            name: "codex".into(),
+            wrapper: Some(codex_wrapper),
+            harness: Some("codex".into()),
+            harness_bin: codex_bin_opt,
+            meka_url: None,
+            enabled: Some(true),
+            env: Default::default(),
+        });
+    }
+    if let Some(url) = meka_url_opt {
+        entries.push(ManagedWorkerSpec {
+            name: "meka".into(),
+            wrapper: Some(meka_wrapper),
+            harness: Some("meka".into()),
+            harness_bin: None,
+            meka_url: Some(url),
+            enabled: Some(true),
+            env: Default::default(),
+        });
+    }
+
+    let mut http_obj = Map::new();
+    http_obj.insert("listen_addr".into(), Value::String(parsed_addr.to_string()));
+    if !parsed_addr.ip().is_loopback() {
+        http_obj.insert("allow_non_loopback".into(), Value::Bool(true));
+    }
+
+    let mut site_obj = Map::new();
+    site_obj.insert("id".into(), Value::String(site_id));
+    site_obj.insert("state_dir".into(), json!(state_dir));
+    site_obj.insert("http".into(), Value::Object(http_obj));
+    if let Some(dir_url) = directory_url_opt {
+        site_obj.insert("directory_url".into(), Value::String(dir_url));
+    }
+    site_obj.insert(
+        "workers".into(),
+        json!({
+            "managed": true,
+            "auto_discover": true,
+            "workspaces_dir": workspaces_dir,
+            "entries": entries,
+        }),
+    );
+
+    let doc = json!({ "site": site_obj });
+    let validated: Settings = serde_json::from_value(doc.clone())
+        .context("Generated configuration failed schema validation")?;
+    let _ = validated.site()?;
+
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Creating directory {}", parent.display()))?;
+    }
+    let formatted = serde_json::to_string_pretty(&doc)? + "\n";
+    std::fs::write(&target_path, &formatted)
+        .with_context(|| format!("Writing configuration to {}", target_path.display()))?;
+
+    if args.print {
+        write!(writer, "{formatted}")?;
+    }
+    writeln!(writer, "Wrote configuration to {}", target_path.display())?;
+    writeln!(
+        writer,
+        "Start with: misakas serve --config {}",
+        target_path.display()
+    )?;
+    writeln!(writer, "WebUI URL: http://{parsed_addr}/")?;
+    Ok(target_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn cli_parser_supports_bare_serve_configure_and_rejects_unknown_flags() {
+        assert_eq!(
+            parse_args([OsString::from("misakas")]).unwrap(),
+            CliCommand::Serve(ServeArgs::default())
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("serve"),
+                OsString::from("--listen"),
+                OsString::from("127.0.0.1:9000"),
+                OsString::from("--no-workers"),
+            ])
+            .unwrap(),
+            CliCommand::Serve(ServeArgs {
+                config: None,
+                listen: Some("127.0.0.1:9000".into()),
+                state_dir: None,
+                site_id: None,
+                no_workers: true,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("configure"),
+                OsString::from("--non-interactive"),
+                OsString::from("--site-id=solo"),
+            ])
+            .unwrap(),
+            CliCommand::Configure(ConfigureArgs {
+                site_id: Some("solo".into()),
+                non_interactive: true,
+                ..ConfigureArgs::default()
+            })
+        );
+        assert!(parse_args([OsString::from("misakas"), OsString::from("--bogus")]).is_err());
+        assert!(parse_args([OsString::from("misakas"), OsString::from("wat")]).is_err());
+    }
+
+    #[test]
+    fn configure_wizard_writes_valid_round_tripping_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_non_int = dir.path().join("nonint.json");
+        let args = ConfigureArgs {
+            config: Some(cfg_non_int.clone()),
+            site_id: Some("solo".into()),
+            listen: Some("127.0.0.1:18787".into()),
+            state_dir: Some(dir.path().join("solo-state")),
+            codex_bin: Some("/usr/bin/mock-codex".into()),
+            non_interactive: true,
+            ..ConfigureArgs::default()
+        };
+        let mut out = Vec::new();
+        run_configure(args, &mut Cursor::new(Vec::<u8>::new()), &mut out).unwrap();
+        let loaded = Settings::load_from_path(Some(&cfg_non_int)).unwrap();
+        let site = loaded.site().unwrap();
+        assert_eq!(site.site_id, "solo");
+        assert_eq!(site.listen_addr.port(), 18787);
+        assert_eq!(site.worker_entries.len(), 1);
+        assert_eq!(
+            site.worker_entries[0].harness_bin.as_deref(),
+            Some("/usr/bin/mock-codex")
+        );
+
+        let cfg_inter = dir.path().join("inter.json");
+        let input = b"my-box\n127.0.0.1:9191\n\n\n\n/opt/codex\nhttp://127.0.0.1:4100\n\n";
+        let mut out2 = Vec::new();
+        run_configure(
+            ConfigureArgs {
+                config: Some(cfg_inter.clone()),
+                ..ConfigureArgs::default()
+            },
+            &mut Cursor::new(&input[..]),
+            &mut out2,
+        )
+        .unwrap();
+        let loaded2 = Settings::load_from_path(Some(&cfg_inter)).unwrap();
+        let site2 = loaded2.site().unwrap();
+        assert_eq!(site2.site_id, "my-box");
+        assert_eq!(site2.listen_addr.port(), 9191);
+        assert_eq!(site2.worker_entries.len(), 2);
+        assert_eq!(
+            site2.worker_entries[1].meka_url.as_deref(),
+            Some("http://127.0.0.1:4100")
+        );
+    }
+}

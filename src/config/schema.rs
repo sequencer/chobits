@@ -1,11 +1,12 @@
 //! Nested JSON configuration schema and the legacy environment bindings.
 use crate::worker::WorkerMcpServer;
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub(super) site: SiteOptions,
@@ -17,156 +18,260 @@ pub struct Settings {
     pub(super) logging: LoggingOptions,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct SiteOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) id: Option<String>,
     pub(super) http: SiteHttpOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) database_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) directory_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) state_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) studio_dist: Option<PathBuf>,
     pub(super) compaction: SiteCompactionOptions,
+    pub(super) workers: SiteWorkersOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) require_spiffe_peers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) directory_spiffe_path: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct SiteHttpOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) public_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) listen_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) peer_listen_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) allow_non_loopback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) max_body_bytes: Option<usize>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct SiteCompactionOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) max_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) max_turns: Option<usize>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct SiteWorkersOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) managed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) auto_discover: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspaces_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) entries: Option<Vec<ManagedWorkerSpec>>,
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ManagedWorkerSpec {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrapper: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meka_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct DirectoryOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) listen_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) require_spiffe_read: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) database_path: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct WorkerOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) server_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) harness_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) conversation_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) server_spiffe_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) renew_interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) poll_interval_ms: Option<u64>,
     pub(super) codex: WorkerCodexOptions,
     pub(super) meka: WorkerMekaOptions,
     pub(super) mcp: WorkerMcpOptions,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct WorkerCodexOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) binary: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct WorkerMekaOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) permission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) token: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct WorkerMcpOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) servers: Option<Vec<WorkerMcpServer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) tool_timeout_secs: Option<u64>,
     #[serde(skip)]
     pub(super) env_servers: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct OpenBaoOptions {
     pub(super) mcp: OpenBaoMcpOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cert_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ca_cert: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) spiffe_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) approval_timeout_secs: Option<u64>,
-    #[serde(deserialize_with = "string_list")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_list"
+    )]
     pub(super) allowed_prefixes: Option<Vec<String>>,
     pub(super) gate: OpenBaoGateOptions,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct OpenBaoMcpOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) listen_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) allow_non_loopback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) command_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) caller_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) token: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct OpenBaoGateOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) spiffe_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) client_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) listen_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) plaintext: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) public_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) audit_listen_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) approver_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) decision_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) audit_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) im_webhook_url: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct SandboxOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) bwrap_bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) mask_paths: Option<Vec<PathBuf>>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct SpiffeOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) socket: Option<String>,
-    #[serde(deserialize_with = "string_list")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_list"
+    )]
     pub(crate) trust_domains: Option<Vec<String>>,
     pub(crate) tls: SpiffeTlsOptions,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct SpiffeTlsOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cert: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) bundle: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct LoggingOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) filter: Option<String>,
 }
 
@@ -196,6 +301,8 @@ impl Settings {
         env.string("MISAKAS_DIRECTORY_URL", &mut self.site.directory_url);
         env.path("MISAKAS_STATE_DIR", &mut self.site.state_dir);
         env.path("MISAKAS_STUDIO_DIST", &mut self.site.studio_dist);
+        env.flag("MISAKAS_MANAGED_WORKERS", &mut self.site.workers.managed);
+        env.path("MISAKAS_WORKSPACES_DIR", &mut self.site.workers.workspaces_dir);
         if let Some(raw) = read("MISAKAS_LISTEN_ADDR") {
             self.site.http.listen_addr = Some(raw.into_string().map_err(|_| {
                 anyhow::anyhow!("MISAKAS_LISTEN_ADDR must be an IP address and port")

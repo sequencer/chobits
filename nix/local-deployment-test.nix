@@ -144,5 +144,132 @@ pkgs.testers.runNixOSTest {
     status, discovered = http_call("GET", "http://127.0.0.1:8787/fed/v1/discover?q=assistant")
     assert status == 200
     assert [r["address"] for r in discovered["resources"]] == ["assistant@workstation"], discovered
+
+    # Phase 3 check 1 & 2: Embedded console HTML, unmanaged worker snapshot, and /fed/* 404 isolation.
+    html = workstation.succeed("curl -fsS http://127.0.0.1:8787/")
+    assert "Misakas Console" in html, html[:200]
+    status, wk_snap = http_call("GET", "http://127.0.0.1:8787/fed/v1/local/workers")
+    assert status == 200 and wk_snap["managed"] is False and wk_snap["workers"] == [], (status, wk_snap)
+    not_found_code = workstation.succeed(
+        "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/does-not-exist"
+    ).strip()
+    assert not_found_code == "404", not_found_code
+
+    # Phase 3 check 3 & 4: `misakas configure --non-interactive` with a mock codex binary.
+    import shlex, textwrap
+
+    mock_codex_src = textwrap.dedent("""\
+        #!${pkgs.python3}/bin/python3
+        import json, os, sys
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            rpc_id = msg.get("id")
+            params = msg.get("params") or {}
+            if method == "initialize":
+                print(json.dumps({"id": rpc_id, "result": {"serverInfo": {"name": "mock-codex"}}}), flush=True)
+            elif method == "thread/start":
+                print(json.dumps({"id": rpc_id, "result": {"thread": {"id": "th-solo-1"}}}), flush=True)
+            elif method == "turn/start":
+                print(json.dumps({"id": rpc_id, "result": {}}), flush=True)
+                tid = params.get("threadId", "th-solo-1")
+                text = ((params.get("input") or [{}])[0]).get("text", "")
+                print(json.dumps({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": "turn-1"}}}), flush=True)
+                reply = f"cwd={os.getcwd()}|len={len(text)}"
+                print(json.dumps({
+                    "method": "item/completed",
+                    "params": {"threadId": tid, "item": {"type": "agentMessage", "text": reply}},
+                }), flush=True)
+                print(json.dumps({
+                    "method": "turn/completed",
+                    "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}},
+                }), flush=True)
+        """)
+    write_py = f"import pathlib; p = pathlib.Path('/tmp/mock-codex'); p.write_text({mock_codex_src!r}); p.chmod(0o755)"
+    workstation.succeed(f"python3 -c {shlex.quote(write_py)}")
+    workstation.succeed(
+        "${misakasPkg}/bin/misakas configure --non-interactive "
+        "--config /tmp/solo.json --site-id solo --listen 127.0.0.1:18787 "
+        "--state-dir /tmp/solo-state --codex-bin /tmp/mock-codex"
+    )
+    workstation.succeed("test -f /tmp/solo.json")
+
+    # Phase 3 check 5: Standalone `misakas serve` auto-starts worker, handles a turn, and cleans up on SIGTERM.
+    import time
+
+    workstation.succeed(
+        "nohup ${misakasPkg}/bin/misakas serve --config /tmp/solo.json >/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid"
+    )
+    solo_pid = int(workstation.succeed("cat /tmp/solo.pid").strip())
+    workstation.wait_for_open_port(18787)
+
+    solo_html = workstation.succeed("curl -fsS http://127.0.0.1:18787/")
+    assert "Misakas Console" in solo_html, solo_html[:200]
+
+    worker_pid = None
+    snap = None
+    for _ in range(50):
+        st_w, snap = http_call("GET", "http://127.0.0.1:18787/fed/v1/local/workers")
+        if st_w == 200 and snap and snap["managed"] and snap["workers"] and snap["workers"][0]["state"] == "running":
+            worker_pid = snap["workers"][0]["pid"]
+            if worker_pid is not None:
+                break
+        time.sleep(0.1)
+    assert worker_pid is not None, f"Managed codex worker did not become running: {snap}"
+
+    http_call("POST", "http://127.0.0.1:18787/fed/v1/users/map", {
+        "issuer": "misakas://local",
+        "subject": "owner",
+        "local_name": "owner",
+        "display_name": "Local Owner",
+    })
+    http_call("POST", "http://127.0.0.1:18787/fed/v1/directory/publish", {
+        "address": "assistant@solo",
+        "kind": "conversation",
+        "description": "Solo Assistant",
+        "capabilities": {"harness": "codex"},
+    })
+    st_msg, msg_res = http_call(
+        "POST",
+        "http://127.0.0.1:18787/fed/v1/messages",
+        {
+            "idempotency_key": "solo-msg-1",
+            "to": ["assistant@solo"],
+            "kind": "job_request",
+            "payload": {"text": "hello solo workspace", "harness": "codex"},
+        },
+        headers={"x-auth-issuer": "misakas://local", "x-auth-subject": "owner"},
+    )
+    assert st_msg in (200, 202), (st_msg, msg_res)
+
+    done = False
+    for _ in range(80):
+        _, st_body = http_call("GET", f"http://127.0.0.1:18787/fed/v1/messages/{msg_res['message_id']}")
+        if any(d.get("result_verified") for d in st_body.get("deliveries", [])):
+            done = True
+            break
+        time.sleep(0.15)
+    assert done, "Timed out waiting for solo standalone turn result"
+
+    _, owner_mb = http_call("GET", "http://127.0.0.1:18787/fed/v1/conversations/owner@solo/mailbox")
+    assert owner_mb["entries"], owner_mb
+    _, snap_conv = http_call("GET", "http://127.0.0.1:18787/fed/v1/conversations/assistant@solo/snapshot")
+    reply_text = snap_conv["canonical_history"][-1]["content"]
+    assert "/tmp/solo-state/workspaces/assistant_at_solo" in reply_text, reply_text
+
+    workstation.succeed(f"kill -TERM {solo_pid}")
+    exited = False
+    for _ in range(50):
+        rc_main = workstation.execute(f"kill -0 {solo_pid}")[0]
+        rc_worker = workstation.execute(f"kill -0 {worker_pid}")[0]
+        if rc_main != 0 and rc_worker != 0:
+            exited = True
+            break
+        time.sleep(0.1)
+    assert exited, f"Expected solo ({solo_pid}) and worker ({worker_pid}) to exit after SIGTERM"
   '';
 }

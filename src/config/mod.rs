@@ -14,7 +14,9 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 mod schema;
-pub use schema::Settings;
+pub use schema::{ManagedWorkerSpec, Settings};
+
+use std::path::PathBuf;
 
 pub(crate) trait TextSetting {
     fn trimmed(&self) -> Option<&str>;
@@ -41,15 +43,80 @@ impl TextSetting for Option<String> {
     }
 }
 
+pub fn default_config_path_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(dir) = env("XDG_CONFIG_HOME")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(dir).join("misakas").join("config.json"));
+    }
+    let home = env("HOME")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("misakas")
+            .join("config.json"),
+    )
+}
+
+pub fn default_config_path() -> Option<PathBuf> {
+    default_config_path_with(|key| std::env::var_os(key))
+}
+
+pub fn default_state_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(dir) = env("XDG_DATA_HOME")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(dir).join("misakas"));
+    }
+    let home = env("HOME")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("misakas"),
+    )
+}
+
+pub fn default_state_dir() -> Option<PathBuf> {
+    default_state_dir_with(|key| std::env::var_os(key))
+}
+
 impl Settings {
     pub fn load() -> Result<Self> {
-        Self::load_with(|key| std::env::var_os(key))
+        Self::load_from_path(None)
     }
 
-    fn load_with(env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
-        let mut settings: Settings = match env("MISAKAS_CONFIG_FILE") {
+    pub fn load_from_path(explicit_config: Option<&Path>) -> Result<Self> {
+        Self::load_with_override(explicit_config, |key| std::env::var_os(key))
+    }
+
+    pub fn load_with(env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        Self::load_with_override(None, env)
+    }
+
+    pub fn load_with_override(
+        explicit_config: Option<&Path>,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self> {
+        let env_config = env("MISAKAS_CONFIG_FILE")
+            .and_then(|v| v.into_string().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let default_config = default_config_path_with(&env).filter(|p| p.is_file());
+
+        let mut settings: Settings = match explicit_config.or(env_config.as_deref()).or(default_config.as_deref()) {
             Some(path) => {
-                let path = Path::new(&path);
                 let input = std::fs::File::open(path)
                     .with_context(|| format!("Opening configuration file {}", path.display()))?;
                 serde_json::from_reader(input)
@@ -57,8 +124,32 @@ impl Settings {
             }
             None => Settings::default(),
         };
-        settings.apply_environment(env)?;
+        settings.apply_environment(&env)?;
+        if settings.site.state_dir.is_none() {
+            settings.site.state_dir = default_state_dir_with(&env);
+        }
         Ok(settings)
+    }
+
+    pub fn apply_cli_serve_overrides(
+        &mut self,
+        listen_addr: Option<&str>,
+        state_dir: Option<&Path>,
+        site_id: Option<&str>,
+        no_workers: bool,
+    ) {
+        if let Some(addr) = listen_addr {
+            self.site.http.listen_addr = Some(addr.to_owned());
+        }
+        if let Some(dir) = state_dir {
+            self.site.state_dir = Some(dir.to_path_buf());
+        }
+        if let Some(id) = site_id {
+            self.site.id = Some(id.to_owned());
+        }
+        if no_workers {
+            self.site.workers.managed = Some(false);
+        }
     }
 
     pub fn log_filter(&self) -> &str {
@@ -241,5 +332,76 @@ mod tests {
         assert!(load().is_err());
         std::fs::write(&path, r#"{"site":{"http":{"max_body_byts":20}}}"#).unwrap();
         assert!(load().is_err());
+    }
+
+    #[test]
+    fn xdg_default_config_and_state_dir_and_explicit_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdg_cfg_dir = dir.path().join("xdg-cfg").join("misakas");
+        let xdg_data_dir = dir.path().join("xdg-data");
+        std::fs::create_dir_all(&xdg_cfg_dir).unwrap();
+        std::fs::write(
+            xdg_cfg_dir.join("config.json"),
+            json!({
+                "site": {
+                    "id": "from-xdg",
+                    "workers": {
+                        "managed": true,
+                        "auto_discover": false,
+                        "entries": [
+                            {"name": "codex", "harness": "codex", "env": {"FOO": "bar"}}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let explicit_path = dir.path().join("explicit.json");
+        std::fs::write(
+            &explicit_path,
+            json!({
+                "site": {
+                    "id": "from-explicit",
+                    "workers": {"managed": false}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let xdg_loaded = Settings::load_with_override(None, |key| match key {
+            "XDG_CONFIG_HOME" => Some(dir.path().join("xdg-cfg").into_os_string()),
+            "XDG_DATA_HOME" => Some(xdg_data_dir.clone().into_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        let xdg_site = xdg_loaded.site().unwrap();
+        assert_eq!(xdg_site.site_id, "from-xdg");
+        assert_eq!(xdg_site.state_dir, xdg_data_dir.join("misakas"));
+        assert_eq!(
+            xdg_site.workspaces_dir,
+            xdg_data_dir.join("misakas").join("workspaces")
+        );
+        assert!(xdg_site.managed_workers);
+        assert!(!xdg_site.auto_discover_workers);
+        assert_eq!(xdg_site.worker_entries.len(), 1);
+        assert_eq!(xdg_site.worker_entries[0].env.get("FOO").map(String::as_str), Some("bar"));
+
+        let explicit_loaded = Settings::load_with_override(Some(&explicit_path), |key| match key {
+            "XDG_CONFIG_HOME" => Some(dir.path().join("xdg-cfg").into_os_string()),
+            "MISAKAS_CONFIG_FILE" => Some(dir.path().join("nonexistent.json").into_os_string()),
+            "HOME" => Some(dir.path().as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let explicit_site = explicit_loaded.site().unwrap();
+        assert_eq!(explicit_site.site_id, "from-explicit");
+        assert!(!explicit_site.managed_workers);
+        assert_eq!(
+            explicit_site.state_dir,
+            dir.path().join(".local").join("share").join("misakas")
+        );
     }
 }

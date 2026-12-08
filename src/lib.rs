@@ -1,10 +1,13 @@
 //! Misakas federation agent framework library.
 
+pub mod cli;
 pub mod config;
 pub mod federation;
 pub mod openbao;
 pub mod sandbox;
 pub mod spiffe;
+pub mod supervisor;
+pub mod webui;
 pub mod worker;
 
 use anyhow::{Context, Result};
