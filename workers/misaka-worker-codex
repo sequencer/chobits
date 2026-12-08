@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""Pure Python stdlib Misakas worker adapter for Codex (`codex app-server --listen stdio://`)."""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+from misaka_worker import (
+    TurnContext,
+    WorkerClient,
+    WorkerConfig,
+    load_worker_config,
+    run_forever,
+    scrub_sensitive_env,
+    wrap_bwrap,
+)
+
+
+HANDSHAKE_TIMEOUT_SECS = 30.0
+COMPACT_TIMEOUT_SECS = 120.0
+FRAME_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+class CodexWire:
+    """Line-delimited JSON-RPC transport over `codex app-server` stdin/stdout."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]):
+        self.proc = proc
+        self.msg_queue: "queue.Queue[dict[str, Any] | Exception | None]" = queue.Queue()
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        stdout = self.proc.stdout
+        assert stdout is not None
+        try:
+            while True:
+                line = stdout.readline(FRAME_LIMIT_BYTES + 1)
+                if not line:
+                    self.msg_queue.put(None)
+                    return
+                if len(line) > FRAME_LIMIT_BYTES:
+                    self.msg_queue.put(RuntimeError("Codex JSON-RPC frame exceeds 64 MiB"))
+                    return
+                if not line.strip():
+                    continue
+                self.msg_queue.put(json.loads(line.decode("utf-8")))
+        except Exception as err:  # noqa: BLE001
+            self.msg_queue.put(err)
+
+    def send(self, obj: dict[str, Any]) -> None:
+        stdin = self.proc.stdin
+        assert stdin is not None
+        payload = (json.dumps(obj) + "\n").encode("utf-8")
+        stdin.write(payload)
+        stdin.flush()
+
+    def read_next(self, timeout: float | None = None) -> dict[str, Any]:
+        item = self.msg_queue.get(timeout=timeout)
+        if item is None:
+            raise RuntimeError("Codex app-server disconnected")
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def rpc(
+        self,
+        rpc_id: int,
+        method: str,
+        params: dict[str, Any],
+        timeout: float = HANDSHAKE_TIMEOUT_SECS,
+    ) -> dict[str, Any]:
+        self.send({"id": rpc_id, "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = max(0.01, deadline - time.monotonic())
+            try:
+                msg = self.read_next(timeout=remaining)
+            except queue.Empty as err:
+                raise TimeoutError(f"Codex RPC '{method}' timed out") from err
+            if "method" in msg:
+                if "id" in msg:
+                    self.send(
+                        {
+                            "id": msg["id"],
+                            "error": {"code": -32601, "message": "Unsupported client request"},
+                        }
+                    )
+            elif msg.get("id") == rpc_id:
+                if "error" in msg and msg["error"] is not None:
+                    raise RuntimeError(f"{method}: {msg['error'].get('message')}")
+                return msg.get("result") or {}
+
+    def close(self) -> None:
+        for stream in (self.proc.stdin, self.proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+
+class CodexWorkerAdapter:
+    def __init__(self, cfg: WorkerConfig, codex_bin: str):
+        self.cfg = cfg
+        self.harness_name = cfg.harness_name
+        self.codex_bin = codex_bin
+        self.sandbox = "read-only"
+        self.approval_policy = "never"
+        self.supports_steer = True
+
+    def _spawn(self, cwd: str) -> subprocess.Popen[bytes]:
+        raw_cmd = [self.codex_bin, "app-server", "--listen", "stdio://"]
+        for mcp in self.cfg.mcp_servers:
+            raw_cmd.extend(["-c", f"mcp_servers.{mcp['name']}.url={json.dumps(mcp['url'])}"])
+            if mcp.get("tool_timeout_secs") is not None:
+                raw_cmd.extend(
+                    ["-c", f"mcp_servers.{mcp['name']}.tool_timeout_sec={int(mcp['tool_timeout_secs'])}"]
+                )
+        cmd = wrap_bwrap(raw_cmd, self.cfg.bwrap_bin, self.cfg.sandbox_mask_paths)
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            env=scrub_sensitive_env(),
+        )
+
+    def _execute_compaction_turn(self, ctx: TurnContext, wire: CodexWire) -> dict[str, Any]:
+        can_resume = not ctx.needs_portable_handoff(self.harness_name)
+        existing_tid: str | None = None
+        if can_resume:
+            tid = (ctx.turn.get("harness_binding") or {}).get("codex_thread_id")
+            if isinstance(tid, str):
+                existing_tid = tid
+
+        native_compacted = False
+        preserved_tid: str | None = None
+
+        if existing_tid:
+            try:
+                wire.rpc(
+                    2,
+                    "thread/resume",
+                    {
+                        "threadId": existing_tid,
+                        "cwd": ctx.working_dir,
+                        "sandbox": self.sandbox,
+                        "approvalPolicy": self.approval_policy,
+                    },
+                )
+                wire.rpc(3, "thread/compact/start", {"threadId": existing_tid})
+                saw_turn_started = False
+                deadline = time.monotonic() + COMPACT_TIMEOUT_SECS
+                while time.monotonic() < deadline:
+                    msg = wire.read_next(timeout=max(0.05, deadline - time.monotonic()))
+                    method = msg.get("method")
+                    if not isinstance(method, str):
+                        continue
+                    if "id" in msg:
+                        wire.send(
+                            {
+                                "id": msg["id"],
+                                "error": {"code": -32601, "message": "Unsupported client request"},
+                            }
+                        )
+                        continue
+                    params = msg.get("params") or {}
+                    if params.get("threadId") is not None and params.get("threadId") != existing_tid:
+                        continue
+                    if method == "turn/started":
+                        saw_turn_started = True
+                    elif method == "turn/completed":
+                        status = (params.get("turn") or {}).get("status") or "completed"
+                        if status not in ("failed", "interrupted", "cancelled"):
+                            native_compacted = True
+                            preserved_tid = existing_tid
+                            try:
+                                ctx.checkpoint(
+                                    "native_compaction_completed",
+                                    {"harness": self.harness_name, "thread_id": existing_tid},
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+                        break
+                    elif method == "thread/compacted" and not saw_turn_started:
+                        native_compacted = True
+                        preserved_tid = existing_tid
+                        try:
+                            ctx.checkpoint(
+                                "native_compaction_completed",
+                                {"harness": self.harness_name, "thread_id": existing_tid},
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Disposable summarization thread for portable plaintext summary.
+        tmp_thread = wire.rpc(
+            10,
+            "thread/start",
+            {
+                "cwd": ctx.working_dir,
+                "sandbox": "read-only",
+                "approvalPolicy": "never",
+            },
+        )
+        tmp_tid = (tmp_thread.get("thread") or {}).get("id")
+        if not isinstance(tmp_tid, str):
+            raise RuntimeError("Missing temporary Codex thread id for compaction summary")
+
+        turn_params: dict[str, Any] = {
+            "threadId": tmp_tid,
+            "input": [{"type": "text", "text": ctx.build_compaction_prompt()}],
+        }
+        model = ctx.model_hint()
+        if model:
+            turn_params["model"] = model
+        wire.send({"id": 11, "method": "turn/start", "params": turn_params})
+
+        summary_text = ""
+        outcome = "completed"
+        while True:
+            msg = wire.read_next()
+            method = msg.get("method")
+            if isinstance(method, str):
+                if "id" in msg:
+                    wire.send(
+                        {
+                            "id": msg["id"],
+                            "error": {"code": -32601, "message": "Unsupported client request"},
+                        }
+                    )
+                    continue
+                params = msg.get("params") or {}
+                if params.get("threadId") is not None and params.get("threadId") != tmp_tid:
+                    continue
+                if method == "item/agentMessage/delta":
+                    delta = params.get("delta")
+                    if isinstance(delta, str):
+                        summary_text += delta
+                elif method == "item/completed":
+                    item = params.get("item") or {}
+                    if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                        summary_text = item["text"]
+                elif method == "turn/completed":
+                    status = (params.get("turn") or {}).get("status") or "completed"
+                    if status == "failed":
+                        outcome = "failed"
+                    elif status in ("interrupted", "cancelled"):
+                        outcome = "cancelled"
+                    else:
+                        outcome = "completed"
+                    break
+            elif msg.get("id") == 11 and msg.get("error") is not None:
+                err = msg["error"]
+                summary_text = err.get("message") or "Codex rejected compaction turn/start"
+                outcome = "failed"
+                break
+
+        binding = (
+            {
+                "codex_thread_id": preserved_tid,
+                "bound_harness": self.harness_name,
+                "bound_worker_id": ctx.worker_id,
+            }
+            if preserved_tid
+            else None
+        )
+        return {
+            "outcome": outcome,
+            "final_text": summary_text,
+            "summary": None,
+            "harness_binding": binding,
+            "native_compacted": native_compacted,
+            "declared_artifacts": [],
+        }
+
+    def execute_turn(self, ctx: TurnContext) -> dict[str, Any]:
+        proc = self._spawn(ctx.working_dir)
+        wire = CodexWire(proc)
+        try:
+            wire.rpc(
+                1,
+                "initialize",
+                {"clientInfo": {"name": "misaka-worker-codex", "version": "0.1.0"}},
+            )
+            wire.send({"method": "initialized"})
+
+            if ctx.is_compaction_turn():
+                return self._execute_compaction_turn(ctx, wire)
+
+            handoff = ctx.needs_portable_handoff(self.harness_name)
+            existing_tid = None
+            if not handoff:
+                raw_tid = (ctx.turn.get("harness_binding") or {}).get("codex_thread_id")
+                if isinstance(raw_tid, str):
+                    existing_tid = raw_tid
+
+            thread_opts: dict[str, Any] = {
+                "cwd": ctx.working_dir,
+                "sandbox": self.sandbox,
+                "approvalPolicy": self.approval_policy,
+            }
+            if existing_tid:
+                try:
+                    thread_result = wire.rpc(2, "thread/resume", {**thread_opts, "threadId": existing_tid})
+                except Exception:  # noqa: BLE001
+                    handoff = True
+                    thread_result = wire.rpc(2, "thread/start", thread_opts)
+            else:
+                thread_result = wire.rpc(2, "thread/start", thread_opts)
+
+            thread_id = (thread_result.get("thread") or {}).get("id")
+            if not isinstance(thread_id, str):
+                raise RuntimeError("Missing Codex thread id")
+
+            binding: dict[str, Any] = {
+                "codex_thread_id": thread_id,
+                "bound_harness": self.harness_name,
+                "bound_worker_id": ctx.worker_id,
+            }
+            latest_comp = ctx.turn.get("latest_compaction")
+            if latest_comp is not None:
+                binding["synced_compaction_id"] = latest_comp["id"]
+
+            ctx.checkpoint(
+                "harness_bound",
+                {
+                    "harness": self.harness_name,
+                    "worker_id": ctx.worker_id,
+                    "thread_id": thread_id,
+                    "portable_handoff": handoff,
+                },
+                binding,
+            )
+
+            turn_params: dict[str, Any] = {
+                "threadId": thread_id,
+                "input": [{"type": "text", "text": ctx.build_portable_prompt(handoff)}],
+            }
+            model = ctx.model_hint()
+            if model:
+                turn_params["model"] = model
+
+            rpc_id = 10
+            wire.send({"id": rpc_id, "method": "turn/start", "params": turn_params})
+
+            native_turn_id: str | None = None
+            accumulated_text = ""
+            outcome = "completed"
+
+            while True:
+                while not ctx.controls.empty():
+                    ctrl = ctx.controls.get_nowait()
+                    if ctrl.kind == "steer" and native_turn_id is not None:
+                        rpc_id += 1
+                        wire.send(
+                            {
+                                "id": rpc_id,
+                                "method": "turn/steer",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "turnId": native_turn_id,
+                                    "input": [{"type": "text", "text": ctrl.data["instruction"]}],
+                                },
+                            }
+                        )
+                        try:
+                            ctx.checkpoint(
+                                "turn_steered",
+                                {
+                                    "steer_id": ctrl.data["id"],
+                                    "instruction": ctrl.data["instruction"],
+                                },
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    elif ctrl.kind == "cancel":
+                        rpc_id += 1
+                        wire.send(
+                            {
+                                "id": rpc_id,
+                                "method": "turn/interrupt",
+                                "params": {"threadId": thread_id},
+                            }
+                        )
+                        try:
+                            ctx.checkpoint("cancel_forwarded", {"reason": ctrl.data})
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                try:
+                    msg = wire.read_next(timeout=0.05)
+                except queue.Empty:
+                    continue
+
+                method = msg.get("method")
+                if isinstance(method, str):
+                    if "id" in msg:
+                        wire.send(
+                            {
+                                "id": msg["id"],
+                                "error": {"code": -32601, "message": "Unsupported client request"},
+                            }
+                        )
+                        continue
+                    params = msg.get("params") or {}
+                    if params.get("threadId") is not None and params.get("threadId") != thread_id:
+                        continue
+                    if method == "turn/started":
+                        tid = (params.get("turn") or {}).get("id") or params.get("turnId")
+                        if isinstance(tid, str):
+                            native_turn_id = tid
+                        try:
+                            ctx.checkpoint("native_turn_started", {"native_turn_id": native_turn_id})
+                        except Exception:  # noqa: BLE001
+                            pass
+                    elif method == "item/agentMessage/delta":
+                        delta = params.get("delta")
+                        if isinstance(delta, str):
+                            accumulated_text += delta
+                    elif method == "item/completed":
+                        item = params.get("item") or {}
+                        if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                            accumulated_text = item["text"]
+                            try:
+                                ctx.checkpoint("message_checkpoint", {"text": accumulated_text})
+                            except Exception:  # noqa: BLE001
+                                pass
+                    elif method == "turn/completed":
+                        status = (params.get("turn") or {}).get("status") or "completed"
+                        if status == "failed":
+                            if not accumulated_text:
+                                accumulated_text = (
+                                    ((params.get("turn") or {}).get("error") or {}).get("message")
+                                    or "Codex turn failed"
+                                )
+                            outcome = "failed"
+                        elif status in ("interrupted", "cancelled"):
+                            outcome = "cancelled"
+                        else:
+                            outcome = "completed"
+                        break
+                elif msg.get("id") == 10 and msg.get("error") is not None:
+                    accumulated_text = (msg["error"] or {}).get("message") or "Codex rejected turn/start"
+                    outcome = "failed"
+                    break
+
+            return {
+                "outcome": outcome,
+                "final_text": accumulated_text,
+                "summary": None,
+                "harness_binding": binding,
+                "native_compacted": False,
+                "declared_artifacts": [],
+            }
+        finally:
+            wire.close()
+
+
+def main() -> None:
+    cfg = load_worker_config("codex")
+    codex_cfg = (cfg.file_cfg.get("worker") or {}).get("codex") or {}
+    codex_bin = (
+        os.environ.get("MISAKAS_CODEX_BIN")
+        or codex_cfg.get("binary")
+        or shutil.which("codex")
+        or "codex"
+    )
+    adapter = CodexWorkerAdapter(cfg, str(codex_bin))
+    client = WorkerClient(cfg.server_url, cfg.token)
+    run_forever(cfg, client, adapter)
+
+
+if __name__ == "__main__":
+    main()

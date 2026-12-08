@@ -1,2 +1,4 @@
 /target/
 /.misakas/
+__pycache__/
+*.py[cod]

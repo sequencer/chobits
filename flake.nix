@@ -20,11 +20,23 @@
                 ./Cargo.lock
                 ./src
                 ./sql
+                ./workers
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.pkg-config ];
+            nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
             buildInputs = [ pkgs.sqlite ];
+            postInstall = ''
+              mkdir -p "$out/lib/misakas"
+              cp workers/misaka_worker.py "$out/lib/misakas/misaka_worker.py"
+              for script in misaka-worker-codex misaka-worker-meka; do
+                install -m 0755 "workers/$script" "$out/bin/$script"
+                substituteInPlace "$out/bin/$script" \
+                  --replace-fail "#!/usr/bin/env python3" "#!${pkgs.python3}/bin/python3"
+                wrapProgram "$out/bin/$script" \
+                  --prefix PYTHONPATH : "$out/lib/misakas"
+              done
+            '';
             # Unit & integration tests run via `cargo test` and NixOS VMs (`checks.<system>.*`).
             doCheck = false;
           };
@@ -72,7 +84,7 @@
 
       devShells = forEachSystem (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc rustfmt nodejs_24 codex bubblewrap sqlite ];
+          packages = with pkgs; [ cargo rustc rustfmt nodejs_24 codex bubblewrap sqlite python3 ];
         };
       });
     };

@@ -70,7 +70,7 @@ pub struct SiteConfig {
     /// Optional automatic compaction trigger: max uncompacted canonical characters before queuing `/compact`.
     #[builder(default, setter(into))]
     pub auto_compact_max_chars: Option<usize>,
-    /// Optional hot-reloading SPIFFE X.509-SVID source for mTLS peering, directory, and worker auth.
+    /// Optional hot-reloading SPIFFE X.509-SVID source for mTLS peering and directory auth.
     #[builder(default, setter(into))]
     pub spiffe_svid: Option<Arc<crate::spiffe::SpiffeSvidSource>>,
     /// Trust domains authorized to connect over SPIFFE mTLS (defaults to local SVID trust domain if empty).
@@ -79,9 +79,6 @@ pub struct SiteConfig {
     /// Require verified SPIFFE `/site/<origin_site>` mTLS identity on `/fed/v1/inbox` and `/fed/v1/peer/*`.
     #[builder(default)]
     pub require_spiffe_peers: bool,
-    /// Require verified SPIFFE `/worker/<site_id>/<name>` mTLS identity on `/fed/v1/worker/*`.
-    #[builder(default)]
-    pub require_spiffe_workers: bool,
     /// Expected SPIFFE path of the shared directory service (default `/directory`).
     #[builder(default = "/directory".to_owned(), setter(into))]
     pub directory_spiffe_path: String,
@@ -122,8 +119,7 @@ impl SiteConfig {
             .auto_compact_max_chars(settings.compact_chars)
             .spiffe_svid(transport.svid.clone())
             .spiffe_trust_domains(transport.domains.clone())
-            .require_spiffe_peers(tls && settings.require_peers)
-            .require_spiffe_workers(tls && settings.require_workers);
+            .require_spiffe_peers(tls && settings.require_peers);
         match settings.directory_path.as_deref() {
             Some(path) if tls => builder.directory_spiffe_path(path).build(),
             _ => builder.build(),
@@ -149,10 +145,10 @@ impl FederationEngine {
     /// Open the site's SQLite schema, initialize ML-DSA-44 identity, record site metadata,
     /// and run startup recovery (sweeping expired leases and admitting waiting requests).
     pub async fn open(mut config: SiteConfig) -> Result<Self> {
-        if config.require_spiffe_peers || config.require_spiffe_workers {
+        if config.require_spiffe_peers {
             anyhow::ensure!(
                 config.spiffe_svid.is_some(),
-                "SPIFFE enforcement enabled without an initialized SpiffeSvidSource"
+                "SPIFFE peer enforcement enabled without an initialized SpiffeSvidSource"
             );
         }
         if let Some(svid) = &config.spiffe_svid

@@ -28,7 +28,6 @@ pub(super) struct SiteOptions {
     pub(super) studio_dist: Option<PathBuf>,
     pub(super) compaction: SiteCompactionOptions,
     pub(super) require_spiffe_peers: Option<bool>,
-    pub(super) require_spiffe_workers: Option<bool>,
     pub(super) directory_spiffe_path: Option<String>,
 }
 
@@ -37,6 +36,7 @@ pub(super) struct SiteOptions {
 pub(super) struct SiteHttpOptions {
     pub(super) public_url: Option<String>,
     pub(super) listen_addr: Option<String>,
+    pub(super) peer_listen_addr: Option<String>,
     pub(super) allow_non_loopback: Option<bool>,
     pub(super) max_body_bytes: Option<usize>,
 }
@@ -201,6 +201,7 @@ impl Settings {
                 anyhow::anyhow!("MISAKAS_LISTEN_ADDR must be an IP address and port")
             })?);
         }
+        env.string("MISAKAS_PEER_LISTEN_ADDR", &mut self.site.http.peer_listen_addr);
         env.flag(
             "MISAKAS_FEDERATION_ALLOW_NON_LOOPBACK",
             &mut self.site.http.allow_non_loopback,
@@ -223,10 +224,6 @@ impl Settings {
         env.flag(
             "MISAKAS_REQUIRE_SPIFFE_PEERS",
             &mut self.site.require_spiffe_peers,
-        );
-        env.flag(
-            "MISAKAS_REQUIRE_SPIFFE_WORKERS",
-            &mut self.site.require_spiffe_workers,
         );
         env.string(
             "MISAKAS_DIRECTORY_SPIFFE_PATH",

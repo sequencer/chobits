@@ -13,14 +13,6 @@ name = "misakas"
 path = "src/main.rs"
 
 [[bin]]
-name = "misaka-codex"
-path = "src/bin/misaka-codex.rs"
-
-[[bin]]
-name = "misaka-meka"
-path = "src/bin/misaka-meka.rs"
-
-[[bin]]
 name = "misaka-directory"
 path = "src/bin/misaka-directory.rs"
 

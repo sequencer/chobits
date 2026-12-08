@@ -163,6 +163,14 @@ let
     (anySiteUnitEnabled && cfg.group == "misakas")
     || lib.any (w: w.group == "misakas") (lib.attrValues enabledCodexWorkers);
 
+  effectivePeerListenAddress =
+    if cfg.peerListenAddress != null then
+      cfg.peerListenAddress
+    else if cfg.spiffe.enable then
+      "0.0.0.0"
+    else
+      null;
+
   codexWorkerSubmodule =
     { name, config, ... }:
     let
@@ -200,13 +208,9 @@ let
 
         serverUrl = lib.mkOption {
           type = lib.types.str;
-          default =
-            let
-              scheme = if cfg.spiffe.enable then "https" else "http";
-            in
-            "${scheme}://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
-          defaultText = lib.literalExpression ''"<http|https>://<listenAddress>:<port>"'';
-          description = "Misakas HTTP(S) base URL polled by this worker (`MISAKAS_SERVER_URL`).";
+          default = "http://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
+          defaultText = lib.literalExpression ''"http://<listenAddress>:<port>"'';
+          description = "Misakas local HTTP base URL polled by this worker (`MISAKAS_SERVER_URL`).";
         };
 
         codexPackage = lib.mkOption {
@@ -238,7 +242,13 @@ let
           type = lib.types.str;
           default = cfg.workingDirectory;
           defaultText = lib.literalExpression "config.services.misakas.workingDirectory";
-          description = "Working directory passed to `misaka-codex` and Codex sessions.";
+          description = "Working directory passed to `misaka-worker-codex` and Codex sessions.";
+        };
+
+        workspacesDir = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional root directory for isolated per-conversation workspace directories (`MISAKAS_WORKSPACES_DIR`).";
         };
 
         user = lib.mkOption {
@@ -313,19 +323,40 @@ in
       type = lib.types.package;
       default = defaultPkg;
       defaultText = lib.literalExpression "pkgs.misakas";
-      description = "The Misakas package providing `misakas`, `misaka-codex`, `misaka-meka`, and `misaka-directory`.";
+      description = "The Misakas package providing `misakas`, `misaka-worker-codex`, `misaka-worker-meka`, and `misaka-directory`.";
     };
 
     listenAddress = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1";
-      description = "IP address for the Misakas HTTP server to bind to.";
+      description = "IP address for the Misakas local HTTP server to bind to.";
     };
 
     port = lib.mkOption {
       type = lib.types.port;
       default = 8787;
-      description = "TCP port for the Misakas HTTP server.";
+      description = "TCP port for the Misakas local HTTP server.";
+    };
+
+    peerListenAddress = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Optional dedicated IP address for the peer federation listener (`MISAKAS_PEER_LISTEN_ADDR`).
+        When `null` and `spiffe.enable = true`, defaults to `0.0.0.0`.
+      '';
+    };
+
+    peerPort = lib.mkOption {
+      type = lib.types.port;
+      default = 8788;
+      description = "TCP port for the dedicated peer federation listener when enabled.";
+    };
+
+    openPeerFirewall = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Whether to open `services.misakas.peerPort` in the NixOS firewall.";
     };
 
     allowNonLoopback = lib.mkOption {
@@ -440,12 +471,6 @@ in
         description = "Require verified SPIFFE `/site/<origin_site>` mTLS on `/fed/v1/inbox` and `/fed/v1/peer/*`.";
       };
 
-      requireForWorkers = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Require verified SPIFFE `/worker/<site_id>/<name>` mTLS on `/fed/v1/worker/*`.";
-      };
-
       directorySpiffePath = lib.mkOption {
         type = lib.types.str;
         default = "/directory";
@@ -495,13 +520,9 @@ in
 
       serverUrl = lib.mkOption {
         type = lib.types.str;
-        default =
-          let
-            scheme = if cfg.spiffe.enable then "https" else "http";
-          in
-          "${scheme}://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
-        defaultText = lib.literalExpression ''"<http|https>://<listenAddress>:<port>"'';
-        description = "Misakas HTTP(S) base URL polled by `misaka-meka` (`MISAKAS_SERVER_URL`).";
+        default = "http://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
+        defaultText = lib.literalExpression ''"http://<listenAddress>:<port>"'';
+        description = "Misakas local HTTP base URL polled by `misaka-worker-meka` (`MISAKAS_SERVER_URL`).";
       };
 
       mekaUrl = lib.mkOption {
@@ -526,7 +547,13 @@ in
         type = lib.types.str;
         default = cfg.workingDirectory;
         defaultText = lib.literalExpression "config.services.misakas.workingDirectory";
-        description = "Working directory passed to `misaka-meka`.";
+        description = "Working directory passed to `misaka-worker-meka`.";
+      };
+
+      workspacesDir = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional root directory for isolated per-conversation workspace directories (`MISAKAS_WORKSPACES_DIR`).";
       };
 
       renewIntervalMs = lib.mkOption {
@@ -688,6 +715,9 @@ in
             // lib.optionalAttrs cfg.allowNonLoopback {
               MISAKAS_FEDERATION_ALLOW_NON_LOOPBACK = "1";
             }
+            // lib.optionalAttrs (effectivePeerListenAddress != null) {
+              MISAKAS_PEER_LISTEN_ADDR = "${formatHost effectivePeerListenAddress}:${toString cfg.peerPort}";
+            }
             // lib.optionalAttrs (cfg.siteEndpoint != null) {
               MISAKAS_SITE_ENDPOINT = cfg.siteEndpoint;
             }
@@ -709,7 +739,6 @@ in
             // spiffeEnv cfg.spiffe
             // lib.optionalAttrs cfg.spiffe.enable {
               MISAKAS_REQUIRE_SPIFFE_PEERS = if cfg.spiffe.requireForPeers then "1" else "0";
-              MISAKAS_REQUIRE_SPIFFE_WORKERS = if cfg.spiffe.requireForWorkers then "1" else "0";
               MISAKAS_DIRECTORY_SPIFFE_PATH = cfg.spiffe.directorySpiffePath;
             }
             // cfg.extraEnvironment;
@@ -743,12 +772,10 @@ in
           after =
             [ "network-online.target" ]
             ++ lib.optional cfg.enable "misakas.service"
-            ++ lib.optional cfg.spiffe.enable "spire-agent.service"
             ++ cfg.mekaWorker.afterServices;
           wants =
             [ "network-online.target" ]
             ++ lib.optional cfg.enable "misakas.service"
-            ++ lib.optional cfg.spiffe.enable "spire-agent.service"
             ++ cfg.mekaWorker.afterServices;
           wantedBy = [ "multi-user.target" ];
           environment =
@@ -772,9 +799,8 @@ in
             // lib.optionalAttrs (cfg.mekaWorker.pollIntervalMs != null) {
               MISAKAS_POLL_INTERVAL_MS = toString cfg.mekaWorker.pollIntervalMs;
             }
-            // spiffeEnv cfg.spiffe
-            // lib.optionalAttrs cfg.spiffe.enable {
-              MISAKAS_SERVER_SPIFFE_PATH = "/site/${cfg.siteId}";
+            // lib.optionalAttrs (cfg.mekaWorker.workspacesDir != null) {
+              MISAKAS_WORKSPACES_DIR = cfg.mekaWorker.workspacesDir;
             }
             // mcpServersEnv cfg.mekaWorker.mcpServers
             // cfg.mekaWorker.extraEnvironment;
@@ -785,7 +811,7 @@ in
               WorkingDirectory = cfg.mekaWorker.workingDirectory;
               ExecStart = mkExecStart {
                 name = "misaka-meka-start";
-                bin = "${cfg.package}/bin/misaka-meka";
+                bin = "${cfg.package}/bin/misaka-worker-meka";
                 tokenFile = cfg.mekaWorker.workerTokenFile;
               };
               Restart = "on-failure";
@@ -850,12 +876,10 @@ in
           description = "Misakas Codex worker adapter (${name} / ${cfg.siteId})";
           after =
             [ "network-online.target" ]
-            ++ lib.optional cfg.enable "misakas.service"
-            ++ lib.optional cfg.spiffe.enable "spire-agent.service";
+            ++ lib.optional cfg.enable "misakas.service";
           wants =
             [ "network-online.target" ]
-            ++ lib.optional cfg.enable "misakas.service"
-            ++ lib.optional cfg.spiffe.enable "spire-agent.service";
+            ++ lib.optional cfg.enable "misakas.service";
           wantedBy = [ "multi-user.target" ];
           path =
             lib.optional (wcfg.codexPackage != null) wcfg.codexPackage
@@ -879,9 +903,8 @@ in
             // lib.optionalAttrs (wcfg.pollIntervalMs != null) {
               MISAKAS_POLL_INTERVAL_MS = toString wcfg.pollIntervalMs;
             }
-            // spiffeEnv cfg.spiffe
-            // lib.optionalAttrs cfg.spiffe.enable {
-              MISAKAS_SERVER_SPIFFE_PATH = "/site/${cfg.siteId}";
+            // lib.optionalAttrs (wcfg.workspacesDir != null) {
+              MISAKAS_WORKSPACES_DIR = wcfg.workspacesDir;
             }
             // sandboxWorkerEnv wcfg
             // mcpServersEnv wcfg.mcpServers
@@ -893,7 +916,7 @@ in
               WorkingDirectory = wcfg.workingDirectory;
               ExecStart = mkExecStart {
                 name = "misaka-codex-${name}-start";
-                bin = "${cfg.package}/bin/misaka-codex";
+                bin = "${cfg.package}/bin/misaka-worker-codex";
                 tokenFile = wcfg.workerTokenFile;
               };
               Restart = "on-failure";
@@ -911,6 +934,7 @@ in
 
     networking.firewall.allowedTCPPorts =
       lib.optional (cfg.enable && cfg.openFirewall) cfg.port
+      ++ lib.optional (cfg.enable && effectivePeerListenAddress != null && cfg.openPeerFirewall) cfg.peerPort
       ++ lib.optional (dirCfg.enable && dirCfg.openFirewall) dirCfg.port;
   };
 }

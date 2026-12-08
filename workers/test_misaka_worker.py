@@ -1,0 +1,229 @@
+"""Pure stdlib unit tests for `misaka_worker`."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import queue
+import tempfile
+import threading
+import time
+import unittest
+
+import misaka_worker as mw
+
+
+class TestMisakaWorker(unittest.TestCase):
+    def test_sensitive_env_scrubber_and_bwrap(self) -> None:
+        env = {
+            "PATH": "/usr/bin",
+            "HOME": "/home/alice",
+            "MISAKAS_SPIFFE_SOCKET": "/run/spire/agent/public/api.sock",
+            "MISAKAS_BAO_MCP_URL": "http://127.0.0.1:8792/mcp",
+            "MISAKAS_WORKER_TOKEN": "secret",
+            "BAO_TOKEN": "bao-secret",
+            "DATABASE_URL": "sqlite://foo.db",
+        }
+        scrubbed = mw.scrub_sensitive_env(env)
+        self.assertEqual(scrubbed, {"PATH": "/usr/bin", "HOME": "/home/alice"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapped = mw.wrap_bwrap(
+                ["codex", "app-server"],
+                "/usr/bin/bwrap",
+                [tmp, "/nonexistent-path-12345"],
+            )
+            self.assertEqual(
+                wrapped,
+                [
+                    "/usr/bin/bwrap",
+                    "--bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--tmpfs",
+                    tmp,
+                    "--die-with-parent",
+                    "--",
+                    "codex",
+                    "app-server",
+                ],
+            )
+
+    def test_resolve_conversation_workdir_isolates_per_address(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = mw.resolve_conversation_workdir("/fallback", tmp, "work@site-a")
+            self.assertTrue(os.path.isdir(path))
+            self.assertEqual(os.path.dirname(path), tmp)
+            self.assertEqual(os.path.basename(path), "work_at_site-a")
+            self.assertEqual(mw.resolve_conversation_workdir("/fallback", None, "work@site-a"), "/fallback")
+
+    def test_portable_handoff_and_prompts(self) -> None:
+        turn = {
+            "turn_id": "t-2",
+            "attempt_id": "a-2",
+            "last_harness": "codex",
+            "harness_binding": {
+                "bound_harness": "codex",
+                "bound_worker_id": "w-1",
+                "synced_compaction_id": "c-1",
+            },
+            "latest_compaction": {
+                "id": "c-1",
+                "through_seq": 2,
+                "summary": "Discussed architecture.",
+            },
+            "canonical_history": [
+                {"seq": 1, "turn_id": "t-1", "role": "user", "content": "Hi"},
+                {"seq": 2, "turn_id": "t-1", "role": "assistant", "harness": "codex", "content": "Hello"},
+                {"seq": 3, "turn_id": "t-2", "role": "user", "content": "Next step"},
+            ],
+            "input_snapshot": {
+                "payload": {"text": "Next step"},
+                "correspondence": [
+                    {"from": "review-1@site-b", "kind": "result", "payload": {"text": "LGTM"}}
+                ],
+            },
+        }
+        ctx = mw.TurnContext("w-1", turn, mw.WorkerClient("http://127.0.0.1:0"), queue.Queue(), "/tmp")
+        self.assertFalse(ctx.needs_portable_handoff("codex"))
+        self.assertTrue(ctx.needs_portable_handoff("meka"))
+        other_worker = mw.TurnContext("w-2", turn, mw.WorkerClient("http://127.0.0.1:0"), queue.Queue(), "/tmp")
+        self.assertTrue(other_worker.needs_portable_handoff("codex"))
+
+        prompt = ctx.build_portable_prompt(True)
+        self.assertIn("Compacted conversation summary (through seq 2):\nDiscussed architecture.", prompt)
+        self.assertIn("New mailbox correspondence since last turn:\n- [result] from review-1@site-b: LGTM", prompt)
+        self.assertTrue(prompt.endswith("Next step"))
+
+        compact_prompt = ctx.build_compaction_prompt()
+        self.assertIn("Prior compacted summary (through seq 2):\nDiscussed architecture.", compact_prompt)
+        self.assertIn("- user: Next step", compact_prompt)
+
+    def test_renew_retries_transient_error_then_stops_on_conflict(self) -> None:
+        renew_calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length) if length else b""
+                if self.path == "/fed/v1/worker/claim":
+                    body = json.dumps(
+                        {
+                            "turn_id": "t-1",
+                            "attempt_id": "a-1",
+                            "conversation_address": "work@site-a",
+                            "input_snapshot": {"payload": {"text": "run"}},
+                            "canonical_history": [],
+                            "harness_binding": {},
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/fed/v1/worker/attempts/a-1/dispatch":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                elif self.path == "/fed/v1/worker/attempts/a-1/renew":
+                    renew_calls.append(len(renew_calls) + 1)
+                    if len(renew_calls) == 1:
+                        self.send_response(503)
+                        self.end_headers()
+                        self.wfile.write(b"temporary outage")
+                    elif len(renew_calls) == 2:
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(
+                            json.dumps(
+                                {
+                                    "attempt_id": "a-1",
+                                    "lease_expires_at": "2026-01-01T00:00:00Z",
+                                    "cancel_requested": False,
+                                    "steers": [
+                                        {
+                                            "id": "s-1",
+                                            "turn_id": "t-1",
+                                            "attempt_id": "a-1",
+                                            "instruction": "steer-after-503",
+                                            "requested_by": "alice@site-a",
+                                            "created_at": "2026-01-01T00:00:00Z",
+                                        }
+                                    ],
+                                }
+                            ).encode()
+                        )
+                    else:
+                        self.send_response(409)
+                        self.end_headers()
+                        self.wfile.write(b"fenced")
+                elif self.path == "/fed/v1/worker/attempts/a-1/checkpoint":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                elif self.path == "/fed/v1/worker/attempts/a-1/finish":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"outcome": "completed"}')
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = server.server_address[1]
+            cfg = mw.WorkerConfig(
+                harness_name="codex",
+                worker_id="w-test",
+                server_url=f"http://127.0.0.1:{port}",
+                token=None,
+                conversation_address=None,
+                renew_interval_secs=0.05,
+                poll_interval_secs=0.05,
+                lease_seconds=30,
+                working_dir="/tmp",
+                workspaces_dir=None,
+                bwrap_bin=None,
+                sandbox_mask_paths=[],
+                mcp_servers=[],
+            )
+
+            seen_steers: list[str] = []
+
+            class Adapter:
+                harness_name = "codex"
+                supports_steer = True
+
+                def execute_turn(self, ctx: mw.TurnContext) -> dict[str, object]:
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        try:
+                            ctrl = ctx.controls.get(timeout=0.05)
+                            if ctrl.kind == "steer":
+                                seen_steers.append(ctrl.data["instruction"])
+                                break
+                        except queue.Empty:
+                            pass
+                    time.sleep(0.15)  # allow 3rd renew call (409) to terminate renew loop cleanly
+                    return {"outcome": "completed", "final_text": "done"}
+
+            res = mw.run_once(cfg, mw.WorkerClient(cfg.server_url), Adapter())
+            self.assertEqual(res, {"outcome": "completed"})
+            self.assertEqual(seen_steers, ["steer-after-503"])
+            self.assertGreaterEqual(len(renew_calls), 3)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

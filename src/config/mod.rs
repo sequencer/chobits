@@ -2,11 +2,9 @@
 //! resolved into the settings for the selected service.
 mod bao;
 mod site;
-mod worker;
 
 pub use bao::{GateSettings, McpSettings};
 pub use site::SiteSettings;
-pub use worker::WorkerSettings;
 
 use anyhow::{Context, Result};
 
@@ -219,19 +217,12 @@ mod tests {
             settings.openbao.allowed_prefixes.as_ref().unwrap(),
             &["secret/data/one/"]
         );
-        let codex = settings.codex().unwrap();
-        let meka = settings.meka().unwrap();
-        assert_eq!(codex.mcp_servers.len(), 1);
-        assert_eq!(codex.sandbox_mask_paths[1], Path::new("/run/with:colon"));
-        assert_eq!(codex.mcp_servers, meka.mcp_servers);
-        assert_eq!(
-            settings.worker("codex").unwrap().server_url,
-            "http://127.0.0.1:8787"
-        );
-        assert_eq!(
-            settings.site().unwrap().database_url,
-            ".misakas/site.db"
-        );
+        let mcp_servers = settings.worker.mcp.servers.as_ref().unwrap();
+        assert_eq!(mcp_servers.len(), 1);
+        assert_eq!(mcp_servers[0].name, "one");
+        let sandbox = settings.sandbox();
+        assert_eq!(sandbox.mask_paths[1], Path::new("/run/with:colon"));
+        assert_eq!(settings.site().unwrap().database_url, ".misakas/site.db");
     }
 
     #[test]

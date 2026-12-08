@@ -1,10 +1,11 @@
 use super::{Settings, TextSetting};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 pub struct SiteSettings {
     pub listen_addr: SocketAddr,
+    pub peer_listen_addr: Option<SocketAddr>,
     pub max_body_bytes: usize,
     pub state_dir: PathBuf,
     pub studio_dist: Option<PathBuf>,
@@ -16,7 +17,6 @@ pub struct SiteSettings {
     pub(crate) compact_turns: Option<usize>,
     pub(crate) compact_chars: Option<usize>,
     pub(crate) require_peers: bool,
-    pub(crate) require_workers: bool,
     pub(crate) directory_path: Option<String>,
 }
 
@@ -31,6 +31,16 @@ impl Settings {
             listen_addr.ip().is_loopback() || self.site.http.allow_non_loopback.unwrap_or(false),
             "MISAKAS_LISTEN_ADDR requires a loopback address"
         );
+        let peer_listen_addr = self
+            .site
+            .http
+            .peer_listen_addr
+            .trimmed()
+            .map(|raw| {
+                raw.parse::<SocketAddr>()
+                    .with_context(|| "MISAKAS_PEER_LISTEN_ADDR must be an IP address and port")
+            })
+            .transpose()?;
         let state_dir: PathBuf = self
             .site
             .state_dir
@@ -43,6 +53,7 @@ impl Settings {
             .unwrap_or_else(|| state_dir.join("site.db").to_string_lossy().into_owned());
         Ok(SiteSettings {
             listen_addr,
+            peer_listen_addr,
             max_body_bytes: self.site.http.max_body_bytes.unwrap_or(16 * 1024 * 1024),
             state_dir,
             studio_dist: self.site.studio_dist.clone(),
@@ -54,7 +65,6 @@ impl Settings {
             compact_turns: self.site.compaction.max_turns,
             compact_chars: self.site.compaction.max_chars,
             require_peers: self.site.require_spiffe_peers.unwrap_or(true),
-            require_workers: self.site.require_spiffe_workers.unwrap_or(true),
             directory_path: self.site.directory_spiffe_path.trimmed_string(),
         })
     }

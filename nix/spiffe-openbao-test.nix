@@ -344,10 +344,6 @@ EOF
       isNormalUser = true;
       group = "users";
     };
-    users.users.rogueworker = {
-      isNormalUser = true;
-      group = "users";
-    };
     users.users.unregistered = {
       isNormalUser = true;
       group = "users";
@@ -358,12 +354,13 @@ EOF
     services.misakas = {
       enable = true;
       package = misakasPkg;
-      listenAddress = "0.0.0.0";
+      listenAddress = "127.0.0.1";
       port = 8787;
-      allowNonLoopback = true;
-      openFirewall = true;
+      peerListenAddress = "0.0.0.0";
+      peerPort = 8788;
+      openPeerFirewall = true;
       inherit siteId;
-      siteEndpoint = "https://${hostName}:8787";
+      siteEndpoint = "https://${hostName}:8788";
       directoryUrl = "https://control:8700";
 
       spiffe = {
@@ -376,7 +373,7 @@ EOF
         {
           codexPackage = null;
           codexBin = "${mockCodex}/bin/mock-codex";
-          extraPackages = [ pkgs.spire.agent pkgs.python3 ];
+          extraPackages = [ pkgs.python3 ];
           renewIntervalMs = 200;
           pollIntervalMs = 150;
         }
@@ -623,6 +620,23 @@ pkgs.testers.runNixOSTest {
               time.sleep(0.25)
           raise AssertionError(f"Timed out waiting for: {desc}")
 
+      def local_api(node, method, path, body=None, headers=None, expect_ok=True):
+          hdrs = ["-H", "Content-Type: application/json"]
+          for k, v in (headers or {}).items():
+              hdrs += ["-H", f"{k}: {v}"]
+          cmd = ["curl", "-sS", "-w", "\n%{http_code}", "-X", method]
+          if body is not None:
+              cmd += ["-d", json.dumps(body)]
+          cmd += hdrs + [f"http://127.0.0.1:8787{path}"]
+          py = f"import subprocess, sys; sys.stdout.write(subprocess.check_output({cmd!r}).decode())"
+          out = node.succeed(f"python3 -c {shlex.quote(py)}")
+          body_text, status_str = out.rsplit("\n", 1)
+          status = int(status_str.strip())
+          if expect_ok:
+              assert 200 <= status < 300, f"{method} {path} failed ({status}): {body_text}"
+          parsed = json.loads(body_text) if body_text.strip() else None
+          return status, parsed
+
       def https_api(node, method, url, body=None, headers=None, cacert="/tmp/spire-bundle.pem", cert=None, key=None, expect_ok=True):
           hdrs = ["-H", "Content-Type: application/json"]
           for k, v in (headers or {}).items():
@@ -721,13 +735,10 @@ pkgs.testers.runNixOSTest {
       register_entry(control_agent_id, ["systemd:id:misaka-bao-gate.service"], "spiffe://${trustDomain}/bao-gate", ["bao-gate.control", "control", "localhost"])
 
       register_entry(sitea_agent_id, ["systemd:id:misakas.service"], "spiffe://${trustDomain}/site/site-a", ["site-a.internal", "siteA", "localhost"])
-      register_entry(sitea_agent_id, ["systemd:id:misaka-codex-planner.service"], "spiffe://${trustDomain}/worker/site-a/planner", ["planner.site-a"])
-      # Probe identities for real-SVID zero-trust negative tests:
+      # Probe identity for real-SVID zero-trust negative tests:
       register_entry(sitea_agent_id, ["unix:user:roguesite"], "spiffe://${trustDomain}/site/site-a", ["roguesite.site-a"])
-      register_entry(sitea_agent_id, ["unix:user:rogueworker"], "spiffe://${trustDomain}/worker/site-a/planner", ["rogueworker.site-a"])
 
       register_entry(siteb_agent_id, ["systemd:id:misakas.service"], "spiffe://${trustDomain}/site/site-b", ["site-b.internal", "siteB", "localhost"])
-      register_entry(siteb_agent_id, ["systemd:id:misaka-codex-deploy.service"], "spiffe://${trustDomain}/worker/site-b/deploy", ["deploy-worker.site-b"])
       register_entry(siteb_agent_id, ["systemd:id:misaka-bao-mcp.service"], "spiffe://${trustDomain}/bao-mcp/site-b", ["bao-mcp.site-b"])
 
       # Unseal OpenBao 2.7.3 and configure auth/cert + control_group policies BEFORE starting misaka-bao-gate!
@@ -788,14 +799,14 @@ pkgs.testers.runNixOSTest {
           for u in units:
               vm.wait_for_unit(u)
           vm.wait_for_open_port(8787)
+          vm.wait_for_open_port(8788)
       siteB.wait_for_open_port(8792)
       print("  [ok] All SPIFFE-authenticated services came up with zero static worker or OpenBao tokens")
 
-      print("=== Scene 2: Verify SPIFFE mTLS rejects spoofed directory publish, peer inbox, & cross-site worker ===")
-      # Fetch real client SVIDs on siteA as `roguesite` (/site/site-a) and `rogueworker` (/worker/site-a/planner).
-      siteA.succeed("mkdir -p /tmp/roguesite /tmp/rogueworker && chmod 0755 /tmp/roguesite /tmp/rogueworker && chown roguesite /tmp/roguesite && chown rogueworker /tmp/rogueworker")
+      print("=== Scene 2: Verify SPIFFE mTLS rejects spoofed directory publish, peer inbox, & exposed worker/local routes ===")
+      # Fetch a real client SVID on siteA as `roguesite` (/site/site-a).
+      siteA.succeed("mkdir -p /tmp/roguesite && chmod 0755 /tmp/roguesite && chown roguesite /tmp/roguesite")
       siteA.succeed("su -s /bin/sh roguesite -c 'spire-agent api fetch x509 -socketPath ${agentSocket} -write /tmp/roguesite'")
-      siteA.succeed("su -s /bin/sh rogueworker -c 'spire-agent api fetch x509 -socketPath ${agentSocket} -write /tmp/rogueworker'")
 
       # 2a. Unauthenticated client fails TLS handshake against misaka-directory (:8700).
       siteA.fail("curl -sS --cacert /tmp/spire-bundle.pem https://control:8700/fed/v1/directory/resources")
@@ -811,7 +822,7 @@ pkgs.testers.runNixOSTest {
               "kind": "service",
               "description": "Spoofed",
               "capabilities": {},
-              "site_endpoint": "https://siteA:8787",
+              "site_endpoint": "https://siteA:8788",
               "site_public_key": "fake",
               "refreshed_at": "2026-01-01T00:00:00Z",
           },
@@ -822,14 +833,14 @@ pkgs.testers.runNixOSTest {
       assert st_dir == 403, f"Expected 403 for spoofed directory publish, got {st_dir}"
 
       # 2c. Unauthenticated caller to /fed/v1/inbox -> 403 before parsing!
-      st_unauth, _ = https_api(siteA, "POST", "https://siteB:8787/fed/v1/inbox", {}, expect_ok=False)
+      st_unauth, _ = https_api(siteA, "POST", "https://siteB:8788/fed/v1/inbox", {}, expect_ok=False)
       assert st_unauth == 403, f"Expected 403 for unauthenticated peer inbox, got {st_unauth}"
 
       # 2d. `site-a` SVID claiming x-misakas-peer-site: site-c -> 403!
       st_hdr, _ = https_api(
           siteA,
           "POST",
-          "https://siteB:8787/fed/v1/inbox",
+          "https://siteB:8788/fed/v1/inbox",
           {},
           headers={"x-misakas-peer-site": "site-c"},
           cert="/tmp/roguesite/svid.0.pem",
@@ -838,33 +849,34 @@ pkgs.testers.runNixOSTest {
       )
       assert st_hdr == 403, f"Expected 403 for mismatched peer header, got {st_hdr}"
 
-      # 2e. `site-a` worker SVID trying to claim jobs from `site-b` -> 403!
+      # 2e. Worker endpoints are not exposed on the peer mTLS listener (:8788 -> 404), and local listener (:8787) is loopback-only!
       st_wk, _ = https_api(
           siteA,
           "POST",
-          "https://siteB:8787/fed/v1/worker/claim",
+          "https://siteB:8788/fed/v1/worker/claim",
           {"worker_id": "rogue", "harness": "codex-deploy"},
-          cert="/tmp/rogueworker/svid.0.pem",
-          key="/tmp/rogueworker/svid.0.key",
+          cert="/tmp/roguesite/svid.0.pem",
+          key="/tmp/roguesite/svid.0.key",
           expect_ok=False,
       )
-      assert st_wk == 403, f"Expected 403 for cross-site worker claim, got {st_wk}"
-      print("  [ok] Zero-trust SPIFFE rejections passed (directory spoof=403, inbox unauth/forged=403, wrong worker=403)")
+      assert st_wk == 404, f"Expected 404 for worker claim on peer listener, got {st_wk}"
+      siteB.fail("curl -sS --max-time 2 http://siteA:8787/fed/v1/site")
+      print("  [ok] Split-listener SPIFFE rejections passed (directory spoof=403, inbox unauth/forged=403, worker on peer=404, local loopback-only)")
 
       print("=== Scene 3: Publish resources & prove bwrap sandbox blocks SPIRE socket + secret env vars ===")
-      https_api(siteA, "POST", "https://localhost:8787/fed/v1/directory/publish", {
+      local_api(siteA, "POST", "/fed/v1/directory/publish", {
           "address": "planner@site-a",
           "kind": "conversation",
           "description": "Planner on Site A",
           "capabilities": {"harness": "codex-planner"},
       })
-      https_api(siteB, "POST", "https://localhost:8787/fed/v1/users/map", {
+      local_api(siteB, "POST", "/fed/v1/users/map", {
           "issuer": "https://keycloak.demo/realms/ops",
           "subject": "sec-admin",
           "local_name": "secadmin",
           "display_name": "Security Admin",
       })
-      https_api(siteB, "POST", "https://localhost:8787/fed/v1/directory/publish", {
+      local_api(siteB, "POST", "/fed/v1/directory/publish", {
           "address": "deploy@site-b",
           "kind": "service",
           "description": "Privileged deploy service on Site B",
@@ -873,10 +885,10 @@ pkgs.testers.runNixOSTest {
       })
 
       admin_b_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/ops", "x-auth-subject": "sec-admin"}
-      _, m_probe = https_api(
+      _, m_probe = local_api(
           siteA,
           "POST",
-          "https://localhost:8787/fed/v1/messages",
+          "/fed/v1/messages",
           {
               "idempotency_key": "probe-sandbox-1",
               "to": ["deploy@site-b"],
@@ -885,8 +897,8 @@ pkgs.testers.runNixOSTest {
           },
           headers={"x-misakas-actor": "planner@site-a"},
       )
-      hold_p = wait_for("hold for sandbox probe", lambda: https_api(siteB, "GET", "https://localhost:8787/fed/v1/gate/holds?status=pending")[1] or None)[0]
-      https_api(siteB, "POST", f"https://localhost:8787/fed/v1/gate/holds/{hold_p['id']}/decision", {
+      hold_p = wait_for("hold for sandbox probe", lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
+      local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_p['id']}/decision", {
           "action": "release",
           "revision": hold_p["revision"],
           "content_hash": hold_p["content_hash"],
@@ -895,11 +907,11 @@ pkgs.testers.runNixOSTest {
       }, headers=admin_b_hdrs)
 
       del_probe = wait_for("sandbox probe result", lambda: next(
-          (d for d in https_api(siteA, "GET", f"https://localhost:8787/fed/v1/messages/{m_probe['message_id']}")[1]["deliveries"]
+          (d for d in local_api(siteA, "GET", f"/fed/v1/messages/{m_probe['message_id']}")[1]["deliveries"]
            if d["result_verified"]),
           None,
       ))
-      _, mb_probe = https_api(siteA, "GET", "https://localhost:8787/fed/v1/conversations/planner@site-a/mailbox")
+      _, mb_probe = local_api(siteA, "GET", "/fed/v1/conversations/planner@site-a/mailbox")
       probe_json = json.loads(mb_probe["entries"][-1]["payload"]["text"])
       assert probe_json["spire_entries"] == [], f"SPIRE sockets leaked inside bwrap sandbox: {probe_json}"
       assert probe_json["bao_entries"] == [], f"OpenBao dir leaked inside bwrap sandbox: {probe_json}"
@@ -909,10 +921,10 @@ pkgs.testers.runNixOSTest {
 
       print("=== Scene 4: Dual Gate + Embedded MCP (Misakas hold_inbound -> bao_list + bao_exec -> OpenBao 2.7.3 control_group -> IM Gate) ===")
       # 4a. Test DENY at Gate 2 (OpenBao IM gate) with MCP bao_list discovery + bao_exec argv telemetry.
-      _, m_deny = https_api(
+      _, m_deny = local_api(
           siteA,
           "POST",
-          "https://localhost:8787/fed/v1/messages",
+          "/fed/v1/messages",
           {
               "idempotency_key": "deploy-deny-1",
               "to": ["deploy@site-b"],
@@ -921,8 +933,8 @@ pkgs.testers.runNixOSTest {
           },
           headers={"x-misakas-actor": "planner@site-a"},
       )
-      hold_d = wait_for("Gate 1 hold for deny job", lambda: https_api(siteB, "GET", "https://localhost:8787/fed/v1/gate/holds?status=pending")[1] or None)[0]
-      https_api(siteB, "POST", f"https://localhost:8787/fed/v1/gate/holds/{hold_d['id']}/decision", {
+      hold_d = wait_for("Gate 1 hold for deny job", lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
+      local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_d['id']}/decision", {
           "action": "release",
           "revision": hold_d["revision"],
           "content_hash": hold_d["content_hash"],
@@ -949,19 +961,19 @@ pkgs.testers.runNixOSTest {
           cacert="/tmp/spire-bundle.pem",
       )
       wait_for("denied deploy job result", lambda: next(
-          (d for d in https_api(siteA, "GET", f"https://localhost:8787/fed/v1/messages/{m_deny['message_id']}")[1]["deliveries"]
+          (d for d in local_api(siteA, "GET", f"/fed/v1/messages/{m_deny['message_id']}")[1]["deliveries"]
            if d["result_verified"]),
           None,
       ))
-      _, mb_deny = https_api(siteA, "GET", "https://localhost:8787/fed/v1/conversations/planner@site-a/mailbox")
+      _, mb_deny = local_api(siteA, "GET", "/fed/v1/conversations/planner@site-a/mailbox")
       assert "[mcp-error:" in mb_deny["entries"][-1]["payload"]["text"], mb_deny["entries"][-1]
       print("  [ok] Denied credential request revoked accessor and failed MCP bao_exec immediately")
 
       # 4b. Test APPROVE at Gate 2 -> worker runs subprocess via bao_exec and redacts secret from output.
-      _, m_ok = https_api(
+      _, m_ok = local_api(
           siteA,
           "POST",
-          "https://localhost:8787/fed/v1/messages",
+          "/fed/v1/messages",
           {
               "idempotency_key": "deploy-ok-2",
               "to": ["deploy@site-b"],
@@ -970,8 +982,8 @@ pkgs.testers.runNixOSTest {
           },
           headers={"x-misakas-actor": "planner@site-a"},
       )
-      hold_ok = wait_for("Gate 1 hold for approved job", lambda: https_api(siteB, "GET", "https://localhost:8787/fed/v1/gate/holds?status=pending")[1] or None)[0]
-      https_api(siteB, "POST", f"https://localhost:8787/fed/v1/gate/holds/{hold_ok['id']}/decision", {
+      hold_ok = wait_for("Gate 1 hold for approved job", lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
+      local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_ok['id']}/decision", {
           "action": "release",
           "revision": hold_ok["revision"],
           "content_hash": hold_ok["content_hash"],
@@ -994,11 +1006,11 @@ pkgs.testers.runNixOSTest {
           cacert="/tmp/spire-bundle.pem",
       )
       wait_for("approved deploy job result", lambda: next(
-          (d for d in https_api(siteA, "GET", f"https://localhost:8787/fed/v1/messages/{m_ok['message_id']}")[1]["deliveries"]
+          (d for d in local_api(siteA, "GET", f"/fed/v1/messages/{m_ok['message_id']}")[1]["deliveries"]
            if d["result_verified"]),
           None,
       ))
-      _, mb_ok = https_api(siteA, "GET", "https://localhost:8787/fed/v1/conversations/planner@site-a/mailbox")
+      _, mb_ok = local_api(siteA, "GET", "/fed/v1/conversations/planner@site-a/mailbox")
       ok_reply = mb_ok["entries"][-1]["payload"]["text"]
       expected_hash_prefix = hashlib.sha256(b"super-secret-prod-deploy-273").hexdigest()[:16]
       assert f"sha256={expected_hash_prefix}" in ok_reply, mb_ok["entries"][-1]

@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Pure Python stdlib Misakas worker adapter for Meka (`/v1/sessions` HTTP API)."""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+import urllib.error
+import urllib.request
+from typing import Any
+
+from misaka_worker import (
+    TurnContext,
+    WorkerClient,
+    WorkerConfig,
+    load_worker_config,
+    run_forever,
+)
+
+
+MEKA_TIMEOUT_SECS = 300.0
+
+
+class MekaWorkerAdapter:
+    def __init__(
+        self,
+        cfg: WorkerConfig,
+        *,
+        meka_url: str,
+        bearer_token: str | None,
+        profile: str | None,
+        permission: str,
+    ):
+        self.cfg = cfg
+        self.harness_name = cfg.harness_name
+        self.meka_url = meka_url.rstrip("/")
+        self.bearer_token = bearer_token
+        self.profile = profile
+        self.permission = permission
+        self.supports_steer = False
+
+    def _request_json(
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float = MEKA_TIMEOUT_SECS,
+    ) -> tuple[int, Any, str]:
+        url = f"{self.meka_url}{path}"
+        headers: dict[str, str] = {}
+        data: bytes | None = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if self.bearer_token is not None:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, (json.loads(raw) if raw.strip() else {}), raw
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", errors="replace")
+            err.close()
+            return err.code, {}, raw
+
+    def _create_session(self, working_directory: str) -> str:
+        body: dict[str, Any] = {
+            "permission": self.permission,
+            "approvals": False,
+        }
+        if self.profile:
+            body["profile"] = self.profile
+        if working_directory:
+            body["working_directory"] = working_directory
+        status, parsed, raw = self._request_json("/v1/sessions", body)
+        if not (200 <= status < 300):
+            raise RuntimeError(f"Meka session creation failed ({status}): {raw}")
+        sid = parsed.get("id")
+        if not isinstance(sid, str):
+            raise RuntimeError("Meka session creation response missing `id`")
+        return sid
+
+    @staticmethod
+    def _extract_assistant_text(body: dict[str, Any]) -> str:
+        parts: list[str] = []
+        for msg in body.get("messages") or []:
+            if msg.get("role") == "assistant" and isinstance(msg.get("content"), list):
+                for block in msg["content"]:
+                    if block.get("type") == "text" and isinstance(block.get("text"), str):
+                        parts.append(block["text"])
+        if parts:
+            return "\n".join(parts)
+        if isinstance(body.get("refusal_text"), str):
+            return body["refusal_text"]
+        err_msg = (body.get("error") or {}).get("message")
+        if isinstance(err_msg, str):
+            return err_msg
+        return ""
+
+    def _execute_compaction_turn(self, ctx: TurnContext) -> dict[str, Any]:
+        if not ctx.needs_portable_handoff(self.harness_name):
+            sid = (ctx.turn.get("harness_binding") or {}).get("meka_session_id")
+            if isinstance(sid, str):
+                status, parsed, _ = self._request_json(
+                    f"/v1/sessions/{sid}/compact",
+                    {"instructions": ctx.compaction_instructions(), "keep_recent": False},
+                )
+                if 200 <= status < 300:
+                    summary_raw = (
+                        parsed.get("summary")
+                        or (parsed.get("item") or {}).get("summary")
+                        or (parsed.get("compaction") or {}).get("summary")
+                    )
+                    if isinstance(summary_raw, str) and summary_raw.strip():
+                        return {
+                            "outcome": "completed",
+                            "final_text": summary_raw.strip(),
+                            "summary": None,
+                            "harness_binding": {
+                                "meka_session_id": sid,
+                                "bound_harness": self.harness_name,
+                                "bound_worker_id": ctx.worker_id,
+                            },
+                            "native_compacted": True,
+                            "declared_artifacts": [],
+                        }
+
+        tmp_sid = self._create_session(ctx.working_dir)
+        status, parsed, raw = self._request_json(
+            f"/v1/sessions/{tmp_sid}/turns",
+            {"message": ctx.build_compaction_prompt(), "stream": False, "detach": False},
+        )
+        if not (200 <= status < 300):
+            return {
+                "outcome": "failed",
+                "final_text": f"Meka compaction failed ({status}): {raw}",
+                "summary": f"Meka HTTP {status}",
+                "harness_binding": None,
+                "native_compacted": False,
+                "declared_artifacts": [],
+            }
+        turn_status = parsed.get("status") or "completed"
+        if turn_status in ("completed", "finished", "ok"):
+            outcome = "completed"
+        elif turn_status in ("canceled", "cancelled"):
+            outcome = "cancelled"
+        else:
+            outcome = "failed"
+        return {
+            "outcome": outcome,
+            "final_text": self._extract_assistant_text(parsed),
+            "summary": None,
+            "harness_binding": None,
+            "native_compacted": False,
+            "declared_artifacts": [],
+        }
+
+    def execute_turn(self, ctx: TurnContext) -> dict[str, Any]:
+        if ctx.is_compaction_turn():
+            return self._execute_compaction_turn(ctx)
+
+        handoff = ctx.needs_portable_handoff(self.harness_name)
+        session_id = None
+        if not handoff:
+            sid = (ctx.turn.get("harness_binding") or {}).get("meka_session_id")
+            if isinstance(sid, str):
+                session_id = sid
+        if session_id is None:
+            session_id = self._create_session(ctx.working_dir)
+
+        binding: dict[str, Any] = {
+            "meka_session_id": session_id,
+            "bound_harness": self.harness_name,
+            "bound_worker_id": ctx.worker_id,
+        }
+        latest_comp = ctx.turn.get("latest_compaction")
+        if latest_comp is not None:
+            binding["synced_compaction_id"] = latest_comp["id"]
+
+        ctx.checkpoint(
+            "harness_bound",
+            {
+                "harness": self.harness_name,
+                "worker_id": ctx.worker_id,
+                "session_id": session_id,
+                "portable_handoff": handoff,
+            },
+            binding,
+        )
+
+        turn_body: dict[str, Any] = {
+            "message": ctx.build_portable_prompt(handoff),
+            "stream": False,
+            "detach": False,
+        }
+        if self.cfg.mcp_servers:
+            turn_body["mcp_servers"] = [
+                {"name": m["name"], "url": m["url"]} for m in self.cfg.mcp_servers
+            ]
+
+        result_box: "queue.Queue[tuple[int, Any, str] | Exception]" = queue.Queue()
+
+        def _post_turn() -> None:
+            try:
+                result_box.put(self._request_json(f"/v1/sessions/{session_id}/turns", turn_body))
+            except Exception as err:  # noqa: BLE001
+                result_box.put(err)
+
+        req_thread = threading.Thread(target=_post_turn, daemon=True)
+        req_thread.start()
+
+        cancelled = False
+        while True:
+            while not ctx.controls.empty():
+                ctrl = ctx.controls.get_nowait()
+                if ctrl.kind == "cancel":
+                    cancelled = True
+                    self._request_json(f"/v1/sessions/{session_id}/cancel", timeout=10.0)
+                    try:
+                        ctx.checkpoint("cancel_forwarded", {"reason": ctrl.data})
+                    except Exception:  # noqa: BLE001
+                        pass
+            try:
+                res = result_box.get(timeout=0.05)
+                break
+            except queue.Empty:
+                continue
+
+        if isinstance(res, Exception):
+            raise res
+        status, parsed, raw = res
+        if not (200 <= status < 300):
+            return {
+                "outcome": "cancelled" if cancelled else "failed",
+                "final_text": f"Meka turn failed ({status}): {raw}",
+                "summary": f"Meka HTTP {status}",
+                "harness_binding": binding,
+                "native_compacted": False,
+                "declared_artifacts": [],
+            }
+
+        turn_status = parsed.get("status") or "completed"
+        if turn_status in ("completed", "finished", "ok"):
+            outcome = "completed"
+        elif turn_status in ("canceled", "cancelled") or cancelled:
+            outcome = "cancelled"
+        elif turn_status in ("failed", "error"):
+            outcome = "failed"
+        else:
+            outcome = "completed"
+
+        return {
+            "outcome": outcome,
+            "final_text": self._extract_assistant_text(parsed),
+            "summary": None,
+            "harness_binding": binding,
+            "native_compacted": False,
+            "declared_artifacts": [],
+        }
+
+
+def main() -> None:
+    cfg = load_worker_config("meka")
+    meka_cfg = (cfg.file_cfg.get("worker") or {}).get("meka") or {}
+    meka_url = os.environ.get("MISAKAS_MEKA_URL") or meka_cfg.get("url") or "http://127.0.0.1:4100"
+    token = os.environ.get("MISAKAS_MEKA_TOKEN")
+    if token is None:
+        token = meka_cfg.get("token")
+    profile = os.environ.get("MISAKAS_MEKA_PROFILE") or meka_cfg.get("profile")
+    permission = os.environ.get("MISAKAS_MEKA_PERMISSION") or meka_cfg.get("permission") or "read"
+
+    adapter = MekaWorkerAdapter(
+        cfg,
+        meka_url=str(meka_url),
+        bearer_token=token,
+        profile=profile,
+        permission=str(permission),
+    )
+    client = WorkerClient(cfg.server_url, cfg.token)
+    run_forever(cfg, client, adapter)
+
+
+if __name__ == "__main__":
+    main()

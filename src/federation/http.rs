@@ -56,18 +56,14 @@ impl IntoResponse for FedError {
     }
 }
 
-/// Build the complete `/fed/v1/*` Axum router for a federation site.
+/// Build the complete `/fed/v1/*` Axum router (both local and peer routes on one listener).
 pub fn routes(engine: FederationEngine) -> Router {
-    let peer_routes = Router::new()
-        // Peer-to-peer signed JSON delivery, deferred receipts & control endpoints
-        .route("/fed/v1/inbox", post(peer_inbox))
-        .route("/fed/v1/peer/control", post(peer_control))
-        .route("/fed/v1/peer/receipt", post(peer_receipt))
-        .route_layer(middleware::from_fn_with_state(
-            engine.clone(),
-            verify_peer_spiffe_layer,
-        ));
+    local_routes(engine.clone()).merge(peer_only_routes(engine))
+}
 
+/// Local control-plane, WebUI API, and worker router (`/fed/v1/site`, `/fed/v1/worker/*`, etc.).
+/// Deliberately excludes peer federation inbox endpoints so localhost HTTP never exposes peer routes.
+pub fn local_routes(engine: FederationEngine) -> Router {
     Router::new()
         // Site info & health
         .route("/fed/v1/site", get(site_info))
@@ -139,8 +135,28 @@ pub fn routes(engine: FederationEngine) -> Router {
             "/fed/v1/conversations/{address}/events",
             get(conversation_events_sse),
         )
-        .merge(peer_routes)
         .with_state(engine)
+}
+
+fn peer_only_routes(engine: FederationEngine) -> Router {
+    Router::new()
+        // Peer-to-peer signed JSON delivery, deferred receipts & control endpoints
+        .route("/fed/v1/inbox", post(peer_inbox))
+        .route("/fed/v1/peer/control", post(peer_control))
+        .route("/fed/v1/peer/receipt", post(peer_receipt))
+        .route_layer(middleware::from_fn_with_state(
+            engine.clone(),
+            verify_peer_spiffe_layer,
+        ))
+        .with_state(engine)
+}
+
+/// Dedicated federation peer router exposed on the optional SPIFFE mTLS peer listener.
+pub fn peer_routes(engine: FederationEngine) -> Router {
+    Router::new()
+        .route("/fed/v1/site", get(site_info))
+        .with_state(engine.clone())
+        .merge(peer_only_routes(engine))
 }
 
 /// Authenticate caller from headers:
@@ -214,28 +230,7 @@ async fn verify_peer_spiffe_layer(
     next.run(req).await
 }
 
-fn check_worker_auth(
-    engine: &FederationEngine,
-    headers: &HeaderMap,
-    peer_spiffe: Option<&PeerSpiffeId>,
-) -> FedResult<()> {
-    if engine.config.require_spiffe_workers {
-        let peer = peer_spiffe.ok_or_else(|| {
-            FedError::Unauthorized("Missing SPIFFE X.509-SVID for worker endpoint".into())
-        })?;
-        if peer
-            .0
-            .worker_in(&engine.config.spiffe_trust_domains, engine.site_id())
-            .is_none()
-        {
-            return Err(FedError::Forbidden(format!(
-                "SPIFFE ID {} is not an authorized /worker/{}/<name> workload",
-                peer.0,
-                engine.site_id()
-            )));
-        }
-        return Ok(());
-    }
+fn check_worker_auth(engine: &FederationEngine, headers: &HeaderMap) -> FedResult<()> {
     if let Some(expected) = &engine.config.worker_token {
         let auth = headers
             .get(axum::http::header::AUTHORIZATION)
@@ -565,10 +560,9 @@ async fn peer_receipt(
 async fn worker_claim(
     State(engine): State<FederationEngine>,
     headers: HeaderMap,
-    peer_spiffe: Option<Extension<PeerSpiffeId>>,
     Json(req): Json<ClaimTurnRequest>,
 ) -> FedResult<Response> {
-    check_worker_auth(&engine, &headers, peer_spiffe.as_ref().map(|e| &e.0))?;
+    check_worker_auth(&engine, &headers)?;
     match engine.claim_turn_wait(req).await? {
         Some(turn) => Ok((StatusCode::OK, Json(turn)).into_response()),
         None => Ok(StatusCode::NO_CONTENT.into_response()),
@@ -578,10 +572,9 @@ async fn worker_claim(
 async fn worker_dispatch(
     State(engine): State<FederationEngine>,
     headers: HeaderMap,
-    peer_spiffe: Option<Extension<PeerSpiffeId>>,
     Path(attempt_id): Path<Uuid>,
 ) -> FedResult<Json<Value>> {
-    check_worker_auth(&engine, &headers, peer_spiffe.as_ref().map(|e| &e.0))?;
+    check_worker_auth(&engine, &headers)?;
     let ack = engine.mark_dispatched(attempt_id).await?;
     Ok(Json(serde_json::to_value(ack).map_err(anyhow::Error::from)?))
 }
@@ -589,11 +582,10 @@ async fn worker_dispatch(
 async fn worker_renew(
     State(engine): State<FederationEngine>,
     headers: HeaderMap,
-    peer_spiffe: Option<Extension<PeerSpiffeId>>,
     Path(attempt_id): Path<Uuid>,
     Json(req): Json<RenewLeaseRequest>,
 ) -> FedResult<Json<Value>> {
-    check_worker_auth(&engine, &headers, peer_spiffe.as_ref().map(|e| &e.0))?;
+    check_worker_auth(&engine, &headers)?;
     let resp = engine.renew_lease(attempt_id, req).await?;
     Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
 }
@@ -601,11 +593,10 @@ async fn worker_renew(
 async fn worker_checkpoint(
     State(engine): State<FederationEngine>,
     headers: HeaderMap,
-    peer_spiffe: Option<Extension<PeerSpiffeId>>,
     Path(attempt_id): Path<Uuid>,
     Json(req): Json<CheckpointRequest>,
 ) -> FedResult<Json<Value>> {
-    check_worker_auth(&engine, &headers, peer_spiffe.as_ref().map(|e| &e.0))?;
+    check_worker_auth(&engine, &headers)?;
     let resp = engine.checkpoint(attempt_id, req).await?;
     Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
 }
@@ -613,11 +604,10 @@ async fn worker_checkpoint(
 async fn worker_finish(
     State(engine): State<FederationEngine>,
     headers: HeaderMap,
-    peer_spiffe: Option<Extension<PeerSpiffeId>>,
     Path(attempt_id): Path<Uuid>,
     Json(req): Json<FinishTurnRequest>,
 ) -> FedResult<Json<Value>> {
-    check_worker_auth(&engine, &headers, peer_spiffe.as_ref().map(|e| &e.0))?;
+    check_worker_auth(&engine, &headers)?;
     let resp = engine.finish_turn(attempt_id, req).await?;
     Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
 }
@@ -625,11 +615,10 @@ async fn worker_finish(
 async fn reconcile_turn(
     State(engine): State<FederationEngine>,
     headers: HeaderMap,
-    peer_spiffe: Option<Extension<PeerSpiffeId>>,
     Path(turn_id): Path<Uuid>,
     Json(req): Json<ReconcileTurnRequest>,
 ) -> FedResult<Json<Value>> {
-    check_worker_auth(&engine, &headers, peer_spiffe.as_ref().map(|e| &e.0))?;
+    check_worker_auth(&engine, &headers)?;
     let resp = engine.reconcile_turn(turn_id, req).await?;
     Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
 }

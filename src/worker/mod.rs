@@ -1,10 +1,8 @@
 //! Misakas HTTP worker contract and harness adapter framework (`docs/harness-design.md` Section 5).
 //!
-//! Adapters (`misaka-codex`, `misaka-meka`, or test harnesses) communicate with their site's
-//! Misakas server EXCLUSIVELY over HTTP — never SQL.
+//! Adapters (`misaka-worker-codex`, `misaka-worker-meka`, or test harnesses) communicate with their
+//! site's Misakas server EXCLUSIVELY over HTTP — never SQL.
 
-pub mod codex_adapter;
-pub mod meka_adapter;
 pub mod mock_adapter;
 
 use crate::federation::mail::MailboxEntry;
@@ -473,32 +471,6 @@ pub struct WorkerRunner<A: HarnessAdapter> {
 }
 
 impl<A: HarnessAdapter> WorkerRunner<A> {
-    pub fn from_settings(
-        settings: crate::config::WorkerSettings,
-        transport: crate::spiffe::SpiffeTransport,
-        adapter: A,
-    ) -> Result<Self> {
-        let client = match transport.svid {
-            Some(svid) => {
-                let http = crate::spiffe::build_reqwest_client(
-                    &svid,
-                    transport.domains,
-                    settings.server_path,
-                    Duration::from_secs(40),
-                )?;
-                WorkerClient::new_with_http(settings.server_url, settings.token, http)
-            }
-            None => WorkerClient::new(settings.server_url, settings.token)?,
-        };
-        let runner = WorkerRunner::new(settings.worker_id, client, adapter);
-        Ok(WorkerRunner {
-            conversation_filter: settings.filter,
-            renew_interval: settings.renew.unwrap_or(runner.renew_interval),
-            poll_interval: settings.poll.unwrap_or(runner.poll_interval),
-            ..runner
-        })
-    }
-
     pub fn new(worker_id: impl Into<String>, client: WorkerClient, adapter: A) -> Self {
         Self {
             worker_id: worker_id.into(),
