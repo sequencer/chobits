@@ -360,6 +360,69 @@ pub struct DeliveryReceipt {
     pub received_at: DateTime<Utc>,
 }
 
+/// Static host/site capability summary advertised to peers via directory discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteFeatures {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<String>,
+}
+
+impl SiteFeatures {
+    /// Merge explicit override fields on top of auto-detected host features.
+    pub fn merge_overrides(&self, overrides: &Self) -> Self {
+        Self {
+            os: overrides.os.clone().or_else(|| self.os.clone()),
+            arch: overrides.arch.clone().or_else(|| self.arch.clone()),
+            hostname: overrides.hostname.clone().or_else(|| self.hostname.clone()),
+            cpu_cores: overrides.cpu_cores.or(self.cpu_cores),
+            memory_gb: overrides.memory_gb.or(self.memory_gb),
+            harnesses: if overrides.harnesses.is_empty() {
+                self.harnesses.clone()
+            } else {
+                overrides.harnesses.clone()
+            },
+        }
+    }
+}
+
+/// Site-level directory manifest entry advertising static site features and human description.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteDirectoryEntry {
+    pub site_id: String,
+    pub endpoint: String,
+    pub public_key_b64: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub features: SiteFeatures,
+    pub refreshed_at: DateTime<Utc>,
+}
+
+/// Reachability probe result for a destination Misakas site server (`/fed/v1/health`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteConnectivity {
+    pub site_id: String,
+    pub endpoint: String,
+    pub reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Published directory entry returned by `discover(query)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectoryResource {
@@ -371,6 +434,10 @@ pub struct DirectoryResource {
     pub capabilities: Value,
     pub site_endpoint: String,
     pub site_public_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub site_description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_features: Option<SiteFeatures>,
     pub refreshed_at: DateTime<Utc>,
 }
 
@@ -393,6 +460,7 @@ pub enum FedError {
         message: String,
         details: Option<Value>,
     },
+    PayloadTooLarge(String),
     Unavailable(String),
     Internal(anyhow::Error),
 }
@@ -421,6 +489,7 @@ impl fmt::Display for FedError {
             Self::Forbidden(m) => write!(f, "forbidden: {m}"),
             Self::NotFound(m) => write!(f, "not found: {m}"),
             Self::Conflict { message, .. } => write!(f, "conflict: {message}"),
+            Self::PayloadTooLarge(m) => write!(f, "payload too large: {m}"),
             Self::Unavailable(m) => write!(f, "unavailable: {m}"),
             Self::Internal(e) => write!(f, "internal error: {e:#}"),
         }

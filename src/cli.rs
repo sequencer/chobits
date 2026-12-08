@@ -1,6 +1,8 @@
 //! CLI subcommands for `misakas` (`serve`, `configure`, help, version).
 
-use crate::config::{ManagedWorkerSpec, Settings, default_config_path, default_state_dir};
+use crate::config::{
+    ManagedWorkerSpec, Settings, default_config_path, default_state_dir, detect_site_features,
+};
 use crate::supervisor::find_executable;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -22,6 +24,8 @@ pub struct ServeArgs {
 pub struct ConfigureArgs {
     pub config: Option<PathBuf>,
     pub site_id: Option<String>,
+    pub description: Option<String>,
+    pub public_url: Option<String>,
     pub listen: Option<String>,
     pub state_dir: Option<PathBuf>,
     pub workspaces_dir: Option<PathBuf>,
@@ -62,6 +66,8 @@ Serve Options:
 Configure Options:
   --config <PATH>            Target config file path
   --site-id <ID>             Local site identifier
+  --description <TEXT>       Human description of site capabilities for discovery
+  --public-url <URL>         Reachable peer HTTP(S) URL advertised to directory
   --listen <ADDR>            Local HTTP listen IP:port
   --state-dir <PATH>         State/database directory
   --workspaces-dir <PATH>    Per-conversation workspaces root directory
@@ -167,6 +173,8 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
             "--print" => parsed.print = true,
             _ if arg.starts_with("--config")
                 || arg.starts_with("--site-id")
+                || arg.starts_with("--description")
+                || arg.starts_with("--public-url")
                 || arg.starts_with("--listen")
                 || arg.starts_with("--state-dir")
                 || arg.starts_with("--workspaces-dir")
@@ -182,6 +190,8 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
                 match flag.as_str() {
                     "--config" => parsed.config = Some(PathBuf::from(val)),
                     "--site-id" => parsed.site_id = Some(val),
+                    "--description" => parsed.description = Some(val),
+                    "--public-url" => parsed.public_url = Some(val),
                     "--listen" => parsed.listen = Some(val),
                     "--state-dir" => parsed.state_dir = Some(PathBuf::from(val)),
                     "--workspaces-dir" => parsed.workspaces_dir = Some(PathBuf::from(val)),
@@ -273,6 +283,24 @@ pub fn run_configure(
     let detected_meka_wrapper = find_executable("misaka-worker-meka", &extra_dirs);
     let detected_bwrap = find_executable("bwrap", &[]);
 
+    let mut preview_harnesses = Vec::new();
+    if detected_codex_bin.is_some()
+        || args.codex_bin.is_some()
+        || existing_site
+            .as_ref()
+            .is_some_and(|s| s.worker_entries.iter().any(|e| e.name == "codex"))
+    {
+        preview_harnesses.push("codex".to_owned());
+    }
+    if args.meka_url.is_some()
+        || existing_site
+            .as_ref()
+            .is_some_and(|s| s.worker_entries.iter().any(|e| e.name == "meka"))
+    {
+        preview_harnesses.push("meka".to_owned());
+    }
+    let preview_features = detect_site_features(preview_harnesses);
+
     writeln!(writer, "Misakas configuration wizard")?;
     writeln!(writer, "Target config: {}", target_path.display())?;
     writeln!(
@@ -295,12 +323,37 @@ pub fn run_configure(
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "not found".into()),
     )?;
+    writeln!(
+        writer,
+        "Detected site features: os={}, arch={}, hostname={}, cpu_cores={}, memory_gb={}",
+        preview_features.os.as_deref().unwrap_or("unknown"),
+        preview_features.arch.as_deref().unwrap_or("unknown"),
+        preview_features.hostname.as_deref().unwrap_or("unknown"),
+        preview_features
+            .cpu_cores
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        preview_features
+            .memory_gb
+            .map(|n| format!("{n} GiB"))
+            .unwrap_or_else(|| "unknown".into()),
+    )?;
 
     let mut site_id = args
         .site_id
         .clone()
         .or_else(|| existing_site.as_ref().map(|s| s.site_id.clone()))
         .unwrap_or_else(|| "local".into());
+    let mut description = args
+        .description
+        .clone()
+        .or_else(|| existing_site.as_ref().map(|s| s.description.clone()))
+        .unwrap_or_default();
+    let mut public_url = args
+        .public_url
+        .clone()
+        .or_else(|| existing_site.as_ref().and_then(|s| s.endpoint.clone()))
+        .unwrap_or_default();
     let mut listen_addr = args
         .listen
         .clone()
@@ -356,6 +409,12 @@ pub fn run_configure(
 
     if !args.non_interactive {
         site_id = prompt_value(reader, writer, "Site ID", &site_id)?;
+        description = prompt_value(
+            reader,
+            writer,
+            "Site description (e.g. EDA software, KVM testing, Europe accelerated network)",
+            &description,
+        )?;
         loop {
             let candidate = prompt_value(reader, writer, "Local HTTP listen address", &listen_addr)?;
             if candidate.parse::<SocketAddr>().is_ok() {
@@ -404,17 +463,33 @@ pub fn run_configure(
             "Optional federation directory URL (leave empty for standalone local mode)",
             &directory_url,
         )?;
+        if !directory_url.trim().is_empty() || !public_url.trim().is_empty() {
+            let default_pub = if public_url.trim().is_empty() {
+                format!("http://{listen_addr}")
+            } else {
+                public_url.clone()
+            };
+            public_url = prompt_value(
+                reader,
+                writer,
+                "Public site URL (advertised to directory)",
+                &default_pub,
+            )?;
+        }
     }
 
     let parsed_addr: SocketAddr = listen_addr
         .parse()
         .with_context(|| format!("Invalid listen address '{listen_addr}'"))?;
 
+    let description_opt = non_empty(Some(description));
+    let public_url_opt = non_empty(Some(public_url));
     let codex_bin_opt = non_empty(Some(codex_bin));
     let meka_url_opt = non_empty(Some(meka_url));
     let directory_url_opt = non_empty(Some(directory_url));
 
     let mut entries: Vec<ManagedWorkerSpec> = Vec::new();
+    let mut configured_harnesses = Vec::new();
     if codex_bin_opt.is_some() || codex_wrapper != "misaka-worker-codex" {
         entries.push(ManagedWorkerSpec {
             name: "codex".into(),
@@ -425,6 +500,9 @@ pub fn run_configure(
             enabled: Some(true),
             env: Default::default(),
         });
+        configured_harnesses.push("codex".to_owned());
+    } else if detected_codex_bin.is_some() {
+        configured_harnesses.push("codex".to_owned());
     }
     if let Some(url) = meka_url_opt {
         entries.push(ManagedWorkerSpec {
@@ -436,20 +514,41 @@ pub fn run_configure(
             enabled: Some(true),
             env: Default::default(),
         });
+        configured_harnesses.push("meka".to_owned());
     }
+
+    let final_features = {
+        let detected = detect_site_features(configured_harnesses);
+        match existing_site.as_ref() {
+            Some(existing) => detected.merge_overrides(&existing.features),
+            None => detected,
+        }
+    };
 
     let mut http_obj = Map::new();
     http_obj.insert("listen_addr".into(), Value::String(parsed_addr.to_string()));
+    if let Some(pub_url) = public_url_opt {
+        http_obj.insert("public_url".into(), Value::String(pub_url));
+    }
     if !parsed_addr.ip().is_loopback() {
         http_obj.insert("allow_non_loopback".into(), Value::Bool(true));
     }
 
     let mut site_obj = Map::new();
     site_obj.insert("id".into(), Value::String(site_id));
+    if let Some(desc) = description_opt {
+        site_obj.insert("description".into(), Value::String(desc));
+    }
+    site_obj.insert("features".into(), serde_json::to_value(&final_features)?);
     site_obj.insert("state_dir".into(), json!(state_dir));
     site_obj.insert("http".into(), Value::Object(http_obj));
     if let Some(dir_url) = directory_url_opt {
         site_obj.insert("directory_url".into(), Value::String(dir_url));
+    }
+    if let Some(existing) = existing_site.as_ref()
+        && !existing.publish.is_empty()
+    {
+        site_obj.insert("publish".into(), serde_json::to_value(&existing.publish)?);
     }
     site_obj.insert(
         "workers".into(),
@@ -542,6 +641,8 @@ mod tests {
         let args = ConfigureArgs {
             config: Some(cfg_non_int.clone()),
             site_id: Some("solo".into()),
+            description: Some("1TB RAM, EDA software, Europe accelerated network".into()),
+            public_url: Some("https://idc.example:8788".into()),
             listen: Some("127.0.0.1:18787".into()),
             state_dir: Some(dir.path().join("solo-state")),
             codex_bin: Some("/usr/bin/mock-codex".into()),
@@ -550,9 +651,18 @@ mod tests {
         };
         let mut out = Vec::new();
         run_configure(args, &mut Cursor::new(Vec::<u8>::new()), &mut out).unwrap();
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(out_str.contains("Detected site features:"), "{out_str}");
         let loaded = Settings::load_from_path(Some(&cfg_non_int)).unwrap();
         let site = loaded.site().unwrap();
         assert_eq!(site.site_id, "solo");
+        assert_eq!(
+            site.description,
+            "1TB RAM, EDA software, Europe accelerated network"
+        );
+        assert_eq!(site.endpoint.as_deref(), Some("https://idc.example:8788"));
+        assert!(site.features.cpu_cores.unwrap_or(0) >= 1);
+        assert!(site.features.os.is_some());
         assert_eq!(site.listen_addr.port(), 18787);
         assert_eq!(site.worker_entries.len(), 1);
         assert_eq!(
@@ -561,7 +671,7 @@ mod tests {
         );
 
         let cfg_inter = dir.path().join("inter.json");
-        let input = b"my-box\n127.0.0.1:9191\n\n\n\n/opt/codex\nhttp://127.0.0.1:4100\n\n";
+        let input = b"my-box\nKVM testing host\n127.0.0.1:9191\n\n\n\n/opt/codex\nhttp://127.0.0.1:4100\nhttp://127.0.0.1:8700\nhttps://my-box.example:8788\n";
         let mut out2 = Vec::new();
         run_configure(
             ConfigureArgs {
@@ -575,11 +685,24 @@ mod tests {
         let loaded2 = Settings::load_from_path(Some(&cfg_inter)).unwrap();
         let site2 = loaded2.site().unwrap();
         assert_eq!(site2.site_id, "my-box");
+        assert_eq!(site2.description, "KVM testing host");
+        assert_eq!(site2.endpoint.as_deref(), Some("https://my-box.example:8788"));
         assert_eq!(site2.listen_addr.port(), 9191);
         assert_eq!(site2.worker_entries.len(), 2);
         assert_eq!(
             site2.worker_entries[1].meka_url.as_deref(),
             Some("http://127.0.0.1:4100")
         );
+    }
+
+    #[test]
+    fn proc_meminfo_parser_rounds_to_gb() {
+        let sample = "MemTotal:       1073741824 kB\nMemFree:         512000 kB\n";
+        assert_eq!(crate::config::parse_proc_meminfo_gb(sample), Some(1024));
+        assert_eq!(
+            crate::config::parse_proc_meminfo_gb("MemTotal:       500000 kB\n"),
+            Some(1)
+        );
+        assert_eq!(crate::config::parse_proc_meminfo_gb("Empty"), None);
     }
 }

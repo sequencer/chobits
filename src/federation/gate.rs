@@ -12,8 +12,9 @@
 //! and ordinary mail flowing.
 
 use crate::federation::FederationEngine;
+use crate::federation::blobs::INLINE_ATTACHMENT_THRESHOLD_BYTES;
 use crate::federation::db::{ms_to_dt, parse_json, parse_uuid, to_json};
-use crate::federation::mail::{PeerInboxPayload, VerifiedAttachment};
+use crate::federation::mail::PeerInboxPayload;
 use crate::federation::types::{
     Actor, Address, AttachmentUpload, Envelope, FedError, FedResult, SignedEnvelope,
 };
@@ -21,6 +22,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::collections::HashMap;
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -310,6 +312,35 @@ impl FederationEngine {
             ));
         }
         let hold_id_str = hold_id.to_string();
+
+        // Prefetch any small inline attachments from OpenDAL BEFORE opening SQLite's write lock
+        // when releasing an outbound hold.
+        let mut prefetched_inline: HashMap<String, Vec<u8>> = HashMap::new();
+        if decision.action == HoldDecisionAction::Release
+            && let Some(env_row) = sqlx::query(
+                "SELECT e.envelope_json
+                 FROM fed_holds h
+                 JOIN fed_envelopes e
+                   ON e.site_id = h.site_id AND e.origin_site = h.site_id AND e.message_id = h.message_id
+                 WHERE h.site_id = $1 AND h.id = $2 AND h.direction = 'outbound'",
+            )
+            .bind(self.site_id())
+            .bind(&hold_id_str)
+            .fetch_optional(self.db.pool())
+            .await?
+        {
+            let env_json = parse_json(env_row.get::<&str, _>(0))?;
+            if let Ok(envelope) = serde_json::from_value::<Envelope>(env_json) {
+                for att in &envelope.attachments {
+                    if att.size_bytes <= INLINE_ATTACHMENT_THRESHOLD_BYTES
+                        && let Some((_, bytes)) = self.get_blob(&att.sha256).await?
+                    {
+                        prefetched_inline.insert(att.sha256.clone(), bytes);
+                    }
+                }
+            }
+        }
+
         let mut tx = self.db.begin_write().await?;
 
         let row = sqlx::query(
@@ -476,32 +507,9 @@ impl FederationEngine {
                         signature_b64,
                     };
 
-                    let mut verified_atts = Vec::new();
-                    let mut uploads = Vec::new();
-                    for att in &envelope.attachments {
-                        let bytes: Vec<u8> = sqlx::query_scalar(
-                            "SELECT bytes FROM fed_attachments
-                             WHERE site_id = $1 AND sha256 = $2",
-                        )
-                        .bind(self.site_id())
-                        .bind(&att.sha256)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        uploads.push(AttachmentUpload {
-                            name: att.name.clone(),
-                            media_type: att.media_type.clone(),
-                            sha256: att.sha256.clone(),
-                            content_b64: STANDARD.encode(&bytes),
-                        });
-                        verified_atts.push(VerifiedAttachment {
-                            manifest: att.clone(),
-                            bytes,
-                        });
-                    }
-
                     if recip_site == self.site_id() {
                         let receipt = self
-                            .record_delivery_tx(&mut *tx, &signed, &recip_addr, &role, &verified_atts)
+                            .record_delivery_tx(&mut *tx, &signed, &recip_addr, &role)
                             .await?;
                         admitted_turn_id = receipt.admitted_turn_id;
                         Self::apply_receipt_to_origin_delivery_tx(
@@ -513,6 +521,19 @@ impl FederationEngine {
                         )
                         .await?;
                     } else {
+                        let mut uploads = Vec::new();
+                        for att in &envelope.attachments {
+                            if att.size_bytes <= INLINE_ATTACHMENT_THRESHOLD_BYTES
+                                && let Some(bytes) = prefetched_inline.get(&att.sha256)
+                            {
+                                uploads.push(AttachmentUpload {
+                                    name: att.name.clone(),
+                                    media_type: att.media_type.clone(),
+                                    sha256: att.sha256.clone(),
+                                    content_b64: STANDARD.encode(bytes),
+                                });
+                            }
+                        }
                         sqlx::query(
                             "UPDATE fed_origin_deliveries
                              SET status = 'pending_delivery',

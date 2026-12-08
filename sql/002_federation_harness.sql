@@ -58,6 +58,19 @@ CREATE TABLE IF NOT EXISTS fed_directory_resources (
     PRIMARY KEY (site_id, address)
 );
 
+-- Shared directory cache of remote and local sites' static features and human descriptions.
+CREATE TABLE IF NOT EXISTS fed_directory_sites (
+    site_id TEXT NOT NULL,
+    remote_site_id TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    public_key_b64 TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    features TEXT NOT NULL DEFAULT '{}',
+    blocked INTEGER NOT NULL DEFAULT 0,
+    refreshed_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
+    PRIMARY KEY (site_id, remote_site_id)
+);
+
 -- Immutable signed versioned JSON envelopes (originated or received).
 CREATE TABLE IF NOT EXISTS fed_envelopes (
     site_id TEXT NOT NULL,
@@ -75,13 +88,12 @@ CREATE TABLE IF NOT EXISTS fed_envelopes (
     PRIMARY KEY (site_id, origin_site, message_id)
 );
 
--- Content-addressed attachment blobs verified against manifest SHA-256 hashes.
+-- Content-addressed attachment metadata (bytes live strictly in OpenDAL `BlobStore`).
 CREATE TABLE IF NOT EXISTS fed_attachments (
     site_id TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     media_type TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
-    bytes BLOB NOT NULL,
     created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     PRIMARY KEY (site_id, sha256)
 );

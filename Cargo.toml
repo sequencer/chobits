@@ -33,6 +33,18 @@ hex = "0.4"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+opendal = { version = "0.60", default-features = false, features = [
+    "auto-register-services",
+    "auto-simulate",
+    "executors-tokio",
+    "http-transport-reqwest-rustls-no-provider",
+    "layers-retry",
+    "layers-timeout",
+    "reqsign-rustcrypto",
+    "services-fs",
+    "services-memory",
+    "services-s3",
+] }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

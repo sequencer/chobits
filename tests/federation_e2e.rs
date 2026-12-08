@@ -202,7 +202,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
         },
         attachments: vec![],
         hold_outbound: false,
-        hold_reason: None,
+        hold_reason: None, attachment_refs: vec![],
     };
     let sub1 = engine.submit_message(&alice, req1.clone()).await.unwrap();
     assert_eq!(sub1.deliveries.len(), 1);
@@ -236,7 +236,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
         },
         attachments: vec![],
         hold_outbound: false,
-        hold_reason: None,
+        hold_reason: None, attachment_refs: vec![],
     };
     assert!(matches!(
         engine.submit_message(&alice, conflict_req).await,
@@ -299,7 +299,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -331,7 +331,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -448,7 +448,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
         summary: Some("Done".into()),
         harness_binding: Some(json!({"codex_thread_id": "t-1"})),
         native_compacted: false,
-        declared_artifacts: vec![],
+        declared_artifacts: vec![], attachment_refs: vec![],
     };
     let fin1 = worker_client2
         .finish(claimed1.attempt_id, &fin1_req)
@@ -538,7 +538,7 @@ async fn milestone_1_single_site_lifecycle_restart_edit_withdraw_and_fencing() {
                 outcome: TurnOutcome::Uncertain,
                 final_text: "Worker lost after dispatch; outcome uncertain".into(),
                 summary: Some("uncertain".into()),
-                declared_artifacts: vec![],
+                declared_artifacts: vec![], attachment_refs: vec![],
             },
         )
         .await
@@ -815,7 +815,7 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
                     },
                     attachments: vec![bad_att],
                     hold_outbound: false,
-                    hold_reason: None,
+                    hold_reason: None, attachment_refs: vec![],
                 }
             )
             .await
@@ -847,7 +847,7 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
                 },
                 attachments: vec![make_attachment("pr42.diff", b"+fn hello() {}")],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -976,7 +976,7 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1090,7 +1090,7 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1119,7 +1119,7 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1262,7 +1262,7 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1350,7 +1350,7 @@ async fn milestone_3_codex_to_meka_handoff_steering_discovery_and_mailbox() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1382,7 +1382,7 @@ async fn milestone_3_codex_to_meka_handoff_steering_discovery_and_mailbox() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1419,7 +1419,7 @@ async fn milestone_3_codex_to_meka_handoff_steering_discovery_and_mailbox() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1504,7 +1504,7 @@ async fn milestone_3_codex_to_meka_handoff_steering_discovery_and_mailbox() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1570,7 +1570,7 @@ async fn milestone_3_codex_to_meka_handoff_steering_discovery_and_mailbox() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1643,7 +1643,7 @@ async fn milestone_3_codex_to_meka_handoff_steering_discovery_and_mailbox() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1750,7 +1750,7 @@ async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts()
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1784,7 +1784,7 @@ async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts()
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1826,7 +1826,7 @@ async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts()
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1861,7 +1861,7 @@ async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts()
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1902,7 +1902,7 @@ async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts()
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -1948,7 +1948,7 @@ async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts()
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -2031,7 +2031,7 @@ async fn milestone_4_compaction_option_b_auto_threshold_and_dedicated_accounts()
                     },
                     attachments: vec![],
                     hold_outbound: false,
-                    hold_reason: None,
+                    hold_reason: None, attachment_refs: vec![],
                 },
             )
             .await
@@ -2081,6 +2081,8 @@ async fn directory_persists_across_reopen() {
         capabilities: json!({ "harness": "codex" }),
         site_endpoint: "http://127.0.0.1:8787".into(),
         site_public_key: "pubkey-b64".into(),
+        site_description: String::new(),
+        site_features: None,
         refreshed_at: chrono::Utc::now(),
     };
     let post = client
@@ -2169,7 +2171,7 @@ async fn worker_long_poll_wakes_immediately_on_turn_admission() {
                 },
                 attachments: vec![],
                 hold_outbound: false,
-                hold_reason: None,
+                hold_reason: None, attachment_refs: vec![],
             },
         )
         .await
@@ -2184,6 +2186,1194 @@ async fn worker_long_poll_wakes_immediately_on_turn_admission() {
     );
 
     for h in handles {
+        h.abort();
+    }
+}
+
+async fn spawn_site_with_profile(
+    site_id: &str,
+    description: &str,
+    features: misakas::federation::types::SiteFeatures,
+    db_url: &str,
+    shared_dir_url: Option<String>,
+) -> (FederationEngine, String, Vec<tokio::task::JoinHandle<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}");
+    let cfg = SiteConfig::builder()
+        .site_id(site_id)
+        .description(description)
+        .features(features)
+        .endpoint(endpoint.clone())
+        .database_url(db_url)
+        .shared_directory_url(shared_dir_url)
+        .outbox_poll_interval(Duration::from_millis(60))
+        .lease_sweep_interval(Duration::from_millis(200))
+        .build();
+    let engine = FederationEngine::open(cfg).await.unwrap();
+    let mut handles = engine.spawn_background_tasks();
+    let router = misakas::federation::http::routes(engine.clone());
+    handles.push(tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    }));
+    (engine, endpoint, handles)
+}
+
+#[tokio::test]
+async fn phase4_laptop_idc_mcp_health_directory_and_auto_wake() {
+    use misakas::federation::types::SiteFeatures;
+
+    let db_dir = EphemeralDbDir::start();
+    let dir_svc = SharedDirectoryService::open_in_memory().await.unwrap();
+    let (dir_addr, dir_handle) = spawn_router(dir_svc.router()).await;
+    let dir_url = format!("http://{dir_addr}");
+
+    let (engine_laptop, url_laptop, handles_laptop) = spawn_site_with_profile(
+        "laptop",
+        "Developer workstation laptop (16GB RAM)",
+        SiteFeatures {
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            hostname: Some("dev-laptop".into()),
+            cpu_cores: Some(8),
+            memory_gb: Some(16),
+            harnesses: vec!["codex".into()],
+        },
+        &db_dir.create_db("laptop"),
+        Some(dir_url.clone()),
+    )
+    .await;
+
+    let (engine_idc, url_idc, handles_idc) = spawn_site_with_profile(
+        "idc",
+        "IDC compute server with 1TB RAM, EDA software, capable of KVM testing, Europe accelerated network",
+        SiteFeatures {
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            hostname: Some("idc-bigmem-01".into()),
+            cpu_cores: Some(128),
+            memory_gb: Some(1024),
+            harnesses: vec!["codex".into()],
+        },
+        &db_dir.create_db("idc"),
+        Some(dir_url.clone()),
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+
+    // 1. Public health endpoints on directory and both sites.
+    for (base, expected_key, expected_val) in [
+        (&dir_url, "service", "misaka-directory"),
+        (&url_laptop, "site_id", "laptop"),
+        (&url_idc, "site_id", "idc"),
+    ] {
+        let resp = http
+            .get(format!("{base}/fed/v1/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body[expected_key], json!(expected_val));
+    }
+
+    // 2. Register human + conversation on laptop, and published high-mem service on IDC.
+    let alice = engine_laptop
+        .ensure_human_user("idp", "alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let laptop_conv: Address = "planner@laptop".parse().unwrap();
+    engine_laptop
+        .register_correspondent(
+            &laptop_conv,
+            CorrespondentKind::Conversation,
+            "Laptop planner assistant",
+            json!({ "harness": "codex" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let idc_service: Address = "codex@idc".parse().unwrap();
+    engine_idc
+        .register_correspondent(
+            &idc_service,
+            CorrespondentKind::Service,
+            "High-memory Codex verification runner (1TB RAM)",
+            json!({ "harness": "codex" }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // 3. Start an active turn on laptop so we obtain a valid attempt_id for MCP fencing.
+    engine_laptop
+        .submit_message(
+            &alice,
+            SubmitMessageRequest {
+                idempotency_key: Some("laptop-init".into()),
+                to: vec![laptop_conv.clone()],
+                cc: vec![],
+                in_reply_to: None,
+                references: vec![],
+                expires_at: None,
+                kind: MessageKind::JobRequest,
+                payload: Payload {
+                    text: "Find a site with 1TB RAM and verify our dataset there".into(),
+                    model: None,
+                    harness: Some("codex".into()),
+                    outcome: None,
+                    turn_id: None,
+                    request_message_id: None,
+                    canonical_message_id: None,
+                    metadata: None,
+                },
+                attachments: vec![],
+                hold_outbound: false,
+                hold_reason: None, attachment_refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let laptop_worker_client = WorkerClient::new(&url_laptop, None).unwrap();
+    let claimed = laptop_worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-laptop".into(),
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            conversation_address: None,
+            wait_ms: None,
+        })
+        .await
+        .unwrap()
+        .expect("laptop turn must be claimable");
+    laptop_worker_client
+        .mark_dispatched(claimed.attempt_id)
+        .await
+        .unwrap();
+
+    // Bogus attempt_id MUST be rejected (401).
+    let bad_mcp = http
+        .post(format!("{url_laptop}/fed/v1/mcp/{}", uuid::Uuid::new_v4()))
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_mcp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let mcp_url = format!("{url_laptop}/fed/v1/mcp/{}", claimed.attempt_id);
+    assert_eq!(
+        http.get(&mcp_url).send().await.unwrap().status(),
+        reqwest::StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        http.delete(&mcp_url).send().await.unwrap().status(),
+        reqwest::StatusCode::OK
+    );
+
+    let mcp_init: Value = http
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_init["result"]["serverInfo"]["name"], "misakas");
+
+    let tools_list: Value = http
+        .post(&mcp_url)
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> = tools_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "misaka_discover",
+            "misaka_send",
+            "misaka_fetch_attachment",
+            "misaka_message_status",
+            "misaka_mailbox"
+        ]
+    );
+
+    // 4. Discover IDC via query matching memory size (1024) AND human text (EDA).
+    for q in ["1024", "EDA"] {
+        let disc: Value = http
+            .post(&mcp_url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "misaka_discover", "arguments": {"query": q}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sc = &disc["result"]["structuredContent"];
+        assert!(
+            sc["sites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["site_id"] == "idc" && s["features"]["memory_gb"] == 1024),
+            "missing IDC site for query '{q}': {sc}"
+        );
+        assert!(
+            sc["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["address"] == "codex@idc" && r["site_features"]["memory_gb"] == 1024),
+            "missing codex@idc resource for query '{q}': {sc}"
+        );
+    }
+
+    // 5. Send job from planner@laptop via misaka_send -> checks IDC health + delivers.
+    let send_resp: Value = http
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "misaka_send",
+                "arguments": {
+                    "to": "codex@idc",
+                    "text": "Verify 800GB dataset on 1TB host",
+                    "kind": "job_request"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let send_sc = &send_resp["result"]["structuredContent"];
+    assert_eq!(send_sc["from"], "planner@laptop");
+    assert_eq!(send_sc["connectivity"][0]["site_id"], "idc");
+    assert_eq!(send_sc["connectivity"][0]["reachable"], true);
+    assert_eq!(send_sc["connectivity"][0]["status_code"], 200);
+    let delegated_msg_id = send_sc["message_id"].as_str().unwrap().to_owned();
+
+    // Check unreachable peer health reporting via misaka_send (still enqueues durably!).
+    let dead_entry = misakas::federation::directory::UpsertDirectoryResource {
+        address: "runner@offline-idc".parse().unwrap(),
+        site_id: "offline-idc".into(),
+        kind: CorrespondentKind::Service,
+        description: "Offline IDC".into(),
+        capabilities: json!({}),
+        site_endpoint: "http://127.0.0.1:9".into(),
+        site_public_key: engine_idc.public_key_b64(),
+        refreshed_at: None,
+    };
+    engine_laptop
+        .upsert_directory_resource(&dead_entry)
+        .await
+        .unwrap();
+    let offline_resp: Value = http
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "misaka_send",
+                "arguments": {
+                    "to": "runner@offline-idc",
+                    "text": "Ping offline peer"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let offline_sc = &offline_resp["result"]["structuredContent"];
+    assert_eq!(offline_sc["connectivity"][0]["site_id"], "offline-idc");
+    assert_eq!(offline_sc["connectivity"][0]["reachable"], false);
+    assert!(
+        offline_sc["connectivity"][0]["error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+
+    // Finish laptop's turn -> attempt_id is now fenced and rejected!
+    laptop_worker_client
+        .finish(
+            claimed.attempt_id,
+            &FinishTurnRequest {
+                outcome: TurnOutcome::Completed,
+                final_text: "Delegated verification to codex@idc; waiting for result.".into(),
+                summary: None,
+                harness_binding: Some(json!({"codex_thread_id": "t-lap-1"})),
+                native_compacted: false,
+                declared_artifacts: vec![], attachment_refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let fenced_mcp = http
+        .post(&mcp_url)
+        .json(&json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fenced_mcp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 6. Wait for delivery to IDC, run IDC worker -> Result returns to planner@laptop.
+    wait_until(Duration::from_secs(5), || async {
+        let st = engine_laptop
+            .get_message_status(&delegated_msg_id)
+            .await
+            .unwrap();
+        st.deliveries[0].bound_child_address.is_some()
+    })
+    .await;
+
+    let worker_idc = WorkerRunner::new(
+        "worker-idc-1",
+        WorkerClient::new(&url_idc, None).unwrap(),
+        ProgrammableAdapter::new("codex", true)
+            .with_responder(|ctx, _| (format!("IDC verified OK: {}", ctx.prompt_text()), vec![])),
+    );
+    worker_idc.run_once().await.unwrap().expect("IDC runs job");
+
+    // 7. Verify Result arrives AND automatically wakes up planner@laptop with NO ping-pong loop!
+    wait_until(Duration::from_secs(5), || async {
+        let snap = engine_laptop
+            .get_conversation_snapshot(&laptop_conv, None)
+            .await
+            .unwrap();
+        snap.active_turn_id.is_some()
+            && snap
+                .canonical_history
+                .iter()
+                .any(|m| m.role == "correspondence" && m.content.contains("IDC verified OK"))
+    })
+    .await;
+
+    let wake_turn_snapshot: String = sqlx::query_scalar(
+        "SELECT input_snapshot FROM fed_turns
+         WHERE site_id = 'laptop' AND conversation_address = 'planner@laptop' AND status = 'queued'
+         LIMIT 1",
+    )
+    .fetch_one(engine_laptop.db.pool())
+    .await
+    .unwrap();
+    let wake_json: Value = serde_json::from_str(&wake_turn_snapshot).unwrap();
+    assert_eq!(wake_json["trigger"], "result_wake");
+    assert_eq!(
+        wake_json["correspondence"][0]["from"],
+        "codex-1@idc"
+    );
+
+    // Finish wake-up turn on laptop -> writes assistant message, emits ZERO Result envelopes back!
+    let worker_laptop = WorkerRunner::new(
+        "worker-laptop-1",
+        WorkerClient::new(&url_laptop, None).unwrap(),
+        ProgrammableAdapter::new("codex", true)
+            .with_responder(|ctx, _| (format!("Laptop reviewed IDC result: {}", ctx.build_portable_prompt(true)), vec![])),
+    );
+    worker_laptop
+        .run_once()
+        .await
+        .unwrap()
+        .expect("laptop wake turn must run");
+
+    let snap_final = engine_laptop
+        .get_conversation_snapshot(&laptop_conv, None)
+        .await
+        .unwrap();
+    assert!(snap_final.active_turn_id.is_none());
+    assert!(
+        snap_final
+            .canonical_history
+            .last()
+            .is_some_and(|m| m.role == "assistant" && m.content.contains("IDC verified OK"))
+    );
+    let spurious_results: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fed_envelopes WHERE site_id = 'laptop' AND kind = 'result' AND from_address = 'planner@laptop'",
+    )
+    .fetch_one(engine_laptop.db.pool())
+    .await
+    .unwrap();
+    // Initial user request from alice had request_id -> emitted 1 result to alice; wake turn must NOT emit a 2nd result!
+    assert_eq!(spurious_results, 1, "wake turn must not emit a Result envelope back to IDC");
+
+    // 8. Verify DELETE /fed/v1/directory/resources/{address} on SharedDirectoryService.
+    let del_resp = http
+        .delete(format!("{dir_url}/fed/v1/directory/resources/codex@idc"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+    let del_json: Value = del_resp.json().await.unwrap();
+    assert_eq!(del_json["deleted"], true);
+    let remaining: Vec<misakas::federation::types::DirectoryResource> = http
+        .get(format!("{dir_url}/fed/v1/directory/resources"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(remaining.is_empty());
+
+    dir_handle.abort();
+    for h in handles_laptop.into_iter().chain(handles_idc) {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn phase5_opendal_blob_store_and_large_out_of_band_transfer() {
+    use misakas::federation::blobs::BlobStore;
+    use misakas::federation::types::AttachmentManifest;
+
+    let db_dir = EphemeralDbDir::start();
+    let dir_svc = SharedDirectoryService::open_in_memory().await.unwrap();
+    let (dir_addr, dir_handle) = spawn_router(dir_svc.router()).await;
+    let dir_url = format!("http://{dir_addr}");
+
+    let (engine_x, url_x, handles_x) =
+        spawn_site("site-x", &db_dir.create_db("site-x"), Some(dir_url.clone()), None).await;
+    let (engine_y, url_y, handles_y) =
+        spawn_site("site-y", &db_dir.create_db("site-y"), Some(dir_url.clone()), None).await;
+
+    assert_eq!(engine_x.blobs.backend_name(), "fs");
+    assert_eq!(engine_y.blobs.backend_name(), "fs");
+
+    let http = reqwest::Client::new();
+    let site_info: Value = http
+        .get(format!("{url_x}/fed/v1/site"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(site_info["storage_backend"], "fs");
+
+    let sender_addr: Address = "sender@site-x".parse().unwrap();
+    engine_x
+        .register_correspondent(
+            &sender_addr,
+            CorrespondentKind::Conversation,
+            "Sender on X",
+            json!({ "harness": "codex" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let sender_actor = engine_x.resolve_local_actor(&sender_addr).await.unwrap();
+
+    let receiver_addr: Address = "receiver@site-y".parse().unwrap();
+    engine_y
+        .register_correspondent(
+            &receiver_addr,
+            CorrespondentKind::Service,
+            "Receiver on Y",
+            json!({ "harness": "codex" }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // 1. Small inline attachment is written into OpenDAL `Fs` store with metadata-only SQLite row.
+    let small_att = make_attachment("note.txt", b"small-inline");
+    let small_sha = small_att.sha256.clone();
+    let msg_small = engine_x
+        .submit_message(
+            &sender_actor,
+            SubmitMessageRequest {
+                idempotency_key: Some("blob-small-1".into()),
+                to: vec![receiver_addr.clone()],
+                cc: vec![],
+                in_reply_to: None,
+                references: vec![],
+                expires_at: None,
+                kind: MessageKind::JobRequest,
+                payload: Payload {
+                    text: "Small attachment check".into(),
+                    model: None,
+                    harness: None,
+                    outcome: None,
+                    turn_id: None,
+                    request_message_id: None,
+                    canonical_message_id: None,
+                    metadata: None,
+                },
+                attachments: vec![small_att],
+                hold_outbound: false,
+                hold_reason: None,
+                attachment_refs: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let cas_key_small = BlobStore::blob_key(&small_sha).unwrap();
+    assert!(
+        db_dir.dir.path().join("site-x.blobs").join(&cas_key_small).is_file(),
+        "expected OpenDAL Fs file for small blob"
+    );
+    let has_bytes_col: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('fed_attachments') WHERE name = 'bytes')",
+    )
+    .fetch_one(engine_x.db.pool())
+    .await
+    .unwrap()
+        != 0;
+    assert!(!has_bytes_col, "SQLite fed_attachments must not store a bytes column");
+    let meta_size: i64 = sqlx::query_scalar(
+        "SELECT size_bytes FROM fed_attachments WHERE site_id = 'site-x' AND sha256 = $1",
+    )
+    .bind(&small_sha)
+    .fetch_one(engine_x.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(meta_size, 12);
+
+    wait_until(Duration::from_secs(5), || async {
+        let st = engine_x.get_message_status(&msg_small.message_id).await.unwrap();
+        st.deliveries[0].bound_child_address.is_some()
+    })
+    .await;
+    assert!(db_dir.dir.path().join("site-y.blobs").join(&cas_key_small).is_file());
+
+    // 2. Upload a large (>256 KiB) blob via POST /fed/v1/blobs and send by reference (no inline base64).
+    let large_bytes = vec![0xABu8; 320 * 1024];
+    let large_sha = sha256_hex(&large_bytes);
+    let up_resp = http
+        .post(format!("{url_x}/fed/v1/blobs?name=big-dataset.bin"))
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(large_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), reqwest::StatusCode::CREATED);
+    let manifest: AttachmentManifest = up_resp.json().await.unwrap();
+    assert_eq!(manifest.sha256, large_sha);
+    assert_eq!(manifest.size_bytes, large_bytes.len() as u64);
+    assert_eq!(manifest.name, "big-dataset.bin");
+
+    let dl_x = http
+        .get(format!("{url_x}/fed/v1/blobs/{large_sha}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_x.status(), reqwest::StatusCode::OK);
+    assert_eq!(dl_x.bytes().await.unwrap().as_ref(), large_bytes.as_slice());
+
+    let msg_large = engine_x
+        .submit_message(
+            &sender_actor,
+            SubmitMessageRequest {
+                idempotency_key: Some("blob-large-1".into()),
+                to: vec![receiver_addr.clone()],
+                cc: vec![],
+                in_reply_to: None,
+                references: vec![],
+                expires_at: None,
+                kind: MessageKind::JobRequest,
+                payload: Payload {
+                    text: "Process large dataset by ref".into(),
+                    model: None,
+                    harness: None,
+                    outcome: None,
+                    turn_id: None,
+                    request_message_id: None,
+                    canonical_message_id: None,
+                    metadata: None,
+                },
+                attachments: vec![],
+                hold_outbound: false,
+                hold_reason: None,
+                attachment_refs: vec![manifest],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Confirm outbox JSON does NOT inline the 320 KiB blob.
+    let outbox_payload_str: String = sqlx::query_scalar(
+        "SELECT payload_json FROM fed_outbox WHERE site_id = 'site-x' AND message_id = $1 LIMIT 1",
+    )
+    .bind(&msg_large.message_id)
+    .fetch_one(engine_x.db.pool())
+    .await
+    .unwrap();
+    let outbox_json: Value = serde_json::from_str(&outbox_payload_str).unwrap();
+    assert_eq!(outbox_json["attachments"], json!([]));
+    assert_eq!(
+        outbox_json["signed_envelope"]["envelope"]["attachments"][0]["sha256"],
+        large_sha
+    );
+
+    // Site Y automatically fetches the blob over /fed/v1/peer/blobs/{sha256} and persists it via OpenDAL!
+    wait_until(Duration::from_secs(5), || async {
+        let st = engine_x.get_message_status(&msg_large.message_id).await.unwrap();
+        st.deliveries[0].bound_child_address.is_some()
+    })
+    .await;
+
+    let cas_key_large = BlobStore::blob_key(&large_sha).unwrap();
+    assert!(
+        db_dir.dir.path().join("site-y.blobs").join(&cas_key_large).is_file(),
+        "expected Site Y OpenDAL Fs file for out-of-band large blob"
+    );
+    let dl_y = http
+        .get(format!("{url_y}/fed/v1/blobs/{large_sha}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_y.status(), reqwest::StatusCode::OK);
+    assert_eq!(dl_y.bytes().await.unwrap().as_ref(), large_bytes.as_slice());
+
+    dir_handle.abort();
+    for h in handles_x.into_iter().chain(handles_y) {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn phase6_auto_materialize_misaka_file_send_and_result() {
+    use misakas::federation::blobs::conversation_workspace_slug;
+
+    let db_dir = EphemeralDbDir::start();
+    let dir_svc = SharedDirectoryService::open_in_memory().await.unwrap();
+    let (dir_addr, dir_handle) = spawn_router(dir_svc.router()).await;
+    let dir_url = format!("http://{dir_addr}");
+
+    let ws_a = db_dir.dir.path().join("ws-a");
+    let ws_b = db_dir.dir.path().join("ws-b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+
+    async fn spawn_ws_site(
+        site_id: &str,
+        db_url: &str,
+        shared_dir_url: Option<String>,
+        ws_dir: std::path::PathBuf,
+    ) -> (FederationEngine, String, Vec<tokio::task::JoinHandle<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}");
+        let cfg = SiteConfig::builder()
+            .site_id(site_id)
+            .endpoint(endpoint.clone())
+            .database_url(db_url)
+            .shared_directory_url(shared_dir_url)
+            .workspaces_dir(Some(ws_dir))
+            .outbox_poll_interval(Duration::from_millis(60))
+            .lease_sweep_interval(Duration::from_millis(200))
+            .build();
+        let engine = FederationEngine::open(cfg).await.unwrap();
+        let mut handles = engine.spawn_background_tasks();
+        let router = misakas::federation::http::routes(engine.clone());
+        handles.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        }));
+        (engine, endpoint, handles)
+    }
+
+    let (engine_a, url_a, handles_a) = spawn_ws_site(
+        "site-a",
+        &db_dir.create_db("p6_a"),
+        Some(dir_url.clone()),
+        ws_a.clone(),
+    )
+    .await;
+    let (engine_b, url_b, handles_b) = spawn_ws_site(
+        "site-b",
+        &db_dir.create_db("p6_b"),
+        Some(dir_url),
+        ws_b.clone(),
+    )
+    .await;
+
+    let human = engine_a
+        .ensure_human_user("https://idp.example", "sub-human", "human", "Human")
+        .await
+        .unwrap();
+
+    let planner = Address::new("planner", "site-a").unwrap();
+    let local_review = Address::new("local_review", "site-a").unwrap();
+    let third = Address::new("third", "site-a").unwrap();
+    let worker_b = Address::new("worker", "site-b").unwrap();
+
+    for addr in [&planner, &local_review, &third] {
+        engine_a
+            .register_correspondent(
+                addr,
+                CorrespondentKind::Conversation,
+                "site-a agent",
+                json!({"harness": "codex"}),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    engine_b
+        .register_correspondent(
+            &worker_b,
+            CorrespondentKind::Conversation,
+            "site-b worker",
+            json!({"harness": "codex"}),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+
+    // Start planner@site-a turn so it holds an active fenced MCP attempt.
+    let seed_msg = engine_a
+        .submit_message(
+            &human,
+            SubmitMessageRequest {
+                idempotency_key: Some("p6-seed-planner".into()),
+                to: vec![planner.clone()],
+                cc: vec![],
+                in_reply_to: None,
+                references: vec![],
+                expires_at: None,
+                kind: MessageKind::JobRequest,
+                payload: Payload {
+                    text: "Coordinate files".into(),
+                    model: None,
+                    harness: Some("codex".into()),
+                    outcome: None,
+                    turn_id: None,
+                    request_message_id: None,
+                    canonical_message_id: None,
+                    metadata: None,
+                },
+                attachments: vec![],
+                attachment_refs: vec![],
+                hold_outbound: false,
+                hold_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!seed_msg.message_id.is_empty());
+
+    let planner_claim: Value = http
+        .post(format!("{url_a}/fed/v1/worker/claim"))
+        .json(&json!({"worker_id": "w-a", "harness": "codex", "conversation_address": "planner@site-a"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let planner_attempt = planner_claim["attempt_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        http.post(format!("{url_a}/fed/v1/worker/attempts/{planner_attempt}/dispatch"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    let planner_mcp = format!("{url_a}/fed/v1/mcp/{planner_attempt}");
+
+    // Prepare workspace files for planner@site-a, including an escaping symlink.
+    let planner_ws = ws_a.join(conversation_workspace_slug("planner@site-a"));
+    std::fs::create_dir_all(planner_ws.join("out")).unwrap();
+    let design_bytes = b"architecture spec v1\nline 2\n".to_vec();
+    let design_sha = sha256_hex(&design_bytes);
+    std::fs::write(planner_ws.join("out/design.txt"), &design_bytes).unwrap();
+
+    let large_blob: Vec<u8> = (0..(310 * 1024)).map(|i| (i % 199) as u8).collect();
+    let large_sha = sha256_hex(&large_blob);
+    std::fs::write(planner_ws.join("out/blob.bin"), &large_blob).unwrap();
+
+    let outside_secret = db_dir.dir.path().join("outside-secret.txt");
+    std::fs::write(&outside_secret, b"do-not-leak").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_secret, planner_ws.join("out/escape.txt")).unwrap();
+
+    // 1. Security negatives: traversal, absolute path, and symlink escape must be rejected.
+    for bad_text in [
+        "leak misaka-file://../outside-secret.txt",
+        "leak misaka-file:///etc/passwd",
+        #[cfg(unix)]
+        "leak misaka-file://out/escape.txt",
+    ] {
+        let resp: Value = http
+            .post(&planner_mcp)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "misaka_send",
+                    "arguments": {
+                        "to": "worker@site-b",
+                        "text": bad_text
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "expected rejection for '{bad_text}': {resp}"
+        );
+    }
+
+    // 2. Cross-site misaka_send with inline misaka-file:// + explicit >256KiB attachment.
+    let send_resp: Value = http
+        .post(&planner_mcp)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "misaka_send",
+                "arguments": {
+                    "to": "worker@site-b",
+                    "text": "Inspect [design](misaka-file://out/design.txt) and binary blob.",
+                    "attachments": ["out/blob.bin"]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(send_resp["result"]["isError"], json!(false), "{send_resp}");
+    let sc = &send_resp["result"]["structuredContent"];
+    let att_shas: Vec<&str> = sc["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["sha256"].as_str().unwrap())
+        .collect();
+    assert!(att_shas.contains(&design_sha.as_str()));
+    assert!(att_shas.contains(&large_sha.as_str()));
+
+    // Wait for site-b worker@site-b turn to be queued and claimed.
+    wait_until(Duration::from_secs(6), || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fed_turns WHERE site_id = 'site-b' AND conversation_address = 'worker@site-b' AND status = 'queued'",
+        )
+        .fetch_one(engine_b.db.pool())
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
+
+    let b_claim: Value = http
+        .post(format!("{url_b}/fed/v1/worker/claim"))
+        .json(&json!({"worker_id": "w-b", "harness": "codex", "conversation_address": "worker@site-b"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b_prompt = b_claim["input_snapshot"]["payload"]["text"].as_str().unwrap();
+    assert!(
+        b_prompt.contains(&format!("misaka-blob://sha256/{design_sha}/design.txt")),
+        "expected rewritten blob URI in prompt, got: {b_prompt}"
+    );
+    assert!(!b_prompt.contains("misaka-file://"));
+    let b_atts = b_claim["input_snapshot"]["attachments"].as_array().unwrap();
+    assert_eq!(b_atts.len(), 2);
+
+    // Stream-download large blob from Site B and verify exact bytes.
+    let b_blob_resp = http
+        .get(format!("{url_b}/fed/v1/blobs/{large_sha}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_blob_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        b_blob_resp.bytes().await.unwrap().as_ref(),
+        large_blob.as_slice()
+    );
+
+    // 3. Reverse Result envelope carrying misaka-file:// from site-b back to planner@site-a.
+    let b_attempt = b_claim["attempt_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        http.post(format!("{url_b}/fed/v1/worker/attempts/{b_attempt}/dispatch"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    let worker_b_ws = ws_b.join(conversation_workspace_slug("worker@site-b"));
+    std::fs::create_dir_all(worker_b_ws.join("results")).unwrap();
+    let result_md = b"# Verification\nAll checks passed.\n".to_vec();
+    let result_sha = sha256_hex(&result_md);
+    std::fs::write(worker_b_ws.join("results/summary.md"), &result_md).unwrap();
+
+    let b_finish_resp = http
+        .post(format!("{url_b}/fed/v1/worker/attempts/{b_attempt}/finish"))
+        .json(&json!({
+            "outcome": "completed",
+            "final_text": "Done! Summary at misaka-file://results/summary.md.",
+            "declared_artifacts": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_finish_resp.status(), reqwest::StatusCode::OK);
+
+    // Wait for Result envelope delivery onto site-a for planner@site-a.
+    wait_until(Duration::from_secs(6), || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fed_mailbox_deliveries
+             WHERE site_id = 'site-a' AND local_recipient = 'planner@site-a' AND kind = 'result'",
+        )
+        .fetch_one(engine_a.db.pool())
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
+
+    // Fetch the Result attachment into planner@site-a workspace via misaka_fetch_attachment.
+    let fetch_ok: Value = http
+        .post(&planner_mcp)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "misaka_fetch_attachment",
+                "arguments": {
+                    "sha256": result_sha,
+                    "dest_path": ".misakas/inbox/fetched.md"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetch_ok["result"]["isError"], json!(false), "{fetch_ok}");
+    assert_eq!(
+        std::fs::read(planner_ws.join(".misakas/inbox/fetched.md")).unwrap(),
+        result_md
+    );
+
+    // Traversal destination rejected.
+    let fetch_bad_dest: Value = http
+        .post(&planner_mcp)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "misaka_fetch_attachment",
+                "arguments": {
+                    "sha256": result_sha,
+                    "dest_path": "../escape.md"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetch_bad_dest["result"]["isError"], json!(true));
+
+    // Cross-conversation isolation: third@site-a must NOT be allowed to fetch planner's blobs.
+    engine_a
+        .submit_message(
+            &human,
+            SubmitMessageRequest {
+                idempotency_key: Some("p6-seed-third".into()),
+                to: vec![third.clone()],
+                cc: vec![],
+                in_reply_to: None,
+                references: vec![],
+                expires_at: None,
+                kind: MessageKind::JobRequest,
+                payload: Payload {
+                    text: "Unrelated task".into(),
+                    model: None,
+                    harness: Some("codex".into()),
+                    outcome: None,
+                    turn_id: None,
+                    request_message_id: None,
+                    canonical_message_id: None,
+                    metadata: None,
+                },
+                attachments: vec![],
+                attachment_refs: vec![],
+                hold_outbound: false,
+                hold_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    let third_claim: Value = http
+        .post(format!("{url_a}/fed/v1/worker/claim"))
+        .json(&json!({"worker_id": "w-third", "harness": "codex", "conversation_address": "third@site-a"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let third_attempt = third_claim["attempt_id"].as_str().unwrap();
+    http.post(format!("{url_a}/fed/v1/worker/attempts/{third_attempt}/dispatch"))
+        .send()
+        .await
+        .unwrap();
+    let third_mcp = format!("{url_a}/fed/v1/mcp/{third_attempt}");
+    let unauthorized_fetch: Value = http
+        .post(&third_mcp)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "misaka_fetch_attachment",
+                "arguments": {
+                    "sha256": result_sha,
+                    "dest_path": ".misakas/inbox/stolen.md"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized_fetch["result"]["isError"], json!(true));
+
+    // 4. Local-to-local send (planner@site-a -> local_review@site-a): zero peer outbox rows created.
+    let outbox_before: i64 = sqlx::query_scalar("SELECT count(*) FROM fed_outbox WHERE site_id = 'site-a'")
+        .fetch_one(engine_a.db.pool())
+        .await
+        .unwrap();
+    let local_send: Value = http
+        .post(&planner_mcp)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "misaka_send",
+                "arguments": {
+                    "to": "local_review@site-a",
+                    "text": "Review misaka-file://out/design.txt locally."
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(local_send["result"]["isError"], json!(false), "{local_send}");
+    let outbox_after: i64 = sqlx::query_scalar("SELECT count(*) FROM fed_outbox WHERE site_id = 'site-a'")
+        .fetch_one(engine_a.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(outbox_after, outbox_before);
+
+    let local_claim: Value = http
+        .post(format!("{url_a}/fed/v1/worker/claim"))
+        .json(&json!({"worker_id": "w-local", "harness": "codex", "conversation_address": "local_review@site-a"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let local_prompt = local_claim["input_snapshot"]["payload"]["text"].as_str().unwrap();
+    assert!(local_prompt.contains(&format!("misaka-blob://sha256/{design_sha}/design.txt")));
+    let local_attempt = local_claim["attempt_id"].as_str().unwrap();
+    http.post(format!("{url_a}/fed/v1/worker/attempts/{local_attempt}/dispatch"))
+        .send()
+        .await
+        .unwrap();
+    let local_mcp = format!("{url_a}/fed/v1/mcp/{local_attempt}");
+    let local_fetch: Value = http
+        .post(&local_mcp)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "misaka_fetch_attachment",
+                "arguments": {
+                    "sha256": design_sha,
+                    "dest_path": ".misakas/inbox/design.txt"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(local_fetch["result"]["isError"], json!(false), "{local_fetch}");
+    let local_ws = ws_a.join(conversation_workspace_slug("local_review@site-a"));
+    assert_eq!(
+        std::fs::read(local_ws.join(".misakas/inbox/design.txt")).unwrap(),
+        design_bytes
+    );
+
+    dir_handle.abort();
+    for h in handles_a.into_iter().chain(handles_b) {
         h.abort();
     }
 }

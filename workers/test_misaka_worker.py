@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import os
+import pathlib
 import queue
 import tempfile
 import threading
@@ -220,6 +222,173 @@ class TestMisakaWorker(unittest.TestCase):
             self.assertEqual(res, {"outcome": "completed"})
             self.assertEqual(seen_steers, ["steer-after-503"])
             self.assertGreaterEqual(len(renew_calls), 3)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_turn_context_injects_builtin_misakas_mcp_server(self) -> None:
+        turn = {"turn_id": "t-9", "attempt_id": "att-999", "input_snapshot": {"payload": {"text": "hi"}}}
+        client = mw.WorkerClient("http://127.0.0.1:8787")
+        bao = [{"name": "misakas_bao", "url": "http://127.0.0.1:8792/mcp", "tool_timeout_secs": 210}]
+        ctx = mw.TurnContext("w-1", turn, client, queue.Queue(), "/tmp", cfg_mcp_servers=bao)
+        old = os.environ.pop("MISAKAS_DISABLE_BUILTIN_MCP", None)
+        try:
+            servers = ctx.mcp_servers()
+            self.assertEqual([s["name"] for s in servers], ["misakas_bao", "misakas"])
+            self.assertEqual(servers[1]["url"], "http://127.0.0.1:8787/fed/v1/mcp/att-999")
+
+            os.environ["MISAKAS_DISABLE_BUILTIN_MCP"] = "1"
+            self.assertEqual(ctx.mcp_servers(), bao)
+        finally:
+            if old is None:
+                os.environ.pop("MISAKAS_DISABLE_BUILTIN_MCP", None)
+            else:
+                os.environ["MISAKAS_DISABLE_BUILTIN_MCP"] = old
+
+    def test_auto_materialize_rewrite_oversized_and_corruption(self) -> None:
+        small_bytes = b"design spec content\n" * 4
+        small_sha = hashlib.sha256(small_bytes).hexdigest()
+        explicit_bytes = b"binary-header-\x00\x01\x02"
+        explicit_sha = hashlib.sha256(explicit_bytes).hexdigest()
+        large_bytes = b"Z" * 1024
+        large_sha = hashlib.sha256(large_bytes).hexdigest()
+        spoofed_sha = "b" * 64
+        corrupt_sha = "c" * 64
+
+        blobs = {
+            small_sha: small_bytes,
+            explicit_sha: explicit_bytes,
+            large_sha: large_bytes,
+            corrupt_sha: b"tampered-payload",
+        }
+        downloaded_paths: list[str] = []
+
+        class BlobHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                sha = self.path.rsplit("/", 1)[-1]
+                payload = blobs.get(sha)
+                if payload is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                downloaded_paths.append(sha)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BlobHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = mw.WorkerClient(f"http://127.0.0.1:{server.server_port}")
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                turn = {
+                    "turn_id": "t-att",
+                    "attempt_id": "att-1",
+                    "turn_kind": "normal",
+                    "input_snapshot": {
+                        "payload": {
+                            "text": (
+                                f"Read misaka-blob://sha256/{small_sha}/../dir/spec%20v1.md.\n"
+                                f"Ignore spoofed misaka-blob://sha256/{spoofed_sha}/evil.txt\n"
+                                f"Oversized ref: misaka-blob://sha256/{large_sha}/weights.bin"
+                            )
+                        },
+                        "attachments": [
+                            {
+                                "name": "spec v1.md",
+                                "media_type": "text/markdown",
+                                "size_bytes": len(small_bytes),
+                                "sha256": small_sha,
+                            },
+                            {
+                                "name": "weights.bin",
+                                "media_type": "application/octet-stream",
+                                "size_bytes": len(large_bytes),
+                                "sha256": large_sha,
+                            },
+                        ],
+                        "correspondence": [
+                            {
+                                "from": "alice@site-a",
+                                "kind": "message",
+                                "payload": {"text": "Explicit attachment included"},
+                                "attachments": [
+                                    {
+                                        "name": "header.bin",
+                                        "media_type": "application/octet-stream",
+                                        "size_bytes": len(explicit_bytes),
+                                        "sha256": explicit_sha,
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                }
+
+                mat_map, mat_entries, def_entries = mw.materialize_turn_attachments(
+                    client, turn, tmp_dir, max_bytes=256
+                )
+                expected_small_rel = f".misakas/inbox/{small_sha[:8]}-spec_v1.md"
+                expected_exp_rel = f".misakas/inbox/{explicit_sha[:8]}-header.bin"
+                self.assertEqual(
+                    mat_map,
+                    {small_sha: expected_small_rel, explicit_sha: expected_exp_rel},
+                )
+                self.assertEqual(len(mat_entries), 2)
+                self.assertEqual(len(def_entries), 1)
+                self.assertEqual(def_entries[0]["sha256"], large_sha)
+                # Large blob was never downloaded automatically.
+                self.assertEqual(sorted(downloaded_paths), sorted([small_sha, explicit_sha]))
+
+                self.assertEqual(
+                    (pathlib.Path(tmp_dir) / expected_small_rel).read_bytes(),
+                    small_bytes,
+                )
+                self.assertEqual(
+                    (pathlib.Path(tmp_dir) / expected_exp_rel).read_bytes(),
+                    explicit_bytes,
+                )
+
+                # Re-running materialization hits local hash cache with zero HTTP downloads.
+                downloaded_paths.clear()
+                mw.materialize_turn_attachments(client, turn, tmp_dir, max_bytes=256)
+                self.assertEqual(downloaded_paths, [])
+
+                ctx = mw.TurnContext(
+                    "w-1",
+                    turn,
+                    client,
+                    queue.Queue(),
+                    tmp_dir,
+                    materialized_blobs=mat_map,
+                    materialized_entries=mat_entries,
+                    deferred_entries=def_entries,
+                )
+                prompt = ctx.build_portable_prompt(include_history=False)
+                # Inline URI rewritten + sentence period preserved.
+                self.assertIn(f"Read {expected_small_rel}.", prompt)
+                self.assertNotIn(f"misaka-blob://sha256/{small_sha}", prompt)
+                # Spoofed/unlisted URI and oversized URI remain unrewritten.
+                self.assertIn(f"misaka-blob://sha256/{spoofed_sha}/evil.txt", prompt)
+                self.assertIn(f"misaka-blob://sha256/{large_sha}/weights.bin", prompt)
+                # Non-inline explicit attachment listed; inline small attachment omitted from listing.
+                self.assertIn("Attachments available in workspace:", prompt)
+                self.assertIn(expected_exp_rel, prompt)
+                self.assertNotIn(f"- {expected_small_rel} (", prompt)
+                # Large attachment fallback note emitted.
+                self.assertIn("misaka_fetch_attachment", prompt)
+                self.assertIn(large_sha, prompt)
+
+                # Corrupted blob fails SHA-256 verification and leaves no partial file.
+                bad_dest = pathlib.Path(tmp_dir) / ".misakas/inbox/bad.bin"
+                with self.assertRaises(ValueError):
+                    client.download_blob(corrupt_sha, bad_dest)
+                self.assertFalse(bad_dest.exists())
         finally:
             server.shutdown()
             server.server_close()

@@ -560,6 +560,7 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
                 harness_binding: out.harness_binding,
                 native_compacted: out.native_compacted,
                 declared_artifacts: out.declared_artifacts,
+                attachment_refs: vec![],
             },
             Err(err) => FinishTurnRequest {
                 outcome: TurnOutcome::Failed,
@@ -568,6 +569,7 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
                 harness_binding: None,
                 native_compacted: false,
                 declared_artifacts: vec![],
+                attachment_refs: vec![],
             },
         };
 

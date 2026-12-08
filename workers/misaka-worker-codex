@@ -124,9 +124,14 @@ class CodexWorkerAdapter:
         self.approval_policy = "never"
         self.supports_steer = True
 
-    def _spawn(self, cwd: str) -> subprocess.Popen[bytes]:
+    def _spawn(
+        self,
+        cwd: str,
+        mcp_servers: list[dict[str, Any]] | None = None,
+    ) -> subprocess.Popen[bytes]:
         raw_cmd = [self.codex_bin, "app-server", "--listen", "stdio://"]
-        for mcp in self.cfg.mcp_servers:
+        servers = mcp_servers if mcp_servers is not None else self.cfg.mcp_servers
+        for mcp in servers:
             raw_cmd.extend(["-c", f"mcp_servers.{mcp['name']}.url={json.dumps(mcp['url'])}"])
             if mcp.get("tool_timeout_secs") is not None:
                 raw_cmd.extend(
@@ -295,7 +300,7 @@ class CodexWorkerAdapter:
         }
 
     def execute_turn(self, ctx: TurnContext) -> dict[str, Any]:
-        proc = self._spawn(ctx.working_dir)
+        proc = self._spawn(ctx.working_dir, ctx.mcp_servers())
         wire = CodexWire(proc)
         try:
             wire.rpc(

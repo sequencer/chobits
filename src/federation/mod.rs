@@ -4,17 +4,20 @@
 //! signed JSON envelopes over HTTP/HTTPS, human stop-control gates, fenced worker leases,
 //! and portable canonical history for cross-harness handoff (`misaka-codex` <-> `misaka-meka`).
 
+pub mod blobs;
 pub mod crypto;
 pub mod db;
 pub mod directory;
 pub mod gate;
 pub mod http;
 pub mod mail;
+pub mod mcp;
 pub mod outbox;
 pub mod types;
 pub mod worker_api;
 
-use crate::config::SiteSettings;
+use crate::config::{AutoPublishSpec, SiteSettings};
+use crate::federation::blobs::{BlobStorageConfig, BlobStore};
 use crate::federation::db::{dt_to_ms, ms_to_dt, open_sqlite_pool, parse_json, to_json};
 use crate::spiffe::SpiffeTransport;
 use anyhow::{Context, Result};
@@ -22,7 +25,7 @@ use chrono::{DateTime, Utc};
 use crypto::SiteIdentity;
 use db::FedDb;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -32,7 +35,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast};
 use typed_builder::TypedBuilder;
-use types::{Actor, Address, CorrespondentKind, DirectoryResource, FedError, FedResult};
+use types::{
+    Actor, Address, CorrespondentKind, DirectoryResource, FedError, FedResult, SiteDirectoryEntry,
+    SiteFeatures,
+};
 use uuid::Uuid;
 
 /// Configuration for a Misakas federation site server.
@@ -40,15 +46,39 @@ use uuid::Uuid;
 pub struct SiteConfig {
     #[builder(setter(into))]
     pub site_id: String,
+    /// Optional human-authored description of this site's hardware/software/network capabilities.
+    #[builder(default, setter(into))]
+    pub description: String,
+    /// Static host/site features advertised to the directory and peer discovery.
+    #[builder(default)]
+    pub features: SiteFeatures,
     /// Reachable base HTTP(S) URL peers use to reach this site (e.g. `http://127.0.0.1:8787`).
     #[builder(setter(into))]
     pub endpoint: String,
     /// SQLite database path or connection string owned exclusively by this site server.
     #[builder(setter(into))]
     pub database_url: String,
+    /// Optional OpenDAL blob storage configuration (defaults to Fs under state/db dir, or Memory for `:memory:`).
+    #[builder(default, setter(into))]
+    pub storage: Option<BlobStorageConfig>,
+    /// Root directory containing per-conversation worker workspaces (`<workspaces_dir>/<slug>`).
+    #[builder(default, setter(into))]
+    pub workspaces_dir: Option<PathBuf>,
+    /// Maximum single-blob size allowed on streaming uploads, imports, and remote fetches.
+    #[builder(default = crate::federation::blobs::DEFAULT_MAX_BLOB_BYTES)]
+    pub max_blob_bytes: u64,
     /// Optional shared directory / fleet manifest URL for dynamic resource discovery.
     #[builder(default, setter(into))]
     pub shared_directory_url: Option<String>,
+    /// Local correspondents automatically registered and published on startup.
+    #[builder(default)]
+    pub auto_publish: Vec<AutoPublishSpec>,
+    /// Automatically wake conversations when a direct `Result` envelope arrives (`default: true`).
+    #[builder(default = true)]
+    pub auto_wake_on_result: bool,
+    /// Periodic directory re-publish/sync interval.
+    #[builder(default = Duration::from_secs(30))]
+    pub directory_sync_interval: Duration,
     /// Optional path to persist/load the site's ML-DSA-44 seed. If None, uses `signing_seed_b64` or generates one.
     #[builder(default, setter(into))]
     pub key_path: Option<PathBuf>,
@@ -105,6 +135,8 @@ impl SiteConfig {
         let scheme = if tls { "https" } else { "http" };
         let builder = SiteConfig::builder()
             .site_id(&settings.site_id)
+            .description(settings.description.clone())
+            .features(settings.features.clone())
             .endpoint(
                 settings
                     .endpoint
@@ -112,8 +144,13 @@ impl SiteConfig {
                     .unwrap_or_else(|| format!("{scheme}://{local}")),
             )
             .database_url(&settings.database_url)
+            .storage(Some(settings.storage.clone()))
+            .workspaces_dir(Some(settings.workspaces_dir.clone()))
+            .max_blob_bytes(settings.max_blob_bytes)
             .key_path(settings.state_dir.join("site-ml-dsa-44.key"))
             .shared_directory_url(settings.directory_url.clone())
+            .auto_publish(settings.publish.clone())
+            .auto_wake_on_result(settings.auto_wake_on_result)
             .worker_token(settings.worker_token.clone())
             .auto_compact_max_turns(settings.compact_turns)
             .auto_compact_max_chars(settings.compact_chars)
@@ -127,6 +164,37 @@ impl SiteConfig {
     }
 }
 
+fn resolve_default_storage_config(config: &SiteConfig) -> BlobStorageConfig {
+    if let Some(cfg) = &config.storage {
+        return cfg.clone();
+    }
+    let trimmed = config.database_url.trim();
+    if trimmed == ":memory:" || trimmed == "sqlite::memory:" {
+        return BlobStorageConfig::Memory;
+    }
+    if let Some(kp) = &config.key_path
+        && let Some(parent) = kp.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return BlobStorageConfig::Fs {
+            root: parent.join("blobs"),
+        };
+    }
+    let raw_db = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .unwrap_or(trimmed);
+    let db_path = std::path::Path::new(raw_db);
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return BlobStorageConfig::Fs {
+            root: parent.join(format!("{}.blobs", config.site_id)),
+        };
+    }
+    BlobStorageConfig::Memory
+}
+
 /// Site-scoped federation engine: owns this site's SQLite access, ML-DSA-44 identity,
 /// durable outbox notifications, long-poll turn wakeups, and ephemeral live event channels.
 #[derive(Clone)]
@@ -134,6 +202,7 @@ pub struct FederationEngine {
     pub config: Arc<SiteConfig>,
     pub identity: Arc<SiteIdentity>,
     pub db: FedDb,
+    pub blobs: BlobStore,
     pub http_client: reqwest::Client,
     peer_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     outbox_notify: Arc<Notify>,
@@ -167,6 +236,8 @@ impl FederationEngine {
         };
 
         let db = FedDb::open(&config.database_url).await?;
+        let storage_cfg = resolve_default_storage_config(&config);
+        let blobs = BlobStore::from_config(&storage_cfg)?;
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()?;
@@ -175,6 +246,7 @@ impl FederationEngine {
             config: Arc::new(config),
             identity: Arc::new(identity),
             db,
+            blobs,
             http_client,
             peer_clients: Arc::new(Mutex::new(HashMap::new())),
             outbox_notify: Arc::new(Notify::new()),
@@ -196,6 +268,31 @@ impl FederationEngine {
         .bind(&engine.config.endpoint)
         .execute(engine.db.pool())
         .await?;
+
+        // Seed our own site entry in local directory cache and register configured resources.
+        let local_entry = engine.local_site_entry();
+        engine.upsert_directory_site(&local_entry).await?;
+        for spec in &engine.config.auto_publish {
+            let addr: Address = if spec.address.contains('@') {
+                Address::from_str(&spec.address)?
+            } else {
+                Address::new(&spec.address, engine.site_id())?
+            };
+            let kind = CorrespondentKind::from_str(&spec.kind)?;
+            engine
+                .register_correspondent(
+                    &addr,
+                    kind,
+                    &spec.description,
+                    spec.capabilities.clone(),
+                    true,
+                    spec.hold_inbound,
+                )
+                .await?;
+        }
+        if engine.config.shared_directory_url.is_some() {
+            let _ = engine.publish_site_profile_to_shared_directory().await;
+        }
 
         // Run startup recovery: sweep expired leases & admit waiting requests.
         // Never touches legacy `misakas_prompt_submissions`.
@@ -267,7 +364,26 @@ impl FederationEngine {
             }
         });
 
-        vec![outbox_handle, lease_handle]
+        let mut handles = vec![outbox_handle, lease_handle];
+        if self.config.shared_directory_url.is_some() {
+            let dir_engine = self.clone();
+            let dir_handle = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let interval = dir_engine.config.directory_sync_interval;
+                loop {
+                    if let Err(err) = dir_engine.publish_all_to_shared_directory().await {
+                        tracing::debug!(
+                            site = dir_engine.site_id(),
+                            error = %err,
+                            "Shared directory heartbeat/publish failed"
+                        );
+                    }
+                    tokio::time::sleep(interval).await;
+                }
+            });
+            handles.push(dir_handle);
+        }
+        handles
     }
 
     /// Map an external verified `(issuer, subject)` human identity to a local user ID & address
@@ -452,6 +568,19 @@ impl SharedDirectoryService {
         .execute(&pool)
         .await
         .context("Initializing directory SQLite schema")?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS dir_sites (
+                site_id TEXT PRIMARY KEY,
+                endpoint TEXT NOT NULL,
+                public_key_b64 TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                features TEXT NOT NULL DEFAULT '{}',
+                refreshed_at INTEGER NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .context("Initializing directory sites SQLite schema")?;
         Ok(Self {
             pool,
             allowed_trust_domains: Vec::new(),
@@ -475,38 +604,153 @@ impl SharedDirectoryService {
         self
     }
 
+    fn verify_spiffe_read(&self, peer: Option<&crate::spiffe::PeerSpiffeId>) -> FedResult<()> {
+        if !self.allowed_trust_domains.is_empty() && self.require_spiffe_read {
+            let peer = peer.ok_or_else(|| {
+                FedError::Forbidden("Missing SPIFFE client certificate".into())
+            })?;
+            if !crate::spiffe::trust_domain_allowed(
+                peer.0.trust_domain(),
+                &self.allowed_trust_domains,
+            ) {
+                return Err(FedError::Forbidden(format!(
+                    "Untrusted SPIFFE domain {}",
+                    peer.0.trust_domain()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_spiffe_write_site(
+        &self,
+        peer: Option<&crate::spiffe::PeerSpiffeId>,
+        claimed_site: &str,
+    ) -> FedResult<()> {
+        if !self.allowed_trust_domains.is_empty() {
+            let peer = peer.ok_or_else(|| {
+                FedError::Forbidden("Missing SPIFFE X.509-SVID for directory write".into())
+            })?;
+            let caller_site = peer
+                .0
+                .site_id_in(&self.allowed_trust_domains)
+                .ok_or_else(|| {
+                    FedError::Forbidden(format!(
+                        "SPIFFE ID {} is not authorized to publish site entries",
+                        peer.0
+                    ))
+                })?;
+            if claimed_site != caller_site {
+                return Err(FedError::Forbidden(format!(
+                    "SPIFFE site '{caller_site}' cannot modify entry for site '{claimed_site}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn router(self) -> axum::Router {
-        use axum::{Extension, Json, extract::State, routing::get};
+        use axum::{
+            Extension, Json,
+            extract::{Path, State},
+            routing::{delete, get},
+        };
         axum::Router::new()
+            .route(
+                "/fed/v1/health",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "service": "misaka-directory",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }))
+                }),
+            )
+            .route(
+                "/fed/v1/directory/sites",
+                get(
+                    |State(dir): State<SharedDirectoryService>,
+                     peer: Option<Extension<crate::spiffe::PeerSpiffeId>>| async move {
+                        dir.verify_spiffe_read(peer.as_ref().map(|p| &p.0))?;
+                        let rows = sqlx::query(
+                            "SELECT site_id, endpoint, public_key_b64, description, features, refreshed_at
+                             FROM dir_sites
+                             ORDER BY site_id ASC",
+                        )
+                        .fetch_all(&dir.pool)
+                        .await?;
+                        let mut sites = Vec::with_capacity(rows.len());
+                        for row in rows {
+                            let features: SiteFeatures =
+                                serde_json::from_str(row.get::<&str, _>(4)).unwrap_or_default();
+                            sites.push(SiteDirectoryEntry {
+                                site_id: row.get(0),
+                                endpoint: row.get(1),
+                                public_key_b64: row.get(2),
+                                description: row.get(3),
+                                features,
+                                refreshed_at: ms_to_dt(row.get(5)),
+                            });
+                        }
+                        Ok::<_, FedError>(Json(sites))
+                    },
+                )
+                .post(
+                    |State(dir): State<SharedDirectoryService>,
+                     peer: Option<Extension<crate::spiffe::PeerSpiffeId>>,
+                     Json(mut entry): Json<SiteDirectoryEntry>| async move {
+                        dir.verify_spiffe_write_site(
+                            peer.as_ref().map(|p| &p.0),
+                            &entry.site_id,
+                        )?;
+                        entry.refreshed_at = Utc::now();
+                        let features_str = to_json(&entry.features)?;
+                        sqlx::query(
+                            "INSERT INTO dir_sites
+                                (site_id, endpoint, public_key_b64, description, features, refreshed_at)
+                             VALUES ($1, $2, $3, $4, $5, $6)
+                             ON CONFLICT (site_id) DO UPDATE SET
+                                endpoint = excluded.endpoint,
+                                public_key_b64 = excluded.public_key_b64,
+                                description = excluded.description,
+                                features = excluded.features,
+                                refreshed_at = excluded.refreshed_at",
+                        )
+                        .bind(&entry.site_id)
+                        .bind(&entry.endpoint)
+                        .bind(&entry.public_key_b64)
+                        .bind(&entry.description)
+                        .bind(&features_str)
+                        .bind(dt_to_ms(entry.refreshed_at))
+                        .execute(&dir.pool)
+                        .await?;
+                        Ok::<_, FedError>(Json(entry))
+                    },
+                ),
+            )
             .route(
                 "/fed/v1/directory/resources",
                 get(
                     |State(dir): State<SharedDirectoryService>,
                      peer: Option<Extension<crate::spiffe::PeerSpiffeId>>| async move {
-                        if !dir.allowed_trust_domains.is_empty() && dir.require_spiffe_read {
-                            let peer = peer.ok_or_else(|| {
-                                FedError::Forbidden("Missing SPIFFE client certificate".into())
-                            })?;
-                            if !crate::spiffe::trust_domain_allowed(
-                                peer.0.0.trust_domain(),
-                                &dir.allowed_trust_domains,
-                            ) {
-                                return Err(FedError::Forbidden(format!(
-                                    "Untrusted SPIFFE domain {}",
-                                    peer.0.0.trust_domain()
-                                )));
-                            }
-                        }
+                        dir.verify_spiffe_read(peer.as_ref().map(|p| &p.0))?;
                         let rows = sqlx::query(
-                            "SELECT address, site_id, kind, description, capabilities,
-                                    site_endpoint, site_public_key, refreshed_at
-                             FROM dir_resources
-                             ORDER BY address ASC",
+                            "SELECT r.address, r.site_id, r.kind, r.description, r.capabilities,
+                                    r.site_endpoint, r.site_public_key, r.refreshed_at,
+                                    s.description, s.features
+                             FROM dir_resources r
+                             LEFT JOIN dir_sites s ON s.site_id = r.site_id
+                             ORDER BY r.address ASC",
                         )
                         .fetch_all(&dir.pool)
                         .await?;
                         let mut list = Vec::with_capacity(rows.len());
                         for row in rows {
+                            let site_desc: Option<String> = row.get(8);
+                            let site_feat_raw: Option<String> = row.get(9);
+                            let site_features = site_feat_raw
+                                .as_deref()
+                                .and_then(|s| serde_json::from_str::<SiteFeatures>(s).ok());
                             list.push(DirectoryResource {
                                 address: Address::from_str(row.get::<&str, _>(0))?,
                                 site_id: row.get(1),
@@ -515,6 +759,8 @@ impl SharedDirectoryService {
                                 capabilities: parse_json(row.get::<&str, _>(4))?,
                                 site_endpoint: row.get(5),
                                 site_public_key: row.get(6),
+                                site_description: site_desc.unwrap_or_default(),
+                                site_features,
                                 refreshed_at: ms_to_dt(row.get(7)),
                             });
                         }
@@ -525,29 +771,15 @@ impl SharedDirectoryService {
                     |State(dir): State<SharedDirectoryService>,
                      peer: Option<Extension<crate::spiffe::PeerSpiffeId>>,
                      Json(mut resource): Json<DirectoryResource>| async move {
-                        if !dir.allowed_trust_domains.is_empty() {
-                            let peer = peer.ok_or_else(|| {
-                                FedError::Forbidden(
-                                    "Missing SPIFFE X.509-SVID for directory publish".into(),
-                                )
-                            })?;
-                            let caller_site = peer
-                                .0
-                                .0
-                                .site_id_in(&dir.allowed_trust_domains)
-                                .ok_or_else(|| {
-                                    FedError::Forbidden(format!(
-                                        "SPIFFE ID {} is not authorized to publish site resources",
-                                        peer.0.0
-                                    ))
-                                })?;
-                            if resource.site_id != caller_site || resource.address.site != caller_site
-                            {
-                                return Err(FedError::Forbidden(format!(
-                                    "SPIFFE site '{caller_site}' cannot publish resource for '{}' ({})",
-                                    resource.address, resource.site_id
-                                )));
-                            }
+                        dir.verify_spiffe_write_site(
+                            peer.as_ref().map(|p| &p.0),
+                            &resource.site_id,
+                        )?;
+                        if resource.address.site != resource.site_id {
+                            return Err(FedError::BadRequest(format!(
+                                "Resource site_id '{}' does not match address '{}'",
+                                resource.site_id, resource.address
+                            )));
                         }
                         resource.refreshed_at = Utc::now();
                         let caps_str = to_json(&resource.capabilities)?;
@@ -576,6 +808,29 @@ impl SharedDirectoryService {
                         .execute(&dir.pool)
                         .await?;
                         Ok::<_, FedError>(Json(resource))
+                    },
+                ),
+            )
+            .route(
+                "/fed/v1/directory/resources/{address}",
+                delete(
+                    |State(dir): State<SharedDirectoryService>,
+                     peer: Option<Extension<crate::spiffe::PeerSpiffeId>>,
+                     Path(raw_addr): Path<String>| async move {
+                        let address = Address::from_str(&raw_addr)
+                            .map_err(|e| FedError::BadRequest(format!("Invalid address: {e}")))?;
+                        dir.verify_spiffe_write_site(
+                            peer.as_ref().map(|p| &p.0),
+                            &address.site,
+                        )?;
+                        let res = sqlx::query("DELETE FROM dir_resources WHERE address = $1")
+                            .bind(address.as_canonical())
+                            .execute(&dir.pool)
+                            .await?;
+                        Ok::<_, FedError>(Json(json!({
+                            "deleted": res.rows_affected() > 0,
+                            "address": address,
+                        })))
                     },
                 ),
             )

@@ -3,7 +3,9 @@
 
 use crate::federation::FederationEngine;
 use crate::federation::db::{ms_to_dt, parse_json, parse_uuid, to_json};
-use crate::federation::mail::{PeerInboxPayload, store_attachments_tx, verify_attachments};
+use crate::federation::mail::{
+    PeerInboxPayload, inline_uploads_within_threshold, store_attachments_tx,
+};
 use crate::federation::types::{
     Actor, Address, AttachmentManifest, AttachmentUpload, CorrespondentKind, ENVELOPE_VERSION,
     Envelope, FedError, FedResult, MessageKind, Payload, TurnOutcome,
@@ -175,6 +177,8 @@ pub struct FinishTurnRequest {
     /// Only declared artifacts are attached to the published terminal Result.
     #[serde(default)]
     pub declared_artifacts: Vec<AttachmentUpload>,
+    #[serde(default)]
+    pub attachment_refs: Vec<AttachmentManifest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +205,8 @@ pub struct ReconcileTurnRequest {
     pub summary: Option<String>,
     #[serde(default)]
     pub declared_artifacts: Vec<AttachmentUpload>,
+    #[serde(default)]
+    pub attachment_refs: Vec<AttachmentManifest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +259,7 @@ struct CommittedOutcome {
     result_message_id: Option<String>,
     compaction_id: Option<Uuid>,
     next_admitted_turn_id: Option<Uuid>,
+    woke_other_turn: bool,
     remote_enqueued: bool,
     finish_seq: i64,
     compaction_event: Option<(i64, Value)>,
@@ -702,10 +709,53 @@ impl FederationEngine {
     pub async fn finish_turn(
         &self,
         attempt_id: Uuid,
-        req: FinishTurnRequest,
+        mut req: FinishTurnRequest,
     ) -> FedResult<FinishTurnResponse> {
-        let verified_atts = verify_attachments(&req.declared_artifacts, None)?;
         let attempt_id_str = attempt_id.to_string();
+        if req.outcome == TurnOutcome::Completed
+            && req
+                .final_text
+                .contains(crate::federation::blobs::MISAKA_FILE_PREFIX)
+        {
+            if let Some(meta) = sqlx::query(
+                "SELECT t.current_attempt_id, t.status, t.conversation_address, t.turn_kind
+                 FROM fed_turn_attempts a
+                 JOIN fed_turns t ON t.id = a.turn_id
+                 WHERE a.site_id = $1 AND a.id = $2",
+            )
+            .bind(self.site_id())
+            .bind(&attempt_id_str)
+            .fetch_optional(self.db.pool())
+            .await?
+            {
+                let cur_attempt: Option<String> = meta.get(0);
+                let cur_status: String = meta.get(1);
+                let conv_addr: String = meta.get(2);
+                let kind: String = meta.get(3);
+                let terminal = matches!(
+                    cur_status.as_str(),
+                    "completed" | "failed" | "cancelled" | "uncertain"
+                );
+                if cur_attempt.as_deref() == Some(attempt_id_str.as_str())
+                    && !terminal
+                    && kind == "normal"
+                {
+                    let (rewritten, imported) = self
+                        .rewrite_outbound_file_refs(&conv_addr, &req.final_text)
+                        .await?;
+                    req.final_text = rewritten;
+                    for m in imported {
+                        if !req.attachment_refs.iter().any(|existing| existing.sha256 == m.sha256) {
+                            req.attachment_refs.push(m);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (manifests, _verified_atts) = self
+            .prepare_attachments(&req.declared_artifacts, &req.attachment_refs)
+            .await?;
         let mut tx = self.db.begin_write().await?;
 
         let row = sqlx::query(
@@ -819,7 +869,7 @@ impl FederationEngine {
                 req.summary.as_deref(),
                 req.harness_binding.as_ref(),
                 req.native_compacted,
-                &verified_atts,
+                &manifests,
                 &req.declared_artifacts,
             )
             .await?;
@@ -828,7 +878,7 @@ impl FederationEngine {
         if committed.remote_enqueued {
             self.notify_outbox();
         }
-        if committed.next_admitted_turn_id.is_some() {
+        if committed.next_admitted_turn_id.is_some() || committed.woke_other_turn {
             self.notify_turn_queued();
         }
         if let Some((comp_seq, comp_payload)) = committed.compaction_event {
@@ -875,7 +925,9 @@ impl FederationEngine {
         turn_id: Uuid,
         req: ReconcileTurnRequest,
     ) -> FedResult<FinishTurnResponse> {
-        let verified_atts = verify_attachments(&req.declared_artifacts, None)?;
+        let (manifests, _verified_atts) = self
+            .prepare_attachments(&req.declared_artifacts, &req.attachment_refs)
+            .await?;
         let turn_id_str = turn_id.to_string();
         let mut tx = self.db.begin_write().await?;
 
@@ -939,7 +991,7 @@ impl FederationEngine {
                 req.summary.as_deref(),
                 None,
                 false,
-                &verified_atts,
+                &manifests,
                 &req.declared_artifacts,
             )
             .await?;
@@ -948,7 +1000,7 @@ impl FederationEngine {
         if committed.remote_enqueued {
             self.notify_outbox();
         }
-        if committed.next_admitted_turn_id.is_some() {
+        if committed.next_admitted_turn_id.is_some() || committed.woke_other_turn {
             self.notify_turn_queued();
         }
         if let Some((comp_seq, comp_payload)) = committed.compaction_event {
@@ -1320,12 +1372,10 @@ impl FederationEngine {
         summary: Option<&str>,
         harness_binding: Option<&Value>,
         native_compacted: bool,
-        verified_atts: &[crate::federation::mail::VerifiedAttachment],
+        manifests: &[AttachmentManifest],
         raw_uploads: &[AttachmentUpload],
     ) -> FedResult<CommittedOutcome> {
-        store_attachments_tx(&mut *tx, self.site_id(), verified_atts).await?;
-        let manifests: Vec<AttachmentManifest> =
-            verified_atts.iter().map(|a| a.manifest.clone()).collect();
+        store_attachments_tx(&mut *tx, self.site_id(), manifests).await?;
         let manifests_json_str = to_json(&manifests)?;
 
         let turn_id_str = turn_id.to_string();
@@ -1489,11 +1539,13 @@ impl FederationEngine {
             }
         }
 
-        // 2. Build and publish ONE terminal Result envelope (unless this was an out-of-band
-        //    `/compact` or auto-compaction turn with `request_id = None`).
+        // 2. Build and publish ONE terminal Result envelope for request-backed turns
+        //    (omitted for out-of-band `/compact`, auto-compaction, and automatic `result_wake`
+        //    turns where `request_id` is None so we never trigger a ping-pong Result loop).
         let mut result_message_id: Option<String> = None;
         let mut remote_enqueued = false;
-        if turn_kind == "normal" || request_id.is_some() {
+        let mut woke_other_turn = false;
+        if request_id.is_some() {
             let conv_addr = Address::from_str(conv_addr_str)?;
             let parent_service_str: Option<String> = sqlx::query_scalar(
                 "SELECT parent_service_address FROM fed_correspondents
@@ -1596,7 +1648,7 @@ impl FederationEngine {
                     canonical_message_id: final_message_id,
                     metadata,
                 },
-                attachments: manifests,
+                attachments: manifests.to_vec(),
             };
             let signed_result = self
                 .identity
@@ -1661,9 +1713,10 @@ impl FederationEngine {
 
                 if recipient.site == self.site_id() {
                     if let Ok(receipt) = self
-                        .record_delivery_tx(&mut *tx, &signed_result, &recipient, role, verified_atts)
+                        .record_delivery_tx(&mut *tx, &signed_result, &recipient, role)
                         .await
                     {
+                        woke_other_turn |= receipt.admitted_turn_id.is_some();
                         Self::apply_receipt_to_origin_delivery_tx(
                             &mut *tx,
                             self.site_id(),
@@ -1679,7 +1732,7 @@ impl FederationEngine {
                         signed_envelope: signed_result.clone(),
                         target_recipient: recipient.clone(),
                         delivery_role: role.to_owned(),
-                        attachments: raw_uploads.to_vec(),
+                        attachments: inline_uploads_within_threshold(raw_uploads, manifests),
                     };
                     let payload_json = to_json(&inbox_payload)?;
                     sqlx::query(
@@ -1845,6 +1898,7 @@ impl FederationEngine {
             result_message_id,
             compaction_id,
             next_admitted_turn_id: next_admitted,
+            woke_other_turn,
             remote_enqueued: remote_enqueued || pushed_receipt,
             finish_seq,
             compaction_event,
@@ -2082,6 +2136,27 @@ impl FederationEngine {
         for target in targets {
             if self.try_admit_next(&target).await?.is_some() {
                 admitted += 1;
+            }
+        }
+        if self.config.auto_wake_on_result {
+            let wake_targets: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT c.address
+                 FROM fed_correspondents c
+                 JOIN fed_mailbox_deliveries md
+                   ON md.site_id = c.site_id AND md.local_recipient = c.address
+                 WHERE c.site_id = $1
+                   AND c.kind = 'conversation'
+                   AND md.seq > c.mailbox_cursor
+                   AND md.delivery_role = 'to'
+                   AND md.kind = 'result'",
+            )
+            .bind(self.site_id())
+            .fetch_all(self.db.pool())
+            .await?;
+            for conv in wake_targets {
+                if self.try_admit_next(&conv).await?.is_some() {
+                    admitted += 1;
+                }
             }
         }
         Ok((sweep, admitted))

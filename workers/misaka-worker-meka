@@ -196,9 +196,10 @@ class MekaWorkerAdapter:
             "stream": False,
             "detach": False,
         }
-        if self.cfg.mcp_servers:
+        mcp_servers = ctx.mcp_servers()
+        if mcp_servers:
             turn_body["mcp_servers"] = [
-                {"name": m["name"], "url": m["url"]} for m in self.cfg.mcp_servers
+                {"name": m["name"], "url": m["url"]} for m in mcp_servers
             ]
 
         result_box: "queue.Queue[tuple[int, Any, str] | Exception]" = queue.Queue()

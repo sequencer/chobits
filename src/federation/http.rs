@@ -18,8 +18,9 @@ use crate::federation::worker_api::{
 use crate::spiffe::PeerSpiffeId;
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, Request, State},
-    http::{HeaderMap, StatusCode},
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{
         IntoResponse, Response, Sse,
@@ -42,6 +43,7 @@ impl IntoResponse for FedError {
             FedError::Forbidden(m) => (StatusCode::FORBIDDEN, m, None),
             FedError::NotFound(m) => (StatusCode::NOT_FOUND, m, None),
             FedError::Conflict { message, details } => (StatusCode::CONFLICT, message, details),
+            FedError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m, None),
             FedError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m, None),
             FedError::Internal(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"), None),
         };
@@ -66,20 +68,28 @@ pub fn routes(engine: FederationEngine) -> Router {
 pub fn local_routes(engine: FederationEngine) -> Router {
     Router::new()
         // Site info & health
+        .route("/fed/v1/health", get(health_info))
         .route("/fed/v1/site", get(site_info))
         // External human auth identity mapping: (issuer, subject) -> local user ID
         .route("/fed/v1/users/map", post(map_human_user))
         // Discovery & shared directory / fleet manifest
         .route("/fed/v1/discover", get(discover))
         .route("/fed/v1/directory/publish", post(publish_resource))
+        .route("/fed/v1/directory/sites", get(list_directory_sites))
         .route(
             "/fed/v1/directory/resources",
             get(list_directory).post(upsert_directory),
         )
         .route("/fed/v1/directory/sync", post(sync_directory))
-        // Unified message submission & sender status
+        .route("/fed/v1/peers/{site_id}/health", get(peer_health))
+        // Unified message submission, blob CAS, & sender status
         .route("/fed/v1/messages", post(submit_message))
         .route("/fed/v1/messages/{message_id}", get(get_message_status))
+        .route(
+            "/fed/v1/blobs",
+            post(upload_blob).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/fed/v1/blobs/{sha256}", get(download_blob))
         // Pending request edit & withdraw (serialized against admission)
         .route("/fed/v1/requests/{request_id}/edit", post(edit_request))
         .route(
@@ -111,6 +121,13 @@ pub fn local_routes(engine: FederationEngine) -> Router {
             "/fed/v1/worker/attempts/{attempt_id}/finish",
             post(worker_finish),
         )
+        // Fenced per-attempt Streamable HTTP MCP server for sandboxed agents
+        .route(
+            "/fed/v1/mcp/{attempt_id}",
+            post(crate::federation::mcp::mcp_post)
+                .get(crate::federation::mcp::mcp_get_not_allowed)
+                .delete(crate::federation::mcp::mcp_delete_ok),
+        )
         .route("/fed/v1/turns/{turn_id}/reconcile", post(reconcile_turn))
         .route("/fed/v1/turns/{turn_id}/steer", post(steer_turn))
         .route("/fed/v1/turns/{turn_id}/cancel", post(cancel_turn))
@@ -140,8 +157,9 @@ pub fn local_routes(engine: FederationEngine) -> Router {
 
 fn peer_only_routes(engine: FederationEngine) -> Router {
     Router::new()
-        // Peer-to-peer signed JSON delivery, deferred receipts & control endpoints
+        // Peer-to-peer signed JSON delivery, deferred receipts, blobs, & control endpoints
         .route("/fed/v1/inbox", post(peer_inbox))
+        .route("/fed/v1/peer/blobs/{sha256}", get(download_blob))
         .route("/fed/v1/peer/control", post(peer_control))
         .route("/fed/v1/peer/receipt", post(peer_receipt))
         .route_layer(middleware::from_fn_with_state(
@@ -154,6 +172,7 @@ fn peer_only_routes(engine: FederationEngine) -> Router {
 /// Dedicated federation peer router exposed on the optional SPIFFE mTLS peer listener.
 pub fn peer_routes(engine: FederationEngine) -> Router {
     Router::new()
+        .route("/fed/v1/health", get(health_info))
         .route("/fed/v1/site", get(site_info))
         .with_state(engine.clone())
         .merge(peer_only_routes(engine))
@@ -244,11 +263,23 @@ fn check_worker_auth(engine: &FederationEngine, headers: &HeaderMap) -> FedResul
     Ok(())
 }
 
+async fn health_info(State(engine): State<FederationEngine>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "site_id": engine.site_id(),
+        "endpoint": engine.config.endpoint,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
 async fn site_info(State(engine): State<FederationEngine>) -> Json<Value> {
     Json(json!({
         "site_id": engine.site_id(),
         "endpoint": engine.config.endpoint,
         "public_key_b64": engine.public_key_b64(),
+        "storage_backend": engine.blobs.backend_name(),
+        "description": engine.config.description,
+        "features": engine.config.features,
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -289,8 +320,24 @@ async fn discover(
     State(engine): State<FederationEngine>,
     Query(query): Query<DiscoverQuery>,
 ) -> FedResult<Json<Value>> {
-    let resources = engine.discover(query.q.as_deref()).await?;
-    Ok(Json(json!({ "resources": resources })))
+    let (sites, resources) = engine.discover_all(query.q.as_deref()).await?;
+    Ok(Json(json!({ "sites": sites, "resources": resources })))
+}
+
+async fn list_directory_sites(
+    State(engine): State<FederationEngine>,
+    Query(query): Query<DiscoverQuery>,
+) -> FedResult<Json<Value>> {
+    let sites = engine.discover_sites(query.q.as_deref()).await?;
+    Ok(Json(serde_json::to_value(sites).map_err(anyhow::Error::from)?))
+}
+
+async fn peer_health(
+    State(engine): State<FederationEngine>,
+    Path(site_id): Path<String>,
+) -> Json<Value> {
+    let conn = engine.check_site_health(&site_id).await;
+    Json(serde_json::to_value(conn).unwrap_or_else(|e| json!({ "error": e.to_string() })))
 }
 
 async fn publish_resource(
@@ -336,6 +383,50 @@ async fn sync_directory(
     let url = body.and_then(|b| b.0.url);
     let synced = engine.sync_shared_directory(url.as_deref()).await?;
     Ok(Json(json!({ "synced": synced })))
+}
+
+#[derive(Deserialize)]
+struct BlobUploadQuery {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn upload_blob(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Query(query): Query<BlobUploadQuery>,
+    body: Body,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    let media_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let name = query.name.as_deref().unwrap_or("blob.bin");
+    let manifest = engine.put_blob_from_body(media_type, name, body).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(manifest).map_err(anyhow::Error::from)?),
+    ))
+}
+
+async fn download_blob(
+    State(engine): State<FederationEngine>,
+    Path(sha256): Path<String>,
+) -> FedResult<Response> {
+    let Some((media_type, size_bytes, stream)) = engine.open_blob_stream(&sha256).await? else {
+        return Err(FedError::NotFound(format!("Blob '{sha256}' not found")));
+    };
+    let mut resp = Response::new(Body::from_stream(stream));
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_str(&media_type)
+            .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream")),
+    );
+    if let Ok(len_hdr) = header::HeaderValue::from_str(&size_bytes.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len_hdr);
+    }
+    Ok(resp)
 }
 
 async fn submit_message(

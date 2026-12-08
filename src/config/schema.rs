@@ -1,4 +1,5 @@
 //! Nested JSON configuration schema and the legacy environment bindings.
+use crate::federation::types::SiteFeatures;
 use crate::worker::WorkerMcpServer;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,10 @@ pub struct Settings {
 pub(super) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) features: Option<SiteFeatures>,
     pub(super) http: SiteHttpOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) database_url: Option<String>,
@@ -34,10 +39,57 @@ pub(super) struct SiteOptions {
     pub(super) studio_dist: Option<PathBuf>,
     pub(super) compaction: SiteCompactionOptions,
     pub(super) workers: SiteWorkersOptions,
+    pub(super) storage: SiteStorageOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) publish: Option<Vec<AutoPublishSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) auto_wake_on_result: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) require_spiffe_peers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) directory_spiffe_path: Option<String>,
+}
+
+fn default_publish_kind() -> String {
+    "service".to_owned()
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct SiteStorageOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) bucket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) access_key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) secret_access_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) max_blob_bytes: Option<u64>,
+}
+
+/// Local correspondent registered & published automatically on server startup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AutoPublishSpec {
+    pub address: String,
+    #[serde(default = "default_publish_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub capabilities: serde_json::Value,
+    #[serde(default)]
+    pub hold_inbound: bool,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -296,11 +348,27 @@ impl Settings {
     ) -> Result<()> {
         let env = Environment(&read);
         env.string("MISAKAS_SITE_ID", &mut self.site.id);
+        env.string("MISAKAS_SITE_DESCRIPTION", &mut self.site.description);
         env.string("MISAKAS_SITE_ENDPOINT", &mut self.site.http.public_url);
         env.string("MISAKAS_DATABASE_URL", &mut self.site.database_url);
         env.string("MISAKAS_DIRECTORY_URL", &mut self.site.directory_url);
         env.path("MISAKAS_STATE_DIR", &mut self.site.state_dir);
         env.path("MISAKAS_STUDIO_DIST", &mut self.site.studio_dist);
+        env.string("MISAKAS_STORAGE_BACKEND", &mut self.site.storage.backend);
+        env.path("MISAKAS_STORAGE_ROOT", &mut self.site.storage.root);
+        env.string("MISAKAS_S3_BUCKET", &mut self.site.storage.bucket);
+        env.string("MISAKAS_S3_PREFIX", &mut self.site.storage.prefix);
+        env.string("MISAKAS_S3_REGION", &mut self.site.storage.region);
+        env.string("MISAKAS_S3_ENDPOINT", &mut self.site.storage.endpoint);
+        env.string("MISAKAS_S3_ACCESS_KEY_ID", &mut self.site.storage.access_key_id);
+        env.string("MISAKAS_S3_SECRET_ACCESS_KEY", &mut self.site.storage.secret_access_key);
+        if let Some(value) = env.text("MISAKAS_MAX_BLOB_BYTES") {
+            self.site.storage.max_blob_bytes = Some(
+                value
+                    .parse()
+                    .context("MISAKAS_MAX_BLOB_BYTES must be a nonnegative byte count")?,
+            );
+        }
         env.flag("MISAKAS_MANAGED_WORKERS", &mut self.site.workers.managed);
         env.path("MISAKAS_WORKSPACES_DIR", &mut self.site.workers.workspaces_dir);
         if let Some(raw) = read("MISAKAS_LISTEN_ADDR") {

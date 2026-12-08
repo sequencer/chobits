@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
 import queue
+import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -19,6 +22,11 @@ from typing import Any, Callable, Protocol
 DEFAULT_LEASE_SECONDS = 30
 DEFAULT_WAIT_MS = 25_000
 HTTP_TIMEOUT_SECS = 40
+DEFAULT_AUTO_MATERIALIZE_MAX_BYTES = 64 * 1024 * 1024
+BLOB_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+MISAKA_BLOB_URI_RE = re.compile(
+    r"misaka-blob://sha256/([0-9a-fA-F]{64})/[^\s\)\]\}>\"'`,;]+"
+)
 
 
 class LeaseTerminated(Exception):
@@ -85,6 +93,20 @@ def resolve_conversation_workdir(
     target = pathlib.Path(workspaces_dir) / slug
     target.mkdir(parents=True, exist_ok=True)
     return str(target)
+
+
+def sanitize_attachment_name(raw: str) -> str:
+    """Match server-side `sanitize_attachment_name` for `.misakas/inbox/` filenames."""
+    parts = [part for part in raw.replace("\\", "/").split("/") if part]
+    basename = parts[-1] if parts else ""
+    clean = "".join(
+        ch if (ch.isascii() and (ch.isalnum() or ch in ("-", "_", "."))) else "_"
+        for ch in basename
+    )
+    clean = clean.lstrip(".").strip("_")
+    if not clean or clean in (".", ".."):
+        return "attachment.bin"
+    return clean[:120]
 
 
 def load_file_settings() -> dict[str, Any]:
@@ -159,6 +181,7 @@ class WorkerConfig:
     bwrap_bin: str | None
     sandbox_mask_paths: list[str]
     mcp_servers: list[dict[str, Any]]
+    auto_materialize_max_bytes: int = DEFAULT_AUTO_MATERIALIZE_MAX_BYTES
     file_cfg: dict[str, Any] = field(default_factory=dict)
 
 
@@ -205,6 +228,13 @@ def load_worker_config(default_harness: str) -> WorkerConfig:
         mask_paths = []
 
     workspaces_dir = _trimmed_env("MISAKAS_WORKSPACES_DIR")
+    max_mat_raw = _trimmed_env("MISAKAS_AUTO_MATERIALIZE_MAX_BYTES")
+    if max_mat_raw is not None:
+        auto_materialize_max_bytes = max(0, int(max_mat_raw))
+    else:
+        auto_materialize_max_bytes = int(
+            wcfg.get("auto_materialize_max_bytes", DEFAULT_AUTO_MATERIALIZE_MAX_BYTES)
+        )
     return WorkerConfig(
         harness_name=str(harness_name),
         worker_id=str(worker_id),
@@ -219,6 +249,7 @@ def load_worker_config(default_harness: str) -> WorkerConfig:
         bwrap_bin=bwrap_bin,
         sandbox_mask_paths=mask_paths,
         mcp_servers=load_mcp_servers(file_cfg),
+        auto_materialize_max_bytes=auto_materialize_max_bytes,
         file_cfg=file_cfg,
     )
 
@@ -289,6 +320,149 @@ class WorkerClient:
     def finish(self, attempt_id: str, req: dict[str, Any]) -> dict[str, Any]:
         return self._post_json(f"/fed/v1/worker/attempts/{attempt_id}/finish", req)
 
+    def download_blob(
+        self,
+        sha256: str,
+        dest_path: pathlib.Path,
+        expected_size: int | None = None,
+    ) -> int:
+        """Stream `/fed/v1/blobs/{sha256}` to `dest_path`, verifying SHA-256 and replacing atomically."""
+        sha_lower = sha256.strip().lower()
+        if len(sha_lower) != 64 or any(ch not in "0123456789abcdef" for ch in sha_lower):
+            raise ValueError(f"Invalid SHA-256 digest: {sha256!r}")
+
+        if dest_path.is_file() and not dest_path.is_symlink():
+            cur_size = dest_path.stat().st_size
+            if expected_size is None or cur_size == expected_size:
+                existing_hash = hashlib.sha256()
+                with open(dest_path, "rb") as existing_fh:
+                    while True:
+                        chunk = existing_fh.read(BLOB_DOWNLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        existing_hash.update(chunk)
+                if existing_hash.hexdigest() == sha_lower:
+                    return cur_size
+
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        url = f"{self.base_url}/fed/v1/blobs/{sha_lower}"
+        headers: dict[str, str] = {}
+        if self.token is not None:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(dest_path.parent),
+            prefix=f".{dest_path.name}.",
+            suffix=".tmp",
+        )
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            with os.fdopen(tmp_fd, "wb") as tmp_fh:
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                        while True:
+                            chunk = resp.read(BLOB_DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            hasher.update(chunk)
+                            total += len(chunk)
+                            tmp_fh.write(chunk)
+                except urllib.error.HTTPError as err:
+                    body = err.read().decode("utf-8", errors="replace")
+                    err.close()
+                    raise RuntimeError(
+                        f"GET /fed/v1/blobs/{sha_lower} failed ({err.code}): {body}"
+                    ) from err
+                tmp_fh.flush()
+
+            actual_sha = hasher.hexdigest()
+            if actual_sha != sha_lower:
+                raise ValueError(
+                    f"Blob SHA-256 mismatch for {dest_path.name}: expected {sha_lower}, got {actual_sha}"
+                )
+            if expected_size is not None and total != expected_size:
+                raise ValueError(
+                    f"Blob size mismatch for {dest_path.name}: expected {expected_size}, got {total}"
+                )
+            os.replace(tmp_name, dest_path)
+            return total
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+
+def materialize_turn_attachments(
+    client: WorkerClient,
+    turn: dict[str, Any],
+    conv_workdir: str,
+    max_bytes: int,
+) -> tuple[dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Download turn attachments within `max_bytes` into `<conv_workdir>/.misakas/inbox/`."""
+    if turn.get("turn_kind") == "compact":
+        return {}, [], []
+
+    snap = turn.get("input_snapshot") or {}
+    raw_manifests: list[dict[str, Any]] = []
+    for att in snap.get("attachments") or []:
+        if isinstance(att, dict):
+            raw_manifests.append(att)
+    for item in snap.get("correspondence") or []:
+        if isinstance(item, dict):
+            for att in item.get("attachments") or []:
+                if isinstance(att, dict):
+                    raw_manifests.append(att)
+
+    by_sha: dict[str, str] = {}
+    materialized: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    seen_sha: set[str] = set()
+    workdir_path = pathlib.Path(conv_workdir)
+
+    for att in raw_manifests:
+        sha_raw = str(att.get("sha256") or "").strip().lower()
+        if len(sha_raw) != 64 or sha_raw in seen_sha:
+            continue
+        seen_sha.add(sha_raw)
+        name = str(att.get("name") or "attachment.bin")
+        media_type = str(att.get("media_type") or "application/octet-stream")
+        size_bytes = int(att.get("size_bytes") or 0)
+        safe_name = sanitize_attachment_name(name)
+        rel_path = f".misakas/inbox/{sha_raw[:8]}-{safe_name}"
+
+        if size_bytes <= max_bytes:
+            actual_size = client.download_blob(
+                sha_raw,
+                workdir_path / rel_path,
+                expected_size=size_bytes,
+            )
+            by_sha[sha_raw] = rel_path
+            materialized.append(
+                {
+                    "sha256": sha_raw,
+                    "name": safe_name,
+                    "media_type": media_type,
+                    "size_bytes": actual_size,
+                    "rel_path": rel_path,
+                }
+            )
+        else:
+            deferred.append(
+                {
+                    "sha256": sha_raw,
+                    "name": safe_name,
+                    "media_type": media_type,
+                    "size_bytes": size_bytes,
+                    "suggested_dest_path": rel_path,
+                }
+            )
+
+    return by_sha, materialized, deferred
+
 
 @dataclass
 class ControlEvent:
@@ -306,12 +480,39 @@ class TurnContext:
         client: WorkerClient,
         controls: "queue.Queue[ControlEvent]",
         working_dir: str,
+        cfg_mcp_servers: list[dict[str, Any]] | None = None,
+        materialized_blobs: dict[str, str] | None = None,
+        materialized_entries: list[dict[str, Any]] | None = None,
+        deferred_entries: list[dict[str, Any]] | None = None,
     ):
         self.worker_id = worker_id
         self.turn = turn
         self.client = client
         self.controls = controls
         self.working_dir = working_dir
+        self._cfg_mcp_servers = list(cfg_mcp_servers or [])
+        self.materialized_blobs: dict[str, str] = dict(materialized_blobs or {})
+        self.materialized_entries: list[dict[str, Any]] = list(materialized_entries or [])
+        self.deferred_entries: list[dict[str, Any]] = list(deferred_entries or [])
+
+    def mcp_servers(self) -> list[dict[str, Any]]:
+        servers = [dict(s) for s in self._cfg_mcp_servers]
+        disabled = os.environ.get("MISAKAS_DISABLE_BUILTIN_MCP", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        attempt_id = self.turn.get("attempt_id")
+        if not disabled and isinstance(attempt_id, str) and attempt_id:
+            if not any(s.get("name") == "misakas" for s in servers):
+                servers.append(
+                    {
+                        "name": "misakas",
+                        "url": f"{self.client.base_url}/fed/v1/mcp/{attempt_id}",
+                        "tool_timeout_secs": 30,
+                    }
+                )
+        return servers
 
     def is_compaction_turn(self) -> bool:
         return self.turn.get("turn_kind") == "compact"
@@ -356,6 +557,25 @@ class TurnContext:
                 return True
         return False
 
+    def _rewrite_blob_uris(self, text: str, used_hashes: set[str]) -> str:
+        if not text or not self.materialized_blobs:
+            return text
+
+        def _repl(match: re.Match[str]) -> str:
+            full = match.group(0)
+            sha = match.group(1).lower()
+            suffix = ""
+            while len(full) > len("misaka-blob://sha256/") + 65 and full[-1] in ".:?!":
+                suffix = full[-1] + suffix
+                full = full[:-1]
+            local_rel = self.materialized_blobs.get(sha)
+            if local_rel is None:
+                return match.group(0)
+            used_hashes.add(sha)
+            return f"{local_rel}{suffix}"
+
+        return MISAKA_BLOB_URI_RE.sub(_repl, text)
+
     def build_portable_prompt(self, include_history: bool) -> str:
         parts: list[str] = []
         if include_history:
@@ -380,6 +600,7 @@ class TurnContext:
                     lines.append(f"- {msg['role']}{tag}: {msg['content']}\n")
                 parts.append("Prior conversation history (portable handoff):\n" + "".join(lines[1:]))
 
+        used_hashes: set[str] = set()
         corrs = (self.turn.get("input_snapshot") or {}).get("correspondence") or []
         if corrs:
             lines = ["New mailbox correspondence since last turn:"]
@@ -388,10 +609,37 @@ class TurnContext:
                 kind = item.get("kind") or "message"
                 payload = item.get("payload") or {}
                 text = payload.get("text") if isinstance(payload.get("text"), str) else ""
+                text = self._rewrite_blob_uris(text, used_hashes)
                 lines.append(f"- [{kind}] from {sender}: {text}\n")
             parts.append("New mailbox correspondence since last turn:\n" + "".join(lines[1:]))
 
-        parts.append(self.prompt_text())
+        parts.append(self._rewrite_blob_uris(self.prompt_text(), used_hashes))
+
+        non_inline = [
+            entry for entry in self.materialized_entries if entry["sha256"] not in used_hashes
+        ]
+        if non_inline:
+            att_lines = ["Attachments available in workspace:"]
+            for entry in non_inline:
+                att_lines.append(
+                    f"- {entry['rel_path']} (name={entry['name']}, "
+                    f"size={entry['size_bytes']} bytes, type={entry['media_type']}, "
+                    f"sha256={entry['sha256']})"
+                )
+            parts.append("\n".join(att_lines))
+
+        if self.deferred_entries:
+            def_lines = [
+                "Large attachments not auto-downloaded (call misaka_fetch_attachment with sha256 and dest_path to download):"
+            ]
+            for entry in self.deferred_entries:
+                def_lines.append(
+                    f"- {entry['name']} (size={entry['size_bytes']} bytes, "
+                    f"type={entry['media_type']}, sha256={entry['sha256']}, "
+                    f"suggested_dest_path={entry['suggested_dest_path']})"
+                )
+            parts.append("\n".join(def_lines))
+
         return "\n\n".join(parts)
 
     def build_compaction_prompt(self) -> str:
@@ -505,15 +753,25 @@ def run_once(
         cfg.workspaces_dir,
         turn.get("conversation_address"),
     )
-    ctx = TurnContext(
-        worker_id=cfg.worker_id,
-        turn=turn,
-        client=client,
-        controls=ctrl_queue,
-        working_dir=conv_workdir,
-    )
 
     try:
+        mat_map, mat_entries, def_entries = materialize_turn_attachments(
+            client,
+            turn,
+            conv_workdir,
+            cfg.auto_materialize_max_bytes,
+        )
+        ctx = TurnContext(
+            worker_id=cfg.worker_id,
+            turn=turn,
+            client=client,
+            controls=ctrl_queue,
+            working_dir=conv_workdir,
+            cfg_mcp_servers=cfg.mcp_servers,
+            materialized_blobs=mat_map,
+            materialized_entries=mat_entries,
+            deferred_entries=def_entries,
+        )
         out = adapter.execute_turn(ctx)
         finish_req = {
             "outcome": out["outcome"],

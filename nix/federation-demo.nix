@@ -566,7 +566,16 @@ pkgs.testers.runNixOSTest {
     wait_for("released review@site-b job to finish", lambda: (
         api(siteA, "GET", f"/fed/v1/messages/{m_held['message_id']}")[1]["deliveries"][0]["result_verified"]
     ))
-    print("  [ok] Hold blocked execution until exact-hash human release; ordinary mail kept flowing")
+    snap_pre4 = wait_for("planner@site-a result wake-ups finished", lambda: (
+        lambda s: s if (
+            s.get("active_turn_id") is None
+            and any("Please review PR #42" in m["content"] for m in s["canonical_history"] if m["role"] == "correspondence")
+            and any("Ordinary unheld request" in m["content"] for m in s["canonical_history"] if m["role"] == "correspondence")
+            and any("Sensitive deployment review" in m["content"] for m in s["canonical_history"] if m["role"] == "correspondence")
+        ) else None
+    )(api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")[1]))
+    pre_scene4_assistant_count = len([m for m in snap_pre4["canonical_history"] if m["role"] == "assistant"])
+    print("  [ok] Hold blocked execution until exact-hash human release; ordinary mail kept flowing; planner woke on results")
 
     print("=== Scene 4: Dedicated Codex accounts, Option B /compact, and misaka-meka handoff on siteA ===")
     alice_a_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/team", "x-auth-subject": "alice-sub"}
@@ -691,7 +700,7 @@ pkgs.testers.runNixOSTest {
     _, snap = api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")
     assert snap["last_harness"] == "meka", snap
     assert snap["latest_compaction"]["summary"].startswith("[meka-native-compact]"), snap
-    assistant_msgs = [m for m in snap["canonical_history"] if m["role"] == "assistant"]
+    assistant_msgs = [m for m in snap["canonical_history"] if m["role"] == "assistant"][pre_scene4_assistant_count:]
     assert len(assistant_msgs) == 4, assistant_msgs
     assert "steered: Highlight PostgreSQL fencing" in assistant_msgs[0]["content"], assistant_msgs[0]
     # Stayed on codex-work after Option B compact: resumed natively with encrypted_content (no plaintext summary)!
@@ -744,6 +753,12 @@ pkgs.testers.runNixOSTest {
         None,
     ))
     assert del_c["bound_child_address"] == "analyze-1@site-c", del_c
+    snap_before_restart = wait_for("planner@site-a wake-up on Site C result", lambda: (
+        lambda s: s if (
+            s.get("active_turn_id") is None
+            and any("Benchmark fleet throughput" in m["content"] for m in s["canonical_history"] if m["role"] == "correspondence")
+        ) else None
+    )(api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")[1]))
     print(f"  [ok] siteA discovered and completed job on {del_c['bound_child_address']} without config edits")
 
     print("=== Scene 6: Restart misakas.service on siteA and verify durable recovery ===")
@@ -751,8 +766,8 @@ pkgs.testers.runNixOSTest {
     siteA.wait_for_unit("misakas.service")
     siteA.wait_for_open_port(8787)
     _, snap_after = api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")
-    assert snap_after["watermark"] == snap["watermark"]
-    assert len(snap_after["canonical_history"]) == len(snap["canonical_history"])
+    assert snap_after["watermark"] == snap_before_restart["watermark"]
+    assert len(snap_after["canonical_history"]) == len(snap_before_restart["canonical_history"])
     print("  [ok] Snapshot, canonical history, and watermark survived full systemd restart")
     print("=== Misakas NixOS multi-VM federation demo passed! ===")
   '';

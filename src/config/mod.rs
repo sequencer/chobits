@@ -14,7 +14,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 mod schema;
-pub use schema::{ManagedWorkerSpec, Settings};
+pub use schema::{AutoPublishSpec, ManagedWorkerSpec, Settings};
 
 use std::path::PathBuf;
 
@@ -199,6 +199,60 @@ fn split_list(raw: &str, separator: char) -> impl Iterator<Item = &str> {
     raw.split(separator)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// Parse total physical memory in GiB (rounded to nearest GiB, >= 1) from `/proc/meminfo`.
+pub fn parse_proc_meminfo_gb(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kb_str = rest.split_whitespace().next()?;
+        let kb: u64 = kb_str.parse().ok()?;
+        if kb == 0 {
+            return None;
+        }
+        return Some(((kb.saturating_add(524_288)) / 1_048_576).max(1));
+    }
+    None
+}
+
+fn detect_hostname() -> Option<String> {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Detect static host capabilities (OS, arch, hostname, CPU cores, memory, harnesses) via stdlib.
+pub fn detect_site_features(harnesses: Vec<String>) -> crate::federation::types::SiteFeatures {
+    let memory_gb = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(parse_proc_meminfo_gb);
+    let mut clean_harnesses: Vec<String> = harnesses
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    clean_harnesses.sort();
+    clean_harnesses.dedup();
+    crate::federation::types::SiteFeatures {
+        os: Some(std::env::consts::OS.to_owned()),
+        arch: Some(std::env::consts::ARCH.to_owned()),
+        hostname: detect_hostname(),
+        cpu_cores: std::thread::available_parallelism().ok().map(|n| n.get()),
+        memory_gb,
+        harnesses: clean_harnesses,
+    }
 }
 
 pub struct DirectorySettings {
@@ -403,5 +457,50 @@ mod tests {
             explicit_site.state_dir,
             dir.path().join(".local").join("share").join("misakas")
         );
+    }
+
+    #[test]
+    fn storage_config_defaults_to_fs_and_supports_s3_and_rejects_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_settings = Settings::load_with_override(None, |key| match key {
+            "XDG_DATA_HOME" => Some(dir.path().as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let default_site = default_settings.site().unwrap();
+        assert_eq!(
+            default_site.storage,
+            crate::federation::blobs::BlobStorageConfig::Fs {
+                root: dir.path().join("misakas").join("blobs"),
+            }
+        );
+
+        let s3_settings = Settings::load_with_override(None, |key| match key {
+            "MISAKAS_STORAGE_BACKEND" => Some("s3".into()),
+            "MISAKAS_S3_BUCKET" => Some("misakas-blobs".into()),
+            "MISAKAS_S3_PREFIX" => Some("prod/".into()),
+            "MISAKAS_S3_ENDPOINT" => Some("http://127.0.0.1:9000".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            s3_settings.site().unwrap().storage,
+            crate::federation::blobs::BlobStorageConfig::S3 {
+                bucket: "misakas-blobs".into(),
+                root: Some("prod/".into()),
+                region: None,
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                access_key_id: None,
+                secret_access_key: None,
+                disable_config_load: false,
+            }
+        );
+
+        let bad_settings = Settings::load_with_override(None, |key| match key {
+            "MISAKAS_STORAGE_BACKEND" => Some("bogus".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(bad_settings.site().is_err());
     }
 }

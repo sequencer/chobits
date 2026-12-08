@@ -2,6 +2,11 @@
 //! and out-of-order result correlation (`docs/harness-design.md` Sections 1, 2, 3, 6).
 
 use crate::federation::FederationEngine;
+use crate::federation::blobs::{
+    BlobStore, INLINE_ATTACHMENT_THRESHOLD_BYTES, conversation_workspace_slug,
+    extract_misaka_file_refs, format_blob_uri, guess_media_type, resolve_workspace_file,
+    sanitize_attachment_name,
+};
 use crate::federation::crypto::{
     SignedReceipt, attachments_hash, canonical_hash, recipients_hash, sha256_hex,
     verify_signed_envelope, verify_signed_receipt,
@@ -12,13 +17,17 @@ use crate::federation::types::{
     ENVELOPE_VERSION, Envelope, FedError, FedResult, MessageKind, Payload, SenderState,
     SignedEnvelope, TurnOutcome,
 };
+use axum::body::{Body, Bytes};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::str::FromStr;
+use tokio::io::AsyncWriteExt;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +47,8 @@ pub struct SubmitMessageRequest {
     pub payload: Payload,
     #[serde(default)]
     pub attachments: Vec<AttachmentUpload>,
+    #[serde(default)]
+    pub attachment_refs: Vec<AttachmentManifest>,
     /// Optional explicit human hold before dispatch (for gate workflows / testing).
     #[serde(default)]
     pub hold_outbound: bool,
@@ -205,28 +216,452 @@ pub(crate) fn verify_attachments(
 pub(crate) async fn store_attachments_tx(
     tx: &mut SqliteConnection,
     site_id: &str,
-    attachments: &[VerifiedAttachment],
+    manifests: &[AttachmentManifest],
 ) -> FedResult<()> {
-    for att in attachments {
-        let size = i64::try_from(att.manifest.size_bytes)
+    for att in manifests {
+        let size = i64::try_from(att.size_bytes)
             .map_err(|_| FedError::BadRequest("Attachment size overflow".into()))?;
         sqlx::query(
-            "INSERT INTO fed_attachments (site_id, sha256, media_type, size_bytes, bytes)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO fed_attachments (site_id, sha256, media_type, size_bytes)
+             VALUES ($1, $2, $3, $4)
              ON CONFLICT (site_id, sha256) DO NOTHING",
         )
         .bind(site_id)
-        .bind(&att.manifest.sha256)
-        .bind(&att.manifest.media_type)
+        .bind(&att.sha256)
+        .bind(&att.media_type)
         .bind(size)
-        .bind(&att.bytes)
         .execute(&mut *tx)
         .await?;
     }
     Ok(())
 }
 
+pub(crate) fn inline_uploads_within_threshold(
+    uploads: &[AttachmentUpload],
+    manifests: &[AttachmentManifest],
+) -> Vec<AttachmentUpload> {
+    uploads
+        .iter()
+        .filter(|u| {
+            manifests
+                .iter()
+                .find(|m| m.sha256 == u.sha256)
+                .is_some_and(|m| m.size_bytes <= INLINE_ATTACHMENT_THRESHOLD_BYTES)
+        })
+        .cloned()
+        .collect()
+}
+
 impl FederationEngine {
+    /// Store raw bytes in OpenDAL and record content-addressed metadata in `fed_attachments`.
+    pub async fn put_blob(
+        &self,
+        media_type: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> FedResult<AttachmentManifest> {
+        let sha256 = sha256_hex(&bytes);
+        let size_bytes = bytes.len() as u64;
+        let media_type_clean = if media_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            media_type.trim()
+        };
+        let name_clean = if name.trim().is_empty() {
+            sha256.as_str()
+        } else {
+            name.trim()
+        };
+
+        self.blobs.put_verified(&sha256, &bytes).await?;
+
+        let manifest = AttachmentManifest {
+            name: name_clean.to_owned(),
+            media_type: media_type_clean.to_owned(),
+            size_bytes,
+            sha256,
+        };
+        let mut tx = self.db.begin_write().await?;
+        store_attachments_tx(&mut *tx, self.site_id(), std::slice::from_ref(&manifest)).await?;
+        tx.commit().await?;
+        Ok(manifest)
+    }
+
+    /// Retrieve `(media_type, bytes)` for a known SHA-256 blob from OpenDAL.
+    pub async fn get_blob(&self, sha256: &str) -> FedResult<Option<(String, Vec<u8>)>> {
+        let lower = sha256.trim().to_ascii_lowercase();
+        let Some(media_type) = sqlx::query_scalar::<_, String>(
+            "SELECT media_type FROM fed_attachments WHERE site_id = $1 AND sha256 = $2",
+        )
+        .bind(self.site_id())
+        .bind(&lower)
+        .fetch_optional(self.db.pool())
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        Ok(self
+            .blobs
+            .get_verified(&lower)
+            .await?
+            .map(|bytes| (media_type, bytes)))
+    }
+
+    /// Return `(media_type, size_bytes)` for a known SHA-256 blob without reading payload bytes.
+    pub async fn stat_blob(&self, sha256: &str) -> FedResult<Option<(String, u64)>> {
+        let lower = sha256.trim().to_ascii_lowercase();
+        let _ = BlobStore::blob_key(&lower)?;
+        let Some(media_type) = sqlx::query_scalar::<_, String>(
+            "SELECT media_type FROM fed_attachments WHERE site_id = $1 AND sha256 = $2",
+        )
+        .bind(self.site_id())
+        .bind(&lower)
+        .fetch_optional(self.db.pool())
+        .await?
+        else {
+            return Ok(None);
+        };
+        let Some(size_bytes) = self.blobs.stat_size(&lower).await? else {
+            return Ok(None);
+        };
+        Ok(Some((media_type, size_bytes)))
+    }
+
+    /// Open a streaming download `(media_type, size_bytes, chunk_stream)` for HTTP routes.
+    pub async fn open_blob_stream(
+        &self,
+        sha256: &str,
+    ) -> FedResult<Option<(String, u64, ReceiverStream<std::result::Result<Bytes, std::io::Error>>)>>
+    {
+        let lower = sha256.trim().to_ascii_lowercase();
+        let _ = BlobStore::blob_key(&lower)?;
+        let Some(media_type) = sqlx::query_scalar::<_, String>(
+            "SELECT media_type FROM fed_attachments WHERE site_id = $1 AND sha256 = $2",
+        )
+        .bind(self.site_id())
+        .bind(&lower)
+        .fetch_optional(self.db.pool())
+        .await?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .blobs
+            .open_chunk_stream(&lower)
+            .await?
+            .map(|(size_bytes, stream)| (media_type, size_bytes, stream)))
+    }
+
+    /// Stream an HTTP request body to a temp file, ingest it via OpenDAL, and record metadata.
+    pub async fn put_blob_from_body(
+        &self,
+        media_type: &str,
+        name: &str,
+        body: Body,
+    ) -> FedResult<AttachmentManifest> {
+        let max_bytes = self.config.max_blob_bytes;
+        let temp = tempfile::NamedTempFile::new()
+            .map_err(|e| FedError::Internal(anyhow::anyhow!("Create temp upload file: {e}")))?;
+        let (std_file, temp_path) = temp.into_parts();
+        let mut out = tokio::fs::File::from_std(std_file);
+        let mut stream = body.into_data_stream();
+        let mut total_bytes = 0u64;
+
+        let write_res: FedResult<()> = async {
+            while let Some(chunk_res) = StreamExt::next(&mut stream).await {
+                let chunk = chunk_res.map_err(|e| {
+                    FedError::BadRequest(format!("Failed reading upload body stream: {e}"))
+                })?;
+                total_bytes = total_bytes
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| FedError::PayloadTooLarge("Upload size overflow".into()))?;
+                if total_bytes > max_bytes {
+                    return Err(FedError::PayloadTooLarge(format!(
+                        "Uploaded blob exceeds maximum allowed size of {max_bytes} bytes"
+                    )));
+                }
+                out.write_all(&chunk)
+                    .await
+                    .map_err(|e| FedError::Internal(e.into()))?;
+            }
+            out.flush()
+                .await
+                .map_err(|e| FedError::Internal(e.into()))?;
+            Ok(())
+        }
+        .await;
+
+        drop(out);
+        if let Err(err) = write_res {
+            let _ = temp_path.close();
+            return Err(err);
+        }
+
+        let put_res = self
+            .blobs
+            .put_file_streaming(&temp_path, None, max_bytes)
+            .await;
+        let _ = temp_path.close();
+        let (sha256, size_bytes) = put_res?;
+
+        let media_type_clean = if media_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            media_type.trim()
+        };
+        let name_clean = if name.trim().is_empty() {
+            sha256.as_str()
+        } else {
+            name.trim()
+        };
+        let manifest = AttachmentManifest {
+            name: sanitize_attachment_name(name_clean),
+            media_type: media_type_clean.to_owned(),
+            size_bytes,
+            sha256,
+        };
+        let mut tx = self.db.begin_write().await?;
+        store_attachments_tx(&mut *tx, self.site_id(), std::slice::from_ref(&manifest)).await?;
+        tx.commit().await?;
+        Ok(manifest)
+    }
+
+    /// Resolve a conversation's isolated workspace directory on disk (`<workspaces_dir>/<slug>`).
+    pub fn conversation_workspace_dir(&self, conversation_address: &str) -> FedResult<PathBuf> {
+        let root = self.config.workspaces_dir.as_ref().ok_or_else(|| {
+            FedError::BadRequest(
+                "Conversation workspaces are not configured on this site; cannot resolve workspace attachments".into(),
+            )
+        })?;
+        Ok(root.join(conversation_workspace_slug(conversation_address)))
+    }
+
+    /// Validate, stream-hash, deduplicate, and register a file from `conversation_address`'s workspace.
+    pub async fn import_workspace_file(
+        &self,
+        conversation_address: &str,
+        raw_rel: &str,
+        explicit_name: Option<&str>,
+        explicit_media_type: Option<&str>,
+    ) -> FedResult<AttachmentManifest> {
+        let ws_dir = self.conversation_workspace_dir(conversation_address)?;
+        let resolved = resolve_workspace_file(&ws_dir, raw_rel)?;
+        let (sha256, size_bytes) = self
+            .blobs
+            .put_file_streaming(&resolved, None, self.config.max_blob_bytes)
+            .await?;
+
+        let fallback_name = resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment.bin");
+        let chosen_name = explicit_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_name);
+        let safe_name = sanitize_attachment_name(chosen_name);
+        let media_type = explicit_media_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| guess_media_type(&safe_name))
+            .to_owned();
+
+        let manifest = AttachmentManifest {
+            name: safe_name,
+            media_type,
+            size_bytes,
+            sha256,
+        };
+        let mut tx = self.db.begin_write().await?;
+        store_attachments_tx(&mut *tx, self.site_id(), std::slice::from_ref(&manifest)).await?;
+        tx.commit().await?;
+        Ok(manifest)
+    }
+
+    /// Rewrite all `misaka-file://<rel_path>` occurrences in outbound message/result text to
+    /// `misaka-blob://sha256/<hash>/<safe_name>` while returning deduplicated attachment manifests.
+    pub async fn rewrite_outbound_file_refs(
+        &self,
+        conversation_address: &str,
+        text: &str,
+    ) -> FedResult<(String, Vec<AttachmentManifest>)> {
+        let refs = extract_misaka_file_refs(text);
+        if refs.is_empty() {
+            return Ok((text.to_string(), Vec::new()));
+        }
+
+        let mut cache: HashMap<String, AttachmentManifest> = HashMap::new();
+        let mut manifests = Vec::new();
+        let mut seen_sha = BTreeSet::new();
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0usize;
+
+        for r in refs {
+            let manifest = if let Some(cached) = cache.get(&r.rel_path) {
+                cached.clone()
+            } else {
+                let imported = self
+                    .import_workspace_file(conversation_address, &r.rel_path, None, None)
+                    .await?;
+                cache.insert(r.rel_path.clone(), imported.clone());
+                imported
+            };
+            if seen_sha.insert(manifest.sha256.clone()) {
+                manifests.push(manifest.clone());
+            }
+            out.push_str(&text[last..r.start]);
+            out.push_str(&format_blob_uri(&manifest.sha256, &manifest.name));
+            last = r.end;
+        }
+        out.push_str(&text[last..]);
+        Ok((out, manifests))
+    }
+
+    /// Verify that `conversation_address` sent, received, or produced a message carrying `sha256`.
+    pub async fn conversation_can_access_blob(
+        &self,
+        conversation_address: &str,
+        sha256: &str,
+    ) -> FedResult<bool> {
+        let lower = sha256.trim().to_ascii_lowercase();
+        let _ = BlobStore::blob_key(&lower)?;
+        let pattern = format!("%\"{lower}\"%");
+
+        let history_rows = sqlx::query_scalar::<_, String>(
+            "SELECT artifacts FROM fed_canonical_history
+             WHERE site_id = $1 AND conversation_address = $2 AND artifacts LIKE $3",
+        )
+        .bind(self.site_id())
+        .bind(conversation_address)
+        .bind(&pattern)
+        .fetch_all(self.db.pool())
+        .await?;
+        for raw_artifacts in history_rows {
+            if let Ok(atts) = serde_json::from_str::<Vec<AttachmentManifest>>(&raw_artifacts)
+                && atts.iter().any(|m| m.sha256 == lower)
+            {
+                return Ok(true);
+            }
+        }
+
+        let env_rows = sqlx::query_scalar::<_, String>(
+            "SELECT e.envelope_json FROM fed_envelopes e
+             WHERE e.site_id = $1 AND e.envelope_json LIKE $3
+               AND (
+                    e.from_address = $2
+                    OR EXISTS (
+                        SELECT 1 FROM fed_mailbox_deliveries d
+                        WHERE d.site_id = e.site_id
+                          AND d.origin_site = e.origin_site
+                          AND d.message_id = e.message_id
+                          AND d.local_recipient = $2
+                    )
+               )",
+        )
+        .bind(self.site_id())
+        .bind(conversation_address)
+        .bind(&pattern)
+        .fetch_all(self.db.pool())
+        .await?;
+        for raw_env in env_rows {
+            if let Ok(env) = serde_json::from_str::<Envelope>(&raw_env)
+                && env.attachments.iter().any(|m| m.sha256 == lower)
+            {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Stream an authorized blob into `<workspace_root>/<dest_path>` with SHA-256 verification.
+    pub async fn fetch_conversation_attachment(
+        &self,
+        conversation_address: &str,
+        sha256: &str,
+        dest_rel_path: &str,
+    ) -> FedResult<(AttachmentManifest, PathBuf)> {
+        let lower = sha256.trim().to_ascii_lowercase();
+        let _ = BlobStore::blob_key(&lower)?;
+        if !self
+            .conversation_can_access_blob(conversation_address, &lower)
+            .await?
+        {
+            return Err(FedError::Forbidden(format!(
+                "Blob '{lower}' is not associated with conversation '{conversation_address}'"
+            )));
+        }
+        let Some((media_type, _)) = self.stat_blob(&lower).await? else {
+            return Err(FedError::NotFound(format!("Blob '{lower}' not found")));
+        };
+        let ws_dir = self.conversation_workspace_dir(conversation_address)?;
+        let dest = crate::federation::blobs::resolve_workspace_dest(&ws_dir, dest_rel_path)?;
+        let size_bytes = self.blobs.read_to_file_streaming(&lower, &dest).await?;
+        let name = dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(sanitize_attachment_name)
+            .unwrap_or_else(|| sanitize_attachment_name(&lower));
+        Ok((
+            AttachmentManifest {
+                name,
+                media_type,
+                size_bytes,
+                sha256: lower,
+            },
+            dest,
+        ))
+    }
+
+    /// Persist decoded inline attachments into OpenDAL before opening a SQLite write transaction.
+    pub(crate) async fn store_blobs_verified(
+        &self,
+        attachments: &[VerifiedAttachment],
+    ) -> FedResult<()> {
+        for att in attachments {
+            self.blobs
+                .put_verified(&att.manifest.sha256, &att.bytes)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Verify both inline `AttachmentUpload`s and referenced `attachment_refs` (uploaded earlier via `/fed/v1/blobs`),
+    /// returning `(combined_manifests, inline_verified_atts)` ready for storage and signing.
+    pub(crate) async fn prepare_attachments(
+        &self,
+        uploads: &[AttachmentUpload],
+        refs: &[AttachmentManifest],
+    ) -> FedResult<(Vec<AttachmentManifest>, Vec<VerifiedAttachment>)> {
+        let verified_atts = verify_attachments(uploads, None)?;
+        self.store_blobs_verified(&verified_atts).await?;
+
+        let mut manifests: Vec<AttachmentManifest> =
+            verified_atts.iter().map(|a| a.manifest.clone()).collect();
+        for ref_m in refs {
+            let Some((_, stored_size)) = self.stat_blob(&ref_m.sha256).await? else {
+                return Err(FedError::BadRequest(format!(
+                    "Referenced attachment blob {} ({}) not found on site {}",
+                    ref_m.name,
+                    ref_m.sha256,
+                    self.site_id()
+                )));
+            };
+            if stored_size != ref_m.size_bytes {
+                return Err(FedError::BadRequest(format!(
+                    "Referenced attachment {} size mismatch: expected {}, stored {}",
+                    ref_m.name,
+                    ref_m.size_bytes,
+                    stored_size
+                )));
+            }
+            if !manifests.iter().any(|m| m.sha256 == ref_m.sha256) {
+                manifests.push(ref_m.clone());
+            }
+        }
+        Ok((manifests, verified_atts))
+    }
     /// Submit a message from an authenticated local actor (Studio human or agent tool).
     ///
     /// - Derives `from` strictly from `actor.address`.
@@ -255,9 +690,9 @@ impl FederationEngine {
             ));
         }
 
-        let verified_atts = verify_attachments(&req.attachments, None)?;
-        let manifests: Vec<AttachmentManifest> =
-            verified_atts.iter().map(|a| a.manifest.clone()).collect();
+        let (manifests, _verified_atts) = self
+            .prepare_attachments(&req.attachments, &req.attachment_refs)
+            .await?;
 
         // Compute deterministic intent hash for idempotency checking (excludes timestamps/random IDs).
         let intent_hash = canonical_hash(&json!({
@@ -349,7 +784,7 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
-        store_attachments_tx(&mut *tx, self.site_id(), &verified_atts).await?;
+        store_attachments_tx(&mut *tx, self.site_id(), &manifests).await?;
 
         if let Some(key) = req.idempotency_key.as_deref() {
             sqlx::query(
@@ -481,13 +916,7 @@ impl FederationEngine {
             } else if recipient.site == self.site_id() {
                 // Local recipient: call destination operation directly in the same transaction.
                 match self
-                    .record_delivery_tx(
-                        &mut *tx,
-                        &signed,
-                        &recipient,
-                        role,
-                        &verified_atts,
-                    )
+                    .record_delivery_tx(&mut *tx, &signed, &recipient, role)
                     .await
                 {
                     Ok(receipt) => {
@@ -520,13 +949,13 @@ impl FederationEngine {
                     }
                 }
             } else {
-                // Remote recipient: durable outbox entry.
+                // Remote recipient: durable outbox entry (inline small blobs; large blobs pulled from peer/blobs).
                 let outbox_id = Uuid::new_v4().to_string();
                 let inbox_payload = PeerInboxPayload {
                     signed_envelope: signed.clone(),
                     target_recipient: recipient.clone(),
                     delivery_role: role.to_owned(),
-                    attachments: req.attachments.clone(),
+                    attachments: inline_uploads_within_threshold(&req.attachments, &manifests),
                 };
                 let payload_json = to_json(&inbox_payload)?;
                 sqlx::query(
@@ -625,11 +1054,108 @@ impl FederationEngine {
         verify_signed_envelope(&payload.signed_envelope, &peer.public_key_b64)
             .map_err(|e| FedError::Forbidden(format!("Envelope verification failed: {e}")))?;
 
-        // Verify attachment bytes against manifest SHA-256 hashes before use.
-        let verified_atts = verify_attachments(
-            &payload.attachments,
-            Some(&payload.signed_envelope.envelope.attachments),
-        )?;
+        // Verify inline attachments and fetch any out-of-band blobs from the origin peer BEFORE opening SQLite write lock.
+        let inline_atts = verify_attachments(&payload.attachments, None)?;
+        self.store_blobs_verified(&inline_atts).await?;
+        let mut by_sha: BTreeMap<String, u64> = inline_atts
+            .iter()
+            .map(|a| (a.manifest.sha256.clone(), a.manifest.size_bytes))
+            .collect();
+
+        for exp in &payload.signed_envelope.envelope.attachments {
+            if let Some(&actual_size) = by_sha.get(&exp.sha256) {
+                if actual_size != exp.size_bytes {
+                    return Err(FedError::BadRequest(format!(
+                        "Attachment {} size mismatch: expected {}, got {actual_size}",
+                        exp.name, exp.size_bytes
+                    )));
+                }
+                continue;
+            }
+            if let Some(existing_size) = self.blobs.stat_size(&exp.sha256).await? {
+                if existing_size != exp.size_bytes {
+                    return Err(FedError::BadRequest(format!(
+                        "Attachment {} size mismatch: expected {}, stored {}",
+                        exp.name,
+                        exp.size_bytes,
+                        existing_size
+                    )));
+                }
+                by_sha.insert(exp.sha256.clone(), existing_size);
+                continue;
+            }
+            if exp.size_bytes > self.config.max_blob_bytes {
+                return Err(FedError::PayloadTooLarge(format!(
+                    "Attachment {} ({} bytes) exceeds site limit of {} bytes",
+                    exp.name, exp.size_bytes, self.config.max_blob_bytes
+                )));
+            }
+            let blob_url = format!(
+                "{}/fed/v1/peer/blobs/{}",
+                peer.endpoint.trim_end_matches('/'),
+                exp.sha256
+            );
+            let client = self.http_client_for_spiffe_path(&format!("/site/{origin_site}"))?;
+            let mut resp = client.get(&blob_url).send().await.map_err(|e| {
+                FedError::Unavailable(format!("Failed fetching attachment {} from {origin_site}: {e}", exp.sha256))
+            })?;
+            if !resp.status().is_success() {
+                return Err(FedError::Unavailable(format!(
+                    "Peer {origin_site} blob fetch {} returned HTTP {}",
+                    exp.sha256,
+                    resp.status()
+                )));
+            }
+
+            let temp = tempfile::NamedTempFile::new()
+                .map_err(|e| FedError::Internal(anyhow::anyhow!("Create temp peer blob file: {e}")))?;
+            let (std_file, temp_path) = temp.into_parts();
+            let mut out = tokio::fs::File::from_std(std_file);
+            let mut downloaded = 0u64;
+            let write_res: FedResult<()> = async {
+                while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                    FedError::Unavailable(format!("Failed streaming attachment {} body: {e}", exp.sha256))
+                })? {
+                    downloaded = downloaded
+                        .checked_add(chunk.len() as u64)
+                        .ok_or_else(|| FedError::PayloadTooLarge("Attachment size overflow".into()))?;
+                    if downloaded > self.config.max_blob_bytes || downloaded > exp.size_bytes {
+                        return Err(FedError::BadRequest(format!(
+                            "Fetched attachment {} exceeded declared size {} bytes",
+                            exp.name, exp.size_bytes
+                        )));
+                    }
+                    out.write_all(&chunk)
+                        .await
+                        .map_err(|e| FedError::Internal(e.into()))?;
+                }
+                out.flush()
+                    .await
+                    .map_err(|e| FedError::Internal(e.into()))?;
+                Ok(())
+            }
+            .await;
+
+            drop(out);
+            if let Err(err) = write_res {
+                let _ = temp_path.close();
+                return Err(err);
+            }
+            if downloaded != exp.size_bytes {
+                let _ = temp_path.close();
+                return Err(FedError::BadRequest(format!(
+                    "Fetched attachment {} size mismatch: expected {}, got {downloaded}",
+                    exp.name, exp.size_bytes
+                )));
+            }
+            let put_res = self
+                .blobs
+                .put_file_streaming(&temp_path, Some(&exp.sha256), self.config.max_blob_bytes)
+                .await;
+            let _ = temp_path.close();
+            let (_hash, actual_len) = put_res?;
+            by_sha.insert(exp.sha256.clone(), actual_len);
+        }
 
         let mut tx = self.db.begin_write().await?;
         let receipt = self
@@ -638,7 +1164,6 @@ impl FederationEngine {
                 &payload.signed_envelope,
                 &payload.target_recipient,
                 &payload.delivery_role,
-                &verified_atts,
             )
             .await?;
         tx.commit().await?;
@@ -662,7 +1187,6 @@ impl FederationEngine {
         signed: &SignedEnvelope,
         local_recipient: &Address,
         delivery_role: &str,
-        verified_atts: &[VerifiedAttachment],
     ) -> FedResult<DeliveryReceipt> {
         let env = &signed.envelope;
         let recip_canonical = local_recipient.as_canonical();
@@ -756,7 +1280,7 @@ impl FederationEngine {
             .execute(&mut *tx)
             .await?;
         }
-        store_attachments_tx(&mut *tx, self.site_id(), verified_atts).await?;
+        store_attachments_tx(&mut *tx, self.site_id(), &signed.envelope.attachments).await?;
 
         // 4. Record mailbox delivery (receipt). Misakas NEVER marks mail read.
         let receipt_id = Uuid::new_v4();
@@ -910,9 +1434,29 @@ impl FederationEngine {
             });
         }
 
-        // 6. Handle Result correlation on origin when delivered directly (`to`).
+        // 6. Handle Result correlation on origin when delivered directly (`to`),
+        //    and optionally wake up conversation turns to continue on the new result.
         if env.kind == MessageKind::Result && delivery_role == "to" {
             self.correlate_result_tx(&mut *tx, env).await?;
+            if self.config.auto_wake_on_result && recip_kind == CorrespondentKind::Conversation {
+                let (woke_turn, _) = self
+                    .try_admit_next_tx(&mut *tx, &recip_canonical, false)
+                    .await?;
+                return Ok(DeliveryReceipt {
+                    receipt_id,
+                    origin_site: env.origin_site.clone(),
+                    message_id: env.message_id.clone(),
+                    local_recipient: local_recipient.clone(),
+                    delivery_role: delivery_role.to_owned(),
+                    content_hash: signed.content_hash.clone(),
+                    status: "delivered".into(),
+                    pending_request_id: None,
+                    bound_child_address: None,
+                    admitted_turn_id: woke_turn,
+                    hold_id: None,
+                    received_at,
+                });
+            }
         }
 
         Ok(DeliveryReceipt {
@@ -1056,7 +1600,7 @@ impl FederationEngine {
         push_deferred_receipt: bool,
     ) -> FedResult<(Option<Uuid>, bool)> {
         let Some(target_row) = sqlx::query(
-            "SELECT kind, next_child_seq, mailbox_cursor, description
+            "SELECT kind, next_child_seq, mailbox_cursor, description, last_harness, capabilities
              FROM fed_correspondents
              WHERE site_id = $1 AND address = $2",
         )
@@ -1070,6 +1614,8 @@ impl FederationEngine {
         let target_kind = CorrespondentKind::from_str(target_row.get::<&str, _>(0))?;
         let next_child_seq: i64 = target_row.get(1);
         let conv_cursor: i64 = target_row.get(2);
+        let conv_last_harness: Option<String> = target_row.get(4);
+        let conv_capabilities = parse_json(target_row.get::<&str, _>(5))?;
 
         // Expire any waiting requests whose expiry timestamp has passed.
         sqlx::query(
@@ -1130,7 +1676,17 @@ impl FederationEngine {
         .fetch_optional(&mut *tx)
         .await?
         else {
-            return Ok((None, false));
+            let woke = self
+                .try_admit_result_wake_tx(
+                    &mut *tx,
+                    target_address,
+                    target_kind,
+                    conv_cursor,
+                    conv_last_harness.as_deref(),
+                    &conv_capabilities,
+                )
+                .await?;
+            return Ok((woke, false));
         };
 
         let req_id_str: String = req_row.get(0);
@@ -1429,6 +1985,216 @@ impl FederationEngine {
         Ok((Some(turn_id), pushed_receipt))
     }
 
+    async fn try_admit_result_wake_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        target_address: &str,
+        target_kind: CorrespondentKind,
+        conv_cursor: i64,
+        last_harness: Option<&str>,
+        conv_capabilities: &Value,
+    ) -> FedResult<Option<Uuid>> {
+        if !self.config.auto_wake_on_result || target_kind != CorrespondentKind::Conversation {
+            return Ok(None);
+        }
+        let has_unread_result: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS (
+                SELECT 1 FROM fed_mailbox_deliveries
+                WHERE site_id = $1
+                  AND local_recipient = $2
+                  AND seq > $3
+                  AND delivery_role = 'to'
+                  AND kind = 'result'
+            )",
+        )
+        .bind(self.site_id())
+        .bind(target_address)
+        .bind(conv_cursor)
+        .fetch_one(&mut *tx)
+        .await?
+            != 0;
+        if !has_unread_result {
+            return Ok(None);
+        }
+
+        let corr_rows = sqlx::query(
+            "SELECT md.seq, md.receipt_id, md.origin_site, md.message_id, md.from_address,
+                    md.delivery_role, md.kind, md.in_reply_to, e.envelope_json, md.received_at
+             FROM fed_mailbox_deliveries md
+             JOIN fed_envelopes e
+               ON e.site_id = md.site_id
+              AND e.origin_site = md.origin_site
+              AND e.message_id = md.message_id
+             WHERE md.site_id = $1
+               AND md.local_recipient = $2
+               AND md.seq > $3
+             ORDER BY md.seq ASC",
+        )
+        .bind(self.site_id())
+        .bind(target_address)
+        .bind(conv_cursor)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if corr_rows.is_empty() {
+            return Ok(None);
+        }
+
+        let mut included_seqs = Vec::with_capacity(corr_rows.len());
+        let mut correspondence = Vec::with_capacity(corr_rows.len());
+        let mut attachments: Vec<Value> = Vec::new();
+        let mut summary_lines: Vec<String> = Vec::new();
+        let mut cursor_after = conv_cursor;
+        let mut last_result_origin = self.site_id().to_owned();
+        let mut last_result_msg_id = String::new();
+        let mut last_result_from = target_address.to_owned();
+
+        for row in corr_rows {
+            let seq: i64 = row.get(0);
+            let receipt_id = parse_uuid(row.get::<&str, _>(1))?;
+            let c_origin: String = row.get(2);
+            let c_msg_id: String = row.get(3);
+            let c_from: String = row.get(4);
+            let c_role: String = row.get(5);
+            let c_kind: String = row.get(6);
+            let c_in_reply_to: Option<String> = row.get(7);
+            let c_env = parse_json(row.get::<&str, _>(8))?;
+            let c_received = ms_to_dt(row.get(9));
+
+            included_seqs.push(seq);
+            if seq > cursor_after {
+                cursor_after = seq;
+            }
+            if c_kind == "result" && c_role == "to" {
+                last_result_origin = c_origin.clone();
+                last_result_msg_id = c_msg_id.clone();
+                last_result_from = c_from.clone();
+            }
+
+            let payload_val = c_env.get("payload").cloned().unwrap_or(Value::Null);
+            let atts_val = c_env
+                .get("attachments")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            if let Some(arr) = atts_val.as_array() {
+                attachments.extend(arr.iter().cloned());
+            }
+            let text_preview = payload_val
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let outcome_tag = payload_val
+                .get("outcome")
+                .and_then(Value::as_str)
+                .map(|o| format!(" ({o})"))
+                .unwrap_or_default();
+            summary_lines.push(format!("[{c_kind}] from {c_from}{outcome_tag}: {text_preview}"));
+
+            correspondence.push(json!({
+                "seq": seq,
+                "receipt_id": receipt_id,
+                "origin_site": c_origin,
+                "message_id": c_msg_id,
+                "from": c_from,
+                "delivery_role": c_role,
+                "kind": c_kind,
+                "in_reply_to": c_in_reply_to,
+                "payload": payload_val,
+                "attachments": atts_val,
+                "received_at": c_received,
+            }));
+        }
+
+        let harness_hint = if last_harness.is_none() {
+            conv_capabilities
+                .get("harness")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let wake_prompt = "New result mail arrived for this conversation (see correspondence above). Review the result(s), continue your task, and respond or follow up as needed.";
+
+        let turn_id = Uuid::new_v4();
+        let turn_id_str = turn_id.to_string();
+        if last_result_msg_id.is_empty() {
+            last_result_msg_id = format!("wake-{turn_id}");
+        }
+        let mut payload_obj = json!({
+            "text": wake_prompt,
+        });
+        if let Some(h) = harness_hint {
+            payload_obj["harness"] = json!(h);
+        }
+        let input_snapshot = json!({
+            "request_id": Value::Null,
+            "trigger": "result_wake",
+            "origin_site": last_result_origin,
+            "origin_message_id": last_result_msg_id,
+            "from": last_result_from,
+            "target_address": target_address,
+            "conversation_address": target_address,
+            "payload": payload_obj,
+            "attachments": attachments,
+            "correspondence": correspondence,
+            "included_delivery_seqs": included_seqs,
+            "mailbox_cursor_after": cursor_after,
+            "turn_kind": "normal",
+        });
+
+        let input_snapshot_str = to_json(&input_snapshot)?;
+        let included_seqs_str = to_json(&included_seqs)?;
+        let attachments_str = to_json(&attachments)?;
+
+        // NOTE: `request_id = NULL` ensures `commit_terminal_outcome_tx` commits canonical history
+        // and SSE events WITHOUT emitting a spurious `Result` envelope back to the remote sender.
+        sqlx::query(
+            "INSERT INTO fed_turns
+                (id, site_id, conversation_address, request_id, origin_site, origin_message_id,
+                 input_snapshot, included_delivery_seqs, mailbox_cursor_after, turn_kind, status)
+             VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, 'normal', 'queued')",
+        )
+        .bind(&turn_id_str)
+        .bind(self.site_id())
+        .bind(target_address)
+        .bind(&last_result_origin)
+        .bind(&last_result_msg_id)
+        .bind(&input_snapshot_str)
+        .bind(&included_seqs_str)
+        .bind(cursor_after)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE fed_correspondents
+             SET mailbox_cursor = MAX(mailbox_cursor, $3),
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(target_address)
+        .bind(cursor_after)
+        .execute(&mut *tx)
+        .await?;
+
+        let corr_hist_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO fed_canonical_history
+                (id, site_id, conversation_address, turn_id, role, content, artifacts)
+             VALUES ($1, $2, $3, $4, 'correspondence', $5, $6)",
+        )
+        .bind(&corr_hist_id)
+        .bind(self.site_id())
+        .bind(target_address)
+        .bind(&turn_id_str)
+        .bind(summary_lines.join("\n"))
+        .bind(&attachments_str)
+        .execute(&mut *tx)
+        .await?;
+
+        Ok(Some(turn_id))
+    }
+
     /// Receive a signed deferred admission receipt from a destination peer (`POST /fed/v1/peer/receipt`).
     pub async fn receive_peer_receipt(
         &self,
@@ -1491,6 +2257,7 @@ impl FederationEngine {
         body: EditPendingRequestBody,
     ) -> FedResult<EditPendingResponse> {
         let verified_atts = verify_attachments(&body.attachments, None)?;
+        self.store_blobs_verified(&verified_atts).await?;
         let mut tx = self.db.begin_write().await?;
         let resp = self
             .edit_pending_request_tx(
@@ -1565,9 +2332,9 @@ impl FederationEngine {
             }
         }
 
-        store_attachments_tx(&mut *tx, self.site_id(), verified_atts).await?;
         let manifests: Vec<AttachmentManifest> =
             verified_atts.iter().map(|a| a.manifest.clone()).collect();
+        store_attachments_tx(&mut *tx, self.site_id(), &manifests).await?;
         let payload_json_str = to_json(new_payload)?;
         let atts_json_str = to_json(&manifests)?;
         let new_content_hash = canonical_hash(&json!({
