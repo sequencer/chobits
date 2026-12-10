@@ -1,0 +1,53 @@
+import { createHighlighterCore } from 'shiki/core';
+import { createJavaScriptRegexEngine } from 'shiki/engine/javascript';
+import { bundledLanguages, bundledLanguagesInfo } from 'shiki/langs';
+import light from '@shikijs/themes/github-light-default';
+import dark from '@shikijs/themes/github-dark';
+
+const aliases: Record<string, string> = {
+  patch: 'diff',
+  golang: 'go',
+  sv: 'system-verilog',
+  systemverilog: 'system-verilog',
+  v: 'verilog',
+  sby: 'ini',
+  cu: 'cuda-cpp',
+};
+
+const highlighter = createHighlighterCore({
+  themes: [light, dark],
+  langs: [],
+  engine: createJavaScriptRegexEngine(),
+});
+
+function languageName(language: string) {
+  const normalized = language.toLowerCase();
+  const name = (Object.hasOwn(aliases, normalized) ? aliases[normalized] : undefined) ?? normalized;
+  return Object.hasOwn(bundledLanguages, name)
+    ? (name as keyof typeof bundledLanguages)
+    : undefined;
+}
+
+/**
+ * Loads the Shiki highlighter with the grammar for `language` and returns its canonical language ID.
+ */
+export async function loadGrammar(language: string) {
+  const name = languageName(language);
+  if (!name) return undefined;
+  const id =
+    bundledLanguagesInfo.find((info) => info.id === name || info.aliases?.includes(name))?.id ??
+    name;
+  const engine = await highlighter;
+  await engine.loadLanguage((await bundledLanguages[name]()).default);
+  return { engine, id };
+}
+
+/** All Shiki bundled grammars, by ID and display name. */
+export function grammars(): { id: string; name: string }[] {
+  return bundledLanguagesInfo.map(({ id, name }) => ({ id, name }));
+}
+
+/** Shiki highlighter instance preloaded with light & dark GitHub themes. */
+export function loadThemes() {
+  return highlighter;
+}

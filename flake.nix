@@ -20,7 +20,6 @@
                 ./Cargo.lock
                 ./src
                 ./sql
-                ./webui
                 ./workers
               ];
             };

@@ -1,65 +1,61 @@
-import type { Gateway } from '../api/gateway';
 import { join } from './paths';
 
-type Entry = Gateway['Entry'];
+export interface Entry {
+  name: string;
+  kind: 'file' | 'folder' | 'symlink';
+  size: number;
+  hidden: boolean;
+  modified?: string | null;
+  target?: string | null;
+}
 
-/** Whether `entry` is a folder, or a symlink to one, which opens as one. */
+/** Whether `entry` can be opened as a folder in the tree. */
 export function isFolder(entry: Entry): boolean {
-  return entry.kind === 'folder' || (entry.kind === 'symlink' && entry.target_kind === 'folder');
+  return entry.kind === 'folder';
 }
 
-/** How two names are ordered, as the tree orders them: numbers by their value, case aside. */
+/** Alphabetical file/folder comparison (case-insensitive tie-break). */
 export function compareNames(a: string, b: string): number {
-  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+  return a.localeCompare(b, undefined, { sensitivity: 'base' }) || a.localeCompare(b);
 }
 
-/** `entries` as the tree shows them: folders first, then by name. */
+/** Folders first, then files, sorted by name; dot/ignored entries filtered when `!hidden`. */
 export function sortEntries(entries: readonly Entry[], hidden: boolean): Entry[] {
   return entries
     .filter((entry) => hidden || !entry.hidden)
+    .slice()
     .sort((a, b) => {
       if (isFolder(a) !== isFolder(b)) return isFolder(a) ? -1 : 1;
       return compareNames(a.name, b.name);
     });
 }
 
-/**
- * A folder's entries as the tree has them, with the git repository it is in if any: listed, failed,
- * or on their way.
- */
 export type Listed =
-  { entries: readonly Entry[]; repo?: string | null | undefined } | { error: unknown } | undefined;
+  | { entries: readonly Entry[]; repo?: string | null | undefined }
+  | { error: unknown }
+  | undefined;
 
-/** Each folder's entries, as the tree has them. */
 export interface Listings {
   get(folder: string): Listed;
 }
 
-/** A row of the tree, as shown. */
 export type Row =
   | {
       kind: 'entry';
       path: string;
-      /** The folder it is in. */
       parent: string;
       entry: Entry;
       depth: number;
       folder: boolean;
       open: boolean;
-      /** Where it stands among the entries of its folder, from 1, and how many there are. */
       position: number;
       siblings: number;
     }
-  /** A folder's entries on their way, or why they did not come. */
   | { kind: 'loading'; parent: string; depth: number }
   | { kind: 'error'; parent: string; depth: number; error: unknown }
-  /** Where a new file or folder's name is typed. */
   | { kind: 'create'; parent: string; depth: number; folder: boolean };
 
-/**
- * The tree's rows: the entries of `root`, and of each folder in `open` that shows, depth first,
- * with a row to name a new entry in the folder `creating` asks for, at its top.
- */
+/** Flattened tree rows for expanded folders. */
 export function treeRows({
   root,
   listings,
@@ -75,8 +71,9 @@ export function treeRows({
 }): Row[] {
   const rows: Row[] = [];
   const add = (folder: string, depth: number) => {
-    if (creating?.parent === folder)
+    if (creating?.parent === folder) {
       rows.push({ kind: 'create', parent: folder, depth, folder: creating.folder });
+    }
     const listed = listings.get(folder);
     if (!listed) {
       rows.push({ kind: 'loading', parent: folder, depth });
@@ -108,7 +105,7 @@ export function treeRows({
   return rows;
 }
 
-/** The folders whose entries the tree shows: `root`, and each open one inside what shows. */
+/** All currently expanded folder paths reachable from `root`. */
 export function shownFolders(
   root: string,
   listings: Listings,
@@ -116,24 +113,26 @@ export function shownFolders(
 ): string[] {
   const folders = [root];
   for (let index = 0; index < folders.length; index++) {
-    const listed = listings.get(folders[index]!);
+    const folder = folders[index];
+    if (!folder) continue;
+    const listed = listings.get(folder);
     if (!listed || 'error' in listed) continue;
     for (const entry of listed.entries) {
-      const path = join(folders[index]!, entry.name);
+      const path = join(folder, entry.name);
       if (isFolder(entry) && open.has(path)) folders.push(path);
     }
   }
   return folders;
 }
 
-type EntryRow = Extract<Row, { kind: 'entry' }>;
+export type EntryRow = Extract<Row, { kind: 'entry' }>;
 
-/** The entry rows of `rows`. */
+/** Entry rows within `rows`. */
 export function entryRows(rows: readonly Row[]): EntryRow[] {
   return rows.filter((row): row is EntryRow => row.kind === 'entry');
 }
 
-/** The paths of the entry rows from `from` to `to`, either way, in the order shown. */
+/** Range of entry paths between `from` and `to` (inclusive) in display order. */
 export function rangeOf(rows: readonly Row[], from: string, to: string): string[] {
   const paths = entryRows(rows).map((row) => row.path);
   const start = paths.indexOf(from);
@@ -142,13 +141,10 @@ export function rangeOf(rows: readonly Row[], from: string, to: string): string[
   return paths.slice(Math.min(start, end), Math.max(start, end) + 1);
 }
 
-/**
- * The next entry row after `from` whose name starts with `prefix`, wrapping around, as typing a
- * name finds it; the one at `from` itself counts when `prefix` is longer than a letter, so typing
- * on in a name stays on it.
- */
+/** Finds the next row matching a typed prefix starting from `from`. */
 export function findByName(rows: readonly Row[], from: string | undefined, prefix: string) {
   const entries = entryRows(rows);
+  if (!entries.length) return undefined;
   const start = Math.max(
     0,
     entries.findIndex((row) => row.path === from),
@@ -156,8 +152,8 @@ export function findByName(rows: readonly Row[], from: string | undefined, prefi
   const wanted = prefix.toLocaleLowerCase();
   const offset = prefix.length > 1 ? 0 : 1;
   for (let step = 0; step < entries.length; step++) {
-    const row = entries[(start + offset + step) % entries.length]!;
-    if (row.entry.name.toLocaleLowerCase().startsWith(wanted)) return row.path;
+    const row = entries[(start + offset + step) % entries.length];
+    if (row && row.entry.name.toLocaleLowerCase().startsWith(wanted)) return row.path;
   }
   return undefined;
 }

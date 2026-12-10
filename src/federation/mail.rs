@@ -739,12 +739,24 @@ impl FederationEngine {
         }
 
         // 2. Build & sign versioned V2 JSON envelope.
+        let sponsored_by = if req.kind == MessageKind::JobRequest {
+            if let Some(target) = req.to.first() {
+                self.resolve_outbound_sponsor_tx(&mut *tx, &actor.address, target)
+                    .await?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let message_id = Uuid::new_v4().to_string();
         let envelope = Envelope {
             version: ENVELOPE_VERSION,
             origin_site: self.site_id().to_owned(),
             message_id: message_id.clone(),
             from: actor.address.clone(),
+            sponsored_by,
+            invoked_by: None,
             to: req.to.clone(),
             cc: req.cc.clone(),
             in_reply_to: req.in_reply_to.clone(),
@@ -1314,6 +1326,27 @@ impl FederationEngine {
                     "Cannot submit job_request directly to human mailbox {recip_canonical}"
                 )));
             }
+            let access_decision = self
+                .evaluate_agent_access_tx(
+                    &mut *tx,
+                    local_recipient,
+                    &env.from,
+                    env.invoked_by.as_ref(),
+                    env.sponsored_by.as_ref(),
+                )
+                .await?;
+            let (effective_hold, hold_reason) = match access_decision {
+                crate::federation::peering::AgentAccessDecision::Reject { reason } => {
+                    return Err(FedError::Forbidden(reason));
+                }
+                crate::federation::peering::AgentAccessDecision::Hold { reason, .. } => {
+                    (true, reason)
+                }
+                crate::federation::peering::AgentAccessDecision::Allow { .. } => (
+                    hold_inbound,
+                    "Inbound hold enabled on target resource".to_owned(),
+                ),
+            };
             let request_id = Uuid::new_v4();
             let req_id_str = request_id.to_string();
             let payload_json_str = to_json(&env.payload)?;
@@ -1325,7 +1358,7 @@ impl FederationEngine {
             } else {
                 None
             };
-            let req_status = if hold_inbound { "held" } else { "waiting" };
+            let req_status = if effective_hold { "held" } else { "waiting" };
 
             sqlx::query(
                 "INSERT INTO fed_pending_requests
@@ -1371,7 +1404,7 @@ impl FederationEngine {
             .await?;
 
             let mut hold_id_out = None;
-            if hold_inbound {
+            if effective_hold {
                 let hold_id = Uuid::new_v4();
                 let hold_id_str = hold_id.to_string();
                 sqlx::query(
@@ -1388,7 +1421,7 @@ impl FederationEngine {
                 .bind(&signed.content_hash)
                 .bind(&recip_hash)
                 .bind(&eff_att_hash)
-                .bind("Inbound hold enabled on target resource")
+                .bind(&hold_reason)
                 .execute(&mut *tx)
                 .await?;
                 hold_id_out = Some(hold_id);

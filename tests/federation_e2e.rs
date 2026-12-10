@@ -755,6 +755,8 @@ async fn milestone_2_two_sites_lost_ack_out_of_order_and_gate_holds() {
             origin_site: "site-a".into(),
             message_id: "forged-1".into(),
             from: planner_addr.clone(),
+            sponsored_by: None,
+            invoked_by: None,
             to: vec![review_b.clone()],
             cc: vec![],
             in_reply_to: None,

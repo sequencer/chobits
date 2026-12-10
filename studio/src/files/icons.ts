@@ -1,9 +1,9 @@
 import manifest from './file-icons.json';
 
 /**
- * File and folder icons from Material Icon Theme, as VS Code shows them: by a file's name, then its
- * longest extension, `.test.ts` before `.ts`; by a folder's name, open or closed. Each icon is its
- * own file, fetched the first time it shows.
+ * File and folder icons from Material Icon Theme, matching VS Code: by exact filename first,
+ * then longest compound extension (e.g. `.test.ts` before `.ts`), and for folders by name and
+ * open/closed state.
  */
 const urls = new Map(
   Object.entries(
@@ -15,11 +15,13 @@ const urls = new Map(
   ).map(([path, url]) => [path.slice(path.lastIndexOf('/') + 1, -'.svg'.length), url]),
 );
 
-/** `grouped`, each icon with its names, as each name with its icon. */
 function byName(grouped: Record<string, string[]>) {
   const names = new Map<string, string>();
-  for (const [icon, list] of Object.entries(grouped))
-    for (const name of list) names.set(name, icon);
+  for (const [icon, list] of Object.entries(grouped)) {
+    for (const name of list) {
+      names.set(name, icon);
+    }
+  }
   return names;
 }
 
@@ -29,7 +31,7 @@ const folderNames = byName(manifest.folders);
 const opened = new Map(Object.entries(manifest.opened as Record<string, string>));
 const light = new Set(manifest.light);
 
-/** The icon for the file `name`. */
+/** Material Icon Theme icon name for file `name`. */
 export function fileIconName(name: string): string {
   const lower = name.toLowerCase();
   const named = fileNames.get(lower);
@@ -41,7 +43,7 @@ export function fileIconName(name: string): string {
   return manifest.file;
 }
 
-/** The icon for the folder `name`, open or closed; the root shown has its own. */
+/** Material Icon Theme icon name for folder `name`. */
 export function folderIconName(name: string, open: boolean, root = false): string {
   if (root) return open ? `${manifest.root}-open` : manifest.root;
   const lower = name.toLowerCase();
@@ -50,7 +52,7 @@ export function folderIconName(name: string, open: boolean, root = false): strin
   return open ? (opened.get(lower) ?? `${icon}-open`) : icon;
 }
 
-/** Where the icon `icon` is, in its light form on a light page where it has one. */
+/** Asset URL for Material icon `icon`, preferring `_light` variants on light theme when present. */
 export function iconUrl(icon: string, dark: boolean): string {
   const shown = !dark && light.has(icon) ? `${icon}_light` : icon;
   return urls.get(shown) ?? urls.get(icon) ?? urls.get(manifest.file) ?? '';

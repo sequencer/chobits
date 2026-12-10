@@ -2,9 +2,11 @@
 //! resolved into the settings for the selected service.
 mod bao;
 mod site;
+pub mod toml_lite;
 
 pub use bao::{GateSettings, McpSettings};
 pub use site::SiteSettings;
+pub use toml_lite::{json_to_toml, parse_toml_to_json};
 
 use anyhow::{Context, Result};
 
@@ -14,7 +16,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 mod schema;
-pub use schema::{AutoPublishSpec, ManagedWorkerSpec, Settings};
+pub use schema::{AutoPublishSpec, DeploymentMode, ManagedWorkerSpec, Settings};
 
 use std::path::PathBuf;
 
@@ -43,24 +45,28 @@ impl TextSetting for Option<String> {
     }
 }
 
-pub fn default_config_path_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+fn default_config_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     if let Some(dir) = env("XDG_CONFIG_HOME")
         .and_then(|v| v.into_string().ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     {
-        return Some(PathBuf::from(dir).join("misakas").join("config.json"));
+        return Some(PathBuf::from(dir).join("misakas"));
     }
     let home = env("HOME")
         .and_then(|v| v.into_string().ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("misakas")
-            .join("config.json"),
-    )
+    Some(PathBuf::from(home).join(".config").join("misakas"))
+}
+
+pub fn default_config_path_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let dir = default_config_dir_with(env)?;
+    let toml_path = dir.join("config.toml");
+    if toml_path.is_file() {
+        return Some(toml_path);
+    }
+    Some(dir.join("config.json"))
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -91,6 +97,34 @@ pub fn default_state_dir() -> Option<PathBuf> {
     default_state_dir_with(|key| std::env::var_os(key))
 }
 
+pub fn parse_settings_str(raw: &str, path: Option<&Path>) -> Result<Settings> {
+    let is_toml_ext = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    if is_toml_ext {
+        let val = parse_toml_to_json(raw)?;
+        return Ok(serde_json::from_value(val)?);
+    }
+    match serde_json::from_str::<Settings>(raw) {
+        Ok(settings) => Ok(settings),
+        Err(json_err) => {
+            let trimmed = raw.trim_start();
+            let looks_like_toml = !trimmed.starts_with('{')
+                && raw.lines().any(|line| {
+                    let l = line.trim();
+                    !l.is_empty() && !l.starts_with('#') && (l.starts_with('[') || l.contains('='))
+                });
+            if looks_like_toml {
+                let val = parse_toml_to_json(raw)?;
+                Ok(serde_json::from_value(val)?)
+            } else {
+                Err(json_err.into())
+            }
+        }
+    }
+}
+
 impl Settings {
     pub fn load() -> Result<Self> {
         Self::load_from_path(None)
@@ -117,9 +151,9 @@ impl Settings {
 
         let mut settings: Settings = match explicit_config.or(env_config.as_deref()).or(default_config.as_deref()) {
             Some(path) => {
-                let input = std::fs::File::open(path)
-                    .with_context(|| format!("Opening configuration file {}", path.display()))?;
-                serde_json::from_reader(input)
+                let raw = std::fs::read_to_string(path)
+                    .with_context(|| format!("Reading configuration file {}", path.display()))?;
+                parse_settings_str(&raw, Some(path))
                     .with_context(|| format!("Parsing configuration file {}", path.display()))?
             }
             None => Settings::default(),
@@ -502,5 +536,41 @@ mod tests {
         })
         .unwrap();
         assert!(bad_settings.site().is_err());
+    }
+
+    #[test]
+    fn xdg_toml_discovery_and_federation_spiffe_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdg_cfg_dir = dir.path().join("xdg-cfg").join("misakas");
+        std::fs::create_dir_all(&xdg_cfg_dir).unwrap();
+        std::fs::write(
+            xdg_cfg_dir.join("config.toml"),
+            r#"
+[site]
+id = "fed-node-1"
+mode = "federation"
+admins = ["alice@fed-node-1"]
+
+[[site.agents]]
+name = "reviewer"
+allow = ["alice@fed-node-1"]
+unmatched = "hold"
+"#,
+        )
+        .unwrap();
+
+        let loaded = Settings::load_with_override(None, |key| match key {
+            "XDG_CONFIG_HOME" => Some(dir.path().join("xdg-cfg").into_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        let site = loaded.site().unwrap();
+        assert_eq!(site.site_id, "fed-node-1");
+        assert!(site.site_id_explicit);
+        assert_eq!(site.mode, DeploymentMode::Federation);
+        assert_eq!(site.admins, vec!["alice@fed-node-1"]);
+        assert_eq!(site.agents.len(), 1);
+        assert_eq!(site.agents[0].address, "reviewer@fed-node-1");
+        assert!(site.validate_spiffe_mode(&crate::spiffe::SpiffeTransport::default()).is_err());
     }
 }

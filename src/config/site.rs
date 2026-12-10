@@ -1,6 +1,9 @@
-use super::{AutoPublishSpec, ManagedWorkerSpec, Settings, TextSetting, detect_site_features};
+use super::{
+    AutoPublishSpec, DeploymentMode, ManagedWorkerSpec, Settings, TextSetting, detect_site_features,
+};
 use crate::federation::blobs::BlobStorageConfig;
 use crate::federation::types::SiteFeatures;
+use crate::spiffe::SpiffeTransport;
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,9 +24,14 @@ pub struct SiteSettings {
     pub default_meka_url: Option<String>,
     pub worker_token: Option<String>,
     pub site_id: String,
+    pub site_id_explicit: bool,
+    pub mode: DeploymentMode,
+    pub admins: Vec<String>,
     pub description: String,
     pub features: SiteFeatures,
     pub publish: Vec<AutoPublishSpec>,
+    pub agents: Vec<AutoPublishSpec>,
+    pub auto_accept_peers: Vec<String>,
     pub auto_wake_on_result: bool,
     pub endpoint: Option<String>,
     pub(crate) database_url: String,
@@ -34,7 +42,58 @@ pub struct SiteSettings {
     pub(crate) directory_path: Option<String>,
 }
 
+impl SiteSettings {
+    /// Enforce that `DeploymentMode::Federation` has an initialized SPIFFE X.509-SVID transport.
+    pub fn validate_spiffe_mode(&self, transport: &SpiffeTransport) -> Result<()> {
+        if self.mode == DeploymentMode::Federation && transport.svid.is_none() {
+            anyhow::bail!(
+                "site.mode = 'federation' requires SPIFFE X.509-SVID configuration (spiffe.socket or spiffe.tls)"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn resolve_agent_spec(mut spec: AutoPublishSpec, site_id: &str) -> Result<AutoPublishSpec> {
+    let trimmed_addr = spec.address.trim();
+    if trimmed_addr.is_empty() {
+        let name = spec
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Agent/publish entry requires either 'name' or 'address'")
+            })?;
+        spec.address = format!("{name}@{site_id}");
+    } else if !trimmed_addr.contains('@') {
+        spec.address = format!("{trimmed_addr}@{site_id}");
+    } else {
+        spec.address = trimmed_addr.to_owned();
+    }
+    if let Some(ref unmatched) = spec.unmatched {
+        let norm = unmatched.trim().to_ascii_lowercase();
+        anyhow::ensure!(
+            matches!(norm.as_str(), "allow" | "hold" | "reject"),
+            "Unsupported agent unmatched action '{unmatched}' (expected 'allow', 'hold', or 'reject')"
+        );
+        spec.unmatched = Some(norm);
+    }
+    Ok(spec)
+}
+
 impl Settings {
+    /// Enforce that `DeploymentMode::Federation` has an initialized SPIFFE X.509-SVID transport.
+    pub fn validate_spiffe_mode(&self, transport: &SpiffeTransport) -> Result<()> {
+        if self.site.mode.unwrap_or_default() == DeploymentMode::Federation
+            && transport.svid.is_none()
+        {
+            anyhow::bail!(
+                "site.mode = 'federation' requires SPIFFE X.509-SVID configuration (spiffe.socket or spiffe.tls)"
+            );
+        }
+        Ok(())
+    }
     pub fn site(&self) -> Result<SiteSettings> {
         let listen_addr = self
             .site
@@ -117,6 +176,33 @@ impl Settings {
             .filter(|e| e.enabled.unwrap_or(true))
             .map(|e| e.harness.clone().unwrap_or_else(|| e.name.clone()))
             .collect();
+        let site_id_explicit = self.site.id.trimmed().is_some();
+        let site_id = self.site.id.trimmed().unwrap_or("local").to_owned();
+        let mode = self.site.mode.unwrap_or_default();
+        let admins = self.site.admins.clone().unwrap_or_default();
+        let auto_accept_peers = self.spiffe.auto_accept_peers.clone().unwrap_or_default();
+
+        let publish: Vec<AutoPublishSpec> = self
+            .site
+            .publish
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|spec| resolve_agent_spec(spec, &site_id))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut agents = publish.clone();
+        for extra in self
+            .site
+            .agents
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.agents.clone().unwrap_or_default())
+        {
+            agents.push(resolve_agent_spec(extra, &site_id)?);
+        }
+
         let detected_features = detect_site_features(configured_harnesses);
         let features = match &self.site.features {
             Some(overrides) => detected_features.merge_overrides(overrides),
@@ -141,10 +227,15 @@ impl Settings {
             default_codex_bin: self.worker.codex.binary.trimmed_string(),
             default_meka_url: self.worker.meka.url.trimmed_string(),
             worker_token: self.worker.token.clone(),
-            site_id: self.site.id.trimmed().unwrap_or("local").to_owned(),
+            site_id,
+            site_id_explicit,
+            mode,
+            admins,
             description: self.site.description.trimmed_string().unwrap_or_default(),
             features,
-            publish: self.site.publish.clone().unwrap_or_default(),
+            publish,
+            agents,
+            auto_accept_peers,
             auto_wake_on_result: self.site.auto_wake_on_result.unwrap_or(true),
             endpoint: self.site.http.public_url.clone(),
             database_url,

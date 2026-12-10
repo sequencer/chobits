@@ -110,6 +110,10 @@ impl FedDb {
             .execute(&self.pool)
             .await
             .context("Applying sql/002_federation_harness.sql")?;
+        sqlx::raw_sql(include_str!("../../sql/003_studio_backend.sql"))
+            .execute(&self.pool)
+            .await
+            .context("Applying sql/003_studio_backend.sql")?;
         Ok(())
     }
 }

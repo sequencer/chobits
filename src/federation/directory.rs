@@ -54,6 +54,12 @@ impl FederationEngine {
     pub fn local_site_entry(&self) -> SiteDirectoryEntry {
         SiteDirectoryEntry {
             site_id: self.site_id().to_owned(),
+            site_uuid: Some(self.identity.site_uuid()),
+            trust_domain: self
+                .config
+                .spiffe_svid
+                .as_ref()
+                .map(|s| s.current_spiffe_id().trust_domain().to_owned()),
             endpoint: self.config.endpoint.clone(),
             public_key_b64: self.identity.public_key_b64(),
             description: self.config.description.clone(),
@@ -452,6 +458,8 @@ impl FederationEngine {
 
             results.push(SiteDirectoryEntry {
                 site_id: remote_site_id,
+                site_uuid: None,
+                trust_domain: None,
                 endpoint,
                 public_key_b64,
                 description,

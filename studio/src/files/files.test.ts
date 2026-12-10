@@ -1,0 +1,148 @@
+import { describe, expect, it } from 'vitest';
+import type { WorkspaceFile, WorkspaceGitRepo } from '../types/models';
+import { gitMarks, LETTERS, markWords } from './git';
+import { fileIconName, folderIconName, iconUrl } from './icons';
+import { basename, crumbs, formatSize, join, language, movedTo, parent, parseFileLink, relative, within } from './paths';
+import { compareNames, findByName, rangeOf, sortEntries, treeRows } from './tree-model';
+import { buildWorkspaceListings, deriveWorkspaceGitStatus, estimateLineCounts } from './workspaceGit';
+
+describe('Material Icon Theme resolver', () => {
+  it('resolves file and folder icons to bundled SVG URLs', () => {
+    const svIcon = fileIconName('cache_ctrl.sv');
+    const rsIcon = fileIconName('db.rs');
+    const diffIcon = fileIconName('fix_axi_backpressure.diff');
+    const mdIcon = fileIconName('README.md');
+    const dirClosed = folderIconName('src', false);
+    const dirOpen = folderIconName('src', true);
+
+    expect(svIcon).not.toBe('');
+    expect(rsIcon).toBe('rust');
+    expect(diffIcon).toBe('diff');
+    expect(mdIcon).toBe('readme');
+    expect(dirOpen).not.toBe(dirClosed);
+
+    expect(iconUrl(svIcon, false)).toBeTruthy();
+    expect(iconUrl(rsIcon, true)).toBeTruthy();
+    expect(iconUrl(diffIcon, false)).toBeTruthy();
+    expect(iconUrl(dirClosed, false)).toBeTruthy();
+    expect(iconUrl(dirOpen, true)).toBeTruthy();
+  });
+});
+
+describe('paths helpers', () => {
+  it('computes parent, join, within, relative, crumbs, and languages', () => {
+    expect(join('/workspaces/th-42', 'rtl/cache_ctrl.sv')).toBe('/workspaces/th-42/rtl/cache_ctrl.sv');
+    expect(parent('/workspaces/th-42/rtl/cache_ctrl.sv')).toBe('/workspaces/th-42/rtl');
+    expect(within('/workspaces/th-42/rtl/cache_ctrl.sv', '/workspaces/th-42')).toBe(true);
+    expect(within('/workspaces/th-42-other', '/workspaces/th-42')).toBe(false);
+    expect(relative('/workspaces/th-42/rtl/cache_ctrl.sv', '/workspaces/th-42')).toBe('rtl/cache_ctrl.sv');
+    expect(movedTo('rtl/a.sv', 'rtl', 'hdl')).toBe('hdl/a.sv');
+    expect(basename('rtl/cache_ctrl.sv')).toBe('cache_ctrl.sv');
+    expect(crumbs('/workspaces/th-42/rtl').map((c) => c.name)).toEqual(['/', 'workspaces', 'th-42', 'rtl']);
+    expect(formatSize(1536)).toBe('1.5 KiB');
+    expect(language('rtl/cache_ctrl.sv')).toBe('system-verilog');
+    expect(language('patches/a.diff')).toBe('diff');
+    expect(parseFileLink('rtl/cache_ctrl.sv#L12-L24')).toEqual({
+      path: 'rtl/cache_ctrl.sv',
+      line: 12,
+      endLine: 24,
+    });
+  });
+});
+
+describe('git marks and workspace git status', () => {
+  it('computes M/A/U/D/ignored and propagates folder holding markers', () => {
+    const files: WorkspaceFile[] = [
+      { path: 'rtl/cache_ctrl.sv', content: 'new', savedContent: 'new', updatedAt: '10:00' },
+      { path: 'patches/fix.diff', content: '+++', savedContent: '+++', updatedAt: '10:00' },
+      { path: 'scratch.txt', content: 'wip', savedContent: 'wip', updatedAt: '10:00' },
+      { path: 'sim/run.log', content: 'ok', savedContent: 'ok', updatedAt: '10:00' },
+      { path: 'README.md', content: 'same', savedContent: 'same', updatedAt: '10:00' },
+    ];
+    const repo: WorkspaceGitRepo = {
+      branch: 'feat/test',
+      commit: 'abc1234',
+      headFiles: {
+        'rtl/cache_ctrl.sv': 'old',
+        'rtl/old_fifo.sv': 'gone',
+        'README.md': 'same',
+      },
+      stagedAdded: ['patches/fix.diff'],
+      ignoredPaths: ['*.log'],
+    };
+
+    const status = deriveWorkspaceGitStatus('/workspaces/th-42', files, repo);
+    const marks = gitMarks(status);
+
+    expect(marks.get('/workspaces/th-42/rtl/cache_ctrl.sv', false)).toEqual({
+      kind: 'modified',
+      own: true,
+    });
+    expect(marks.get('/workspaces/th-42/patches/fix.diff', false)).toEqual({
+      kind: 'added',
+      own: true,
+    });
+    expect(marks.get('/workspaces/th-42/scratch.txt', false)).toEqual({
+      kind: 'untracked',
+      own: true,
+    });
+    expect(marks.get('/workspaces/th-42/sim/run.log', false)).toEqual({
+      kind: 'ignored',
+      own: true,
+    });
+    expect(marks.get('/workspaces/th-42/README.md', false)).toBeUndefined();
+
+    // Parent folder holds modified child (own: false, higher rank than deleted sibling in rtl -> modified)
+    const rtlMark = marks.get('/workspaces/th-42/rtl', true);
+    expect(rtlMark).toEqual({ kind: 'modified', own: false });
+    expect(LETTERS.modified).toBe('M');
+    expect(LETTERS.added).toBe('A');
+    expect(LETTERS.deleted).toBe('D');
+    expect(LETTERS.untracked).toBe('U');
+    expect(markWords({ kind: 'modified', own: false }, true, 'zh-CN')).toBe('包含变更');
+
+    expect(estimateLineCounts('a\nb\nc', 'a\nx\ny\nc')).toEqual({ added: 2, removed: 1 });
+  });
+});
+
+describe('tree-model & workspace listings', () => {
+  it('builds folder-first sorted treeRows, supports rangeOf & findByName', () => {
+    const files: WorkspaceFile[] = [
+      { path: 'README.md', content: '# Hi', savedContent: '# Hi', updatedAt: '10:00' },
+      { path: 'rtl/cache.sv', content: 'module c; endmodule', savedContent: '', updatedAt: '10:00' },
+      { path: '.gitignore', content: '*.log', savedContent: '*.log', updatedAt: '10:00' },
+    ];
+    const listings = buildWorkspaceListings('/workspaces/th-42', files, ['empty_dir']);
+    const open = new Set<string>(['/workspaces/th-42/rtl']);
+    const rows = treeRows({
+      root: '/workspaces/th-42',
+      listings,
+      open,
+      hidden: false,
+    });
+
+    expect(
+      rows.map((r) => (r.kind === 'entry' ? `${r.depth}:${r.folder ? 'dir' : 'file'}:${r.entry.name}` : r.kind)),
+    ).toEqual([
+      '0:dir:empty_dir',
+      '0:dir:rtl',
+      '1:file:cache.sv',
+      '0:file:README.md',
+    ]);
+
+    expect(
+      findByName(rows, '/workspaces/th-42/empty_dir', 'r'),
+    ).toBe('/workspaces/th-42/rtl');
+
+    expect(
+      rangeOf(rows, '/workspaces/th-42/rtl/cache.sv', '/workspaces/th-42/empty_dir'),
+    ).toEqual([
+      '/workspaces/th-42/empty_dir',
+      '/workspaces/th-42/rtl',
+      '/workspaces/th-42/rtl/cache.sv',
+    ]);
+
+    expect(compareNames('alpha', 'Beta')).toBeLessThan(0);
+    expect(sortEntries([{ name: '.hidden', kind: 'file', size: 1, hidden: true }], false)).toEqual([]);
+  });
+});

@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
-use misakas::cli::{CliCommand, help_text, parse_args, run_configure, runtime_wrapper_dirs};
+use misakas::cli::{
+    CliCommand, help_text, parse_args, run_configure, run_peer_command, run_share_command,
+    runtime_wrapper_dirs,
+};
 use misakas::config::Settings;
 use misakas::spiffe::SpiffeTransport;
 use misakas::supervisor::WorkerSupervisor;
@@ -70,6 +73,19 @@ async fn main() -> Result<()> {
             run_configure(args, &mut reader, &mut writer)?;
             return Ok(());
         }
+        CliCommand::Tui(args) => {
+            let server = args.server.as_deref().unwrap_or("http://127.0.0.1:8787");
+            misakas::tui::run_tui(server, args.actor.as_deref()).await?;
+            return Ok(());
+        }
+        CliCommand::Peer(cmd) => {
+            run_peer_command(cmd).await?;
+            return Ok(());
+        }
+        CliCommand::Share(cmd) => {
+            run_share_command(cmd).await?;
+            return Ok(());
+        }
         CliCommand::Serve(serve_args) => {
             run_serve(serve_args).await?;
         }
@@ -96,6 +112,7 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
     let local_addr = local_listener.local_addr()?;
 
     let transport = SpiffeTransport::initialize(&config).await?;
+    site.validate_spiffe_mode(&transport)?;
     let peer_addr = match (&transport.svid, site.peer_listen_addr) {
         (_, Some(addr)) => Some(addr),
         (Some(_), None) => Some(SocketAddr::new(
@@ -126,6 +143,7 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
     let supervisor =
         WorkerSupervisor::spawn(&site, &format!("http://{local_addr}"), &extra_wrapper_dirs)
             .await?;
+    engine.attach_worker_supervisor(supervisor.view());
     let sup_shutdown_tx = supervisor.shutdown_trigger();
     let (srv_shutdown_tx, srv_shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -137,14 +155,15 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
     let explicit_studio_dist = site
         .studio_dist
         .as_deref()
-        .and_then(|path| resolve_studio_dist(Some(path)));
+        .and_then(|path| resolve_studio_dist(Some(path)))
+        .or_else(|| resolve_studio_dist(Some(Path::new("studio/dist"))));
     let base_routes = if peer_listener.is_some() {
         misakas::federation::http::local_routes(engine.clone())
     } else {
         misakas::federation::http::routes(engine.clone())
     };
     let mut local_app = base_routes
-        .merge(misakas::webui::local_console_routes(
+        .merge(local_ui_support_routes(
             supervisor.view(),
             explicit_studio_dist.is_none(),
         ))
@@ -202,6 +221,38 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
 
     supervisor.shutdown().await;
     Ok(())
+}
+
+fn local_ui_support_routes(
+    workers: misakas::supervisor::WorkerSupervisorView,
+    serve_unmounted_placeholder: bool,
+) -> axum::Router {
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::{StatusCode, header::CONTENT_TYPE},
+        response::IntoResponse,
+        routing::get,
+    };
+    async fn list_local_workers(
+        State(workers): State<misakas::supervisor::WorkerSupervisorView>,
+    ) -> impl IntoResponse {
+        Json(workers.snapshot().await)
+    }
+    async fn unmounted_studio_root() -> impl IntoResponse {
+        (
+            StatusCode::OK,
+            [(CONTENT_TYPE, "text/html; charset=utf-8")],
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Misakas Studio — Misakas Console</title></head><body>Misakas Studio bundle not mounted; build studio/dist.</body></html>",
+        )
+    }
+    let mut router = Router::new()
+        .route("/fed/v1/local/workers", get(list_local_workers))
+        .with_state(workers);
+    if serve_unmounted_placeholder {
+        router = router.route("/", get(unmounted_studio_root));
+    }
+    router
 }
 
 async fn wait_watch(rx: &mut tokio::sync::watch::Receiver<bool>) {

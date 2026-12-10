@@ -91,6 +91,20 @@ impl SiteIdentity {
         STANDARD.encode(self.signing_key.as_ref().encode())
     }
 
+    /// Deterministic RFC 9562 UUIDv8 seeded from this site's ML-DSA-44 public key.
+    pub fn site_uuid(&self) -> uuid::Uuid {
+        derive_deterministic_uuid("misakas/site/v1", &self.public_key_b64(), &[])
+    }
+
+    /// Deterministic RFC 9562 UUIDv8 seeded from this site's ML-DSA-44 public key, kind, and subject.
+    pub fn actor_uuid(&self, kind: &str, subject_key: &str) -> uuid::Uuid {
+        derive_deterministic_uuid(
+            "misakas/id/v1",
+            &self.public_key_b64(),
+            &[kind, subject_key],
+        )
+    }
+
     fn sign(&self, canonical: &[u8], context: &[u8]) -> Result<String> {
         let signature = self
             .signing_key
@@ -203,6 +217,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Derive a deterministic RFC 9562 UUIDv8 from domain, site ML-DSA-44 public key, and parts.
+pub fn derive_deterministic_uuid(domain: &str, site_pubkey_b64: &str, parts: &[&str]) -> uuid::Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(site_pubkey_b64.trim().as_bytes());
+    for part in parts {
+        hasher.update(b"\0");
+        hasher.update(&(part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80; // Version 8 (deterministic SHA-256)
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 9562 variant
+    uuid::Uuid::from_bytes(bytes)
+}
+
 /// Deterministic canonical JSON bytes (recursively sorted object keys, no extra whitespace).
 pub fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let raw = serde_json::to_value(value)?;
@@ -279,6 +312,8 @@ mod tests {
                 metadata: None,
             },
             attachments: vec![],
+            sponsored_by: None,
+            invoked_by: None,
         };
         let mut signed = id.sign_envelope(env).unwrap();
         assert!(verify_signed_envelope(&signed, &id.public_key_b64()).is_ok());
@@ -347,5 +382,21 @@ mod tests {
         std::fs::write(&path, "invalid seed").unwrap();
         assert!(SiteIdentity::load_or_create("site-a", &path).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid seed");
+    }
+
+    #[test]
+    fn deterministic_uuid_v8_avoids_same_site_name_collisions() {
+        let laptop_a = SiteIdentity::generate("laptop");
+        let laptop_b = SiteIdentity::generate("laptop");
+        assert_ne!(laptop_a.site_uuid(), laptop_b.site_uuid());
+        assert_eq!(
+            laptop_a.actor_uuid("human", "local-owner"),
+            laptop_a.actor_uuid("human", "local-owner")
+        );
+        assert_ne!(
+            laptop_a.actor_uuid("human", "local-owner"),
+            laptop_b.actor_uuid("human", "local-owner")
+        );
+        assert_eq!(laptop_a.site_uuid().get_version_num(), 8);
     }
 }

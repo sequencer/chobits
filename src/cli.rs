@@ -1,7 +1,8 @@
-//! CLI subcommands for `misakas` (`serve`, `configure`, help, version).
+//! CLI subcommands for `misakas` (`serve`, `configure`, `tui`, `peer`, `share`, help, version).
 
 use crate::config::{
     ManagedWorkerSpec, Settings, default_config_path, default_state_dir, detect_site_features,
+    json_to_toml, parse_settings_str,
 };
 use crate::supervisor::find_executable;
 use anyhow::{Context, Result, bail};
@@ -38,10 +39,62 @@ pub struct ConfigureArgs {
     pub print: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TuiArgs {
+    pub server: Option<String>,
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerCommand {
+    Pair {
+        endpoint: String,
+        server: Option<String>,
+        actor: Option<String>,
+    },
+    List {
+        status: Option<String>,
+        server: Option<String>,
+        actor: Option<String>,
+    },
+    Approve {
+        id: String,
+        server: Option<String>,
+        actor: Option<String>,
+    },
+    Reject {
+        id: String,
+        server: Option<String>,
+        actor: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareCommand {
+    Grant {
+        resource: String,
+        grantee: String,
+        server: Option<String>,
+        actor: Option<String>,
+    },
+    Revoke {
+        id: String,
+        server: Option<String>,
+        actor: Option<String>,
+    },
+    List {
+        server: Option<String>,
+        actor: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Serve(ServeArgs),
     Configure(ConfigureArgs),
+    Tui(TuiArgs),
+    Peer(PeerCommand),
+    Share(ShareCommand),
     Help,
     Version,
 }
@@ -51,20 +104,26 @@ pub fn help_text() -> &'static str {
 Usage:
   misakas [serve] [OPTIONS]
   misakas configure [OPTIONS]
+  misakas tui [--server <URL>] [--actor <ADDR>]
+  misakas peer <pair|list|approve|reject> [ARGS] [OPTIONS]
+  misakas share <grant|revoke|list> [ARGS] [OPTIONS]
 
 Subcommands:
   serve                Start the Misakas server, embedded WebUI, and local workers (default)
-  configure            Interactive/scripted wizard to write Misakas config JSON
+  configure            Interactive/scripted wizard to write Misakas config JSON/TOML
+  tui                  Interactive terminal dashboard for workers, peers, holds, and shares
+  peer                 Manage SPIFFE federation peer pairing requests
+  share                Manage same-site 1-hop resource shares
 
 Serve Options:
-  --config <PATH>      Path to JSON config file (default: MISAKAS_CONFIG_FILE or XDG config)
+  --config <PATH>      Path to TOML/JSON config file (default: MISAKAS_CONFIG_FILE or XDG config)
   --listen <ADDR>      Local HTTP listen IP:port (default: 127.0.0.1:8787)
   --state-dir <PATH>   State/database directory (default: ~/.local/share/misakas)
   --site-id <ID>       Local site identifier (default: local)
   --no-workers         Do not spawn or supervise local worker wrappers
 
 Configure Options:
-  --config <PATH>            Target config file path
+  --config <PATH>            Target config file path (.toml or .json)
   --site-id <ID>             Local site identifier
   --description <TEXT>       Human description of site capabilities for discovery
   --public-url <URL>         Reachable peer HTTP(S) URL advertised to directory
@@ -77,7 +136,22 @@ Configure Options:
   --meka-wrapper <PATH>      Meka worker wrapper executable or name
   --meka-url <URL>           Optional Meka daemon URL
   --non-interactive          Write configuration without interactive prompts
-  --print                    Print generated JSON config to stdout
+  --print                    Print generated config to stdout
+
+Peer Subcommands:
+  peer pair <ENDPOINT>       Initiate pairing with a remote peer site
+  peer list [--status <S>]   List inbound/outbound peer pairing requests
+  peer approve <ID>          Approve a pending peer pairing request
+  peer reject <ID>           Reject a pending peer pairing request
+
+Share Subcommands:
+  share grant <RES> <GRANTEE>  Grant same-site 1-hop access to a resource
+  share revoke <ID>            Revoke an existing resource share
+  share list                   List visible resource shares
+
+Control Options (tui, peer, share):
+  --server <URL>             Local Misakas server URL (default: http://127.0.0.1:8787)
+  --actor <ADDR>             Local human actor address (x-misakas-actor)
 
 General Options:
   -h, --help                 Show this help message
@@ -107,6 +181,9 @@ where
         "-V" | "--version" => Ok(CliCommand::Version),
         "configure" => parse_configure(&items[1..]),
         "serve" => parse_serve(&items[1..]),
+        "tui" => parse_tui(&items[1..]),
+        "peer" => parse_peer(&items[1..]),
+        "share" => parse_share(&items[1..]),
         first if first.starts_with('-') => parse_serve(&items),
         other => bail!("Unknown subcommand '{other}'. Run `misakas --help` for usage."),
     }
@@ -210,6 +287,189 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
     Ok(CliCommand::Configure(parsed))
 }
 
+fn parse_tui(items: &[String]) -> Result<CliCommand> {
+    let mut parsed = TuiArgs::default();
+    let mut idx = 0usize;
+    while idx < items.len() {
+        let arg = &items[idx];
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "-V" | "--version" => return Ok(CliCommand::Version),
+            _ if arg.starts_with("--server") || arg.starts_with("--actor") => {
+                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
+                    unreachable!();
+                };
+                match flag.as_str() {
+                    "--server" => parsed.server = Some(val),
+                    "--actor" => parsed.actor = Some(val),
+                    _ => bail!("Unknown option '{flag}' for `misakas tui`."),
+                }
+            }
+            other => bail!("Unknown option '{other}' for `misakas tui`."),
+        }
+        idx += 1;
+    }
+    Ok(CliCommand::Tui(parsed))
+}
+
+fn parse_peer(items: &[String]) -> Result<CliCommand> {
+    let Some(sub) = items.first() else {
+        bail!("Missing `misakas peer` subcommand (expected `pair`, `list`, `approve`, or `reject`).");
+    };
+    if matches!(sub.as_str(), "-h" | "--help" | "help") {
+        return Ok(CliCommand::Help);
+    }
+
+    let mut server: Option<String> = None;
+    let mut actor: Option<String> = None;
+    let mut status: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 1usize;
+    while idx < items.len() {
+        let arg = &items[idx];
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            _ if arg.starts_with("--server")
+                || arg.starts_with("--actor")
+                || arg.starts_with("--status") =>
+            {
+                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
+                    unreachable!();
+                };
+                match flag.as_str() {
+                    "--server" => server = Some(val),
+                    "--actor" => actor = Some(val),
+                    "--status" => status = Some(val),
+                    _ => bail!("Unknown option '{flag}' for `misakas peer {sub}`."),
+                }
+            }
+            other if other.starts_with('-') => {
+                bail!("Unknown option '{other}' for `misakas peer {sub}`.");
+            }
+            pos => positionals.push(pos.to_owned()),
+        }
+        idx += 1;
+    }
+
+    match sub.as_str() {
+        "pair" => {
+            if positionals.len() != 1 {
+                bail!("Usage: misakas peer pair <ENDPOINT> [--server <URL>] [--actor <ADDR>]");
+            }
+            Ok(CliCommand::Peer(PeerCommand::Pair {
+                endpoint: positionals.remove(0),
+                server,
+                actor,
+            }))
+        }
+        "list" => {
+            if !positionals.is_empty() {
+                bail!("Usage: misakas peer list [--status <STATUS>] [--server <URL>] [--actor <ADDR>]");
+            }
+            Ok(CliCommand::Peer(PeerCommand::List {
+                status,
+                server,
+                actor,
+            }))
+        }
+        "approve" => {
+            if positionals.len() != 1 {
+                bail!("Usage: misakas peer approve <ID> [--server <URL>] [--actor <ADDR>]");
+            }
+            Ok(CliCommand::Peer(PeerCommand::Approve {
+                id: positionals.remove(0),
+                server,
+                actor,
+            }))
+        }
+        "reject" => {
+            if positionals.len() != 1 {
+                bail!("Usage: misakas peer reject <ID> [--server <URL>] [--actor <ADDR>]");
+            }
+            Ok(CliCommand::Peer(PeerCommand::Reject {
+                id: positionals.remove(0),
+                server,
+                actor,
+            }))
+        }
+        other => bail!(
+            "Unknown `misakas peer` subcommand '{other}'. Expected `pair`, `list`, `approve`, or `reject`."
+        ),
+    }
+}
+
+fn parse_share(items: &[String]) -> Result<CliCommand> {
+    let Some(sub) = items.first() else {
+        bail!("Missing `misakas share` subcommand (expected `grant`, `revoke`, or `list`).");
+    };
+    if matches!(sub.as_str(), "-h" | "--help" | "help") {
+        return Ok(CliCommand::Help);
+    }
+
+    let mut server: Option<String> = None;
+    let mut actor: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 1usize;
+    while idx < items.len() {
+        let arg = &items[idx];
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            _ if arg.starts_with("--server") || arg.starts_with("--actor") => {
+                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
+                    unreachable!();
+                };
+                match flag.as_str() {
+                    "--server" => server = Some(val),
+                    "--actor" => actor = Some(val),
+                    _ => bail!("Unknown option '{flag}' for `misakas share {sub}`."),
+                }
+            }
+            other if other.starts_with('-') => {
+                bail!("Unknown option '{other}' for `misakas share {sub}`.");
+            }
+            pos => positionals.push(pos.to_owned()),
+        }
+        idx += 1;
+    }
+
+    match sub.as_str() {
+        "grant" => {
+            if positionals.len() != 2 {
+                bail!(
+                    "Usage: misakas share grant <RESOURCE> <GRANTEE> [--server <URL>] [--actor <ADDR>]"
+                );
+            }
+            let resource = positionals.remove(0);
+            let grantee = positionals.remove(0);
+            Ok(CliCommand::Share(ShareCommand::Grant {
+                resource,
+                grantee,
+                server,
+                actor,
+            }))
+        }
+        "revoke" => {
+            if positionals.len() != 1 {
+                bail!("Usage: misakas share revoke <ID> [--server <URL>] [--actor <ADDR>]");
+            }
+            Ok(CliCommand::Share(ShareCommand::Revoke {
+                id: positionals.remove(0),
+                server,
+                actor,
+            }))
+        }
+        "list" => {
+            if !positionals.is_empty() {
+                bail!("Usage: misakas share list [--server <URL>] [--actor <ADDR>]");
+            }
+            Ok(CliCommand::Share(ShareCommand::List { server, actor }))
+        }
+        other => bail!(
+            "Unknown `misakas share` subcommand '{other}'. Expected `grant`, `revoke`, or `list`."
+        ),
+    }
+}
+
 pub fn runtime_wrapper_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe()
@@ -268,9 +528,9 @@ pub fn run_configure(
         .unwrap_or_else(|| PathBuf::from(".misakas/config.json"));
 
     let existing_site = if target_path.is_file() {
-        let input = std::fs::File::open(&target_path)
+        let raw = std::fs::read_to_string(&target_path)
             .with_context(|| format!("Reading existing config {}", target_path.display()))?;
-        let parsed: Settings = serde_json::from_reader(input)
+        let parsed: Settings = parse_settings_str(&raw, Some(&target_path))
             .with_context(|| format!("Parsing existing config {}", target_path.display()))?;
         Some(parsed.site()?)
     } else {
@@ -571,7 +831,15 @@ pub fn run_configure(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Creating directory {}", parent.display()))?;
     }
-    let formatted = serde_json::to_string_pretty(&doc)? + "\n";
+    let is_toml = target_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    let formatted = if is_toml {
+        json_to_toml(&doc)
+    } else {
+        serde_json::to_string_pretty(&doc)? + "\n"
+    };
     std::fs::write(&target_path, &formatted)
         .with_context(|| format!("Writing configuration to {}", target_path.display()))?;
 
@@ -586,6 +854,197 @@ pub fn run_configure(
     )?;
     writeln!(writer, "WebUI URL: http://{parsed_addr}/")?;
     Ok(target_path)
+}
+
+pub fn default_server_url(explicit: Option<&str>) -> String {
+    let raw = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("MISAKAS_SERVER_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned());
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+async fn resolve_cli_actor(
+    client: &reqwest::Client,
+    base_url: &str,
+    explicit: Option<&str>,
+) -> Option<String> {
+    if let Some(addr) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(addr.to_owned());
+    }
+    if let Ok(env_actor) = std::env::var("MISAKAS_ACTOR") {
+        let trimmed = env_actor.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let url = format!("{base_url}/fed/v1/studio/bootstrap");
+    if let Ok(resp) = client.get(&url).send().await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<Value>().await
+    {
+        for key in ["viewer", "current_actor", "actor", "local_owner"] {
+            if let Some(s) = val.get(key).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                return Some(s.trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn apply_actor_header(
+    req: reqwest::RequestBuilder,
+    actor: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match actor {
+        Some(a) => req.header("x-misakas-actor", a),
+        None => req,
+    }
+}
+
+pub async fn run_peer_command(cmd: PeerCommand) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    match cmd {
+        PeerCommand::Pair {
+            endpoint,
+            server,
+            actor,
+        } => {
+            let base = default_server_url(server.as_deref());
+            let actor = resolve_cli_actor(&client, &base, actor.as_deref()).await;
+            let url = format!("{base}/fed/v1/peers/requests");
+            let req = apply_actor_header(client.post(&url), actor.as_deref())
+                .json(&json!({ "endpoint": endpoint }));
+            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                bail!("Peer pair failed ({status}): {body}");
+            }
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+        PeerCommand::List {
+            status,
+            server,
+            actor,
+        } => {
+            let base = default_server_url(server.as_deref());
+            let actor = resolve_cli_actor(&client, &base, actor.as_deref()).await;
+            let url = match status {
+                Some(ref s) => format!("{base}/fed/v1/peers/requests?status={s}"),
+                None => format!("{base}/fed/v1/peers/requests"),
+            };
+            let req = apply_actor_header(client.get(&url), actor.as_deref());
+            let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+            let http_status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !http_status.is_success() {
+                bail!("Peer list failed ({http_status}): {body}");
+            }
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+        PeerCommand::Approve { id, server, actor } => {
+            let base = default_server_url(server.as_deref());
+            let actor = resolve_cli_actor(&client, &base, actor.as_deref()).await;
+            let url = format!("{base}/fed/v1/peers/requests/{id}/decision");
+            let req = apply_actor_header(client.post(&url), actor.as_deref())
+                .json(&json!({ "approved": true }));
+            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                bail!("Peer approve failed ({status}): {body}");
+            }
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+        PeerCommand::Reject { id, server, actor } => {
+            let base = default_server_url(server.as_deref());
+            let actor = resolve_cli_actor(&client, &base, actor.as_deref()).await;
+            let url = format!("{base}/fed/v1/peers/requests/{id}/decision");
+            let req = apply_actor_header(client.post(&url), actor.as_deref())
+                .json(&json!({ "approved": false }));
+            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                bail!("Peer reject failed ({status}): {body}");
+            }
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_share_command(cmd: ShareCommand) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    match cmd {
+        ShareCommand::Grant {
+            resource,
+            grantee,
+            server,
+            actor,
+        } => {
+            let base = default_server_url(server.as_deref());
+            let actor = resolve_cli_actor(&client, &base, actor.as_deref()).await;
+            let url = format!("{base}/fed/v1/resources/shares");
+            let req = apply_actor_header(client.post(&url), actor.as_deref()).json(&json!({
+                "resource_address": resource,
+                "grantee_address": grantee,
+            }));
+            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                bail!("Share grant failed ({status}): {body}");
+            }
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+        ShareCommand::Revoke { id, server, actor } => {
+            let base = default_server_url(server.as_deref());
+            let actor = resolve_cli_actor(&client, &base, actor.as_deref()).await;
+            let url = format!("{base}/fed/v1/resources/shares/{id}");
+            let req = apply_actor_header(client.delete(&url), actor.as_deref());
+            let resp = req.send().await.with_context(|| format!("DELETE {url}"))?;
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                bail!("Share revoke failed ({status}): {body}");
+            }
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+        ShareCommand::List { server, actor } => {
+            let base = default_server_url(server.as_deref());
+            let actor = resolve_cli_actor(&client, &base, actor.as_deref()).await;
+            let url = format!("{base}/fed/v1/resources/shares");
+            let req = apply_actor_header(client.get(&url), actor.as_deref());
+            let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                bail!("Share list failed ({status}): {body}");
+            }
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -704,5 +1163,141 @@ mod tests {
             Some(1)
         );
         assert_eq!(crate::config::parse_proc_meminfo_gb("Empty"), None);
+    }
+
+    #[test]
+    fn cli_parser_supports_tui_peer_and_share_subcommands() {
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("tui"),
+                OsString::from("--server"),
+                OsString::from("http://127.0.0.1:9090"),
+                OsString::from("--actor=alice@home"),
+            ])
+            .unwrap(),
+            CliCommand::Tui(TuiArgs {
+                server: Some("http://127.0.0.1:9090".into()),
+                actor: Some("alice@home".into()),
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("peer"),
+                OsString::from("pair"),
+                OsString::from("https://node-2:8788"),
+                OsString::from("--server"),
+                OsString::from("http://127.0.0.1:8787"),
+            ])
+            .unwrap(),
+            CliCommand::Peer(PeerCommand::Pair {
+                endpoint: "https://node-2:8788".into(),
+                server: Some("http://127.0.0.1:8787".into()),
+                actor: None,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("peer"),
+                OsString::from("list"),
+                OsString::from("--status"),
+                OsString::from("pending"),
+            ])
+            .unwrap(),
+            CliCommand::Peer(PeerCommand::List {
+                status: Some("pending".into()),
+                server: None,
+                actor: None,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("peer"),
+                OsString::from("approve"),
+                OsString::from("req-42"),
+            ])
+            .unwrap(),
+            CliCommand::Peer(PeerCommand::Approve {
+                id: "req-42".into(),
+                server: None,
+                actor: None,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("peer"),
+                OsString::from("reject"),
+                OsString::from("req-42"),
+            ])
+            .unwrap(),
+            CliCommand::Peer(PeerCommand::Reject {
+                id: "req-42".into(),
+                server: None,
+                actor: None,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("share"),
+                OsString::from("grant"),
+                OsString::from("claude@us-site-01"),
+                OsString::from("tim@us-site-03"),
+            ])
+            .unwrap(),
+            CliCommand::Share(ShareCommand::Grant {
+                resource: "claude@us-site-01".into(),
+                grantee: "tim@us-site-03".into(),
+                server: None,
+                actor: None,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("share"),
+                OsString::from("revoke"),
+                OsString::from("share-1"),
+            ])
+            .unwrap(),
+            CliCommand::Share(ShareCommand::Revoke {
+                id: "share-1".into(),
+                server: None,
+                actor: None,
+            })
+        );
+        assert_eq!(
+            parse_args([OsString::from("misakas"), OsString::from("share"), OsString::from("list")])
+                .unwrap(),
+            CliCommand::Share(ShareCommand::List {
+                server: None,
+                actor: None,
+            })
+        );
+    }
+
+    #[test]
+    fn configure_wizard_writes_and_reloads_toml_when_extension_is_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_toml = dir.path().join("config.toml");
+        let args = ConfigureArgs {
+            config: Some(cfg_toml.clone()),
+            site_id: Some("toml-box".into()),
+            listen: Some("127.0.0.1:18788".into()),
+            state_dir: Some(dir.path().join("toml-state")),
+            codex_bin: Some("/usr/bin/mock-codex".into()),
+            non_interactive: true,
+            ..ConfigureArgs::default()
+        };
+        let mut out = Vec::new();
+        run_configure(args, &mut Cursor::new(Vec::<u8>::new()), &mut out).unwrap();
+        let written = std::fs::read_to_string(&cfg_toml).unwrap();
+        assert!(written.contains("[site]"));
+        let loaded = Settings::load_from_path(Some(&cfg_toml)).unwrap();
+        assert_eq!(loaded.site().unwrap().site_id, "toml-box");
     }
 }

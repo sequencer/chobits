@@ -47,6 +47,14 @@ pub struct WorkerSupervisorView {
 }
 
 impl WorkerSupervisorView {
+    pub fn empty(workspaces_dir: impl Into<String>) -> Self {
+        Self {
+            managed: false,
+            workspaces_dir: workspaces_dir.into(),
+            statuses: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
     pub async fn snapshot(&self) -> WorkerSupervisorSnapshot {
         let workers = self.statuses.read().await.clone();
         WorkerSupervisorSnapshot {

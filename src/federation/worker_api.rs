@@ -1631,6 +1631,8 @@ impl FederationEngine {
                 origin_site: self.site_id().to_owned(),
                 message_id: res_msg_id.clone(),
                 from: conv_addr.clone(),
+                sponsored_by: None,
+                invoked_by: None,
                 to: result_to.clone(),
                 cc: result_cc.clone(),
                 in_reply_to: Some(orig_env.message_id.clone()),

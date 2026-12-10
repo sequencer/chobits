@@ -10,11 +10,19 @@ use crate::federation::gate::{HoldDecisionRequest, HoldRecord};
 use crate::federation::mail::{
     EditPendingRequestBody, PeerControlAction, PeerInboxPayload, SubmitMessageRequest,
 };
+use crate::federation::peering::PeerPairAckPayload;
+use crate::federation::studio_store::{
+    AuthorizeHopsReq, CreateProjectReq, CreateThreadReq, CreateVirtualDirReq, DecideHoldReq,
+    SetSummaryAgentReq, SubmitPostReq, UpdateGatePolicyReq, UpdateParticipantReq,
+    UpdatePreferencesReq, UpdateProjectReq, UpdateSummaryReq, UpdateThreadReq,
+    UpdateVirtualDirReq, UpsertDraftReq, UpsertWikiPageReq,
+};
 use crate::federation::types::{Actor, Address, FedError, FedResult};
 use crate::federation::worker_api::{
     CancelTurnRequest, CheckpointRequest, ClaimTurnRequest, CompactConversationRequest,
     FinishTurnRequest, ReconcileTurnRequest, RenewLeaseRequest, SteerTurnRequest,
 };
+use crate::federation::workspace_fs;
 use crate::spiffe::PeerSpiffeId;
 use axum::{
     Extension, Json, Router,
@@ -26,7 +34,7 @@ use axum::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::{get, post},
+    routing::{delete, get, patch, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -152,6 +160,147 @@ pub fn local_routes(engine: FederationEngine) -> Router {
             "/fed/v1/conversations/{address}/events",
             get(conversation_events_sse),
         )
+        // Misakas Studio SPA bootstrap, SSE live events, & preferences
+        .route("/fed/v1/studio/bootstrap", get(studio_bootstrap))
+        .route("/fed/v1/studio/events", get(studio_events_sse))
+        .route("/fed/v1/me/preferences", patch(update_my_preferences))
+        // Studio Projects, Members, & Wikis
+        .route("/fed/v1/projects", post(create_studio_project))
+        .route("/fed/v1/projects/{project_id}", patch(update_studio_project))
+        .route(
+            "/fed/v1/projects/{project_id}/members",
+            post(add_studio_project_member),
+        )
+        .route(
+            "/fed/v1/projects/{project_id}/members/{addr}",
+            patch(update_studio_project_member).delete(remove_studio_project_member),
+        )
+        .route("/fed/v1/projects/{project_id}/wiki", post(create_project_wiki))
+        .route(
+            "/fed/v1/projects/{project_id}/wiki/{slug}",
+            put(upsert_project_wiki).delete(delete_project_wiki),
+        )
+        .route("/fed/v1/wikis", get(list_global_wikis))
+        // Studio Threads, Posts, Summary, Participants, HopGuard, & Runs
+        .route(
+            "/fed/v1/threads",
+            get(list_studio_threads).post(create_studio_thread),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}",
+            get(get_studio_thread).patch(update_studio_thread),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/pin",
+            put(pin_studio_thread).delete(unpin_studio_thread),
+        )
+        .route("/fed/v1/threads/{thread_id}/posts", post(create_studio_post))
+        .route(
+            "/fed/v1/threads/{thread_id}/summary-agent",
+            put(set_thread_summary_agent),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/summary/refresh",
+            post(refresh_thread_summary),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/summary",
+            put(update_thread_summary),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/participants/{addr}",
+            put(upsert_thread_participant).delete(remove_thread_participant),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/hop-guard/authorize",
+            post(authorize_thread_hop_guard),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/agents/{addr}/compact",
+            post(compact_thread_agent),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/runs/{run_id}/steer",
+            post(steer_studio_run),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/runs/{run_id}/cancel",
+            post(cancel_studio_run),
+        )
+        // Inbox dashboard, unread receipts, mentions
+        .route("/fed/v1/inbox/dashboard", get(get_inbox_dashboard))
+        .route("/fed/v1/threads/{thread_id}/read", post(mark_thread_read))
+        .route("/fed/v1/inbox/read-all", post(mark_all_threads_read))
+        .route(
+            "/fed/v1/threads/{thread_id}/posts/{seq}/mention-handled",
+            post(mark_mention_handled),
+        )
+        .route("/fed/v1/inbox/mentions/handle-all", post(handle_all_mentions))
+        // Personal sidebar (pins, virtual directories, thread drafts)
+        .route(
+            "/fed/v1/me/pinned-threads/{thread_id}",
+            put(pin_user_thread).delete(unpin_user_thread),
+        )
+        .route("/fed/v1/me/directories", post(create_virtual_dir))
+        .route(
+            "/fed/v1/me/directories/{dir_id}",
+            patch(update_virtual_dir).delete(delete_virtual_dir),
+        )
+        .route(
+            "/fed/v1/me/directories/assignments/{thread_id}",
+            put(assign_thread_dir),
+        )
+        .route("/fed/v1/me/thread-drafts", post(create_thread_draft))
+        .route(
+            "/fed/v1/me/thread-drafts/{draft_id}",
+            put(update_thread_draft).delete(delete_thread_draft),
+        )
+        // Studio Gate Policy & Studio Hold Decisions
+        .route(
+            "/fed/v1/gate/policy",
+            get(get_studio_gate_policy).patch(update_studio_gate_policy),
+        )
+        .route(
+            "/fed/v1/studio/holds/{hold_id}/decision",
+            post(decide_studio_hold),
+        )
+        // Same-site 1-hop resource shares
+        .route(
+            "/fed/v1/resources/shares",
+            get(list_resource_shares).post(create_resource_share),
+        )
+        .route(
+            "/fed/v1/resources/shares/{share_id}",
+            delete(delete_resource_share),
+        )
+        // Peer pairing (local admin initiate/list/decide; remote pair dispatch on unified listener)
+        .route(
+            "/fed/v1/peers/requests",
+            get(list_peer_requests).post(initiate_peer_pairing_req),
+        )
+        .route("/fed/v1/peers/pair", post(peers_pair_dispatch))
+        .route(
+            "/fed/v1/peers/requests/{request_id}/decision",
+            post(decide_peer_request),
+        )
+        // Thread workspace filesystem & Git status
+        .route(
+            "/fed/v1/threads/{thread_id}/files",
+            get(list_thread_files).delete(delete_thread_files),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/files/{*path}",
+            get(read_thread_file).put(put_thread_file),
+        )
+        .route("/fed/v1/threads/{thread_id}/folders", post(create_thread_folder))
+        .route(
+            "/fed/v1/threads/{thread_id}/files/rename",
+            post(rename_thread_file),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/git/status",
+            get(get_thread_git_status),
+        )
         .with_state(engine)
 }
 
@@ -162,6 +311,7 @@ fn peer_only_routes(engine: FederationEngine) -> Router {
         .route("/fed/v1/peer/blobs/{sha256}", get(download_blob))
         .route("/fed/v1/peer/control", post(peer_control))
         .route("/fed/v1/peer/receipt", post(peer_receipt))
+        .route("/fed/v1/peers/pair/ack", post(peer_pair_ack))
         .route_layer(middleware::from_fn_with_state(
             engine.clone(),
             verify_peer_spiffe_layer,
@@ -174,13 +324,15 @@ pub fn peer_routes(engine: FederationEngine) -> Router {
     Router::new()
         .route("/fed/v1/health", get(health_info))
         .route("/fed/v1/site", get(site_info))
+        .route("/fed/v1/peers/pair", post(peers_pair_dispatch))
         .with_state(engine.clone())
         .merge(peer_only_routes(engine))
 }
 
 /// Authenticate caller from headers:
 /// - External human identity headers: `x-auth-issuer` + `x-auth-subject` -> mapped to local user ID
-/// - Or explicit authenticated local actor header `x-misakas-actor` (verified against local correspondents)
+/// - Explicit authenticated local actor header `x-misakas-actor` (verified against local correspondents)
+/// - In `DeploymentMode::Local`, loopback headerless requests resolve to the auto-seeded OS user owner
 async fn authenticate_actor(engine: &FederationEngine, headers: &HeaderMap) -> FedResult<Actor> {
     if let (Some(issuer), Some(subject)) = (
         headers.get("x-auth-issuer").and_then(|v| v.to_str().ok()),
@@ -201,7 +353,24 @@ async fn authenticate_actor(engine: &FederationEngine, headers: &HeaderMap) -> F
     {
         let addr = Address::from_str(actor_str)
             .map_err(|e| FedError::BadRequest(format!("Invalid x-misakas-actor: {e}")))?;
-        return engine.resolve_local_actor(&addr).await;
+        match engine.resolve_local_actor(&addr).await {
+            Ok(actor) => return Ok(actor),
+            Err(err) => {
+                if engine.is_local_mode() && addr.site == engine.site_id() {
+                    let owner = engine.resolve_or_seed_local_owner().await?;
+                    if owner.address == addr
+                        || (addr.discriminator_id().is_none()
+                            && addr.short_name() == owner.address.short_name())
+                    {
+                        return Ok(owner);
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    if engine.is_local_mode() {
+        return engine.resolve_or_seed_local_owner().await;
     }
     Err(FedError::Unauthorized(
         "Missing authentication headers (x-auth-issuer + x-auth-subject or x-misakas-actor)"
@@ -273,8 +442,22 @@ async fn health_info(State(engine): State<FederationEngine>) -> Json<Value> {
 }
 
 async fn site_info(State(engine): State<FederationEngine>) -> Json<Value> {
+    let spiffe_id = engine
+        .config
+        .spiffe_svid
+        .as_ref()
+        .map(|s| s.current_spiffe_id().as_str().to_owned());
+    let trust_domain = engine
+        .config
+        .spiffe_svid
+        .as_ref()
+        .map(|s| s.current_spiffe_id().trust_domain().to_owned());
     Json(json!({
         "site_id": engine.site_id(),
+        "site_uuid": engine.identity.site_uuid(),
+        "mode": engine.config.mode,
+        "spiffe_id": spiffe_id,
+        "trust_domain": trust_domain,
         "endpoint": engine.config.endpoint,
         "public_key_b64": engine.public_key_b64(),
         "storage_backend": engine.blobs.backend_name(),
@@ -849,4 +1032,942 @@ async fn conversation_events_sse(
     });
 
     Ok(Sse::new(initial.chain(live)).keep_alive(KeepAlive::default()))
+}
+
+// ============================================================================
+// Misakas Studio SPA, Workspaces, Resource Shares & Peer Pairing Endpoints
+// ============================================================================
+
+fn studio_workspaces_root(engine: &FederationEngine) -> std::path::PathBuf {
+    if let Some(ref dir) = engine.config.workspaces_dir {
+        return dir.clone();
+    }
+    if let Some(ref key_path) = engine.config.key_path
+        && let Some(parent) = key_path.parent()
+    {
+        return parent.join("workspaces");
+    }
+    std::env::temp_dir().join(format!("misakas-workspaces-{}", engine.site_id()))
+}
+
+async fn studio_bootstrap(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let workers = engine.worker_supervisor_snapshot().await;
+    let payload = engine.studio_bootstrap(&actor, workers.as_ref()).await?;
+    Ok(Json(serde_json::to_value(payload).map_err(anyhow::Error::from)?))
+}
+
+async fn studio_events_sse(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let _actor = authenticate_actor(&engine, &headers).await?;
+    let rx = engine.subscribe_studio_events();
+    let live = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(ev) => {
+            let data = serde_json::to_string(&ev).unwrap_or_default();
+            Some(Ok(Event::default().id(ev.seq.to_string()).data(data)))
+        }
+        Err(_) => None,
+    });
+    Ok(Sse::new(live).keep_alive(KeepAlive::default()))
+}
+
+async fn update_my_preferences(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(req): Json<UpdatePreferencesReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let prefs = engine.update_user_preferences(&actor, req).await?;
+    Ok(Json(serde_json::to_value(prefs).map_err(anyhow::Error::from)?))
+}
+
+async fn create_studio_project(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(req): Json<CreateProjectReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let project = engine.create_studio_project(&actor, req).await?;
+    let wiki = engine
+        .list_project_wiki(&actor, &project.id)
+        .await
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "project": project,
+        "wiki": wiki,
+    })))
+}
+
+async fn update_studio_project(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(req): Json<UpdateProjectReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let project = engine
+        .update_studio_project(&actor, &project_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(project).map_err(anyhow::Error::from)?))
+}
+
+#[derive(Deserialize)]
+struct MemberPermissionBody {
+    permission: String,
+}
+
+async fn add_studio_project_member(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(req): Json<crate::federation::studio_store::UpsertMemberReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let project = engine
+        .add_studio_project_member(&actor, &project_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(project).map_err(anyhow::Error::from)?))
+}
+
+async fn update_studio_project_member(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((project_id, addr)): Path<(String, String)>,
+    Json(body): Json<MemberPermissionBody>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let project = engine
+        .update_studio_project_member(&actor, &project_id, &addr, &body.permission)
+        .await?;
+    Ok(Json(serde_json::to_value(project).map_err(anyhow::Error::from)?))
+}
+
+async fn remove_studio_project_member(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((project_id, addr)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let project = engine
+        .remove_studio_project_member(&actor, &project_id, &addr)
+        .await?;
+    Ok(Json(serde_json::to_value(project).map_err(anyhow::Error::from)?))
+}
+
+async fn create_project_wiki(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(req): Json<UpsertWikiPageReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let page = engine
+        .upsert_project_wiki_page(&actor, &project_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(page).map_err(anyhow::Error::from)?))
+}
+
+async fn upsert_project_wiki(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((project_id, slug)): Path<(String, String)>,
+    Json(mut req): Json<UpsertWikiPageReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    req.slug = Some(slug);
+    let page = engine
+        .upsert_project_wiki_page(&actor, &project_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(page).map_err(anyhow::Error::from)?))
+}
+
+async fn delete_project_wiki(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((project_id, slug)): Path<(String, String)>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    engine
+        .delete_project_wiki_page(&actor, &project_id, &slug)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_global_wikis(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let wikis = engine.list_global_wikis(&actor).await?;
+    Ok(Json(serde_json::to_value(wikis).map_err(anyhow::Error::from)?))
+}
+
+async fn list_studio_threads(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let threads = engine.list_visible_threads(&actor).await?;
+    Ok(Json(serde_json::to_value(threads).map_err(anyhow::Error::from)?))
+}
+
+async fn create_studio_thread(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(req): Json<CreateThreadReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine.create_studio_thread(&actor, req).await?;
+    let ws_root = studio_workspaces_root(&engine);
+    let _ = workspace_fs::ensure_thread_workspace_dir(
+        &ws_root,
+        &thread.id,
+        Some(&thread.starter),
+        Some(&thread.title),
+    )
+    .await;
+    let tree = workspace_fs::list_workspace_tree(&ws_root, &thread.id).await?;
+    let git = workspace_fs::get_workspace_git_repo(&ws_root, &thread.id).await?;
+    Ok(Json(json!({
+        "thread": thread,
+        "files": tree.files,
+        "git": git,
+    })))
+}
+
+async fn get_studio_thread(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine.get_studio_thread(&actor, &thread_id).await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn update_studio_thread(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(req): Json<UpdateThreadReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine.update_studio_thread(&actor, &thread_id, req).await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn pin_studio_thread(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine
+        .set_studio_thread_pinned(&actor, &thread_id, true)
+        .await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn unpin_studio_thread(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine
+        .set_studio_thread_pinned(&actor, &thread_id, false)
+        .await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn create_studio_post(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(req): Json<SubmitPostReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine.submit_studio_post(&actor, &thread_id, req).await?;
+    let holds: Vec<_> = engine
+        .list_studio_holds(&actor, None)
+        .await?
+        .into_iter()
+        .filter(|h| h.thread_id == thread_id)
+        .collect();
+    Ok(Json(json!({
+        "thread": thread,
+        "holds": holds,
+    })))
+}
+
+async fn set_thread_summary_agent(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(req): Json<SetSummaryAgentReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine
+        .set_studio_summary_agent(&actor, &thread_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn refresh_thread_summary(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine.refresh_studio_summary(&actor, &thread_id).await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn update_thread_summary(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(req): Json<UpdateSummaryReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine
+        .update_studio_summary_manual(&actor, &thread_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn upsert_thread_participant(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((thread_id, addr)): Path<(String, String)>,
+    Json(mut req): Json<UpdateParticipantReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    req.address = addr;
+    let thread = engine
+        .update_studio_participant(&actor, &thread_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn remove_thread_participant(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((thread_id, addr)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine
+        .remove_studio_participant(&actor, &thread_id, &addr)
+        .await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn authorize_thread_hop_guard(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: Option<Json<AuthorizeHopsReq>>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let extra_hops = body.map(|b| b.0.extra_hops).unwrap_or(4);
+    let thread = engine
+        .authorize_studio_hops(&actor, &thread_id, AuthorizeHopsReq { extra_hops })
+        .await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct CompactAgentBody {
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    current_used_tokens: Option<usize>,
+}
+
+async fn compact_thread_agent(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((thread_id, addr)): Path<(String, String)>,
+    body: Option<Json<CompactAgentBody>>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let resp = engine
+        .compact_studio_agent_context(&actor, &thread_id, &addr, req.instructions.as_deref())
+        .await?;
+    let compacted_tokens = req.current_used_tokens.map(|t| t / 3);
+    Ok(Json(json!({
+        "compactedTokens": compacted_tokens,
+        "result": resp,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SteerRunBody {
+    instruction: String,
+}
+
+async fn steer_studio_run(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((thread_id, run_id)): Path<(String, String)>,
+    Json(body): Json<SteerRunBody>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let run = engine
+        .steer_studio_run(&actor, &thread_id, &run_id, &body.instruction)
+        .await?;
+    Ok(Json(serde_json::to_value(run).map_err(anyhow::Error::from)?))
+}
+
+#[derive(Deserialize, Default)]
+struct CancelRunBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cancel_studio_run(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((thread_id, run_id)): Path<(String, String)>,
+    body: Option<Json<CancelRunBody>>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let reason = body.and_then(|b| b.0.reason);
+    let run = engine
+        .cancel_studio_run(&actor, &thread_id, &run_id, reason.as_deref())
+        .await?;
+    Ok(Json(serde_json::to_value(run).map_err(anyhow::Error::from)?))
+}
+
+async fn get_inbox_dashboard(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let dash = engine.get_studio_inbox_dashboard(&actor).await?;
+    Ok(Json(serde_json::to_value(dash).map_err(anyhow::Error::from)?))
+}
+
+async fn mark_thread_read(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    engine.mark_studio_thread_read(&actor, &thread_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mark_all_threads_read(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let count = engine.mark_all_studio_threads_read(&actor).await?;
+    Ok(Json(json!({ "updated": count })))
+}
+
+async fn mark_mention_handled(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((thread_id, seq)): Path<(String, i64)>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    engine
+        .mark_studio_mention_handled(&actor, &thread_id, seq)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn handle_all_mentions(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let count = engine.mark_all_studio_mentions_handled(&actor).await?;
+    Ok(Json(json!({ "updated": count })))
+}
+
+async fn pin_user_thread(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let pins = engine
+        .set_user_pinned_thread(&actor, &thread_id, true)
+        .await?;
+    Ok(Json(json!({ "pinned": pins })))
+}
+
+async fn unpin_user_thread(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    engine
+        .set_user_pinned_thread(&actor, &thread_id, false)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_virtual_dir(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(req): Json<CreateVirtualDirReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let dirs = engine.create_user_virtual_dir(&actor, req).await?;
+    let created = dirs
+        .into_iter()
+        .last()
+        .ok_or_else(|| FedError::Internal(anyhow::anyhow!("Created directory missing")))?;
+    Ok(Json(serde_json::to_value(created).map_err(anyhow::Error::from)?))
+}
+
+async fn update_virtual_dir(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(dir_id): Path<String>,
+    Json(req): Json<UpdateVirtualDirReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let dirs = engine
+        .update_user_virtual_dir(&actor, &dir_id, req)
+        .await?;
+    let updated = dirs
+        .into_iter()
+        .find(|d| d.id == dir_id)
+        .ok_or_else(|| FedError::NotFound(format!("Virtual directory '{dir_id}' not found")))?;
+    Ok(Json(serde_json::to_value(updated).map_err(anyhow::Error::from)?))
+}
+
+async fn delete_virtual_dir(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(dir_id): Path<String>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    engine.delete_user_virtual_dir(&actor, &dir_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignThreadDirBody {
+    #[serde(default, alias = "dir_id")]
+    directory_id: Option<String>,
+}
+
+async fn assign_thread_dir(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(body): Json<AssignThreadDirBody>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    engine
+        .assign_thread_virtual_dir(&actor, &thread_id, body.directory_id.as_deref())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_thread_draft(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertDraftReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let draft = engine.upsert_user_thread_draft(&actor, req).await?;
+    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
+}
+
+async fn update_thread_draft(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+    Json(mut req): Json<UpsertDraftReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    req.id = Some(draft_id);
+    let draft = engine.upsert_user_thread_draft(&actor, req).await?;
+    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
+}
+
+async fn delete_thread_draft(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    engine.delete_user_thread_draft(&actor, &draft_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_studio_gate_policy(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Json<Value>> {
+    let _actor = authenticate_actor(&engine, &headers).await?;
+    let policy = engine.get_studio_gate_policy().await?;
+    Ok(Json(serde_json::to_value(policy).map_err(anyhow::Error::from)?))
+}
+
+async fn update_studio_gate_policy(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateGatePolicyReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let policy = engine.update_studio_gate_policy(&actor, req).await?;
+    Ok(Json(serde_json::to_value(policy).map_err(anyhow::Error::from)?))
+}
+
+async fn decide_studio_hold(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(hold_id): Path<String>,
+    Json(req): Json<DecideHoldReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let hold = engine.decide_studio_hold(&actor, &hold_id, req).await?;
+    let thread = if !hold.thread_id.trim().is_empty() {
+        engine.get_studio_thread(&actor, &hold.thread_id).await.ok()
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "hold": hold,
+        "thread": thread,
+    })))
+}
+
+async fn list_resource_shares(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let shares = engine.list_resource_shares(&actor).await?;
+    Ok(Json(serde_json::to_value(shares).map_err(anyhow::Error::from)?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateResourceShareBody {
+    #[serde(alias = "resource_address")]
+    resource_address: String,
+    #[serde(alias = "grantee_address")]
+    grantee_address: String,
+}
+
+async fn create_resource_share(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(body): Json<CreateResourceShareBody>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let resource = Address::from_str(body.resource_address.trim())
+        .map_err(|e| FedError::BadRequest(format!("Invalid resource address: {e}")))?;
+    let grantee = Address::from_str(body.grantee_address.trim())
+        .map_err(|e| FedError::BadRequest(format!("Invalid grantee address: {e}")))?;
+    let share = engine
+        .grant_resource_share(&actor, &resource, &grantee)
+        .await?;
+    Ok(Json(serde_json::to_value(share).map_err(anyhow::Error::from)?))
+}
+
+async fn delete_resource_share(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(share_id): Path<String>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    engine.revoke_resource_share(&actor, &share_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ListPeerRequestsQuery {
+    status: Option<String>,
+}
+
+async fn list_peer_requests(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Query(query): Query<ListPeerRequestsQuery>,
+) -> FedResult<Json<Value>> {
+    let _actor = authenticate_actor(&engine, &headers).await?;
+    let list = engine
+        .list_peer_requests(query.status.as_deref())
+        .await?;
+    Ok(Json(serde_json::to_value(list).map_err(anyhow::Error::from)?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitiatePairBody {
+    #[serde(default, alias = "endpoint", alias = "peer_endpoint")]
+    peer_endpoint: String,
+}
+
+async fn initiate_peer_pairing_req(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(body): Json<InitiatePairBody>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let rec = engine
+        .initiate_peer_pairing(&actor, &body.peer_endpoint)
+        .await?;
+    Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
+}
+
+async fn peers_pair_dispatch(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    peer_ext: Option<Extension<PeerSpiffeId>>,
+    Json(body): Json<Value>,
+) -> FedResult<Json<Value>> {
+    if body.get("public_key_b64").is_some() {
+        let payload: crate::federation::peering::PeerPairRequestPayload =
+            serde_json::from_value(body)
+                .map_err(|e| FedError::BadRequest(format!("Invalid pair payload: {e}")))?;
+        let peer_spiffe = if engine.config.require_spiffe_peers {
+            let Some(Extension(ref peer_id)) = peer_ext else {
+                return Err(FedError::Forbidden(
+                    "Missing SPIFFE X.509-SVID for peer pairing".into(),
+                ));
+            };
+            let Some(verified_site) = peer_id.0.site_id_in(&engine.config.spiffe_trust_domains)
+            else {
+                return Err(FedError::Forbidden(format!(
+                    "SPIFFE ID {} is not an authorized /site/<site_id> peer",
+                    peer_id.0
+                )));
+            };
+            if verified_site != payload.site_id {
+                return Err(FedError::Forbidden(format!(
+                    "SPIFFE site '{verified_site}' does not match payload site '{}'",
+                    payload.site_id
+                )));
+            }
+            Some(peer_id.0.as_str().to_owned())
+        } else {
+            peer_ext
+                .map(|Extension(p)| p.0.as_str().to_owned())
+                .or_else(|| {
+                    headers
+                        .get("x-misakas-peer-spiffe-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                })
+        };
+        let rec = engine
+            .receive_peer_pair_request(payload, peer_spiffe.as_deref())
+            .await?;
+        return Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?));
+    }
+
+    let endpoint = body
+        .get("peerEndpoint")
+        .or_else(|| body.get("endpoint"))
+        .or_else(|| body.get("peer_endpoint"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let rec = engine.initiate_peer_pairing(&actor, endpoint).await?;
+    Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
+}
+
+async fn peer_pair_ack(
+    State(engine): State<FederationEngine>,
+    Json(ack): Json<PeerPairAckPayload>,
+) -> FedResult<Json<Value>> {
+    engine.apply_peer_pair_ack(ack).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct DecidePeerBody {
+    #[serde(default)]
+    approved: Option<bool>,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+async fn decide_peer_request(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(request_id): Path<String>,
+    Json(body): Json<DecidePeerBody>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let approved = match (body.approved, body.action.as_deref()) {
+        (Some(b), _) => b,
+        (None, Some("approve")) => true,
+        (None, Some("reject")) => false,
+        _ => {
+            return Err(FedError::BadRequest(
+                "Expected approved boolean or action ('approve'|'reject')".into(),
+            ));
+        }
+    };
+    let rec = engine
+        .decide_peer_request(&actor, &request_id, approved)
+        .await?;
+    Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
+}
+
+async fn list_thread_files(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine.require_thread_access(&actor, &thread_id, false).await?;
+    let root = studio_workspaces_root(&engine);
+    workspace_fs::ensure_thread_workspace_dir(
+        &root,
+        &thread_id,
+        Some(&thread.starter),
+        Some(&thread.title),
+    )
+    .await?;
+    let tree = workspace_fs::list_workspace_tree(&root, &thread_id).await?;
+    Ok(Json(serde_json::to_value(tree).map_err(anyhow::Error::from)?))
+}
+
+async fn read_thread_file(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((thread_id, raw_path)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let _ = engine.require_thread_access(&actor, &thread_id, false).await?;
+    let root = studio_workspaces_root(&engine);
+    let clean = raw_path.strip_prefix('/').unwrap_or(&raw_path);
+    let file = workspace_fs::read_workspace_file(&root, &thread_id, clean).await?;
+    Ok(Json(serde_json::to_value(file).map_err(anyhow::Error::from)?))
+}
+
+#[derive(Deserialize)]
+struct PutFileBody {
+    content: String,
+}
+
+async fn put_thread_file(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path((thread_id, raw_path)): Path<(String, String)>,
+    Json(body): Json<PutFileBody>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine.require_thread_access(&actor, &thread_id, true).await?;
+    let root = studio_workspaces_root(&engine);
+    workspace_fs::ensure_thread_workspace_dir(
+        &root,
+        &thread_id,
+        Some(&thread.starter),
+        Some(&thread.title),
+    )
+    .await?;
+    let clean = raw_path.strip_prefix('/').unwrap_or(&raw_path);
+    let file = workspace_fs::write_workspace_file(&root, &thread_id, clean, &body.content).await?;
+    Ok(Json(serde_json::to_value(file).map_err(anyhow::Error::from)?))
+}
+
+#[derive(Deserialize)]
+struct CreateFolderBody {
+    path: String,
+}
+
+async fn create_thread_folder(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(body): Json<CreateFolderBody>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine.require_thread_access(&actor, &thread_id, true).await?;
+    let root = studio_workspaces_root(&engine);
+    workspace_fs::ensure_thread_workspace_dir(
+        &root,
+        &thread_id,
+        Some(&thread.starter),
+        Some(&thread.title),
+    )
+    .await?;
+    let clean = workspace_fs::sanitize_rel_path(&body.path)?;
+    workspace_fs::create_workspace_folder(&root, &thread_id, &clean).await?;
+    Ok(Json(json!({ "path": clean })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameFileBody {
+    from_path: String,
+    to_path: String,
+}
+
+async fn rename_thread_file(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(body): Json<RenameFileBody>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let _ = engine.require_thread_access(&actor, &thread_id, true).await?;
+    let root = studio_workspaces_root(&engine);
+    let clean_from = workspace_fs::sanitize_rel_path(&body.from_path)?;
+    let clean_to = workspace_fs::sanitize_rel_path(&body.to_path)?;
+    workspace_fs::rename_workspace_entry(&root, &thread_id, &clean_from, &clean_to).await?;
+    Ok(Json(json!({
+        "fromPath": clean_from,
+        "toPath": clean_to,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DeleteFilesBody {
+    paths: Vec<String>,
+}
+
+async fn delete_thread_files(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(body): Json<DeleteFilesBody>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let _ = engine.require_thread_access(&actor, &thread_id, true).await?;
+    let root = studio_workspaces_root(&engine);
+    workspace_fs::delete_workspace_entries(&root, &thread_id, &body.paths).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_thread_git_status(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let thread = engine.require_thread_access(&actor, &thread_id, false).await?;
+    let root = studio_workspaces_root(&engine);
+    workspace_fs::ensure_thread_workspace_dir(
+        &root,
+        &thread_id,
+        Some(&thread.starter),
+        Some(&thread.title),
+    )
+    .await?;
+    let git = workspace_fs::get_workspace_git_repo(&root, &thread_id).await?;
+    Ok(Json(serde_json::to_value(git).map_err(anyhow::Error::from)?))
 }

@@ -7,6 +7,14 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentMode {
+    #[default]
+    Local,
+    Federation,
+}
+
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -17,6 +25,8 @@ pub struct Settings {
     pub(super) sandbox: SandboxOptions,
     pub(crate) spiffe: SpiffeOptions,
     pub(super) logging: LoggingOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agents: Option<Vec<AutoPublishSpec>>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +34,14 @@ pub struct Settings {
 pub(super) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mode: Option<DeploymentMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_list"
+    )]
+    pub(super) admins: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,6 +60,8 @@ pub(super) struct SiteOptions {
     pub(super) storage: SiteStorageOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) publish: Option<Vec<AutoPublishSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agents: Option<Vec<AutoPublishSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) auto_wake_on_result: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,8 +99,9 @@ pub(super) struct SiteStorageOptions {
 
 /// Local correspondent registered & published automatically on server startup.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct AutoPublishSpec {
+    #[serde(default)]
     pub address: String,
     #[serde(default = "default_publish_kind")]
     pub kind: String,
@@ -90,6 +111,42 @@ pub struct AutoPublishSpec {
     pub capabilities: serde_json::Value,
     #[serde(default)]
     pub hold_inbound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hold: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmatched: Option<String>,
+}
+
+impl Default for AutoPublishSpec {
+    fn default() -> Self {
+        Self {
+            address: String::new(),
+            kind: default_publish_kind(),
+            description: String::new(),
+            capabilities: serde_json::Value::Null,
+            hold_inbound: false,
+            name: None,
+            harness: None,
+            model: None,
+            allow: Vec::new(),
+            hold: Vec::new(),
+            approvers: Vec::new(),
+            sharable: None,
+            unmatched: None,
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +363,12 @@ pub(crate) struct SpiffeOptions {
         deserialize_with = "string_list"
     )]
     pub(crate) trust_domains: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_list"
+    )]
+    pub(crate) auto_accept_peers: Option<Vec<String>>,
     pub(crate) tls: SpiffeTlsOptions,
 }
 
@@ -348,6 +411,19 @@ impl Settings {
     ) -> Result<()> {
         let env = Environment(&read);
         env.string("MISAKAS_SITE_ID", &mut self.site.id);
+        if let Some(mode_raw) = env.text("MISAKAS_SITE_MODE") {
+            let trimmed = mode_raw.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                self.site.mode = Some(match trimmed.as_str() {
+                    "local" => DeploymentMode::Local,
+                    "federation" => DeploymentMode::Federation,
+                    other => anyhow::bail!(
+                        "Unsupported MISAKAS_SITE_MODE '{other}' (expected 'local' or 'federation')"
+                    ),
+                });
+            }
+        }
+        env.list("MISAKAS_SITE_ADMINS", &mut self.site.admins);
         env.string("MISAKAS_SITE_DESCRIPTION", &mut self.site.description);
         env.string("MISAKAS_SITE_ENDPOINT", &mut self.site.http.public_url);
         env.string("MISAKAS_DATABASE_URL", &mut self.site.database_url);
@@ -460,6 +536,10 @@ impl Settings {
         env.list(
             "MISAKAS_SPIFFE_TRUST_DOMAINS",
             &mut self.spiffe.trust_domains,
+        );
+        env.list(
+            "MISAKAS_SPIFFE_AUTO_ACCEPT_PEERS",
+            &mut self.spiffe.auto_accept_peers,
         );
         env.string("MISAKAS_TLS_CERT", &mut self.spiffe.tls.cert);
         env.string("MISAKAS_TLS_KEY", &mut self.spiffe.tls.key);

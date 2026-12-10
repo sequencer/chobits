@@ -13,8 +13,11 @@ pub mod http;
 pub mod mail;
 pub mod mcp;
 pub mod outbox;
+pub mod peering;
+pub mod studio_store;
 pub mod types;
 pub mod worker_api;
+pub mod workspace_fs;
 
 use crate::config::{AutoPublishSpec, SiteSettings};
 use crate::federation::blobs::{BlobStorageConfig, BlobStore};
@@ -112,6 +115,18 @@ pub struct SiteConfig {
     /// Expected SPIFFE path of the shared directory service (default `/directory`).
     #[builder(default = "/directory".to_owned(), setter(into))]
     pub directory_spiffe_path: String,
+    /// Deployment mode (`local` for single-UID workstation, `federation` for multi-site SPIFFE team).
+    #[builder(default)]
+    pub mode: crate::config::DeploymentMode,
+    /// Site administrator identity patterns (enforced in `federation` mode).
+    #[builder(default)]
+    pub admins: Vec<String>,
+    /// SPIFFE ID or site patterns automatically accepted for inbound peer pairing.
+    #[builder(default)]
+    pub auto_accept_peers: Vec<String>,
+    /// Fleet agent specs configured via `[[agents]]` with optional ACL/sharing rules.
+    #[builder(default)]
+    pub agents: Vec<AutoPublishSpec>,
 }
 
 /// Live event broadcast on a conversation's SSE channel (ephemeral; durable state lives in SQLite).
@@ -156,7 +171,14 @@ impl SiteConfig {
             .auto_compact_max_chars(settings.compact_chars)
             .spiffe_svid(transport.svid.clone())
             .spiffe_trust_domains(transport.domains.clone())
-            .require_spiffe_peers(tls && settings.require_peers);
+            .require_spiffe_peers(
+                tls && (settings.require_peers
+                    || settings.mode == crate::config::DeploymentMode::Federation),
+            )
+            .mode(settings.mode)
+            .admins(settings.admins.clone())
+            .auto_accept_peers(settings.auto_accept_peers.clone())
+            .agents(settings.agents.clone());
         match settings.directory_path.as_deref() {
             Some(path) if tls => builder.directory_spiffe_path(path).build(),
             _ => builder.build(),
@@ -208,23 +230,43 @@ pub struct FederationEngine {
     outbox_notify: Arc<Notify>,
     turn_notify: Arc<Notify>,
     live_channels: Arc<Mutex<HashMap<String, broadcast::Sender<LiveEvent>>>>,
+    studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
+    studio_event_seq: Arc<std::sync::atomic::AtomicI64>,
+    workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
 }
 
 impl FederationEngine {
     /// Open the site's SQLite schema, initialize ML-DSA-44 identity, record site metadata,
     /// and run startup recovery (sweeping expired leases and admitting waiting requests).
     pub async fn open(mut config: SiteConfig) -> Result<Self> {
+        if config.mode == crate::config::DeploymentMode::Federation {
+            anyhow::ensure!(
+                config.spiffe_svid.is_some(),
+                "site.mode = 'federation' requires SPIFFE X.509-SVID configuration"
+            );
+        }
         if config.require_spiffe_peers {
             anyhow::ensure!(
                 config.spiffe_svid.is_some(),
                 "SPIFFE peer enforcement enabled without an initialized SpiffeSvidSource"
             );
         }
-        if let Some(svid) = &config.spiffe_svid
-            && config.spiffe_trust_domains.is_empty()
-        {
-            config.spiffe_trust_domains =
-                vec![svid.current_spiffe_id().trust_domain().to_owned()];
+        if let Some(svid) = &config.spiffe_svid {
+            if config.spiffe_trust_domains.is_empty() {
+                config.spiffe_trust_domains =
+                    vec![svid.current_spiffe_id().trust_domain().to_owned()];
+            }
+            if let Some(svid_site) = svid
+                .current_spiffe_id()
+                .site_id_in(&config.spiffe_trust_domains)
+            {
+                anyhow::ensure!(
+                    svid_site == config.site_id,
+                    "SPIFFE X.509-SVID site '{}' conflicts with configured site_id '{}'",
+                    svid_site,
+                    config.site_id
+                );
+            }
         }
 
         let identity = if let Some(seed) = &config.signing_seed_b64 {
@@ -241,6 +283,7 @@ impl FederationEngine {
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()?;
+        let (studio_events, _) = broadcast::channel(256);
 
         let engine = Self {
             config: Arc::new(config),
@@ -252,6 +295,9 @@ impl FederationEngine {
             outbox_notify: Arc::new(Notify::new()),
             turn_notify: Arc::new(Notify::new()),
             live_channels: Arc::new(Mutex::new(HashMap::new())),
+            studio_events,
+            studio_event_seq: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            workers: Arc::new(Mutex::new(None)),
         };
 
         // Persist site config row.
@@ -272,23 +318,73 @@ impl FederationEngine {
         // Seed our own site entry in local directory cache and register configured resources.
         let local_entry = engine.local_site_entry();
         engine.upsert_directory_site(&local_entry).await?;
-        for spec in &engine.config.auto_publish {
-            let addr: Address = if spec.address.contains('@') {
-                Address::from_str(&spec.address)?
+        let mut seen_addrs = std::collections::HashSet::new();
+        for (from_agents, spec) in engine
+            .config
+            .auto_publish
+            .iter()
+            .map(|s| (false, s))
+            .chain(engine.config.agents.iter().map(|s| (true, s)))
+        {
+            let raw_addr = if !spec.address.trim().is_empty() {
+                spec.address.trim().to_owned()
+            } else if let Some(name) = spec.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                format!("{name}@{}", engine.site_id())
             } else {
-                Address::new(&spec.address, engine.site_id())?
+                continue;
             };
-            let kind = CorrespondentKind::from_str(&spec.kind)?;
-            engine
-                .register_correspondent(
-                    &addr,
-                    kind,
-                    &spec.description,
-                    spec.capabilities.clone(),
-                    true,
-                    spec.hold_inbound,
-                )
-                .await?;
+            let addr: Address = if raw_addr.contains('@') {
+                Address::from_str(&raw_addr)?
+            } else {
+                Address::new(&raw_addr, engine.site_id())?
+            };
+            let canonical = addr.as_canonical();
+            let has_explicit_policy = from_agents
+                || !spec.allow.is_empty()
+                || !spec.hold.is_empty()
+                || !spec.approvers.is_empty()
+                || spec.sharable.is_some()
+                || spec.unmatched.is_some();
+
+            if seen_addrs.insert(canonical) {
+                let kind = CorrespondentKind::from_str(&spec.kind)?;
+                let mut caps = if spec.capabilities.is_null() {
+                    json!({})
+                } else {
+                    spec.capabilities.clone()
+                };
+                if let Value::Object(ref mut map) = caps {
+                    if let Some(ref h) = spec.harness {
+                        map.entry("harness").or_insert_with(|| json!(h));
+                    }
+                    if let Some(ref m) = spec.model {
+                        map.entry("model").or_insert_with(|| json!(m));
+                    }
+                }
+                let default_hold_inbound = spec.hold_inbound
+                    || spec
+                        .unmatched
+                        .as_deref()
+                        .is_some_and(|u| u.eq_ignore_ascii_case("hold"));
+                engine
+                    .register_correspondent(
+                        &addr,
+                        kind,
+                        &spec.description,
+                        caps,
+                        true,
+                        default_hold_inbound,
+                    )
+                    .await?;
+            }
+            if has_explicit_policy {
+                let rule = peering::AgentPolicyRule::from_auto_publish_spec(
+                    spec,
+                    engine.site_id(),
+                    engine.config.mode,
+                )?;
+                engine.upsert_agent_policy(&rule).await?;
+            }
         }
         if engine.config.shared_directory_url.is_some() {
             let _ = engine.publish_site_profile_to_shared_directory().await;
@@ -538,6 +634,49 @@ impl FederationEngine {
             });
         }
     }
+
+    /// Attach the running local worker supervisor so Studio bootstrap & identities report live status.
+    pub fn attach_worker_supervisor(&self, view: crate::supervisor::WorkerSupervisorView) {
+        *self.workers.lock().unwrap() = Some(view);
+    }
+
+    /// Snapshot live local worker statuses if supervised.
+    pub async fn worker_supervisor_snapshot(
+        &self,
+    ) -> Option<crate::supervisor::WorkerSupervisorSnapshot> {
+        let view = self.workers.lock().unwrap().clone();
+        match view {
+            Some(v) => Some(v.snapshot().await),
+            None => None,
+        }
+    }
+
+    /// Subscribe to Studio live SSE updates.
+    pub fn subscribe_studio_events(&self) -> broadcast::Receiver<studio_store::StudioLiveEvent> {
+        self.studio_events.subscribe()
+    }
+
+    /// Publish an ephemeral Studio live update to connected WebUI SSE listeners.
+    pub fn publish_studio_event(
+        &self,
+        kind: &str,
+        thread_id: Option<&str>,
+        project_id: Option<&str>,
+        payload: &Value,
+    ) {
+        let seq = self
+            .studio_event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let _ = self.studio_events.send(studio_store::StudioLiveEvent {
+            seq,
+            kind: kind.to_owned(),
+            thread_id: thread_id.map(str::to_owned),
+            project_id: project_id.map(str::to_owned),
+            payload: payload.clone(),
+            emitted_at: Utc::now(),
+        });
+    }
 }
 
 /// Persistent SQLite-backed shared federation directory / fleet manifest service ("yellow pages").
@@ -685,6 +824,8 @@ impl SharedDirectoryService {
                                 serde_json::from_str(row.get::<&str, _>(4)).unwrap_or_default();
                             sites.push(SiteDirectoryEntry {
                                 site_id: row.get(0),
+                                site_uuid: None,
+                                trust_domain: None,
                                 endpoint: row.get(1),
                                 public_key_b64: row.get(2),
                                 description: row.get(3),
@@ -703,6 +844,20 @@ impl SharedDirectoryService {
                             peer.as_ref().map(|p| &p.0),
                             &entry.site_id,
                         )?;
+                        let existing_pk: Option<String> = sqlx::query_scalar(
+                            "SELECT public_key_b64 FROM dir_sites WHERE site_id = $1",
+                        )
+                        .bind(&entry.site_id)
+                        .fetch_optional(&dir.pool)
+                        .await?;
+                        if let Some(prev_pk) = existing_pk
+                            && prev_pk != entry.public_key_b64
+                        {
+                            return Err(FedError::conflict(format!(
+                                "Site '{}' public key mismatch with pinned directory entry",
+                                entry.site_id
+                            )));
+                        }
                         entry.refreshed_at = Utc::now();
                         let features_str = to_json(&entry.features)?;
                         sqlx::query(

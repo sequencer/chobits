@@ -23,9 +23,32 @@ impl Address {
     pub fn new(local: impl Into<String>, site: impl Into<String>) -> anyhow::Result<Self> {
         let local = local.into();
         let site = site.into();
-        Self::validate_part(&local, "local")?;
+        Self::validate_local(&local)?;
         Self::validate_part(&site, "site")?;
         Ok(Self { local, site })
+    }
+
+    pub fn with_id(name: &str, id: &Uuid, site: &str) -> anyhow::Result<Self> {
+        Self::validate_part(name, "name")?;
+        Self::new(format!("{name}~{id}"), site)
+    }
+
+    fn validate_local(local: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !local.is_empty() && local.len() <= 192,
+            "Invalid address local length"
+        );
+        if let Some((name, id)) = local.split_once('~') {
+            anyhow::ensure!(
+                !id.contains('~'),
+                "Address local part must contain at most one '~': {local:?}"
+            );
+            Self::validate_part(name, "local name")?;
+            Self::validate_part(id, "local id")?;
+            Ok(())
+        } else {
+            Self::validate_part(local, "local")
+        }
     }
 
     fn validate_part(part: &str, kind: &str) -> anyhow::Result<()> {
@@ -39,6 +62,51 @@ impl Address {
             "Invalid characters in address {kind}: {part:?}"
         );
         Ok(())
+    }
+
+    /// Substring before `~` (e.g. `bob` for `bob~550e...@us-site-03`, or `bob` for `bob@us-site-03`).
+    pub fn short_name(&self) -> &str {
+        self.local
+            .split_once('~')
+            .map(|(name, _)| name)
+            .unwrap_or(&self.local)
+    }
+
+    /// Optional discriminator ID after `~`.
+    pub fn discriminator_id(&self) -> Option<&str> {
+        self.local.split_once('~').map(|(_, id)| id)
+    }
+
+    /// Match an address against ACL patterns:
+    /// - `"*"`
+    /// - `"*@<site>"` or `"*@<prefix>*"`
+    /// - `"<local>@<site>"` (if `<local>` contains `~`, requires exact `self.local` match; otherwise compares `self.short_name()`)
+    pub fn matches_pattern(&self, pattern: &str) -> bool {
+        let pat = pattern.trim();
+        if pat == "*" {
+            return true;
+        }
+        let Some((pat_local, pat_site)) = pat.split_once('@') else {
+            return false;
+        };
+        let site_matches = if let Some(prefix) = pat_site.strip_suffix('*') {
+            self.site.starts_with(prefix)
+        } else {
+            self.site == pat_site
+        };
+        if !site_matches {
+            return false;
+        }
+        if pat_local == "*" {
+            return true;
+        }
+        if let Some((pat_name, pat_id)) = pat_local.split_once('~') {
+            let name_ok = pat_name == "*" || self.short_name() == pat_name;
+            let id_ok = pat_id == "*" || self.discriminator_id().as_deref() == Some(pat_id);
+            name_ok && id_ok
+        } else {
+            self.short_name() == pat_local || self.local == pat_local
+        }
     }
 
     pub fn as_canonical(&self) -> String {
@@ -244,6 +312,12 @@ pub struct Envelope {
     pub payload: Payload,
     #[serde(default)]
     pub attachments: Vec<AttachmentManifest>,
+    /// Optional 1-hop same-site sponsor granting resource access (`sponsor.site == from.site == origin_site`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsored_by: Option<Address>,
+    /// Optional identity that invoked a shared thread trigger (prevents laundering guest triggers under starter's quota).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoked_by: Option<Address>,
 }
 
 impl Envelope {
@@ -261,6 +335,15 @@ impl Envelope {
             self.origin_site,
             self.from
         );
+        if let Some(sponsor) = &self.sponsored_by {
+            anyhow::ensure!(
+                sponsor.site == self.origin_site && sponsor.site == self.from.site,
+                "Cross-site sponsorship forbidden: sponsor {} must match origin {} and from {}",
+                sponsor,
+                self.origin_site,
+                self.from
+            );
+        }
         anyhow::ensure!(!self.to.is_empty(), "Envelope must have at least one To recipient");
         if self.kind == MessageKind::JobRequest {
             anyhow::ensure!(
@@ -402,6 +485,10 @@ pub struct SiteDirectoryEntry {
     pub site_id: String,
     pub endpoint: String,
     pub public_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_uuid: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_domain: Option<String>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -545,6 +632,8 @@ mod tests {
                 metadata: None,
             },
             attachments: vec![],
+            sponsored_by: None,
+            invoked_by: None,
         };
         let child: Address = "review-42@site-b".parse().unwrap();
         let service: Address = "review@site-b".parse().unwrap();
@@ -585,11 +674,31 @@ mod tests {
                 metadata: None,
             },
             attachments: vec![],
+            sponsored_by: None,
+            invoked_by: None,
         };
         assert!(env.validate().is_err());
         env.to.truncate(1);
         assert!(env.validate().is_ok());
+        env.sponsored_by = Some("bob~abc@site-c".parse().unwrap());
+        assert!(env.validate().is_err());
+        env.sponsored_by = Some("bob~abc@site-a".parse().unwrap());
+        assert!(env.validate().is_ok());
         env.from = "spoof@site-c".parse().unwrap();
         assert!(env.validate().is_err());
+    }
+
+    #[test]
+    fn address_with_tilde_id_parses_and_matches_patterns() {
+        let uid = Uuid::nil();
+        let addr = Address::with_id("bob", &uid, "us-site-03").unwrap();
+        assert_eq!(addr.short_name(), "bob");
+        assert_eq!(addr.discriminator_id(), Some(uid.to_string().as_str()));
+        assert_eq!(addr.site, "us-site-03");
+        assert!(addr.matches_pattern("*@us-site-03"));
+        assert!(addr.matches_pattern("bob@us-site-03"));
+        assert!(addr.matches_pattern(&addr.as_canonical()));
+        assert!(!addr.matches_pattern("*@us-site-02"));
+        assert!(!addr.matches_pattern("alice@us-site-03"));
     }
 }
