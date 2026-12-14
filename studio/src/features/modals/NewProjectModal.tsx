@@ -4,6 +4,7 @@ import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { formatVisibleAddress } from '../../lib/identityPrettifier';
 import type { ProjectPermission } from '../../types/models';
 
 export function NewProjectModal() {
@@ -209,7 +210,7 @@ export function NewProjectModal() {
                     {isSelected && (
                       <select
                         aria-label={t('newProjectMemberPermAria', {
-                          address: identity.address,
+                          address: formatVisibleAddress(identity.address),
                         })}
                         className="gl-policy-select"
                         value={selectedPerm}

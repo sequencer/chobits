@@ -5,6 +5,7 @@ import type {
   ThreadRunItem,
 } from '../types/models';
 import { resolveRunUsage } from './harnessTelemetry';
+import { prettifyPlainTextMentions } from './identityPrettifier';
 
 export type DshContextCategoryKey =
   | 'system'
@@ -222,7 +223,9 @@ function splitRunCategories(
 }
 
 function truncateBrief(text: string, maxLen = 78): string {
-  const compact = text.replace(/\s+/g, ' ').trim();
+  const compact = prettifyPlainTextMentions(text, { mode: 'name-only' })
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!compact) return '—';
   if (compact.length <= maxLen) return compact;
   return `${compact.slice(0, maxLen - 1)}…`;

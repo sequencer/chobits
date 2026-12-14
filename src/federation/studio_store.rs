@@ -765,6 +765,17 @@ fn is_valid_after_token(rest: &str, byte_len: usize) -> bool {
     true
 }
 
+/// Format an identity address for human-facing prose without exposing the `~<uuid>` discriminator.
+fn visible_identity_addr(addr: &str) -> String {
+    let trimmed = addr.trim().trim_start_matches('@');
+    if let Some((local, site)) = trimmed.split_once('@') {
+        let name = local.split('~').next().unwrap_or(local);
+        format!("{name}@{site}")
+    } else {
+        trimmed.split('~').next().unwrap_or(trimmed).to_owned()
+    }
+}
+
 /// Parse `@mentions` from markdown text (ignoring fenced and inline code spans).
 ///
 /// Matches in priority order:
@@ -999,7 +1010,7 @@ fn format_duration_secs(started_at: DateTime<Utc>, finished_at: DateTime<Utc>) -
 }
 
 fn turn_event_to_tool_event(ev_kind: &str, payload: &Value, created_at: DateTime<Utc>) -> RunToolEventDto {
-    let time = created_at.format("%H:%M:%S").to_string();
+    let time = created_at.to_rfc3339_opts(SecondsFormat::Micros, true);
     let kind = match ev_kind {
         "thought" | "reasoning" => "thought",
         "blob" | "blob_import" => "blob",
@@ -1046,7 +1057,7 @@ fn build_thread_summary_markdown(thread: &ThreadDto) -> String {
         .participants
         .iter()
         .filter(|p| p.subscribed)
-        .map(|p| format!("@{}", p.address))
+        .map(|p| format!("@{}", visible_identity_addr(&p.address)))
         .collect();
 
     let mut lines = Vec::new();
@@ -1075,7 +1086,10 @@ fn build_thread_summary_markdown(thread: &ThreadDto) -> String {
         };
         lines.push(format!(
             "- **#{} (@{}):** {}{}",
-            post.seq, post.author, snippet, ellipsis
+            post.seq,
+            visible_identity_addr(&post.author),
+            snippet,
+            ellipsis
         ));
     }
     let att_paths: Vec<String> = posts
@@ -1181,7 +1195,8 @@ impl FederationEngine {
             .bind(&proj_id)
             .bind("Welcome to Misakas Studio")
             .bind(format!(
-                "# Misakas Studio Workspace\n\nManaged by `@{resolved_addr_str}` on site `{}`.\n\nMention an agent with `@name` or `@address` in any thread to dispatch a federated run.\n",
+                "# Misakas Studio Workspace\n\nManaged by `@{}` on site `{}`.\n\nMention an agent with `@name` or `@address` in any thread to dispatch a federated run.\n",
+                visible_identity_addr(&resolved_addr_str),
                 self.site_id()
             ))
             .bind(&now)
@@ -1875,8 +1890,9 @@ impl FederationEngine {
             req.name.trim().to_owned()
         };
         let creator = actor.address.as_canonical();
+        let visible_creator = visible_identity_addr(&creator);
         let description = if req.description.trim().is_empty() {
-            format!("Collaborative workspace managed by @{creator}")
+            format!("Collaborative workspace managed by @{visible_creator}")
         } else {
             req.description.trim().to_owned()
         };
@@ -1933,7 +1949,7 @@ impl FederationEngine {
         )
         .bind(&project_id)
         .bind(format!("{name} · Wiki Home"))
-        .bind(format!("# {name}\n\n{description}\n\n- Creator: `@{creator}`\n"))
+        .bind(format!("# {name}\n\n{description}\n\n- Creator: `@{visible_creator}`\n"))
         .bind(&created_at)
         .bind(&creator)
         .execute(&mut *tx)
@@ -2088,7 +2104,11 @@ impl FederationEngine {
             self.site_id(),
             project_id,
             &actor_addr,
-            &format!("Granted @{target_addr} '{perm}' permission in {}", project.name),
+            &format!(
+                "Granted @{} '{perm}' permission in {}",
+                visible_identity_addr(&target_addr),
+                project.name
+            ),
         )
         .await?;
         tx.commit().await?;
@@ -2145,7 +2165,11 @@ impl FederationEngine {
             self.site_id(),
             project_id,
             &actor_addr,
-            &format!("Updated @{target_addr} permission to '{perm}' in {}", project.name),
+            &format!(
+                "Updated @{} permission to '{perm}' in {}",
+                visible_identity_addr(&target_addr),
+                project.name
+            ),
         )
         .await?;
         tx.commit().await?;
@@ -2202,7 +2226,11 @@ impl FederationEngine {
             self.site_id(),
             project_id,
             &actor_addr,
-            &format!("Removed @{target_addr} from project {}", project.name),
+            &format!(
+                "Removed @{} from project {}",
+                visible_identity_addr(&target_addr),
+                project.name
+            ),
         )
         .await?;
         tx.commit().await?;
@@ -3201,7 +3229,10 @@ impl FederationEngine {
                 if *is_mention {
                     extra_events.push((
                         "system".into(),
-                        format!("Cannot notify @{h_addr} (not a project member)"),
+                        format!(
+                            "Cannot notify @{} (not a project member)",
+                            visible_identity_addr(h_addr)
+                        ),
                         None,
                     ));
                 }
@@ -3229,7 +3260,7 @@ impl FederationEngine {
                     .await?;
                     extra_events.push((
                         actor_addr.clone(),
-                        format!("Mentioned and subscribed @{h_addr}"),
+                        format!("Mentioned and subscribed @{}", visible_identity_addr(h_addr)),
                         None,
                     ));
                 }
@@ -3261,7 +3292,7 @@ impl FederationEngine {
                         .await?;
                         extra_events.push((
                             actor_addr.clone(),
-                            format!("Subscribed @{a_addr} (policy: auto)"),
+                            format!("Subscribed @{} (policy: auto)", visible_identity_addr(a_addr)),
                             None,
                         ));
                     }
@@ -3297,7 +3328,7 @@ impl FederationEngine {
                     "Skipped wake in #{next_seq}: {}",
                     skipped_list
                         .iter()
-                        .map(|a| format!("@{a}"))
+                        .map(|a| format!("@{}", visible_identity_addr(a)))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
@@ -3376,7 +3407,7 @@ impl FederationEngine {
             .await?;
             extra_events.push((
                 "hop-guard".into(),
-                format!("Paused waking @{first_agent}"),
+                format!("Paused waking @{}", visible_identity_addr(first_agent)),
                 Some(format!("Reached {cur_hops}/{max_hops} auto-hop limit")),
             ));
             cur_hops
@@ -3556,7 +3587,10 @@ impl FederationEngine {
             )
             .bind(format!("ev-{}", short_hex(8)))
             .bind(&thread.id)
-            .bind(format!("Blocked dispatch to @{}", agent_identity.address))
+            .bind(format!(
+                "Blocked dispatch to @{}",
+                visible_identity_addr(&agent_identity.address)
+            ))
             .bind(&deny_reason)
             .bind(&now)
             .execute(self.db.pool())
@@ -4344,7 +4378,7 @@ impl FederationEngine {
         .bind(thread_id)
         .bind(&actor_addr)
         .bind(match &next_agent {
-            Some(a) => format!("Set summary agent to @{a}"),
+            Some(a) => format!("Set summary agent to @{}", visible_identity_addr(a)),
             None => "Cleared summary agent".into(),
         })
         .bind(&now)
@@ -4523,12 +4557,13 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
+        let visible_target = visible_identity_addr(&target_addr);
         let action = if !next_subscribed {
-            format!("Unsubscribed @{target_addr}")
+            format!("Unsubscribed @{visible_target}")
         } else if let Some(ref pol) = next_policy {
-            format!("Updated @{target_addr} trigger policy to {pol}")
+            format!("Updated @{visible_target} trigger policy to {pol}")
         } else {
-            format!("Subscribed @{target_addr}")
+            format!("Subscribed @{visible_target}")
         };
         sqlx::query(
             "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
@@ -4596,7 +4631,7 @@ impl FederationEngine {
         .bind(format!("ev-{}", short_hex(8)))
         .bind(thread_id)
         .bind(&actor_addr)
-        .bind(format!("Unsubscribed @{target_addr}"))
+        .bind(format!("Unsubscribed @{}", visible_identity_addr(&target_addr)))
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -4648,7 +4683,10 @@ impl FederationEngine {
         .await?;
 
         let action = if let Some(ref agent) = pending_agent {
-            format!("Authorized +{extra} hops (limit {next_max}) and resumed @{agent}")
+            format!(
+                "Authorized +{extra} hops (limit {next_max}) and resumed @{}",
+                visible_identity_addr(agent)
+            )
         } else {
             format!("Authorized +{extra} hops (limit {next_max})")
         };
@@ -4797,14 +4835,15 @@ impl FederationEngine {
             .await?;
         }
 
+        let visible_actor = visible_identity_addr(&actor_addr);
         events.push(RunToolEventDto {
-            time: Utc::now().format("%H:%M:%S").to_string(),
+            time: now_iso(),
             kind: "mail".into(),
             label: "steer_directive".into(),
-            detail: format!("@{actor_addr}: {trimmed}"),
+            detail: format!("@{visible_actor}: {trimmed}"),
         });
         let events_json = to_json(&events)?;
-        let preview = format!("Steered by @{actor_addr}: {trimmed}");
+        let preview = format!("Steered by @{visible_actor}: {trimmed}");
 
         sqlx::query(
             "UPDATE studio_thread_runs
@@ -4903,7 +4942,10 @@ impl FederationEngine {
         .bind(format!("ev-{}", short_hex(8)))
         .bind(thread_id)
         .bind(&actor_addr)
-        .bind(format!("Cancelled run {canonical_run_id} (@{agent})"))
+        .bind(format!(
+            "Cancelled run {canonical_run_id} (@{})",
+            visible_identity_addr(&agent)
+        ))
         .bind(reason)
         .bind(&now)
         .execute(&mut *tx)
@@ -4966,7 +5008,10 @@ impl FederationEngine {
         .bind(format!("ev-{}", short_hex(8)))
         .bind(thread_id)
         .bind(&actor_addr)
-        .bind(format!("Triggered /compact for @{agent_address}"))
+        .bind(format!(
+            "Triggered /compact for @{}",
+            visible_identity_addr(agent_address)
+        ))
         .bind(resp.turn_id.map(|t| format!("turn {t}")))
         .bind(&now)
         .execute(self.db.pool())
@@ -6060,9 +6105,15 @@ impl FederationEngine {
             .bind(&thread.id)
             .bind(&actor_addr)
             .bind(if action == HoldDecisionAction::Release {
-                format!("Released mail gate hold for @{recipient_addr}")
+                format!(
+                    "Released mail gate hold for @{}",
+                    visible_identity_addr(&recipient_addr)
+                )
             } else {
-                format!("Rejected mail gate hold for @{recipient_addr}")
+                format!(
+                    "Rejected mail gate hold for @{}",
+                    visible_identity_addr(&recipient_addr)
+                )
             })
             .bind(format!(
                 "{} · rev {} · {}",

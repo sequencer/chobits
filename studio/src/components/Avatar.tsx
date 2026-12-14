@@ -1,5 +1,6 @@
 import type { JSX, KeyboardEvent, MouseEvent } from 'react';
 import { useStudio } from '../api/studioContext';
+import { formatMentionHandle } from '../lib/identityPrettifier';
 import { getAvatarDataUri } from '../lib/superformulaAvatar';
 
 export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
@@ -36,7 +37,7 @@ export function Avatar({
   const identity = getIdentity(cleanAddr) ?? getIdentity(address);
   const kindClass = identity?.kind === 'agent' ? 'agent' : 'human';
   const px = SIZE_PX[size];
-  const src = getAvatarDataUri(cleanAddr || address);
+  const src = getAvatarDataUri(identity?.address || cleanAddr || address);
 
   const hasCustomClick = typeof onClick === 'function';
   const canOpenPopover =
@@ -105,6 +106,11 @@ export function Avatar({
     }
   };
 
+  const visibleLabel =
+    cleanAddr.startsWith('project:') || cleanAddr.startsWith('thread.')
+      ? cleanAddr
+      : formatMentionHandle(cleanAddr);
+
   return (
     <img
       className={cls}
@@ -112,8 +118,8 @@ export function Avatar({
       width={px}
       height={px}
       decoding="sync"
-      alt={alt ?? `@${cleanAddr}`}
-      title={title ?? alt ?? `@${cleanAddr}`}
+      alt={alt ?? visibleLabel}
+      title={title ?? alt ?? visibleLabel}
       data-identity-addr={canOpenPopover ? cleanAddr : undefined}
       role={interactive ? 'button' : undefined}
       tabIndex={interactive ? 0 : undefined}

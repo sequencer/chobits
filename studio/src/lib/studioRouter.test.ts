@@ -1,0 +1,135 @@
+import { describe, expect, it } from 'vitest';
+import { INITIAL_THREADS } from '../api/demoData';
+import {
+  buildStudioUrl,
+  parseStudioLocation,
+  resolveThreadFromRef,
+} from './studioRouter';
+
+describe('studioRouter URL parsing & building', () => {
+  it('parses root dashboard, wiki, settings, project, and project-wiki routes', () => {
+    expect(parseStudioLocation(null).centerView).toBe('dashboard');
+    expect(parseStudioLocation({ pathname: '/', search: '', hash: '' }).centerView).toBe('dashboard');
+    expect(parseStudioLocation({ pathname: '/wiki', search: '', hash: '' }).centerView).toBe('wiki');
+    expect(parseStudioLocation({ pathname: '/settings', search: '', hash: '' }).centerView).toBe(
+      'settings',
+    );
+
+    const proj = parseStudioLocation({ pathname: '/projects/proj-alpha', search: '', hash: '' });
+    expect(proj.centerView).toBe('project');
+    expect(proj.projectId).toBe('proj-alpha');
+
+    const wikiRoot = parseStudioLocation({
+      pathname: '/projects/proj-alpha/wiki',
+      search: '',
+      hash: '',
+    });
+    expect(wikiRoot.centerView).toBe('project-wiki');
+    expect(wikiRoot.projectId).toBe('proj-alpha');
+    expect(wikiRoot.wikiSlug).toBeNull();
+
+    const wikiPage = parseStudioLocation({
+      pathname: '/projects/proj%201/wiki/getting-started',
+      search: '',
+      hash: '',
+    });
+    expect(wikiPage.centerView).toBe('project-wiki');
+    expect(wikiPage.projectId).toBe('proj 1');
+    expect(wikiPage.wikiSlug).toBe('getting-started');
+  });
+
+  it('parses thread routes, right panel queries, editor file params, and post anchors', () => {
+    const basic = parseStudioLocation({ pathname: '/threads/th-42', search: '', hash: '' });
+    expect(basic.centerView).toBe('thread');
+    expect(basic.threadRef).toBe('th-42');
+    expect(basic.rightPanelOpen).toBeUndefined();
+
+    const devtools = parseStudioLocation({
+      pathname: '/threads/th-42',
+      search: '?panel=devtools',
+      hash: '#post-6',
+    });
+    expect(devtools.rightPanelOpen).toBe(true);
+    expect(devtools.rightPanelMode).toBe('devtools');
+    expect(devtools.postSeq).toBe(6);
+
+    const editor = parseStudioLocation({
+      pathname: '/t/42',
+      search: '?panel=editor&file=rtl%2Fcache_ctrl.sv&tree=1',
+      hash: '',
+    });
+    expect(editor.centerView).toBe('thread');
+    expect(editor.threadRef).toBe('42');
+    expect(editor.rightPanelOpen).toBe(true);
+    expect(editor.rightPanelMode).toBe('editor');
+    expect(editor.editorFile).toBe('rtl/cache_ctrl.sv');
+    expect(editor.fileBrowserOpen).toBe(true);
+
+    const hiddenPanel = parseStudioLocation({
+      pathname: '/threads/th-42',
+      search: '?panel=none',
+      hash: '',
+    });
+    expect(hiddenPanel.rightPanelOpen).toBe(false);
+
+    const legacyHash = parseStudioLocation({
+      pathname: '/',
+      search: '',
+      hash: '#thread-42-post-6',
+    });
+    expect(legacyHash.centerView).toBe('thread');
+    expect(legacyHash.threadRef).toBe('42');
+    expect(legacyHash.postSeq).toBe(6);
+  });
+
+  it('falls back to dashboard for unknown paths and builds canonical URLs cleanly', () => {
+    expect(
+      parseStudioLocation({ pathname: '/nonexistent/deep/path', search: '', hash: '' }).centerView,
+    ).toBe('dashboard');
+
+    expect(
+      buildStudioUrl({
+        centerView: 'thread',
+        threadId: 'th-42',
+        projectId: null,
+        wikiSlug: null,
+        rightPanelOpen: true,
+        rightPanelMode: 'info',
+        fileBrowserOpen: false,
+      }),
+    ).toBe('/threads/th-42');
+
+    expect(
+      buildStudioUrl({
+        centerView: 'thread',
+        threadId: 'th-42',
+        projectId: null,
+        wikiSlug: null,
+        rightPanelOpen: true,
+        rightPanelMode: 'editor',
+        fileBrowserOpen: true,
+        activeEditorFile: 'rtl/cache_ctrl.sv',
+        scrollPostSeq: 6,
+      }),
+    ).toBe('/threads/th-42?panel=editor&file=rtl%2Fcache_ctrl.sv&tree=1#post-6');
+
+    expect(
+      buildStudioUrl({
+        centerView: 'project-wiki',
+        threadId: 'th-42',
+        projectId: 'proj-alpha',
+        wikiSlug: 'overview',
+        rightPanelOpen: true,
+        rightPanelMode: 'info',
+        fileBrowserOpen: false,
+      }),
+    ).toBe('/projects/proj-alpha/wiki/overview');
+  });
+
+  it('resolves threads by either canonical id or numeric iid', () => {
+    const first = INITIAL_THREADS[0]!;
+    expect(resolveThreadFromRef(INITIAL_THREADS, first.id)?.id).toBe(first.id);
+    expect(resolveThreadFromRef(INITIAL_THREADS, String(first.iid))?.id).toBe(first.id);
+    expect(resolveThreadFromRef(INITIAL_THREADS, 'missing-thread')).toBeUndefined();
+  });
+});

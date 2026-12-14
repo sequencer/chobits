@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useStudio } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
+import { formatMentionHandle } from '../lib/identityPrettifier';
 import {
   translateIdentityStatus,
   translateRoleLabel,
@@ -60,7 +61,9 @@ export function IdentityPopover(): JSX.Element | null {
   const [webglFailed, setWebglFailed] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: 24, top: 64 });
 
-  const addr = identityPopover ? identityPopover.address.replace(/^@/, '') : null;
+  const rawAddr = identityPopover ? identityPopover.address.replace(/^@/, '') : null;
+  const resolvedInfo = rawAddr ? getIdentity(rawAddr) : undefined;
+  const addr = resolvedInfo?.address ?? rawAddr;
 
   useEffect(() => {
     setCopied(false);
@@ -219,7 +222,7 @@ export function IdentityPopover(): JSX.Element | null {
   const parsed = parseIdentityAddress(addr);
   const namePart = parsed.name;
   const siteId = parsed.site;
-  const info = getIdentity(addr);
+  const info = resolvedInfo ?? getIdentity(addr);
   const siteInfo = sites.find((s) => s.id === (info?.site ?? siteId));
 
   const activeThread = threads.find((tItem) => tItem.id === activeThreadId) ?? null;
@@ -227,17 +230,22 @@ export function IdentityPopover(): JSX.Element | null {
   const showThreadRow = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canRead);
   const canMention = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canTalk);
 
-  const participant = activeThread?.participants.find((p) => p.address === addr);
+  const participant = activeThread?.participants.find(
+    (p) => p.address === addr || (rawAddr !== null && p.address === rawAddr),
+  );
   const hasRunning =
     activeThread?.items.some(
-      (item) => item.type === 'run' && item.agent === addr && item.status === 'running',
+      (item) =>
+        item.type === 'run' &&
+        (item.agent === addr || (rawAddr !== null && item.agent === rawAddr)) &&
+        item.status === 'running',
     ) ?? false;
   const targetAccess = activeThread ? getThreadAccess(activeThread, addr) : null;
 
   const titleText = info ? info.displayName : namePart;
 
   const handleCopy = (): void => {
-    const full = `@${addr}`;
+    const full = `@${parsed.canonical}`;
     if (
       typeof navigator !== 'undefined' &&
       navigator.clipboard &&
@@ -250,7 +258,7 @@ export function IdentityPopover(): JSX.Element | null {
 
   const handleMention = (): void => {
     if (activeThread && canMention) {
-      insertTextIntoComposer(activeThread.id, `@${addr} `);
+      insertTextIntoComposer(activeThread.id, `${formatMentionHandle(addr)} `);
     }
     setIdentityPopover(null);
   };
@@ -278,7 +286,7 @@ export function IdentityPopover(): JSX.Element | null {
             >
               <img
                 src={getAvatarDataUri(addr)}
-                alt={`@${addr}`}
+                alt={formatMentionHandle(addr)}
                 style={{
                   width: '124px',
                   height: '124px',
@@ -309,7 +317,7 @@ export function IdentityPopover(): JSX.Element | null {
                     >
                       {translateIdentityStatus(info.status, tc)}
                     </span>
-                    {info.kind === 'human' && addr === viewer ? (
+                    {info.kind === 'human' && (addr === viewer || rawAddr === viewer) ? (
                       <span className="gl-badge blue">{t('signedInBadge')}</span>
                     ) : null}
                   </>
@@ -321,7 +329,7 @@ export function IdentityPopover(): JSX.Element | null {
                 <IdentityBadge address={addr} alwaysFull disablePopover />
               </div>
               {parsed.uuid ? (
-                <div className="gl-id-popover-sub mono" title={parsed.canonical}>
+                <div className="gl-id-popover-sub mono">
                   <span
                     className="gl-badge"
                     style={{ padding: '0 5px', fontSize: '10px' }}

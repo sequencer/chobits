@@ -61,4 +61,25 @@ describe('MarkdownBody GFM rendering', () => {
     expect(html).toContain('class="shiki-code-block"');
     expect(html).toContain('data-lang="systemverilog"');
   });
+
+  it('prettifies @name~uuid@site, @name@site, and unique bare @name mentions without exposing UUIDs', () => {
+    const uuid = 'af17423b-5499-86f2-b35c-80ee61dd2617';
+    const md = [
+      `Hi @alice~${uuid}@laptop, check @codex-5.3@laptop and unique @bob.`,
+      `Keep email test@example.com plain, keep ~~@alice~${uuid}@laptop~~ strikethrough handled,`,
+      `and strip UUID in \`alice~${uuid}@laptop\`.`,
+    ].join('\n');
+
+    const html = renderBody(md);
+    const visibleText = html.replace(/<[^>]+>/g, '');
+    expect(visibleText).not.toContain(uuid);
+    expect(html).toContain('gl-mention-chip');
+    expect(html).toContain('<span class="id-name">alice</span>');
+    expect(html).toContain('<span class="id-site">@laptop</span>');
+    expect(html).toContain('<span class="id-name">codex-5.3</span>');
+    expect(html).toContain('<span class="id-name">bob</span>');
+    expect(html).toContain('<del>');
+    expect(html).toContain('test@example.com');
+    expect(html).toContain('<code class="md-inline-code">alice@laptop</code>');
+  });
 });

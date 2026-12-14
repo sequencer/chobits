@@ -1,7 +1,7 @@
 export type ThemeMode = 'light' | 'dark';
 export type DeploymentMode = 'local' | 'federation';
 export type CenterViewMode = 'dashboard' | 'wiki' | 'project' | 'project-wiki' | 'thread' | 'settings';
-export type RightPanelMode = 'info' | 'runs' | 'editor';
+export type RightPanelMode = 'info' | 'runs' | 'editor' | 'devtools';
 export type SidebarThreadFilter = 'all' | 'subscribed' | 'mentions';
 export type TimelineFilter = 'conversation' | 'all';
 export type ProjectPermission = 'read' | 'talk' | 'admin';

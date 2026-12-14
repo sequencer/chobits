@@ -22,6 +22,12 @@ import {
   type DshTokenRingKey,
 } from '../../lib/dshContextTelemetry';
 import { formatCompactTokens, formatUsd } from '../../lib/harnessTelemetry';
+import {
+  formatVisibleAddress,
+  formatVisibleName,
+  prettifyPlainTextMentions,
+} from '../../lib/identityPrettifier';
+import { formatLocalDateTime, formatLocalTime } from '../../lib/localTime';
 import type { RunToolEvent, Thread, ThreadRunItem } from '../../types/models';
 
 export interface AgentRunsSidebarProps {
@@ -214,11 +220,11 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
     }
   };
 
+  const visibleAgentAddress = formatVisibleAddress(selectedRun.agent);
   const harnessSub = agentInfo
     ? `${agentInfo.harness ?? 'harness'} · ${agentInfo.model ?? 'default'}`
-    : selectedRun.agent;
-  const selectedAgentName =
-    agentInfo?.name ?? selectedRun.agent.split('@')[0] ?? selectedRun.agent;
+    : visibleAgentAddress;
+  const selectedAgentName = agentInfo?.name ?? formatVisibleName(selectedRun.agent);
 
   return (
     <div className="dsh-stack">
@@ -242,7 +248,7 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
               <button
                 type="button"
                 className="gl-gate-mini-btn mono"
-                title={tp('harnessCompactTitle', { address: selectedRun.agent })}
+                title={tp('harnessCompactTitle', { address: visibleAgentAddress })}
                 onClick={() =>
                   compactAgentContext(
                     thread.id,
@@ -268,7 +274,7 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
           >
             <span className="gl-agent-dropdown-label">
               <Avatar address={selectedRun.agent} size="xs" disablePopover />
-              <span className="gl-agent-dropdown-name" title={selectedRun.agent}>
+              <span className="gl-agent-dropdown-name" title={visibleAgentAddress}>
                 {selectedAgentName}
               </span>
             </span>
@@ -287,7 +293,8 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
             >
               {agentOptions.map((opt) => {
                 const info = getIdentity(opt.agent);
-                const optName = info?.name ?? opt.agent.split('@')[0] ?? opt.agent;
+                const optName = info?.name ?? formatVisibleName(opt.agent);
+                const visibleOptAddr = formatVisibleAddress(opt.agent);
                 const isSelected = opt.agent === selectedRun.agent;
                 return (
                   <button
@@ -302,7 +309,7 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
                     }}
                   >
                     <Avatar address={opt.agent} size="xs" disablePopover />
-                    <span className="gl-agent-dropdown-name" title={opt.agent}>
+                    <span className="gl-agent-dropdown-name" title={visibleOptAddr}>
                       {optName}
                     </span>
                   </button>
@@ -640,7 +647,7 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
               <strong>{selectedStep.runId}</strong> · {selectedStep.label}
             </span>
             <span className="mono" style={{ color: 'var(--text-muted)' }}>
-              {selectedStep.startedAt}
+              {formatLocalDateTime(selectedStep.startedAt)}
             </span>
           </div>
 
@@ -737,11 +744,11 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
                     className={`gl-badge ${eventKindBadgeClass(ev.kind)}`}
                     style={{ flexShrink: 0 }}
                   >
-                    {translateEventKind(ev.kind)} &middot; {ev.time}
+                    {translateEventKind(ev.kind)} &middot; {formatLocalTime(ev.time)}
                   </span>
                 </div>
                 <div className="mono" style={{ color: 'var(--text-secondary)' }}>
-                  {ev.detail}
+                  {prettifyPlainTextMentions(ev.detail, { mode: 'name-only' })}
                 </div>
               </div>
             ))}

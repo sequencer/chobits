@@ -1,6 +1,13 @@
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, useContext, type ReactNode } from 'react';
+import { StudioContext } from '../api/studioContext';
 import { IdentityBadge } from '../components/IdentityBadge';
 import { ShikiCodeBlock } from '../components/ShikiCodeBlock';
+import type { Identity } from '../types/models';
+import {
+  formatVisibleName,
+  resolveUniqueBareMention,
+  stripAddressUuids,
+} from './identityPrettifier';
 
 export interface MarkdownBodyProps {
   text: string;
@@ -21,13 +28,17 @@ interface InlineFlags {
   strike: boolean;
 }
 
+const MENTION_LOCAL_PART = '[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*';
+const MENTION_SITE_PART = '[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*';
+const HEX_UUID_PART = '[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]{4,}){0,4}';
+
 function buildInlinePattern(flags: InlineFlags): RegExp {
   const parts: string[] = ['`(?<inlineCode>[^`]+)`'];
   if (flags.bold) {
     parts.push('\\*\\*(?<bold>[^*]+)\\*\\*');
   }
   if (flags.strike) {
-    parts.push('~~(?<strike>[^~]+)~~');
+    parts.push('~~(?<strike>(?:[^~]|~(?!~))+)~~');
   }
   if (flags.italic) {
     parts.push('\\*(?<italic>[^\\s*](?:[^*]*?[^\\s*])?)\\*');
@@ -35,15 +46,35 @@ function buildInlinePattern(flags: InlineFlags): RegExp {
   parts.push(
     '\\[(?<linkText>[^\\]]+)\\]\\((?<linkUrl>(?:https?:\\/\\/|mailto:)[^\\s)]+)\\)',
     'misaka-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
-    '@(?<mention>[A-Za-z0-9._-]+@[A-Za-z0-9._-]+)',
+    `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART})`,
+    `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${MENTION_LOCAL_PART}~${HEX_UUID_PART})(?![A-Za-z0-9_~@-])`,
+    `(?<![A-Za-z0-9._~@-])@(?<bareMention>${MENTION_LOCAL_PART})(?![A-Za-z0-9_~@-])`,
     '(?<seqPrefix>^|[\\s(])#(?<seqNum>\\d+)\\b',
   );
   return new RegExp(parts.join('|'), 'g');
 }
 
+function renderMentionNode(
+  rawAddress: string,
+  key: string,
+  hasStudio: boolean,
+): ReactNode {
+  if (hasStudio) {
+    return <IdentityBadge key={key} asMentionChip address={rawAddress} />;
+  }
+  return (
+    <span key={key} className="gl-id gl-mention-chip">
+      <span className="id-at">@</span>
+      <span className="id-name">{formatVisibleName(rawAddress)}</span>
+    </span>
+  );
+}
+
 function renderInline(
   text: string,
   keyPrefix: string,
+  identities: readonly Identity[],
+  hasStudio: boolean,
   onOpenFile?: (path: string) => void,
   onJumpSeq?: (seq: number) => void,
   flags: InlineFlags = { bold: true, italic: true, strike: true },
@@ -56,7 +87,7 @@ function renderInline(
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
+      nodes.push(stripAddressUuids(text.slice(lastIndex, match.index)));
     }
 
     const tokenKey = `${keyPrefix}-t-${tokenIdx++}`;
@@ -65,13 +96,13 @@ function renderInline(
     if (groups.inlineCode !== undefined) {
       nodes.push(
         <code key={tokenKey} className="md-inline-code">
-          {groups.inlineCode}
+          {stripAddressUuids(groups.inlineCode)}
         </code>,
       );
     } else if (groups.bold !== undefined) {
       nodes.push(
         <strong key={tokenKey}>
-          {renderInline(groups.bold, tokenKey, onOpenFile, onJumpSeq, {
+          {renderInline(groups.bold, tokenKey, identities, hasStudio, onOpenFile, onJumpSeq, {
             ...flags,
             bold: false,
           })}
@@ -80,7 +111,7 @@ function renderInline(
     } else if (groups.strike !== undefined) {
       nodes.push(
         <del key={tokenKey}>
-          {renderInline(groups.strike, tokenKey, onOpenFile, onJumpSeq, {
+          {renderInline(groups.strike, tokenKey, identities, hasStudio, onOpenFile, onJumpSeq, {
             ...flags,
             strike: false,
           })}
@@ -89,7 +120,7 @@ function renderInline(
     } else if (groups.italic !== undefined) {
       nodes.push(
         <em key={tokenKey}>
-          {renderInline(groups.italic, tokenKey, onOpenFile, onJumpSeq, {
+          {renderInline(groups.italic, tokenKey, identities, hasStudio, onOpenFile, onJumpSeq, {
             ...flags,
             italic: false,
           })}
@@ -98,7 +129,7 @@ function renderInline(
     } else if (groups.linkText !== undefined && groups.linkUrl !== undefined) {
       nodes.push(
         <a key={tokenKey} href={groups.linkUrl} target="_blank" rel="noreferrer">
-          {groups.linkText}
+          {stripAddressUuids(groups.linkText)}
         </a>,
       );
     } else if (groups.fileRaw !== undefined) {
@@ -123,7 +154,16 @@ function renderInline(
         nodes.push(trailing);
       }
     } else if (groups.mention !== undefined) {
-      nodes.push(<IdentityBadge key={tokenKey} asMentionChip address={groups.mention} />);
+      nodes.push(renderMentionNode(groups.mention, tokenKey, hasStudio));
+    } else if (groups.uuidMention !== undefined) {
+      nodes.push(renderMentionNode(groups.uuidMention, tokenKey, hasStudio));
+    } else if (groups.bareMention !== undefined) {
+      const resolved = resolveUniqueBareMention(groups.bareMention, identities);
+      if (resolved) {
+        nodes.push(renderMentionNode(resolved.address, tokenKey, hasStudio));
+      } else {
+        nodes.push(`@${groups.bareMention}`);
+      }
     } else if (groups.seqNum !== undefined) {
       const seqNum = Number(groups.seqNum);
       if (groups.seqPrefix) {
@@ -149,7 +189,7 @@ function renderInline(
   }
 
   if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex));
+    nodes.push(stripAddressUuids(text.slice(lastIndex)));
   }
 
   return nodes;
@@ -189,6 +229,8 @@ function renderHeading(level: number, key: string, content: ReactNode): ReactNod
 function renderTextBlock(
   block: string,
   blockKey: string,
+  identities: readonly Identity[],
+  hasStudio: boolean,
   onOpenFile?: (path: string) => void,
   onJumpSeq?: (seq: number) => void,
 ): ReactNode[] {
@@ -207,7 +249,7 @@ function renderTextBlock(
         renderHeading(
           headingMatch[1].length,
           hKey,
-          renderInline(headingMatch[2].trim(), hKey, onOpenFile, onJumpSeq),
+          renderInline(headingMatch[2].trim(), hKey, identities, hasStudio, onOpenFile, onJumpSeq),
         ),
       );
       i++;
@@ -231,7 +273,14 @@ function renderTextBlock(
             <tr>
               {headers.map((cell, cIdx) => (
                 <th key={`${tblKey}-th-${cIdx}`}>
-                  {renderInline(cell, `${tblKey}-th-${cIdx}`, onOpenFile, onJumpSeq)}
+                  {renderInline(
+                    cell,
+                    `${tblKey}-th-${cIdx}`,
+                    identities,
+                    hasStudio,
+                    onOpenFile,
+                    onJumpSeq,
+                  )}
                 </th>
               ))}
             </tr>
@@ -245,6 +294,8 @@ function renderTextBlock(
                       {renderInline(
                         cells[cIdx] ?? '',
                         `${tblKey}-td-${rIdx}-${cIdx}`,
+                        identities,
+                        hasStudio,
                         onOpenFile,
                         onJumpSeq,
                       )}
@@ -275,13 +326,29 @@ function renderTextBlock(
               return (
                 <li key={`${ulKey}-${liIdx}`} className="md-task-item">
                   <input type="checkbox" checked={checked} readOnly />
-                  <span>{renderInline(body, `${ulKey}-${liIdx}`, onOpenFile, onJumpSeq)}</span>
+                  <span>
+                    {renderInline(
+                      body,
+                      `${ulKey}-${liIdx}`,
+                      identities,
+                      hasStudio,
+                      onOpenFile,
+                      onJumpSeq,
+                    )}
+                  </span>
                 </li>
               );
             }
             return (
               <li key={`${ulKey}-${liIdx}`}>
-                {renderInline(itemText, `${ulKey}-${liIdx}`, onOpenFile, onJumpSeq)}
+                {renderInline(
+                  itemText,
+                  `${ulKey}-${liIdx}`,
+                  identities,
+                  hasStudio,
+                  onOpenFile,
+                  onJumpSeq,
+                )}
               </li>
             );
           })}
@@ -300,7 +367,14 @@ function renderTextBlock(
         <ol key={olKey}>
           {listItems.map((itemText, liIdx) => (
             <li key={`${olKey}-${liIdx}`}>
-              {renderInline(itemText, `${olKey}-${liIdx}`, onOpenFile, onJumpSeq)}
+              {renderInline(
+                itemText,
+                `${olKey}-${liIdx}`,
+                identities,
+                hasStudio,
+                onOpenFile,
+                onJumpSeq,
+              )}
             </li>
           ))}
         </ol>,
@@ -319,7 +393,7 @@ function renderTextBlock(
           {qLines.map((qLine, qIdx) => (
             <Fragment key={`${bqKey}-${qIdx}`}>
               {qIdx > 0 && <br />}
-              {renderInline(qLine, `${bqKey}-${qIdx}`, onOpenFile, onJumpSeq)}
+              {renderInline(qLine, `${bqKey}-${qIdx}`, identities, hasStudio, onOpenFile, onJumpSeq)}
             </Fragment>
           ))}
         </blockquote>,
@@ -352,7 +426,7 @@ function renderTextBlock(
           {pLines.map((pLine, pIdx) => (
             <Fragment key={`${pKey}-${pIdx}`}>
               {pIdx > 0 && <br />}
-              {renderInline(pLine, `${pKey}-${pIdx}`, onOpenFile, onJumpSeq)}
+              {renderInline(pLine, `${pKey}-${pIdx}`, identities, hasStudio, onOpenFile, onJumpSeq)}
             </Fragment>
           ))}
         </p>,
@@ -364,10 +438,67 @@ function renderTextBlock(
 }
 
 /**
+ * Renders inline `@identity` mentions and strips `~<uuid>` tokens inside single-line prose
+ * (such as timeline system events or sidebar project descriptions).
+ */
+export function InlineMentionText({ text }: { text: string }) {
+  const studioCtx = useContext(StudioContext);
+  const identities = studioCtx?.identities ?? [];
+  const hasStudio = Boolean(studioCtx);
+  const pattern = new RegExp(
+    [
+      '`(?<inlineCode>[^`]+)`',
+      `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART})`,
+      `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${MENTION_LOCAL_PART}~${HEX_UUID_PART})(?![A-Za-z0-9_~@-])`,
+      `(?<![A-Za-z0-9._~@-])@(?<bareMention>${MENTION_LOCAL_PART})(?![A-Za-z0-9_~@-])`,
+    ].join('|'),
+    'g',
+  );
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let tokenIdx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(stripAddressUuids(text.slice(lastIndex, match.index)));
+    }
+    const tokenKey = `inline-m-${tokenIdx++}`;
+    const groups = match.groups ?? {};
+    if (groups.inlineCode !== undefined) {
+      nodes.push(
+        <code key={tokenKey} className="md-inline-code">
+          {stripAddressUuids(groups.inlineCode)}
+        </code>,
+      );
+    } else if (groups.mention !== undefined) {
+      nodes.push(renderMentionNode(groups.mention, tokenKey, hasStudio));
+    } else if (groups.uuidMention !== undefined) {
+      nodes.push(renderMentionNode(groups.uuidMention, tokenKey, hasStudio));
+    } else if (groups.bareMention !== undefined) {
+      const resolved = resolveUniqueBareMention(groups.bareMention, identities);
+      if (resolved) {
+        nodes.push(renderMentionNode(resolved.address, tokenKey, hasStudio));
+      } else {
+        nodes.push(`@${groups.bareMention}`);
+      }
+    }
+    lastIndex = pattern.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    nodes.push(stripAddressUuids(text.slice(lastIndex)));
+  }
+  return <>{nodes}</>;
+}
+
+/**
  * Interactive GFM Markdown renderer for thread notes, summaries, and Composer preview,
  * preserving Misakas `@identity`, `misaka-file://`, and `#seq` links plus Shiki code blocks.
  */
 export function MarkdownBody({ text, onOpenFile, onJumpSeq }: MarkdownBodyProps) {
+  const studioCtx = useContext(StudioContext);
+  const identities = studioCtx?.identities ?? [];
+  const hasStudio = Boolean(studioCtx);
+
   const normalized = (text || '').replace(/\r\n/g, '\n');
   if (!normalized.trim()) {
     return null;
@@ -384,12 +515,14 @@ export function MarkdownBody({ text, onOpenFile, onJumpSeq }: MarkdownBodyProps)
       const textChunk = normalized.slice(lastIndex, match.index);
       const blocks = textChunk.split(/\n{2,}/).filter((b) => b.trim().length > 0);
       for (const block of blocks) {
-        parts.push(...renderTextBlock(block, `seg-${segIdx++}`, onOpenFile, onJumpSeq));
+        parts.push(
+          ...renderTextBlock(block, `seg-${segIdx++}`, identities, hasStudio, onOpenFile, onJumpSeq),
+        );
       }
     }
 
     const lang = match[1] ?? '';
-    const code = (match[2] ?? '').replace(/\n$/, '');
+    const code = stripAddressUuids((match[2] ?? '').replace(/\n$/, ''));
     parts.push(<ShikiCodeBlock key={`code-${segIdx++}`} code={code} language={lang || undefined} />);
 
     lastIndex = codeBlockRegex.lastIndex;
@@ -399,7 +532,9 @@ export function MarkdownBody({ text, onOpenFile, onJumpSeq }: MarkdownBodyProps)
     const tail = normalized.slice(lastIndex);
     const blocks = tail.split(/\n{2,}/).filter((b) => b.trim().length > 0);
     for (const block of blocks) {
-      parts.push(...renderTextBlock(block, `seg-${segIdx++}`, onOpenFile, onJumpSeq));
+      parts.push(
+        ...renderTextBlock(block, `seg-${segIdx++}`, identities, hasStudio, onOpenFile, onJumpSeq),
+      );
     }
   }
 

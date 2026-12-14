@@ -11,6 +11,13 @@ import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
+import {
+  formatMentionHandle,
+  formatVisibleAddress,
+  formatVisibleName,
+  prettifyComposerChange,
+  prettifyPlainTextMentions,
+} from '../../lib/identityPrettifier';
 import { MarkdownBody } from '../../lib/markdownLite';
 import type {
   Attachment,
@@ -180,15 +187,25 @@ export function Composer({ thread }: ComposerProps) {
     : null;
 
   const replySnippetSource = replyTarget?.quoteText ?? targetPost?.body ?? '';
-  const replySnippetClean = replySnippetSource.replace(/\s+/g, ' ').trim();
+  const replySnippetClean = prettifyPlainTextMentions(replySnippetSource, { mode: 'name-only' })
+    .replace(/\s+/g, ' ')
+    .trim();
   const replySnippet =
     replySnippetClean.slice(0, 72) + (replySnippetClean.length > 72 ? '...' : '');
 
   const handleDraftChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
-    const val = e.target.value;
+    const rawVal = e.target.value;
+    const rawCursor = e.target.selectionStart ?? rawVal.length;
+    const prettified = prettifyComposerChange(rawVal, rawCursor);
+    const val = prettified.value;
     setComposerDraft(thread.id, val);
-    const cursorPos = e.target.selectionStart ?? val.length;
-    const beforeCursor = val.slice(0, cursorPos);
+    if (val !== rawVal && textareaRef.current) {
+      const targetEl = textareaRef.current;
+      window.requestAnimationFrame(() => {
+        targetEl.setSelectionRange(prettified.cursor, prettified.cursor);
+      });
+    }
+    const beforeCursor = val.slice(0, prettified.cursor);
     const match = beforeCursor.match(/@([A-Za-z0-9._-]*)$/);
     if (match) {
       setMentionQuery(match[1] ?? '');
@@ -199,7 +216,7 @@ export function Composer({ thread }: ComposerProps) {
 
   const handleInsertMention = (address: string) => {
     const el = textareaRef.current;
-    const snippet = `@${address} `;
+    const snippet = `${formatMentionHandle(address)} `;
     setEditorMode('write');
 
     if (el) {
@@ -224,7 +241,7 @@ export function Composer({ thread }: ComposerProps) {
 
   const handleAddReplyMention = (author: string) => {
     setEditorMode('write');
-    const token = `@${author}`;
+    const token = formatMentionHandle(author);
     if (!draft.includes(token)) {
       const sep = draft.length === 0 || /[\s\n]$/.test(draft) ? '' : ' ';
       setComposerDraft(thread.id, `${draft}${sep}${token} `);
@@ -287,12 +304,13 @@ export function Composer({ thread }: ComposerProps) {
   const renderWakeChip = (entry: WakeEntry, kind: 'wake' | 'notify') => {
     const isMentioned = entry.reason === 'mention';
     const actionLabel = kind === 'wake' ? t('willWakeAction') : t('willNotifyAction');
+    const visibleAddress = formatVisibleAddress(entry.address);
     const title = t('wakeChipTooltip', {
       action: actionLabel,
-      address: entry.address,
+      address: visibleAddress,
       reason: translateWakeReason(entry.reason),
     });
-    const skipTitle = t('skipTurnTooltip', { address: entry.address });
+    const skipTitle = t('skipTurnTooltip', { address: visibleAddress });
     return (
       <span
         key={entry.address}
@@ -412,7 +430,7 @@ export function Composer({ thread }: ComposerProps) {
                     onClick={() => handleAddReplyMention(replyTarget.author)}
                   >
                     {t('addReplyMention', {
-                      name: replyTarget.author.split('@')[0] ?? replyTarget.author,
+                      name: formatVisibleName(replyTarget.author),
                     })}
                   </button>
                   <button

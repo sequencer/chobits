@@ -13,7 +13,13 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import { MarkdownBody } from '../../lib/markdownLite';
+import {
+  formatVisibleAddress,
+  prettifyComposerText,
+  prettifyPlainTextMentions,
+} from '../../lib/identityPrettifier';
+import { formatLocalDateTime } from '../../lib/localTime';
+import { InlineMentionText, MarkdownBody } from '../../lib/markdownLite';
 import {
   ancestorSeqsOf,
   buildRedditCommentTree,
@@ -81,7 +87,9 @@ function plainSnippet(body: string, maxLen = 96): string {
     body
       .split(/\r?\n/)
       .find((l) => l.trim() && !l.trim().startsWith('>')) ?? body;
-  const cleaned = line.replace(/\s+/g, ' ').trim();
+  const cleaned = prettifyPlainTextMentions(line, { mode: 'name-only' })
+    .replace(/\s+/g, ' ')
+    .trim();
   if (cleaned.length <= maxLen) return cleaned;
   return `${cleaned.slice(0, maxLen - 3)}...`;
 }
@@ -341,12 +349,15 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
         }
       }
 
-      const sourceText = selectedText || post.body.trim();
+      const sourceText = prettifyComposerText(selectedText || post.body.trim());
       const quotedLines = sourceText
         .split(/\r?\n/)
         .map((line) => (line.length ? `> ${line}` : '>'))
         .join('\n');
-      const quoteHeader = t('quoteBlockHeader', { author: post.author, seq: post.seq });
+      const quoteHeader = t('quoteBlockHeader', {
+        author: formatVisibleAddress(post.author),
+        seq: post.seq,
+      });
       const quoteBlock = `${quoteHeader}\n${quotedLines}\n\n`;
 
       expandPathToSeq(post.seq);
@@ -430,15 +441,20 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
   );
 
   const renderEventRow = (item: ThreadEventItem): ReactNode => (
-    <div key={item.id} className="rd-activity-event">
+    <div key={item.id} className="rd-activity-event" data-devtools-event-id={item.id}>
       <span className="gl-spine-dot">{eventIconForAction(item.action)}</span>
       <div className="gl-sys-content">
         <span>
-          <IdentityBadge address={item.actor} /> {item.action}
-          {item.detail ? ` — ${item.detail}` : ''}
+          <IdentityBadge address={item.actor} /> <InlineMentionText text={item.action} />
+          {item.detail ? (
+            <>
+              {' '}
+              — <InlineMentionText text={item.detail} />
+            </>
+          ) : null}
         </span>
         <span style={{ whiteSpace: 'nowrap', color: 'var(--text-muted)' }}>
-          {item.createdAt}
+          {formatLocalDateTime(item.createdAt)}
         </span>
       </div>
     </div>
@@ -449,7 +465,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     const badgeCls = runStatusBadgeClass(run.status);
 
     return (
-      <div key={run.id} className="rd-activity-run">
+      <div key={run.id} className="rd-activity-run" data-devtools-run-id={run.runId}>
         <span className={`gl-spine-dot ${dotCls}`}>
           {run.status === 'running' ? (
             <span className="gl-spinner" />
@@ -533,7 +549,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
           <Avatar address={post.author} size="xs" disablePopover />
           <IdentityBadge address={post.author} />
           <span className="gl-note-time">
-            #{post.seq} &middot; {post.createdAt}
+            #{post.seq} &middot; {formatLocalDateTime(post.createdAt)}
           </span>
           <span className="rd-collapsed-snippet">{plainSnippet(post.body, 88)}</span>
           <span className="gl-badge neutral">
@@ -617,7 +633,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
                     </a>
                   )}
                   <span className="gl-note-time">
-                    #{post.seq} &middot; {post.createdAt}
+                    #{post.seq} &middot; {formatLocalDateTime(post.createdAt)}
                   </span>
                 </div>
 
@@ -740,7 +756,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
   };
 
   return (
-    <div ref={timelineWrapRef}>
+    <div ref={timelineWrapRef} data-devtools-chat-root="true">
       <div className="gl-activity-bar">
         <h2>{t('activityHeading')}</h2>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

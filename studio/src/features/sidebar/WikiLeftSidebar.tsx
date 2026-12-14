@@ -7,7 +7,7 @@ import {
   Plus,
   Search,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { useSliceT } from '../../i18n';
@@ -17,12 +17,13 @@ import type { Project } from '../../types/models';
 
 export interface WikiLeftSidebarProps {
   project: Project;
+  resizeHandle?: ReactNode;
 }
 
 /**
  * Left documentation sidebar displayed in Project Wiki view with collapsible Content Groups.
  */
-export function WikiLeftSidebar({ project }: WikiLeftSidebarProps) {
+export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const {
     viewer,
@@ -231,6 +232,7 @@ export function WikiLeftSidebar({ project }: WikiLeftSidebarProps) {
           </span>
         </button>
       </div>
+      {resizeHandle}
     </aside>
   );
 }

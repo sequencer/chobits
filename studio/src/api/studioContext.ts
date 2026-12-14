@@ -180,6 +180,7 @@ export interface StudioApi {
 }
 
 export interface StudioContextValue extends StudioApi {
+  bootstrapSettled: boolean;
   backendConnected: boolean;
   deploymentMode: DeploymentMode;
   isSiteAdmin: boolean;

@@ -3,6 +3,8 @@ import type { FormEvent, JSX, MouseEvent } from 'react';
 import { useStudio } from '../api/studioContext';
 import { getSameSiteShareTargetsHelper } from '../api/studioStore';
 import { parseIdentityAddress } from '../api/wakePlan';
+import { formatMentionHandle, formatVisibleAddress } from '../lib/identityPrettifier';
+import { formatLocalDateTime } from '../lib/localTime';
 import { translateIdentityStatus, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';
@@ -158,7 +160,7 @@ export function DirectoryModal(): JSX.Element | null {
 
   const handleMention = (address: string): void => {
     if (!activeThread || !canTalkInThread) return;
-    insertTextIntoComposer(activeThread.id, `@${address} `);
+    insertTextIntoComposer(activeThread.id, `${formatMentionHandle(address)} `);
     if (!isViewingThread) {
       openThread(activeThread.id);
     }
@@ -255,7 +257,7 @@ export function DirectoryModal(): JSX.Element | null {
                       [id.address]: e.target.value,
                     }))
                   }
-                  aria-label={t('shareTargetAriaLabel', { addr: id.address })}
+                  aria-label={t('shareTargetAriaLabel', { addr: formatVisibleAddress(id.address) })}
                   disabled={availableShareTargets.length === 0}
                   style={{
                     flex: 1,
@@ -303,7 +305,7 @@ export function DirectoryModal(): JSX.Element | null {
                     <IdentityBadge address={share.granteeAddress} disablePopover />
                     <button
                       type="button"
-                      aria-label={t('revokeShareAriaLabel', { addr: share.granteeAddress })}
+                      aria-label={t('revokeShareAriaLabel', { addr: formatVisibleAddress(share.granteeAddress) })}
                       title={t('revokeShareTitle')}
                       onClick={() => revokeResourceShare(share.id)}
                       style={{
@@ -560,11 +562,9 @@ export function DirectoryModal(): JSX.Element | null {
                           {req.peerSpiffeId}
                         </div>
                       ) : null}
-                      {(req.peerSiteUuid || req.peerPublicKeyB64) ? (
+                      {req.peerPublicKeyB64 ? (
                         <div className="mono" style={{ fontSize: '10.5px', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>
-                          {req.peerSiteUuid ? `uuid:${req.peerSiteUuid}` : ''}
-                          {req.peerSiteUuid && req.peerPublicKeyB64 ? ' · ' : ''}
-                          {req.peerPublicKeyB64 ? `pk:${req.peerPublicKeyB64.slice(0, 16)}...` : ''}
+                          {`pk:${req.peerPublicKeyB64.slice(0, 16)}...`}
                         </div>
                       ) : null}
                       {req.status === 'pending' ? (
@@ -592,8 +592,8 @@ export function DirectoryModal(): JSX.Element | null {
                         )
                       ) : req.decidedBy ? (
                         <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: 'auto' }}>
-                          {t('pairDecidedBy', { actor: req.decidedBy })}
-                          {req.decidedAt ? ` · ${req.decidedAt}` : ''}
+                          {t('pairDecidedBy', { actor: formatVisibleAddress(req.decidedBy) })}
+                          {req.decidedAt ? ` · ${formatLocalDateTime(req.decidedAt)}` : ''}
                         </div>
                       ) : null}
                     </div>

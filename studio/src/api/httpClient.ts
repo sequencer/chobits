@@ -21,6 +21,12 @@ import type {
   WorkspaceFile,
   WorkspaceGitRepo,
 } from '../types/models';
+import {
+  recordHttpFailure,
+  recordHttpStart,
+  recordHttpSuccess,
+  recordSseFrame,
+} from './devtoolsRecorder';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -90,11 +96,36 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     });
   }
 
-  const res = await fetch(path, {
-    credentials: 'same-origin',
-    ...init,
-    headers,
+  let parsedReqBody: unknown;
+  if (typeof init?.body === 'string' && init.body.trim()) {
+    try {
+      parsedReqBody = JSON.parse(init.body);
+    } catch {
+      parsedReqBody = init.body;
+    }
+  } else if (init?.body !== undefined) {
+    parsedReqBody = String(init.body);
+  }
+
+  const captureId = recordHttpStart({
+    method: init?.method ?? 'GET',
+    url: path,
+    requestHeaders: headers,
+    requestBody: parsedReqBody,
   });
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      credentials: 'same-origin',
+      ...init,
+      headers,
+    });
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    recordHttpFailure(captureId, null, errMsg);
+    throw err;
+  }
 
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -107,18 +138,23 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep status message
     }
+    recordHttpFailure(captureId, res.status, msg);
     throw new ApiError(res.status, msg);
   }
 
   if (res.status === 204) {
+    recordHttpSuccess(captureId, res.status, null);
     return undefined as T;
   }
 
   const text = await res.text();
   if (!text) {
+    recordHttpSuccess(captureId, res.status, null);
     return undefined as T;
   }
-  return JSON.parse(text) as T;
+  const parsedRes = JSON.parse(text) as T;
+  recordHttpSuccess(captureId, res.status, parsedRes);
+  return parsedRes;
 }
 
 function enc(value: string): string {
@@ -149,6 +185,7 @@ export function openStudioEventStream(
     } catch {
       // Non-JSON payload
     }
+    recordSseFrame(type, rawData, payload);
     onEvent({ type, payload });
   };
 

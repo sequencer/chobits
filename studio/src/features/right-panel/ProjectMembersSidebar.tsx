@@ -6,6 +6,13 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import type { CommonKey } from '../../i18n/common';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
+import {
+  formatMentionHandle,
+  formatVisibleAddress,
+  prettifyComposerText,
+} from '../../lib/identityPrettifier';
+import { formatLocalDate } from '../../lib/localTime';
+import { InlineMentionText } from '../../lib/markdownLite';
 import type { Project, ProjectPermission } from '../../types/models';
 
 export interface ProjectMembersSidebarProps {
@@ -99,7 +106,7 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
               type="button"
               className="btn-subtle"
               onClick={() => {
-                setDescDraft(project.description);
+                setDescDraft(prettifyComposerText(project.description));
                 setEditingDesc(true);
               }}
             >
@@ -115,14 +122,14 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
               rows={3}
               value={descDraft}
               placeholder={t('projectDescPlaceholder')}
-              onChange={(e) => setDescDraft(e.target.value)}
+              onChange={(e) => setDescDraft(prettifyComposerText(e.target.value))}
             />
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
               <button
                 type="button"
                 className="btn-sm"
                 onClick={() => {
-                  setDescDraft(project.description);
+                  setDescDraft(prettifyComposerText(project.description));
                   setEditingDesc(false);
                 }}
               >
@@ -142,7 +149,11 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
           </div>
         ) : (
           <p className="gl-side-desc-body">
-            {project.description.trim() || t('projectDescEmpty')}
+            {project.description.trim() ? (
+              <InlineMentionText text={project.description.trim()} />
+            ) : (
+              t('projectDescEmpty')
+            )}
           </p>
         )}
       </div>
@@ -195,7 +206,7 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px' }}>
           <div style={{ color: 'var(--text-secondary)' }}>
             {t('projectCreatorPrefix')} <IdentityBadge address={project.creator} /> ·{' '}
-            {t('projectCreatedAt', { date: project.createdAt })}
+            {t('projectCreatedAt', { date: formatLocalDate(project.createdAt) })}
           </div>
           <div style={{ color: 'var(--text-secondary)' }}>
             {t(
@@ -327,7 +338,9 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
                       >
                         <select
                           className="gl-policy-select"
-                          aria-label={t('memberPermissionAria', { address: member.address })}
+                          aria-label={t('memberPermissionAria', {
+                            address: formatVisibleAddress(member.address),
+                          })}
                           value={member.permission}
                           onChange={(e) =>
                             updateProjectMemberPermission(
@@ -345,8 +358,12 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
                           type="button"
                           className="btn-subtle"
                           style={{ padding: '2px 6px', fontSize: '13px', lineHeight: 1 }}
-                          title={t('removeMemberTitle', { address: member.address })}
-                          aria-label={t('removeMemberTitle', { address: member.address })}
+                          title={t('removeMemberTitle', {
+                            address: formatVisibleAddress(member.address),
+                          })}
+                          aria-label={t('removeMemberTitle', {
+                            address: formatVisibleAddress(member.address),
+                          })}
                           onClick={() => removeProjectMember(project.id, member.address)}
                         >
                           &times;
@@ -376,7 +393,7 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
                       >
                         {candidates.map((c) => (
                           <option key={c.address} value={c.address}>
-                            @{c.address} ({c.displayName})
+                            {formatMentionHandle(c.address)} ({c.displayName})
                           </option>
                         ))}
                       </select>

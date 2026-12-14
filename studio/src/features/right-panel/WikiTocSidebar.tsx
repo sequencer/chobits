@@ -5,6 +5,7 @@ import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
+import { formatLocalDateTime } from '../../lib/localTime';
 import { extractWikiToc } from '../../lib/wikiToc';
 import type { Project } from '../../types/models';
 
@@ -135,7 +136,7 @@ export function WikiTocSidebar({ project }: WikiTocSidebarProps) {
                 <span className="gl-wiki-info-author">
                   <Avatar address={activePage.updatedBy} size="xs" />
                   <IdentityBadge address={activePage.updatedBy} />
-                  <span className="mono">{activePage.updatedAt}</span>
+                  <span className="mono">{formatLocalDateTime(activePage.updatedAt)}</span>
                 </span>
               </div>
             )}

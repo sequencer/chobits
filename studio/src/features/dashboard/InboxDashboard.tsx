@@ -4,6 +4,7 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { translateRoleLabel, type CommonKey } from '../../i18n/common';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import type { Project } from '../../types/models';
 import { MailGateHoldCard } from '../thread/MailGateHoldCard';
 
@@ -13,9 +14,12 @@ function formatMentionSnippet(body: string): string {
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('>') && !line.startsWith('```'));
   const raw = lines.length > 0 ? lines.join(' ') : body;
-  return raw
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
+  return prettifyPlainTextMentions(
+    raw
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1'),
+    { mode: 'name-only' },
+  )
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -172,7 +176,7 @@ export function InboxDashboard() {
 
                       <div className="gl-dash-mention-source">
                         <a
-                          href={`#thread-${thread.iid}-post-${post.seq}`}
+                          href={`/threads/${encodeURIComponent(thread.id)}#post-${post.seq}`}
                           className="gl-dash-mention-thread"
                           onClick={(e) => e.preventDefault()}
                         >
@@ -266,7 +270,7 @@ export function InboxDashboard() {
                     <div className="gl-dash-row-content">
                       <div className="gl-dash-hero-row">
                         <a
-                          href={`#thread-${thread.iid}`}
+                          href={`/threads/${encodeURIComponent(thread.id)}`}
                           className="gl-dash-hero-title"
                           onClick={(e) => e.preventDefault()}
                         >
@@ -382,7 +386,9 @@ export function InboxDashboard() {
                         <span className={`gl-badge ${badge.cls}`}>{badge.label}</span>
                       </div>
                       <div className="gl-proj-summary-desc">
-                        {proj.description || t('sharedProjectWorkspace')}
+                        {proj.description
+                          ? prettifyPlainTextMentions(proj.description, { mode: 'name-only' })
+                          : t('sharedProjectWorkspace')}
                       </div>
                     </div>
 

@@ -1,9 +1,11 @@
 import { Check, Languages, Moon, Sun } from 'lucide-react';
 import { useStudio } from '../../api/studioContext';
+import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { formatVisibleName } from '../../lib/identityPrettifier';
 
 export function UserSettingsPage() {
   const { locale, setLocale } = useI18n();
@@ -13,7 +15,8 @@ export function UserSettingsPage() {
   if (centerView !== 'settings') return null;
 
   const info = getIdentity(viewer);
-  const siteId = info?.site ?? viewer.split('@')[1] ?? '';
+  const viewerParsed = parseIdentityAddress(info?.address ?? viewer);
+  const siteId = info?.site ?? viewerParsed.site;
   const siteInfo = sites.find((s) => s.id === siteId);
 
   return (
@@ -47,9 +50,14 @@ export function UserSettingsPage() {
             <Avatar address={viewer} size="xl" />
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <strong style={{ fontSize: 16 }}>{info?.displayName ?? viewer}</strong>
+                <strong style={{ fontSize: 16 }}>{info?.displayName ?? formatVisibleName(viewer)}</strong>
                 <IdentityBadge address={viewer} alwaysFull />
               </div>
+              {viewerParsed.uuid ? (
+                <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  ~{viewerParsed.uuid}
+                </div>
+              ) : null}
               <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
                 {t('settingsRoleLabel')}: {info?.role ?? 'Collaborator'}
                 {siteInfo ? (

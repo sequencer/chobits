@@ -1,19 +1,30 @@
 import { ArrowLeft, ArrowRight, Edit3, FolderOpen, Plus, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState, type CSSProperties } from 'react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { GfmMarkdown } from '../../components/GfmMarkdown';
 import { IdentityBadge } from '../../components/IdentityBadge';
+import { PanelResizeHandle } from '../../components/PanelResizeHandle';
 import { useI18n, useSliceT } from '../../i18n';
+import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { formatVisibleName, prettifyComposerChange } from '../../lib/identityPrettifier';
+import { formatLocalDateTime } from '../../lib/localTime';
+import { PANEL_SIZE_BOUNDS } from '../../lib/panelSizing';
 import { groupWikiPages } from '../../lib/wikiToc';
+
+export interface ProjectWikiPageProps {
+  splitPct?: number;
+  onSplitPctChange?: (next: number) => void;
+}
 
 /**
  * Center documentation workspace for reading, editing, and organizing Project Wiki articles.
  */
-export function ProjectWikiPage() {
+export function ProjectWikiPage({ splitPct, onSplitPctChange }: ProjectWikiPageProps = {}) {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
+  const tp = useSliceT(PANEL_MESSAGES);
   const {
     viewer,
     activeProjectId,
@@ -38,6 +49,9 @@ export function ProjectWikiPage() {
   } = useStudio();
 
   const [editorTab, setEditorTab] = useState<'write' | 'preview' | 'split'>('split');
+  const splitStageRef = useRef<HTMLDivElement | null>(null);
+  const splitBounds = PANEL_SIZE_BOUNDS.wikiSplitPct;
+  const effectiveSplitPct = splitPct ?? splitBounds.defaultValue;
 
   const project = getProject(activeProjectId);
   if (!project) {
@@ -214,14 +228,47 @@ export function ProjectWikiPage() {
                   ))}
                 </div>
 
-                <div className={`gl-wiki-editor-stage mode-${editorTab}`}>
+                <div
+                  ref={splitStageRef}
+                  className={`gl-wiki-editor-stage mode-${editorTab}`}
+                  style={
+                    editorTab === 'split'
+                      ? ({ '--wiki-split-left': `${effectiveSplitPct}%` } as CSSProperties)
+                      : undefined
+                  }
+                >
                   {editorTab !== 'preview' && (
                     <textarea
                       className="gl-wiki-body-textarea"
                       rows={18}
                       value={wikiDraftBody}
                       placeholder={t('wikiBodyPlaceholder')}
-                      onChange={(e) => updateWikiDraft({ body: e.target.value })}
+                      onChange={(e) => {
+                        const targetEl = e.currentTarget;
+                        const rawCursor = targetEl.selectionStart ?? e.target.value.length;
+                        const prettified = prettifyComposerChange(e.target.value, rawCursor);
+                        updateWikiDraft({ body: prettified.value });
+                        if (prettified.value !== e.target.value) {
+                          window.requestAnimationFrame(() => {
+                            targetEl.setSelectionRange(prettified.cursor, prettified.cursor);
+                          });
+                        }
+                      }}
+                    />
+                  )}
+                  {editorTab === 'split' && onSplitPctChange && (
+                    <PanelResizeHandle
+                      orientation="vertical"
+                      edge="right"
+                      unit="pct"
+                      inlineSplit
+                      containerRef={splitStageRef}
+                      value={effectiveSplitPct}
+                      min={splitBounds.min}
+                      max={splitBounds.max}
+                      defaultValue={splitBounds.defaultValue}
+                      ariaLabel={tp('resizeWikiSplitAria')}
+                      onChange={onSplitPctChange}
                     />
                   )}
                   {editorTab !== 'write' && (
@@ -262,8 +309,8 @@ export function ProjectWikiPage() {
                       <IdentityBadge address={activePage.updatedBy} />
                       <span>
                         {t('wikiUpdatedMeta', {
-                          author: authorInfo?.displayName || activePage.updatedBy,
-                          time: activePage.updatedAt,
+                          author: authorInfo?.displayName || formatVisibleName(activePage.updatedBy),
+                          time: formatLocalDateTime(activePage.updatedAt),
                         })}
                       </span>
                     </div>

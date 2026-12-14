@@ -30,12 +30,17 @@ import {
 } from 'lucide-react';
 import { useStudio } from '../../api/studioContext';
 import { GfmMarkdown } from '../../components/GfmMarkdown';
+import { PanelResizeHandle } from '../../components/PanelResizeHandle';
 import { LETTERS, gitMarks, markWords } from '../../files/git';
 import { fileIconName, iconUrl } from '../../files/icons';
 import { basename, formatSize, parent } from '../../files/paths';
 import { deriveWorkspaceGitStatus, utf8ByteLength } from '../../files/workspaceGit';
 import { useI18n, useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
+import {
+  computeEffectiveFileBrowserWidth,
+  PANEL_SIZE_BOUNDS,
+} from '../../lib/panelSizing';
 import type { Thread } from '../../types/models';
 import { FileBrowser } from './FileBrowser';
 import type { MenuParts } from './FileTree';
@@ -88,12 +93,20 @@ async function copyClipboard(text: string) {
 
 export interface StudioEditorPaneProps {
   thread: Thread;
+  fileBrowserWidth?: number;
+  rightPaneWidth?: number;
+  onFileBrowserWidthChange?: (next: number) => void;
 }
 
 /**
  * Full meka-studio Monaco Editor + Shiki + Diff Compare + FileBrowser pane for a thread workspace.
  */
-export function StudioEditorPane({ thread }: StudioEditorPaneProps) {
+export function StudioEditorPane({
+  thread,
+  fileBrowserWidth,
+  rightPaneWidth,
+  onFileBrowserWidthChange,
+}: StudioEditorPaneProps) {
   const { locale, tc } = useI18n();
   const t = useSliceT(PANEL_MESSAGES);
   const {
@@ -346,6 +359,16 @@ export function StudioEditorPane({ thread }: StudioEditorPaneProps) {
     setNewFileInput('');
   };
 
+  const browserBounds = PANEL_SIZE_BOUNDS.fileBrowserWidth;
+  const effectiveBrowserWidth = computeEffectiveFileBrowserWidth(
+    fileBrowserWidth ?? browserBounds.defaultValue,
+    rightPaneWidth ?? PANEL_SIZE_BOUNDS.rightWideWidth.defaultValue,
+  );
+  const effectiveBrowserMax = Math.max(
+    browserBounds.min,
+    rightPaneWidth ? Math.min(browserBounds.max, Math.floor(rightPaneWidth - 200)) : browserBounds.max,
+  );
+
   return (
     <section className="code-pane" aria-label={t('tabStudioEditor')}>
       {/* Top tab strip (meka-studio .code-tabs) */}
@@ -509,7 +532,7 @@ export function StudioEditorPane({ thread }: StudioEditorPaneProps) {
       {/* Main split: FileBrowser left + Editor body right */}
       <div className="gl-studio-body">
         {fileBrowserOpen && (
-          <div className="code-browser-col">
+          <div className="code-browser-col" style={{ width: `${effectiveBrowserWidth}px` }}>
             <FileBrowser
               thread={thread}
               files={files}
@@ -518,6 +541,18 @@ export function StudioEditorPane({ thread }: StudioEditorPaneProps) {
               fontSize={fontSize}
               onZoom={zoomBy}
             />
+            {onFileBrowserWidthChange && (
+              <PanelResizeHandle
+                orientation="vertical"
+                edge="right"
+                value={effectiveBrowserWidth}
+                min={browserBounds.min}
+                max={effectiveBrowserMax}
+                defaultValue={browserBounds.defaultValue}
+                ariaLabel={t('resizeFileBrowserAria')}
+                onChange={onFileBrowserWidthChange}
+              />
+            )}
           </div>
         )}
 

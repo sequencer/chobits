@@ -108,12 +108,22 @@ import {
 } from './httpClient';
 import { parseFileLink } from '../files/paths';
 import { formatCompactTokens } from '../lib/harnessTelemetry';
+import {
+  formatMentionHandle,
+  prettifyComposerText,
+  prettifyPlainTextMentions,
+} from '../lib/identityPrettifier';
+import {
+  buildStudioUrl,
+  parseStudioLocation,
+  resolveThreadFromRef,
+} from '../lib/studioRouter';
 import { StudioContext } from './studioContext';
 import type { StudioContextValue } from './studioContext';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from './wakePlan';
 
 function nowTime(): string {
-  return new Date().toTimeString().slice(0, 8);
+  return new Date().toISOString();
 }
 
 function shortHex(len = 6): string {
@@ -459,18 +469,27 @@ function buildThreadSummaryMarkdown(thread: Thread): string {
   const posts = thread.items.filter((i): i is ThreadPostItem => i.type === 'post');
   const firstPost = posts[0];
   const latestPosts = posts.slice(-3);
-  const subs = thread.participants.filter((p) => p.subscribed).map((p) => `@${p.address}`);
+  const subs = thread.participants
+    .filter((p) => p.subscribed)
+    .map((p) => formatMentionHandle(p.address));
   const lines: string[] = [];
   lines.push(
-    `**目标：** ${firstPost ? firstPost.body.replace(/\s+/g, ' ').slice(0, 140) : thread.title}`,
+    `**目标：** ${
+      firstPost
+        ? prettifyPlainTextMentions(firstPost.body, { mode: 'name-only' })
+            .replace(/\s+/g, ' ')
+            .slice(0, 140)
+        : thread.title
+    }`,
   );
   if (subs.length > 0) {
     lines.push(`\n- **参与者：** ${subs.join('、')}`);
   }
   for (const post of latestPosts) {
-    const snippet = post.body.replace(/\s+/g, ' ').slice(0, 120);
+    const cleanBody = prettifyPlainTextMentions(post.body, { mode: 'name-only' }).replace(/\s+/g, ' ');
+    const snippet = cleanBody.slice(0, 120);
     lines.push(
-      `- **#${post.seq} (@${post.author})：** ${snippet}${post.body.length > 120 ? '...' : ''}`,
+      `- **#${post.seq} (${formatMentionHandle(post.author)})：** ${snippet}${cleanBody.length > 120 ? '...' : ''}`,
     );
   }
   const attachmentPaths = posts.flatMap((p) => p.attachments.map((a) => `\`${a.path}\``));
@@ -481,6 +500,22 @@ function buildThreadSummaryMarkdown(thread: Thread): string {
 }
 
 export function StudioProvider({ children }: { children: ReactNode }) {
+  const initialRoute = useMemo(
+    () =>
+      typeof window !== 'undefined'
+        ? parseStudioLocation(window.location)
+        : parseStudioLocation(null),
+    [],
+  );
+  const initialRouteRef = useRef(initialRoute);
+  const resolvedInitialThreadId = useMemo(() => {
+    if (!initialRoute.threadRef) return 'th-42';
+    return resolveThreadFromRef(INITIAL_THREADS, initialRoute.threadRef)?.id ?? initialRoute.threadRef;
+  }, [initialRoute]);
+
+  const [bootstrapSettled, setBootstrapSettled] = useState<boolean>(
+    () => typeof window === 'undefined',
+  );
   const [backendConnected, setBackendConnected] = useState<boolean>(false);
   const backendConnectedRef = useRef<boolean>(false);
   const [deploymentMode, setDeploymentMode] = useState<DeploymentMode>('local');
@@ -495,25 +530,40 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [projects, setProjects] = useState<Project[]>(INITIAL_PROJECTS);
   const [threads, setThreads] = useState<Thread[]>(INITIAL_THREADS);
 
-  const [centerView, setCenterView] = useState<CenterViewMode>('dashboard');
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
-  const [activeThreadId, setActiveThreadId] = useState<string>('th-42');
-  const [scrollTargetSeq, setScrollTargetSeq] = useState<{ seq: number; nonce: number } | null>(null);
+  const [centerView, setCenterView] = useState<CenterViewMode>(initialRoute.centerView);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(initialRoute.projectId);
+  const [activeThreadId, setActiveThreadId] = useState<string>(resolvedInitialThreadId);
+  const [scrollTargetSeq, setScrollTargetSeq] = useState<{ seq: number; nonce: number } | null>(
+    () =>
+      initialRoute.postSeq !== undefined
+        ? { seq: initialRoute.postSeq, nonce: 1 }
+        : null,
+  );
 
   const [sidebarSearch, setSidebarSearchState] = useState<string>('');
   const [sidebarFilter, setSidebarFilterState] = useState<SidebarThreadFilter>('all');
   const [timelineFilter, setTimelineFilterState] = useState<TimelineFilter>('conversation');
 
-  const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(true);
-  const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>('info');
-  const [fileBrowserOpen, setFileBrowserOpenState] = useState<boolean>(false);
+  const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(
+    initialRoute.rightPanelOpen ?? true,
+  );
+  const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>(
+    initialRoute.rightPanelMode ?? 'info',
+  );
+  const [fileBrowserOpen, setFileBrowserOpenState] = useState<boolean>(
+    initialRoute.fileBrowserOpen ?? false,
+  );
   const [selectedRunIdByThread, setSelectedRunIdByThread] = useState<Record<string, string | null>>(
     {},
   );
 
-  const [openTabsByThread, setOpenTabsByThread] = useState<Record<string, string[]>>({});
+  const [openTabsByThread, setOpenTabsByThread] = useState<Record<string, string[]>>(() =>
+    initialRoute.editorFile ? { [resolvedInitialThreadId]: [initialRoute.editorFile] } : {},
+  );
   const [previewTabByThread, setPreviewTabByThread] = useState<Record<string, string | null>>({});
-  const [activeFileByThread, setActiveFileByThread] = useState<Record<string, string | null>>({});
+  const [activeFileByThread, setActiveFileByThread] = useState<Record<string, string | null>>(() =>
+    initialRoute.editorFile ? { [resolvedInitialThreadId]: initialRoute.editorFile } : {},
+  );
   const [filesByThread, setFilesByThread] = useState<Record<string, WorkspaceFile[]>>(
     INITIAL_FILES_BY_THREAD,
   );
@@ -561,7 +611,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     INITIAL_WIKI_BY_PROJECT,
   );
   const [activeWikiSlugByProject, setActiveWikiSlugByProject] = useState<Record<string, string>>(
-    {},
+    () =>
+      initialRoute.projectId && initialRoute.wikiSlug
+        ? { [initialRoute.projectId]: initialRoute.wikiSlug }
+        : {},
   );
   const [wikiDraftMode, setWikiDraftMode] = useState<'view' | 'edit' | 'new'>('view');
   const [wikiDraftGroup, setWikiDraftGroup] = useState('');
@@ -592,15 +645,36 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     threadsRef.current = threads;
   }, [threads]);
 
+  const projectsRef = useRef<Project[]>(projects);
+  useEffect(() => {
+    projectsRef.current = projects;
+  }, [projects]);
+
+  const viewerRef = useRef<string>(viewer);
+  useEffect(() => {
+    viewerRef.current = viewer;
+  }, [viewer]);
+
   const [identityPopover, setIdentityPopoverState] = useState<IdentityPopoverState>(null);
   const [directoryOpen, setDirectoryOpenState] = useState<boolean>(false);
   const [newThreadModalOpen, setNewThreadModalOpen] = useState<boolean>(false);
   const [newThreadDefaultProjectId, setNewThreadDefaultProjectId] = useState<string | null>(null);
   const [newProjectModalOpen, setNewProjectModalOpenState] = useState<boolean>(false);
 
-  const scrollNonceRef = useRef(0);
+  const scrollNonceRef = useRef(initialRoute.postSeq !== undefined ? 1 : 0);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const loadedWorkspacesRef = useRef<Set<string>>(new Set());
+  const optimisticSwapRef = useRef(false);
+  const skipNextHistoryWriteRef = useRef(false);
+  const hasSyncedInitialUrlRef = useRef(false);
+  const userNavigatedRef = useRef(false);
+  const bootstrapSettledRef = useRef(bootstrapSettled);
+  useEffect(() => {
+    bootstrapSettledRef.current = bootstrapSettled;
+  }, [bootstrapSettled]);
+  const lastWrittenPathRef = useRef(
+    typeof window !== 'undefined' ? window.location.pathname : '/',
+  );
 
   const applyBootstrap = useCallback((data: StudioBootstrapResponse) => {
     if (data.deploymentMode) {
@@ -627,8 +701,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const nextProjects = Array.isArray(data.projects) ? data.projects : [];
       const nextViewer = data.viewer || 'alice@laptop';
       setActiveThreadId((prevId) => {
-        if (prevId && data.threads.some((t) => t.id === prevId)) {
-          return prevId;
+        const matched = resolveThreadFromRef(data.threads, prevId);
+        if (matched) {
+          return matched.id;
         }
         const firstReadable = data.threads.find((t) => {
           const p = t.projectId ? nextProjects.find((pr) => pr.id === t.projectId) ?? null : null;
@@ -749,6 +824,57 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }, 150);
     };
 
+    const reconcileInitialRoute = (
+      authThreads: readonly Thread[],
+      authProjects: readonly Project[],
+      authViewer: string,
+    ) => {
+      if (userNavigatedRef.current) {
+        setBootstrapSettled(true);
+        return;
+      }
+      const init = initialRouteRef.current;
+      if (init.centerView === 'thread') {
+        const matched = resolveThreadFromRef(authThreads, init.threadRef);
+        const proj = matched?.projectId
+          ? (authProjects.find((pr) => pr.id === matched.projectId) ?? null)
+          : null;
+        if (matched && getThreadAccessHelper(matched, proj, authViewer).canRead) {
+          setActiveThreadId(matched.id);
+          if (init.editorFile) {
+            const targetFile = init.editorFile;
+            setOpenTabsByThread((prev) => {
+              const cur = prev[matched.id] ?? [];
+              if (cur.includes(targetFile)) return prev;
+              return { ...prev, [matched.id]: [...cur, targetFile] };
+            });
+            setActiveFileByThread((prev) => ({
+              ...prev,
+              [matched.id]: prev[matched.id] ?? targetFile,
+            }));
+          }
+          if (
+            backendConnectedRef.current &&
+            init.rightPanelMode === 'editor' &&
+            (init.rightPanelOpen ?? true)
+          ) {
+            void loadThreadWorkspace(matched.id);
+          }
+        } else {
+          setCenterView('dashboard');
+        }
+      } else if (init.centerView === 'project' || init.centerView === 'project-wiki') {
+        const proj = init.projectId
+          ? authProjects.find((p) => p.id === init.projectId)
+          : undefined;
+        if (!proj || !canViewProjectHelper(proj, authViewer)) {
+          setCenterView('dashboard');
+          setActiveProjectId(null);
+        }
+      }
+      setBootstrapSettled(true);
+    };
+
     void (async () => {
       try {
         const bootstrap = await fetchStudioBootstrap();
@@ -756,6 +882,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         applyBootstrap(bootstrap);
         backendConnectedRef.current = true;
         setBackendConnected(true);
+        reconcileInitialRoute(
+          bootstrap.threads ?? [],
+          bootstrap.projects ?? [],
+          bootstrap.viewer || 'alice@laptop',
+        );
 
         closeSse = openStudioEventStream((evt) => {
           if (cancelled) return;
@@ -813,6 +944,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       } catch {
         // Offline / pure Vite preview / unit test mode: keep demoData silently
         backendConnectedRef.current = false;
+        if (!cancelled) {
+          reconcileInitialRoute(INITIAL_THREADS, INITIAL_PROJECTS, 'alice@laptop');
+        }
       }
     })();
 
@@ -825,7 +959,186 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         closeSse();
       }
     };
-  }, [applyBootstrap, refreshBootstrapFromBackend]);
+  }, [applyBootstrap, loadThreadWorkspace, refreshBootstrapFromBackend]);
+
+  // Listen to browser Back/Forward navigation
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handlePopState = () => {
+      const route = parseStudioLocation(window.location);
+      userNavigatedRef.current = true;
+      initialRouteRef.current = route;
+      skipNextHistoryWriteRef.current = true;
+      lastWrittenPathRef.current = window.location.pathname;
+
+      if (route.centerView === 'thread') {
+        const matched = resolveThreadFromRef(threadsRef.current, route.threadRef);
+        const curViewer = viewerRef.current;
+        const proj = matched?.projectId
+          ? (projectsRef.current.find((pr) => pr.id === matched.projectId) ?? null)
+          : null;
+        if (!bootstrapSettledRef.current && route.threadRef) {
+          setActiveThreadId(matched?.id ?? route.threadRef);
+          setActiveProjectId(null);
+          setCenterView('thread');
+          setRightPanelOpen(route.rightPanelOpen ?? true);
+          setRightPanelMode(route.rightPanelMode ?? 'info');
+          setFileBrowserOpenState(route.fileBrowserOpen ?? false);
+          return;
+        }
+        if (matched && getThreadAccessHelper(matched, proj, curViewer).canRead) {
+          setActiveThreadId(matched.id);
+          setActiveProjectId(null);
+          setCenterView('thread');
+          setRightPanelOpen(route.rightPanelOpen ?? true);
+          setRightPanelMode(route.rightPanelMode ?? 'info');
+          setFileBrowserOpenState(route.fileBrowserOpen ?? false);
+          if (route.editorFile) {
+            const targetFile = route.editorFile;
+            setOpenTabsByThread((prev) => {
+              const cur = prev[matched.id] ?? [];
+              if (cur.includes(targetFile)) return prev;
+              return { ...prev, [matched.id]: [...cur, targetFile] };
+            });
+            setActiveFileByThread((prev) => ({ ...prev, [matched.id]: targetFile }));
+          }
+          if (route.postSeq !== undefined) {
+            scrollNonceRef.current += 1;
+            setScrollTargetSeq({ seq: route.postSeq, nonce: scrollNonceRef.current });
+          } else {
+            setScrollTargetSeq(null);
+          }
+          if (
+            backendConnectedRef.current &&
+            route.rightPanelMode === 'editor' &&
+            (route.rightPanelOpen ?? true)
+          ) {
+            void loadThreadWorkspace(matched.id);
+          }
+        } else {
+          setCenterView('dashboard');
+          setActiveProjectId(null);
+        }
+        return;
+      }
+
+      if (route.centerView === 'project' || route.centerView === 'project-wiki') {
+        if (!bootstrapSettledRef.current && route.projectId) {
+          setActiveProjectId(route.projectId);
+          if (route.wikiSlug) {
+            setActiveWikiSlugByProject((prev) => ({ ...prev, [route.projectId!]: route.wikiSlug! }));
+          }
+          setWikiDraftMode('view');
+          setCenterView(route.centerView);
+          return;
+        }
+        const proj = route.projectId
+          ? projectsRef.current.find((p) => p.id === route.projectId)
+          : undefined;
+        if (proj && canViewProjectHelper(proj, viewerRef.current)) {
+          setActiveProjectId(proj.id);
+          if (route.wikiSlug) {
+            setActiveWikiSlugByProject((prev) => ({ ...prev, [proj.id]: route.wikiSlug! }));
+          }
+          setWikiDraftMode('view');
+          setCenterView(route.centerView);
+        } else {
+          setCenterView('dashboard');
+          setActiveProjectId(null);
+        }
+        return;
+      }
+
+      setCenterView(route.centerView);
+      setActiveProjectId(null);
+      setWikiDraftMode('view');
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [loadThreadWorkspace]);
+
+  // Synchronize React navigation state out to window.history cleanly
+  useEffect(() => {
+    if (!bootstrapSettled || typeof window === 'undefined') return;
+
+    const projectWikiSlug = activeProjectId
+      ? (activeWikiSlugByProject[activeProjectId] ??
+        wikiByProject[activeProjectId]?.[0]?.slug ??
+        null)
+      : null;
+
+    let nextUrl = buildStudioUrl({
+      centerView,
+      threadId: activeThreadId,
+      projectId: activeProjectId,
+      wikiSlug: projectWikiSlug,
+      rightPanelOpen,
+      rightPanelMode,
+      fileBrowserOpen,
+      activeEditorFile: activeThreadId ? (activeFileByThread[activeThreadId] ?? null) : null,
+      scrollPostSeq: centerView === 'thread' ? scrollTargetSeq?.seq : undefined,
+    });
+
+    const nextPathname = nextUrl.split(/[?#]/)[0] || '/';
+    if (
+      centerView === 'project-wiki' &&
+      window.location.pathname === nextPathname &&
+      window.location.hash &&
+      !window.location.hash.startsWith('#post-')
+    ) {
+      nextUrl = `${nextUrl}${window.location.hash}`;
+    }
+
+    const currentUrl =
+      `${window.location.pathname}${window.location.search}${window.location.hash}`;
+
+    if (nextUrl === currentUrl) {
+      hasSyncedInitialUrlRef.current = true;
+      skipNextHistoryWriteRef.current = false;
+      optimisticSwapRef.current = false;
+      lastWrittenPathRef.current = nextPathname;
+      return;
+    }
+
+    if (skipNextHistoryWriteRef.current) {
+      skipNextHistoryWriteRef.current = false;
+      hasSyncedInitialUrlRef.current = true;
+      lastWrittenPathRef.current = nextPathname;
+      return;
+    }
+
+    const shouldReplace =
+      (!hasSyncedInitialUrlRef.current && !userNavigatedRef.current) ||
+      optimisticSwapRef.current ||
+      nextPathname === lastWrittenPathRef.current;
+
+    try {
+      if (shouldReplace) {
+        window.history.replaceState(null, '', nextUrl);
+      } else {
+        window.history.pushState(null, '', nextUrl);
+      }
+    } catch {
+      // Ignore history security errors in restricted iframes
+    }
+
+    hasSyncedInitialUrlRef.current = true;
+    optimisticSwapRef.current = false;
+    lastWrittenPathRef.current = nextPathname;
+  }, [
+    bootstrapSettled,
+    centerView,
+    activeThreadId,
+    activeProjectId,
+    activeWikiSlugByProject,
+    wikiByProject,
+    rightPanelOpen,
+    rightPanelMode,
+    fileBrowserOpen,
+    activeFileByThread,
+    scrollTargetSeq,
+  ]);
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -1189,7 +1502,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             recipientHarness: recipHarness,
             recipientSite: recipSite,
             scope,
-            payloadPreview: `请求 @${crossPeer.address} (${recipHarness}@${recipSite}) 对 #${replySeq} 中的修改执行下游联合验证。`,
+            payloadPreview: `请求 ${formatMentionHandle(crossPeer.address)} (${recipHarness}@${recipSite}) 对 #${replySeq} 中的修改执行下游联合验证。`,
             attachmentPaths: [],
             revision: 1,
             contentHash: `sha256:${shortHex(12)}`,
@@ -1202,7 +1515,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }
 
         const replyBody = pendingFollowupHold
-          ? `已通过 \`${harnessLabel}\` 完成对 #${triggerSeq} 的检查。尝试通过 \`misaka_send\` 将后续验证委派给 @${pendingFollowupHold.recipient}，该跨端邮件已被门禁策略拦截并等待人工审批。`
+          ? `已通过 \`${harnessLabel}\` 完成对 #${triggerSeq} 的检查。尝试通过 \`misaka_send\` 将后续验证委派给 ${formatMentionHandle(pendingFollowupHold.recipient)}，该跨端邮件已被门禁策略拦截并等待人工审批。`
           : `已通过 \`${harnessLabel}\` 完成对 #${triggerSeq} 的验证。工作区 \`workspaces/${getThreadWorkspaceSlugHelper(snapshot)}/\` 各项检查均已顺利通过。`;
 
         setThreads((prev) =>
@@ -1243,7 +1556,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                     kind: 'mail' as const,
                     label: pendingFollowupHold ? 'misaka_send (held)' : 'finish_turn',
                     detail: pendingFollowupHold
-                      ? `已发布 #${replySeq}；发往 @${pendingFollowupHold.recipient} 的邮件待审批`
+                      ? `已发布 #${replySeq}；发往 ${formatMentionHandle(pendingFollowupHold.recipient)} 的邮件待审批`
                       : `已发布回复 #${replySeq}`,
                   },
                 ],
@@ -1254,7 +1567,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               nextItems.push(
                 makeEventItem(
                   'mail-gate',
-                  `拦截来自 @${agentAddr} 发往 @${pendingFollowupHold.recipient} 的协同请求`,
+                  `拦截来自 ${formatMentionHandle(agentAddr)} 发往 ${formatMentionHandle(pendingFollowupHold.recipient)} 的协同请求`,
                   pendingFollowupHold.reason,
                 ),
               );
@@ -1326,17 +1639,20 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
 
   const openDashboard = useCallback(() => {
+    userNavigatedRef.current = true;
     setCenterView('dashboard');
     setActiveProjectId(null);
   }, []);
 
   const openGlobalWiki = useCallback(() => {
+    userNavigatedRef.current = true;
     setCenterView('wiki');
     setActiveProjectId(null);
     setWikiDraftMode('view');
   }, []);
 
   const openUserSettings = useCallback(() => {
+    userNavigatedRef.current = true;
     setCenterView('settings');
     setActiveProjectId(null);
   }, []);
@@ -1345,6 +1661,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     (projectId: string) => {
       const proj = projects.find((p) => p.id === projectId);
       if (!proj || !canViewProjectHelper(proj, viewer)) return;
+      userNavigatedRef.current = true;
       setActiveProjectId(projectId);
       setWikiDraftMode('view');
       setCenterView('project');
@@ -1356,6 +1673,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     (projectId: string, slug?: string) => {
       const proj = projects.find((p) => p.id === projectId);
       if (!proj || !canViewProjectHelper(proj, viewer)) return;
+      userNavigatedRef.current = true;
       setActiveProjectId(projectId);
       if (slug) {
         setActiveWikiSlugByProject((prev) => ({ ...prev, [projectId]: slug }));
@@ -1373,6 +1691,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const proj = getProject(target.projectId);
       if (!getThreadAccessHelper(target, proj, viewer).canRead) return;
 
+      userNavigatedRef.current = true;
+      userNavigatedRef.current = true;
       setActiveThreadId(threadId);
       setCenterView('thread');
       setActiveProjectId(null);
@@ -1631,7 +1951,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const newProj: Project = {
         id,
         name: input.name.trim() || '未命名项目',
-        description: input.description.trim() || `由 @${viewer} 管理的共享协作工作区`,
+        description:
+          input.description.trim() || `由 ${formatMentionHandle(viewer)} 管理的共享协作工作区`,
         status: 'active',
         creator: viewer,
         createdAt,
@@ -1646,12 +1967,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             slug: 'home',
             group: '概览与入门',
             title: `${newProj.name} · Wiki 首页`,
-            body: `# ${newProj.name}\n\n${newProj.description}\n\n- 管理员：@${viewer}\n`,
+            body: `# ${newProj.name}\n\n${newProj.description}\n\n- 管理员：${formatMentionHandle(viewer)}\n`,
             updatedAt: createdAt,
             updatedBy: viewer,
           },
         ],
       }));
+      userNavigatedRef.current = true;
       setActiveProjectId(id);
       setCenterView('project');
       setNewProjectModalOpenState(false);
@@ -1678,6 +2000,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                 next[srvProj.id] = res.wiki!;
                 return next;
               });
+            }
+            if (id !== srvProj.id) {
+              optimisticSwapRef.current = true;
             }
             setActiveProjectId((cur) => (cur === id ? srvProj.id : cur));
           })
@@ -1716,7 +2041,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                   ...t.items,
                   makeEventItem(
                     viewer,
-                    `授予 @${address} 在 ${proj.name} 中的${
+                    `授予 ${formatMentionHandle(address)} 在 ${proj.name} 中的${
                       permission === 'admin'
                         ? '管理员'
                         : permission === 'talk'
@@ -1770,7 +2095,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                   ...t.items,
                   makeEventItem(
                     viewer,
-                    `将 @${address} 的项目权限更新为${
+                    `将 ${formatMentionHandle(address)} 的项目权限更新为${
                       permission === 'admin'
                         ? '管理员'
                         : permission === 'talk'
@@ -1817,7 +2142,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                 ...t,
                 items: [
                   ...t.items,
-                  makeEventItem(viewer, `将 @${address} 移出项目 ${proj.name}`),
+                  makeEventItem(viewer, `将 ${formatMentionHandle(address)} 移出项目 ${proj.name}`),
                 ],
               }
             : t,
@@ -1887,7 +2212,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setActiveWikiSlugByProject((prev) => ({ ...prev, [projectId]: targetPage.slug }));
       setWikiDraftGroup(targetPage.group || '概览与规范');
       setWikiDraftTitle(targetPage.title);
-      setWikiDraftBody(targetPage.body);
+      setWikiDraftBody(prettifyComposerText(targetPage.body));
       setWikiDraftMode('edit');
     },
     [activeWikiSlugByProject, projects, viewer, wikiByProject],
@@ -1897,7 +2222,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     (patch: Partial<{ group: string; title: string; body: string }>) => {
       if (patch.group !== undefined) setWikiDraftGroup(patch.group);
       if (patch.title !== undefined) setWikiDraftTitle(patch.title);
-      if (patch.body !== undefined) setWikiDraftBody(patch.body);
+      if (patch.body !== undefined) setWikiDraftBody(prettifyComposerText(patch.body));
     },
     [],
   );
@@ -2156,7 +2481,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       };
 
       setThreads((prev) => [newThread, ...prev]);
-      const notesBody = `# ${title}\n\n由 @${viewer} 发起\n`;
+      const notesBody = `# ${title}\n\n由 ${formatMentionHandle(viewer)} 发起\n`;
       const metaBody = JSON.stringify(
         { thread_id: id, iid: nextIid, project_id: input.projectId },
         null,
@@ -2191,6 +2516,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           ignoredPaths: ['.misakas/'],
         },
       }));
+      userNavigatedRef.current = true;
       setActiveThreadId(id);
       setCenterView('thread');
       setNewThreadModalOpen(false);
@@ -2209,6 +2535,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               const filtered = prev.filter((t) => t.id !== id && t.id !== srvThread.id);
               return [srvThread, ...filtered];
             });
+            if (id !== srvThread.id) {
+              optimisticSwapRef.current = true;
+            }
             setActiveThreadId((cur) => (cur === id ? srvThread.id : cur));
             if (res.files) {
               setFilesByThread((prev) => {
@@ -2492,7 +2821,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           const ev = makeEventItem(
             viewer,
             agentAddress
-              ? `将话题摘要智能体设为 @${agentAddress}`
+              ? `将话题摘要智能体设为 ${formatMentionHandle(agentAddress)}`
               : '停用了自动话题摘要智能体',
           );
           return {
@@ -2633,8 +2962,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           const ev = makeEventItem(
             viewer,
             policy === 'unsub'
-              ? `取消了 @${address} 的订阅`
-              : `将 @${address} 的触发策略更改为 ${policy}`,
+              ? `取消了 ${formatMentionHandle(address)} 的订阅`
+              : `将 ${formatMentionHandle(address)} 的触发策略更改为 ${policy}`,
           );
           return {
             ...t,
@@ -2670,7 +2999,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           const nextParticipants = t.participants.map((p) =>
             p.address === address ? { ...p, subscribed: false } : p,
           );
-          const ev = makeEventItem(viewer, `取消了 @${address} 的订阅`);
+          const ev = makeEventItem(viewer, `取消了 ${formatMentionHandle(address)} 的订阅`);
           return {
             ...t,
             participants: nextParticipants,
@@ -2699,7 +3028,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           const nextMax = t.hopGuard.maxAutoHops + extraHops;
           const ev = makeEventItem(
             viewer,
-            `授权额外 +${extraHops} 跳（上限 ${nextMax}）${pendingAgent ? ` 并恢复唤醒 @${pendingAgent}` : ''}`,
+            `授权额外 +${extraHops} 跳（上限 ${nextMax}）${pendingAgent ? ` 并恢复唤醒 ${formatMentionHandle(pendingAgent)}` : ''}`,
           );
           return {
             ...t,
@@ -2732,15 +3061,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   // Timeline, composer & runs
   const setComposerDraft = useCallback((threadId: string, draft: string) => {
-    setComposerDraftByThread((prev) => ({ ...prev, [threadId]: draft }));
+    setComposerDraftByThread((prev) => ({ ...prev, [threadId]: prettifyComposerText(draft) }));
   }, []);
 
   const insertTextIntoComposer = useCallback((threadId: string, snippet: string) => {
     setComposerDraftByThread((prev) => {
       const cur = prev[threadId] ?? '';
       if (!snippet) return prev;
+      const cleanSnippet = prettifyComposerText(snippet);
       const sep = cur.length === 0 || /[\s\n]$/.test(cur) ? '' : ' ';
-      return { ...prev, [threadId]: `${cur}${sep}${snippet}` };
+      return { ...prev, [threadId]: prettifyComposerText(`${cur}${sep}${cleanSnippet}`) };
     });
   }, []);
 
@@ -2834,7 +3164,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         if (access.project && !canViewProjectHelper(access.project, h.address)) {
           if (h.reason === 'mention') {
             extraEvents.push(
-              makeEventItem('system', `无法通知 @${h.address}（非项目成员）`),
+              makeEventItem('system', `无法通知 ${formatMentionHandle(h.address)}（非项目成员）`),
             );
           }
           continue;
@@ -2843,7 +3173,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         if (h.reason === 'mention') {
           unhandledMentionFor.push(h.address);
           if (ensureHumanSub(h.address)) {
-            extraEvents.push(makeEventItem(viewer, `提及并订阅了 @${h.address}`));
+            extraEvents.push(makeEventItem(viewer, `提及并订阅了 ${formatMentionHandle(h.address)}`));
           }
         }
       }
@@ -2853,7 +3183,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           const idx = nextParticipants.findIndex((p) => p.address === a.address);
           if (idx === -1) {
             nextParticipants.push({ address: a.address, subscribed: true, triggerPolicy: 'auto' });
-            extraEvents.push(makeEventItem(viewer, `自动订阅了 @${a.address}（策略：auto）`));
+            extraEvents.push(
+              makeEventItem(viewer, `自动订阅了 ${formatMentionHandle(a.address)}（策略：auto）`),
+            );
           } else {
             const existing = nextParticipants[idx];
             if (existing && !existing.subscribed) {
@@ -2871,7 +3203,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         extraEvents.push(
           makeEventItem(
             viewer,
-            `在 #${nextSeq} 中跳过了唤醒：${skippedAll.map((a) => `@${a}`).join('、')}`,
+            `在 #${nextSeq} 中跳过了唤醒：${skippedAll.map((a) => formatMentionHandle(a)).join('、')}`,
           ),
         );
       }
@@ -2907,7 +3239,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         extraEvents.push(
           makeEventItem(
             'hop-guard',
-            `已暂停唤醒${firstAgent ? ` @${firstAgent.address}` : ''}`,
+            `已暂停唤醒${firstAgent ? ` ${formatMentionHandle(firstAgent.address)}` : ''}`,
             `已达到 ${thread.hopGuard.currentHops}/${thread.hopGuard.maxAutoHops} 跳上限`,
           ),
         );
@@ -2949,7 +3281,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             if (!att.isText) continue;
             const path = att.path.replace(/^\/+/, '');
             if (path && !existingFiles.some((f) => f.path === path)) {
-              const placeholder = `// 来自 #${nextSeq} (@${viewer}) 的已物化附件\n// URI: ${att.uri}\n`;
+              const placeholder = `// 来自 #${nextSeq} (${formatMentionHandle(viewer)}) 的已物化附件\n// URI: ${att.uri}\n`;
               added.push({
                 path,
                 content: placeholder,
@@ -3019,7 +3351,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               contentHash: `sha256:${shortHex(12)}`,
               recipientsHash: `sha256:${shortHex(8)}`,
               attachmentsHash: `sha256:${shortHex(8)}`,
-              reason: `目标智能体 @${agent.address} 已启用入站人工门禁 (hold_inbound)`,
+              reason: `目标智能体 ${formatMentionHandle(agent.address)} 已启用入站人工门禁 (hold_inbound)`,
               status: 'pending',
               createdAt,
             });
@@ -3065,14 +3397,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               }
               return {
                 ...item,
-                streamPreview: `由 @${viewer} 实时引导：${trimmed}`,
+                streamPreview: `由 ${formatMentionHandle(viewer)} 实时引导：${trimmed}`,
                 events: [
                   ...item.events,
                   {
                     time: nowTime(),
                     kind: 'mail',
                     label: 'steer_directive',
-                    detail: `@${viewer}：${trimmed}`,
+                    detail: `${formatMentionHandle(viewer)}：${trimmed}`,
                   },
                 ],
               };
@@ -3113,7 +3445,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             ...t,
             items: [
               ...nextItems,
-              makeEventItem(viewer, `取消了运行 ${runId} (@${cancelledAgent})`),
+              makeEventItem(viewer, `取消了运行 ${runId} (${formatMentionHandle(cancelledAgent)})`),
             ],
           };
         }),
@@ -3147,7 +3479,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                   ...t.items,
                   makeEventItem(
                     viewer,
-                    `对 @${agentAddress} 执行 /compact 上下文压缩`,
+                    `对 ${formatMentionHandle(agentAddress)} 执行 /compact 上下文压缩`,
                     `${formatCompactTokens(currentUsedTokens)} → ${formatCompactTokens(compactedTokens)} tokens`,
                   ),
                 ],
@@ -3253,8 +3585,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           const ev = makeEventItem(
             viewer,
             action === 'release'
-              ? `批准并放行发往 @${hold.recipient} 的跨端邮件`
-              : `拒绝并拦截发往 @${hold.recipient} 的跨端邮件`,
+              ? `批准并放行发往 ${formatMentionHandle(hold.recipient)} 的跨端邮件`
+              : `拒绝并拦截发往 ${formatMentionHandle(hold.recipient)} 的跨端邮件`,
             `${hold.messageId} · rev ${hold.revision} · ${hold.contentHash}`,
           );
           return {
@@ -3480,6 +3812,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         };
       });
 
+      userNavigatedRef.current = true;
       setActiveThreadId(threadId);
       setCenterView('thread');
       setActiveProjectId(null);
@@ -3963,6 +4296,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<StudioContextValue>(
     () => ({
+      bootstrapSettled,
       backendConnected,
       deploymentMode,
       isSiteAdmin,
@@ -4143,6 +4477,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       getThreadWorkspaceSlug,
     }),
     [
+      bootstrapSettled,
       backendConnected,
       deploymentMode,
       isSiteAdmin,

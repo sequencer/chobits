@@ -16,6 +16,8 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { translateRoleLabel, type CommonKey } from '../../i18n/common';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
+import { formatLocalDateTime } from '../../lib/localTime';
 import type { Project, ThreadPostItem } from '../../types/models';
 
 type FeedSortMode = 'hot' | 'new' | 'open' | 'closed';
@@ -41,7 +43,9 @@ function getViewerProjectRole(
 function getExcerptFromThread(thread: { items: { type: string; body?: string }[]; summary: string }): string {
   const firstPost = thread.items.find((i): i is ThreadPostItem => i.type === 'post');
   const raw = firstPost?.body || thread.summary || '';
-  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  const cleaned = prettifyPlainTextMentions(raw, { mode: 'name-only' })
+    .replace(/\s+/g, ' ')
+    .trim();
   if (cleaned.length <= 160) return cleaned;
   return `${cleaned.slice(0, 158)}…`;
 }
@@ -302,7 +306,7 @@ export function ProjectDashboard() {
                       <span>·</span>
                       <span className="mono">#{thread.iid}</span>
                       <span>·</span>
-                      <span>{t('updatedAt', { time: thread.updatedAt })}</span>
+                      <span>{t('updatedAt', { time: formatLocalDateTime(thread.updatedAt) })}</span>
                     </div>
 
                     <h2 className="gl-proj-post-title">{thread.title}</h2>

@@ -7,6 +7,8 @@ import { useI18n, useSliceT } from '../../i18n';
 import { translateRoleLabel, type CommonKey } from '../../i18n/common';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { fuzzyQueryScore } from '../../lib/fuzzy';
+import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
+import { formatLocalDateTime } from '../../lib/localTime';
 import { groupWikiPages } from '../../lib/wikiToc';
 import type { Project, ProjectWikiPage } from '../../types/models';
 
@@ -182,7 +184,9 @@ export function GlobalWikiDashboard() {
                             })}
                           </span>
                         </div>
-                        <p className="gl-gwiki-card-desc">{proj.description}</p>
+                        <p className="gl-gwiki-card-desc">
+                          {prettifyPlainTextMentions(proj.description, { mode: 'name-only' })}
+                        </p>
                       </div>
                     </div>
 
@@ -229,7 +233,7 @@ export function GlobalWikiDashboard() {
                                 </span>
                                 <span className="gl-gwiki-page-meta">
                                   <IdentityBadge address={page.updatedBy} disablePopover />
-                                  <span>· {page.updatedAt}</span>
+                                  <span>· {formatLocalDateTime(page.updatedAt)}</span>
                                 </span>
                               </button>
                             ))}

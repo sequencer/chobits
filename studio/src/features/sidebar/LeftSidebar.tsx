@@ -34,6 +34,8 @@ import { Avatar } from '../../components/Avatar';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { fuzzyQueryScore } from '../../lib/fuzzy';
+import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
+import { formatLocalDateTime } from '../../lib/localTime';
 import type {
   Project,
   SidebarThreadFilter,
@@ -153,7 +155,11 @@ function renderFolderIcon(
   );
 }
 
-export function LeftSidebar() {
+export interface LeftSidebarProps {
+  resizeHandle?: ReactNode;
+}
+
+export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const {
@@ -941,7 +947,11 @@ export function LeftSidebar() {
                   key={proj.id}
                   type="button"
                   className={`gl-left-proj-row ${isActive ? 'active' : ''}`}
-                  title={proj.description || proj.name}
+                  title={
+                    proj.description
+                      ? prettifyPlainTextMentions(proj.description, { mode: 'name-only' })
+                      : proj.name
+                  }
                   onClick={() => openProjectDashboard(proj.id)}
                 >
                   <div className="gl-left-proj-top">
@@ -1076,7 +1086,9 @@ export function LeftSidebar() {
                   {rankedDrafts.length > 0 ? (
                     rankedDrafts.map(({ draft, proj }) => {
                       const hasTitle = Boolean(draft.title.trim());
-                      const previewText = draft.prompt.trim().replace(/\s+/g, ' ');
+                      const previewText = prettifyPlainTextMentions(draft.prompt.trim(), {
+                        mode: 'name-only',
+                      }).replace(/\s+/g, ' ');
                       return (
                         <div
                           key={draft.id}
@@ -1116,7 +1128,7 @@ export function LeftSidebar() {
                           )}
                           <div className="gl-draft-row-meta">
                             <span>{proj ? proj.name : ''}</span>
-                            <span className="mono">{draft.updatedAt}</span>
+                            <span className="mono">{formatLocalDateTime(draft.updatedAt)}</span>
                           </div>
                         </div>
                       );
@@ -1225,6 +1237,7 @@ export function LeftSidebar() {
           </span>
         </button>
       </div>
+      {resizeHandle}
     </aside>
   );
 }

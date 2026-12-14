@@ -5,6 +5,8 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
+import { formatVisibleAddress, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
+import { formatLocalDateTime } from '../../lib/localTime';
 import type { MailGateHold, Thread } from '../../types/models';
 
 export interface MailGateHoldCardProps {
@@ -45,7 +47,9 @@ export function MailGateHoldCard({
     };
   }, [confirmAction]);
 
-  const requestSummary = hold.payloadPreview.trim() || hold.reason;
+  const requestSummary = prettifyPlainTextMentions(hold.payloadPreview.trim() || hold.reason, {
+    mode: 'name-only',
+  });
   const isDashboard = variant === 'dashboard' && Boolean(thread);
   const isDecided = hold.status !== 'pending';
   const isCollapsed = isDecided && !expanded;
@@ -60,9 +64,12 @@ export function MailGateHoldCard({
           ? tt('mailGateStatusInvalidated')
           : null;
 
+  const decidedByLabel = hold.decidedBy ? formatVisibleAddress(hold.decidedBy) : null;
+  const decidedAtLabel = hold.decidedAt ? formatLocalDateTime(hold.decidedAt) : null;
+  const createdAtLabel = formatLocalDateTime(hold.createdAt);
   const auditTitle =
-    hold.decidedBy && hold.decidedAt && statusLabel
-      ? `${statusLabel} · ${hold.decidedBy} · ${hold.decidedAt}`
+    decidedByLabel && decidedAtLabel && statusLabel
+      ? `${statusLabel} · ${decidedByLabel} · ${decidedAtLabel}`
       : (statusLabel ?? undefined);
 
   const handleMainClick = () => {
@@ -100,9 +107,9 @@ export function MailGateHoldCard({
           <div className="gl-gate-silent-meta">
             <time
               className="gl-gate-silent-time mono"
-              title={ts('inboxGateSentAt', { time: hold.createdAt })}
+              title={ts('inboxGateSentAt', { time: createdAtLabel })}
             >
-              {hold.createdAt}
+              {createdAtLabel}
             </time>
 
             {isDashboard && thread && (
@@ -250,8 +257,8 @@ export function MailGateHoldCard({
                 {isCollapsed
                   ? statusLabel
                   : `${statusLabel}${
-                      hold.decidedBy && hold.decidedAt
-                        ? ` · ${hold.decidedBy} · ${hold.decidedAt}`
+                      decidedByLabel && decidedAtLabel
+                        ? ` · ${decidedByLabel} · ${decidedAtLabel}`
                         : ''
                     }`}
               </span>

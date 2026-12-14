@@ -1,4 +1,5 @@
-import { Activity, Code2, SlidersHorizontal } from 'lucide-react';
+import { useEffect } from 'react';
+import { Activity, Bug, Code2, SlidersHorizontal } from 'lucide-react';
 import { useStudio } from '../../api/studioContext';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
@@ -10,7 +11,7 @@ export interface RightRailSwitcherProps {
 
 /**
  * meka-studio-style far-right vertical page switcher rail (44px) for toggling
- * between the Thread Inspector, Agent Run Status, and the Studio Monaco Editor.
+ * between the Thread Inspector, Agent Run Status, Studio Monaco Editor, and DSH DevTools.
  */
 export function RightRailSwitcher({ thread }: RightRailSwitcherProps) {
   const t = useSliceT(PANEL_MESSAGES);
@@ -33,6 +34,23 @@ export function RightRailSwitcher({ thread }: RightRailSwitcherProps) {
   const infoActive = rightPanelOpen && rightPanelMode === 'info';
   const runsActive = rightPanelOpen && rightPanelMode === 'runs';
   const editorActive = rightPanelOpen && rightPanelMode === 'editor';
+  const devtoolsActive = rightPanelOpen && rightPanelMode === 'devtools';
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        !event.repeat &&
+        (event.ctrlKey || event.metaKey) &&
+        event.shiftKey &&
+        event.code === 'Period'
+      ) {
+        event.preventDefault();
+        toggleRightPanelMode('devtools', thread.id);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [thread.id, toggleRightPanelMode]);
 
   return (
     <aside className="session-rail" aria-label={t('rightPanelModeAria')}>
@@ -93,6 +111,21 @@ export function RightRailSwitcher({ thread }: RightRailSwitcherProps) {
           <span className="session-rail-dot" aria-hidden="true" />
         )}
       </button>
+
+      <div className="session-rail-bottom">
+        <span className="session-rail-divider" aria-hidden="true" />
+        <button
+          type="button"
+          className="session-rail-btn"
+          aria-pressed={devtoolsActive}
+          aria-label={t('tabDshDevtools')}
+          title={t('railDevtoolsTitle')}
+          data-testid="rail-devtools-btn"
+          onClick={() => toggleRightPanelMode('devtools', thread.id)}
+        >
+          <Bug size={18} aria-hidden="true" />
+        </button>
+      </div>
     </aside>
   );
 }

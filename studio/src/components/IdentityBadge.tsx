@@ -17,20 +17,13 @@ export function IdentityBadge({
   asMentionChip = false,
   className,
 }: IdentityBadgeProps): JSX.Element {
-  const { identities, getIdentity, identityPopover, setIdentityPopover } = useStudio();
+  const { getIdentity, identityPopover, setIdentityPopover } = useStudio();
 
   const parsed = parseIdentityAddress(address);
   const raw = parsed.canonical;
   const name = parsed.name;
   const site = parsed.site;
-
-  const hasShortCollision =
-    Boolean(parsed.uuid) &&
-    identities.filter(
-      (item) => parseIdentityAddress(item.address).shortAtSite === parsed.shortAtSite,
-    ).length > 1;
-  const displayName =
-    parsed.uuid && hasShortCollision ? `${name}~${parsed.uuid.slice(0, 6)}` : name;
+  const displayName = name;
 
   const identity = getIdentity(raw) ?? getIdentity(address);
   const isAgent = identity?.kind === 'agent';

@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { useStudio } from '../../api/studioContext';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import {
+  formatMentionHandle,
+  prettifyComposerChange,
+} from '../../lib/identityPrettifier';
 
 function deriveThreadTitleFromPrompt(prompt: string, defaultTitle: string): string {
   const lines = prompt
@@ -12,8 +16,12 @@ function deriveThreadTitleFromPrompt(prompt: string, defaultTitle: string): stri
   if (!firstLine) return defaultTitle;
 
   const stripped =
-    firstLine.replace(/^(?:@[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?[\s,:;-]*)+/, '').trim() ||
-    firstLine;
+    firstLine
+      .replace(
+        /^(?:@[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)?(?:@[A-Za-z0-9._-]+)?[\s,:;-]*)+/,
+        '',
+      )
+      .trim() || firstLine;
   const capped = stripped.slice(0, 68).trim();
   return capped ? capped.charAt(0).toUpperCase() + capped.slice(1) : defaultTitle;
 }
@@ -108,13 +116,13 @@ export function NewThreadModal() {
   const projectHint = selectedProject
     ? t('newThreadProjectInherits', {
         members: [selectedProject.creator, ...selectedProject.members.map((m) => m.address)]
-          .map((addr) => `@${addr}`)
+          .map((addr) => formatMentionHandle(addr))
           .join(', '),
       })
     : t('newThreadProjectPersonalHint');
 
   const insertAgentMention = (address: string) => {
-    const mention = `@${address} `;
+    const mention = `${formatMentionHandle(address)} `;
     setPrompt((prev) => {
       if (!prev) return mention;
       const needsSpace = !/\s$/.test(prev);
@@ -149,7 +157,7 @@ export function NewThreadModal() {
     const effectivePrompt =
       trimmedPrompt ||
       (firstAgent
-        ? `@${firstAgent.address} ${t('newThreadFallbackHelloLower')}`
+        ? `${formatMentionHandle(firstAgent.address)} ${t('newThreadFallbackHelloLower')}`
         : t('newThreadFallbackHello'));
     const effectiveTitle =
       title.trim() || deriveThreadTitleFromPrompt(effectivePrompt, t('newThreadDefaultTitle'));
@@ -205,7 +213,18 @@ export function NewThreadModal() {
               ref={promptRef}
               rows={4}
               value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
+              onChange={(e) => {
+                const rawVal = e.target.value;
+                const rawCursor = e.target.selectionStart ?? rawVal.length;
+                const prettified = prettifyComposerChange(rawVal, rawCursor);
+                setPrompt(prettified.value);
+                if (prettified.value !== rawVal && promptRef.current) {
+                  const targetEl = promptRef.current;
+                  window.requestAnimationFrame(() => {
+                    targetEl.setSelectionRange(prettified.cursor, prettified.cursor);
+                  });
+                }
+              }}
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                   e.preventDefault();
@@ -237,7 +256,7 @@ export function NewThreadModal() {
                     }}
                     onClick={() => insertAgentMention(agent.address)}
                   >
-                    @{agent.address}
+                    {formatMentionHandle(agent.address)}
                   </button>
                 ))}
               </div>
@@ -297,7 +316,7 @@ export function NewThreadModal() {
               <option value="">{t('newThreadNoSummaryAgent')}</option>
               {agentIdentities.map((agent) => (
                 <option key={agent.address} value={agent.address}>
-                  {agent.displayName} (@{agent.address})
+                  {agent.displayName} ({formatMentionHandle(agent.address)})
                 </option>
               ))}
             </select>

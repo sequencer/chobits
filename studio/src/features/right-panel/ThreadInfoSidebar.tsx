@@ -6,6 +6,10 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { translateRoleLabel } from '../../i18n/common';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
+import {
+  formatVisibleAddress,
+  prettifyPlainTextMentions,
+} from '../../lib/identityPrettifier';
 import type {
   AgentTriggerPolicy,
   Thread,
@@ -42,7 +46,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
   const t = useSliceT(PANEL_MESSAGES);
   const {
     viewer,
-    identities,
     projects,
     mailGatePolicy,
     getIdentity,
@@ -53,8 +56,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
     setNewProjectModalOpen,
     moveThreadToProject,
     setViewerThreadSubscribed,
-    setThreadSummaryAgent,
-    refreshThreadSummary,
     setAgentTriggerPolicy,
     unsubscribeParticipant,
     authorizeAdditionalHops,
@@ -90,9 +91,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
 
   const viewerSub = thread.participants.find((p) => p.address === viewer);
   const viewerIsSubscribed = Boolean(viewerSub && viewerSub.subscribed);
-
-  const allAgents = identities.filter((id) => id.kind === 'agent');
-  const hasSummaryText = thread.summary.trim().length > 0;
 
   const subscribedParticipants = thread.participants.filter((p) => p.subscribed);
   const agentSubs = subscribedParticipants.filter(
@@ -255,63 +253,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
 
       <div className="gl-side-block">
         <div className="gl-side-head">
-          <span>{t('threadSummaryTitle')}</span>
-          <span className={`gl-badge ${hasSummaryText ? 'ok' : ''}`}>
-            {hasSummaryText ? t('summaryActive') : t('summaryHidden')}
-          </span>
-        </div>
-
-        <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <span style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-            {t('summarizerAgentLabel')}
-          </span>
-          <select
-            aria-label={t('summarizerAgentLabel')}
-            value={thread.summaryAgent ?? ''}
-            disabled={!access.canTalk}
-            onChange={(e) => setThreadSummaryAgent(thread.id, e.target.value || null)}
-            style={{
-              width: '100%',
-              padding: '4px 6px',
-              fontSize: '12px',
-              fontFamily: 'var(--mono)',
-            }}
-          >
-            <option value="">{t('noSummaryDisabled')}</option>
-            {allAgents.map((agent) => (
-              <option key={agent.address} value={agent.address}>
-                @{agent.address}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '8px',
-          }}
-        >
-          <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-            {thread.summaryUpdatedAt
-              ? t('summaryUpdatedAt', { time: thread.summaryUpdatedAt })
-              : t('summaryNotGenerated')}
-          </span>
-          <button
-            type="button"
-            className={`btn-sm ${thread.summaryAgent && !hasSummaryText ? 'btn-confirm' : ''}`}
-            disabled={!access.canTalk}
-            onClick={() => refreshThreadSummary(thread.id)}
-          >
-            {t('refreshBtn')}
-          </button>
-        </div>
-      </div>
-
-      <div className="gl-side-block">
-        <div className="gl-side-head">
           <span>
             {t(
               subscribedParticipants.length === 1
@@ -398,9 +339,13 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                         : t('agentStatusOnline');
                   const busySummary =
                     liveStatus === 'busy'
-                      ? (activeRun?.streamPreview ?? activeRun?.summary ?? t('agentBusyFallback'))
+                      ? prettifyPlainTextMentions(
+                          activeRun?.streamPreview ?? activeRun?.summary ?? t('agentBusyFallback'),
+                          { mode: 'name-only' },
+                        )
                       : null;
 
+                  const visibleSubAddr = formatVisibleAddress(sub.address);
                   const isPaused = Boolean(mailGatePolicy.pausedSenders[sub.address]?.paused);
                   const isInboundHeld = Boolean(mailGatePolicy.inboundHoldTargets[sub.address]);
 
@@ -413,7 +358,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                         type="button"
                         className="gl-agent-sub-trigger"
                         aria-expanded={isOpen}
-                        aria-label={t('agentSubmenuToggleAria', { address: sub.address })}
+                        aria-label={t('agentSubmenuToggleAria', { address: visibleSubAddr })}
                         onClick={() =>
                           setExpandedAgentAddress((prev) =>
                             prev === sub.address ? null : sub.address,
@@ -423,7 +368,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                         <div className="gl-sub-id">
                           <Avatar address={sub.address} size="sm" disablePopover />
                           <div className="gl-sub-text">
-                            <div className="gl-sub-addr" title={`@${sub.address}`}>
+                            <div className="gl-sub-addr" title={`@${visibleSubAddr}`}>
                               <IdentityBadge address={sub.address} disablePopover />
                             </div>
                             <div className="gl-sub-meta">
@@ -515,7 +460,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                             {access.canTalk ? (
                               <select
                                 className="gl-policy-select"
-                                aria-label={t('wakePolicyAria', { address: sub.address })}
+                                aria-label={t('wakePolicyAria', { address: visibleSubAddr })}
                                 value={policy}
                                 onChange={(e) => {
                                   const nextVal = e.target.value as AgentTriggerPolicy | 'unsub';
@@ -585,12 +530,13 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
               {humanSubs.length > 0 ? (
                 humanSubs.map((sub) => {
                   const info = getIdentity(sub.address);
+                  const visibleSubAddr = formatVisibleAddress(sub.address);
                   return (
                     <div key={sub.address} className="gl-sub-row">
                       <div className="gl-sub-id">
                         <Avatar address={sub.address} size="sm" />
                         <div className="gl-sub-text">
-                          <div className="gl-sub-addr" title={`@${sub.address}`}>
+                          <div className="gl-sub-addr" title={`@${visibleSubAddr}`}>
                             <IdentityBadge address={sub.address} />
                           </div>
                           <div className="gl-sub-meta">
@@ -603,7 +549,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                         <button
                           type="button"
                           className="btn-subtle"
-                          title={t('unsubscribeTitle', { address: sub.address })}
+                          title={t('unsubscribeTitle', { address: visibleSubAddr })}
                           onClick={() => unsubscribeParticipant(thread.id, sub.address)}
                         >
                           {t('removeBtn')}
@@ -650,8 +596,11 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
             title={
               paused && pendingAgent
                 ? pendingTriggerSeq
-                  ? t('hopPendingAt', { agent: pendingAgent, seq: pendingTriggerSeq })
-                  : t('hopPending', { agent: pendingAgent })
+                  ? t('hopPendingAt', {
+                      agent: formatVisibleAddress(pendingAgent),
+                      seq: pendingTriggerSeq,
+                    })
+                  : t('hopPending', { agent: formatVisibleAddress(pendingAgent) })
                 : undefined
             }
           >
