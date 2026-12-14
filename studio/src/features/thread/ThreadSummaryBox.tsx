@@ -39,7 +39,9 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const pickerRef = useRef<HTMLDivElement | null>(null);
 
-  const allAgents = identities.filter((id) => id.kind === 'agent');
+  const allAgents = identities.filter(
+    (id) => id.kind === 'agent' && !id.archived && id.status !== 'archived',
+  );
 
   useEffect(() => {
     setIsEditing(false);

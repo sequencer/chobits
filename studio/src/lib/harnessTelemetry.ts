@@ -124,7 +124,7 @@ export function resolveRunUsage(
 
   const freshInputTokens = 3_600 + seqFactor * 1_450 + eventFactor * 680 + (seed % 1_200);
   const cachedInputTokens = Math.round(
-    (18_400 + seqFactor * 9_800 + run.hop * 6_400 + eventFactor * 2_900) *
+    (18_400 + seqFactor * 9_800 + eventFactor * 2_900) *
       (0.85 + ((seed % 30) / 100)),
   );
   const reasoningTokens =
@@ -306,7 +306,7 @@ export function computeThreadHarnessTelemetry(
       displayName: info?.displayName ?? addr,
       harness: info?.harness ?? 'harness',
       model: info?.model ?? 'default',
-      sandboxMode: info?.sandboxMode ?? 'workspace-write',
+      sandboxMode: info?.sandboxMode ?? 'read-only',
       reasoningEffort: info?.reasoningEffort ?? 'high',
       isRunning: acc.isRunning,
       isCompacted,

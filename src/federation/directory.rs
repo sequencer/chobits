@@ -186,6 +186,9 @@ impl FederationEngine {
             capabilities
         };
         let caps_str = to_json(&caps)?;
+        let mut tx = self.db.begin_write().await?;
+        self.ensure_local_name_unique_tx(&mut tx, address.short_name(), Some(&canonical))
+            .await?;
         let updated_ms: i64 = sqlx::query_scalar(
             "INSERT INTO fed_correspondents
                 (id, site_id, address, kind, description, capabilities, published, hold_inbound)
@@ -207,8 +210,9 @@ impl FederationEngine {
         .bind(&caps_str)
         .bind(published)
         .bind(hold_inbound)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         let refreshed_at = ms_to_dt(updated_ms);
         let resource = DirectoryResource {
             address: address.clone(),

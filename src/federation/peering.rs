@@ -7,9 +7,9 @@ use crate::federation::types::{
     Actor, Address, FedError, FedResult, SiteDirectoryEntry, SiteFeatures,
 };
 use crate::spiffe::SpiffeId;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::Row;
 use std::str::FromStr;
 use std::time::Duration;
@@ -121,6 +121,58 @@ impl AgentAccessDecision {
     }
 }
 
+fn default_share_policy() -> String {
+    "always_ask".to_owned()
+}
+
+pub const SHARE_POLICIES: &[&str] = &["always_ask", "1d", "1w", "1m", "3m", "1y", "permanent"];
+
+pub fn is_valid_share_policy(policy: &str) -> bool {
+    SHARE_POLICIES.contains(&policy)
+}
+
+pub fn compute_share_expiry(policy: &str, from: DateTime<Utc>) -> FedResult<Option<String>> {
+    match policy {
+        "always_ask" | "permanent" => Ok(None),
+        "1d" => Ok(Some((from + chrono::Duration::days(1)).to_rfc3339())),
+        "1w" => Ok(Some((from + chrono::Duration::weeks(1)).to_rfc3339())),
+        "1m" => Ok(Some((from + chrono::Duration::days(30)).to_rfc3339())),
+        "3m" => Ok(Some((from + chrono::Duration::days(90)).to_rfc3339())),
+        "1y" => Ok(Some((from + chrono::Duration::days(365)).to_rfc3339())),
+        other => Err(FedError::BadRequest(format!(
+            "Unsupported share policy '{other}'; expected one of: {}",
+            SHARE_POLICIES.join(", ")
+        ))),
+    }
+}
+
+pub fn is_share_policy_currently_active(
+    policy: &str,
+    expires_at: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
+    match policy {
+        "always_ask" => false,
+        "permanent" => true,
+        "1d" | "1w" | "1m" | "3m" | "1y" => expires_at
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.with_timezone(&Utc) > now)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundResourceDecision {
+    Allowed {
+        sponsor: Option<Address>,
+    },
+    NeedsApproval {
+        owners: Vec<Address>,
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceShareRecord {
@@ -131,8 +183,20 @@ pub struct ResourceShareRecord {
     pub grantor_address: Address,
     #[serde(alias = "grantee_address")]
     pub grantee_address: Address,
+    #[serde(default = "default_share_policy")]
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "expires_at")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "last_requested_at")]
+    pub last_requested_at: Option<String>,
+    #[serde(default, alias = "request_count")]
+    pub request_count: i64,
+    #[serde(default)]
+    pub active: bool,
     #[serde(alias = "created_at")]
     pub created_at: String,
+    #[serde(default, alias = "updated_at")]
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +347,81 @@ impl FederationEngine {
         .bind(&rule.unmatched_action)
         .execute(self.db.pool())
         .await?;
+
+        // Mirror ACL metadata into local correspondent & directory cache capabilities
+        // so federated sites can discover authorized resource owners / approvers.
+        let acl_value = json!({
+            "accessMode": rule.access_mode,
+            "allow": rule.allow,
+            "hold": rule.hold,
+            "approvers": rule.approvers,
+            "sharable": rule.sharable,
+            "unmatchedAction": rule.unmatched_action,
+        });
+        let mut candidate_addrs = vec![rule.agent_address.clone()];
+        if let Ok(parsed) = Address::from_str(&rule.agent_address) {
+            let short_addr = format!("{}@{}", parsed.short_name(), parsed.site);
+            if short_addr != rule.agent_address {
+                candidate_addrs.push(short_addr);
+            }
+        }
+        for candidate in candidate_addrs {
+            if let Some(existing_caps) = sqlx::query_scalar::<_, String>(
+                "SELECT capabilities FROM fed_correspondents WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&candidate)
+            .fetch_optional(self.db.pool())
+            .await?
+            {
+                let mut caps = parse_json(&existing_caps).unwrap_or_else(|_| json!({}));
+                if !caps.is_object() {
+                    caps = json!({});
+                }
+                if let Some(obj) = caps.as_object_mut() {
+                    obj.insert("acl".to_owned(), acl_value.clone());
+                }
+                let caps_str = to_json(&caps)?;
+                sqlx::query(
+                    "UPDATE fed_correspondents
+                     SET capabilities = $1,
+                         updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+                     WHERE site_id = $2 AND address = $3",
+                )
+                .bind(&caps_str)
+                .bind(self.site_id())
+                .bind(&candidate)
+                .execute(self.db.pool())
+                .await?;
+            }
+            if let Some(existing_caps) = sqlx::query_scalar::<_, String>(
+                "SELECT capabilities FROM fed_directory_resources WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&candidate)
+            .fetch_optional(self.db.pool())
+            .await?
+            {
+                let mut caps = parse_json(&existing_caps).unwrap_or_else(|_| json!({}));
+                if !caps.is_object() {
+                    caps = json!({});
+                }
+                if let Some(obj) = caps.as_object_mut() {
+                    obj.insert("acl".to_owned(), acl_value.clone());
+                }
+                let caps_str = to_json(&caps)?;
+                sqlx::query(
+                    "UPDATE fed_directory_resources
+                     SET capabilities = $1
+                     WHERE site_id = $2 AND address = $3",
+                )
+                .bind(&caps_str)
+                .bind(self.site_id())
+                .bind(&candidate)
+                .execute(self.db.pool())
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -382,6 +521,300 @@ impl FederationEngine {
             .await
     }
 
+    pub(crate) async fn load_effective_resource_acl_tx(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        resource: &Address,
+    ) -> FedResult<Option<AgentPolicyRule>> {
+        if let Some(local_policy) = self.load_agent_policy_tx(conn, resource).await? {
+            return Ok(Some(local_policy));
+        }
+        let mut candidates = vec![resource.as_canonical()];
+        if resource.discriminator_id().is_some() {
+            candidates.push(format!("{}@{}", resource.short_name(), resource.site));
+        }
+        for addr in candidates {
+            for table in ["fed_directory_resources", "fed_correspondents"] {
+                let sql = format!(
+                    "SELECT capabilities FROM {table} WHERE site_id = $1 AND address = $2"
+                );
+                if let Some(caps_str) = sqlx::query_scalar::<_, String>(&sql)
+                    .bind(self.site_id())
+                    .bind(&addr)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                {
+                    if let Ok(caps) = parse_json(&caps_str) {
+                        if let Some(acl) = caps.get("acl") {
+                            let access_mode = acl
+                                .get("accessMode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("mesh")
+                                .to_owned();
+                            let parse_list = |key: &str| -> Vec<String> {
+                                acl.get(key)
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(ToOwned::to_owned)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            return Ok(Some(AgentPolicyRule {
+                                agent_address: resource.as_canonical(),
+                                access_mode,
+                                allow: parse_list("allow"),
+                                hold: parse_list("hold"),
+                                approvers: parse_list("approvers"),
+                                sharable: acl
+                                    .get("sharable")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true),
+                                unmatched_action: acl
+                                    .get("unmatchedAction")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("hold")
+                                    .to_owned(),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve human owners / approvers on `self.site_id()` responsible for approving requests to
+    /// `resource` (e.g., `jensen@site-la` when `claude-code-planner@site-nyc` is assigned to Jensen).
+    pub async fn resolve_local_resource_owners(
+        &self,
+        resource: &Address,
+    ) -> FedResult<Vec<Address>> {
+        let mut conn = self.db.pool().acquire().await?;
+        self.resolve_local_resource_owners_tx(&mut conn, resource).await
+    }
+
+    pub(crate) async fn resolve_local_resource_owners_tx(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        resource: &Address,
+    ) -> FedResult<Vec<Address>> {
+        let local_humans: Vec<Address> = sqlx::query_scalar::<_, String>(
+            "SELECT address FROM fed_users WHERE site_id = $1 ORDER BY created_at ASC",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .filter_map(|s| Address::from_str(&s).ok())
+        .collect();
+
+        let mut owners: Vec<Address> = Vec::new();
+        let mut push_unique = |addr: Address| {
+            if !owners.contains(&addr) {
+                owners.push(addr);
+            }
+        };
+
+        if let Some(acl) = self.load_effective_resource_acl_tx(conn, resource).await? {
+            for pat in acl.approvers.iter().chain(acl.allow.iter()) {
+                let pat = pat.trim();
+                if pat == "*" || pat.starts_with("*@") {
+                    continue;
+                }
+                let mut matched_existing = false;
+                for human in &local_humans {
+                    if human.matches_pattern(pat) {
+                        push_unique(human.clone());
+                        matched_existing = true;
+                    }
+                }
+                if !matched_existing {
+                    if let Ok(parsed) = Address::from_str(pat) {
+                        if parsed.site == self.site_id() && parsed.short_name() != "*" {
+                            push_unique(parsed);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also check explicit "owner"/"owners" fields inside correspondent/directory capabilities.
+        for table in ["fed_directory_resources", "fed_correspondents"] {
+            let sql = format!("SELECT capabilities FROM {table} WHERE site_id = $1 AND address = $2");
+            if let Some(caps_str) = sqlx::query_scalar::<_, String>(&sql)
+                .bind(self.site_id())
+                .bind(resource.as_canonical())
+                .fetch_optional(&mut *conn)
+                .await?
+            {
+                if let Ok(caps) = parse_json(&caps_str) {
+                    if let Some(single) = caps.get("owner").and_then(Value::as_str) {
+                        if let Ok(parsed) = Address::from_str(single) {
+                            if parsed.site == self.site_id() {
+                                push_unique(parsed);
+                            }
+                        }
+                    }
+                    if let Some(arr) = caps.get("owners").and_then(Value::as_array) {
+                        for item in arr.iter().filter_map(Value::as_str) {
+                            if let Ok(parsed) = Address::from_str(item) {
+                                if parsed.site == self.site_id() {
+                                    push_unique(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(owners)
+    }
+
+    pub(crate) async fn evaluate_outbound_resource_access_tx(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        caller: &Address,
+        resource: &Address,
+    ) -> FedResult<OutboundResourceDecision> {
+        let owners = self.resolve_local_resource_owners_tx(conn, resource).await?;
+        let acl = self.load_effective_resource_acl_tx(conn, resource).await?;
+
+        let directly_allowed = match &acl {
+            Some(rule) => {
+                let explicit_allow = address_matches_any(caller, &rule.allow);
+                let in_approvers = address_matches_any(caller, &rule.approvers);
+                let in_hold = address_matches_any(caller, &rule.hold);
+                if explicit_allow || in_approvers {
+                    true
+                } else if in_hold {
+                    false
+                } else if rule.access_mode == "mesh" && rule.allow.is_empty() && rule.hold.is_empty() && owners.is_empty() {
+                    true
+                } else if rule.access_mode == "local"
+                    && rule.allow.is_empty()
+                    && rule.approvers.is_empty()
+                    && caller.site == self.site_id()
+                    && resource.site == self.site_id()
+                {
+                    true
+                } else {
+                    rule.unmatched_action == "allow" && owners.is_empty()
+                }
+            }
+            None => {
+                // Without any ACL metadata: local resources default allow for local callers
+                // unless explicit local owners require gating; remote resources default allow if no ACL cached.
+                owners.is_empty() || owners.iter().any(|o| o == caller || o.short_name() == caller.short_name())
+            }
+        };
+
+        if directly_allowed {
+            return Ok(OutboundResourceDecision::Allowed { sponsor: None });
+        }
+
+        if let Some(sponsor) = self.resolve_outbound_sponsor_tx(conn, caller, resource).await? {
+            return Ok(OutboundResourceDecision::Allowed {
+                sponsor: Some(sponsor),
+            });
+        }
+
+        let effective_owners = if owners.is_empty() {
+            // Fall back to configured local site admins when resource requires approval.
+            let mut fallback = Vec::new();
+            let admins: Vec<Address> = sqlx::query_scalar::<_, String>(
+                "SELECT address FROM fed_users WHERE site_id = $1",
+            )
+            .bind(self.site_id())
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .filter_map(|s| Address::from_str(&s).ok())
+            .filter(|addr| {
+                self.config
+                    .admins
+                    .iter()
+                    .any(|pat| admin_matches_pattern(addr, pat))
+            })
+            .collect();
+            for admin in admins {
+                if !fallback.contains(&admin) {
+                    fallback.push(admin);
+                }
+            }
+            fallback
+        } else {
+            owners
+        };
+
+        if effective_owners.is_empty() {
+            // Let remote site or caller proceed when no local owners/approvers exist to gate it.
+            return Ok(OutboundResourceDecision::Allowed { sponsor: None });
+        }
+
+        Ok(OutboundResourceDecision::NeedsApproval {
+            owners: effective_owners,
+            reason: format!(
+                "{} requests permission to use resource {}",
+                caller, resource
+            ),
+        })
+    }
+
+    /// Record that `grantee` requested `resource` owned/sponsored by `grantor`.
+    /// Inserts with default `policy = 'always_ask'` if missing; increments `request_count` otherwise
+    /// without altering the owner's configured `policy` or `expires_at`.
+    pub(crate) async fn record_resource_request_tx(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        resource: &Address,
+        grantor: &Address,
+        grantee: &Address,
+    ) -> FedResult<ResourceShareRecord> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let row = sqlx::query(
+            "INSERT INTO fed_resource_shares
+                (id, site_id, resource_address, grantor_address, grantee_address,
+                 policy, expires_at, last_requested_at, request_count, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, 'always_ask', NULL, $6, 1, $6, $6)
+             ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
+                last_requested_at = excluded.last_requested_at,
+                request_count = fed_resource_shares.request_count + 1,
+                updated_at = excluded.updated_at
+             RETURNING id, policy, expires_at, last_requested_at, request_count, created_at, updated_at",
+        )
+        .bind(&id)
+        .bind(self.site_id())
+        .bind(resource.as_canonical())
+        .bind(grantor.as_canonical())
+        .bind(grantee.as_canonical())
+        .bind(&now_str)
+        .fetch_one(&mut *conn)
+        .await?;
+
+        let policy: String = row.get(1);
+        let expires_at: Option<String> = row.get(2);
+        let active = is_share_policy_currently_active(&policy, expires_at.as_deref(), now);
+        Ok(ResourceShareRecord {
+            id: row.get(0),
+            resource_address: resource.clone(),
+            grantor_address: grantor.clone(),
+            grantee_address: grantee.clone(),
+            policy,
+            expires_at,
+            last_requested_at: row.get(3),
+            request_count: row.get(4),
+            active,
+            created_at: row.get(5),
+            updated_at: row.get(6),
+        })
+    }
+
     pub(crate) async fn resolve_outbound_sponsor_tx(
         &self,
         conn: &mut sqlx::SqliteConnection,
@@ -391,8 +824,9 @@ impl FederationEngine {
         if caller.site != self.site_id() {
             return Ok(None);
         }
+        let now = Utc::now();
         let rows = sqlx::query(
-            "SELECT grantor_address, grantee_address
+            "SELECT grantor_address, grantee_address, policy, expires_at
              FROM fed_resource_shares
              WHERE site_id = $1 AND resource_address = $2
              ORDER BY created_at ASC",
@@ -405,6 +839,11 @@ impl FederationEngine {
         for row in rows {
             let grantor = Address::from_str(row.get::<&str, _>(0))?;
             let grantee = Address::from_str(row.get::<&str, _>(1))?;
+            let policy: String = row.get(2);
+            let expires_at: Option<String> = row.get(3);
+            if !is_share_policy_currently_active(&policy, expires_at.as_deref(), now) {
+                continue;
+            }
             if grantor.site != self.site_id() || grantee.site != self.site_id() {
                 continue;
             }
@@ -418,8 +857,115 @@ impl FederationEngine {
         Ok(None)
     }
 
+    /// Update or create the owner's standing share policy (`always_ask`, `1d`, `1w`, `1m`, `3m`, `1y`,
+    /// or `permanent`) for `grantee` on `resource`.
+    pub async fn set_resource_share_policy(
+        &self,
+        actor: &Actor,
+        resource: &Address,
+        grantee: &Address,
+        policy: &str,
+    ) -> FedResult<ResourceShareRecord> {
+        if !actor.is_human {
+            return Err(FedError::Forbidden(
+                "Only an authenticated human user may configure resource share policies".into(),
+            ));
+        }
+        if actor.address.site != self.site_id() {
+            return Err(FedError::Forbidden(format!(
+                "Actor {} does not belong to site {}",
+                actor.address,
+                self.site_id()
+            )));
+        }
+        if grantee.site != self.site_id() {
+            return Err(FedError::Forbidden(format!(
+                "Cross-site resource sharing is forbidden: grantee {} is not on site {}",
+                grantee,
+                self.site_id()
+            )));
+        }
+        let now = Utc::now();
+        let expires_at = compute_share_expiry(policy, now)?;
+        let now_str = now.to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+
+        // Check authorization: actor must be a resolved owner of the resource, already a grantor,
+        // or a site admin.
+        let mut conn = self.db.pool().acquire().await?;
+        let owners = self.resolve_local_resource_owners_tx(&mut conn, resource).await?;
+        let existing_grantor = sqlx::query_scalar::<_, String>(
+            "SELECT grantor_address FROM fed_resource_shares
+             WHERE site_id = $1 AND resource_address = $2 AND grantor_address = $3 AND grantee_address = $4",
+        )
+        .bind(self.site_id())
+        .bind(resource.as_canonical())
+        .bind(actor.address.as_canonical())
+        .bind(grantee.as_canonical())
+        .fetch_optional(&mut *conn)
+        .await?;
+        drop(conn);
+
+        let is_owner = owners.iter().any(|o| {
+            o == &actor.address
+                || (o.discriminator_id().is_none() && o.short_name() == actor.address.short_name())
+        });
+        if !owners.is_empty() {
+            if !is_owner && existing_grantor.is_none() {
+                return Err(FedError::Forbidden(format!(
+                    "Actor {} is not an authorized owner of resource {}",
+                    actor.address, resource
+                )));
+            }
+        } else if existing_grantor.is_none() && !self.is_site_admin(actor) {
+            return Err(FedError::Forbidden(format!(
+                "Actor {} is not an authorized owner of resource {}",
+                actor.address, resource
+            )));
+        }
+
+        let row = sqlx::query(
+            "INSERT INTO fed_resource_shares
+                (id, site_id, resource_address, grantor_address, grantee_address,
+                 policy, expires_at, last_requested_at, request_count, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 0, $8, $8)
+             ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
+                policy = excluded.policy,
+                expires_at = excluded.expires_at,
+                updated_at = excluded.updated_at
+             RETURNING id, policy, expires_at, last_requested_at, request_count, created_at, updated_at",
+        )
+        .bind(&id)
+        .bind(self.site_id())
+        .bind(resource.as_canonical())
+        .bind(actor.address.as_canonical())
+        .bind(grantee.as_canonical())
+        .bind(policy)
+        .bind(&expires_at)
+        .bind(&now_str)
+        .fetch_one(self.db.pool())
+        .await?;
+
+        let stored_policy: String = row.get(1);
+        let stored_exp: Option<String> = row.get(2);
+        let active = is_share_policy_currently_active(&stored_policy, stored_exp.as_deref(), now);
+        Ok(ResourceShareRecord {
+            id: row.get(0),
+            resource_address: resource.clone(),
+            grantor_address: actor.address.clone(),
+            grantee_address: grantee.clone(),
+            policy: stored_policy,
+            expires_at: stored_exp,
+            last_requested_at: row.get(3),
+            request_count: row.get(4),
+            active,
+            created_at: row.get(5),
+            updated_at: row.get(6),
+        })
+    }
+
     /// Grant a same-site resource share allowing `grantee` (at this same site) to use
-    /// `resource` under `actor`'s 1-hop sponsorship.
+    /// `resource` under `actor`'s 1-hop sponsorship (`permanent` policy).
     pub async fn grant_resource_share(
         &self,
         actor: &Actor,
@@ -450,11 +996,14 @@ impl FederationEngine {
         let created_at = Utc::now().to_rfc3339();
         let row = sqlx::query(
             "INSERT INTO fed_resource_shares
-                (id, site_id, resource_address, grantor_address, grantee_address, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)
+                (id, site_id, resource_address, grantor_address, grantee_address,
+                 policy, expires_at, last_requested_at, request_count, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, 'permanent', NULL, NULL, 0, $6, $6)
              ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
-                created_at = fed_resource_shares.created_at
-             RETURNING id, created_at",
+                policy = 'permanent',
+                expires_at = NULL,
+                updated_at = excluded.updated_at
+             RETURNING id, policy, expires_at, last_requested_at, request_count, created_at, updated_at",
         )
         .bind(&id)
         .bind(self.site_id())
@@ -470,7 +1019,13 @@ impl FederationEngine {
             resource_address: resource.clone(),
             grantor_address: actor.address.clone(),
             grantee_address: grantee.clone(),
-            created_at: row.get(1),
+            policy: row.get(1),
+            expires_at: row.get(2),
+            last_requested_at: row.get(3),
+            request_count: row.get(4),
+            active: true,
+            created_at: row.get(5),
+            updated_at: row.get(6),
         })
     }
 
@@ -519,7 +1074,8 @@ impl FederationEngine {
         }
         let rows = if self.is_site_admin(viewer) {
             sqlx::query(
-                "SELECT id, resource_address, grantor_address, grantee_address, created_at
+                "SELECT id, resource_address, grantor_address, grantee_address,
+                        policy, expires_at, last_requested_at, request_count, created_at, updated_at
                  FROM fed_resource_shares
                  WHERE site_id = $1
                  ORDER BY created_at ASC",
@@ -530,7 +1086,8 @@ impl FederationEngine {
         } else {
             let viewer_addr = viewer.address.as_canonical();
             sqlx::query(
-                "SELECT id, resource_address, grantor_address, grantee_address, created_at
+                "SELECT id, resource_address, grantor_address, grantee_address,
+                        policy, expires_at, last_requested_at, request_count, created_at, updated_at
                  FROM fed_resource_shares
                  WHERE site_id = $1 AND (grantor_address = $2 OR grantee_address = $2)
                  ORDER BY created_at ASC",
@@ -541,14 +1098,24 @@ impl FederationEngine {
             .await?
         };
 
+        let now = Utc::now();
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
+            let policy: String = row.get(4);
+            let expires_at: Option<String> = row.get(5);
+            let active = is_share_policy_currently_active(&policy, expires_at.as_deref(), now);
             records.push(ResourceShareRecord {
                 id: row.get(0),
                 resource_address: Address::from_str(row.get::<&str, _>(1))?,
                 grantor_address: Address::from_str(row.get::<&str, _>(2))?,
                 grantee_address: Address::from_str(row.get::<&str, _>(3))?,
-                created_at: row.get(4),
+                policy,
+                expires_at,
+                last_requested_at: row.get(6),
+                request_count: row.get(7),
+                active,
+                created_at: row.get(8),
+                updated_at: row.get(9),
             });
         }
         Ok(records)

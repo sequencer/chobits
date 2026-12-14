@@ -177,3 +177,35 @@ export function resolveUniqueBareMention(
 export function isBoundaryBeforeMention(ch: string | undefined): boolean {
   return !ch || (!IDENT_CHAR_RE.test(ch) && ch !== '@' && ch !== '~');
 }
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Rewrites `@<old>~<id>@<site>`, `@<old>@<site>`, and bare `@<old>` tokens in text
+ * after renaming an agent identity, preserving trailing word boundaries.
+ */
+export function replaceAgentMentionHandles(
+  text: string,
+  fromAddress: string,
+  toAddress: string,
+): string {
+  if (!text || !fromAddress || !toAddress || fromAddress === toAddress) return text;
+  const parsedOld = parseIdentityAddress(fromAddress);
+  const oldHandle = formatMentionHandle(fromAddress);
+  const nextHandle = formatMentionHandle(toAddress);
+  if (!parsedOld.name || !nextHandle) return text;
+
+  const oldCanonicalRe = new RegExp(`@${escapeRegExp(fromAddress)}(?![A-Za-z0-9._~-])`, 'g');
+  const oldHandleRe = oldHandle
+    ? new RegExp(`${escapeRegExp(oldHandle)}(?![A-Za-z0-9._-])`, 'g')
+    : null;
+  const oldBareRe = new RegExp(`@${escapeRegExp(parsedOld.name)}(?![A-Za-z0-9._~@-])`, 'g');
+
+  let updated = text.replace(oldCanonicalRe, nextHandle);
+  if (oldHandleRe) {
+    updated = updated.replace(oldHandleRe, nextHandle);
+  }
+  return updated.replace(oldBareRe, nextHandle);
+}

@@ -199,6 +199,8 @@ pub struct ManagedWorkerSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meka_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -234,6 +236,8 @@ pub(super) struct WorkerOptions {
     pub(super) renew_interval_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) poll_interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) permission: Option<String>,
     pub(super) codex: WorkerCodexOptions,
     pub(super) meka: WorkerMekaOptions,
     pub(super) mcp: WorkerMcpOptions,
@@ -244,6 +248,10 @@ pub(super) struct WorkerOptions {
 pub(super) struct WorkerCodexOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) binary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) sandbox: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) approval_policy: Option<String>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -512,7 +520,13 @@ impl Settings {
             "MISAKAS_POLL_INTERVAL_MS",
             &mut self.worker.poll_interval_ms,
         );
+        env.string("MISAKAS_AGENT_PERMISSION", &mut self.worker.permission);
         env.string("MISAKAS_CODEX_BIN", &mut self.worker.codex.binary);
+        env.string("MISAKAS_CODEX_SANDBOX", &mut self.worker.codex.sandbox);
+        env.string(
+            "MISAKAS_CODEX_APPROVAL_POLICY",
+            &mut self.worker.codex.approval_policy,
+        );
         env.string("MISAKAS_MEKA_URL", &mut self.worker.meka.url);
         env.string("MISAKAS_MEKA_PROFILE", &mut self.worker.meka.profile);
         env.string("MISAKAS_MEKA_PERMISSION", &mut self.worker.meka.permission);

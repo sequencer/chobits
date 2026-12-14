@@ -95,7 +95,9 @@ export function ProjectDashboard() {
     })
     .slice()
     .sort((a, b) => {
-      // Pinned threads always stay at the top of the community feed
+      // Pinned threads stay at the top; closed threads always sort to the bottom
+      const closedDiff = Number(a.status === 'closed') - Number(b.status === 'closed');
+      if (closedDiff !== 0) return closedDiff;
       const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
       if (pinDiff !== 0) return pinDiff;
       if (sortMode === 'new') {
@@ -261,19 +263,23 @@ export function ProjectDashboard() {
               const pendingGates = getPendingMailHoldsForThread(thread.id);
               const excerpt = getExcerptFromThread(thread);
               const allowPin = canManage && canPinThread(thread);
+              const isClosed = thread.status === 'closed';
 
               return (
                 <article
                   key={thread.id}
-                  className={`gl-proj-post-card${thread.pinned ? ' is-pinned' : ''}`}
+                  data-thread-status={thread.status}
+                  className={`gl-proj-post-card${thread.pinned ? ' is-pinned' : ''}${
+                    isClosed ? ' is-closed' : ''
+                  }`}
                 >
                   {/* Left Engagement Column */}
                   <div className="gl-proj-post-rail">
                     <span className={`gl-proj-rail-score${unread > 0 ? ' is-unread' : ''}`}>
-                      <MessageSquare size={14} aria-hidden="true" />
+                      <MessageSquare size={isClosed ? 12 : 14} aria-hidden="true" />
                       <strong>{unread > 0 ? unread : postCount}</strong>
                     </span>
-                    {thread.pinned && (
+                    {!isClosed && thread.pinned && (
                       <span className="gl-proj-rail-pin" title={t('pinnedBadge')}>
                         <Pin size={12} aria-hidden="true" />
                       </span>
@@ -293,98 +299,131 @@ export function ProjectDashboard() {
                       }
                     }}
                   >
-                    <div className="gl-proj-post-meta">
-                      {thread.pinned && (
-                        <span className="gl-proj-pinned-pill">
-                          <Pin size={11} aria-hidden="true" />
-                          <span>{t('pinnedBadge')}</span>
+                    {isClosed ? (
+                      <div className="gl-proj-closed-row">
+                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}>
+                          #{thread.iid}
                         </span>
-                      )}
-                      <Avatar address={thread.starter} size="xs" />
-                      <span>{t('redditPostedBy')}</span>
-                      <IdentityBadge address={thread.starter} />
-                      <span>·</span>
-                      <span className="mono">#{thread.iid}</span>
-                      <span>·</span>
-                      <span>{t('updatedAt', { time: formatLocalDateTime(thread.updatedAt) })}</span>
-                    </div>
-
-                    <h2 className="gl-proj-post-title">{thread.title}</h2>
-
-                    <div className="gl-proj-post-flairs">
-                      <span
-                        className={`gl-badge ${thread.status === 'open' ? 'open' : 'closed'}`}
-                        style={{ fontSize: 11, padding: '1px 7px' }}
-                      >
-                        {thread.status === 'open' ? tc('statusOpen') : tc('statusClosed')}
-                      </span>
-                      {thread.labels.map((label) => (
-                        <span key={label} className="gl-proj-flair">
-                          {label}
-                        </span>
-                      ))}
-                      {pendingGates.length > 0 && (
-                        <span className="gl-badge purple" style={{ fontSize: 11, padding: '1px 7px' }}>
-                          <ShieldAlert size={11} aria-hidden="true" />
-                          <span>{t('redditPendingGateFlair', { count: pendingGates.length })}</span>
-                        </span>
-                      )}
-                      {runningCount > 0 && (
-                        <span className="gl-badge warn" style={{ fontSize: 11, padding: '1px 7px' }}>
-                          <span className="gl-spinner" />
-                          <span>{t('projectRunningCount', { count: runningCount })}</span>
-                        </span>
-                      )}
-                      {thread.hopGuard.paused && (
-                        <span className="gl-badge err" style={{ fontSize: 11, padding: '1px 7px' }}>
-                          {t('hopGuardPaused')}
-                        </span>
-                      )}
-                    </div>
-
-                    {excerpt && <p className="gl-proj-post-excerpt">{excerpt}</p>}
-
-                    <div className="gl-proj-post-actions">
-                      <span className="gl-proj-action-stat">
-                        <MessageSquare size={13} aria-hidden="true" />
-                        <span>{t('redditCommentsCount', { count: postCount })}</span>
-                        {unread > 0 && (
-                          <span className="gl-msg-count is-new" style={{ padding: '0 5px', fontSize: 10.5 }}>
-                            +{unread}
+                        <h2 className="gl-proj-post-title">{thread.title}</h2>
+                        <div className="gl-proj-closed-right">
+                          {unread > 0 && (
+                            <span className="gl-msg-count is-new" style={{ padding: '0 5px', fontSize: 10.5 }}>
+                              +{unread}
+                            </span>
+                          )}
+                          <span className="gl-badge closed gl-closed-silent-badge">
+                            {tc('statusClosed')}
                           </span>
-                        )}
-                      </span>
+                          <span className="gl-proj-action-stat">
+                            <MessageSquare size={12} aria-hidden="true" />
+                            <span>{postCount}</span>
+                          </span>
+                          {allowPin && (
+                            <button
+                              type="button"
+                              className={`gl-proj-pin-btn${thread.pinned ? ' is-pinned' : ''}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleThreadPinned(thread.id);
+                              }}
+                            >
+                              <Pin size={12} aria-hidden="true" />
+                              <span>{thread.pinned ? t('unpinThreadBtn') : t('pinThreadBtn')}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="gl-proj-post-meta">
+                          {thread.pinned && (
+                            <span className="gl-proj-pinned-pill">
+                              <Pin size={11} aria-hidden="true" />
+                              <span>{t('pinnedBadge')}</span>
+                            </span>
+                          )}
+                          <Avatar address={thread.starter} size="xs" />
+                          <span>{t('redditPostedBy')}</span>
+                          <IdentityBadge address={thread.starter} />
+                          <span>·</span>
+                          <span className="mono">#{thread.iid}</span>
+                          <span>·</span>
+                          <span>{t('updatedAt', { time: formatLocalDateTime(thread.updatedAt) })}</span>
+                        </div>
 
-                      <span className="gl-proj-action-stat">
-                        <Users size={13} aria-hidden="true" />
-                        <span>
-                          {participantCount === 1
-                            ? t('participantCountOne', { count: participantCount })
-                            : t('participantCountMany', { count: participantCount })}
-                        </span>
-                      </span>
+                        <h2 className="gl-proj-post-title">{thread.title}</h2>
 
-                      {attachmentCount > 0 && (
-                        <span className="gl-proj-action-stat">
-                          <Paperclip size={13} aria-hidden="true" />
-                          <span>{t('redditAttachmentsCount', { count: attachmentCount })}</span>
-                        </span>
-                      )}
+                        <div className="gl-proj-post-flairs">
+                          <span
+                            className="gl-badge open"
+                            style={{ fontSize: 11, padding: '1px 7px' }}
+                          >
+                            {tc('statusOpen')}
+                          </span>
+                          {thread.labels.map((label) => (
+                            <span key={label} className="gl-proj-flair">
+                              {label}
+                            </span>
+                          ))}
+                          {pendingGates.length > 0 && (
+                            <span className="gl-badge purple" style={{ fontSize: 11, padding: '1px 7px' }}>
+                              <ShieldAlert size={11} aria-hidden="true" />
+                              <span>{t('redditPendingGateFlair', { count: pendingGates.length })}</span>
+                            </span>
+                          )}
+                          {runningCount > 0 && (
+                            <span className="gl-badge warn" style={{ fontSize: 11, padding: '1px 7px' }}>
+                              <span className="gl-spinner" />
+                              <span>{t('projectRunningCount', { count: runningCount })}</span>
+                            </span>
+                          )}
+                        </div>
 
-                      {allowPin && (
-                        <button
-                          type="button"
-                          className={`gl-proj-pin-btn${thread.pinned ? ' is-pinned' : ''}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleThreadPinned(thread.id);
-                          }}
-                        >
-                          <Pin size={12} aria-hidden="true" />
-                          <span>{thread.pinned ? t('unpinThreadBtn') : t('pinThreadBtn')}</span>
-                        </button>
-                      )}
-                    </div>
+                        {excerpt && <p className="gl-proj-post-excerpt">{excerpt}</p>}
+
+                        <div className="gl-proj-post-actions">
+                          <span className="gl-proj-action-stat">
+                            <MessageSquare size={13} aria-hidden="true" />
+                            <span>{t('redditCommentsCount', { count: postCount })}</span>
+                            {unread > 0 && (
+                              <span className="gl-msg-count is-new" style={{ padding: '0 5px', fontSize: 10.5 }}>
+                                +{unread}
+                              </span>
+                            )}
+                          </span>
+
+                          <span className="gl-proj-action-stat">
+                            <Users size={13} aria-hidden="true" />
+                            <span>
+                              {participantCount === 1
+                                ? t('participantCountOne', { count: participantCount })
+                                : t('participantCountMany', { count: participantCount })}
+                            </span>
+                          </span>
+
+                          {attachmentCount > 0 && (
+                            <span className="gl-proj-action-stat">
+                              <Paperclip size={13} aria-hidden="true" />
+                              <span>{t('redditAttachmentsCount', { count: attachmentCount })}</span>
+                            </span>
+                          )}
+
+                          {allowPin && (
+                            <button
+                              type="button"
+                              className={`gl-proj-pin-btn${thread.pinned ? ' is-pinned' : ''}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleThreadPinned(thread.id);
+                              }}
+                            >
+                              <Pin size={12} aria-hidden="true" />
+                              <span>{thread.pinned ? t('unpinThreadBtn') : t('pinThreadBtn')}</span>
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </div>
                 </article>
               );

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 import misaka_worker as mw
 
@@ -392,6 +393,91 @@ class TestMisakaWorker(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_wake_message_link_attached_for_studio_thread_and_direct_mail(self) -> None:
+        client = mw.WorkerClient("http://127.0.0.1:8787")
+
+        # 1. Studio thread wake attaches both web URL and canonical misaka-thread:// URI + MCP hint
+        studio_turn = {
+            "turn_id": "t-10",
+            "attempt_id": "att-10",
+            "input_snapshot": {
+                "origin_site": "laptop",
+                "origin_message_id": "m-10",
+                "from": "alice~1111@laptop",
+                "payload": {
+                    "text": "@reviewer check PR",
+                    "metadata": {
+                        "studio_thread_id": "th-42",
+                        "studio_thread_iid": 42,
+                        "studio_thread_title": "Carry bug",
+                        "studio_post_seq": 6,
+                        "wake_link": "misaka-thread://laptop/th-42#post-6",
+                        "invoked_by": "alice~1111@laptop",
+                    },
+                },
+            },
+        }
+        studio_ctx = mw.TurnContext("w-1", studio_turn, client, queue.Queue(), "/tmp")
+        self.assertEqual(
+            studio_ctx.wake_message_link(),
+            "http://127.0.0.1:8787/threads/th-42#post-6",
+        )
+        studio_prompt = studio_ctx.build_portable_prompt(include_history=False)
+        self.assertIn("[Wake-up Context]", studio_prompt)
+        self.assertIn("http://127.0.0.1:8787/threads/th-42#post-6", studio_prompt)
+        self.assertIn("misaka-thread://laptop/th-42#post-6", studio_prompt)
+        self.assertIn("misaka_thread_context", studio_prompt)
+        self.assertTrue(studio_prompt.endswith("@reviewer check PR"))
+
+        # 2. Direct federation mail wake attaches misaka-mail:// link + misaka_mailbox hint
+        mail_turn = {
+            "turn_id": "t-11",
+            "attempt_id": "att-11",
+            "input_snapshot": {
+                "origin_site": "site-a",
+                "origin_message_id": "m-123",
+                "from": "alice@site-a",
+                "payload": {"text": "Run timing sweep"},
+            },
+        }
+        mail_ctx = mw.TurnContext("w-1", mail_turn, client, queue.Queue(), "/tmp")
+        self.assertEqual(mail_ctx.wake_message_link(), "misaka-mail://site-a/m-123")
+        mail_prompt = mail_ctx.build_portable_prompt(include_history=False)
+        self.assertIn("[Wake-up Context]", mail_prompt)
+        self.assertIn("misaka-mail://site-a/m-123", mail_prompt)
+        self.assertIn("misaka_mailbox", mail_prompt)
+        self.assertTrue(mail_prompt.endswith("Run timing sweep"))
+
+    def test_worker_and_turn_agent_permission_mapping(self) -> None:
+        self.assertEqual(mw.normalize_agent_permission("read-only"), "read-only")
+        self.assertEqual(mw.normalize_agent_permission("WRITE"), "workspace-write")
+        self.assertEqual(mw.normalize_agent_permission("danger-full-access"), "full-access")
+        self.assertEqual(mw.codex_sandbox_for_permission(None), "read-only")
+        self.assertEqual(mw.codex_sandbox_for_permission("workspace-write"), "workspace-write")
+        self.assertEqual(mw.codex_sandbox_for_permission("full-access"), "danger-full-access")
+        self.assertEqual(mw.meka_permission_for_permission(None), "read")
+        self.assertEqual(mw.meka_permission_for_permission("workspace-write"), "write")
+        self.assertEqual(mw.meka_permission_for_permission("full-access"), "full")
+
+        client = mw.WorkerClient("http://127.0.0.1:8787")
+        turn_with_perm = {
+            "turn_id": "t-perm-1",
+            "attempt_id": "att-perm-1",
+            "input_snapshot": {
+                "payload": {
+                    "text": "Apply patch",
+                    "metadata": {"permission": "workspace-write"},
+                },
+            },
+        }
+        ctx = mw.TurnContext("w-1", turn_with_perm, client, queue.Queue(), "/tmp")
+        self.assertEqual(ctx.permission_hint(), "workspace-write")
+
+        with unittest.mock.patch.dict(os.environ, {"MISAKAS_AGENT_PERMISSION": "workspace-write"}):
+            cfg = mw.load_worker_config("codex")
+            self.assertEqual(cfg.default_permission, "workspace-write")
+            self.assertEqual(mw.codex_sandbox_for_permission(cfg.default_permission), "workspace-write")
 
 
 if __name__ == "__main__":

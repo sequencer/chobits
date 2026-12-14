@@ -3,6 +3,7 @@ import { StudioProvider } from './api/studioStore';
 import { useStudio } from './api/studioContext';
 import { I18nProvider, useI18n, useSliceT } from './i18n';
 import { PANEL_MESSAGES } from './i18n/panelMessages';
+import { ArchivedThreadsModal } from './components/ArchivedThreadsModal';
 import { DirectoryModal } from './components/DirectoryModal';
 import { IdentityPopover } from './components/IdentityPopover';
 import { PanelResizeHandle } from './components/PanelResizeHandle';
@@ -216,6 +217,7 @@ function StudioShell(): JSX.Element {
 
       <IdentityPopover />
       <DirectoryModal />
+      <ArchivedThreadsModal />
       <NewThreadModal />
       <NewProjectModal />
     </>

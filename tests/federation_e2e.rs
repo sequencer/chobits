@@ -2417,7 +2417,8 @@ async fn phase4_laptop_idc_mcp_health_directory_and_auto_wake() {
             "misaka_send",
             "misaka_fetch_attachment",
             "misaka_message_status",
-            "misaka_mailbox"
+            "misaka_mailbox",
+            "misaka_thread_context"
         ]
     );
 

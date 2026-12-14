@@ -11,9 +11,52 @@ describe('studioRouter URL parsing & building', () => {
     expect(parseStudioLocation(null).centerView).toBe('dashboard');
     expect(parseStudioLocation({ pathname: '/', search: '', hash: '' }).centerView).toBe('dashboard');
     expect(parseStudioLocation({ pathname: '/wiki', search: '', hash: '' }).centerView).toBe('wiki');
-    expect(parseStudioLocation({ pathname: '/settings', search: '', hash: '' }).centerView).toBe(
-      'settings',
-    );
+    expect(parseStudioLocation({ pathname: '/settings', search: '', hash: '' })).toMatchObject({
+      centerView: 'settings',
+      settingsSection: 'general',
+    });
+    expect(
+      parseStudioLocation({ pathname: '/settings/resources', search: '', hash: '' }),
+    ).toMatchObject({
+      centerView: 'settings',
+      settingsSection: 'resources',
+    });
+    expect(
+      parseStudioLocation({ pathname: '/settings/resources/history', search: '', hash: '' }),
+    ).toMatchObject({
+      centerView: 'settings',
+      settingsSection: 'resources-history',
+    });
+    expect(
+      parseStudioLocation({ pathname: '/settings/approvals', search: '', hash: '' }),
+    ).toMatchObject({
+      centerView: 'settings',
+      settingsSection: 'resources-history',
+    });
+    expect(
+      buildStudioUrl({
+        centerView: 'settings',
+        threadId: null,
+        projectId: null,
+        wikiSlug: null,
+        settingsSection: 'resources',
+        rightPanelOpen: false,
+        rightPanelMode: 'info',
+        fileBrowserOpen: false,
+      }),
+    ).toBe('/settings/resources');
+    expect(
+      buildStudioUrl({
+        centerView: 'settings',
+        threadId: null,
+        projectId: null,
+        wikiSlug: null,
+        settingsSection: 'resources-history',
+        rightPanelOpen: false,
+        rightPanelMode: 'info',
+        fileBrowserOpen: false,
+      }),
+    ).toBe('/settings/resources/history');
 
     const proj = parseStudioLocation({ pathname: '/projects/proj-alpha', search: '', hash: '' });
     expect(proj.centerView).toBe('project');

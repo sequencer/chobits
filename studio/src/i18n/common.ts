@@ -162,5 +162,7 @@ export function translateIdentityStatus(
       return tc('statusIdle');
     case 'busy':
       return tc('statusBusy');
+    case 'archived':
+      return tc('statusArchived');
   }
 }

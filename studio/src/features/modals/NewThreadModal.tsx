@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStudio } from '../../api/studioContext';
+import { Avatar } from '../../components/Avatar';
+import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import {
   formatMentionHandle,
   prettifyComposerChange,
+  replaceAgentMentionHandles,
 } from '../../lib/identityPrettifier';
 
 function deriveThreadTitleFromPrompt(prompt: string, defaultTitle: string): string {
@@ -29,20 +33,24 @@ function deriveThreadTitleFromPrompt(prompt: string, defaultTitle: string): stri
 export function NewThreadModal() {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
+  const tt = useSliceT(THREAD_MESSAGES);
   const {
     viewer,
     projects,
     identities,
+    workerResources,
     newThreadModalOpen,
     newThreadDefaultProjectId,
     userThreadDraftsByViewer,
     editingThreadDraftId,
+    lastAgentRename,
     closeNewThreadModal,
     saveThreadDraft,
     deleteThreadDraft,
     createThread,
     openThread,
     getProject,
+    spawnAndOpenAgentProfile,
   } = useStudio();
 
   const viewerDrafts = userThreadDraftsByViewer[viewer] ?? [];
@@ -54,7 +62,9 @@ export function NewThreadModal() {
   const [prompt, setPrompt] = useState('');
   const [projectId, setProjectId] = useState<string>('');
   const [summaryAgent, setSummaryAgent] = useState<string>('');
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const promptBoxRef = useRef<HTMLDivElement | null>(null);
 
   const talkableProjects = projects.filter(
     (proj) =>
@@ -64,7 +74,9 @@ export function NewThreadModal() {
           (m) => m.address === viewer && (m.permission === 'talk' || m.permission === 'admin'),
         )),
   );
-  const agentIdentities = identities.filter((id) => id.kind === 'agent');
+  const agentIdentities = identities.filter(
+    (id) => id.kind === 'agent' && !id.archived && id.status !== 'archived',
+  );
 
   useEffect(() => {
     if (!newThreadModalOpen) return;
@@ -91,6 +103,9 @@ export function NewThreadModal() {
       setSummaryAgent('');
     }
 
+    setSummaryAgent(editingDraft ? editingDraft.summaryAgent ?? '' : '');
+    setMentionQuery(null);
+
     const timer = window.setTimeout(() => {
       promptRef.current?.focus();
     }, 0);
@@ -98,6 +113,16 @@ export function NewThreadModal() {
     // Re-sync modal defaults only when opened, target draft changes, or default project changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [newThreadModalOpen, newThreadDefaultProjectId, editingThreadDraftId]);
+
+  useEffect(() => {
+    if (!newThreadModalOpen || !lastAgentRename) return;
+    setPrompt((prev) =>
+      replaceAgentMentionHandles(prev, lastAgentRename.fromAddress, lastAgentRename.toAddress),
+    );
+    setSummaryAgent((prev) =>
+      prev === lastAgentRename.fromAddress ? lastAgentRename.toAddress : prev,
+    );
+  }, [lastAgentRename, newThreadModalOpen]);
 
   useEffect(() => {
     if (!newThreadModalOpen) return;
@@ -110,7 +135,56 @@ export function NewThreadModal() {
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [newThreadModalOpen, closeNewThreadModal]);
 
+  useEffect(() => {
+    if (!newThreadModalOpen || mentionQuery === null) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (promptBoxRef.current && !promptBoxRef.current.contains(e.target as Node)) {
+        setMentionQuery(null);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, [newThreadModalOpen, mentionQuery]);
+
+  const mentionMatches = useMemo(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    return identities.filter(
+      (id) =>
+        !(id.kind === 'agent' && (id.archived || id.status === 'archived')) &&
+        (id.address.toLowerCase().includes(q) ||
+          id.displayName.toLowerCase().includes(q) ||
+          (id.model ?? '').toLowerCase().includes(q)),
+    );
+  }, [identities, mentionQuery]);
+
   if (!newThreadModalOpen) return null;
+
+  const insertPopoverMention = (address: string) => {
+    const el = promptRef.current;
+    const mentionText = `${formatMentionHandle(address)} `;
+    const mentionTailRe = /(^|\s)@[A-Za-z0-9._~@-]*$/;
+    setPrompt((prev) => {
+      if (!el) {
+        if (!prev) return mentionText;
+        const needsSpace = !/\s$/.test(prev);
+        return `${prev}${needsSpace ? ' ' : ''}${mentionText}`;
+      }
+      const cursor = Math.min(el.selectionStart ?? prev.length, prev.length);
+      const before = prev.slice(0, cursor);
+      const after = prev.slice(cursor);
+      if (mentionTailRe.test(before)) {
+        return `${before.replace(mentionTailRe, `$1${mentionText}`)}${after}`;
+      }
+      if (mentionTailRe.test(prev)) {
+        return prev.replace(mentionTailRe, `$1${mentionText}`);
+      }
+      if (!prev) return mentionText;
+      const needsSpace = !/\s$/.test(prev);
+      return `${prev}${needsSpace ? ' ' : ''}${mentionText}`;
+    });
+    setMentionQuery(null);
+  };
 
   const selectedProject = projectId ? getProject(projectId) : null;
   const projectHint = selectedProject
@@ -202,64 +276,124 @@ export function NewThreadModal() {
         </div>
 
         <div className="modal-body">
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 12, fontWeight: 600 }}>
+          <div ref={promptBoxRef} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label
+              htmlFor="new-thread-prompt-input"
+              style={{ fontSize: 12, fontWeight: 600 }}
+            >
               {t('newThreadInitialPrompt')}
-            </span>
+            </label>
             <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
               {t('newThreadPromptHint')}
             </span>
-            <textarea
-              ref={promptRef}
-              rows={4}
-              value={prompt}
-              onChange={(e) => {
-                const rawVal = e.target.value;
-                const rawCursor = e.target.selectionStart ?? rawVal.length;
-                const prettified = prettifyComposerChange(rawVal, rawCursor);
-                setPrompt(prettified.value);
-                if (prettified.value !== rawVal && promptRef.current) {
-                  const targetEl = promptRef.current;
-                  window.requestAnimationFrame(() => {
-                    targetEl.setSelectionRange(prettified.cursor, prettified.cursor);
-                  });
-                }
-              }}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                  e.preventDefault();
-                  handleSubmit();
-                }
-              }}
-              placeholder={t('newThreadPromptPlaceholder')}
-              style={{ padding: '8px 10px' }}
-            />
-          </label>
-
-          {agentIdentities.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                {t('newThreadQuickMention')}
-              </span>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {agentIdentities.map((agent) => (
-                  <button
-                    key={agent.address}
-                    type="button"
-                    className="btn-sm"
-                    style={{
-                      fontFamily: 'var(--mono)',
-                      fontSize: 11.5,
-                      color: 'var(--purple)',
-                      background: 'var(--purple-bg)',
-                      borderColor: 'var(--purple-border)',
-                    }}
-                    onClick={() => insertAgentMention(agent.address)}
+            <div style={{ position: 'relative', zIndex: 20 }}>
+              {mentionQuery !== null &&
+                (mentionMatches.length > 0 || agentIdentities.length === 0) && (
+                  <div
+                    className="mention-popover mention-popover-down"
+                    onMouseDown={(e) => e.preventDefault()}
                   >
-                    {formatMentionHandle(agent.address)}
-                  </button>
-                ))}
-              </div>
+                    {agentIdentities.length === 0 && (
+                      <div className="gl-mention-empty-spawn">
+                        <div>
+                          <strong>{tt('mentionEmptyNoAgentsTitle')}</strong>
+                          <div className="gl-mention-empty-desc">
+                            {tt('mentionEmptyNoAgentsDesc')}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-sm btn-confirm"
+                          onClick={(e) => {
+                            const anchor = e.currentTarget;
+                            setMentionQuery(null);
+                            void spawnAndOpenAgentProfile(anchor, {
+                              onSpawned: (created) => insertPopoverMention(created.address),
+                            });
+                          }}
+                        >
+                          {tt('mentionEmptySpawnBtn')}
+                        </button>
+                      </div>
+                    )}
+                    {mentionMatches.map((id) => (
+                      <button
+                        key={id.address}
+                        type="button"
+                        className="mention-option"
+                        onClick={() => insertPopoverMention(id.address)}
+                      >
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            minWidth: 0,
+                          }}
+                        >
+                          <Avatar address={id.address} size="xs" disablePopover />
+                          <IdentityBadge address={id.address} alwaysFull disablePopover />
+                        </span>
+                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {id.kind === 'agent'
+                            ? `${id.harness ?? tc('kindAgent')} · ${id.model ?? ''}`
+                            : id.displayName}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              <textarea
+                id="new-thread-prompt-input"
+                ref={promptRef}
+                rows={4}
+                value={prompt}
+                onChange={(e) => {
+                  const rawVal = e.target.value;
+                  const rawCursor = e.target.selectionStart ?? rawVal.length;
+                  const prettified = prettifyComposerChange(rawVal, rawCursor);
+                  const val = prettified.value;
+                  setPrompt(val);
+                  const before = val.slice(0, prettified.cursor);
+                  const match = before.match(/(?:^|\s)@([A-Za-z0-9._~@-]*)$/);
+                  setMentionQuery(match ? (match[1] ?? '') : null);
+                  if (prettified.value !== rawVal && promptRef.current) {
+                    const targetEl = promptRef.current;
+                    window.requestAnimationFrame(() => {
+                      targetEl.setSelectionRange(prettified.cursor, prettified.cursor);
+                    });
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && mentionQuery !== null) {
+                    e.stopPropagation();
+                    setMentionQuery(null);
+                    return;
+                  }
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    handleSubmit();
+                  }
+                }}
+                placeholder={t('newThreadPromptPlaceholder')}
+                style={{ padding: '8px 10px', width: '100%', boxSizing: 'border-box' }}
+              />
+            </div>
+          </div>
+
+          {workerResources.length > 0 && (
+            <div>
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={(e) => {
+                  void spawnAndOpenAgentProfile(e.currentTarget, {
+                    onSpawned: (created) => insertAgentMention(created.address),
+                  });
+                }}
+              >
+                {t('spawnAgentToggleBtn')}
+              </button>
             </div>
           )}
 

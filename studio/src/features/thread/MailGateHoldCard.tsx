@@ -5,9 +5,9 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import { formatVisibleAddress, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
+import { formatMentionHandle, formatVisibleAddress, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import type { MailGateHold, Thread } from '../../types/models';
+import type { MailGateHold, ResourceSharePolicy, Thread } from '../../types/models';
 
 export interface MailGateHoldCardProps {
   hold: MailGateHold;
@@ -22,16 +22,21 @@ export function MailGateHoldCard({
   variant = 'thread',
   thread,
 }: MailGateHoldCardProps) {
-  const { openThread, openAttachmentInEditor, decideMailGateHold } = useStudio();
+  const { openThread, openAttachmentInEditor, decideMailGateHold, canDecideMailHold } =
+    useStudio();
   const { tc } = useI18n();
   const ts = useSliceT(SHELL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
 
   const [expanded, setExpanded] = useState(false);
   const [confirmAction, setConfirmAction] = useState<'release' | 'reject' | null>(null);
+  const [grantPolicy, setGrantPolicy] = useState<'' | ResourceSharePolicy>('');
+
+  const allowedToDecide = canDecide && canDecideMailHold(hold);
 
   useEffect(() => {
     setConfirmAction(null);
+    setGrantPolicy('');
   }, [hold.id, hold.status]);
 
   useEffect(() => {
@@ -175,7 +180,7 @@ export function MailGateHoldCard({
 
       <div className="gl-dash-actions">
         {hold.status === 'pending' ? (
-          canDecide ? (
+          allowedToDecide ? (
             activeConfirm === null ? (
               <div key="idle" className="gl-gate-actions-group">
                 <button
@@ -215,6 +220,25 @@ export function MailGateHoldCard({
                     ? ts('inboxGateConfirmApprovePrompt')
                     : ts('inboxGateConfirmRejectPrompt')}
                 </span>
+                {activeConfirm === 'release' && (
+                  <select
+                    className="gl-gate-policy-select"
+                    aria-label={ts('inboxGateApprovePolicyAria')}
+                    value={grantPolicy}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      setGrantPolicy(e.target.value as '' | ResourceSharePolicy)
+                    }
+                  >
+                    <option value="">{ts('inboxGateApproveOnce')}</option>
+                    <option value="1d">{ts('settingsResPolicy1d')}</option>
+                    <option value="1w">{ts('settingsResPolicy1w')}</option>
+                    <option value="1m">{ts('settingsResPolicy1m')}</option>
+                    <option value="3m">{ts('settingsResPolicy3m')}</option>
+                    <option value="1y">{ts('settingsResPolicy1y')}</option>
+                    <option value="permanent">{ts('settingsResPolicyPermanent')}</option>
+                  </select>
+                )}
                 <button
                   type="button"
                   className="gl-btn gl-btn-sm gl-gate-silent-btn is-cancel"
@@ -231,8 +255,11 @@ export function MailGateHoldCard({
                   onClick={(e) => {
                     e.stopPropagation();
                     const action = activeConfirm;
+                    const chosenPolicy =
+                      action === 'release' && grantPolicy ? grantPolicy : undefined;
                     setConfirmAction(null);
-                    decideMailGateHold(hold.id, action);
+                    setGrantPolicy('');
+                    decideMailGateHold(hold.id, action, chosenPolicy);
                   }}
                 >
                   {activeConfirm === 'release'
@@ -242,7 +269,20 @@ export function MailGateHoldCard({
               </div>
             )
           ) : (
-            <span className="gl-gate-silent-readonly">{tc('permRead')}</span>
+            <span
+              className="gl-gate-silent-readonly"
+              title={
+                hold.approvers && hold.approvers.length > 0
+                  ? `${ts('inboxGateApproversLabel')} ${hold.approvers
+                      .map((a) => formatMentionHandle(a))
+                      .join(', ')}`
+                  : undefined
+              }
+            >
+              {hold.approvers && hold.approvers.length > 0
+                ? ts('inboxGateWaitingOwner')
+                : tc('permRead')}
+            </span>
           )
         ) : (
           statusLabel && (

@@ -427,14 +427,33 @@ impl FederationEngine {
         Ok(manifest)
     }
 
-    /// Resolve a conversation's isolated workspace directory on disk (`<workspaces_dir>/<slug>`).
-    pub fn conversation_workspace_dir(&self, conversation_address: &str) -> FedResult<PathBuf> {
+    /// Resolve a conversation or thread's workspace directory on disk (`<workspaces_dir>/<slug>`).
+    pub fn conversation_workspace_dir(&self, workspace_key: &str) -> FedResult<PathBuf> {
         let root = self.config.workspaces_dir.as_ref().ok_or_else(|| {
             FedError::BadRequest(
                 "Conversation workspaces are not configured on this site; cannot resolve workspace attachments".into(),
             )
         })?;
-        Ok(root.join(conversation_workspace_slug(conversation_address)))
+        Ok(root.join(conversation_workspace_slug(workspace_key)))
+    }
+
+    pub(crate) fn workspace_key_for_input_snapshot(
+        input_snapshot_json: &str,
+        fallback_conversation_address: &str,
+    ) -> String {
+        if let Ok(val) = serde_json::from_str::<Value>(input_snapshot_json) {
+            if let Some(tid) = val
+                .get("payload")
+                .and_then(|p| p.get("metadata"))
+                .and_then(|m| m.get("studio_thread_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return tid.to_owned();
+            }
+        }
+        fallback_conversation_address.to_owned()
     }
 
     /// Validate, stream-hash, deduplicate, and register a file from `conversation_address`'s workspace.

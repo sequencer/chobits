@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react';
 import type {
   AgentTriggerPolicy,
+  ApprovalHistoryItem,
   Attachment,
   CenterViewMode,
   DeploymentMode,
@@ -15,17 +16,22 @@ import type {
   ProjectWikiPage,
   ReplyTarget,
   ResourceShare,
+  ResourceSharePolicy,
   RightPanelMode,
+  SettingsSection,
   SidebarThreadFilter,
   SiteInfo,
+  SpawnAgentInput,
   ThemeMode,
   Thread,
   ThreadAccessInfo,
   ThreadPostItem,
   TimelineFilter,
+  UpdateAgentInput,
   VirtualDirIconKey,
   VirtualThreadDirectory,
   WakePlan,
+  WorkerResource,
   WorkspaceFile,
   WorkspaceGitRepo,
 } from '../types/models';
@@ -36,10 +42,25 @@ export interface StudioApi {
   setViewer(address: string): void;
   openDashboard(): void;
   openGlobalWiki(): void;
-  openUserSettings(): void;
+  openUserSettings(section?: SettingsSection): void;
   openProjectDashboard(projectId: string): void;
   openProjectWiki(projectId: string, slug?: string): void;
   openThread(threadId: string, scrollToSeq?: number): void;
+  openSpawnAgentModal(originThreadId?: string | null): void;
+  closeSpawnAgentModal(): void;
+  spawnAgent(input: SpawnAgentInput): Promise<{ identity?: Identity; error?: string }>;
+  spawnAndOpenAgentProfile(
+    anchorEl?: HTMLElement | null,
+    options?: {
+      originThreadId?: string | null;
+      onSpawned?: (identity: Identity) => void;
+    },
+  ): Promise<{ identity?: Identity; error?: string }>;
+  updateAgent(
+    address: string,
+    input: UpdateAgentInput,
+  ): Promise<{ identity?: Identity; error?: string }>;
+  archiveAgent(address: string): void;
   setSidebarSearch(query: string): void;
   setSidebarFilter(filter: SidebarThreadFilter): void;
   setTimelineFilter(filter: TimelineFilter): void;
@@ -95,6 +116,8 @@ export interface StudioApi {
   // Threads, pinning, virtual directories, Reddit collapse, & subscriptions
   toggleThreadPinned(threadId: string): void;
   toggleUserThreadPinned(threadId: string): void;
+  toggleUserThreadArchived(threadId: string): void;
+  setArchivedThreadsOpen(open: boolean): void;
   createVirtualDirectory(name: string, parentId?: string | null): string | null;
   renameVirtualDirectory(dirId: string, name: string): void;
   deleteVirtualDirectory(dirId: string): void;
@@ -110,6 +133,7 @@ export interface StudioApi {
     prompt: string;
     projectId: string | null;
     summaryAgent: string | null;
+    spawnAgent?: SpawnAgentInput;
   }): string | null;
   toggleThreadStatus(threadId: string): void;
   setThreadSummaryAgent(threadId: string, agentAddress: string | null): void;
@@ -118,7 +142,6 @@ export interface StudioApi {
   setViewerThreadSubscribed(threadId: string, subscribed: boolean): void;
   setAgentTriggerPolicy(threadId: string, address: string, policy: AgentTriggerPolicy | 'unsub'): void;
   unsubscribeParticipant(threadId: string, address: string): void;
-  authorizeAdditionalHops(threadId: string, extraHops?: number): void;
 
   // Timeline, composer & runs
   setComposerDraft(threadId: string, draft: string): void;
@@ -137,9 +160,13 @@ export interface StudioApi {
   toggleRedditCommentCollapsed(threadId: string, postSeq: number, defaultCollapsed: boolean): void;
   setAllRedditBranchesCollapsed(threadId: string, collapsedBySeq: Record<number, boolean>): void;
 
-  // Worker Send Mail Gate (Outbound & Inbound Holds)
-  decideMailGateHold(holdId: string, action: 'release' | 'reject'): void;
-  setMailGateCrossPolicy(patch: Partial<Pick<MailGatePolicy, 'gateCrossHarness' | 'gateCrossSite'>>): void;
+  // Resource-owner Gate & Holds
+  decideMailGateHold(
+    holdId: string,
+    action: 'release' | 'reject',
+    grantPolicy?: ResourceSharePolicy,
+  ): void;
+  canDecideMailHold(hold: MailGateHold, viewerAddr?: string): boolean;
   setSenderPaused(agentAddress: string, paused: boolean, reason?: string): void;
   setTargetInboundHold(agentAddress: string, holdInbound: boolean): void;
 
@@ -174,6 +201,11 @@ export interface StudioApi {
 
   // Same-site Resource Shares & SPIFFE Peer Pairing
   grantResourceShare(resourceAddress: string, granteeAddress: string): void;
+  setResourceSharePolicy(
+    resourceAddress: string,
+    granteeAddress: string,
+    policy: ResourceSharePolicy,
+  ): void;
   revokeResourceShare(shareId: string): void;
   requestPeerPairing(peerEndpoint: string, peerSiteId?: string): void;
   decidePeerRequest(requestId: string, action: 'approve' | 'reject'): void;
@@ -185,6 +217,8 @@ export interface StudioContextValue extends StudioApi {
   deploymentMode: DeploymentMode;
   isSiteAdmin: boolean;
   resourceShares: ResourceShare[];
+  approvalHistory: ApprovalHistoryItem[];
+  workerResources: WorkerResource[];
   peerRequests: PeerPairingRequest[];
   theme: ThemeMode;
   viewer: string;
@@ -193,6 +227,7 @@ export interface StudioContextValue extends StudioApi {
   projects: Project[];
   threads: Thread[];
   centerView: CenterViewMode;
+  settingsSection: SettingsSection;
   activeProjectId: string | null;
   activeThreadId: string;
   scrollTargetSeq: { seq: number; nonce: number } | null;
@@ -229,6 +264,8 @@ export interface StudioContextValue extends StudioApi {
   wikiDraftTitle: string;
   wikiDraftBody: string;
   userPinnedByViewer: Record<string, string[]>;
+  userArchivedByViewer: Record<string, string[]>;
+  archivedThreadsOpen: boolean;
   userVirtualDirsByViewer: Record<string, VirtualThreadDirectory[]>;
   userThreadDirByViewer: Record<string, Record<string, string>>;
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
@@ -236,6 +273,9 @@ export interface StudioContextValue extends StudioApi {
   mailGatePolicy: MailGatePolicy;
   identityPopover: IdentityPopoverState;
   directoryOpen: boolean;
+  spawnAgentModalOpen: boolean;
+  spawnAgentOriginThreadId: string | null;
+  lastAgentRename: { fromAddress: string; toAddress: string; seq: number } | null;
   newThreadModalOpen: boolean;
   newThreadDefaultProjectId: string | null;
   editingThreadDraftId: string | null;
@@ -249,6 +289,7 @@ export interface StudioContextValue extends StudioApi {
   canManageProject(project: Project, viewerAddr?: string): boolean;
   canPinThread(thread: Thread, viewerAddr?: string): boolean;
   isThreadUserPinned(threadId: string, viewerAddr?: string): boolean;
+  isThreadUserArchived(threadId: string, viewerAddr?: string): boolean;
   getVisibleProjects(): Project[];
   getVisibleThreads(): Thread[];
   getPendingMailHoldsForThread(threadId: string): MailGateHold[];

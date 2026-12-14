@@ -80,8 +80,9 @@ describe('demoData integrity', () => {
       INITIAL_THREADS.find((t) => t.id === 'th-41'),
       'th-41',
     );
-    expect(th41.hopGuard.paused).toBe(true);
-    expect(th41.hopGuard.currentHops).toBeGreaterThanOrEqual(th41.hopGuard.maxAutoHops);
+    expect(
+      th41.participants.some((p) => p.triggerPolicy === 'free'),
+    ).toBe(true);
 
     const th19 = requireItem(
       INITIAL_THREADS.find((t) => t.id === 'th-19'),
@@ -170,14 +171,13 @@ describe('computeWakePlan', () => {
     'th-42',
   );
 
-  it('wakes auto-subscribed agents and subscribed humans while excluding authorAddress', () => {
+  it('wakes free-policy agents and subscribed humans while excluding authorAddress', () => {
     // In th-42: alice@laptop (sub), bob@laptop (unsub), carol@idc (sub),
-    // codex-5.3@laptop (mention), claude-opus@idc (auto), qwen-coder@laptop (auto)
+    // codex-5.3@laptop (mention), claude-opus@idc (free), qwen-coder@laptop (mention)
     const plan = computeWakePlan(th42, 'Status update without mentions', 'alice@laptop', INITIAL_IDENTITIES);
 
     expect(plan.agents).toEqual([
       { address: 'claude-opus@idc', reason: 'auto-subscribe', skipped: false },
-      { address: 'qwen-coder@laptop', reason: 'auto-subscribe', skipped: false },
     ]);
     // alice@laptop is author -> MUST be excluded even though subscribed
     expect(plan.humans).toEqual([
@@ -185,7 +185,7 @@ describe('computeWakePlan', () => {
     ]);
   });
 
-  it('includes explicitly mentioned mention-only agents and mentioned humans without duplicating auto subscribers', () => {
+  it('includes explicitly mentioned mention-only agents and mentioned humans without duplicating free subscribers', () => {
     const plan = computeWakePlan(
       th42,
       '@alice @codex-5.3 @bob@laptop @claude-opus@idc please review',
@@ -196,7 +196,6 @@ describe('computeWakePlan', () => {
     expect(plan.agents).toEqual([
       { address: 'codex-5.3@laptop', reason: 'mention', skipped: false },
       { address: 'claude-opus@idc', reason: 'mention', skipped: false },
-      { address: 'qwen-coder@laptop', reason: 'auto-subscribe', skipped: false },
     ]);
     // alice@laptop excluded even when self-mentioned; bob@laptop included via mention; carol@idc via subscriber
     expect(plan.humans).toEqual([
@@ -212,15 +211,14 @@ describe('computeWakePlan', () => {
       'alice@laptop',
       INITIAL_IDENTITIES,
       {
-        'qwen-coder@laptop': true,
+        'claude-opus@idc': true,
         'carol@idc': true,
       },
     );
 
     expect(plan.agents).toEqual([
       { address: 'codex-5.3@laptop', reason: 'mention', skipped: false },
-      { address: 'claude-opus@idc', reason: 'auto-subscribe', skipped: false },
-      { address: 'qwen-coder@laptop', reason: 'auto-subscribe', skipped: true },
+      { address: 'claude-opus@idc', reason: 'auto-subscribe', skipped: true },
     ]);
     expect(plan.humans).toEqual([
       { address: 'bob@laptop', reason: 'mention', skipped: false },

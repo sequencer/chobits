@@ -114,6 +114,57 @@ impl FedDb {
             .execute(&self.pool)
             .await
             .context("Applying sql/003_studio_backend.sql")?;
+
+        // Idempotent column migrations for existing SQLite databases.
+        let migrations: &[(&str, &str, &str)] = &[
+            (
+                "studio_thread_participants",
+                "last_seen_post_seq",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "studio_hold_meta",
+                "approvers_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "fed_resource_shares",
+                "policy",
+                "TEXT NOT NULL DEFAULT 'always_ask'",
+            ),
+            ("fed_resource_shares", "expires_at", "TEXT"),
+            ("fed_resource_shares", "last_requested_at", "TEXT"),
+            (
+                "fed_resource_shares",
+                "request_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "fed_resource_shares",
+                "updated_at",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "studio_agents",
+                "sandbox_mode",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+        ];
+        for (table, column, definition) in migrations {
+            let exists: i64 = sqlx::query_scalar(&format!(
+                "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'"
+            ))
+            .fetch_one(&self.pool)
+            .await
+            .with_context(|| format!("Inspecting pragma_table_info({table}.{column})"))?;
+            if exists == 0 {
+                let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
+                sqlx::query(&alter_sql)
+                    .execute(&self.pool)
+                    .await
+                    .with_context(|| format!("Applying migration: {alter_sql}"))?;
+            }
+        }
         Ok(())
     }
 }

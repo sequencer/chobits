@@ -127,6 +127,40 @@ def _trimmed_env(name: str) -> str | None:
     return stripped if stripped else None
 
 
+def normalize_agent_permission(raw: Any) -> str | None:
+    """Normalize Studio/worker agent permission into read-only | workspace-write | full-access."""
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower().replace("_", "-")
+    if not norm or norm in ("default", "inherit"):
+        return None
+    if norm in ("read-only", "readonly", "read", "ro"):
+        return "read-only"
+    if norm in ("workspace-write", "write", "rw"):
+        return "workspace-write"
+    if norm in ("full-access", "danger-full-access", "full", "admin"):
+        return "full-access"
+    return None
+
+
+def codex_sandbox_for_permission(permission: str | None) -> str:
+    norm = normalize_agent_permission(permission)
+    if norm == "workspace-write":
+        return "workspace-write"
+    if norm == "full-access":
+        return "danger-full-access"
+    return "read-only"
+
+
+def meka_permission_for_permission(permission: str | None) -> str:
+    norm = normalize_agent_permission(permission)
+    if norm == "workspace-write":
+        return "write"
+    if norm == "full-access":
+        return "full"
+    return "read"
+
+
 def load_mcp_servers(file_cfg: dict[str, Any]) -> list[dict[str, Any]]:
     """Load MCP servers from `MISAKAS_MCP_SERVERS`, file config, or single-URL fallback."""
     worker_cfg = file_cfg.get("worker") or {}
@@ -182,6 +216,8 @@ class WorkerConfig:
     sandbox_mask_paths: list[str]
     mcp_servers: list[dict[str, Any]]
     auto_materialize_max_bytes: int = DEFAULT_AUTO_MATERIALIZE_MAX_BYTES
+    max_concurrency: int = 4
+    default_permission: str | None = None
     file_cfg: dict[str, Any] = field(default_factory=dict)
 
 
@@ -235,6 +271,14 @@ def load_worker_config(default_harness: str) -> WorkerConfig:
         auto_materialize_max_bytes = int(
             wcfg.get("auto_materialize_max_bytes", DEFAULT_AUTO_MATERIALIZE_MAX_BYTES)
         )
+    max_conc_raw = _trimmed_env("MISAKAS_WORKER_MAX_CONCURRENCY")
+    if max_conc_raw is not None:
+        max_concurrency = max(1, int(max_conc_raw))
+    else:
+        max_concurrency = max(1, int(wcfg.get("max_concurrency", 4)))
+    default_permission = normalize_agent_permission(
+        _trimmed_env("MISAKAS_AGENT_PERMISSION") or wcfg.get("permission")
+    )
     return WorkerConfig(
         harness_name=str(harness_name),
         worker_id=str(worker_id),
@@ -250,6 +294,8 @@ def load_worker_config(default_harness: str) -> WorkerConfig:
         sandbox_mask_paths=mask_paths,
         mcp_servers=load_mcp_servers(file_cfg),
         auto_materialize_max_bytes=auto_materialize_max_bytes,
+        max_concurrency=max_concurrency,
+        default_permission=default_permission,
         file_cfg=file_cfg,
     )
 
@@ -532,7 +578,29 @@ class TurnContext:
     def model_hint(self) -> str | None:
         payload = (self.turn.get("input_snapshot") or {}).get("payload") or {}
         model = payload.get("model")
-        return model if isinstance(model, str) else None
+        return model if isinstance(model, str) and model.strip() else None
+
+    def reasoning_effort_hint(self) -> str | None:
+        payload = (self.turn.get("input_snapshot") or {}).get("payload") or {}
+        meta = payload.get("metadata")
+        if isinstance(meta, dict):
+            eff = meta.get("reasoning_effort") or meta.get("effort")
+            if isinstance(eff, str) and eff.strip():
+                return eff.strip()
+        eff = payload.get("reasoning_effort")
+        return eff.strip() if isinstance(eff, str) and eff.strip() else None
+
+    def permission_hint(self) -> str | None:
+        payload = (self.turn.get("input_snapshot") or {}).get("payload") or {}
+        meta = payload.get("metadata")
+        if isinstance(meta, dict):
+            raw = meta.get("permission") or meta.get("sandbox_mode")
+            norm = normalize_agent_permission(raw)
+            if norm is not None:
+                return norm
+        return normalize_agent_permission(
+            payload.get("permission") or payload.get("sandbox_mode")
+        )
 
     def needs_portable_handoff(self, current_harness: str) -> bool:
         latest_comp = self.turn.get("latest_compaction")
@@ -576,6 +644,89 @@ class TurnContext:
 
         return MISAKA_BLOB_URI_RE.sub(_repl, text)
 
+    def wake_message_link(self) -> str | None:
+        snap = self.turn.get("input_snapshot") or {}
+        payload = snap.get("payload") or {}
+        meta = payload.get("metadata")
+        meta_dict = meta if isinstance(meta, dict) else {}
+        site = str(snap.get("origin_site") or "local").strip() or "local"
+        base = str(getattr(self.client, "base_url", "") or "").rstrip("/")
+
+        tid = meta_dict.get("studio_thread_id")
+        if isinstance(tid, str) and tid.strip():
+            tid_clean = tid.strip()
+            post_seq = meta_dict.get("studio_post_seq")
+            frag = f"#post-{post_seq}" if isinstance(post_seq, int) else ""
+            if base:
+                return f"{base}/threads/{tid_clean}{frag}"
+            wake_link = meta_dict.get("wake_link")
+            if isinstance(wake_link, str) and wake_link.strip():
+                return wake_link.strip()
+            return f"misaka-thread://{site}/{tid_clean}{frag}"
+
+        msg_id = snap.get("origin_message_id")
+        if isinstance(msg_id, str) and msg_id.strip():
+            return f"misaka-mail://{site}/{msg_id.strip()}"
+        return None
+
+    def wake_context_header(self) -> str | None:
+        snap = self.turn.get("input_snapshot") or {}
+        payload = snap.get("payload") or {}
+        meta = payload.get("metadata")
+        meta_dict = meta if isinstance(meta, dict) else {}
+        site = str(snap.get("origin_site") or "local").strip() or "local"
+        base = str(getattr(self.client, "base_url", "") or "").rstrip("/")
+
+        tid = meta_dict.get("studio_thread_id")
+        if isinstance(tid, str) and tid.strip():
+            tid_clean = tid.strip()
+            post_seq = meta_dict.get("studio_post_seq")
+            seq_val = post_seq if isinstance(post_seq, int) else None
+            frag = f"#post-{seq_val}" if seq_val is not None else ""
+            raw_wake_link = meta_dict.get("wake_link")
+            canonical_uri = (
+                raw_wake_link.strip()
+                if isinstance(raw_wake_link, str) and raw_wake_link.strip()
+                else f"misaka-thread://{site}/{tid_clean}{frag}"
+            )
+            web_link = f"{base}/threads/{tid_clean}{frag}" if base else canonical_uri
+            api_link = f"{base}/fed/v1/threads/{tid_clean}" if base else canonical_uri
+
+            details = [f"URI: {canonical_uri}"]
+            iid = meta_dict.get("studio_thread_iid")
+            if isinstance(iid, int):
+                raw_title = meta_dict.get("studio_thread_title")
+                title_part = (
+                    f' "{raw_title.strip()}"'
+                    if isinstance(raw_title, str) and raw_title.strip()
+                    else ""
+                )
+                details.append(f"Thread #{iid}{title_part}")
+            if seq_val is not None:
+                details.append(f"post #{seq_val}")
+            sender = meta_dict.get("invoked_by") or snap.get("from")
+            if isinstance(sender, str) and sender.strip():
+                details.append(f"from {sender.strip()}")
+            return (
+                "[Wake-up Context]\n"
+                f"Original wake-up message: {web_link} ({' · '.join(details)})\n"
+                f'Thread context: call MCP tool `misaka_thread_context` with link "{canonical_uri}" '
+                f"(or GET {api_link}) to read full thread history."
+            )
+
+        msg_id = snap.get("origin_message_id")
+        if isinstance(msg_id, str) and msg_id.strip():
+            mail_uri = f"misaka-mail://{site}/{msg_id.strip()}"
+            raw_sender = snap.get("from")
+            sender = raw_sender.strip() if isinstance(raw_sender, str) and raw_sender.strip() else "unknown"
+            return (
+                "[Wake-up Context]\n"
+                f"Original wake-up message: {mail_uri} (from {sender})\n"
+                "Thread/mail context: call MCP tool `misaka_mailbox` to inspect full correspondence history."
+            )
+
+        return None
+
     def build_portable_prompt(self, include_history: bool) -> str:
         parts: list[str] = []
         if include_history:
@@ -612,6 +763,10 @@ class TurnContext:
                 text = self._rewrite_blob_uris(text, used_hashes)
                 lines.append(f"- [{kind}] from {sender}: {text}\n")
             parts.append("New mailbox correspondence since last turn:\n" + "".join(lines[1:]))
+
+        wake_hdr = self.wake_context_header()
+        if wake_hdr:
+            parts.append(wake_hdr)
 
         parts.append(self._rewrite_blob_uris(self.prompt_text(), used_hashes))
 
@@ -690,27 +845,23 @@ class HarnessAdapter(Protocol):
         ...
 
 
-def run_once(
+def _workspace_key_for_turn(turn: dict[str, Any]) -> str | None:
+    payload = (turn.get("input_snapshot") or {}).get("payload") or {}
+    meta = payload.get("metadata")
+    if isinstance(meta, dict):
+        tid = meta.get("studio_thread_id")
+        if isinstance(tid, str) and tid.strip():
+            return tid.strip()
+    conv = turn.get("conversation_address")
+    return str(conv) if conv else None
+
+
+def _execute_claimed_turn(
     cfg: WorkerConfig,
     client: WorkerClient,
     adapter: HarnessAdapter,
-    *,
-    wait_ms: int | None = None,
-) -> dict[str, Any] | None:
-    """Claim and execute at most one turn."""
-    claim_req: dict[str, Any] = {
-        "worker_id": cfg.worker_id,
-        "harness": adapter.harness_name,
-        "supports_steer": bool(adapter.supports_steer),
-        "lease_seconds": cfg.lease_seconds,
-        "conversation_address": cfg.conversation_address,
-    }
-    if wait_ms is not None:
-        claim_req["wait_ms"] = wait_ms
-
-    turn = client.claim(claim_req)
-    if turn is None:
-        return None
+    turn: dict[str, Any],
+) -> dict[str, Any]:
     attempt_id = turn["attempt_id"]
 
     # CRITICAL INVARIANT: record pre-invocation dispatch marker BEFORE launching harness!
@@ -751,7 +902,7 @@ def run_once(
     conv_workdir = resolve_conversation_workdir(
         cfg.working_dir,
         cfg.workspaces_dir,
-        turn.get("conversation_address"),
+        _workspace_key_for_turn(turn),
     )
 
     try:
@@ -807,6 +958,39 @@ def run_once(
     return client.finish(attempt_id, finish_req)
 
 
+def _claim_turn(
+    cfg: WorkerConfig,
+    client: WorkerClient,
+    adapter: HarnessAdapter,
+    *,
+    wait_ms: int | None = None,
+) -> dict[str, Any] | None:
+    claim_req: dict[str, Any] = {
+        "worker_id": cfg.worker_id,
+        "harness": adapter.harness_name,
+        "supports_steer": bool(adapter.supports_steer),
+        "lease_seconds": cfg.lease_seconds,
+        "conversation_address": cfg.conversation_address,
+    }
+    if wait_ms is not None:
+        claim_req["wait_ms"] = wait_ms
+    return client.claim(claim_req)
+
+
+def run_once(
+    cfg: WorkerConfig,
+    client: WorkerClient,
+    adapter: HarnessAdapter,
+    *,
+    wait_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """Claim and execute at most one turn."""
+    turn = _claim_turn(cfg, client, adapter, wait_ms=wait_ms)
+    if turn is None:
+        return None
+    return _execute_claimed_turn(cfg, client, adapter, turn)
+
+
 def run_forever(
     cfg: WorkerConfig,
     client: WorkerClient,
@@ -814,7 +998,7 @@ def run_forever(
     *,
     wait_ms: int = DEFAULT_WAIT_MS,
 ) -> None:
-    """Long-poll `/claim` indefinitely until terminated by SIGINT/SIGTERM."""
+    """Long-poll `/claim` indefinitely with bounded concurrent turn execution."""
     running = True
 
     def _stop(_signum: int, _frame: Any) -> None:
@@ -825,16 +1009,50 @@ def run_forever(
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
+    max_conc = max(1, int(cfg.max_concurrency))
+    slots = threading.Semaphore(max_conc)
+
     print(
         f"[misaka-worker] worker_id={cfg.worker_id} harness={adapter.harness_name} "
-        f"server={cfg.server_url}",
+        f"server={cfg.server_url} max_concurrency={max_conc}",
         file=sys.stderr,
         flush=True,
     )
-    while running:
+
+    def _run_worker(turn_data: dict[str, Any]) -> None:
         try:
-            run_once(cfg, client, adapter, wait_ms=wait_ms)
+            _execute_claimed_turn(cfg, client, adapter, turn_data)
         except Exception as err:  # noqa: BLE001
+            print(
+                f"[misaka-worker] worker_id={cfg.worker_id} turn execution failed: {err}",
+                file=sys.stderr,
+                flush=True,
+            )
+        finally:
+            slots.release()
+
+    while running:
+        slots.acquire()
+        released = False
+        try:
+            turn = _claim_turn(cfg, client, adapter, wait_ms=wait_ms)
+            if turn is None:
+                slots.release()
+                released = True
+                continue
+            if max_conc == 1:
+                try:
+                    _execute_claimed_turn(cfg, client, adapter, turn)
+                finally:
+                    slots.release()
+                    released = True
+            else:
+                t = threading.Thread(target=_run_worker, args=(turn,), daemon=True)
+                t.start()
+                released = True
+        except Exception as err:  # noqa: BLE001
+            if not released:
+                slots.release()
             print(
                 f"[misaka-worker] worker_id={cfg.worker_id} poll failed: {err}",
                 file=sys.stderr,

@@ -1,5 +1,6 @@
 import type {
   AgentTriggerPolicy,
+  ApprovalHistoryItem,
   Attachment,
   DeploymentMode,
   Identity,
@@ -11,13 +12,17 @@ import type {
   ProjectPermission,
   ProjectWikiPage,
   ResourceShare,
+  ResourceSharePolicy,
   SiteInfo,
+  SpawnAgentInput,
   Thread,
   ThreadPostItem,
   ThreadRunItem,
+  UpdateAgentInput,
   UserPreferences,
   VirtualDirIconKey,
   VirtualThreadDirectory,
+  WorkerResource,
   WorkspaceFile,
   WorkspaceGitRepo,
 } from '../types/models';
@@ -50,6 +55,7 @@ export interface StudioBootstrapResponse {
   isSiteAdmin?: boolean;
   sites: SiteInfo[];
   identities: Identity[];
+  workerResources?: WorkerResource[];
   projects: Project[];
   threads: Thread[];
   wikiByProject?: Record<string, ProjectWikiPage[]>;
@@ -57,6 +63,8 @@ export interface StudioBootstrapResponse {
   mailGatePolicy?: MailGatePolicy;
   userPinnedThreads?: string[];
   userPinnedByViewer?: Record<string, string[]>;
+  userArchivedThreads?: string[];
+  userArchivedByViewer?: Record<string, string[]>;
   userVirtualDirs?: VirtualThreadDirectory[];
   userVirtualDirsByViewer?: Record<string, VirtualThreadDirectory[]>;
   userThreadDirs?: Record<string, string>;
@@ -64,6 +72,7 @@ export interface StudioBootstrapResponse {
   userThreadDrafts?: NewThreadDraft[];
   userThreadDraftsByViewer?: Record<string, NewThreadDraft[]>;
   resourceShares?: ResourceShare[];
+  approvalHistory?: ApprovalHistoryItem[];
   peerRequests?: PeerPairingRequest[];
   preferences?: Partial<UserPreferences>;
   filesByThread?: Record<string, WorkspaceFile[]>;
@@ -340,6 +349,7 @@ export function apiCreateThread(input: {
   prompt: string;
   projectId: string | null;
   summaryAgent: string | null;
+  spawnAgent?: SpawnAgentInput;
 }): Promise<{ thread: Thread; files?: WorkspaceFile[]; git?: WorkspaceGitRepo }> {
   return requestJson<{ thread: Thread; files?: WorkspaceFile[]; git?: WorkspaceGitRepo }>(
     '/fed/v1/threads',
@@ -447,14 +457,32 @@ export function apiRemoveThreadParticipant(
   );
 }
 
-export function apiAuthorizeHopGuard(
-  threadId: string,
-  extraHops = 4,
-): Promise<Thread> {
-  return requestJson<Thread>(`/fed/v1/threads/${enc(threadId)}/hop-guard/authorize`, {
+export function apiListWorkerResources(): Promise<WorkerResource[]> {
+  return requestJson<WorkerResource[]>('/fed/v1/studio/workers');
+}
+
+export function apiSpawnStudioAgent(input: SpawnAgentInput): Promise<Identity> {
+  return requestJson<Identity>('/fed/v1/studio/agents', {
     method: 'POST',
-    body: JSON.stringify({ extraHops }),
+    body: JSON.stringify(input),
   });
+}
+
+export function apiUpdateStudioAgent(addr: string, input: UpdateAgentInput): Promise<Identity> {
+  return requestJson<Identity>(`/fed/v1/studio/agents/${enc(addr)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export function apiArchiveStudioAgent(addr: string): Promise<Identity> {
+  return requestJson<Identity>(`/fed/v1/studio/agents/${enc(addr)}/archive`, {
+    method: 'POST',
+  });
+}
+
+export function apiListApprovalHistory(): Promise<ApprovalHistoryItem[]> {
+  return requestJson<ApprovalHistoryItem[]>('/fed/v1/me/approval-history');
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +561,18 @@ export function apiPinUserThread(threadId: string): Promise<void> {
 
 export function apiUnpinUserThread(threadId: string): Promise<void> {
   return requestJson<void>(`/fed/v1/me/pinned-threads/${enc(threadId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function apiArchiveUserThread(threadId: string): Promise<void> {
+  return requestJson<void>(`/fed/v1/me/archived-threads/${enc(threadId)}`, {
+    method: 'PUT',
+  });
+}
+
+export function apiUnarchiveUserThread(threadId: string): Promise<void> {
+  return requestJson<void>(`/fed/v1/me/archived-threads/${enc(threadId)}`, {
     method: 'DELETE',
   });
 }
@@ -616,15 +656,6 @@ export function apiDeleteThreadDraft(draftId: string): Promise<void> {
 // Gate Policy & Holds
 // ---------------------------------------------------------------------------
 
-export function apiUpdateGatePolicy(
-  patch: Partial<Pick<MailGatePolicy, 'gateCrossHarness' | 'gateCrossSite'>>,
-): Promise<MailGatePolicy> {
-  return requestJson<MailGatePolicy>('/fed/v1/gate/policy', {
-    method: 'PATCH',
-    body: JSON.stringify(patch),
-  });
-}
-
 export function apiPauseGateSender(
   addr: string,
   reason = '',
@@ -654,12 +685,15 @@ export function apiSetInboundGatePolicy(
 export function apiDecideStudioHold(
   holdId: string,
   action: 'release' | 'reject',
+  grantPolicy?: ResourceSharePolicy,
 ): Promise<{ hold?: MailGateHold; thread?: Thread }> {
   return requestJson<{ hold?: MailGateHold; thread?: Thread }>(
     `/fed/v1/studio/holds/${enc(holdId)}/decision`,
     {
       method: 'POST',
-      body: JSON.stringify({ action }),
+      body: JSON.stringify(
+        grantPolicy ? { action, grantPolicy } : { action },
+      ),
     },
   );
 }
@@ -681,6 +715,17 @@ export function apiCreateResourceShare(input: {
 export function apiDeleteResourceShare(shareId: string): Promise<void> {
   return requestJson<void>(`/fed/v1/resources/shares/${enc(shareId)}`, {
     method: 'DELETE',
+  });
+}
+
+export function apiSetResourceSharePolicy(input: {
+  resourceAddress: string;
+  granteeAddress: string;
+  policy: ResourceSharePolicy;
+}): Promise<ResourceShare> {
+  return requestJson<ResourceShare>('/fed/v1/resources/shares/policy', {
+    method: 'PUT',
+    body: JSON.stringify(input),
   });
 }
 

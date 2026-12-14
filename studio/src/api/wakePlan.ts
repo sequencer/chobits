@@ -208,7 +208,7 @@ export function computeWakePlan(
   for (const addr of mentions) {
     if (addr === authorAddress) continue;
     const id = byAddr.get(addr);
-    if (!id) continue;
+    if (!id || id.archived) continue;
     const skipped = Boolean(skippedMap?.[addr]);
     if (id.kind === 'agent') {
       if (!seenAgents.has(addr)) {
@@ -225,11 +225,11 @@ export function computeWakePlan(
     if (!participant.subscribed) continue;
     if (participant.address === authorAddress) continue;
     const id = byAddr.get(participant.address);
-    if (!id) continue;
+    if (!id || id.archived) continue;
     const skipped = Boolean(skippedMap?.[participant.address]);
 
     if (id.kind === 'agent') {
-      if (participant.triggerPolicy === 'auto' && !seenAgents.has(participant.address)) {
+      if (participant.triggerPolicy === 'free' && !seenAgents.has(participant.address)) {
         seenAgents.add(participant.address);
         agents.push({ address: participant.address, reason: 'auto-subscribe', skipped });
       }

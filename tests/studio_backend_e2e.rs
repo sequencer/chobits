@@ -844,14 +844,57 @@ async fn studio_http_lifecycle_workspace_fs_git_and_live_worker_reply() {
         204
     );
 
-    // 3. Create Studio thread mentioning @codex@laptop
+    // 3. Fresh site starts with 0 agent identities; workerResources exposes codex@laptop
+    let boot: Value = client
+        .get(format!("{base_url}/fed/v1/studio/bootstrap"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        boot["identities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["kind"] != "agent"),
+        "fresh site bootstrap must start with 0 agents"
+    );
+    assert!(
+        boot["workerResources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["address"] == "codex@laptop")
+    );
+
+    let spawned_agent: Value = client
+        .post(format!("{base_url}/fed/v1/studio/agents"))
+        .json(&json!({
+            "name": "codex-agent",
+            "workerAddress": "codex@laptop"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let spawned_addr = spawned_agent["address"].as_str().unwrap().to_owned();
+
+    // Create Studio thread mentioning @codex-agent
     let thread_res: Value = client
         .post(format!("{base_url}/fed/v1/threads"))
         .json(&json!({
             "title": "Fix ALU carry",
-            "prompt": "@codex please inspect src/main.rs and reply.",
+            "prompt": "@codex-agent please inspect src/main.rs and reply.",
             "projectId": proj_id,
-            "summaryAgent": "codex@laptop"
+            "summaryAgent": spawned_addr
         }))
         .send()
         .await
@@ -1017,6 +1060,200 @@ async fn studio_http_lifecycle_workspace_fs_git_and_live_worker_reply() {
 
     // Check kind matches correspondent expectations in directory too.
     assert!(CorrespondentKind::Human.as_str() == "human");
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn worker_attaches_wake_link_and_mcp_resolves_thread_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("wake_ctx.db");
+    let (engine, base_url, handles) = spawn_site_with_config(
+        |_| {},
+        &db_path,
+        "laptop",
+        None,
+        None,
+        DeploymentMode::Local,
+    )
+    .await;
+
+    let alice = engine.resolve_or_seed_local_owner().await.unwrap();
+    let worker_addr: Address = "codex-pool@laptop".parse().unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "default_model": "gpt-5" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let proj: Value = client
+        .post(format!("{base_url}/fed/v1/projects"))
+        .json(&json!({ "name": "Kernel", "description": "Core work" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = proj["project"]["id"].as_str().unwrap().to_owned();
+
+    let spawned: Value = client
+        .post(format!("{base_url}/fed/v1/studio/agents"))
+        .json(&json!({
+            "name": "planner",
+            "workerAddress": worker_addr.as_canonical(),
+            "sandboxMode": "workspace-write",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(spawned["sandboxMode"].as_str(), Some("workspace-write"));
+    let agent_addr = spawned["address"].as_str().unwrap().to_owned();
+
+    let created: Value = client
+        .post(format!("{base_url}/fed/v1/threads"))
+        .json(&json!({
+            "title": "Initial thread context",
+            "prompt": "Background detail in post #1",
+            "projectId": project_id,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = created["thread"]["id"].as_str().unwrap().to_owned();
+
+    let _posted: Value = client
+        .post(format!("{base_url}/fed/v1/threads/{thread_id}/posts"))
+        .json(&json!({
+            "body": format!("@{} inspect post #1", agent_addr),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let claimed: ClaimedTurn = client
+        .post(format!("{base_url}/fed/v1/worker/claim"))
+        .json(&ClaimTurnRequest {
+            worker_id: "w-1".into(),
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 30,
+            conversation_address: None,
+            wait_ms: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let expected_uri = format!("misaka-thread://laptop/{thread_id}#post-2");
+    assert_eq!(
+        claimed.input_snapshot["payload"]["metadata"]["wake_link"].as_str(),
+        Some(expected_uri.as_str())
+    );
+    assert_eq!(
+        claimed.input_snapshot["payload"]["metadata"]["permission"].as_str(),
+        Some("workspace-write")
+    );
+    assert_eq!(
+        claimed.input_snapshot["payload"]["metadata"]["sandbox_mode"].as_str(),
+        Some("workspace-write")
+    );
+
+    let worker_client = misakas::worker::WorkerClient::new(&base_url, None).unwrap();
+    let (_ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(4);
+    let exec_ctx = misakas::worker::TurnExecutionContext {
+        worker_id: "w-1".into(),
+        turn: claimed.clone(),
+        client: worker_client,
+        controls: ctrl_rx,
+    };
+    assert_eq!(
+        exec_ctx.permission_hint().as_deref(),
+        Some("workspace-write")
+    );
+    let expected_web_link = format!("{base_url}/threads/{thread_id}#post-2");
+    assert_eq!(
+        exec_ctx.wake_message_link().as_deref(),
+        Some(expected_web_link.as_str())
+    );
+    let portable_prompt = exec_ctx.build_portable_prompt(false);
+    assert!(portable_prompt.contains(&expected_web_link));
+    assert!(portable_prompt.contains(&expected_uri));
+    assert!(portable_prompt.contains("misaka_thread_context"));
+
+    // Call built-in fenced MCP server with the wake-up link -> resolves full thread context
+    let mcp_resp: Value = client
+        .post(format!("{base_url}/fed/v1/mcp/{}", claimed.attempt_id))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "misaka_thread_context",
+                "arguments": { "link": expected_web_link }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp["result"]["isError"], false);
+    let structured = &mcp_resp["result"]["structuredContent"];
+    assert_eq!(structured["thread_id"], thread_id);
+    assert_eq!(structured["wake_post_seq"], 2);
+    assert_eq!(structured["total_posts"], 2);
+    assert_eq!(
+        structured["posts"][0]["body"].as_str(),
+        Some("Background detail in post #1")
+    );
+    let patched: Value = client
+        .patch(format!("{base_url}/fed/v1/studio/agents/{agent_addr}"))
+        .json(&json!({ "sandboxMode": "full-access" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["sandboxMode"].as_str(), Some("full-access"));
+    assert_eq!(alice.is_human, true);
 
     for h in handles {
         h.abort();

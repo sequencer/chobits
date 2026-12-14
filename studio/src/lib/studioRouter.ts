@@ -1,4 +1,9 @@
-import type { CenterViewMode, RightPanelMode, Thread } from '../types/models';
+import type {
+  CenterViewMode,
+  RightPanelMode,
+  SettingsSection,
+  Thread,
+} from '../types/models';
 
 export interface StudioLocationLike {
   pathname: string;
@@ -11,6 +16,7 @@ export interface ParsedStudioRoute {
   threadRef: string | null;
   projectId: string | null;
   wikiSlug: string | null;
+  settingsSection?: SettingsSection;
   rightPanelOpen?: boolean;
   rightPanelMode?: RightPanelMode;
   fileBrowserOpen?: boolean;
@@ -23,6 +29,7 @@ export interface StudioUrlState {
   threadId: string | null;
   projectId: string | null;
   wikiSlug: string | null;
+  settingsSection?: SettingsSection;
   rightPanelOpen: boolean;
   rightPanelMode: RightPanelMode;
   fileBrowserOpen: boolean;
@@ -100,12 +107,21 @@ export function parseStudioLocation(
     };
   }
 
-  if (head === 'settings' && segments.length === 1) {
+  if (head === 'settings') {
+    const sub = segments[1];
+    const sub2 = segments[2];
+    const settingsSection: SettingsSection =
+      (sub === 'resources' && sub2 === 'history') || sub === 'approvals'
+        ? 'resources-history'
+        : sub === 'resources'
+          ? 'resources'
+          : 'general';
     return {
       centerView: 'settings',
       threadRef: null,
       projectId: null,
       wikiSlug: null,
+      settingsSection,
     };
   }
 
@@ -195,6 +211,12 @@ export function buildStudioUrl(input: StudioUrlState): string {
     case 'wiki':
       return '/wiki';
     case 'settings':
+      if (input.settingsSection === 'resources-history') {
+        return '/settings/resources/history';
+      }
+      if (input.settingsSection === 'resources') {
+        return '/settings/resources';
+      }
       return '/settings';
     case 'project':
       return input.projectId ? `/projects/${encodeURIComponent(input.projectId)}` : '/';

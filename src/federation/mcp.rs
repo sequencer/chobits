@@ -81,16 +81,26 @@ struct MisakaFetchAttachmentArgs {
     dest_path: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct MisakaThreadContextArgs {
+    #[serde(default)]
+    link: Option<String>,
+    #[serde(default)]
+    before_seq: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
 async fn authorize_attempt(
     engine: &FederationEngine,
     attempt_id_raw: &str,
-) -> std::result::Result<Actor, StatusCode> {
+) -> std::result::Result<(Actor, String, String), StatusCode> {
     let attempt_id = parse_uuid(attempt_id_raw).map_err(|_| StatusCode::UNAUTHORIZED)?;
     let attempt_str = attempt_id.to_string();
 
     let row = sqlx::query(
         "SELECT t.conversation_address, t.status, t.current_attempt_id,
-                a.status, a.lease_expires_at
+                a.status, a.lease_expires_at, t.input_snapshot
          FROM fed_turn_attempts a
          JOIN fed_turns t ON t.id = a.turn_id
          WHERE a.site_id = $1 AND a.id = $2",
@@ -109,6 +119,7 @@ async fn authorize_attempt(
     let current_attempt: Option<String> = row.get(2);
     let attempt_status: String = row.get(3);
     let lease_expires_at: i64 = row.get(4);
+    let input_snapshot: String = row.get(5);
 
     let now_ms = Utc::now().timestamp_millis();
     let valid_status = matches!(attempt_status.as_str(), "claimed" | "dispatched")
@@ -121,10 +132,12 @@ async fn authorize_attempt(
     }
 
     let addr = Address::from_str(&conv_str).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    engine
+    let ws_key = FederationEngine::workspace_key_for_input_snapshot(&input_snapshot, &conv_str);
+    let actor = engine
         .resolve_local_actor(&addr)
         .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    Ok((actor, ws_key, input_snapshot))
 }
 
 fn mcp_tools_schema() -> Value {
@@ -260,6 +273,28 @@ fn mcp_tools_schema() -> Value {
                     },
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "misaka_thread_context",
+                "description": "Fetch full Studio thread posts, participants, summary, and the original wake-up message given a wake-up message link (e.g. 'misaka-thread://<site>/<thread_id>#post-<seq>' or '<server_url>/threads/<thread_id>#post-<seq>') or thread_id. Omit link to inspect the thread that triggered the current turn.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "link": {
+                            "type": "string",
+                            "description": "Wake-up message link ('misaka-thread://<site>/<thread_id>#post-<seq>', '<server_url>/threads/<thread_id>#post-<seq>') or thread_id. Omit to inspect the Studio thread that triggered the current turn."
+                        },
+                        "before_seq": {
+                            "type": "integer",
+                            "description": "Optional upper post sequence number (inclusive) for paginating earlier thread posts."
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of posts to return (1..=200, default 50)."
+                        }
+                    },
+                    "additionalProperties": false
+                }
             }
         ]
     })
@@ -277,6 +312,7 @@ fn parse_addresses(raw: Vec<String>) -> Result<Vec<Address>> {
 async fn run_misaka_send(
     engine: &FederationEngine,
     actor: &Actor,
+    ws_key: &str,
     args: MisakaSendArgs,
 ) -> Result<Value> {
     let to_addrs = parse_addresses(args.to.into_vec())?;
@@ -307,7 +343,7 @@ async fn run_misaka_send(
         let manifest = match spec {
             SendAttachmentArg::Path(p) => {
                 engine
-                    .import_workspace_file(&actor_addr, p.trim(), None, None)
+                    .import_workspace_file(ws_key, p.trim(), None, None)
                     .await
                     .map_err(|e| anyhow!("{e}"))?
             }
@@ -319,7 +355,7 @@ async fn run_misaka_send(
             } => {
                 engine
                     .import_workspace_file(
-                        &actor_addr,
+                        ws_key,
                         p.trim(),
                         name.as_deref(),
                         media_type.as_deref(),
@@ -377,7 +413,7 @@ async fn run_misaka_send(
     }
 
     let (rewritten_text, inline_manifests) = engine
-        .rewrite_outbound_file_refs(&actor_addr, &args.text)
+        .rewrite_outbound_file_refs(ws_key, &args.text)
         .await
         .map_err(|e| anyhow!("{e}"))?;
     for manifest in inline_manifests {
@@ -438,12 +474,11 @@ async fn run_misaka_send(
 
 async fn run_misaka_fetch_attachment(
     engine: &FederationEngine,
-    actor: &Actor,
+    ws_key: &str,
     args: MisakaFetchAttachmentArgs,
 ) -> Result<Value> {
-    let actor_addr = actor.address.as_canonical();
     let (manifest, dest_path) = engine
-        .fetch_conversation_attachment(&actor_addr, &args.sha256, &args.dest_path)
+        .fetch_conversation_attachment(ws_key, &args.sha256, &args.dest_path)
         .await
         .map_err(|e| anyhow!("{e}"))?;
     Ok(json!({
@@ -456,7 +491,13 @@ async fn run_misaka_fetch_attachment(
     }))
 }
 
-async fn handle_tool_call(engine: &FederationEngine, actor: &Actor, params: &Value) -> Value {
+async fn handle_tool_call(
+    engine: &FederationEngine,
+    actor: &Actor,
+    ws_key: &str,
+    input_snapshot: &str,
+    params: &Value,
+) -> Value {
     let tool_name = params["name"].as_str().unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
@@ -474,11 +515,11 @@ async fn handle_tool_call(engine: &FederationEngine, actor: &Actor, params: &Val
                 .map_err(|e| anyhow!("{e}"))
         }
         "misaka_send" => match serde_json::from_value::<MisakaSendArgs>(args) {
-            Ok(req) => run_misaka_send(engine, actor, req).await,
+            Ok(req) => run_misaka_send(engine, actor, ws_key, req).await,
             Err(err) => Err(anyhow!("Invalid misaka_send arguments: {err}")),
         },
         "misaka_fetch_attachment" => match serde_json::from_value::<MisakaFetchAttachmentArgs>(args) {
-            Ok(req) => run_misaka_fetch_attachment(engine, actor, req).await,
+            Ok(req) => run_misaka_fetch_attachment(engine, ws_key, req).await,
             Err(err) => Err(anyhow!("Invalid misaka_fetch_attachment arguments: {err}")),
         },
         "misaka_message_status" => {
@@ -517,6 +558,19 @@ async fn handle_tool_call(engine: &FederationEngine, actor: &Actor, params: &Val
                 })
                 .map_err(|e| anyhow!("{e}"))
         }
+        "misaka_thread_context" => match serde_json::from_value::<MisakaThreadContextArgs>(args) {
+            Ok(req) => engine
+                .get_agent_thread_context(
+                    actor,
+                    input_snapshot,
+                    req.link.as_deref(),
+                    req.before_seq,
+                    req.limit.unwrap_or(50),
+                )
+                .await
+                .map_err(|e| anyhow!("{e}")),
+            Err(err) => Err(anyhow!("Invalid misaka_thread_context arguments: {err}")),
+        },
         other => Err(anyhow!("Unknown MCP tool '{other}'")),
     };
 
@@ -541,7 +595,7 @@ pub async fn mcp_post(
     Path(attempt_id): Path<String>,
     Json(msg): Json<Value>,
 ) -> std::result::Result<Json<Value>, StatusCode> {
-    let actor = authorize_attempt(&engine, &attempt_id).await?;
+    let (actor, ws_key, input_snapshot) = authorize_attempt(&engine, &attempt_id).await?;
     let Some(id) = msg.get("id").cloned().filter(|v| !v.is_null()) else {
         return Err(StatusCode::ACCEPTED);
     };
@@ -564,7 +618,7 @@ pub async fn mcp_post(
                         "name": "misakas",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Use misaka_discover to inspect sites (features and descriptions) and agent addresses, misaka_send to delegate jobs or message remote agents (reference workspace files as misaka-file://<rel_path> or in attachments to share blobs automatically), misaka_fetch_attachment to download oversized blobs by sha256 into your workspace, misaka_message_status to track deliveries, and misaka_mailbox to inspect incoming mail."
+                    "instructions": "Use misaka_discover to inspect sites (features and descriptions) and agent addresses, misaka_send to delegate jobs or message remote agents (reference workspace files as misaka-file://<rel_path> or in attachments to share blobs automatically), misaka_fetch_attachment to download oversized blobs by sha256 into your workspace, misaka_message_status to track deliveries, misaka_mailbox to inspect incoming mail, and misaka_thread_context to follow wake-up message links and read full Studio thread context."
                 }
             })
         }
@@ -581,7 +635,7 @@ pub async fn mcp_post(
             json!({ "jsonrpc": "2.0", "id": id, "result": mcp_tools_schema() })
         }
         "tools/call" => {
-            let result = handle_tool_call(&engine, &actor, params).await;
+            let result = handle_tool_call(&engine, &actor, &ws_key, &input_snapshot, params).await;
             json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }
         _ => json!({

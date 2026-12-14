@@ -1,4 +1,4 @@
-import { Folder, Pin } from 'lucide-react';
+import { Archive, ArchiveRestore, Folder, Pin } from 'lucide-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -33,8 +33,10 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
     getProject,
     canPinThread,
     isThreadUserPinned,
+    isThreadUserArchived,
     toggleThreadPinned,
     toggleUserThreadPinned,
+    toggleUserThreadArchived,
     toggleThreadStatus,
     openProjectDashboard,
   } = useStudio();
@@ -44,6 +46,7 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
   const canPin = canPinThread(thread);
   const isProjectPinned = thread.projectId !== null && Boolean(thread.pinned);
   const isSidebarPinned = isThreadUserPinned(thread.id);
+  const isSidebarArchived = isThreadUserArchived(thread.id);
   const project = thread.projectId !== null ? (access.project ?? getProject(thread.projectId)) : null;
 
   return (
@@ -71,6 +74,21 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
             >
               <Pin size={13} aria-hidden="true" />
               <span>{isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')}</span>
+            </button>
+          )}
+          {access.canRead && (
+            <button
+              type="button"
+              className={isSidebarArchived ? 'btn-confirm btn-sm' : 'btn-sm'}
+              onClick={() => toggleUserThreadArchived(thread.id)}
+              title={isSidebarArchived ? t('unarchiveThread') : t('archiveThread')}
+            >
+              {isSidebarArchived ? (
+                <ArchiveRestore size={13} aria-hidden="true" />
+              ) : (
+                <Archive size={13} aria-hidden="true" />
+              )}
+              <span>{isSidebarArchived ? t('unarchiveThread') : t('archiveThread')}</span>
             </button>
           )}
           {access.canTalk && (

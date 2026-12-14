@@ -12,10 +12,10 @@ use crate::federation::mail::{
 };
 use crate::federation::peering::PeerPairAckPayload;
 use crate::federation::studio_store::{
-    AuthorizeHopsReq, CreateProjectReq, CreateThreadReq, CreateVirtualDirReq, DecideHoldReq,
-    SetSummaryAgentReq, SubmitPostReq, UpdateGatePolicyReq, UpdateParticipantReq,
-    UpdatePreferencesReq, UpdateProjectReq, UpdateSummaryReq, UpdateThreadReq,
-    UpdateVirtualDirReq, UpsertDraftReq, UpsertWikiPageReq,
+    CreateProjectReq, CreateThreadReq, CreateVirtualDirReq, DecideHoldReq,
+    SetSummaryAgentReq, SpawnAgentReq, SubmitPostReq, UpdateAgentReq, UpdateGatePolicyReq,
+    UpdateParticipantReq, UpdatePreferencesReq, UpdateProjectReq, UpdateSummaryReq,
+    UpdateThreadReq, UpdateVirtualDirReq, UpsertDraftReq, UpsertWikiPageReq,
 };
 use crate::federation::types::{Actor, Address, FedError, FedResult};
 use crate::federation::worker_api::{
@@ -212,13 +212,17 @@ pub fn local_routes(engine: FederationEngine) -> Router {
             put(upsert_thread_participant).delete(remove_thread_participant),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/hop-guard/authorize",
-            post(authorize_thread_hop_guard),
-        )
-        .route(
             "/fed/v1/threads/{thread_id}/agents/{addr}/compact",
             post(compact_thread_agent),
         )
+        .route("/fed/v1/studio/workers", get(list_studio_workers))
+        .route("/fed/v1/studio/agents", post(spawn_studio_agent))
+        .route("/fed/v1/studio/agents/{addr}", patch(update_studio_agent))
+        .route(
+            "/fed/v1/studio/agents/{addr}/archive",
+            post(archive_studio_agent),
+        )
+        .route("/fed/v1/me/approval-history", get(list_approval_history))
         .route(
             "/fed/v1/threads/{thread_id}/runs/{run_id}/steer",
             post(steer_studio_run),
@@ -240,6 +244,10 @@ pub fn local_routes(engine: FederationEngine) -> Router {
         .route(
             "/fed/v1/me/pinned-threads/{thread_id}",
             put(pin_user_thread).delete(unpin_user_thread),
+        )
+        .route(
+            "/fed/v1/me/archived-threads/{thread_id}",
+            put(archive_user_thread).delete(unarchive_user_thread),
         )
         .route("/fed/v1/me/directories", post(create_virtual_dir))
         .route(
@@ -268,6 +276,10 @@ pub fn local_routes(engine: FederationEngine) -> Router {
         .route(
             "/fed/v1/resources/shares",
             get(list_resource_shares).post(create_resource_share),
+        )
+        .route(
+            "/fed/v1/resources/shares/policy",
+            put(set_resource_share_policy),
         )
         .route(
             "/fed/v1/resources/shares/{share_id}",
@@ -1367,18 +1379,60 @@ async fn remove_thread_participant(
     Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
 }
 
-async fn authorize_thread_hop_guard(
+async fn list_studio_workers(
     State(engine): State<FederationEngine>,
     headers: HeaderMap,
-    Path(thread_id): Path<String>,
-    body: Option<Json<AuthorizeHopsReq>>,
+) -> FedResult<Json<Value>> {
+    let _actor = authenticate_actor(&engine, &headers).await?;
+    let workers = engine.worker_supervisor_snapshot().await;
+    let items = engine.list_studio_worker_resources(workers.as_ref()).await?;
+    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
+}
+
+async fn spawn_studio_agent(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(req): Json<SpawnAgentReq>,
 ) -> FedResult<Json<Value>> {
     let actor = authenticate_actor(&engine, &headers).await?;
-    let extra_hops = body.map(|b| b.0.extra_hops).unwrap_or(4);
-    let thread = engine
-        .authorize_studio_hops(&actor, &thread_id, AuthorizeHopsReq { extra_hops })
+    let workers = engine.worker_supervisor_snapshot().await;
+    let identity = engine
+        .spawn_studio_agent(&actor, req, workers.as_ref())
         .await?;
-    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+    Ok(Json(serde_json::to_value(identity).map_err(anyhow::Error::from)?))
+}
+
+async fn update_studio_agent(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(addr): Path<String>,
+    Json(req): Json<UpdateAgentReq>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let workers = engine.worker_supervisor_snapshot().await;
+    let identity = engine
+        .update_studio_agent(&actor, &addr, req, workers.as_ref())
+        .await?;
+    Ok(Json(serde_json::to_value(identity).map_err(anyhow::Error::from)?))
+}
+
+async fn archive_studio_agent(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(addr): Path<String>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let identity = engine.archive_studio_agent(&actor, &addr).await?;
+    Ok(Json(serde_json::to_value(identity).map_err(anyhow::Error::from)?))
+}
+
+async fn list_approval_history(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let items = engine.list_approval_history(&actor).await?;
+    Ok(Json(serde_json::to_value(items).map_err(anyhow::Error::from)?))
 }
 
 #[derive(Deserialize, Default)]
@@ -1515,6 +1569,30 @@ async fn unpin_user_thread(
     let actor = authenticate_actor(&engine, &headers).await?;
     engine
         .set_user_pinned_thread(&actor, &thread_id, false)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn archive_user_thread(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let archived = engine
+        .set_user_archived_thread(&actor, &thread_id, true)
+        .await?;
+    Ok(Json(json!({ "archived": archived })))
+}
+
+async fn unarchive_user_thread(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> FedResult<StatusCode> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    engine
+        .set_user_archived_thread(&actor, &thread_id, false)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1680,6 +1758,32 @@ async fn create_resource_share(
         .map_err(|e| FedError::BadRequest(format!("Invalid grantee address: {e}")))?;
     let share = engine
         .grant_resource_share(&actor, &resource, &grantee)
+        .await?;
+    Ok(Json(serde_json::to_value(share).map_err(anyhow::Error::from)?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetResourceSharePolicyBody {
+    #[serde(alias = "resource_address")]
+    resource_address: String,
+    #[serde(alias = "grantee_address")]
+    grantee_address: String,
+    policy: String,
+}
+
+async fn set_resource_share_policy(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    Json(body): Json<SetResourceSharePolicyBody>,
+) -> FedResult<Json<Value>> {
+    let actor = authenticate_actor(&engine, &headers).await?;
+    let resource = Address::from_str(body.resource_address.trim())
+        .map_err(|e| FedError::BadRequest(format!("Invalid resource address: {e}")))?;
+    let grantee = Address::from_str(body.grantee_address.trim())
+        .map_err(|e| FedError::BadRequest(format!("Invalid grantee address: {e}")))?;
+    let share = engine
+        .set_resource_share_policy(&actor, &resource, &grantee, body.policy.trim())
         .await?;
     Ok(Json(serde_json::to_value(share).map_err(anyhow::Error::from)?))
 }

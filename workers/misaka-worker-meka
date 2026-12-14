@@ -17,6 +17,8 @@ from misaka_worker import (
     WorkerConfig,
     load_worker_config,
     run_forever,
+    meka_permission_for_permission,
+    normalize_agent_permission,
 )
 
 
@@ -66,9 +68,15 @@ class MekaWorkerAdapter:
             err.close()
             return err.code, {}, raw
 
-    def _create_session(self, working_directory: str) -> str:
+    def _permission_for_ctx(self, ctx: TurnContext) -> str:
+        perm = ctx.permission_hint()
+        if perm is not None:
+            return meka_permission_for_permission(perm)
+        return self.permission
+
+    def _create_session(self, working_directory: str, permission: str | None = None) -> str:
         body: dict[str, Any] = {
-            "permission": self.permission,
+            "permission": permission or self.permission,
             "approvals": False,
         }
         if self.profile:
@@ -162,19 +170,23 @@ class MekaWorkerAdapter:
         if ctx.is_compaction_turn():
             return self._execute_compaction_turn(ctx)
 
+        effective_permission = self._permission_for_ctx(ctx)
         handoff = ctx.needs_portable_handoff(self.harness_name)
         session_id = None
         if not handoff:
-            sid = (ctx.turn.get("harness_binding") or {}).get("meka_session_id")
-            if isinstance(sid, str):
+            binding_raw = ctx.turn.get("harness_binding") or {}
+            sid = binding_raw.get("meka_session_id")
+            bound_perm = binding_raw.get("bound_permission")
+            if isinstance(sid, str) and (not bound_perm or bound_perm == effective_permission):
                 session_id = sid
         if session_id is None:
-            session_id = self._create_session(ctx.working_dir)
+            session_id = self._create_session(ctx.working_dir, permission=effective_permission)
 
         binding: dict[str, Any] = {
             "meka_session_id": session_id,
             "bound_harness": self.harness_name,
             "bound_worker_id": ctx.worker_id,
+            "bound_permission": effective_permission,
         }
         latest_comp = ctx.turn.get("latest_compaction")
         if latest_comp is not None:
@@ -271,7 +283,14 @@ def main() -> None:
     if token is None:
         token = meka_cfg.get("token")
     profile = os.environ.get("MISAKAS_MEKA_PROFILE") or meka_cfg.get("profile")
-    permission = os.environ.get("MISAKAS_MEKA_PERMISSION") or meka_cfg.get("permission") or "read"
+    raw_permission = (
+        os.environ.get("MISAKAS_MEKA_PERMISSION")
+        or meka_cfg.get("permission")
+        or os.environ.get("MISAKAS_AGENT_PERMISSION")
+        or cfg.default_permission
+        or "read"
+    )
+    permission = meka_permission_for_permission(normalize_agent_permission(str(raw_permission)))
 
     adapter = MekaWorkerAdapter(
         cfg,

@@ -58,11 +58,6 @@ CREATE TABLE IF NOT EXISTS studio_threads (
     summary_agent TEXT,
     summary TEXT NOT NULL DEFAULT '',
     summary_updated_at TEXT,
-    max_auto_hops INTEGER NOT NULL DEFAULT 4,
-    current_hops INTEGER NOT NULL DEFAULT 0,
-    hop_paused INTEGER NOT NULL DEFAULT 0,
-    pending_hop_agent TEXT,
-    pending_hop_seq INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -72,6 +67,7 @@ CREATE TABLE IF NOT EXISTS studio_thread_participants (
     address TEXT NOT NULL,
     subscribed INTEGER NOT NULL DEFAULT 1,
     trigger_policy TEXT,
+    last_seen_post_seq INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     PRIMARY KEY (thread_id, address)
 );
@@ -116,7 +112,6 @@ CREATE TABLE IF NOT EXISTS studio_thread_runs (
     agent TEXT NOT NULL,
     triggered_by_seq INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
-    hop INTEGER NOT NULL DEFAULT 1,
     started_at TEXT NOT NULL,
     finished_at TEXT,
     duration TEXT NOT NULL DEFAULT '0s',
@@ -132,6 +127,14 @@ CREATE TABLE IF NOT EXISTS studio_user_pins (
     viewer_address TEXT NOT NULL,
     thread_id TEXT NOT NULL,
     pinned_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
+    PRIMARY KEY (site_id, viewer_address, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS studio_user_archives (
+    site_id TEXT NOT NULL,
+    viewer_address TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    archived_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     PRIMARY KEY (site_id, viewer_address, thread_id)
 );
 
@@ -186,7 +189,8 @@ CREATE TABLE IF NOT EXISTS studio_hold_meta (
     recipient_site TEXT NOT NULL DEFAULT '',
     scope TEXT NOT NULL DEFAULT 'cross-harness',
     payload_preview TEXT NOT NULL DEFAULT '',
-    attachment_paths_json TEXT NOT NULL DEFAULT '[]'
+    attachment_paths_json TEXT NOT NULL DEFAULT '[]',
+    approvers_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS fed_agent_policies (
@@ -208,9 +212,53 @@ CREATE TABLE IF NOT EXISTS fed_resource_shares (
     resource_address TEXT NOT NULL,
     grantor_address TEXT NOT NULL,
     grantee_address TEXT NOT NULL,
+    policy TEXT NOT NULL DEFAULT 'always_ask' CHECK (policy IN ('always_ask', '1d', '1w', '1m', '3m', '1y', 'permanent')),
+    expires_at TEXT,
+    last_requested_at TEXT,
+    request_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT '',
     UNIQUE (site_id, resource_address, grantor_address, grantee_address)
 );
+
+CREATE TABLE IF NOT EXISTS studio_agents (
+    address TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    worker_address TEXT NOT NULL,
+    harness TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '',
+    sandbox_mode TEXT NOT NULL DEFAULT '',
+    creator_address TEXT NOT NULL DEFAULT '',
+    origin_thread_id TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    archived_at TEXT,
+    archived_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_agents_site
+    ON studio_agents (site_id, archived, name);
+
+CREATE TABLE IF NOT EXISTS studio_approval_history (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    hold_id TEXT NOT NULL,
+    thread_id TEXT,
+    resource_address TEXT NOT NULL,
+    requester_address TEXT NOT NULL,
+    approver_address TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
+    policy_applied TEXT,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_approval_history_approver
+    ON studio_approval_history (site_id, approver_address, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS fed_peer_requests (
     id TEXT PRIMARY KEY,

@@ -327,7 +327,7 @@ export function buildSessionLogRows(
         type: 'step/start',
         location: stepLoc,
         time: formatRowTime(run.startedAt),
-        summary: compactPreview(`${formatVisibleAddress(run.agent)} · hop ${run.hop} · ${statusToken(run.status)} · ${run.duration}`),
+        summary: compactPreview(`${formatVisibleAddress(run.agent)} · ${statusToken(run.status)} · ${run.duration}`),
         collapsedSummary: compactPreview(`${formatVisibleAddress(run.agent)} · ${run.duration} (${run.events.length} events)`),
         depth: 1,
         parentKey: turnKey,
@@ -337,7 +337,6 @@ export function buildSessionLogRows(
         value: {
           runId: run.runId,
           agent: run.agent,
-          hop: run.hop,
           status: run.status,
           triggeredBySeq: run.triggeredBySeq,
           startedAt: run.startedAt,
@@ -899,7 +898,7 @@ export interface ProfilerTurn {
 export interface ProfilerNonStepEvent {
   id: string;
   turnSeq: number | null;
-  kind: 'compaction' | 'gate' | 'hop-guard' | 'system';
+  kind: 'compaction' | 'gate' | 'system';
   label: string;
   detail: string;
   time: string;
@@ -1284,7 +1283,7 @@ export function buildDshProfilerSnapshot(
     nonStepEvents.push({
       id: `ev:${ev.id}`,
       turnSeq: null,
-      kind: ev.action.toLowerCase().includes('hop') ? 'hop-guard' : 'system',
+      kind: 'system',
       label: prettifyPlainTextMentions(ev.action, { mode: 'name-only' }),
       detail: prettifyPlainTextMentions(ev.detail ?? formatVisibleAddress(ev.actor), {
         mode: 'name-only',

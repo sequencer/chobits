@@ -18,8 +18,10 @@ from misaka_worker import (
     WorkerClient,
     WorkerConfig,
     load_worker_config,
+    normalize_agent_permission,
     run_forever,
     scrub_sensitive_env,
+    codex_sandbox_for_permission,
     wrap_bwrap,
 )
 
@@ -116,13 +118,26 @@ class CodexWire:
 
 
 class CodexWorkerAdapter:
-    def __init__(self, cfg: WorkerConfig, codex_bin: str):
+    def __init__(
+        self,
+        cfg: WorkerConfig,
+        codex_bin: str,
+        *,
+        sandbox: str | None = None,
+        approval_policy: str | None = None,
+    ):
         self.cfg = cfg
         self.harness_name = cfg.harness_name
         self.codex_bin = codex_bin
-        self.sandbox = "read-only"
-        self.approval_policy = "never"
+        self.sandbox = sandbox or codex_sandbox_for_permission(cfg.default_permission)
+        self.approval_policy = approval_policy or "never"
         self.supports_steer = True
+
+    def _sandbox_for_ctx(self, ctx: TurnContext) -> str:
+        perm = ctx.permission_hint()
+        if perm is not None:
+            return codex_sandbox_for_permission(perm)
+        return self.sandbox
 
     def _spawn(
         self,
@@ -166,7 +181,7 @@ class CodexWorkerAdapter:
                     {
                         "threadId": existing_tid,
                         "cwd": ctx.working_dir,
-                        "sandbox": self.sandbox,
+                        "sandbox": self._sandbox_for_ctx(ctx),
                         "approvalPolicy": self.approval_policy,
                     },
                 )
@@ -320,9 +335,10 @@ class CodexWorkerAdapter:
                 if isinstance(raw_tid, str):
                     existing_tid = raw_tid
 
+            sandbox = self._sandbox_for_ctx(ctx)
             thread_opts: dict[str, Any] = {
                 "cwd": ctx.working_dir,
-                "sandbox": self.sandbox,
+                "sandbox": sandbox,
                 "approvalPolicy": self.approval_policy,
             }
             if existing_tid:
@@ -342,6 +358,7 @@ class CodexWorkerAdapter:
                 "codex_thread_id": thread_id,
                 "bound_harness": self.harness_name,
                 "bound_worker_id": ctx.worker_id,
+                "bound_sandbox": sandbox,
             }
             latest_comp = ctx.turn.get("latest_compaction")
             if latest_comp is not None:
@@ -365,6 +382,9 @@ class CodexWorkerAdapter:
             model = ctx.model_hint()
             if model:
                 turn_params["model"] = model
+            effort = ctx.reasoning_effort_hint()
+            if effort:
+                turn_params["effort"] = effort
 
             rpc_id = 10
             wire.send({"id": rpc_id, "method": "turn/start", "params": turn_params})
@@ -491,7 +511,25 @@ def main() -> None:
         or shutil.which("codex")
         or "codex"
     )
-    adapter = CodexWorkerAdapter(cfg, str(codex_bin))
+    raw_sandbox = (
+        os.environ.get("MISAKAS_CODEX_SANDBOX")
+        or codex_cfg.get("sandbox")
+        or cfg.default_permission
+    )
+    sandbox = codex_sandbox_for_permission(
+        normalize_agent_permission(str(raw_sandbox)) if raw_sandbox else None
+    )
+    approval_policy = (
+        os.environ.get("MISAKAS_CODEX_APPROVAL_POLICY")
+        or codex_cfg.get("approval_policy")
+        or "never"
+    )
+    adapter = CodexWorkerAdapter(
+        cfg,
+        str(codex_bin),
+        sandbox=sandbox,
+        approval_policy=str(approval_policy),
+    )
     client = WorkerClient(cfg.server_url, cfg.token)
     run_forever(cfg, client, adapter)
 

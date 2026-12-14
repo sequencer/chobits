@@ -5,7 +5,22 @@ export type RightPanelMode = 'info' | 'runs' | 'editor' | 'devtools';
 export type SidebarThreadFilter = 'all' | 'subscribed' | 'mentions';
 export type TimelineFilter = 'conversation' | 'all';
 export type ProjectPermission = 'read' | 'talk' | 'admin';
-export type AgentTriggerPolicy = 'auto' | 'mention';
+export type AgentTriggerPolicy = 'mention' | 'free';
+export type SettingsSection = 'general' | 'resources' | 'resources-history';
+export type ResourceSharePolicy =
+  | 'always_ask'
+  | '1d'
+  | '1w'
+  | '1m'
+  | '3m'
+  | '1y'
+  | 'permanent';
+
+export interface AgentThreadRef {
+  id: string;
+  iid: number;
+  title: string;
+}
 
 export interface SiteInfo {
   id: string;
@@ -28,7 +43,62 @@ export interface Identity {
   contextWindow?: number;
   sandboxMode?: string;
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
-  status: 'online' | 'idle' | 'busy';
+  status: 'online' | 'idle' | 'busy' | 'archived';
+  workerAddress?: string;
+  creator?: string;
+  archived?: boolean;
+  archivedAt?: string;
+  originThreadId?: string;
+  originThreadIid?: number;
+  originThreadTitle?: string;
+  workingThreads?: AgentThreadRef[];
+}
+
+export interface WorkerResource {
+  id: string;
+  address: string;
+  name: string;
+  site: string;
+  harness: string;
+  defaultModel?: string;
+  status: 'online' | 'idle';
+  description: string;
+  owners: string[];
+  sharable: boolean;
+}
+
+export interface ApprovalHistoryItem {
+  id: string;
+  holdId: string;
+  threadId?: string;
+  threadIid?: number;
+  threadTitle?: string;
+  resourceAddress: string;
+  requesterAddress: string;
+  approverAddress: string;
+  decision: 'approved' | 'rejected';
+  policyApplied?: string;
+  reason?: string;
+  createdAt: string;
+}
+
+export interface SpawnAgentInput {
+  name?: string;
+  displayName?: string;
+  workerAddress: string;
+  model?: string;
+  reasoningEffort?: string;
+  sandboxMode?: string;
+  originThreadId?: string;
+}
+
+export interface UpdateAgentInput {
+  name?: string;
+  displayName?: string;
+  workerAddress?: string;
+  model?: string;
+  reasoningEffort?: string;
+  sandboxMode?: string;
 }
 
 export interface ProjectMember {
@@ -105,7 +175,7 @@ export interface ThreadRunItem {
   agent: string;
   triggeredBySeq: number;
   status: 'running' | 'completed' | 'failed' | 'cancelled';
-  hop: number;
+  deliveryStage?: 'queued' | 'claimed' | 'dispatched';
   startedAt: string;
   duration: string;
   summary: string;
@@ -121,14 +191,6 @@ export interface ParticipantSubscription {
   address: string;
   subscribed: boolean;
   triggerPolicy?: AgentTriggerPolicy;
-}
-
-export interface HopGuardState {
-  maxAutoHops: number;
-  currentHops: number;
-  paused: boolean;
-  pendingAgent?: string;
-  pendingTriggerSeq?: number;
 }
 
 export interface Thread {
@@ -149,7 +211,6 @@ export interface Thread {
   summary: string;
   summaryUpdatedAt: string | null;
   participants: ParticipantSubscription[];
-  hopGuard: HopGuardState;
   items: ThreadTimelineItem[];
 }
 
@@ -162,7 +223,7 @@ export interface ProjectWikiPage {
   updatedBy: string;
 }
 
-export type MailGateScope = 'cross-harness' | 'cross-site' | 'both' | 'local';
+export type MailGateScope = 'resource-owner' | 'cross-harness' | 'cross-site' | 'both' | 'local';
 export type MailGateStatus = 'pending' | 'released' | 'rejected' | 'invalidated';
 
 export interface MailGateHold {
@@ -190,11 +251,10 @@ export interface MailGateHold {
   createdAt: string;
   decidedBy?: string;
   decidedAt?: string;
+  approvers?: string[];
 }
 
 export interface MailGatePolicy {
-  gateCrossHarness: boolean;
-  gateCrossSite: boolean;
   pausedSenders: Record<string, { paused: boolean; reason: string }>;
   inboundHoldTargets: Record<string, boolean>;
 }
@@ -294,7 +354,13 @@ export interface ResourceShare {
   resourceAddress: string;
   grantorAddress: string;
   granteeAddress: string;
+  policy: ResourceSharePolicy;
+  expiresAt?: string;
+  lastRequestedAt?: string;
+  requestCount?: number;
+  active?: boolean;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface PeerPairingRequest {

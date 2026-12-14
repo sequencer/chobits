@@ -27,6 +27,7 @@ function siteStatusBadgeClass(status: SiteInfo['status']): string {
 function identityStatusBadgeClass(status: Identity['status']): string {
   if (status === 'online') return 'open';
   if (status === 'idle') return 'warn';
+  if (status === 'archived') return 'err';
   return 'blue';
 }
 
@@ -303,6 +304,9 @@ export function DirectoryModal(): JSX.Element | null {
                     style={{ padding: '1px 6px', fontSize: '11px', gap: '4px' }}
                   >
                     <IdentityBadge address={share.granteeAddress} disablePopover />
+                    <span className="mono" style={{ fontSize: '10px', color: 'var(--text-muted)' }}>
+                      {share.policy}
+                    </span>
                     <button
                       type="button"
                       aria-label={t('revokeShareAriaLabel', { addr: formatVisibleAddress(share.granteeAddress) })}
@@ -376,7 +380,9 @@ export function DirectoryModal(): JSX.Element | null {
               <span />
             )}
 
-            {canTalkInThread && activeThread ? (
+            {canTalkInThread &&
+            activeThread &&
+            !(id.kind === 'agent' && (id.archived || id.status === 'archived')) ? (
               <button
                 type="button"
                 className="btn-sm btn-confirm"

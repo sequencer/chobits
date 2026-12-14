@@ -65,6 +65,7 @@ export function Composer({ thread }: ComposerProps) {
     openProjectDashboard,
     openAttachmentInEditor,
     openThread,
+    spawnAndOpenAgentProfile,
   } = useStudio();
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
@@ -107,16 +108,35 @@ export function Composer({ thread }: ComposerProps) {
     return () => document.removeEventListener('mousedown', handleDocClick);
   }, [attachOpen]);
 
+  const activeAgentCount = useMemo(
+    () =>
+      identities.filter(
+        (id) => id.kind === 'agent' && !id.archived && id.status !== 'archived',
+      ).length,
+    [identities],
+  );
+
   const mentionMatches = useMemo(() => {
     if (mentionQuery === null) return [];
     const q = mentionQuery.toLowerCase();
-    return identities.filter(
-      (id) =>
-        id.address.toLowerCase().includes(q) ||
-        id.displayName.toLowerCase().includes(q) ||
-        (id.model ?? '').toLowerCase().includes(q),
+    const participantAddrs = new Set(
+      thread.participants.filter((p) => p.subscribed).map((p) => p.address),
     );
-  }, [identities, mentionQuery]);
+    const filtered = identities.filter(
+      (id) =>
+        !(id.kind === 'agent' && (id.archived || id.status === 'archived')) &&
+        (id.address.toLowerCase().includes(q) ||
+          id.displayName.toLowerCase().includes(q) ||
+          (id.model ?? '').toLowerCase().includes(q)),
+    );
+    const rank = (id: (typeof identities)[number]) => {
+      if (id.kind === 'agent' && id.originThreadId === thread.id) return 0;
+      if (id.kind === 'agent' && participantAddrs.has(id.address)) return 1;
+      if (id.kind === 'agent') return 2;
+      return 3;
+    };
+    return [...filtered].sort((a, b) => rank(a) - rank(b));
+  }, [identities, mentionQuery, thread.id, thread.participants]);
 
   const wakePlan = useMemo(
     () => computeThreadWakePlan(thread, draft),
@@ -447,8 +467,32 @@ export function Composer({ thread }: ComposerProps) {
             )}
 
             <div className="gl-editor-body">
-              {mentionQuery !== null && mentionMatches.length > 0 && (
+              {mentionQuery !== null && (mentionMatches.length > 0 || activeAgentCount === 0) && (
                 <div className="mention-popover">
+                  {activeAgentCount === 0 && (
+                    <div className="gl-mention-empty-spawn">
+                      <div>
+                        <strong>{t('mentionEmptyNoAgentsTitle')}</strong>
+                        <div className="gl-mention-empty-desc">
+                          {t('mentionEmptyNoAgentsDesc')}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-sm btn-confirm"
+                        onClick={(e) => {
+                          const anchor = e.currentTarget;
+                          setMentionQuery(null);
+                          void spawnAndOpenAgentProfile(anchor, {
+                            originThreadId: thread.id,
+                            onSpawned: (created) => handleInsertMention(created.address),
+                          });
+                        }}
+                      >
+                        {t('mentionEmptySpawnBtn')}
+                      </button>
+                    </div>
+                  )}
                   {mentionMatches.map((id) => (
                     <button
                       key={id.address}
@@ -459,6 +503,11 @@ export function Composer({ thread }: ComposerProps) {
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                         <Avatar address={id.address} size="xs" disablePopover />
                         <IdentityBadge address={id.address} alwaysFull disablePopover />
+                        {id.kind === 'agent' && id.originThreadId === thread.id && (
+                          <span className="gl-mention-origin-badge">
+                            {t('mentionOriginThreadBadge')}
+                          </span>
+                        )}
                       </span>
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                         {id.kind === 'agent'

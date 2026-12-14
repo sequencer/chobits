@@ -757,6 +757,7 @@ pub fn run_configure(
             harness: Some("codex".into()),
             harness_bin: codex_bin_opt,
             meka_url: None,
+            permission: None,
             enabled: Some(true),
             env: Default::default(),
         });
@@ -771,6 +772,7 @@ pub fn run_configure(
             harness: Some("meka".into()),
             harness_bin: None,
             meka_url: Some(url),
+            permission: None,
             enabled: Some(true),
             env: Default::default(),
         });

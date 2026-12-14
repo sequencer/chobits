@@ -304,7 +304,7 @@ export function buildDemoCaptureFallback(thread: Thread, viewer: string): Devtoo
       responseBody: {
         type: 'studio.heartbeat',
         threadId: thread.id,
-        hopGuard: thread.hopGuard,
+        status: thread.status,
       },
       isDemo: true,
     },

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
   AgentTriggerPolicy,
+  ApprovalHistoryItem,
   Attachment,
   CenterViewMode,
   DeploymentMode,
@@ -17,9 +18,12 @@ import type {
   ProjectWikiPage,
   ReplyTarget,
   ResourceShare,
+  ResourceSharePolicy,
   RightPanelMode,
+  SettingsSection,
   SidebarThreadFilter,
   SiteInfo,
+  SpawnAgentInput,
   ThemeMode,
   Thread,
   ThreadAccessInfo,
@@ -28,19 +32,23 @@ import type {
   ThreadRunItem,
   ThreadTimelineItem,
   TimelineFilter,
+  UpdateAgentInput,
   VirtualDirIconKey,
   VirtualThreadDirectory,
   WakePlan,
+  WorkerResource,
   WorkspaceFile,
   WorkspaceGitRepo,
 } from '../types/models';
 import {
+  INITIAL_APPROVAL_HISTORY,
   INITIAL_FILES_BY_THREAD,
   INITIAL_GIT_BY_THREAD,
   INITIAL_IDENTITIES,
   INITIAL_MAIL_GATE_POLICY,
   INITIAL_MAIL_HOLDS,
   INITIAL_PROJECTS,
+  INITIAL_RESOURCE_SHARES,
   INITIAL_SITES,
   INITIAL_THREADS,
   INITIAL_USER_PINNED_THREADS,
@@ -48,11 +56,14 @@ import {
   INITIAL_USER_THREAD_DRAFTS,
   INITIAL_USER_VIRTUAL_DIRS,
   INITIAL_WIKI_BY_PROJECT,
+  INITIAL_WORKER_RESOURCES,
 } from './demoData';
 import {
+  ApiError,
   apiAddProjectMember,
+  apiArchiveStudioAgent,
+  apiArchiveUserThread,
   apiAssignThreadDirectory,
-  apiAuthorizeHopGuard,
   apiCancelTurn,
   apiCompactThreadAgent,
   apiCreatePost,
@@ -87,14 +98,17 @@ import {
   apiRequestPeerPairing,
   apiResumeGateSender,
   apiSetInboundGatePolicy,
+  apiSetResourceSharePolicy,
   apiSetThreadSummaryAgent,
+  apiSpawnStudioAgent,
   apiSteerTurn,
+  apiUnarchiveUserThread,
   apiUnpinThread,
   apiUnpinUserThread,
-  apiUpdateGatePolicy,
   apiUpdatePreferences,
   apiUpdateProject,
   apiUpdateProjectMember,
+  apiUpdateStudioAgent,
   apiUpdateThread,
   apiUpdateThreadDraft,
   apiUpdateThreadSummary,
@@ -112,6 +126,7 @@ import {
   formatMentionHandle,
   prettifyComposerText,
   prettifyPlainTextMentions,
+  replaceAgentMentionHandles,
 } from '../lib/identityPrettifier';
 import {
   buildStudioUrl,
@@ -124,6 +139,45 @@ import { computeWakePlan, extractMentions, parseIdentityAddress } from './wakePl
 
 function nowTime(): string {
   return new Date().toISOString();
+}
+
+function sameIdentity(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const pa = parseIdentityAddress(a);
+  const pb = parseIdentityAddress(b);
+  if (pa.canonical === pb.canonical) return true;
+  if (pa.uuid && pb.uuid) return pa.canonical === pb.canonical;
+  return (
+    pa.shortAtSite.toLowerCase() === pb.shortAtSite.toLowerCase() &&
+    pa.shortAtSite.includes('@')
+  );
+}
+
+function computeExpiryIso(policy: ResourceSharePolicy): string | undefined {
+  const days =
+    policy === '1d'
+      ? 1
+      : policy === '1w'
+        ? 7
+        : policy === '1m'
+          ? 30
+          : policy === '3m'
+            ? 90
+            : policy === '1y'
+              ? 365
+              : 0;
+  if (days <= 0) return undefined;
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+function isShareCurrentlyActive(share: ResourceShare): boolean {
+  if (share.policy === 'always_ask') return false;
+  if (share.policy === 'permanent') return true;
+  if (share.expiresAt) {
+    const ms = Date.parse(share.expiresAt);
+    if (!Number.isNaN(ms)) return ms > Date.now();
+  }
+  return Boolean(share.active);
 }
 
 function shortHex(len = 6): string {
@@ -520,7 +574,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const backendConnectedRef = useRef<boolean>(false);
   const [deploymentMode, setDeploymentMode] = useState<DeploymentMode>('local');
   const [isSiteAdmin, setIsSiteAdmin] = useState<boolean>(false);
-  const [resourceShares, setResourceShares] = useState<ResourceShare[]>([]);
+  const [resourceShares, setResourceShares] = useState<ResourceShare[]>(INITIAL_RESOURCE_SHARES);
+  const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>(
+    INITIAL_APPROVAL_HISTORY,
+  );
+  const [workerResources, setWorkerResources] = useState<WorkerResource[]>(
+    INITIAL_WORKER_RESOURCES,
+  );
   const [peerRequests, setPeerRequests] = useState<PeerPairingRequest[]>([]);
 
   const [theme, setThemeState] = useState<ThemeMode>('light');
@@ -531,6 +591,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [threads, setThreads] = useState<Thread[]>(INITIAL_THREADS);
 
   const [centerView, setCenterView] = useState<CenterViewMode>(initialRoute.centerView);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(
+    () => initialRoute.settingsSection ?? 'general',
+  );
   const [activeProjectId, setActiveProjectId] = useState<string | null>(initialRoute.projectId);
   const [activeThreadId, setActiveThreadId] = useState<string>(resolvedInitialThreadId);
   const [scrollTargetSeq, setScrollTargetSeq] = useState<{ seq: number; nonce: number } | null>(
@@ -623,6 +686,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [userPinnedByViewer, setUserPinnedByViewer] = useState<Record<string, string[]>>(
     INITIAL_USER_PINNED_THREADS,
   );
+  const [userArchivedByViewer, setUserArchivedByViewer] = useState<Record<string, string[]>>({});
+  const [archivedThreadsOpen, setArchivedThreadsOpenState] = useState<boolean>(false);
   const [userVirtualDirsByViewer, setUserVirtualDirsByViewer] = useState<
     Record<string, VirtualThreadDirectory[]>
   >(INITIAL_USER_VIRTUAL_DIRS);
@@ -659,11 +724,19 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [directoryOpen, setDirectoryOpenState] = useState<boolean>(false);
   const [newThreadModalOpen, setNewThreadModalOpen] = useState<boolean>(false);
   const [newThreadDefaultProjectId, setNewThreadDefaultProjectId] = useState<string | null>(null);
+  const [spawnAgentModalOpen, setSpawnAgentModalOpen] = useState<boolean>(false);
+  const [spawnAgentOriginThreadId, setSpawnAgentOriginThreadId] = useState<string | null>(null);
+  const [lastAgentRename, setLastAgentRename] = useState<{
+    fromAddress: string;
+    toAddress: string;
+    seq: number;
+  } | null>(null);
   const [newProjectModalOpen, setNewProjectModalOpenState] = useState<boolean>(false);
 
   const scrollNonceRef = useRef(initialRoute.postSeq !== undefined ? 1 : 0);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const loadedWorkspacesRef = useRef<Set<string>>(new Set());
+  const pendingArchiveOpsRef = useRef(0);
   const optimisticSwapRef = useRef(false);
   const skipNextHistoryWriteRef = useRef(false);
   const hasSyncedInitialUrlRef = useRef(false);
@@ -693,23 +766,34 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     if (Array.isArray(data.identities)) {
       setIdentities(data.identities);
     }
+    if (Array.isArray(data.workerResources)) {
+      setWorkerResources(data.workerResources);
+    }
     if (Array.isArray(data.projects)) {
       setProjects(data.projects);
     }
     if (Array.isArray(data.threads)) {
-      setThreads(data.threads);
+      const normalizedThreads = data.threads.map((t) => ({
+        ...t,
+        participants: t.participants.map((p) => ({
+          ...p,
+          triggerPolicy:
+            (p.triggerPolicy as string | undefined) === 'auto' ? 'free' : p.triggerPolicy,
+        })),
+      }));
+      setThreads(normalizedThreads);
       const nextProjects = Array.isArray(data.projects) ? data.projects : [];
       const nextViewer = data.viewer || 'alice@laptop';
       setActiveThreadId((prevId) => {
-        const matched = resolveThreadFromRef(data.threads, prevId);
+        const matched = resolveThreadFromRef(normalizedThreads, prevId);
         if (matched) {
           return matched.id;
         }
-        const firstReadable = data.threads.find((t) => {
+        const firstReadable = normalizedThreads.find((t) => {
           const p = t.projectId ? nextProjects.find((pr) => pr.id === t.projectId) ?? null : null;
           return getThreadAccessHelper(t, p, nextViewer).canRead;
         });
-        return firstReadable ? firstReadable.id : data.threads[0]?.id ?? '';
+        return firstReadable ? firstReadable.id : normalizedThreads[0]?.id ?? '';
       });
     }
     if (data.wikiByProject) {
@@ -723,6 +807,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     }
     if (data.resourceShares) {
       setResourceShares(data.resourceShares);
+    }
+    if (Array.isArray(data.approvalHistory)) {
+      setApprovalHistory(data.approvalHistory);
     }
     if (data.peerRequests) {
       setPeerRequests(data.peerRequests);
@@ -740,6 +827,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setUserPinnedByViewer(data.userPinnedByViewer);
     } else if (data.userPinnedThreads && data.viewer) {
       setUserPinnedByViewer((prev) => ({ ...prev, [data.viewer]: data.userPinnedThreads! }));
+    }
+    if (pendingArchiveOpsRef.current === 0) {
+      if (data.userArchivedByViewer) {
+        setUserArchivedByViewer(data.userArchivedByViewer);
+      } else if (data.userArchivedThreads && data.viewer) {
+        setUserArchivedByViewer((prev) => ({ ...prev, [data.viewer]: data.userArchivedThreads! }));
+      }
     }
     if (data.userVirtualDirsByViewer) {
       setUserVirtualDirsByViewer(data.userVirtualDirsByViewer);
@@ -905,7 +999,29 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               hold?: MailGateHold;
               peerRequest?: PeerPairingRequest;
               resourceShare?: ResourceShare;
+              agent?: Identity;
+              workerResources?: WorkerResource[];
+              approvalRecord?: ApprovalHistoryItem;
             };
+            if (p.agent?.address) {
+              const updatedAgent = p.agent;
+              setIdentities((prev) =>
+                prev.some((id) => id.address === updatedAgent.address)
+                  ? prev.map((id) => (id.address === updatedAgent.address ? updatedAgent : id))
+                  : [...prev, updatedAgent],
+              );
+            }
+            if (Array.isArray(p.workerResources)) {
+              setWorkerResources(p.workerResources);
+            }
+            if (p.approvalRecord?.id) {
+              const rec = p.approvalRecord;
+              setApprovalHistory((prev) =>
+                prev.some((a) => a.id === rec.id)
+                  ? prev.map((a) => (a.id === rec.id ? rec : a))
+                  : [rec, ...prev],
+              );
+            }
             if (p.thread?.id) {
               const updatedThread = p.thread;
               setThreads((prev) =>
@@ -1050,6 +1166,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
 
       setCenterView(route.centerView);
+      setSettingsSection(route.settingsSection ?? 'general');
       setActiveProjectId(null);
       setWikiDraftMode('view');
     };
@@ -1070,6 +1187,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
     let nextUrl = buildStudioUrl({
       centerView,
+      settingsSection,
       threadId: activeThreadId,
       projectId: activeProjectId,
       wikiSlug: projectWikiSlug,
@@ -1129,6 +1247,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   }, [
     bootstrapSettled,
     centerView,
+    settingsSection,
     activeThreadId,
     activeProjectId,
     activeWikiSlugByProject,
@@ -1215,6 +1334,19 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [userPinnedByViewer, viewer],
   );
 
+  const isThreadUserArchived = useCallback(
+    (threadId: string, viewerAddr?: string): boolean =>
+      (userArchivedByViewer[viewerAddr ?? viewer] ?? []).includes(threadId),
+    [userArchivedByViewer, viewer],
+  );
+
+  const setArchivedThreadsOpen = useCallback((open: boolean) => {
+    setArchivedThreadsOpenState(open);
+    if (open) {
+      setIdentityPopoverState(null);
+    }
+  }, []);
+
   const getPendingMailHoldsForThread = useCallback(
     (threadId: string): MailGateHold[] =>
       mailHolds.filter((h) => h.threadId === threadId && h.status === 'pending'),
@@ -1294,6 +1426,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           }
         }
       }
+      results.sort(
+        (a, b) => Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed'),
+      );
       return results;
     },
     [getProject, threads, viewer],
@@ -1313,6 +1448,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           results.push({ thread, unreadCount });
         }
       }
+      results.sort(
+        (a, b) => Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed'),
+      );
       return results;
     },
     [getProject, getUnreadCountForThread, threads, viewer],
@@ -1338,10 +1476,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
 
   const scheduleSimulatedRun = useCallback(
-    (threadId: string, agentAddr: string, triggerSeq: number, hop: number) => {
+    (threadId: string, agentAddr: string, triggerSeq: number) => {
+      const agentInfo = identities.find((i) => i.address === agentAddr);
+      if (agentInfo?.archived || agentInfo?.status === 'archived') {
+        return;
+      }
       const runId = `r-${shortHex(5)}`;
       const runItemId = `run-item-${shortHex(6)}`;
-      const agentInfo = identities.find((i) => i.address === agentAddr);
       const harnessLabel = agentInfo?.harness
         ? `${agentInfo.harness} (${agentInfo.model ?? agentAddr})`
         : agentAddr;
@@ -1353,7 +1494,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         agent: agentAddr,
         triggeredBySeq: triggerSeq,
         status: 'running',
-        hop,
+        deliveryStage: 'queued',
         startedAt: nowTime(),
         duration: '已运行 0s',
         summary: `正在为 #${triggerSeq} 运行 ${harnessLabel}`,
@@ -1394,7 +1535,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }),
       );
 
-      // Mid-run progress update
+      // Worker received (claimed) update
       scheduleTimeout(() => {
         setThreads((prev) =>
           prev.map((t) => {
@@ -1407,6 +1548,28 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               touched = true;
               return {
                 ...item,
+                deliveryStage: 'claimed' as const,
+              };
+            });
+            return touched ? { ...t, items: nextItems } : t;
+          }),
+        );
+      }, 300);
+
+      // Mid-run delivered-to-agent (dispatched) update
+      scheduleTimeout(() => {
+        setThreads((prev) =>
+          prev.map((t) => {
+            if (t.id !== threadId) return t;
+            let touched = false;
+            const nextItems = t.items.map((item) => {
+              if (item.type !== 'run' || item.runId !== runId || item.status !== 'running') {
+                return item;
+              }
+              touched = true;
+              return {
+                ...item,
+                deliveryStage: 'dispatched' as const,
                 duration: '已运行 5s',
                 streamPreview: `正在执行 ${harnessLabel} 校验检查并生成回复...`,
                 events: [
@@ -1449,26 +1612,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         const senderSite = senderInfo?.site ?? 'laptop';
 
         const crossPeer = snapshot.participants
-          .filter((p) => p.subscribed && p.triggerPolicy === 'auto' && p.address !== agentAddr)
+          .filter((p) => p.subscribed && p.triggerPolicy === 'free' && p.address !== agentAddr)
           .map((p) => identities.find((id) => id.address === p.address))
           .find((recipInfo) => {
             if (!recipInfo || recipInfo.kind !== 'agent') return false;
-            const recipHarness = recipInfo.harness ?? 'misaka';
-            const recipSite = recipInfo.site;
-            const crossHarness = senderHarness !== recipHarness;
-            const crossSite = senderSite !== recipSite;
+            if (recipInfo.archived || recipInfo.status === 'archived') return false;
             const isPaused = Boolean(policy.pausedSenders[agentAddr]?.paused);
             const isInbound = Boolean(policy.inboundHoldTargets[recipInfo.address]);
-            return (
-              isPaused ||
-              isInbound ||
-              (policy.gateCrossHarness && crossHarness) ||
-              (policy.gateCrossSite && crossSite)
-            );
+            return isPaused || isInbound;
           });
 
         let pendingFollowupHold: MailGateHold | null = null;
-        if (crossPeer && !snapshot.hopGuard.paused) {
+        if (crossPeer) {
           const recipHarness = crossPeer.harness ?? 'misaka';
           const recipSite = crossPeer.site;
           const crossHarness = senderHarness !== recipHarness;
@@ -1483,8 +1638,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                   ? 'cross-site'
                   : 'local';
           const reasonParts: string[] = [];
-          if (crossHarness) reasonParts.push(`跨 Harness (${senderHarness} → ${recipHarness})`);
-          if (crossSite) reasonParts.push(`跨站点 (${senderSite} → ${recipSite})`);
           if (policy.pausedSenders[agentAddr]?.paused) reasonParts.push('发送方已暂停');
           if (isInbound) reasonParts.push('接收方开启入站门禁');
 
@@ -1508,9 +1661,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             contentHash: `sha256:${shortHex(12)}`,
             recipientsHash: `sha256:${shortHex(8)}`,
             attachmentsHash: `sha256:${shortHex(8)}`,
-            reason: `${reasonParts.join(' · ')}，等待人工审批放行`,
+            reason: `${reasonParts.join(' · ')}，等待资源所有者审批放行`,
             status: 'pending',
             createdAt: nowTime(),
+            approvers: crossPeer.creator ? [crossPeer.creator] : undefined,
           };
         }
 
@@ -1651,10 +1805,336 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     setWikiDraftMode('view');
   }, []);
 
-  const openUserSettings = useCallback(() => {
+  const openUserSettings = useCallback((section: SettingsSection = 'general') => {
     userNavigatedRef.current = true;
+    setSettingsSection(section);
     setCenterView('settings');
     setActiveProjectId(null);
+  }, []);
+
+  const closeSpawnAgentModal = useCallback(() => {
+    setSpawnAgentModalOpen(false);
+    setSpawnAgentOriginThreadId(null);
+  }, []);
+
+  const spawnAgent = useCallback(
+    async (input: SpawnAgentInput): Promise<{ identity?: Identity; error?: string }> => {
+      const worker = workerResources.find((w) => w.address === input.workerAddress);
+      if (!worker) {
+        return { error: '请选择一个可用的 Worker 资源' };
+      }
+
+      const rawName = input.name?.trim() ?? '';
+      if (rawName) {
+        if (!/^[A-Za-z0-9._-]+$/.test(rawName)) {
+          return { error: '名称只能包含字母、数字、点、下划线或连字符' };
+        }
+        const duplicate = identities.some(
+          (id) =>
+            id.site === worker.site &&
+            parseIdentityAddress(id.address).name.toLowerCase() === rawName.toLowerCase(),
+        );
+        if (duplicate) {
+          return { error: `站点 ${worker.site} 上已存在同名身份 "${rawName}"（含已归档智能体）` };
+        }
+      }
+
+      if (backendConnectedRef.current) {
+        try {
+          const created = await apiSpawnStudioAgent(input);
+          setIdentities((prev) =>
+            prev.some((i) => i.address === created.address)
+              ? prev.map((i) => (i.address === created.address ? created : i))
+              : [...prev, created],
+          );
+          void refreshBootstrapFromBackend();
+          return { identity: created };
+        } catch (err) {
+          const message =
+            err instanceof ApiError
+              ? err.message
+              : err instanceof Error
+                ? err.message
+                : '创建智能体失败';
+          return { error: message };
+        }
+      }
+
+      let shortName = rawName;
+      if (!shortName) {
+        let candidate = `${worker.harness || 'agent'}-${shortHex(4)}`;
+        while (
+          identities.some(
+            (id) =>
+              id.site === worker.site &&
+              parseIdentityAddress(id.address).name.toLowerCase() === candidate.toLowerCase(),
+          )
+        ) {
+          candidate = `${worker.harness || 'agent'}-${shortHex(4)}`;
+        }
+        shortName = candidate;
+      }
+
+      const originThread = input.originThreadId
+        ? threads.find((t) => t.id === input.originThreadId)
+        : undefined;
+      const effRaw = input.reasoningEffort?.trim();
+      const reasoningEffort =
+        effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
+          ? effRaw
+          : undefined;
+      const sandboxMode = input.sandboxMode?.trim() || undefined;
+      const newAgent: Identity = {
+        address: `${shortName}~${shortHex(8)}@${worker.site}`,
+        name: shortName,
+        site: worker.site,
+        kind: 'agent',
+        displayName: input.displayName?.trim() || `${shortName} (${worker.harness})`,
+        role: `${worker.harness} agent`,
+        harness: worker.harness,
+        model: input.model?.trim() || worker.defaultModel,
+        sandboxMode,
+        reasoningEffort,
+        status: 'online',
+        workerAddress: worker.address,
+        creator: viewer,
+        archived: false,
+        originThreadId: originThread?.id,
+        originThreadIid: originThread?.iid,
+        originThreadTitle: originThread?.title,
+        workingThreads: originThread
+          ? [{ id: originThread.id, iid: originThread.iid, title: originThread.title }]
+          : [],
+      };
+      setIdentities((prev) => [...prev, newAgent]);
+      if (originThread) {
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === originThread.id && !t.participants.some((p) => p.address === newAgent.address)
+              ? {
+                  ...t,
+                  participants: [
+                    ...t.participants,
+                    { address: newAgent.address, subscribed: true, triggerPolicy: 'mention' },
+                  ],
+                }
+              : t,
+          ),
+        );
+      }
+      return { identity: newAgent };
+    },
+    [identities, refreshBootstrapFromBackend, threads, viewer, workerResources],
+  );
+
+  const spawnAndOpenAgentProfile = useCallback(
+    async (
+      anchorEl?: HTMLElement | null,
+      options?: {
+        originThreadId?: string | null;
+        onSpawned?: (identity: Identity) => void;
+      },
+    ): Promise<{ identity?: Identity; error?: string }> => {
+      const rawRect = anchorEl?.getBoundingClientRect();
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+      const anchorRect =
+        rawRect && (rawRect.width > 0 || rawRect.height > 0)
+          ? {
+              left: rawRect.left,
+              right: rawRect.right,
+              top: rawRect.top,
+              bottom: rawRect.bottom,
+              width: rawRect.width,
+              height: rawRect.height,
+            }
+          : {
+              left: Math.round(vw / 2 - 120),
+              right: Math.round(vw / 2 + 120),
+              top: Math.round(vh / 2 - 160),
+              bottom: Math.round(vh / 2 - 120),
+              width: 240,
+              height: 40,
+            };
+
+      const firstWorker = workerResources[0];
+      if (!firstWorker) {
+        return { error: '请选择一个可用的 Worker 资源' };
+      }
+
+      const res = await spawnAgent({
+        workerAddress: firstWorker.address,
+        originThreadId: options?.originThreadId ?? undefined,
+      });
+      if (res.identity) {
+        options?.onSpawned?.(res.identity);
+        setIdentityPopoverState({ address: res.identity.address, anchorRect });
+      }
+      return res;
+    },
+    [spawnAgent, workerResources],
+  );
+
+  const openSpawnAgentModal = useCallback(
+    (originThreadId?: string | null) => {
+      void spawnAndOpenAgentProfile(null, { originThreadId: originThreadId ?? null });
+    },
+    [spawnAndOpenAgentProfile],
+  );
+
+  const updateAgent = useCallback(
+    async (
+      address: string,
+      input: UpdateAgentInput,
+    ): Promise<{ identity?: Identity; error?: string }> => {
+      const target = identities.find((id) => id.address === address);
+      if (!target) {
+        return { error: `未找到智能体 ${address}` };
+      }
+      const nextWorker =
+        input.workerAddress && input.workerAddress.trim()
+          ? workerResources.find((w) => w.address === input.workerAddress!.trim())
+          : workerResources.find((w) => w.address === target.workerAddress);
+      if (input.workerAddress && input.workerAddress.trim() && !nextWorker) {
+        return { error: '请选择一个可用的 Worker 资源' };
+      }
+
+      const parsedOld = parseIdentityAddress(target.address);
+      const rawName = input.name?.trim();
+      if (rawName) {
+        if (!/^[A-Za-z0-9._-]+$/.test(rawName)) {
+          return { error: '名称只能包含字母、数字、点、下划线或连字符' };
+        }
+        const duplicate = identities.some(
+          (id) =>
+            id.address !== target.address &&
+            id.site === target.site &&
+            parseIdentityAddress(id.address).name.toLowerCase() === rawName.toLowerCase(),
+        );
+        if (duplicate) {
+          return { error: `站点 ${target.site} 上已存在同名身份 "${rawName}"（含已归档智能体）` };
+        }
+      }
+
+      const applyIdentityUpdate = (updated: Identity) => {
+        setIdentities((prev) =>
+          prev.map((id) => (id.address === address || id.address === updated.address ? updated : id)),
+        );
+        if (updated.address !== address) {
+          setThreads((prev) =>
+            prev.map((t) => ({
+              ...t,
+              summaryAgent: t.summaryAgent === address ? updated.address : t.summaryAgent,
+              participants: t.participants.map((p) =>
+                p.address === address ? { ...p, address: updated.address } : p,
+              ),
+              items: t.items.map((item) => {
+                if (item.type === 'run' && item.agent === address) {
+                  return { ...item, agent: updated.address };
+                }
+                if (item.type === 'post' && item.author === address) {
+                  return { ...item, author: updated.address };
+                }
+                return item;
+              }),
+            })),
+          );
+          setComposerDraftByThread((prev) => {
+            const next: Record<string, string> = {};
+            for (const [tid, draftText] of Object.entries(prev)) {
+              next[tid] = replaceAgentMentionHandles(draftText, address, updated.address);
+            }
+            return next;
+          });
+          setIdentityPopoverState((prev) =>
+            prev && prev.address === address ? { ...prev, address: updated.address } : prev,
+          );
+          setLastAgentRename((prev) => ({
+            fromAddress: address,
+            toAddress: updated.address,
+            seq: (prev?.seq ?? 0) + 1,
+          }));
+        }
+      };
+
+      if (backendConnectedRef.current) {
+        try {
+          const updated = await apiUpdateStudioAgent(address, input);
+          applyIdentityUpdate(updated);
+          void refreshBootstrapFromBackend();
+          return { identity: updated };
+        } catch (err) {
+          const message =
+            err instanceof ApiError
+              ? err.message
+              : err instanceof Error
+                ? err.message
+                : '更新智能体失败';
+          return { error: message };
+        }
+      }
+
+      const nextShort = rawName || parsedOld.name;
+      const nextUuid = parsedOld.uuid || shortHex(8);
+      const nextAddr =
+        nextShort === parsedOld.name
+          ? target.address
+          : `${nextShort}~${nextUuid}@${target.site}`;
+      const nextHarness = nextWorker?.harness ?? target.harness ?? 'agent';
+      const nextModel =
+        input.model !== undefined
+          ? input.model.trim() || nextWorker?.defaultModel
+          : target.model;
+      const effRaw = input.reasoningEffort !== undefined ? input.reasoningEffort.trim() : target.reasoningEffort;
+      const nextEffort =
+        effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
+          ? effRaw
+          : undefined;
+      const nextSandboxMode =
+        input.sandboxMode !== undefined
+          ? input.sandboxMode.trim() || undefined
+          : target.sandboxMode;
+      const nextDisplayName =
+        input.displayName?.trim() ||
+        (!target.displayName || target.displayName === parsedOld.name ? nextShort : target.displayName);
+
+      const updatedLocal: Identity = {
+        ...target,
+        address: nextAddr,
+        name: nextShort,
+        displayName: nextDisplayName,
+        harness: nextHarness,
+        model: nextModel,
+        sandboxMode: nextSandboxMode,
+        reasoningEffort: nextEffort,
+        workerAddress: nextWorker?.address ?? target.workerAddress,
+        role: `${nextHarness} agent${nextModel ? ` · ${nextModel}` : ''}`,
+      };
+      applyIdentityUpdate(updatedLocal);
+      return { identity: updatedLocal };
+    },
+    [identities, refreshBootstrapFromBackend, workerResources],
+  );
+
+  const archiveAgent = useCallback((address: string) => {
+    const archivedAt = nowTime();
+    setIdentities((prev) =>
+      prev.map((id) =>
+        id.address === address
+          ? { ...id, status: 'archived', archived: true, archivedAt }
+          : id,
+      ),
+    );
+    if (backendConnectedRef.current) {
+      void apiArchiveStudioAgent(address)
+        .then((updated) => {
+          if (!updated?.address) return;
+          setIdentities((prev) =>
+            prev.map((id) => (id.address === updated.address ? updated : id)),
+          );
+        })
+        .catch(() => {});
+    }
   }, []);
 
   const openProjectDashboard = useCallback(
@@ -2384,6 +2864,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       prompt: string;
       projectId: string | null;
       summaryAgent: string | null;
+      spawnAgent?: SpawnAgentInput;
     }): string | null => {
       const targetProject = getProject(input.projectId);
       if (input.projectId !== null) {
@@ -2408,6 +2889,53 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const viewerIdentity = identities.find((i) => i.address === viewer);
       const hostSite = viewerIdentity?.site ?? 'laptop';
 
+      let effectiveIdentities = identities;
+      let offlineSpawned: Identity | null = null;
+      if (!backendConnectedRef.current && input.spawnAgent) {
+        const worker = workerResources.find((w) => w.address === input.spawnAgent!.workerAddress);
+        if (worker) {
+          let shortName =
+            input.spawnAgent.name?.trim() || `${worker.harness || 'agent'}-${shortHex(4)}`;
+          while (
+            effectiveIdentities.some(
+              (existing) =>
+                existing.site === worker.site &&
+                parseIdentityAddress(existing.address).name.toLowerCase() ===
+                  shortName.toLowerCase(),
+            )
+          ) {
+            shortName = `${worker.harness || 'agent'}-${shortHex(4)}`;
+          }
+          const effRaw = input.spawnAgent.reasoningEffort?.trim();
+          const reasoningEffort =
+            effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
+              ? effRaw
+              : undefined;
+          offlineSpawned = {
+            address: `${shortName}~${shortHex(8)}@${worker.site}`,
+            name: shortName,
+            site: worker.site,
+            kind: 'agent',
+            displayName:
+              input.spawnAgent.displayName?.trim() || `${shortName} (${worker.harness})`,
+            role: `${worker.harness} agent`,
+            harness: worker.harness,
+            model: input.spawnAgent.model?.trim() || worker.defaultModel,
+            reasoningEffort,
+            status: 'online',
+            workerAddress: worker.address,
+            creator: viewer,
+            archived: false,
+            originThreadId: id,
+            originThreadIid: nextIid,
+            originThreadTitle: title,
+            workingThreads: [{ id, iid: nextIid, title }],
+          };
+          effectiveIdentities = [...effectiveIdentities, offlineSpawned];
+          setIdentities(effectiveIdentities);
+        }
+      }
+
       const baseThread: Thread = {
         id,
         iid: nextIid,
@@ -2422,17 +2950,23 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         summaryAgent: input.summaryAgent,
         summary: '',
         summaryUpdatedAt: null,
-        participants: [{ address: viewer, subscribed: true }],
-        hopGuard: {
-          maxAutoHops: 4,
-          currentHops: 0,
-          paused: false,
-        },
+        participants: [
+          { address: viewer, subscribed: true },
+          ...(offlineSpawned
+            ? [
+                {
+                  address: offlineSpawned.address,
+                  subscribed: true,
+                  triggerPolicy: 'mention' as const,
+                },
+              ]
+            : []),
+        ],
         items: [],
       };
 
-      const plan = computeWakePlan(baseThread, body, viewer, identities);
-      const mentions = extractMentions(body, identities);
+      const plan = computeWakePlan(baseThread, body, viewer, effectiveIdentities);
+      const mentions = extractMentions(body, effectiveIdentities);
 
       const participants = [...baseThread.participants];
       const notifiedHumans: string[] = [];
@@ -2451,7 +2985,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         if (a.skipped) continue;
         activeAgents.push(a.address);
         if (!participants.some((p) => p.address === a.address)) {
-          participants.push({ address: a.address, subscribed: true, triggerPolicy: 'auto' });
+          participants.push({ address: a.address, subscribed: true, triggerPolicy: 'mention' });
         }
       }
 
@@ -2473,10 +3007,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const newThread: Thread = {
         ...baseThread,
         participants,
-        hopGuard: {
-          ...baseThread.hopGuard,
-          currentHops: activeAgents.length > 0 ? 1 : 0,
-        },
         items: [post1],
       };
 
@@ -2527,6 +3057,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           prompt: body,
           projectId: input.projectId,
           summaryAgent: input.summaryAgent,
+          spawnAgent: input.spawnAgent,
         })
           .then((res) => {
             if (!res?.thread) return;
@@ -2555,17 +3086,28 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                 return next;
               });
             }
+            if (input.spawnAgent) {
+              void refreshBootstrapFromBackend();
+            }
           })
           .catch(() => {});
       } else {
         for (const agentAddr of activeAgents) {
-          scheduleSimulatedRun(id, agentAddr, 1, 0);
+          scheduleSimulatedRun(id, agentAddr, 1);
         }
       }
 
       return id;
     },
-    [getProject, identities, scheduleSimulatedRun, threads, viewer],
+    [
+      getProject,
+      identities,
+      refreshBootstrapFromBackend,
+      scheduleSimulatedRun,
+      threads,
+      viewer,
+      workerResources,
+    ],
   );
 
   const toggleThreadPinned = useCallback(
@@ -2620,6 +3162,66 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
     },
     [getThreadAccess, threads, userPinnedByViewer, viewer],
+  );
+
+  const toggleUserThreadArchived = useCallback(
+    (threadId: string) => {
+      const thread = threads.find((t) => t.id === threadId);
+      if (!thread || !getThreadAccess(thread).canRead) return;
+      const prevList = userArchivedByViewer[viewer] ?? [];
+      const wasArchived = prevList.includes(threadId);
+      const nextList = wasArchived
+        ? prevList.filter((id) => id !== threadId)
+        : [threadId, ...prevList];
+
+      setUserArchivedByViewer((prev) => ({
+        ...prev,
+        [viewer]: nextList,
+      }));
+
+      if (!wasArchived && centerView === 'thread' && activeThreadId === threadId) {
+        const archivedSet = new Set(nextList);
+        const nextVisible = threads.find(
+          (t) =>
+            t.id !== threadId &&
+            !archivedSet.has(t.id) &&
+            getThreadAccess(t).canRead,
+        );
+        if (nextVisible) {
+          userNavigatedRef.current = true;
+          setActiveThreadId(nextVisible.id);
+          setCenterView('thread');
+        } else {
+          userNavigatedRef.current = true;
+          setCenterView('dashboard');
+          setActiveProjectId(null);
+        }
+      }
+
+      if (backendConnectedRef.current) {
+        pendingArchiveOpsRef.current += 1;
+        const req = wasArchived
+          ? apiUnarchiveUserThread(threadId)
+          : apiArchiveUserThread(threadId);
+        void req
+          .catch(() => {})
+          .finally(() => {
+            pendingArchiveOpsRef.current = Math.max(0, pendingArchiveOpsRef.current - 1);
+            if (pendingArchiveOpsRef.current === 0) {
+              void refreshBootstrapFromBackend();
+            }
+          });
+      }
+    },
+    [
+      activeThreadId,
+      centerView,
+      getThreadAccess,
+      refreshBootstrapFromBackend,
+      threads,
+      userArchivedByViewer,
+      viewer,
+    ],
   );
 
   const createVirtualDirectory = useCallback(
@@ -3014,51 +3616,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [getThreadAccess, threads, viewer],
   );
 
-  const authorizeAdditionalHops = useCallback(
-    (threadId: string, extraHops = 4) => {
-      const thread = threads.find((t) => t.id === threadId);
-      if (!thread || !getThreadAccess(thread).canTalk) return;
-
-      const pendingAgent = thread.hopGuard.pendingAgent;
-      const pendingTriggerSeq = thread.hopGuard.pendingTriggerSeq ?? getMaxSeq(thread.items);
-
-      setThreads((prev) =>
-        prev.map((t) => {
-          if (t.id !== threadId) return t;
-          const nextMax = t.hopGuard.maxAutoHops + extraHops;
-          const ev = makeEventItem(
-            viewer,
-            `授权额外 +${extraHops} 跳（上限 ${nextMax}）${pendingAgent ? ` 并恢复唤醒 ${formatMentionHandle(pendingAgent)}` : ''}`,
-          );
-          return {
-            ...t,
-            hopGuard: {
-              ...t.hopGuard,
-              maxAutoHops: nextMax,
-              paused: false,
-              pendingAgent: undefined,
-              pendingTriggerSeq: undefined,
-            },
-            items: [...t.items, ev],
-          };
-        }),
-      );
-
-      if (backendConnectedRef.current) {
-        void apiAuthorizeHopGuard(threadId, extraHops)
-          .then((srv) => {
-            if (srv?.id) {
-              setThreads((prev) => prev.map((t) => (t.id === threadId ? srv : t)));
-            }
-          })
-          .catch(() => {});
-      } else if (pendingAgent && pendingTriggerSeq > 0) {
-        scheduleSimulatedRun(threadId, pendingAgent, pendingTriggerSeq, thread.hopGuard.currentHops);
-      }
-    },
-    [getThreadAccess, scheduleSimulatedRun, threads, viewer],
-  );
-
   // Timeline, composer & runs
   const setComposerDraft = useCallback((threadId: string, draft: string) => {
     setComposerDraftByThread((prev) => ({ ...prev, [threadId]: prettifyComposerText(draft) }));
@@ -3182,9 +3739,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         if (a.reason === 'mention') {
           const idx = nextParticipants.findIndex((p) => p.address === a.address);
           if (idx === -1) {
-            nextParticipants.push({ address: a.address, subscribed: true, triggerPolicy: 'auto' });
+            nextParticipants.push({
+              address: a.address,
+              subscribed: true,
+              triggerPolicy: 'mention',
+            });
             extraEvents.push(
-              makeEventItem(viewer, `自动订阅了 ${formatMentionHandle(a.address)}（策略：auto）`),
+              makeEventItem(viewer, `自动订阅了 ${formatMentionHandle(a.address)}（策略：mention）`),
             );
           } else {
             const existing = nextParticipants[idx];
@@ -3192,7 +3753,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               nextParticipants[idx] = {
                 ...existing,
                 subscribed: true,
-                triggerPolicy: existing.triggerPolicy ?? 'auto',
+                triggerPolicy: existing.triggerPolicy ?? 'mention',
               };
             }
           }
@@ -3223,34 +3784,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         unhandledMentionFor,
       };
 
-      const shouldPauseForHopGuard =
-        activeAgents.length > 0 &&
-        (thread.hopGuard.paused || thread.hopGuard.currentHops >= thread.hopGuard.maxAutoHops);
-
-      let nextHopGuard = thread.hopGuard;
-      if (shouldPauseForHopGuard) {
-        const firstAgent = activeAgents[0];
-        nextHopGuard = {
-          ...thread.hopGuard,
-          paused: true,
-          pendingAgent: firstAgent?.address,
-          pendingTriggerSeq: nextSeq,
-        };
-        extraEvents.push(
-          makeEventItem(
-            'hop-guard',
-            `已暂停唤醒${firstAgent ? ` ${formatMentionHandle(firstAgent.address)}` : ''}`,
-            `已达到 ${thread.hopGuard.currentHops}/${thread.hopGuard.maxAutoHops} 跳上限`,
-          ),
-        );
-      } else if (activeAgents.length > 0) {
-        nextHopGuard = {
-          ...thread.hopGuard,
-          currentHops: thread.hopGuard.currentHops + 1,
-          paused: false,
-        };
-      }
-
       setThreads((prev) =>
         prev.map((t) => {
           if (t.id !== threadId) return t;
@@ -3267,7 +3800,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             ...t,
             updatedAt: createdAt,
             participants: nextParticipants,
-            hopGuard: nextHopGuard,
             items: [...cleaned, newPost, ...extraEvents],
           };
         }),
@@ -3320,14 +3852,30 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             }
           })
           .catch(() => {});
-      } else if (!shouldPauseForHopGuard) {
-        const runHop = nextHopGuard.currentHops;
+      } else {
         const policy = mailGatePolicyRef.current;
         const gatedHolds: MailGateHold[] = [];
         for (const agent of activeAgents) {
+          const info = identities.find((id) => id.address === agent.address);
           const isInboundHeld = Boolean(policy.inboundHoldTargets[agent.address]);
-          if (isInboundHeld) {
-            const info = identities.find((id) => id.address === agent.address);
+          const workerRes = info?.workerAddress
+            ? workerResources.find((w) => w.address === info.workerAddress)
+            : undefined;
+          const explicitOwners = info?.creator
+            ? [info.creator]
+            : workerRes?.owners ?? [];
+          const hasOwner = explicitOwners.length > 0;
+          const isOwnerSelf = explicitOwners.some((o) => sameIdentity(o, viewer));
+          const hasActiveShare = resourceShares.some(
+            (s) =>
+              (sameIdentity(s.resourceAddress, agent.address) ||
+                (workerRes && sameIdentity(s.resourceAddress, workerRes.address))) &&
+              sameIdentity(s.granteeAddress, viewer) &&
+              isShareCurrentlyActive(s),
+          );
+          const needsOwnerGate = hasOwner && !isOwnerSelf && !hasActiveShare;
+
+          if (isInboundHeld || needsOwnerGate) {
             gatedHolds.push({
               id: `hold-${shortHex(6)}`,
               threadId,
@@ -3340,9 +3888,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               recipient: agent.address,
               recipientHarness: info?.harness ?? 'misaka',
               recipientSite: info?.site ?? 'laptop',
-              scope:
-                (info?.site ?? 'laptop') !==
-                (identities.find((id) => id.address === viewer)?.site ?? 'laptop')
+              scope: needsOwnerGate
+                ? 'resource-owner'
+                : (info?.site ?? 'laptop') !==
+                    (identities.find((id) => id.address === viewer)?.site ?? 'laptop')
                   ? 'cross-site'
                   : 'local',
               payloadPreview: rawDraft.slice(0, 180),
@@ -3351,12 +3900,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               contentHash: `sha256:${shortHex(12)}`,
               recipientsHash: `sha256:${shortHex(8)}`,
               attachmentsHash: `sha256:${shortHex(8)}`,
-              reason: `目标智能体 ${formatMentionHandle(agent.address)} 已启用入站人工门禁 (hold_inbound)`,
+              reason: needsOwnerGate
+                ? `访问 ${formatMentionHandle(agent.address)} 需要资源所有者审批`
+                : `目标智能体 ${formatMentionHandle(agent.address)} 已启用入站人工门禁 (hold_inbound)`,
               status: 'pending',
               createdAt,
+              approvers: needsOwnerGate ? explicitOwners : undefined,
             });
           } else {
-            scheduleSimulatedRun(threadId, agent.address, nextSeq, runHop);
+            scheduleSimulatedRun(threadId, agent.address, nextSeq);
           }
         }
         if (gatedHolds.length > 0) {
@@ -3554,12 +4106,25 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const decideMailGateHold = useCallback(
-    (holdId: string, action: 'release' | 'reject') => {
-      const hold = mailHolds.find((h) => h.id === holdId);
-      if (!hold || hold.status !== 'pending') return;
+  const canDecideMailHold = useCallback(
+    (hold: MailGateHold, viewerAddr = viewer): boolean => {
+      if (hold.status !== 'pending') return false;
+      if (hold.approvers && hold.approvers.length > 0) {
+        return hold.approvers.some((approver) => sameIdentity(approver, viewerAddr));
+      }
       const thread = threads.find((t) => t.id === hold.threadId);
-      if (!thread || !getThreadAccess(thread).canTalk) return;
+      if (!thread) return false;
+      return getThreadAccess(thread, viewerAddr).canTalk;
+    },
+    [getThreadAccess, threads, viewer],
+  );
+
+  const decideMailGateHold = useCallback(
+    (holdId: string, action: 'release' | 'reject', grantPolicy?: ResourceSharePolicy) => {
+      const hold = mailHolds.find((h) => h.id === holdId);
+      if (!hold || !canDecideMailHold(hold, viewer)) return;
+      const thread = threads.find((t) => t.id === hold.threadId);
+      if (!thread) return;
 
       const decidedAt = nowTime();
       const nextStatus = action === 'release' ? ('released' as const) : ('rejected' as const);
@@ -3580,13 +4145,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               )
             : [
                 ...t.participants,
-                { address: hold.recipient, subscribed: true, triggerPolicy: 'auto' as const },
+                { address: hold.recipient, subscribed: true, triggerPolicy: 'mention' as const },
               ];
           const ev = makeEventItem(
             viewer,
             action === 'release'
-              ? `批准并放行发往 ${formatMentionHandle(hold.recipient)} 的跨端邮件`
-              : `拒绝并拦截发往 ${formatMentionHandle(hold.recipient)} 的跨端邮件`,
+              ? `批准并放行发往 ${formatMentionHandle(hold.recipient)} 的请求`
+              : `拒绝并拦截发往 ${formatMentionHandle(hold.recipient)} 的请求`,
             `${hold.messageId} · rev ${hold.revision} · ${hold.contentHash}`,
           );
           return {
@@ -3599,7 +4164,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       );
 
       if (backendConnectedRef.current) {
-        void apiDecideStudioHold(holdId, action)
+        void apiDecideStudioHold(holdId, action, grantPolicy)
           .then((res) => {
             if (res?.hold?.id) {
               setMailHolds((prev) => prev.map((h) => (h.id === holdId ? res.hold! : h)));
@@ -3609,28 +4174,81 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                 prev.map((t) => (t.id === res.thread!.id ? res.thread! : t)),
               );
             }
+            void refreshBootstrapFromBackend();
           })
           .catch(() => {});
-      } else if (action === 'release') {
-        scheduleSimulatedRun(
-          hold.threadId,
-          hold.recipient,
-          hold.triggeredBySeq,
-          Math.max(1, thread.hopGuard.currentHops),
-        );
-      }
-    },
-    [getThreadAccess, mailHolds, scheduleSimulatedRun, threads, viewer],
-  );
+      } else {
+        const appliedPolicy =
+          action === 'release' ? (grantPolicy ?? 'always_ask') : undefined;
+        const newRecord: ApprovalHistoryItem = {
+          id: `apr-${shortHex(6)}`,
+          holdId: hold.id,
+          threadId: hold.threadId,
+          threadIid: thread.iid,
+          threadTitle: thread.title,
+          resourceAddress: hold.recipient,
+          requesterAddress: hold.sender,
+          approverAddress: viewer,
+          decision: action === 'release' ? 'approved' : 'rejected',
+          policyApplied: appliedPolicy,
+          reason: hold.reason,
+          createdAt: decidedAt,
+        };
+        setApprovalHistory((prev) => [newRecord, ...prev]);
 
-  const setMailGateCrossPolicy = useCallback(
-    (patch: Partial<Pick<MailGatePolicy, 'gateCrossHarness' | 'gateCrossSite'>>) => {
-      setMailGatePolicy((prev) => ({ ...prev, ...patch }));
-      if (backendConnectedRef.current) {
-        void apiUpdateGatePolicy(patch).catch(() => {});
+        const effectivePolicy = appliedPolicy ?? 'always_ask';
+        setResourceShares((prev) => {
+          const idx = prev.findIndex(
+            (s) =>
+              sameIdentity(s.resourceAddress, hold.recipient) &&
+              sameIdentity(s.granteeAddress, hold.sender),
+          );
+          if (idx === -1) {
+            return [
+              ...prev,
+              {
+                id: `share-${shortHex(6)}`,
+                resourceAddress: hold.recipient,
+                grantorAddress: viewer,
+                granteeAddress: hold.sender,
+                policy: effectivePolicy,
+                expiresAt: computeExpiryIso(effectivePolicy),
+                lastRequestedAt: hold.createdAt,
+                requestCount: 1,
+                active: effectivePolicy !== 'always_ask',
+                createdAt: decidedAt,
+                updatedAt: decidedAt,
+              },
+            ];
+          }
+          return prev.map((s, i) =>
+            i === idx
+              ? {
+                  ...s,
+                  policy: effectivePolicy,
+                  expiresAt: computeExpiryIso(effectivePolicy),
+                  active: effectivePolicy !== 'always_ask',
+                  requestCount: (s.requestCount ?? 0) + 1,
+                  lastRequestedAt: hold.createdAt,
+                  updatedAt: decidedAt,
+                }
+              : s,
+          );
+        });
+
+        if (action === 'release') {
+          scheduleSimulatedRun(hold.threadId, hold.recipient, hold.triggeredBySeq);
+        }
       }
     },
-    [],
+    [
+      canDecideMailHold,
+      mailHolds,
+      refreshBootstrapFromBackend,
+      scheduleSimulatedRun,
+      threads,
+      viewer,
+    ],
   );
 
   const setSenderPaused = useCallback(
@@ -4193,12 +4811,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
 
       const tempId = `share-${shortHex(6)}`;
+      const createdAt = nowTime();
       const optimistic: ResourceShare = {
         id: tempId,
         resourceAddress,
         grantorAddress: viewer,
         granteeAddress,
-        createdAt: nowTime(),
+        policy: 'permanent',
+        active: true,
+        createdAt,
+        updatedAt: createdAt,
       };
       setResourceShares((prev) => [...prev, optimistic]);
 
@@ -4214,6 +4836,73 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
     },
     [identities, resourceShares, viewer],
+  );
+
+  const setResourceSharePolicy = useCallback(
+    (resourceAddress: string, granteeAddress: string, policy: ResourceSharePolicy) => {
+      const updatedAt = nowTime();
+      const expiresAt = computeExpiryIso(policy);
+      const active = policy !== 'always_ask';
+
+      setResourceShares((prev) => {
+        const idx = prev.findIndex(
+          (s) =>
+            sameIdentity(s.resourceAddress, resourceAddress) &&
+            sameIdentity(s.grantorAddress, viewer) &&
+            sameIdentity(s.granteeAddress, granteeAddress),
+        );
+        if (idx === -1) {
+          return [
+            ...prev,
+            {
+              id: `share-${shortHex(6)}`,
+              resourceAddress,
+              grantorAddress: viewer,
+              granteeAddress,
+              policy,
+              expiresAt,
+              active,
+              createdAt: updatedAt,
+              updatedAt,
+            },
+          ];
+        }
+        return prev.map((s, i) =>
+          i === idx
+            ? {
+                ...s,
+                policy,
+                expiresAt,
+                active,
+                updatedAt,
+              }
+            : s,
+        );
+      });
+
+      if (backendConnectedRef.current) {
+        void apiSetResourceSharePolicy({
+          resourceAddress,
+          granteeAddress,
+          policy,
+        })
+          .then((srvShare) => {
+            if (!srvShare?.id) return;
+            setResourceShares((prev) => {
+              const idx = prev.findIndex(
+                (s) =>
+                  sameIdentity(s.resourceAddress, srvShare.resourceAddress) &&
+                  sameIdentity(s.grantorAddress, srvShare.grantorAddress) &&
+                  sameIdentity(s.granteeAddress, srvShare.granteeAddress),
+              );
+              if (idx === -1) return [...prev, srvShare];
+              return prev.map((s, i) => (i === idx ? srvShare : s));
+            });
+          })
+          .catch(() => {});
+      }
+    },
+    [viewer],
   );
 
   const revokeResourceShare = useCallback((shareId: string) => {
@@ -4301,14 +4990,17 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       deploymentMode,
       isSiteAdmin,
       resourceShares,
+      approvalHistory,
       peerRequests,
       theme,
       viewer,
       sites,
       identities,
+      workerResources,
       projects,
       threads,
       centerView,
+      settingsSection,
       activeProjectId,
       activeThreadId,
       scrollTargetSeq,
@@ -4345,6 +5037,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       wikiDraftTitle,
       wikiDraftBody,
       userPinnedByViewer,
+      userArchivedByViewer,
+      archivedThreadsOpen,
       userVirtualDirsByViewer,
       userThreadDirByViewer,
       userThreadDraftsByViewer,
@@ -4354,6 +5048,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       directoryOpen,
       newThreadModalOpen,
       newThreadDefaultProjectId,
+      spawnAgentModalOpen,
+      spawnAgentOriginThreadId,
+      lastAgentRename,
       editingThreadDraftId,
       newProjectModalOpen,
       setTheme,
@@ -4396,6 +5093,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       moveThreadToProject,
       toggleThreadPinned,
       toggleUserThreadPinned,
+      toggleUserThreadArchived,
+      setArchivedThreadsOpen,
       createVirtualDirectory,
       renameVirtualDirectory,
       deleteVirtualDirectory,
@@ -4411,7 +5110,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setViewerThreadSubscribed,
       setAgentTriggerPolicy,
       unsubscribeParticipant,
-      authorizeAdditionalHops,
+      spawnAgent,
+      spawnAndOpenAgentProfile,
+      updateAgent,
+      archiveAgent,
+      openSpawnAgentModal,
+      closeSpawnAgentModal,
       setComposerDraft,
       insertTextIntoComposer,
       addComposerAttachment,
@@ -4427,8 +5131,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setAllPreviousGroupsCollapsed,
       toggleRedditCommentCollapsed,
       setAllRedditBranchesCollapsed,
+      canDecideMailHold,
       decideMailGateHold,
-      setMailGateCrossPolicy,
       setSenderPaused,
       setTargetInboundHold,
       openThreadInfoPanel,
@@ -4455,6 +5159,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setFileMarkdownPreview,
       requestRevealInFiles,
       grantResourceShare,
+      setResourceSharePolicy,
       revokeResourceShare,
       requestPeerPairing,
       decidePeerRequest,
@@ -4465,6 +5170,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       canManageProject,
       canPinThread,
       isThreadUserPinned,
+      isThreadUserArchived,
       getVisibleProjects,
       getVisibleThreads,
       getPendingMailHoldsForThread,
@@ -4482,14 +5188,17 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       deploymentMode,
       isSiteAdmin,
       resourceShares,
+      approvalHistory,
       peerRequests,
       theme,
       viewer,
       sites,
       identities,
+      workerResources,
       projects,
       threads,
       centerView,
+      settingsSection,
       activeProjectId,
       activeThreadId,
       scrollTargetSeq,
@@ -4526,6 +5235,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       wikiDraftTitle,
       wikiDraftBody,
       userPinnedByViewer,
+      userArchivedByViewer,
+      archivedThreadsOpen,
       userVirtualDirsByViewer,
       userThreadDirByViewer,
       userThreadDraftsByViewer,
@@ -4535,6 +5246,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       directoryOpen,
       newThreadModalOpen,
       newThreadDefaultProjectId,
+      spawnAgentModalOpen,
+      spawnAgentOriginThreadId,
+      lastAgentRename,
       editingThreadDraftId,
       newProjectModalOpen,
       setTheme,
@@ -4577,6 +5291,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       moveThreadToProject,
       toggleThreadPinned,
       toggleUserThreadPinned,
+      toggleUserThreadArchived,
+      setArchivedThreadsOpen,
       createVirtualDirectory,
       renameVirtualDirectory,
       deleteVirtualDirectory,
@@ -4592,7 +5308,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setViewerThreadSubscribed,
       setAgentTriggerPolicy,
       unsubscribeParticipant,
-      authorizeAdditionalHops,
+      spawnAgent,
+      spawnAndOpenAgentProfile,
+      updateAgent,
+      archiveAgent,
+      openSpawnAgentModal,
+      closeSpawnAgentModal,
       setComposerDraft,
       insertTextIntoComposer,
       addComposerAttachment,
@@ -4608,8 +5329,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setAllPreviousGroupsCollapsed,
       toggleRedditCommentCollapsed,
       setAllRedditBranchesCollapsed,
+      canDecideMailHold,
       decideMailGateHold,
-      setMailGateCrossPolicy,
       setSenderPaused,
       setTargetInboundHold,
       openThreadInfoPanel,
@@ -4636,6 +5357,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setFileMarkdownPreview,
       requestRevealInFiles,
       grantResourceShare,
+      setResourceSharePolicy,
       revokeResourceShare,
       requestPeerPairing,
       decidePeerRequest,
@@ -4646,6 +5368,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       canManageProject,
       canPinThread,
       isThreadUserPinned,
+      isThreadUserArchived,
       getVisibleProjects,
       getVisibleThreads,
       getPendingMailHoldsForThread,

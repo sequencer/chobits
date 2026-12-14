@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { JSX } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useStudio } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
+import { SpawnAgentFields } from '../features/modals/SpawnAgentModal';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import {
   translateIdentityStatus,
@@ -29,6 +31,7 @@ function siteStatusBadgeClass(status: SiteInfo['status']): string {
 function identityStatusBadgeClass(status: Identity['status']): string {
   if (status === 'online') return 'open';
   if (status === 'idle') return 'warn';
+  if (status === 'archived') return 'err';
   return 'blue';
 }
 
@@ -45,11 +48,15 @@ export function IdentityPopover(): JSX.Element | null {
     setIdentityPopover,
     getIdentity,
     sites,
+    workerResources,
     threads,
     activeThreadId,
     centerView,
     getThreadAccess,
     insertTextIntoComposer,
+    openThread,
+    updateAgent,
+    archiveAgent,
     viewer,
   } = useStudio();
   const { tc } = useI18n();
@@ -60,6 +67,14 @@ export function IdentityPopover(): JSX.Element | null {
   const [copied, setCopied] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: 24, top: 64 });
+  const [editOpen, setEditOpen] = useState(false);
+  const [editWorker, setEditWorker] = useState('');
+  const [editName, setEditName] = useState('');
+  const [editModel, setEditModel] = useState('');
+  const [editEffort, setEditEffort] = useState('');
+  const [editSandboxMode, setEditSandboxMode] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
 
   const rawAddr = identityPopover ? identityPopover.address.replace(/^@/, '') : null;
   const resolvedInfo = rawAddr ? getIdentity(rawAddr) : undefined;
@@ -68,6 +83,9 @@ export function IdentityPopover(): JSX.Element | null {
   useEffect(() => {
     setCopied(false);
     setWebglFailed(false);
+    setEditOpen(false);
+    setEditError(null);
+    setEditSaving(false);
   }, [addr]);
 
   useEffect(() => {
@@ -215,7 +233,7 @@ export function IdentityPopover(): JSX.Element | null {
       : Math.max(12, rect.top - popH - 6);
 
     setPos({ left: Math.round(left), top: Math.round(top) });
-  }, [identityPopover]);
+  }, [identityPopover, editOpen]);
 
   if (!identityPopover || !addr) return null;
 
@@ -227,8 +245,51 @@ export function IdentityPopover(): JSX.Element | null {
 
   const activeThread = threads.find((tItem) => tItem.id === activeThreadId) ?? null;
   const viewerAccess = activeThread ? getThreadAccess(activeThread) : null;
+  const isArchivedAgent = Boolean(info?.archived || info?.status === 'archived');
+  const canEditAgent =
+    info?.kind === 'agent' &&
+    !isArchivedAgent &&
+    workerResources.length > 0 &&
+    Boolean(info.workerAddress);
+
+  const handleToggleEdit = (): void => {
+    if (!editOpen && info?.kind === 'agent') {
+      setEditWorker(info.workerAddress ?? workerResources[0]?.address ?? '');
+      setEditName(info.name || parsed.name);
+      setEditModel(info.model ?? '');
+      setEditEffort(info.reasoningEffort ?? '');
+      setEditSandboxMode(info.sandboxMode ?? '');
+      setEditError(null);
+    }
+    setEditOpen((prev) => !prev);
+  };
+
+  const handleSaveAgent = async (): Promise<void> => {
+    if (!info || editSaving) return;
+    const cleanName = editName.trim();
+    if (!cleanName) {
+      setEditError(t('unknownValue'));
+      return;
+    }
+    setEditSaving(true);
+    setEditError(null);
+    const res = await updateAgent(info.address, {
+      name: cleanName,
+      workerAddress: editWorker || undefined,
+      model: editModel.trim(),
+      reasoningEffort: editEffort,
+      sandboxMode: editSandboxMode,
+    });
+    setEditSaving(false);
+    if (res.error) {
+      setEditError(res.error);
+      return;
+    }
+    setEditOpen(false);
+  };
   const showThreadRow = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canRead);
-  const canMention = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canTalk);
+  const canMention =
+    !isArchivedAgent && centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canTalk);
 
   const participant = activeThread?.participants.find(
     (p) => p.address === addr || (rawAddr !== null && p.address === rawAddr),
@@ -362,6 +423,61 @@ export function IdentityPopover(): JSX.Element | null {
                 <span className="gl-id-popover-val">
                   <code className="mono">{info.harness ?? t('unknownValue')}</code> &middot;{' '}
                   {t('modelPrefix')} <code className="mono">{info.model ?? t('unknownValue')}</code>
+                  {info.reasoningEffort ? (
+                    <>
+                      {' '}
+                      &middot; {t('effortPrefix')}{' '}
+                      <code className="mono">{info.reasoningEffort}</code>
+                    </>
+                  ) : null}
+                  {info.sandboxMode ? (
+                    <>
+                      {' '}
+                      &middot; {t('permissionPrefix')}{' '}
+                      <code className="mono">{info.sandboxMode}</code>
+                    </>
+                  ) : null}
+                </span>
+              </div>
+            ) : null}
+
+            {info?.kind === 'agent' && info.originThreadId ? (
+              <div className="gl-id-popover-row">
+                <span className="gl-id-popover-key">{t('createdInLabel')}</span>
+                <span className="gl-id-popover-val">
+                  <button
+                    type="button"
+                    className="gl-id-thread-chip"
+                    onClick={() => {
+                      openThread(info.originThreadId!);
+                      setIdentityPopover(null);
+                    }}
+                  >
+                    <span className="mono">#{info.originThreadIid ?? '?'}</span>
+                    {info.originThreadTitle ? ` · ${info.originThreadTitle}` : ''}
+                  </button>
+                </span>
+              </div>
+            ) : null}
+
+            {info?.kind === 'agent' && info.workingThreads && info.workingThreads.length > 0 ? (
+              <div className="gl-id-popover-row">
+                <span className="gl-id-popover-key">{t('workingInLabel')}</span>
+                <span className="gl-id-popover-val gl-id-thread-chips">
+                  {info.workingThreads.map((wt) => (
+                    <button
+                      key={wt.id}
+                      type="button"
+                      className="gl-id-thread-chip"
+                      onClick={() => {
+                        openThread(wt.id);
+                        setIdentityPopover(null);
+                      }}
+                    >
+                      <span className="mono">#{wt.iid}</span>
+                      {wt.title ? ` ${wt.title}` : ''}
+                    </button>
+                  ))}
                 </span>
               </div>
             ) : null}
@@ -400,7 +516,7 @@ export function IdentityPopover(): JSX.Element | null {
                     participant?.subscribed ? (
                       <>
                         {t('subscribedWakePrefix')}{' '}
-                        <code className="mono">{participant.triggerPolicy ?? 'auto'}</code>
+                        <code className="mono">{participant.triggerPolicy ?? 'mention'}</code>
                         {hasRunning ? (
                           <>
                             {' '}
@@ -433,6 +549,59 @@ export function IdentityPopover(): JSX.Element | null {
                 </span>
               </div>
             ) : null}
+
+            {canEditAgent ? (
+              <div className="gl-id-edit-section">
+                <button
+                  type="button"
+                  className="gl-id-edit-toggle"
+                  data-testid="agent-profile-edit-toggle"
+                  aria-expanded={editOpen}
+                  onClick={handleToggleEdit}
+                >
+                  {editOpen ? (
+                    <ChevronDown size={13} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={13} aria-hidden="true" />
+                  )}
+                  <span>{t('editAgentToggle')}</span>
+                </button>
+                {editOpen && (
+                  <div className="gl-id-edit-panel">
+                    <SpawnAgentFields
+                      workerAddress={editWorker}
+                      onWorkerAddressChange={setEditWorker}
+                      name={editName}
+                      onNameChange={setEditName}
+                      model={editModel}
+                      onModelChange={setEditModel}
+                      reasoningEffort={editEffort}
+                      onReasoningEffortChange={setEditEffort}
+                      sandboxMode={editSandboxMode}
+                      onSandboxModeChange={setEditSandboxMode}
+                      error={editError}
+                    />
+                    <div className="gl-id-edit-actions">
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        onClick={() => setEditOpen(false)}
+                      >
+                        {t('editAgentCancelBtn')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sm btn-confirm"
+                        disabled={editSaving}
+                        onClick={() => void handleSaveAgent()}
+                      >
+                        {editSaving ? t('editAgentSavingBtn') : t('editAgentSaveBtn')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : null}
           </div>
 
           <div className="gl-id-popover-actions">
@@ -442,6 +611,15 @@ export function IdentityPopover(): JSX.Element | null {
             {canMention ? (
               <button type="button" className="btn-sm btn-confirm" onClick={handleMention}>
                 {t('mentionButton')}
+              </button>
+            ) : null}
+            {info?.kind === 'agent' && !isArchivedAgent ? (
+              <button
+                type="button"
+                className="btn-sm btn-danger-subtle"
+                onClick={() => archiveAgent(info.address)}
+              >
+                {t('archiveAgentBtn')}
               </button>
             ) : null}
           </div>

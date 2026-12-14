@@ -1,4 +1,5 @@
 import {
+  Archive,
   ChevronDown,
   ChevronRight,
   FileText,
@@ -34,11 +35,18 @@ export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps)
     openProjectDashboard,
     selectProjectWikiPage,
     startNewWikiPage,
-    identities,
-    sites,
+    threads,
+    getThreadAccess,
+    isThreadUserArchived,
     directoryOpen,
     setDirectoryOpen,
+    archivedThreadsOpen,
+    setArchivedThreadsOpen,
   } = useStudio();
+
+  const archivedCount = threads.filter(
+    (th) => isThreadUserArchived(th.id) && getThreadAccess(th).canRead,
+  ).length;
 
   const [query, setQuery] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -217,19 +225,26 @@ export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps)
       <div className="gl-left-footer">
         <button
           type="button"
-          className={`gl-left-directory-btn${directoryOpen ? ' active' : ''}`}
+          className={`gl-left-footer-icon-btn${directoryOpen ? ' active' : ''}`}
           title={t('sidebarDirectoryTitle')}
+          aria-label={t('topbarDirectory')}
           aria-haspopup="dialog"
           aria-expanded={directoryOpen}
           onClick={() => setDirectoryOpen(true)}
         >
-          <span className="gl-left-directory-main">
-            <Globe size={15} aria-hidden="true" />
-            <span>{t('topbarDirectory')}</span>
-          </span>
-          <span className="gl-badge" style={{ padding: '0 6px', fontSize: 10.5 }}>
-            {identities.length} · {sites.length}
-          </span>
+          <Globe size={15} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className={`gl-left-footer-icon-btn${archivedThreadsOpen ? ' active' : ''}`}
+          title={t('sidebarArchivedThreadsTitle', { count: archivedCount })}
+          aria-label={t('archivedThreadsModalTitle')}
+          aria-haspopup="dialog"
+          aria-expanded={archivedThreadsOpen}
+          onClick={() => setArchivedThreadsOpen(true)}
+        >
+          <Archive size={15} aria-hidden="true" />
+          {archivedCount > 0 && <span className="gl-footer-dot" aria-hidden="true" />}
         </button>
       </div>
       {resizeHandle}

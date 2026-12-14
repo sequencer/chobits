@@ -358,6 +358,7 @@ fn build_worker_env(
     wrapper_path: &Path,
     harness_bin: Option<&str>,
     meka_url: Option<&str>,
+    permission: Option<&str>,
     extra_env: &BTreeMap<String, String>,
     current_pythonpath: Option<&str>,
 ) -> BTreeMap<String, String> {
@@ -377,6 +378,18 @@ fn build_worker_env(
     }
     if let Some(url) = meka_url {
         env.insert("MISAKAS_MEKA_URL".into(), url.to_owned());
+    }
+    if let Some(perm) = permission.or(site.default_worker_permission.as_deref()) {
+        env.insert("MISAKAS_AGENT_PERMISSION".into(), perm.to_owned());
+    }
+    if let Some(sandbox) = site.default_codex_sandbox.as_deref() {
+        env.insert("MISAKAS_CODEX_SANDBOX".into(), sandbox.to_owned());
+    }
+    if let Some(policy) = site.default_codex_approval_policy.as_deref() {
+        env.insert("MISAKAS_CODEX_APPROVAL_POLICY".into(), policy.to_owned());
+    }
+    if let Some(mperm) = site.default_meka_permission.as_deref() {
+        env.insert("MISAKAS_MEKA_PERMISSION".into(), mperm.to_owned());
     }
     if let Some(parent) = wrapper_path.parent()
         && parent.join("misaka_worker.py").is_file()
@@ -453,6 +466,7 @@ pub fn discover_workers_with_env(
             &wrapper_path,
             harness_bin,
             meka_url,
+            entry.permission.as_deref(),
             &entry.env,
             current_pythonpath,
         );
@@ -483,6 +497,7 @@ pub fn discover_workers_with_env(
                     "codex",
                     &wrapper_path,
                     Some(&codex_bin_str),
+                    None,
                     None,
                     &BTreeMap::new(),
                     current_pythonpath,
@@ -518,6 +533,7 @@ pub fn discover_workers_with_env(
                 &wrapper_path,
                 None,
                 Some(meka_url),
+                None,
                 &BTreeMap::new(),
                 current_pythonpath,
             );
@@ -651,6 +667,7 @@ mod tests {
             harness: Some("codex-review".into()),
             harness_bin: Some(codex_bin.to_string_lossy().into_owned()),
             meka_url: None,
+            permission: None,
             enabled: Some(true),
             env: BTreeMap::from([("CUSTOM_VAR".into(), "1".into())]),
         }];

@@ -38,8 +38,7 @@ function getAccessBadgeClass(roleLabel: ThreadAccessInfo['roleLabel']): string {
 }
 
 /**
- * Thread metadata, access controls, simplified participant/agent subscriber management,
- * hop-guard, and mail-gate policy sidebar.
+ * Thread metadata, access controls, and participant/agent subscriber management sidebar.
  */
 export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
   const { tc } = useI18n();
@@ -47,22 +46,18 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
   const {
     viewer,
     projects,
-    mailGatePolicy,
     getIdentity,
     getThreadAccess,
     canManageProject,
-    getPendingMailHoldsForThread,
     openProjectDashboard,
     setNewProjectModalOpen,
     moveThreadToProject,
     setViewerThreadSubscribed,
     setAgentTriggerPolicy,
     unsubscribeParticipant,
-    authorizeAdditionalHops,
+    spawnAndOpenAgentProfile,
+    archiveAgent,
     openRunInspector,
-    setMailGateCrossPolicy,
-    setSenderPaused,
-    setTargetInboundHold,
   } = useStudio();
 
   const [participantsExpanded, setParticipantsExpanded] = useState(false);
@@ -74,7 +69,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
 
   const access = getThreadAccess(thread);
   const accessBadgeCls = getAccessBadgeClass(access.roleLabel);
-  const pendingHolds = getPendingMailHoldsForThread(thread.id);
 
   const talkableProjects = projects.filter(
     (project) =>
@@ -110,10 +104,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
       activeRunByAgent.set(run.agent, run);
     }
   }
-
-  const { currentHops, maxAutoHops, paused, pendingAgent, pendingTriggerSeq } = thread.hopGuard;
-  const hopPct =
-    maxAutoHops > 0 ? Math.min(100, Math.round((currentHops / maxAutoHops) * 100)) : 100;
 
   return (
     <>
@@ -308,35 +298,56 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
             <div className="gl-sub-section">
               <div className="gl-sub-section-head">
                 <span>{t('agentsSectionTitle', { count: agentSubs.length })}</span>
-                <span
-                  style={{
-                    fontWeight: 400,
-                    textTransform: 'none',
-                    letterSpacing: 0,
-                    color: 'var(--text-muted)',
-                  }}
-                >
-                  {t('agentSubmenuClickHint')}
-                </span>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span
+                    style={{
+                      fontWeight: 400,
+                      textTransform: 'none',
+                      letterSpacing: 0,
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    {t('agentSubmenuClickHint')}
+                  </span>
+                  {access.canTalk && (
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      title={t('spawnAgentQuickTitle')}
+                      onClick={(e) => {
+                        void spawnAndOpenAgentProfile(e.currentTarget, {
+                          originThreadId: thread.id,
+                        });
+                      }}
+                    >
+                      {t('spawnAgentQuickBtn')}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {agentSubs.length > 0 ? (
                 agentSubs.map((sub) => {
                   const info = getIdentity(sub.address);
-                  const policy: AgentTriggerPolicy = sub.triggerPolicy ?? 'auto';
+                  const isArchived = Boolean(info?.archived || info?.status === 'archived');
+                  const policy: AgentTriggerPolicy = sub.triggerPolicy ?? 'mention';
                   const activeRun = activeRunByAgent.get(sub.address);
                   const latestRun = latestRunByAgent.get(sub.address);
                   const isOpen = expandedAgentAddress === sub.address;
 
-                  const liveStatus: 'online' | 'idle' | 'busy' = activeRun
-                    ? 'busy'
-                    : (info?.status ?? 'online');
+                  const liveStatus: 'online' | 'idle' | 'busy' | 'archived' = isArchived
+                    ? 'archived'
+                    : activeRun
+                      ? 'busy'
+                      : (info?.status ?? 'online');
                   const statusLabel =
-                    liveStatus === 'busy'
-                      ? t('agentStatusBusy')
-                      : liveStatus === 'idle'
-                        ? t('agentStatusIdle')
-                        : t('agentStatusOnline');
+                    liveStatus === 'archived'
+                      ? t('archivedBadge')
+                      : liveStatus === 'busy'
+                        ? t('agentStatusBusy')
+                        : liveStatus === 'idle'
+                          ? t('agentStatusIdle')
+                          : t('agentStatusOnline');
                   const busySummary =
                     liveStatus === 'busy'
                       ? prettifyPlainTextMentions(
@@ -346,8 +357,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                       : null;
 
                   const visibleSubAddr = formatVisibleAddress(sub.address);
-                  const isPaused = Boolean(mailGatePolicy.pausedSenders[sub.address]?.paused);
-                  const isInboundHeld = Boolean(mailGatePolicy.inboundHoldTargets[sub.address]);
 
                   return (
                     <div
@@ -384,12 +393,16 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                             <span className="gl-spinner" title={statusLabel} />
                           ) : (
                             <span
-                              className={`gl-agent-status-dot ${liveStatus}`}
+                              className={`gl-agent-status-dot ${liveStatus === 'archived' ? 'idle' : liveStatus}`}
                               title={statusLabel}
                             />
                           )}
                           <span className="gl-badge">
-                            {policy === 'auto' ? t('wakeAuto') : t('wakeMention')}
+                            {isArchived
+                              ? t('archivedBadge')
+                              : policy === 'free'
+                                ? t('wakeFree')
+                                : t('wakeMention')}
                           </span>
                           {isOpen ? (
                             <ChevronDown size={14} aria-hidden="true" />
@@ -457,7 +470,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                             >
                               {t('wakePolicyHeader')}
                             </span>
-                            {access.canTalk ? (
+                            {access.canTalk && !isArchived ? (
                               <select
                                 className="gl-policy-select"
                                 aria-label={t('wakePolicyAria', { address: visibleSubAddr })}
@@ -470,46 +483,33 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                                   setAgentTriggerPolicy(thread.id, sub.address, nextVal);
                                 }}
                               >
-                                <option value="auto">{t('wakeAuto')}</option>
                                 <option value="mention">{t('wakeMention')}</option>
+                                <option value="free">{t('wakeFree')}</option>
                                 <option value="unsub">{t('wakeUnsub')}</option>
                               </select>
                             ) : (
                               <span className="gl-badge">
-                                {policy === 'auto' ? t('wakeAuto') : t('wakeMention')}
+                                {isArchived
+                                  ? t('archivedBadge')
+                                  : policy === 'free'
+                                    ? t('wakeFree')
+                                    : t('wakeMention')}
                               </span>
                             )}
                           </div>
 
-                          <div className="gl-agent-submenu-row">
-                            <span
-                              style={{
-                                fontSize: '11.5px',
-                                fontWeight: 500,
-                                color: 'var(--text-secondary)',
-                              }}
-                            >
-                              {t('agentGateLabel')}
-                            </span>
-                            <div className="gl-gate-agent-btns">
+                          {!isArchived && (
+                            <div className="gl-agent-submenu-row">
+                              <span />
                               <button
                                 type="button"
-                                className={`gl-gate-mini-btn${isPaused ? ' active-warn' : ''}`}
-                                aria-pressed={isPaused}
-                                onClick={() => setSenderPaused(sub.address, !isPaused)}
+                                className="btn-sm btn-danger-subtle"
+                                onClick={() => archiveAgent(sub.address)}
                               >
-                                {t('mailGatePauseOutbound')}
-                              </button>
-                              <button
-                                type="button"
-                                className={`gl-gate-mini-btn${isInboundHeld ? ' active-warn' : ''}`}
-                                aria-pressed={isInboundHeld}
-                                onClick={() => setTargetInboundHold(sub.address, !isInboundHeld)}
-                              >
-                                {t('mailGateHoldInbound')}
+                                {t('archiveAgentBtn')}
                               </button>
                             </div>
-                          </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -566,89 +566,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
             </div>
           </div>
         )}
-      </div>
-
-      <div className="gl-side-block">
-        <div className="gl-side-head">
-          <span>{t('hopGuardTitle')}</span>
-          <span className="mono">
-            {t('hopCounter', { current: currentHops, max: maxAutoHops })}
-          </span>
-        </div>
-
-        <div className="gl-progress">
-          <div
-            className={`gl-progress-fill${paused || hopPct >= 100 ? ' warn' : ''}`}
-            style={{ width: `${hopPct}%` }}
-          />
-        </div>
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '8px',
-          }}
-        >
-          <span
-            className={`gl-badge ${paused ? 'warn' : 'ok'}`}
-            title={
-              paused && pendingAgent
-                ? pendingTriggerSeq
-                  ? t('hopPendingAt', {
-                      agent: formatVisibleAddress(pendingAgent),
-                      seq: pendingTriggerSeq,
-                    })
-                  : t('hopPending', { agent: formatVisibleAddress(pendingAgent) })
-                : undefined
-            }
-          >
-            {paused ? t('hopPaused') : t('hopActive')}
-          </span>
-
-          <button
-            type="button"
-            className={`btn-sm ${paused ? 'btn-confirm' : ''}`}
-            disabled={!access.canTalk}
-            onClick={() => authorizeAdditionalHops(thread.id, 4)}
-          >
-            {t('addFourHops')}
-          </button>
-        </div>
-
-        <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-          {t('hopGuardHint')}
-        </div>
-      </div>
-
-      <div className="gl-side-block">
-        <div className="gl-side-head">
-          <span>{t('mailGateSidebarTitle')}</span>
-          <span className={`gl-badge ${pendingHolds.length > 0 ? 'warn' : 'ok'}`}>
-            {pendingHolds.length > 0
-              ? t('mailGatePendingBadge', { count: pendingHolds.length })
-              : t('mailGateClearBadge')}
-          </span>
-        </div>
-
-        <label className="gl-gate-toggle-row">
-          <input
-            type="checkbox"
-            checked={mailGatePolicy.gateCrossHarness}
-            onChange={(e) => setMailGateCrossPolicy({ gateCrossHarness: e.target.checked })}
-          />
-          <span>{t('mailGateCrossHarnessLabel')}</span>
-        </label>
-
-        <label className="gl-gate-toggle-row">
-          <input
-            type="checkbox"
-            checked={mailGatePolicy.gateCrossSite}
-            onChange={(e) => setMailGateCrossPolicy({ gateCrossSite: e.target.checked })}
-          />
-          <span>{t('mailGateCrossSiteLabel')}</span>
-        </label>
       </div>
     </>
   );

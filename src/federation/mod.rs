@@ -482,6 +482,85 @@ impl FederationEngine {
         handles
     }
 
+    /// Enforce case-insensitive `<name>` (`Address::short_name()`) uniqueness within `self.site_id()`
+    /// across `fed_users`, `fed_correspondents`, and `studio_agents` (archived agents remain reserved).
+    pub(crate) async fn ensure_local_name_unique_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        candidate_short_name: &str,
+        exclude_address: Option<&str>,
+    ) -> FedResult<()> {
+        let target = candidate_short_name.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return Err(FedError::BadRequest("Username cannot be empty".into()));
+        }
+
+        let user_rows = sqlx::query_scalar::<_, String>(
+            "SELECT address FROM fed_users WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut **tx)
+        .await?;
+        for addr_str in user_rows {
+            if exclude_address.is_some_and(|ex| ex == addr_str) {
+                continue;
+            }
+            if let Ok(parsed) = Address::from_str(&addr_str) {
+                if parsed.short_name().eq_ignore_ascii_case(&target) {
+                    return Err(FedError::conflict(format!(
+                        "Username '{}' is already taken on site '{}'",
+                        candidate_short_name,
+                        self.site_id()
+                    )));
+                }
+            }
+        }
+
+        let corr_rows = sqlx::query_scalar::<_, String>(
+            "SELECT address FROM fed_correspondents WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut **tx)
+        .await?;
+        for addr_str in corr_rows {
+            if exclude_address.is_some_and(|ex| ex == addr_str) {
+                continue;
+            }
+            if let Ok(parsed) = Address::from_str(&addr_str) {
+                if parsed.short_name().eq_ignore_ascii_case(&target) {
+                    return Err(FedError::conflict(format!(
+                        "Username '{}' is already taken on site '{}'",
+                        candidate_short_name,
+                        self.site_id()
+                    )));
+                }
+            }
+        }
+
+        let agent_rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT address, name FROM studio_agents WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut **tx)
+        .await?;
+        for (addr_str, name) in agent_rows {
+            if exclude_address.is_some_and(|ex| ex == addr_str) {
+                continue;
+            }
+            let short = Address::from_str(&addr_str)
+                .map(|a| a.short_name().to_owned())
+                .unwrap_or(name);
+            if short.eq_ignore_ascii_case(&target) {
+                return Err(FedError::conflict(format!(
+                    "Username '{}' is already reserved on site '{}'",
+                    candidate_short_name,
+                    self.site_id()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Map an external verified `(issuer, subject)` human identity to a local user ID & address
     /// (`docs/harness-design.md` Section 7).
     pub async fn ensure_human_user(
@@ -495,6 +574,19 @@ impl FederationEngine {
             .map_err(|e| FedError::BadRequest(e.to_string()))?;
         let canonical = address.as_canonical();
         let mut tx = self.db.begin_write().await?;
+        let existing = sqlx::query(
+            "SELECT id, address FROM fed_users
+             WHERE site_id = $1 AND issuer = $2 AND subject = $3",
+        )
+        .bind(self.site_id())
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if existing.is_none() {
+            self.ensure_local_name_unique_tx(&mut tx, address.short_name(), Some(&canonical))
+                .await?;
+        }
         let user_id = Uuid::new_v4().to_string();
         let row = sqlx::query(
             "INSERT INTO fed_users (id, site_id, issuer, subject, address, display_name)

@@ -104,7 +104,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     setAllRedditBranchesCollapsed,
     mailHolds,
     getPendingMailHoldsForThread,
-    authorizeAdditionalHops,
+    canDecideMailHold,
     openAttachmentInEditor,
     setReplyTarget,
     insertTextIntoComposer,
@@ -388,39 +388,6 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     setAllRedditBranchesCollapsed(thread.id, map);
   };
 
-  const hopAlertBanner = thread.hopGuard.paused && (
-    <div className="gl-alert">
-      <div>
-        <strong>{t('hopGuardTitle')}</strong>{' '}
-        {t('hopGuardReached', {
-          current: thread.hopGuard.currentHops,
-          max: thread.hopGuard.maxAutoHops,
-        })}
-        {thread.hopGuard.pendingAgent && (
-          <>
-            {t('hopGuardBeforeWaking')}
-            <IdentityBadge address={thread.hopGuard.pendingAgent} />
-          </>
-        )}
-        {thread.hopGuard.pendingTriggerSeq !== undefined && (
-          <>{t('hopGuardOnSeq', { seq: thread.hopGuard.pendingTriggerSeq })}</>
-        )}
-        {t('hopGuardPeriod')}
-      </div>
-      {access.canTalk ? (
-        <button
-          type="button"
-          className="btn-confirm btn-sm"
-          onClick={() => authorizeAdditionalHops(thread.id, 4)}
-        >
-          {t('hopGuardAuthorize')}
-        </button>
-      ) : (
-        <span className="gl-badge warn">{tc('permRead')}</span>
-      )}
-    </div>
-  );
-
   const mailGateBanner = pendingHolds.length > 0 && (
     <div className="gl-alert gl-gate-banner">
       <div className="gl-gate-banner-copy">
@@ -483,7 +450,6 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
             <span style={{ color: 'var(--text-muted)' }}>
               {t('runInlineMeta', {
                 seq: run.triggeredBySeq,
-                hop: run.hop,
                 events: run.events.length,
                 duration: run.duration,
               })}
@@ -559,8 +525,68 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
       );
     }
 
+    const activeNodeRuns =
+      timelineFilter === 'conversation'
+        ? node.runs.filter((r) => r.status === 'running')
+        : [];
+    const subItems: Array<{ key: string; element: ReactNode }> = [
+      ...node.holds.map((hold) => ({
+        key: `hold:${hold.id}`,
+        element: (
+          <MailGateHoldCard
+            hold={hold}
+            canDecide={canDecideMailHold(hold)}
+            variant="thread"
+          />
+        ),
+      })),
+      ...activeNodeRuns.map((run) => {
+        const stageText =
+          run.deliveryStage === 'queued'
+            ? t('silentStageQueued')
+            : run.deliveryStage === 'claimed'
+              ? t('silentStageClaimed')
+              : run.streamPreview
+                ? prettifyPlainTextMentions(run.streamPreview, { mode: 'name-only' })
+                : t('silentStageDispatched');
+        return {
+          key: `silent:${run.runId}`,
+          element: (
+            <button
+              type="button"
+              className="rd-silent-delivery-row"
+              data-delivery-stage={run.deliveryStage ?? 'dispatched'}
+              title={t('inspectRun')}
+              onClick={() => openRunInspector(run.runId, thread.id)}
+            >
+              <Avatar address={run.agent} size="xs" disablePopover />
+              <IdentityBadge address={run.agent} disablePopover />
+              <span className="gl-silent-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span className="rd-silent-delivery-text">{stageText}</span>
+            </button>
+          ),
+        };
+      }),
+      ...(timelineFilter === 'all'
+        ? [
+            ...node.runs.map((run) => ({
+              key: `run:${run.runId}`,
+              element: renderRunRow(run),
+            })),
+            ...node.events.map((ev) => ({
+              key: `ev:${ev.id}`,
+              element: renderEventRow(ev),
+            })),
+          ]
+        : []),
+    ];
     const lineHovered = hoveredBranchSeq === post.seq;
     const hasChildren = node.children.length > 0;
+    const hasSubItems = subItems.length > 0;
 
     return (
       <div
@@ -586,7 +612,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
             >
               <Minus size={11} strokeWidth={2.5} aria-hidden="true" />
             </button>
-            {hasChildren && (
+            {(hasChildren || hasSubItems) && (
               <button
                 type="button"
                 className="rd-thread-line"
@@ -693,23 +719,23 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
                 </div>
               )}
             </article>
-
-            {node.holds.length > 0 && (
-              <div className="rd-hold-stack">
-                {node.holds.map((hold) => (
-                  <MailGateHoldCard key={hold.id} hold={hold} canDecide={access.canTalk} variant="thread" />
-                ))}
-              </div>
-            )}
-
-            {timelineFilter === 'all' && (node.runs.length > 0 || node.events.length > 0) && (
-              <div className="rd-activity-stack">
-                {node.runs.map((run) => renderRunRow(run))}
-                {node.events.map((ev) => renderEventRow(ev))}
-              </div>
-            )}
           </div>
         </div>
+
+        {hasSubItems && (
+          <div className="rd-sub-items" aria-live="polite">
+            {subItems.map((item, idx) => {
+              const continuesBelow = hasChildren || idx < subItems.length - 1;
+              return (
+                <div key={item.key} className="rd-sub-item-wrap">
+                  {continuesBelow && <span className="rd-sub-trunk" aria-hidden="true" />}
+                  <span className="rd-sub-elbow" aria-hidden="true" />
+                  {item.element}
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {hasChildren && (
           <div className="rd-children">
@@ -802,7 +828,6 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
         </div>
       </div>
 
-      {hopAlertBanner}
       {mailGateBanner}
 
       <div className="rd-tree">
@@ -818,7 +843,12 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
         {treeData.orphanHolds.length > 0 && (
           <div className="rd-hold-stack">
             {treeData.orphanHolds.map((hold) => (
-              <MailGateHoldCard key={hold.id} hold={hold} canDecide={access.canTalk} variant="thread" />
+              <MailGateHoldCard
+                key={hold.id}
+                hold={hold}
+                canDecide={canDecideMailHold(hold)}
+                variant="thread"
+              />
             ))}
           </div>
         )}

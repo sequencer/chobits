@@ -542,7 +542,6 @@ export function DshDevtoolsSidebar({
         status: thread.status,
         participantsCount: thread.participants.length,
         itemsCount: thread.items.length,
-        hopGuard: thread.hopGuard,
       },
       pendingMailHolds: mailHolds.filter(
         (h) => h.threadId === thread.id && h.status === 'pending',

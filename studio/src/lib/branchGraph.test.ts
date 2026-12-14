@@ -37,11 +37,6 @@ function makeThread42(): Thread {
     summary: 'Summary',
     summaryUpdatedAt: '16:12:30',
     participants: [],
-    hopGuard: {
-      maxAutoHops: 4,
-      currentHops: 1,
-      paused: false,
-    },
     items: [
       makePost(1, 'alice@laptop', null),
       { type: 'event', id: 'ev-01', createdAt: '16:10:04', actor: 'alice@laptop', action: 'subscribed' },
@@ -52,7 +47,6 @@ function makeThread42(): Thread {
         agent: 'codex.gpt-5.4@laptop',
         triggeredBySeq: 1,
         status: 'completed',
-        hop: 0,
         startedAt: '16:10:05',
         duration: '14.2s',
         summary: 'Implemented verifier',

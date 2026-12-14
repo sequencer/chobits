@@ -38,19 +38,10 @@ import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import type {
   Project,
-  SidebarThreadFilter,
   Thread,
   VirtualDirIconKey,
   VirtualThreadDirectory,
 } from '../../types/models';
-
-type ShellKey = Extract<keyof (typeof SHELL_MESSAGES)['zh-CN'], string>;
-
-const THREAD_FILTER_TABS: readonly { key: SidebarThreadFilter; labelKey: ShellKey }[] = [
-  { key: 'all', labelKey: 'sidebarFilterAll' },
-  { key: 'subscribed', labelKey: 'sidebarFilterSubscribed' },
-  { key: 'mentions', labelKey: 'sidebarFilterMentions' },
-];
 
 const VDIR_ICON_OPTIONS: readonly { key: VirtualDirIconKey; Icon: LucideIcon }[] = [
   { key: 'folder', Icon: Folder },
@@ -164,18 +155,16 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const {
     viewer,
-    sites,
-    identities,
     threads,
     centerView,
     activeProjectId,
     activeThreadId,
     sidebarSearch,
     setSidebarSearch,
-    sidebarFilter,
-    setSidebarFilter,
     directoryOpen,
     setDirectoryOpen,
+    archivedThreadsOpen,
+    setArchivedThreadsOpen,
     openProjectDashboard,
     openThread,
     openNewThreadModal,
@@ -187,7 +176,9 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
     getUnreadCountForThread,
     canViewProject,
     isThreadUserPinned,
+    isThreadUserArchived,
     toggleUserThreadPinned,
+    toggleUserThreadArchived,
     userVirtualDirsByViewer,
     userThreadDirByViewer,
     userThreadDraftsByViewer,
@@ -228,18 +219,9 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
   }
 
   const visibleThreads = getVisibleThreads();
+  const archivedCount = visibleThreads.filter((th) => isThreadUserArchived(th.id)).length;
   const rankedThreads: RankedThreadEntry[] = visibleThreads
-    .filter((thread) => {
-      if (sidebarFilter === 'subscribed') {
-        return thread.participants.some((p) => p.address === viewer && p.subscribed);
-      }
-      if (sidebarFilter === 'mentions') {
-        return thread.items.some(
-          (item) => item.type === 'post' && item.mentions.includes(viewer),
-        );
-      }
-      return true;
-    })
+    .filter((thread) => !isThreadUserArchived(thread.id))
     .map((thread) => {
       const proj = getProject(thread.projectId);
       return {
@@ -257,14 +239,15 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
     })
     .filter((entry) => entry.score > 0);
 
-  if (trimmedQuery) {
-    rankedThreads.sort((a, b) => b.score - a.score);
-  } else {
-    rankedThreads.sort(
-      (a, b) =>
-        Number(isThreadUserPinned(b.thread.id)) - Number(isThreadUserPinned(a.thread.id)),
-    );
-  }
+  rankedThreads.sort((a, b) => {
+    const closedDiff =
+      Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed');
+    if (closedDiff !== 0) return closedDiff;
+    if (trimmedQuery) {
+      return b.score - a.score;
+    }
+    return Number(isThreadUserPinned(b.thread.id)) - Number(isThreadUserPinned(a.thread.id));
+  });
 
   const viewerDrafts = userThreadDraftsByViewer[viewer] ?? [];
   const rankedDrafts = viewerDrafts
@@ -460,10 +443,60 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
       .slice(0, 3);
     const canOpenProj = proj !== null && canViewProject(proj);
     const userPinned = isThreadUserPinned(thread.id);
+    const isClosed = thread.status === 'closed';
     const unreadTitle =
       unread === 1
         ? t('unreadCountOne', { count: unread })
         : t('unreadCountMany', { count: unread });
+
+    const hoverActions = (
+      <span className="gl-row-hover-actions">
+        <span
+          role="button"
+          tabIndex={0}
+          data-archive-thread-btn={thread.id}
+          aria-label={t('sidebarArchiveThreadTitle')}
+          title={t('sidebarArchiveThreadTitle')}
+          className="gl-user-pin-btn"
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleUserThreadArchived(thread.id);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              toggleUserThreadArchived(thread.id);
+            }
+          }}
+        >
+          <Archive size={12} aria-hidden="true" />
+        </span>
+        <span
+          role="button"
+          tabIndex={0}
+          aria-pressed={userPinned}
+          aria-label={
+            userPinned ? t('sidebarUnpinThreadTitle') : t('sidebarPinThreadTitle')
+          }
+          title={userPinned ? t('sidebarUnpinThreadTitle') : t('sidebarPinThreadTitle')}
+          className={`gl-user-pin-btn ${userPinned ? 'is-pinned' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleUserThreadPinned(thread.id);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              toggleUserThreadPinned(thread.id);
+            }
+          }}
+        >
+          <Pin size={12} aria-hidden="true" />
+        </span>
+      </span>
+    );
 
     return (
       <button
@@ -471,9 +504,10 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
         type="button"
         draggable
         data-thread-id={thread.id}
+        data-thread-status={thread.status}
         className={`gl-issue-row ${isActive ? 'active' : ''}${
-          isDraggingThread ? ' is-dragging' : ''
-        }`}
+          isClosed ? ' is-closed' : ''
+        }${isDraggingThread ? ' is-dragging' : ''}`}
         style={{ paddingLeft: `${12 + Math.min(depth, 3) * 8}px` }}
         onClick={() => openThread(thread.id)}
         onDragStart={(e) => {
@@ -484,130 +518,140 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
         }}
         onDragEnd={clearDragState}
       >
-        <div className="gl-issue-row-head">
-          <div className="gl-issue-row-title">{thread.title}</div>
-          <span
-            role="button"
-            tabIndex={0}
-            aria-pressed={userPinned}
-            aria-label={
-              userPinned ? t('sidebarUnpinThreadTitle') : t('sidebarPinThreadTitle')
-            }
-            title={userPinned ? t('sidebarUnpinThreadTitle') : t('sidebarPinThreadTitle')}
-            className={`gl-user-pin-btn ${userPinned ? 'is-pinned' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleUserThreadPinned(thread.id);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                e.stopPropagation();
-                toggleUserThreadPinned(thread.id);
-              }
-            }}
-          >
-            <Pin size={12} aria-hidden="true" />
-          </span>
-        </div>
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 5,
-            flexWrap: 'wrap',
-          }}
-        >
-          {thread.projectId !== null && proj && (
-            <span
-              role={canOpenProj ? 'button' : undefined}
-              tabIndex={canOpenProj ? 0 : undefined}
-              className={`gl-project-pill ${canOpenProj ? 'is-clickable' : ''}`}
-              title={
-                canOpenProj
-                  ? t('sidebarOpenProjectTitle', { name: proj.name })
-                  : proj.name
-              }
-              onClick={(e) => {
-                if (!canOpenProj) return;
-                e.stopPropagation();
-                openProjectDashboard(proj.id);
-              }}
-              onKeyDown={(e) => {
-                if (!canOpenProj) return;
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  openProjectDashboard(proj.id);
-                }
-              }}
-            >
-              <FolderKanban size={11} aria-hidden="true" />
-              <span>{proj.name}</span>
-            </span>
-          )}
-
-          <span
-            className={`gl-badge ${thread.status === 'open' ? 'open' : 'closed'}`}
-            style={{ padding: '0 6px', fontSize: 10.5 }}
-          >
-            {thread.status === 'open' ? tc('statusOpen') : tc('statusClosed')}
-          </span>
-
-          {!access.canTalk && (
-            <span
-              className="gl-badge warn"
-              style={{ padding: '0 6px', fontSize: 10.5 }}
-            >
-              {tc('permRead')}
-            </span>
-          )}
-        </div>
-
-        <div className="gl-issue-row-meta">
-          <span className="mono">
-            #{thread.iid} ·{' '}
-            {postCount === 1
-              ? t('messageCountOne', { count: postCount })
-              : t('messageCountMany', { count: postCount })}
-          </span>
-
-          <div
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-            }}
-          >
-            {runningCount > 0 && (
-              <span className="gl-badge warn">
-                <span className="gl-spinner" />
-                {runningCount}
+        {isClosed ? (
+          <div className="gl-issue-row-compact">
+            <div className="gl-issue-row-title" title={thread.title}>
+              {thread.title}
+            </div>
+            <div className="gl-issue-row-compact-right">
+              {unread > 0 && (
+                <span
+                  className="gl-msg-count is-new"
+                  title={unreadTitle}
+                  aria-label={unreadTitle}
+                >
+                  <MessageSquare size={11} aria-hidden="true" />
+                  <span>{unread}</span>
+                </span>
+              )}
+              <span className="gl-badge closed gl-closed-silent-badge">
+                {tc('statusClosed')}
               </span>
-            )}
-            {thread.hopGuard.paused && (
-              <span className="gl-badge err">{t('sidebarHopPaused')}</span>
-            )}
-            {unread > 0 && (
-              <span
-                className="gl-msg-count is-new"
-                title={unreadTitle}
-                aria-label={unreadTitle}
-              >
-                <MessageSquare size={12} aria-hidden="true" />
-                <span>{unread}</span>
-              </span>
-            )}
-            {subscribedAddrs.length > 0 && (
-              <span className="avatar-stack">
-                {subscribedAddrs.map((addr) => (
-                  <Avatar key={addr} address={addr} size="xs" />
-                ))}
-              </span>
-            )}
+              {hoverActions}
+            </div>
           </div>
-        </div>
+        ) : (
+          <>
+            <div className="gl-issue-row-head">
+              <div className="gl-issue-row-title">{thread.title}</div>
+              {hoverActions}
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 5,
+                flexWrap: 'wrap',
+              }}
+            >
+              {thread.projectId !== null && proj && (
+                <span
+                  role={canOpenProj ? 'button' : undefined}
+                  tabIndex={canOpenProj ? 0 : undefined}
+                  className={`gl-project-pill ${canOpenProj ? 'is-clickable' : ''}`}
+                  title={
+                    canOpenProj
+                      ? t('sidebarOpenProjectTitle', { name: proj.name })
+                      : proj.name
+                  }
+                  onClick={(e) => {
+                    if (!canOpenProj) return;
+                    e.stopPropagation();
+                    openProjectDashboard(proj.id);
+                  }}
+                  onKeyDown={(e) => {
+                    if (!canOpenProj) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openProjectDashboard(proj.id);
+                    }
+                  }}
+                >
+                  <FolderKanban size={11} aria-hidden="true" />
+                  <span>{proj.name}</span>
+                </span>
+              )}
+
+              <span
+                className="gl-badge open"
+                style={{ padding: '0 6px', fontSize: 10.5 }}
+              >
+                {tc('statusOpen')}
+              </span>
+
+              {!access.canTalk && (
+                <span
+                  className="gl-badge warn"
+                  style={{ padding: '0 6px', fontSize: 10.5 }}
+                >
+                  {tc('permRead')}
+                </span>
+              )}
+            </div>
+
+            <div className="gl-issue-row-meta">
+              <span className="mono">
+                #{thread.iid} ·{' '}
+                {postCount === 1
+                  ? t('messageCountOne', { count: postCount })
+                  : t('messageCountMany', { count: postCount })}
+              </span>
+
+              <div
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                {runningCount > 0 && (
+                  <span
+                    className="gl-left-silent-running"
+                    data-running-count={runningCount}
+                    title={tc('runRunning')}
+                    aria-label={tc('runRunning')}
+                  >
+                    <span className="gl-silent-dots" aria-hidden="true">
+                      <span />
+                      <span />
+                      <span />
+                    </span>
+                    {runningCount > 1 && <span>{runningCount}</span>}
+                  </span>
+                )}
+                {unread > 0 && (
+                  <span
+                    className="gl-msg-count is-new"
+                    title={unreadTitle}
+                    aria-label={unreadTitle}
+                  >
+                    <MessageSquare size={12} aria-hidden="true" />
+                    <span>{unread}</span>
+                  </span>
+                )}
+                {subscribedAddrs.length > 0 && (
+                  <span className="avatar-stack">
+                    {subscribedAddrs.map((addr) => (
+                      <Avatar key={addr} address={addr} size="xs" />
+                    ))}
+                  </span>
+                )}
+              </div>
+            </div>
+          </>
+        )}
       </button>
     );
   };
@@ -859,10 +903,7 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
   );
   const showDefaultFolder = !trimmedQuery || uncategorizedThreads.length > 0 || rootDirs.length === 0;
   const draftsIsExpanded = Boolean(trimmedQuery) || !draftsDirCollapsed;
-  const showDraftsFolder =
-    !trimmedQuery ||
-    rankedDrafts.length > 0 ||
-    fuzzyQueryScore(trimmedQuery, [t('sidebarDraftsFolderName')]) > 0;
+  const showDraftsFolder = rankedDrafts.length > 0;
 
   return (
     <aside className="gl-left">
@@ -1013,21 +1054,6 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
           >
             {t('sidebarNewFolderBtn')}
           </button>
-        </div>
-
-        <div className="gl-filter-bar" role="tablist" aria-label={t('sidebarFilterThreadsAria')}>
-          {THREAD_FILTER_TABS.map((tab) => (
-            <button
-              key={tab.key}
-              type="button"
-              role="tab"
-              aria-selected={sidebarFilter === tab.key}
-              className={`gl-filter-btn ${sidebarFilter === tab.key ? 'active' : ''}`}
-              onClick={() => setSidebarFilter(tab.key)}
-            >
-              {t(tab.labelKey)}
-            </button>
-          ))}
         </div>
       </div>
 
@@ -1222,19 +1248,26 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
       <div className="gl-left-footer">
         <button
           type="button"
-          className={`gl-left-directory-btn${directoryOpen ? ' active' : ''}`}
+          className={`gl-left-footer-icon-btn${directoryOpen ? ' active' : ''}`}
           title={t('sidebarDirectoryTitle')}
+          aria-label={t('topbarDirectory')}
           aria-haspopup="dialog"
           aria-expanded={directoryOpen}
           onClick={() => setDirectoryOpen(true)}
         >
-          <span className="gl-left-directory-main">
-            <Globe size={15} aria-hidden="true" />
-            <span>{t('topbarDirectory')}</span>
-          </span>
-          <span className="gl-badge" style={{ padding: '0 6px', fontSize: 10.5 }}>
-            {identities.length} · {sites.length}
-          </span>
+          <Globe size={15} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className={`gl-left-footer-icon-btn${archivedThreadsOpen ? ' active' : ''}`}
+          title={t('sidebarArchivedThreadsTitle', { count: archivedCount })}
+          aria-label={t('archivedThreadsModalTitle')}
+          aria-haspopup="dialog"
+          aria-expanded={archivedThreadsOpen}
+          onClick={() => setArchivedThreadsOpen(true)}
+        >
+          <Archive size={15} aria-hidden="true" />
+          {archivedCount > 0 && <span className="gl-footer-dot" aria-hidden="true" />}
         </button>
       </div>
       {resizeHandle}

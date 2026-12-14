@@ -718,7 +718,7 @@ impl FederationEngine {
                 .contains(crate::federation::blobs::MISAKA_FILE_PREFIX)
         {
             if let Some(meta) = sqlx::query(
-                "SELECT t.current_attempt_id, t.status, t.conversation_address, t.turn_kind
+                "SELECT t.current_attempt_id, t.status, t.conversation_address, t.turn_kind, t.input_snapshot
                  FROM fed_turn_attempts a
                  JOIN fed_turns t ON t.id = a.turn_id
                  WHERE a.site_id = $1 AND a.id = $2",
@@ -732,6 +732,8 @@ impl FederationEngine {
                 let cur_status: String = meta.get(1);
                 let conv_addr: String = meta.get(2);
                 let kind: String = meta.get(3);
+                let input_snapshot: String = meta.get(4);
+                let ws_key = Self::workspace_key_for_input_snapshot(&input_snapshot, &conv_addr);
                 let terminal = matches!(
                     cur_status.as_str(),
                     "completed" | "failed" | "cancelled" | "uncertain"
@@ -741,7 +743,7 @@ impl FederationEngine {
                     && kind == "normal"
                 {
                     let (rewritten, imported) = self
-                        .rewrite_outbound_file_refs(&conv_addr, &req.final_text)
+                        .rewrite_outbound_file_refs(&ws_key, &req.final_text)
                         .await?;
                     req.final_text = rewritten;
                     for m in imported {

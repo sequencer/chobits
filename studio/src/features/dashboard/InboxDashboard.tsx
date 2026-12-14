@@ -59,7 +59,7 @@ export function InboxDashboard() {
     markAllThreadsRead,
     setViewerThreadSubscribed,
     getProject,
-    getThreadAccess,
+    canDecideMailHold,
     getVisibleProjects,
     getVisiblePendingMailHolds,
     getUnreadCountForThread,
@@ -124,7 +124,7 @@ export function InboxDashboard() {
                 key={hold.id}
                 hold={hold}
                 thread={holdThread}
-                canDecide={getThreadAccess(holdThread).canTalk}
+                canDecide={canDecideMailHold(hold)}
                 variant="dashboard"
               />
             ))

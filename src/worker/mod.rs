@@ -61,6 +61,10 @@ impl WorkerClient {
         }
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(tok) = &self.token {
             req.bearer_auth(tok)
@@ -313,6 +317,176 @@ impl TurnExecutionContext {
         false
     }
 
+    /// Resolve any per-turn `sandbox_mode` / `permission` hint attached to the payload metadata.
+    pub fn permission_hint(&self) -> Option<String> {
+        let payload = self.turn.input_snapshot.get("payload")?;
+        let meta = payload.get("metadata").and_then(Value::as_object);
+        let raw = meta
+            .and_then(|m| m.get("permission").or_else(|| m.get("sandbox_mode")))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                payload
+                    .get("permission")
+                    .or_else(|| payload.get("sandbox_mode"))
+                    .and_then(Value::as_str)
+            })?
+            .trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(raw.to_owned())
+        }
+    }
+
+    /// Build the canonical/web link to the original wake-up message that triggered this turn, if any.
+    pub fn wake_message_link(&self) -> Option<String> {
+        let snap = &self.turn.input_snapshot;
+        let meta = snap
+            .get("payload")
+            .and_then(|p| p.get("metadata"))
+            .and_then(Value::as_object);
+        let site = snap
+            .get("origin_site")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local");
+        let base = self.client.base_url().trim_end_matches('/');
+
+        if let Some(tid) = meta
+            .and_then(|m| m.get("studio_thread_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let frag = meta
+                .and_then(|m| m.get("studio_post_seq"))
+                .and_then(Value::as_i64)
+                .map(|seq| format!("#post-{seq}"))
+                .unwrap_or_default();
+            if !base.is_empty() {
+                return Some(format!("{base}/threads/{tid}{frag}"));
+            }
+            if let Some(link) = meta
+                .and_then(|m| m.get("wake_link"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(link.to_owned());
+            }
+            return Some(format!("misaka-thread://{site}/{tid}{frag}"));
+        }
+
+        snap.get("origin_message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|msg_id| format!("misaka-mail://{site}/{msg_id}"))
+    }
+
+    /// Format a compact `[Wake-up Context]` header pointing the agent to the original wake-up
+    /// message and the MCP/HTTP endpoint for loading full thread or mailbox history.
+    pub fn wake_context_header(&self) -> Option<String> {
+        let snap = &self.turn.input_snapshot;
+        let meta = snap
+            .get("payload")
+            .and_then(|p| p.get("metadata"))
+            .and_then(Value::as_object);
+        let site = snap
+            .get("origin_site")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local");
+        let base = self.client.base_url().trim_end_matches('/');
+
+        if let Some(tid) = meta
+            .and_then(|m| m.get("studio_thread_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let seq_opt = meta
+                .and_then(|m| m.get("studio_post_seq"))
+                .and_then(Value::as_i64);
+            let frag = seq_opt
+                .map(|seq| format!("#post-{seq}"))
+                .unwrap_or_default();
+            let canonical_uri = meta
+                .and_then(|m| m.get("wake_link"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("misaka-thread://{site}/{tid}{frag}"));
+            let web_link = if !base.is_empty() {
+                format!("{base}/threads/{tid}{frag}")
+            } else {
+                canonical_uri.clone()
+            };
+            let api_link = if !base.is_empty() {
+                format!("{base}/fed/v1/threads/{tid}")
+            } else {
+                canonical_uri.clone()
+            };
+
+            let mut details = vec![format!("URI: {canonical_uri}")];
+            if let Some(iid) = meta
+                .and_then(|m| m.get("studio_thread_iid"))
+                .and_then(Value::as_i64)
+            {
+                let title = meta
+                    .and_then(|m| m.get("studio_thread_title"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!(" \"{t}\""))
+                    .unwrap_or_default();
+                details.push(format!("Thread #{iid}{title}"));
+            }
+            if let Some(seq) = seq_opt {
+                details.push(format!("post #{seq}"));
+            }
+            if let Some(sender) = meta
+                .and_then(|m| m.get("invoked_by"))
+                .and_then(Value::as_str)
+                .or_else(|| snap.get("from").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                details.push(format!("from {sender}"));
+            }
+            return Some(format!(
+                "[Wake-up Context]\nOriginal wake-up message: {web_link} ({})\n\
+                 Thread context: call MCP tool `misaka_thread_context` with link \"{canonical_uri}\" \
+                 (or GET {api_link}) to read full thread history.",
+                details.join(" · ")
+            ));
+        }
+
+        if let Some(msg_id) = snap
+            .get("origin_message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mail_uri = format!("misaka-mail://{site}/{msg_id}");
+            let sender = snap
+                .get("from")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            return Some(format!(
+                "[Wake-up Context]\nOriginal wake-up message: {mail_uri} (from {sender})\n\
+                 Thread/mail context: call MCP tool `misaka_mailbox` to inspect full correspondence history."
+            ));
+        }
+
+        None
+    }
+
     /// Build a portable prompt carrying prior canonical state (latest compaction summary plus
     /// canonical messages strictly after `through_seq`) and any new snapshotted correspondence,
     /// without replaying native tool calls (`docs/harness-design.md` Section 5 & 6).
@@ -369,6 +543,9 @@ impl TurnExecutionContext {
                 mail_block.push_str(&format!("- [{kind}] from {from}: {text}\n"));
             }
             parts.push(mail_block);
+        }
+        if let Some(wake_hdr) = self.wake_context_header() {
+            parts.push(wake_hdr);
         }
         parts.push(self.prompt_text());
         parts.join("\n\n")

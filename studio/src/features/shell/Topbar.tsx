@@ -159,7 +159,7 @@ export function Topbar() {
         <button
           type="button"
           className={`btn-sm ${centerView === 'settings' ? 'btn-confirm' : ''}`}
-          onClick={openUserSettings}
+          onClick={() => openUserSettings()}
           title={t('topbarSettingsTitle')}
           aria-current={centerView === 'settings' ? 'page' : undefined}
         >
