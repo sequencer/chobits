@@ -35,6 +35,8 @@ pub struct ConfigureArgs {
     pub codex_bin: Option<String>,
     pub meka_wrapper: Option<String>,
     pub meka_url: Option<String>,
+    pub agy_wrapper: Option<String>,
+    pub agy_bin: Option<String>,
     pub non_interactive: bool,
     pub print: bool,
 }
@@ -135,6 +137,8 @@ Configure Options:
   --codex-bin <PATH>         Codex CLI binary path or name
   --meka-wrapper <PATH>      Meka worker wrapper executable or name
   --meka-url <URL>           Optional Meka daemon URL
+  --agy-wrapper <PATH>       Antigravity worker wrapper executable or name
+  --agy-bin <PATH>           Antigravity CLI (`agy`) binary path or name
   --non-interactive          Write configuration without interactive prompts
   --print                    Print generated config to stdout
 
@@ -259,7 +263,9 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
                 || arg.starts_with("--codex-wrapper")
                 || arg.starts_with("--codex-bin")
                 || arg.starts_with("--meka-wrapper")
-                || arg.starts_with("--meka-url") =>
+                || arg.starts_with("--meka-url")
+                || arg.starts_with("--agy-wrapper")
+                || arg.starts_with("--agy-bin") =>
             {
                 let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
                     unreachable!();
@@ -277,6 +283,8 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
                     "--codex-bin" => parsed.codex_bin = Some(val),
                     "--meka-wrapper" => parsed.meka_wrapper = Some(val),
                     "--meka-url" => parsed.meka_url = Some(val),
+                    "--agy-wrapper" => parsed.agy_wrapper = Some(val),
+                    "--agy-bin" => parsed.agy_bin = Some(val),
                     _ => bail!("Unknown option '{flag}'. Run `misakas --help` for usage."),
                 }
             }
@@ -541,6 +549,8 @@ pub fn run_configure(
     let detected_codex_wrapper = find_executable("misaka-worker-codex", &extra_dirs);
     let detected_codex_bin = find_executable("codex", &[]);
     let detected_meka_wrapper = find_executable("misaka-worker-meka", &extra_dirs);
+    let detected_agy_wrapper = find_executable("misaka-worker-agy", &extra_dirs);
+    let detected_agy_bin = find_executable("agy", &[]);
     let detected_bwrap = find_executable("bwrap", &[]);
 
     let mut preview_harnesses = Vec::new();
@@ -559,13 +569,21 @@ pub fn run_configure(
     {
         preview_harnesses.push("meka".to_owned());
     }
+    if detected_agy_bin.is_some()
+        || args.agy_bin.is_some()
+        || existing_site
+            .as_ref()
+            .is_some_and(|s| s.worker_entries.iter().any(|e| e.name == "agy"))
+    {
+        preview_harnesses.push("agy".to_owned());
+    }
     let preview_features = detect_site_features(preview_harnesses);
 
     writeln!(writer, "Misakas configuration wizard")?;
     writeln!(writer, "Target config: {}", target_path.display())?;
     writeln!(
         writer,
-        "Detected executables: misaka-worker-codex={}, codex={}, misaka-worker-meka={}, bwrap={}",
+        "Detected executables: misaka-worker-codex={}, codex={}, misaka-worker-meka={}, misaka-worker-agy={}, agy={}, bwrap={}",
         detected_codex_wrapper
             .as_ref()
             .map(|p| p.display().to_string())
@@ -575,6 +593,14 @@ pub fn run_configure(
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "not found".into()),
         detected_meka_wrapper
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".into()),
+        detected_agy_wrapper
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".into()),
+        detected_agy_bin
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "not found".into()),
@@ -631,6 +657,9 @@ pub fn run_configure(
     let existing_meka = existing_site
         .as_ref()
         .and_then(|s| s.worker_entries.iter().find(|e| e.name == "meka"));
+    let existing_agy = existing_site
+        .as_ref()
+        .and_then(|s| s.worker_entries.iter().find(|e| e.name == "agy"));
 
     let mut workspaces_dir = args
         .workspaces_dir
@@ -656,6 +685,16 @@ pub fn run_configure(
         .meka_url
         .clone()
         .or_else(|| existing_meka.and_then(|e| e.meka_url.clone()))
+        .unwrap_or_default();
+    let mut agy_wrapper = args
+        .agy_wrapper
+        .clone()
+        .or_else(|| existing_agy.and_then(|e| e.wrapper.clone()))
+        .unwrap_or_else(|| "misaka-worker-agy".into());
+    let mut agy_bin = args
+        .agy_bin
+        .clone()
+        .or_else(|| existing_agy.and_then(|e| e.harness_bin.clone()))
         .unwrap_or_default();
     let mut directory_url = args
         .directory_url
@@ -736,6 +775,13 @@ pub fn run_configure(
                 &default_pub,
             )?;
         }
+        agy_wrapper = prompt_value(reader, writer, "Antigravity wrapper path or command", &agy_wrapper)?;
+        agy_bin = prompt_value(
+            reader,
+            writer,
+            "Antigravity CLI (`agy`) binary (leave empty to auto-find `agy` in PATH)",
+            &agy_bin,
+        )?;
     }
 
     let parsed_addr: SocketAddr = listen_addr
@@ -746,6 +792,7 @@ pub fn run_configure(
     let public_url_opt = non_empty(Some(public_url));
     let codex_bin_opt = non_empty(Some(codex_bin));
     let meka_url_opt = non_empty(Some(meka_url));
+    let agy_bin_opt = non_empty(Some(agy_bin));
     let directory_url_opt = non_empty(Some(directory_url));
 
     let mut entries: Vec<ManagedWorkerSpec> = Vec::new();
@@ -777,6 +824,21 @@ pub fn run_configure(
             env: Default::default(),
         });
         configured_harnesses.push("meka".to_owned());
+    }
+    if agy_bin_opt.is_some() || agy_wrapper != "misaka-worker-agy" {
+        entries.push(ManagedWorkerSpec {
+            name: "agy".into(),
+            wrapper: Some(agy_wrapper),
+            harness: Some("agy".into()),
+            harness_bin: agy_bin_opt,
+            meka_url: None,
+            permission: None,
+            enabled: Some(true),
+            env: Default::default(),
+        });
+        configured_harnesses.push("agy".to_owned());
+    } else if detected_agy_bin.is_some() {
+        configured_harnesses.push("agy".to_owned());
     }
 
     let final_features = {
@@ -1301,5 +1363,57 @@ mod tests {
         assert!(written.contains("[site]"));
         let loaded = Settings::load_from_path(Some(&cfg_toml)).unwrap();
         assert_eq!(loaded.site().unwrap().site_id, "toml-box");
+    }
+
+    #[test]
+    fn configure_wizard_supports_agy_flags_and_entries() {
+        assert_eq!(
+            parse_args([
+                OsString::from("misakas"),
+                OsString::from("configure"),
+                OsString::from("--non-interactive"),
+                OsString::from("--agy-wrapper=/opt/misaka-worker-agy"),
+                OsString::from("--agy-bin=/opt/agy"),
+            ])
+            .unwrap(),
+            CliCommand::Configure(ConfigureArgs {
+                non_interactive: true,
+                agy_wrapper: Some("/opt/misaka-worker-agy".into()),
+                agy_bin: Some("/opt/agy".into()),
+                ..ConfigureArgs::default()
+            })
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("agy.json");
+        let mut out = Vec::new();
+        run_configure(
+            ConfigureArgs {
+                config: Some(cfg.clone()),
+                site_id: Some("agy-box".into()),
+                listen: Some("127.0.0.1:18789".into()),
+                state_dir: Some(dir.path().join("agy-state")),
+                agy_wrapper: Some("/opt/misaka-worker-agy".into()),
+                agy_bin: Some("/opt/agy".into()),
+                non_interactive: true,
+                ..ConfigureArgs::default()
+            },
+            &mut Cursor::new(Vec::<u8>::new()),
+            &mut out,
+        )
+        .unwrap();
+        let loaded = Settings::load_from_path(Some(&cfg)).unwrap();
+        let site = loaded.site().unwrap();
+        assert_eq!(site.worker_entries.len(), 1);
+        assert_eq!(site.worker_entries[0].name, "agy");
+        assert_eq!(
+            site.worker_entries[0].wrapper.as_deref(),
+            Some("/opt/misaka-worker-agy")
+        );
+        assert_eq!(site.worker_entries[0].harness.as_deref(), Some("agy"));
+        assert_eq!(
+            site.worker_entries[0].harness_bin.as_deref(),
+            Some("/opt/agy")
+        );
     }
 }

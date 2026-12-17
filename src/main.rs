@@ -113,13 +113,18 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
 
     let transport = SpiffeTransport::initialize(&config).await?;
     site.validate_spiffe_mode(&transport)?;
+    if site.peer_listen_addr.is_some() && transport.svid.is_none() {
+        anyhow::bail!(
+            "site.http.peer_listen_addr requires an active SPIFFE X.509-SVID transport (§2.3)"
+        );
+    }
     let peer_addr = match (&transport.svid, site.peer_listen_addr) {
-        (_, Some(addr)) => Some(addr),
+        (Some(_), Some(addr)) => Some(addr),
         (Some(_), None) => Some(SocketAddr::new(
             site.listen_addr.ip(),
             site.listen_addr.port().saturating_add(1),
         )),
-        (None, None) => None,
+        (None, _) => None,
     };
     let peer_listener = if let Some(addr) = peer_addr {
         Some(tokio::net::TcpListener::bind(addr).await?)
@@ -140,9 +145,13 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
     tracing::info!(site = engine.site_id(), "Federation site ready");
 
     let extra_wrapper_dirs = runtime_wrapper_dirs();
-    let supervisor =
-        WorkerSupervisor::spawn(&site, &format!("http://{local_addr}"), &extra_wrapper_dirs)
-            .await?;
+    let supervisor = WorkerSupervisor::spawn_with_engine(
+        &site,
+        &format!("http://{local_addr}"),
+        &extra_wrapper_dirs,
+        Some(engine.clone()),
+    )
+    .await?;
     engine.attach_worker_supervisor(supervisor.view());
     let sup_shutdown_tx = supervisor.shutdown_trigger();
     let (srv_shutdown_tx, srv_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -157,16 +166,10 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
         .as_deref()
         .and_then(|path| resolve_studio_dist(Some(path)))
         .or_else(|| resolve_studio_dist(Some(Path::new("studio/dist"))));
-    let base_routes = if peer_listener.is_some() {
-        misakas::federation::http::local_routes(engine.clone())
-    } else {
-        misakas::federation::http::routes(engine.clone())
-    };
+    // §2.3 Listener Isolation: local listener NEVER exposes /fed/v1/inbox or /fed/v1/peer/*.
+    let base_routes = misakas::federation::http::local_routes(engine.clone());
     let mut local_app = base_routes
-        .merge(local_ui_support_routes(
-            supervisor.view(),
-            explicit_studio_dist.is_none(),
-        ))
+        .merge(local_ui_support_routes(explicit_studio_dist.is_none()))
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
     if let Some((studio_dist, studio_index)) = explicit_studio_dist {
         local_app = local_app
@@ -200,21 +203,8 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
                 },
             )?;
         }
-        (Some(peer_listener), Some(peer_addr), None) => {
-            let peer_app = misakas::federation::http::peer_routes(engine)
-                .layer(DefaultBodyLimit::max(site.max_body_bytes));
-            tracing::info!(
-                local_address = %local_addr,
-                peer_address = %peer_addr,
-                "Site listening (split local HTTP + peer HTTP)"
-            );
-            tokio::try_join!(
-                serve_axum_until(local_listener, local_app, srv_shutdown_rx.clone()),
-                serve_axum_until(peer_listener, peer_app, srv_shutdown_rx),
-            )?;
-        }
         _ => {
-            tracing::info!(address = %local_addr, protocol = "http", "Site listening");
+            tracing::info!(address = %local_addr, protocol = "http", "Site listening (local-only; peer mTLS inactive)");
             serve_axum_until(local_listener, local_app, srv_shutdown_rx).await?;
         }
     }
@@ -223,22 +213,13 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
     Ok(())
 }
 
-fn local_ui_support_routes(
-    workers: misakas::supervisor::WorkerSupervisorView,
-    serve_unmounted_placeholder: bool,
-) -> axum::Router {
+fn local_ui_support_routes(serve_unmounted_placeholder: bool) -> axum::Router {
     use axum::{
-        Json, Router,
-        extract::State,
+        Router,
         http::{StatusCode, header::CONTENT_TYPE},
         response::IntoResponse,
         routing::get,
     };
-    async fn list_local_workers(
-        State(workers): State<misakas::supervisor::WorkerSupervisorView>,
-    ) -> impl IntoResponse {
-        Json(workers.snapshot().await)
-    }
     async fn unmounted_studio_root() -> impl IntoResponse {
         (
             StatusCode::OK,
@@ -246,9 +227,7 @@ fn local_ui_support_routes(
             "<!doctype html><html><head><meta charset=\"utf-8\"><title>Misakas Studio — Misakas Console</title></head><body>Misakas Studio bundle not mounted; build studio/dist.</body></html>",
         )
     }
-    let mut router = Router::new()
-        .route("/fed/v1/local/workers", get(list_local_workers))
-        .with_state(workers);
+    let mut router = Router::new();
     if serve_unmounted_placeholder {
         router = router.route("/", get(unmounted_studio_root));
     }
