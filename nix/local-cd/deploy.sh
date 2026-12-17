@@ -11,7 +11,7 @@ SYSTEM="${MISAKAS_CD_SYSTEM:-x86_64-linux}"
 LISTEN="${MISAKAS_LISTEN_ADDR:?MISAKAS_LISTEN_ADDR is required}"
 
 USER_NAME="${USER:-$(id -un)}"
-PATH="$TOOLS_ROOT/sqlite/bin${PATH:+:$PATH}:/etc/profiles/per-user/$USER_NAME/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+PATH="$TOOLS_ROOT/sqlite-bin/bin:$TOOLS_ROOT/sqlite/bin${PATH:+:$PATH}:/etc/profiles/per-user/$USER_NAME/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin:/usr/bin:/bin"
 export PATH
 
 mkdir -p "$CD_ROOT/logs"
