@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""Pure Python stdlib Misakas worker adapter for Antigravity CLI (`agy`)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from typing import Any
+
+from misaka_worker import (
+    HarnessBinding,
+    TurnContext,
+    TurnResult,
+    WorkerClient,
+    WorkerConfig,
+    load_worker_config,
+    normalize_permission,
+    run_forever,
+    stream_process_pipes,
+    terminate_process_group,
+)
+
+
+VALID_AGY_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+
+_SESSION_LOST_MARKERS = (
+    "unknown conversation",
+    "session not found",
+    "no such conversation",
+    "trajectory not found",
+)
+
+
+def agy_cli_flags_for_permission(permission: str | None) -> list[str]:
+    """Return `agy` CLI flags for a normalized Misakas permission tier.
+
+    `agy` 1.5.29 parses `--print` as a string flag (`--print="prompt"`), which
+    consumes `--output-format` if passed bare and rejects stdin when empty.
+    Omitting `--print` with `--input-format text --output-format stream-json`
+    enters headless print mode and reads the prompt cleanly from `stdin` + EOF.
+    Never passes `--sandbox` by default.
+    """
+    norm = normalize_permission(permission) or "full-access"
+    base = [
+        "--input-format",
+        "text",
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+    ]
+    if norm == "full-access":
+        return base + ["--mode", "auto", "--dangerously-skip-permissions"]
+    if norm == "workspace-write":
+        return base + ["--mode", "accept-edits", "--dangerously-skip-permissions"]
+    return base + ["--mode", "plan"]
+
+
+def _is_session_lost_message(text: str) -> bool:
+    low = text.lower()
+    if not low:
+        return False
+    if any(marker in low for marker in _SESSION_LOST_MARKERS):
+        return True
+    if "conversation" in low and "not found" in low:
+        return True
+    if "trajectory" in low and "not found" in low:
+        return True
+    if "--conversation" in low and (
+        "rejected" in low or "unknown" in low or "not found" in low
+    ):
+        return True
+    return False
+
+
+def _extract_session_id(obj: dict[str, Any]) -> str:
+    for container_key in ("init", "result", "step_update", "session"):
+        sub = obj.get(container_key)
+        if isinstance(sub, dict):
+            for key in ("conversation_id", "session_id"):
+                val = sub.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    for key in ("conversation_id", "session_id"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_assistant_text_from_message(obj: dict[str, Any]) -> str:
+    msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict):
+                txt = block.get("text") or block.get("content")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+            elif isinstance(block, str) and block:
+                parts.append(block)
+        if parts:
+            return "".join(parts)
+    for key in ("text", "response", "final_text"):
+        val = msg.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _deliver_stdin_best_effort(proc: subprocess.Popen[bytes], prompt: str) -> None:
+    """Write UTF-8 `prompt` to `proc.stdin` and close (EOF), tolerating early exit."""
+    stdin = proc.stdin
+    if stdin is None:
+        raise RuntimeError("Process stdin pipe is not available")
+    data = prompt.encode("utf-8")
+    try:
+        stdin.write(data)
+        stdin.flush()
+    except (BrokenPipeError, OSError):
+        # Child (e.g. `agy --conversation <missing>`) may exit before reading stdin.
+        pass
+    finally:
+        try:
+            stdin.close()
+        except OSError:
+            pass
+
+
+class AgyWorkerAdapter:
+    """One-shot CLI Misakas adapter for Antigravity CLI (`agy`)."""
+
+    def __init__(self, cfg: WorkerConfig, agy_bin: str) -> None:
+        self.cfg = cfg
+        self.harness_name = cfg.harness_name
+        self.agy_bin = agy_bin
+        self.supports_steer = False
+        self._active_lock = threading.Lock()
+        self._active_aborts: dict[int, Any] = {}
+        self._next_abort_token = 0
+
+    def abort_execution(self) -> None:
+        with self._active_lock:
+            callbacks = list(self._active_aborts.values())
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _register_abort(self, fn: Any) -> int:
+        with self._active_lock:
+            self._next_abort_token += 1
+            tok = self._next_abort_token
+            self._active_aborts[tok] = fn
+            return tok
+
+    def _unregister_abort(self, tok: int) -> None:
+        with self._active_lock:
+            self._active_aborts.pop(tok, None)
+
+    def execute_turn(self, ctx: TurnContext) -> TurnResult:
+        # 1. Non-prompt pre-flight checks strictly BEFORE ctx.enter_running()
+        resolved_bin = shutil.which(self.agy_bin)
+        if not resolved_bin:
+            return TurnResult(
+                state="failed",
+                final_text="",
+                summary=f"agy binary not found: {self.agy_bin}",
+                harness_binding=ctx.make_binding(),
+            )
+
+        effort_raw = ctx.reasoning_effort_hint()
+        effort_val: str | None = None
+        if effort_raw is not None:
+            effort_norm = effort_raw.strip().lower()
+            if effort_norm not in VALID_AGY_EFFORTS:
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary=f"Unsupported agy reasoning effort hint: {effort_raw!r}",
+                    harness_binding=ctx.make_binding(),
+                )
+            effort_val = effort_norm
+
+        bound_sid = ctx.bound_session_id().strip()
+        is_resume = bool(bound_sid)
+
+        raw_cmd = [resolved_bin]
+        raw_cmd.extend(agy_cli_flags_for_permission(ctx.effective_permission))
+        if bound_sid:
+            raw_cmd.extend(["--conversation", bound_sid])
+        model = ctx.model_hint()
+        if model:
+            raw_cmd.extend(["--model", model])
+        if effort_val:
+            raw_cmd.extend(["--effort", effort_val])
+
+        sandboxed_cmd = ctx.build_sandboxed_command(raw_cmd)
+        child_env = ctx.scrubbed_env()
+        prompt = ctx.build_prompt()
+
+        # 2. Mandatory seq=0 barrier BEFORE spawning agy or delivering prompt
+        if not ctx.enter_running():
+            return TurnResult(
+                state="cancelled",
+                final_text="",
+                summary="Cancelled or lease terminated before execution",
+                harness_binding=ctx.make_binding(),
+            )
+
+        # 3. Launch child strictly after enter_running() returns True
+        proc_lock = threading.Lock()
+        proc_ref: list[subprocess.Popen[bytes] | None] = [None]
+        aborted_ev = threading.Event()
+        abort_reason: list[str] = []
+
+        def _abort_this_turn(reason: str = "Aborted") -> None:
+            if reason and not abort_reason:
+                abort_reason.append(reason)
+            aborted_ev.set()
+            with proc_lock:
+                p = proc_ref[0]
+            if p is not None:
+                terminate_process_group(p)
+
+        abort_tok = self._register_abort(_abort_this_turn)
+        ctx.set_abort_handler(_abort_this_turn)
+
+        # Stream parsing & pre-resume hold state (Section 3.2 & 4.2)
+        parse_lock = threading.Lock()
+        resume_confirmed = not is_resume
+        held_frames: list[str] = []
+        observed_sid = bound_sid
+        streamed_deltas: list[str] = []
+        last_step_response = ""
+        last_assistant_text = ""
+        result_response: str | None = None
+        result_status = ""
+        result_error = ""
+        finished_reason = ""
+        saw_session_lost = False
+        session_lost_summary = ""
+        stderr_lines: list[str] = []
+
+        def _confirm_resume_locked() -> list[str]:
+            nonlocal resume_confirmed
+            if resume_confirmed:
+                return []
+            resume_confirmed = True
+            flushed = list(held_frames)
+            held_frames.clear()
+            return flushed
+
+        def _emit_or_hold_locked(line: str) -> list[str]:
+            if resume_confirmed:
+                return [line]
+            held_frames.append(line)
+            return []
+
+        def _on_stdout_line(line: str) -> None:
+            nonlocal observed_sid, last_step_response, last_assistant_text
+            nonlocal result_response, result_status, result_error, finished_reason
+            nonlocal saw_session_lost, session_lost_summary
+
+            to_emit: list[str] = []
+            sid_to_bind: str | None = None
+
+            stripped = line.strip()
+            obj: dict[str, Any] | None = None
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        obj = parsed
+                except json.JSONDecodeError:
+                    obj = None
+
+            with parse_lock:
+                if obj is None:
+                    if _is_session_lost_message(line) and not resume_confirmed:
+                        saw_session_lost = True
+                        if not session_lost_summary:
+                            session_lost_summary = line.strip()
+                    to_emit.extend(_emit_or_hold_locked(line))
+                else:
+                    ev_name = str(obj.get("event") or obj.get("type") or "").strip().lower()
+                    ev_sid = _extract_session_id(obj)
+
+                    if ev_name == "init":
+                        to_emit.extend(_confirm_resume_locked())
+                        if ev_sid:
+                            observed_sid = ev_sid
+                            sid_to_bind = ev_sid
+                        to_emit.extend(_emit_or_hold_locked(line))
+
+                    elif ev_name == "step_update":
+                        to_emit.extend(_confirm_resume_locked())
+                        if ev_sid:
+                            observed_sid = ev_sid
+                            sid_to_bind = ev_sid
+                        su = (
+                            obj.get("step_update")
+                            if isinstance(obj.get("step_update"), dict)
+                            else obj
+                        )
+                        step_type = str(su.get("step_type") or "").strip().lower()
+                        delta = su.get("text_delta")
+                        if not isinstance(delta, str):
+                            delta = su.get("delta") if isinstance(su.get("delta"), str) else None
+                        if isinstance(delta, str) and delta and step_type not in (
+                            "thinking",
+                            "thought",
+                            "reasoning",
+                        ):
+                            streamed_deltas.append(delta)
+                        resp_part = su.get("response")
+                        if isinstance(resp_part, str) and resp_part:
+                            last_step_response = resp_part
+                        to_emit.extend(_emit_or_hold_locked(line))
+
+                    elif ev_name == "result":
+                        res_obj = (
+                            obj.get("result")
+                            if isinstance(obj.get("result"), dict)
+                            else obj
+                        )
+                        status_raw = str(
+                            res_obj.get("status") or obj.get("status") or ""
+                        ).strip().upper()
+                        err_raw = str(
+                            res_obj.get("error") or obj.get("error") or ""
+                        ).strip()
+                        fin_raw = str(
+                            res_obj.get("finished_reason")
+                            or obj.get("finished_reason")
+                            or ""
+                        ).strip().lower()
+
+                        if status_raw:
+                            result_status = status_raw
+                        if err_raw:
+                            result_error = err_raw
+                        if fin_raw:
+                            finished_reason = fin_raw
+
+                        is_err = status_raw in ("ERROR", "FAILED", "NOT_FOUND") or bool(err_raw)
+                        if is_err and not resume_confirmed and (
+                            _is_session_lost_message(err_raw) or status_raw == "NOT_FOUND"
+                        ):
+                            saw_session_lost = True
+                            if not session_lost_summary:
+                                session_lost_summary = err_raw or "Conversation not found"
+                            to_emit.extend(_emit_or_hold_locked(line))
+                        else:
+                            if not is_err:
+                                to_emit.extend(_confirm_resume_locked())
+                            if ev_sid and resume_confirmed:
+                                observed_sid = ev_sid
+                                sid_to_bind = ev_sid
+                            resp_val = res_obj.get("response")
+                            if not isinstance(resp_val, str) and isinstance(
+                                obj.get("final_text"), str
+                            ):
+                                resp_val = obj["final_text"]
+                            if isinstance(resp_val, str):
+                                result_response = resp_val
+                            to_emit.extend(_emit_or_hold_locked(line))
+
+                    else:
+                        # Defensive handling for assistant/message/text events
+                        err_raw = str(obj.get("error") or "").strip()
+                        if err_raw and not resume_confirmed and _is_session_lost_message(err_raw):
+                            saw_session_lost = True
+                            if not session_lost_summary:
+                                session_lost_summary = err_raw
+                            to_emit.extend(_emit_or_hold_locked(line))
+                        else:
+                            if ev_name in ("assistant", "message", "text", "text_delta"):
+                                to_emit.extend(_confirm_resume_locked())
+                                txt = _extract_assistant_text_from_message(obj)
+                                if txt:
+                                    last_assistant_text = txt
+                            elif ev_sid and not err_raw:
+                                to_emit.extend(_confirm_resume_locked())
+                            if ev_sid and resume_confirmed:
+                                observed_sid = ev_sid
+                                sid_to_bind = ev_sid
+                            to_emit.extend(_emit_or_hold_locked(line))
+
+            if sid_to_bind:
+                ctx.bind_session(sid_to_bind)
+            if to_emit:
+                ctx.emit_frames(to_emit)
+
+        def _on_stderr_line(line: str) -> None:
+            nonlocal saw_session_lost, session_lost_summary
+            to_emit: list[str] = []
+            with parse_lock:
+                stderr_lines.append(line)
+                if len(stderr_lines) > 32:
+                    del stderr_lines[:-32]
+                if not resume_confirmed and _is_session_lost_message(line):
+                    saw_session_lost = True
+                    if not session_lost_summary:
+                        session_lost_summary = line.strip()
+                to_emit.extend(_emit_or_hold_locked(line))
+            if to_emit:
+                ctx.emit_frames(to_emit)
+
+        proc: subprocess.Popen[bytes] | None = None
+        t_out: threading.Thread | None = None
+        t_err: threading.Thread | None = None
+        try:
+            proc = ctx.spawner.spawn(
+                sandboxed_cmd,
+                cwd=ctx.working_dir,
+                env=child_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            with proc_lock:
+                proc_ref[0] = proc
+            if aborted_ev.is_set():
+                terminate_process_group(proc)
+
+            t_out, t_err = stream_process_pipes(
+                proc,
+                on_stdout_line=_on_stdout_line,
+                on_stderr_line=_on_stderr_line,
+            )
+
+            _deliver_stdin_best_effort(proc, prompt)
+
+            while proc.poll() is None:
+                ev = ctx.poll_control(timeout=0.05)
+                if ev is not None and ev.kind == "cancel":
+                    _abort_this_turn(ev.instruction or "Cancelled by server")
+                    break
+                if aborted_ev.is_set():
+                    terminate_process_group(proc)
+                    break
+
+            if t_out is not None:
+                t_out.join(timeout=5.0)
+            if t_err is not None:
+                t_err.join(timeout=5.0)
+
+            rc = proc.poll()
+            if rc is None:
+                rc = proc.wait(timeout=2.0)
+
+            # Drain one final control check in case cancel arrived just as proc exited
+            if not aborted_ev.is_set():
+                ev = ctx.poll_control(timeout=0.0)
+                if ev is not None and ev.kind == "cancel":
+                    _abort_this_turn(ev.instruction or "Cancelled by server")
+
+            if aborted_ev.is_set():
+                reason = abort_reason[0] if abort_reason else "Cancelled"
+                return TurnResult(
+                    state="cancelled",
+                    final_text="",
+                    summary=reason,
+                    harness_binding=ctx.make_binding(observed_sid),
+                )
+
+            with parse_lock:
+                confirmed = resume_confirmed
+                held_copy = list(held_frames)
+                held_frames.clear()
+                lost = saw_session_lost
+                lost_msg = session_lost_summary
+                res_status = result_status
+                res_err = result_error
+                fin_reason = finished_reason
+                res_resp = result_response
+                deltas_joined = "".join(streamed_deltas)
+                step_resp = last_step_response
+                asst_resp = last_assistant_text
+                err_tail = stderr_lines[-1] if stderr_lines else ""
+                sid_final = observed_sid
+
+            # Check session_lost strictly before flushing held frames (keeps acked_seq == 0)
+            if is_resume and not confirmed and lost:
+                return TurnResult(
+                    state="session_lost",
+                    final_text="",
+                    summary=lost_msg or f"Conversation {bound_sid} not found",
+                    harness_binding=ctx.make_binding(bound_sid),
+                )
+
+            # Not session_lost: flush any remaining pre-resume diagnostic frames
+            if held_copy:
+                ctx.emit_frames(held_copy)
+
+            if res_status in ("CANCELED", "CANCELLED") or fin_reason in (
+                "cancelled",
+                "canceled",
+                "interrupted",
+            ):
+                return TurnResult(
+                    state="cancelled",
+                    final_text="",
+                    summary=res_err or "Cancelled by agy",
+                    harness_binding=ctx.make_binding(sid_final),
+                )
+
+            if res_status in ("ERROR", "FAILED", "NOT_FOUND") or rc != 0:
+                summary = res_err or err_tail or f"agy exited with code {rc}"
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary=summary,
+                    harness_binding=ctx.make_binding(sid_final),
+                )
+
+            final_text = res_resp if (res_resp is not None and res_resp != "") else (
+                deltas_joined or step_resp or asst_resp
+            )
+            return TurnResult(
+                state="completed",
+                final_text=final_text,
+                summary="",
+                harness_binding=ctx.make_binding(sid_final),
+            )
+
+        finally:
+            ctx.set_abort_handler(None)
+            self._unregister_abort(abort_tok)
+            if proc is not None:
+                if proc.poll() is None:
+                    terminate_process_group(proc)
+                if t_out is not None:
+                    t_out.join(timeout=1.0)
+                if t_err is not None:
+                    t_err.join(timeout=1.0)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+
+
+def resolve_agy_binary(cfg: WorkerConfig) -> str:
+    agy_cfg = (cfg.file_cfg.get("worker") or {}).get("agy") or {}
+    return str(
+        os.environ.get("MISAKAS_AGY_BIN")
+        or (agy_cfg.get("binary") if isinstance(agy_cfg, dict) else None)
+        or (cfg.file_cfg.get("worker") or {}).get("agy_bin")
+        or shutil.which("agy")
+        or "agy"
+    )
+
+
+def main() -> None:
+    cfg = load_worker_config(
+        "agy",
+        default_harness_state_dirs=[os.path.expanduser("~/.gemini/antigravity-cli")],
+    )
+    agy_bin = resolve_agy_binary(cfg)
+    adapter = AgyWorkerAdapter(cfg, agy_bin)
+    client = WorkerClient(cfg.server_url, cfg.token)
+    run_forever(cfg, client, adapter)
+
+
+if __name__ == "__main__":
+    main()

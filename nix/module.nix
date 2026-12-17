@@ -147,21 +147,29 @@ let
   anySiteUnitEnabled =
     cfg.enable
     || cfg.mekaWorker.enable
-    || (enabledCodexWorkers != { });
+    || (enabledCodexWorkers != { })
+    || (enabledAgyWorkers != { });
 
   enabledCodexWorkers = lib.filterAttrs (_: w: w.enable) cfg.codexWorkers;
+  enabledAgyWorkers = lib.filterAttrs (_: w: w.enable) cfg.agyWorkers;
 
   anyUsesDefaultCodexDir = lib.any (
     w: lib.hasPrefix "${cfg.stateDir}/codex/" w.codexHome
   ) (lib.attrValues enabledCodexWorkers);
 
+  anyUsesDefaultAgyDir = lib.any (
+    w: lib.hasPrefix "${cfg.stateDir}/agy/" w.agyHome
+  ) (lib.attrValues enabledAgyWorkers);
+
   usesDefaultMisakasUser =
     (anySiteUnitEnabled && cfg.user == "misakas")
-    || lib.any (w: w.user == "misakas") (lib.attrValues enabledCodexWorkers);
+    || lib.any (w: w.user == "misakas") (lib.attrValues enabledCodexWorkers)
+    || lib.any (w: w.user == "misakas") (lib.attrValues enabledAgyWorkers);
 
   usesDefaultMisakasGroup =
     (anySiteUnitEnabled && cfg.group == "misakas")
-    || lib.any (w: w.group == "misakas") (lib.attrValues enabledCodexWorkers);
+    || lib.any (w: w.group == "misakas") (lib.attrValues enabledCodexWorkers)
+    || lib.any (w: w.group == "misakas") (lib.attrValues enabledAgyWorkers);
 
   effectivePeerListenAddress =
     if cfg.peerListenAddress != null then
@@ -314,6 +322,155 @@ let
         };
       } // sandboxWorkerOptions;
     };
+
+  agyWorkerSubmodule =
+    { name, config, ... }:
+    let
+      wcfg = config;
+    in
+    {
+      options = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Whether to enable this Antigravity CLI worker instance (`misaka-agy-${name}.service`).";
+        };
+
+        harnessName = lib.mkOption {
+          type = lib.types.str;
+          default = "agy-${name}";
+          description = ''
+            Explicit harness / account queue name advertised by this worker (`MISAKAS_HARNESS_NAME`).
+            Distinct names isolate dedicated accounts so work never silently crosses accounts.
+          '';
+        };
+
+        workerId = lib.mkOption {
+          type = lib.types.str;
+          default = "agy-${name}-${cfg.siteId}";
+          defaultText = lib.literalExpression ''"agy-<name>-''${config.services.misakas.siteId}"'';
+          description = "Worker identifier reported to the Misakas server (`MISAKAS_WORKER_ID`).";
+        };
+
+        conversationAddress = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional `local@site` filter restricting this worker to one conversation (`MISAKAS_CONVERSATION_ADDRESS`).";
+        };
+
+        serverUrl = lib.mkOption {
+          type = lib.types.str;
+          default = "http://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
+          defaultText = lib.literalExpression ''"http://<listenAddress>:<port>"'';
+          description = "Misakas local HTTP base URL polled by this worker (`MISAKAS_SERVER_URL`).";
+        };
+
+        agyPackage = lib.mkOption {
+          type = lib.types.nullOr lib.types.package;
+          default = null;
+          description = "Antigravity CLI (`agy`) package added to `PATH` and used as default `agyBin`. Set to `null` if `agy` is provided on `PATH` or via `agyBin`.";
+        };
+
+        agyBin = lib.mkOption {
+          type = lib.types.str;
+          default =
+            if wcfg.agyPackage != null then
+              "${wcfg.agyPackage}/bin/agy"
+            else
+              "agy";
+          defaultText = lib.literalExpression ''if agyPackage != null then "''${agyPackage}/bin/agy" else "agy"'';
+          description = "Executable invoked by `misaka-worker-agy` (`MISAKAS_AGY_BIN`).";
+        };
+
+        agyHome = lib.mkOption {
+          type = lib.types.str;
+          default = "${cfg.stateDir}/agy/${name}";
+          defaultText = lib.literalExpression ''"''${config.services.misakas.stateDir}/agy/<name>"'';
+          description = "Isolated Antigravity CLI state directory (`ANTIGRAVITY_APP_DATA_DIR` / `MISAKAS_HARNESS_STATE_DIRS`).";
+        };
+
+        workingDirectory = lib.mkOption {
+          type = lib.types.str;
+          default = cfg.workingDirectory;
+          defaultText = lib.literalExpression "config.services.misakas.workingDirectory";
+          description = "Working directory passed to `misaka-worker-agy`.";
+        };
+
+        workspacesDir = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional root directory for isolated per-conversation workspace directories (`MISAKAS_WORKSPACES_DIR`).";
+        };
+
+        user = lib.mkOption {
+          type = lib.types.str;
+          default = cfg.user;
+          defaultText = lib.literalExpression "config.services.misakas.user";
+          description = "Unix user running this Antigravity CLI worker instance.";
+        };
+
+        group = lib.mkOption {
+          type = lib.types.str;
+          default = cfg.group;
+          defaultText = lib.literalExpression "config.services.misakas.group";
+          description = "Unix group running this Antigravity CLI worker instance.";
+        };
+
+        permission = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional fallback permission tier (`MISAKAS_AGENT_PERMISSION`: `read-only` | `workspace-write` | `full-access`).";
+        };
+
+        heartbeatIntervalMs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Optional worker heartbeat interval in milliseconds (`MISAKAS_HEARTBEAT_INTERVAL_MS`).";
+        };
+
+        pollIntervalMs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Optional worker claim poll interval in milliseconds (`MISAKAS_POLL_INTERVAL_MS`).";
+        };
+
+        maxConcurrency = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Optional maximum concurrent active turns (`MISAKAS_WORKER_MAX_CONCURRENCY`).";
+        };
+
+        workerTokenFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = cfg.workerTokenFile;
+          defaultText = lib.literalExpression "config.services.misakas.workerTokenFile";
+          description = "Bearer token file path for this worker (defaults to `services.misakas.workerTokenFile`).";
+        };
+
+        environmentFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = cfg.environmentFile;
+          defaultText = lib.literalExpression "config.services.misakas.environmentFile";
+          description = "EnvironmentFile for this worker (defaults to `services.misakas.environmentFile`).";
+        };
+
+        extraPackages = lib.mkOption {
+          type = lib.types.listOf lib.types.package;
+          default = [
+            pkgs.bubblewrap
+            pkgs.git
+          ];
+          defaultText = lib.literalExpression "[ pkgs.bubblewrap pkgs.git ]";
+          description = "Runtime helper packages exposed on `PATH` to this Antigravity CLI worker.";
+        };
+
+        extraEnvironment = lib.mkOption {
+          type = lib.types.attrsOf lib.types.str;
+          default = { };
+          description = "Additional environment variables passed to `misaka-agy-${name}.service`.";
+        };
+      } // sandboxWorkerOptions;
+    };
 in
 {
   options.services.misakas = {
@@ -323,7 +480,7 @@ in
       type = lib.types.package;
       default = defaultPkg;
       defaultText = lib.literalExpression "pkgs.misakas";
-      description = "The Misakas package providing `misakas`, `misaka-worker-codex`, `misaka-worker-meka`, and `misaka-directory`.";
+      description = "The Misakas package providing `misakas`, `misaka-worker-codex`, `misaka-worker-meka`, `misaka-worker-agy`, and `misaka-directory`.";
     };
 
     listenAddress = lib.mkOption {
@@ -492,6 +649,15 @@ in
       default = { };
       description = ''
         Dedicated `misaka-codex-<name>` worker instances, each isolated with its own `CODEX_HOME`,
+        explicit `harnessName`, and optional Unix user/bwrap wrapper.
+      '';
+    };
+
+    agyWorkers = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule agyWorkerSubmodule);
+      default = { };
+      description = ''
+        Dedicated `misaka-agy-<name>` worker instances, each isolated with its own `ANTIGRAVITY_APP_DATA_DIR`,
         explicit `harnessName`, and optional Unix user/bwrap wrapper.
       '';
     };
@@ -673,6 +839,18 @@ in
             message = "services.misakas.codexWorkers.${name}.harnessName must not be empty.";
           }
         ]) enabledCodexWorkers
+      )
+      ++ lib.flatten (
+        lib.mapAttrsToList (name: wcfg: [
+          {
+            assertion = wcfg.agyBin != "";
+            message = "services.misakas.agyWorkers.${name}.agyBin must not be empty.";
+          }
+          {
+            assertion = wcfg.harnessName != "";
+            message = "services.misakas.agyWorkers.${name}.harnessName must not be empty.";
+          }
+        ]) enabledAgyWorkers
       );
 
     users.users.misakas = lib.mkIf usesDefaultMisakasUser {
@@ -691,7 +869,12 @@ in
         "d '${cfg.stateDir}/codex' 0755 ${cfg.user} ${cfg.group} -"
       ++ lib.mapAttrsToList (
         _: wcfg: "d '${wcfg.codexHome}' 0700 ${wcfg.user} ${wcfg.group} -"
-      ) enabledCodexWorkers;
+      ) enabledCodexWorkers
+      ++ lib.optional anyUsesDefaultAgyDir
+        "d '${cfg.stateDir}/agy' 0755 ${cfg.user} ${cfg.group} -"
+      ++ lib.mapAttrsToList (
+        _: wcfg: "d '${wcfg.agyHome}' 0700 ${wcfg.user} ${wcfg.group} -"
+      ) enabledAgyWorkers;
 
     systemd.services = lib.mkMerge [
       {
@@ -933,6 +1116,72 @@ in
             };
         }
       ) enabledCodexWorkers)
+      (lib.mapAttrs' (
+        name: wcfg:
+        lib.nameValuePair "misaka-agy-${name}" {
+          description = "Misakas Antigravity CLI worker adapter (${name} / ${cfg.siteId})";
+          after =
+            [ "network-online.target" ]
+            ++ lib.optional cfg.enable "misakas.service";
+          wants =
+            [ "network-online.target" ]
+            ++ lib.optional cfg.enable "misakas.service";
+          wantedBy = [ "multi-user.target" ];
+          path =
+            lib.optional (wcfg.agyPackage != null) wcfg.agyPackage
+            ++ lib.optional wcfg.sandboxIsolateSpire wcfg.bwrapPackage
+            ++ wcfg.extraPackages;
+          environment =
+            {
+              MISAKAS_SITE_ID = cfg.siteId;
+              MISAKAS_SERVER_URL = wcfg.serverUrl;
+              MISAKAS_HARNESS_NAME = wcfg.harnessName;
+              MISAKAS_WORKER_ID = wcfg.workerId;
+              MISAKAS_AGY_BIN = wcfg.agyBin;
+              ANTIGRAVITY_APP_DATA_DIR = wcfg.agyHome;
+              MISAKAS_HARNESS_STATE_DIRS = wcfg.agyHome;
+            }
+            // lib.optionalAttrs (wcfg.conversationAddress != null) {
+              MISAKAS_CONVERSATION_ADDRESS = wcfg.conversationAddress;
+            }
+            // lib.optionalAttrs (wcfg.permission != null) {
+              MISAKAS_AGENT_PERMISSION = wcfg.permission;
+            }
+            // lib.optionalAttrs (wcfg.heartbeatIntervalMs != null) {
+              MISAKAS_HEARTBEAT_INTERVAL_MS = toString wcfg.heartbeatIntervalMs;
+            }
+            // lib.optionalAttrs (wcfg.pollIntervalMs != null) {
+              MISAKAS_POLL_INTERVAL_MS = toString wcfg.pollIntervalMs;
+            }
+            // lib.optionalAttrs (wcfg.maxConcurrency != null) {
+              MISAKAS_WORKER_MAX_CONCURRENCY = toString wcfg.maxConcurrency;
+            }
+            // lib.optionalAttrs (wcfg.workspacesDir != null) {
+              MISAKAS_WORKSPACES_DIR = wcfg.workspacesDir;
+            }
+            // sandboxWorkerEnv wcfg
+            // wcfg.extraEnvironment;
+          serviceConfig =
+            {
+              User = wcfg.user;
+              Group = wcfg.group;
+              WorkingDirectory = wcfg.workingDirectory;
+              ExecStart = mkExecStart {
+                name = "misaka-agy-${name}-start";
+                bin = "${cfg.package}/bin/misaka-worker-agy";
+                tokenFile = wcfg.workerTokenFile;
+              };
+              Restart = "on-failure";
+              RestartSec = "1s";
+            }
+            // lib.optionalAttrs (wcfg.workerTokenFile != null) {
+              LoadCredential = "worker-token:${wcfg.workerTokenFile}";
+            }
+            // lib.optionalAttrs (wcfg.environmentFile != null) {
+              EnvironmentFile = wcfg.environmentFile;
+            };
+        }
+      ) enabledAgyWorkers)
     ];
 
     networking.firewall.allowedTCPPorts =
