@@ -1,18 +1,23 @@
-//! Content-addressed blob storage backed by Apache OpenDAL (`services-fs`, `services-s3`, `services-memory`).
-//!
-//! Blobs are keyed strictly by lowercase SHA-256 (`sha256/<aa>/<bb>/<sha256>`), keeping SQLite
-//! (`fed_attachments`) metadata-only while allowing local `state_dir/blobs` or S3-compatible stores.
+//! Content-addressed blob storage, private checkpoint staging, Markdown-aware
+//! `misaka-file://` scanning, and peer blob scoping (`docs/server-spec.md` §5.2, §6).
 
 use crate::federation::crypto::sha256_hex;
-use crate::federation::types::{FedError, FedResult};
+use crate::federation::types::{AttachmentManifest, FedError, FedResult};
+use crate::federation::workspace_fs::{
+    open_contained_file_in_root_read, open_contained_workspace_file_read, sanitize_rel_path,
+};
 use anyhow::{Context, Result};
 use axum::body::Bytes;
 use opendal::{ErrorKind, Operator, layers::RetryLayer, services};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
 
 /// Attachments up to 256 KiB stay inline over JSON; larger ones transfer via `/fed/v1/peer/blobs/{sha256}`.
 pub const INLINE_ATTACHMENT_THRESHOLD_BYTES: u64 = 256 * 1024;
@@ -30,23 +35,31 @@ pub struct MisakaFileRef {
     pub rel_path: String,
 }
 
-/// Deterministic workspace directory slug matching `workers/misaka_worker.py::resolve_conversation_workdir`.
-pub fn conversation_workspace_slug(address: &str) -> String {
-    let mut slug = String::with_capacity(address.len() + 8);
-    for ch in address.chars() {
-        if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-            slug.push(ch);
+/// Deterministic workspace directory slug matching `server-spec.md` §6 and `worker-spec.md` §4.1:
+/// keeps ASCII `[A-Za-z0-9._-]`, maps `'@'` -> `"_at_"`, maps all other characters -> `'_'`,
+/// and rejects `""`, `"."`, `".."`.
+pub fn slugify_workspace_key(key: &str) -> FedResult<String> {
+    let mut out = String::with_capacity(key.len() + 8);
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
         } else if ch == '@' {
-            slug.push_str("_at_");
+            out.push_str("_at_");
         } else {
-            slug.push('_');
+            out.push('_');
         }
     }
-    if slug.is_empty() {
-        "conversation".to_string()
-    } else {
-        slug
+    if matches!(out.as_str(), "" | "." | "..") {
+        return Err(FedError::BadRequest(format!(
+            "Invalid workspace key: '{key}'"
+        )));
     }
+    Ok(out)
+}
+
+/// Compatibility helper wrapping [`slugify_workspace_key`].
+pub fn conversation_workspace_slug(address: &str) -> String {
+    slugify_workspace_key(address).unwrap_or_else(|_| "conversation".to_string())
 }
 
 /// Sanitize an arbitrary attachment filename into a safe single basename segment.
@@ -113,12 +126,130 @@ pub fn guess_media_type(name: &str) -> &'static str {
     }
 }
 
-/// Extract all `misaka-file://<rel_path>` occurrences from agent-authored text.
+/// Compute byte ranges of Markdown fenced code blocks (```` ``` ```` / `~~~`) and inline code spans (`` `...` ``).
+pub fn markdown_code_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut fence_char: Option<u8> = None;
+    let mut fence_len: usize = 0;
+    let mut fence_start: usize = 0;
+
+    // First pass: fenced code blocks line by line.
+    while pos < bytes.len() {
+        let line_start = pos;
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| pos + rel + 1)
+            .unwrap_or(bytes.len());
+        let line = &text[line_start..line_end];
+        let line_no_nl = line.trim_end_matches(['\r', '\n']);
+
+        let mut spaces = 0usize;
+        while spaces < 3 && line_no_nl.as_bytes().get(spaces) == Some(&b' ') {
+            spaces += 1;
+        }
+        let after_indent = &line_no_nl.as_bytes()[spaces..];
+
+        if let Some(fc) = fence_char {
+            // Check for closing fence: >= fence_len of fc followed only by spaces/tabs.
+            let count = after_indent.iter().take_while(|&&b| b == fc).count();
+            if count >= fence_len
+                && after_indent[count..]
+                    .iter()
+                    .all(|&b| matches!(b, b' ' | b'\t'))
+            {
+                ranges.push((fence_start, line_end));
+                fence_char = None;
+                fence_len = 0;
+            }
+        } else if let Some(&first) = after_indent.first()
+            && matches!(first, b'`' | b'~')
+        {
+            let count = after_indent.iter().take_while(|&&b| b == first).count();
+            if count >= 3 {
+                let info = &after_indent[count..];
+                let valid_info = first != b'`' || !info.contains(&b'`');
+                if valid_info {
+                    fence_char = Some(first);
+                    fence_len = count;
+                    fence_start = line_start;
+                }
+            }
+        }
+        pos = line_end;
+    }
+    if fence_char.is_some() {
+        ranges.push((fence_start, bytes.len()));
+    }
+
+    // Second pass: inline code spans outside fenced code blocks.
+    let mut idx = 0usize;
+    let mut fence_idx = 0usize;
+    while idx < bytes.len() {
+        while fence_idx < ranges.len() && idx >= ranges[fence_idx].1 {
+            fence_idx += 1;
+        }
+        if fence_idx < ranges.len() && idx >= ranges[fence_idx].0 {
+            idx = ranges[fence_idx].1;
+            continue;
+        }
+        if bytes[idx] == b'`' {
+            let run_start = idx;
+            while idx < bytes.len() && bytes[idx] == b'`' {
+                idx += 1;
+            }
+            let open_len = idx - run_start;
+            let limit = if fence_idx < ranges.len() {
+                ranges[fence_idx].0
+            } else {
+                bytes.len()
+            };
+            let mut search = idx;
+            let mut closed_end = None;
+            while search < limit {
+                if bytes[search] == b'`' {
+                    let close_start = search;
+                    while search < limit && bytes[search] == b'`' {
+                        search += 1;
+                    }
+                    if search - close_start == open_len {
+                        closed_end = Some(search);
+                        break;
+                    }
+                } else {
+                    search += 1;
+                }
+            }
+            if let Some(end_pos) = closed_end {
+                ranges.push((run_start, end_pos));
+                idx = end_pos;
+            }
+        } else {
+            idx += 1;
+        }
+    }
+
+    ranges.sort_by_key(|r| r.0);
+    ranges
+}
+
+fn offset_in_ranges(offset: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(s, e)| offset >= s && offset < e)
+}
+
+/// Extract `misaka-file://<rel_path>` occurrences outside Markdown fenced code blocks and inline code spans.
 pub fn extract_misaka_file_refs(text: &str) -> Vec<MisakaFileRef> {
+    let code_ranges = markdown_code_ranges(text);
     let mut refs = Vec::new();
     let mut cursor = 0;
     while let Some(offset) = text[cursor..].find(MISAKA_FILE_PREFIX) {
         let start = cursor + offset;
+        if offset_in_ranges(start, &code_ranges) {
+            cursor = start + MISAKA_FILE_PREFIX.len();
+            continue;
+        }
         let path_start = start + MISAKA_FILE_PREFIX.len();
         let rest = &text[path_start..];
         let mut rel_end_rel = rest
@@ -147,80 +278,33 @@ pub fn extract_misaka_file_refs(text: &str) -> Vec<MisakaFileRef> {
 }
 
 fn validate_relative_workspace_components(raw_rel: &str) -> FedResult<PathBuf> {
-    let trimmed = raw_rel.strip_prefix(MISAKA_FILE_PREFIX).unwrap_or(raw_rel);
-    if trimmed.is_empty() {
-        return Err(FedError::BadRequest(
-            "Workspace path must not be empty".to_string(),
-        ));
-    }
-    if trimmed.contains('\0') || trimmed.contains('\\') || trimmed.starts_with('/') {
-        return Err(FedError::BadRequest(format!(
-            "Workspace path '{trimmed}' must be relative to the conversation workspace"
-        )));
-    }
+    let clean = sanitize_rel_path(raw_rel.strip_prefix(MISAKA_FILE_PREFIX).unwrap_or(raw_rel))?;
     let mut clean_rel = PathBuf::new();
-    let mut has_normal = false;
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            Component::Normal(part) => {
-                clean_rel.push(part);
-                has_normal = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(FedError::BadRequest(format!(
-                    "Workspace path '{trimmed}' escapes conversation workspace"
-                )));
-            }
+    for comp in Path::new(&clean).components() {
+        if let Component::Normal(part) = comp {
+            clean_rel.push(part);
         }
-    }
-    if !has_normal {
-        return Err(FedError::BadRequest(format!(
-            "Workspace path '{trimmed}' must name a file"
-        )));
     }
     Ok(clean_rel)
 }
 
-/// Resolve an existing regular file strictly inside `workspace_root` (blocking `..`, leading `/`, and escaping symlinks).
+/// Resolve an existing regular file strictly inside `workspace_root` using `openat2` containment.
 pub fn resolve_workspace_file(workspace_root: &Path, raw_rel: &str) -> FedResult<PathBuf> {
     let rel = validate_relative_workspace_components(raw_rel)?;
+    let _file = open_contained_file_in_root_read(workspace_root, &rel.to_string_lossy())?;
     let canon_root = std::fs::canonicalize(workspace_root).map_err(|_| {
         FedError::BadRequest(format!(
             "Workspace file '{}' cannot be resolved because conversation workspace does not exist",
             rel.display()
         ))
     })?;
-    let candidate = workspace_root.join(&rel);
-    let canon_file = std::fs::canonicalize(&candidate).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            FedError::BadRequest(format!("Workspace file '{}' not found", rel.display()))
-        } else {
-            FedError::BadRequest(format!(
-                "Workspace file '{}' is unreadable: {err}",
-                rel.display()
-            ))
-        }
+    let canon_file = std::fs::canonicalize(canon_root.join(&rel)).map_err(|e| {
+        FedError::BadRequest(format!("Workspace file '{}' is unreadable: {e}", rel.display()))
     })?;
-    if !canon_file.starts_with(&canon_root) {
-        return Err(FedError::BadRequest(format!(
-            "Workspace file '{}' escapes conversation workspace",
-            rel.display()
-        )));
-    }
-    let meta = std::fs::metadata(&canon_file).map_err(|e| {
-        FedError::BadRequest(format!("Cannot inspect workspace file '{}': {e}", rel.display()))
-    })?;
-    if !meta.is_file() {
-        return Err(FedError::BadRequest(format!(
-            "Workspace path '{}' must refer to a regular file",
-            rel.display()
-        )));
-    }
     Ok(canon_file)
 }
 
-/// Resolve and prepare a destination file path strictly inside `workspace_root` for `misaka_fetch_attachment`.
+/// Resolve and prepare a destination file path strictly inside `workspace_root` for attachment fetch.
 pub fn resolve_workspace_dest(workspace_root: &Path, raw_rel: &str) -> FedResult<PathBuf> {
     let rel = validate_relative_workspace_components(raw_rel)?;
     std::fs::create_dir_all(workspace_root).map_err(|e| {
@@ -243,19 +327,12 @@ pub fn resolve_workspace_dest(workspace_root: &Path, raw_rel: &str) -> FedResult
             match std::fs::symlink_metadata(&cur) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
-                        let resolved = std::fs::canonicalize(&cur).map_err(|_| {
-                            FedError::BadRequest(format!(
-                                "Destination directory '{}' contains a dangling symlink",
-                                rel.display()
-                            ))
-                        })?;
-                        if !resolved.starts_with(&canon_root) {
-                            return Err(FedError::BadRequest(format!(
-                                "Destination path '{}' escapes conversation workspace",
-                                rel.display()
-                            )));
-                        }
-                    } else if !meta.is_dir() {
+                        return Err(FedError::BadRequest(format!(
+                            "Destination path '{}' traverses a symlink",
+                            rel.display()
+                        )));
+                    }
+                    if !meta.is_dir() {
                         return Err(FedError::BadRequest(format!(
                             "Destination parent '{}' is not a directory",
                             cur.display()
@@ -269,15 +346,7 @@ pub fn resolve_workspace_dest(workspace_root: &Path, raw_rel: &str) -> FedResult
             }
         }
     }
-    let canon_parent = std::fs::canonicalize(&cur)
-        .map_err(|e| FedError::Internal(anyhow::anyhow!("Canonicalize dest parent: {e}")))?;
-    if !canon_parent.starts_with(&canon_root) {
-        return Err(FedError::BadRequest(format!(
-            "Destination path '{}' escapes conversation workspace",
-            rel.display()
-        )));
-    }
-    let dest = canon_parent.join(file_name);
+    let dest = cur.join(file_name);
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
         if meta.file_type().is_symlink() {
             return Err(FedError::BadRequest(format!(
@@ -293,6 +362,370 @@ pub fn resolve_workspace_dest(workspace_root: &Path, raw_rel: &str) -> FedResult
         }
     }
     Ok(dest)
+}
+
+// ---------------------------------------------------------------------------
+// Private Blob Staging & Scoped Peer Blob Reads (§5.2, §6)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct StagedWorkspaceFile {
+    pub stage_path: PathBuf,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub media_type: String,
+    pub name: String,
+    pub rel_path: String,
+}
+
+/// Private RAII blob staging directory under `<state_dir>/staging/<attempt_id>/<stage_uuid>`
+/// outside `CommittedBlobs` and `sha256/`. Automatically cleaned on drop unless promoted.
+#[derive(Debug)]
+pub struct PrivateBlobStage {
+    stage_dir: PathBuf,
+    files: Vec<StagedWorkspaceFile>,
+    promoted: bool,
+}
+
+impl PrivateBlobStage {
+    pub fn new(state_dir: &Path, attempt_id: Uuid) -> FedResult<Self> {
+        let stage_dir = state_dir
+            .join("staging")
+            .join(attempt_id.hyphenated().to_string())
+            .join(Uuid::new_v4().hyphenated().to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&stage_dir)
+                .map_err(|e| {
+                    FedError::Internal(anyhow::anyhow!(
+                        "Failed to create private staging dir '{}': {e}",
+                        stage_dir.display()
+                    ))
+                })?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&stage_dir).map_err(|e| {
+            FedError::Internal(anyhow::anyhow!(
+                "Failed to create private staging dir '{}': {e}",
+                stage_dir.display()
+            ))
+        })?;
+        Ok(Self {
+            stage_dir,
+            files: Vec::new(),
+            promoted: false,
+        })
+    }
+
+    pub fn stage_dir(&self) -> &Path {
+        &self.stage_dir
+    }
+
+    pub fn files(&self) -> &[StagedWorkspaceFile] {
+        &self.files
+    }
+
+    pub fn cleanup(&mut self) {
+        if self.stage_dir.exists() {
+            let _ = std::fs::remove_dir_all(&self.stage_dir);
+        }
+        self.promoted = true;
+    }
+
+    pub fn mark_promoted(&mut self) {
+        self.cleanup();
+    }
+}
+
+impl Drop for PrivateBlobStage {
+    fn drop(&mut self) {
+        if !self.promoted {
+            let _ = std::fs::remove_dir_all(&self.stage_dir);
+        }
+    }
+}
+
+/// Purge interrupted private blob staging artifacts under `<state_dir>/staging` on startup (§8).
+pub fn purge_staging_dir(state_dir: &Path) -> Result<()> {
+    let staging_root = state_dir.join("staging");
+    if staging_root.exists() {
+        std::fs::remove_dir_all(&staging_root).with_context(|| {
+            format!("Purging staging directory {}", staging_root.display())
+        })?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct StagedCheckpointArtifacts {
+    pub rewritten_text: String,
+    pub stage: PrivateBlobStage,
+    pub warnings: Vec<String>,
+}
+
+/// Stage valid `misaka-file://` references from a `"completed"` checkpoint privately outside
+/// `CommittedBlobs`. Invalid, escaping, missing, symlinked, non-regular, or oversized LLM tokens
+/// are skipped non-fatally with warnings and left unrewritten (§5.2, §6).
+pub async fn stage_workspace_files_privately(
+    state_dir: &Path,
+    workspaces_dir: &Path,
+    workspace_key: &str,
+    attempt_id: Uuid,
+    final_text: &str,
+    max_blob_bytes: u64,
+) -> FedResult<StagedCheckpointArtifacts> {
+    let state_dir_owned = state_dir.to_path_buf();
+    let workspaces_dir_owned = workspaces_dir.to_path_buf();
+    let ws_key_owned = workspace_key.to_owned();
+    let text_owned = final_text.to_owned();
+
+    tokio::task::spawn_blocking(move || -> FedResult<StagedCheckpointArtifacts> {
+        let mut stage = PrivateBlobStage::new(&state_dir_owned, attempt_id)?;
+        let refs = extract_misaka_file_refs(&text_owned);
+        if refs.is_empty() {
+            return Ok(StagedCheckpointArtifacts {
+                rewritten_text: text_owned,
+                stage,
+                warnings: Vec::new(),
+            });
+        }
+
+        let mut warnings = Vec::new();
+        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+        let mut staged_by_rel: BTreeMap<String, StagedWorkspaceFile> = BTreeMap::new();
+
+        for (idx, r) in refs.into_iter().enumerate() {
+            if let Some(existing) = staged_by_rel.get(&r.rel_path) {
+                replacements.push((
+                    r.start,
+                    r.end,
+                    format_blob_uri(&existing.sha256, &existing.name),
+                ));
+                continue;
+            }
+
+            let mut src_file = match open_contained_workspace_file_read(
+                &workspaces_dir_owned,
+                &ws_key_owned,
+                &r.rel_path,
+            ) {
+                Ok(f) => f,
+                Err(err) => {
+                    warnings.push(format!(
+                        "Skipped misaka-file://{} ({err})",
+                        r.rel_path
+                    ));
+                    continue;
+                }
+            };
+            let meta = match src_file.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    warnings.push(format!(
+                        "Skipped misaka-file://{} (metadata error: {err})",
+                        r.rel_path
+                    ));
+                    continue;
+                }
+            };
+            if meta.len() > max_blob_bytes {
+                warnings.push(format!(
+                    "Skipped misaka-file://{} (exceeds max blob size {} bytes)",
+                    r.rel_path, max_blob_bytes
+                ));
+                continue;
+            }
+
+            let stage_path = stage.stage_dir.join(format!("part-{idx}"));
+            let mut dst_file = std::fs::File::create(&stage_path).map_err(|e| {
+                FedError::Internal(anyhow::anyhow!("Create staging file: {e}"))
+            })?;
+            let mut hasher = Sha256::new();
+            let mut total_bytes = 0u64;
+            let mut buf = vec![0u8; BLOB_STREAM_CHUNK_BYTES];
+            let mut oversized = false;
+            loop {
+                let n = src_file.read(&mut buf).map_err(|e| {
+                    FedError::Internal(anyhow::anyhow!("Read workspace file '{}': {e}", r.rel_path))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > max_blob_bytes {
+                    oversized = true;
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                dst_file.write_all(&buf[..n]).map_err(|e| {
+                    FedError::Internal(anyhow::anyhow!("Write staging file: {e}"))
+                })?;
+            }
+            drop(dst_file);
+
+            if oversized {
+                let _ = std::fs::remove_file(&stage_path);
+                warnings.push(format!(
+                    "Skipped misaka-file://{} (exceeds max blob size {} bytes)",
+                    r.rel_path, max_blob_bytes
+                ));
+                continue;
+            }
+
+            let sha256 = hex::encode(hasher.finalize());
+            let name = sanitize_attachment_name(&r.rel_path);
+            let media_type = guess_media_type(&name).to_string();
+            let staged = StagedWorkspaceFile {
+                stage_path,
+                sha256: sha256.clone(),
+                size_bytes: total_bytes,
+                media_type,
+                name: name.clone(),
+                rel_path: r.rel_path.clone(),
+            };
+            replacements.push((r.start, r.end, format_blob_uri(&sha256, &name)));
+            stage.files.push(staged.clone());
+            staged_by_rel.insert(r.rel_path, staged);
+        }
+
+        let mut rewritten = text_owned;
+        for (start, end, replacement) in replacements.into_iter().rev() {
+            rewritten.replace_range(start..end, &replacement);
+        }
+
+        Ok(StagedCheckpointArtifacts {
+            rewritten_text: rewritten,
+            stage,
+            warnings,
+        })
+    })
+    .await
+    .map_err(|e| FedError::Internal(e.into()))?
+}
+
+/// Promote privately staged blobs into `BlobStore` (`sha256/...`) and clean up the staging dir.
+pub async fn publish_staged_blobs(
+    store: &BlobStore,
+    stage: &mut PrivateBlobStage,
+    max_blob_bytes: u64,
+) -> FedResult<Vec<AttachmentManifest>> {
+    let mut manifests = Vec::with_capacity(stage.files.len());
+    for file in &stage.files {
+        let (sha, size) = store
+            .put_file_streaming(&file.stage_path, Some(&file.sha256), max_blob_bytes)
+            .await?;
+        manifests.push(AttachmentManifest {
+            name: file.name.clone(),
+            media_type: file.media_type.clone(),
+            size_bytes: size,
+            sha256: sha,
+        });
+    }
+    stage.mark_promoted();
+    Ok(manifests)
+}
+
+/// Verify that `sha256` exists in `CommittedBlobs` (`fed_attachments`) AND is referenced by an
+/// active or queued outbound attachment manifest addressed to `peer_site` (`GET /fed/v1/peer/blobs/{sha256}`, §6).
+pub async fn is_blob_authorized_for_peer(
+    pool: &SqlitePool,
+    site_id: &str,
+    peer_site: &str,
+    sha256: &str,
+) -> FedResult<bool> {
+    let normalized = sha256.trim().to_ascii_lowercase();
+    let _ = BlobStore::blob_key(&normalized)?;
+
+    let committed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fed_attachments WHERE site_id = $1 AND sha256 = $2",
+    )
+    .bind(site_id)
+    .bind(&normalized)
+    .fetch_one(pool)
+    .await?;
+    if committed == 0 {
+        return Ok(false);
+    }
+
+    // 1. Check queued/pending outbound items in `fed_outbox` for `peer_site`
+    let outbox_rows = sqlx::query(
+        "SELECT payload_json FROM fed_outbox
+         WHERE site_id = $1 AND target_site = $2 AND status = 'pending'
+           AND kind IN ('envelope', 'control')",
+    )
+    .bind(site_id)
+    .bind(peer_site)
+    .fetch_all(pool)
+    .await?;
+
+    for row in outbox_rows {
+        let payload_str: String = row.get(0);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload_str) {
+            if json_contains_attachment_sha256(&val, &normalized) {
+                return Ok(true);
+            }
+        }
+    }
+
+    // 2. Check active outbound deliveries (`fed_origin_deliveries` + `fed_envelopes`) for `peer_site`
+    let env_rows = sqlx::query(
+        "SELECT e.envelope_json
+         FROM fed_origin_deliveries d
+         JOIN fed_envelopes e
+           ON e.site_id = d.site_id AND e.origin_site = d.site_id AND e.message_id = d.message_id
+         WHERE d.site_id = $1
+           AND d.recipient_site = $2
+           AND d.status NOT IN ('withdrawn', 'expired', 'rejected')",
+    )
+    .bind(site_id)
+    .bind(peer_site)
+    .fetch_all(pool)
+    .await?;
+
+    for row in env_rows {
+        let env_str: String = row.get(0);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&env_str) {
+            if json_contains_attachment_sha256(&val, &normalized) {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+fn json_contains_attachment_sha256(val: &serde_json::Value, target_sha: &str) -> bool {
+    let check_arr = |arr: &Vec<serde_json::Value>| {
+        arr.iter().any(|item| {
+            item.get("sha256")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(target_sha))
+        })
+    };
+    if let Some(arr) = val.get("attachments").and_then(|v| v.as_array())
+        && check_arr(arr)
+    {
+        return true;
+    }
+    if let Some(arr) = val
+        .pointer("/signed_envelope/envelope/attachments")
+        .and_then(|v| v.as_array())
+        && check_arr(arr)
+    {
+        return true;
+    }
+    if let Some(arr) = val
+        .pointer("/control/attachments")
+        .and_then(|v| v.as_array())
+        && check_arr(arr)
+    {
+        return true;
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,12 +944,12 @@ impl BlobStore {
         }
 
         let actual_sha256 = hex::encode(hasher.finalize());
-        if let Some(exp) = expected_sha256 {
-            if actual_sha256 != exp {
-                return Err(FedError::BadRequest(format!(
-                    "Blob SHA-256 mismatch: expected {exp}, got {actual_sha256}"
-                )));
-            }
+        if let Some(exp) = expected_sha256
+            && actual_sha256 != exp
+        {
+            return Err(FedError::BadRequest(format!(
+                "Blob SHA-256 mismatch: expected {exp}, got {actual_sha256}"
+            )));
         }
 
         let key = Self::blob_key(&actual_sha256)?;
@@ -699,6 +1132,7 @@ impl BlobStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::federation::db::FedDb;
 
     async fn exercise_store(store: &BlobStore) {
         let data = b"misakas opendal payload".to_vec();
@@ -708,13 +1142,11 @@ mod tests {
         assert_eq!(store.stat_size(&hash).await.unwrap(), None);
 
         store.put_verified(&hash, &data).await.unwrap();
-        // Second put with same hash deduplicates cleanly.
         store.put_verified(&hash, &data).await.unwrap();
         assert!(store.exists(&hash).await.unwrap());
         assert_eq!(store.stat_size(&hash).await.unwrap(), Some(data.len() as u64));
         assert_eq!(store.get_verified(&hash).await.unwrap().as_deref(), Some(data.as_slice()));
 
-        // Streaming upload + download round-trip (larger than 64 KiB chunk boundary).
         let temp_src_dir = tempfile::tempdir().unwrap();
         let big_src = temp_src_dir.path().join("big.bin");
         let big_payload: Vec<u8> = (0..(200 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
@@ -731,20 +1163,17 @@ mod tests {
         assert_eq!(copied, big_payload.len() as u64);
         assert_eq!(std::fs::read(&big_dest).unwrap(), big_payload);
 
-        // Exceeding max_bytes rejects with PayloadTooLarge.
         assert!(matches!(
             store.put_file_streaming(&big_src, None, 1024).await,
             Err(FedError::PayloadTooLarge(_))
         ));
 
-        // Hash mismatch rejected.
         let wrong_hash = "0".repeat(64);
         assert!(matches!(
             store.put_verified(&wrong_hash, &data).await,
             Err(FedError::BadRequest(_))
         ));
 
-        // Path traversal / invalid digest rejected.
         assert!(matches!(
             BlobStore::blob_key("../etc/passwd"),
             Err(FedError::BadRequest(_))
@@ -760,42 +1189,138 @@ mod tests {
     }
 
     #[test]
-    fn workspace_slug_and_file_ref_extraction_and_containment() {
-        assert_eq!(conversation_workspace_slug("coder@site-a"), "coder_at_site-a");
-        assert_eq!(
-            format_blob_uri(&"A".repeat(64), "../evil dir/report (1).md"),
-            format!("misaka-blob://sha256/{}/report__1_.md", "a".repeat(64))
-        );
+    fn slugify_and_markdown_aware_scanner() {
+        assert_eq!(slugify_workspace_key("coder@site-a").unwrap(), "coder_at_site-a");
+        assert!(slugify_workspace_key("").is_err());
+        assert!(slugify_workspace_key(".").is_err());
+        assert!(slugify_workspace_key("..").is_err());
 
-        let refs = extract_misaka_file_refs(
-            "See misaka-file://out/a.txt, [b](misaka-file://sub/b.md), and misaka-file://c.log.",
+        let md = concat!(
+            "Real ref: misaka-file://out/a.txt and [b](misaka-file://sub/b.md).\n",
+            "Inline `misaka-file://ignored/inline.txt` and ``misaka-file://ignored/double.txt``.\n",
+            "```rust\n",
+            "let s = \"misaka-file://ignored/fenced.txt\";\n",
+            "```\n",
+            "~~~\n",
+            "misaka-file://ignored/tilde.txt\n",
+            "~~~\n",
+            "Trailing ref: misaka-file://c.log.\n"
         );
+        let refs = extract_misaka_file_refs(md);
         let paths: Vec<&str> = refs.iter().map(|r| r.rel_path.as_str()).collect();
         assert_eq!(paths, vec!["out/a.txt", "sub/b.md", "c.log"]);
+    }
 
+    #[tokio::test]
+    async fn private_staging_is_non_fatal_and_cleans_on_drop_and_startup() {
         let tmp = tempfile::tempdir().unwrap();
-        let outside = tmp.path().join("secret.txt");
-        std::fs::write(&outside, b"top-secret").unwrap();
-        let ws = tmp.path().join("ws");
-        std::fs::create_dir_all(ws.join("sub")).unwrap();
-        let inside = ws.join("sub/report.txt");
-        std::fs::write(&inside, b"ok").unwrap();
+        let state_dir = tmp.path().join("state");
+        let workspaces_dir = tmp.path().join("workspaces");
+        let ws = workspaces_dir.join("th-1");
+        std::fs::create_dir_all(ws.join("out")).unwrap();
+        std::fs::write(ws.join("out/ok.txt"), b"hello artifact").unwrap();
 
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, ws.join("escape.txt")).unwrap();
+        let attempt_id = Uuid::new_v4();
+        let staged = stage_workspace_files_privately(
+            &state_dir,
+            &workspaces_dir,
+            "th-1",
+            attempt_id,
+            "Valid misaka-file://out/ok.txt, invalid misaka-file://../escape.txt, missing misaka-file://nope.txt, `misaka-file://out/ok.txt`.",
+            DEFAULT_MAX_BLOB_BYTES,
+        )
+        .await
+        .unwrap();
 
-        let ok = resolve_workspace_file(&ws, "sub/report.txt").unwrap();
-        assert_eq!(ok, std::fs::canonicalize(&inside).unwrap());
-        assert!(resolve_workspace_file(&ws, "../secret.txt").is_err());
-        assert!(resolve_workspace_file(&ws, "/etc/passwd").is_err());
-        assert!(resolve_workspace_file(&ws, "sub").is_err());
-        #[cfg(unix)]
-        assert!(resolve_workspace_file(&ws, "escape.txt").is_err());
+        assert_eq!(staged.stage.files().len(), 1);
+        assert_eq!(staged.warnings.len(), 2);
+        assert!(staged.rewritten_text.contains("misaka-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("misaka-file://../escape.txt"));
+        assert!(staged.rewritten_text.contains("`misaka-file://out/ok.txt`"));
+        let stage_dir = staged.stage.stage_dir().to_path_buf();
+        assert!(stage_dir.exists());
 
-        assert!(resolve_workspace_dest(&ws, "../outside.txt").is_err());
-        assert!(resolve_workspace_dest(&ws, "/tmp/abs.txt").is_err());
-        let dest = resolve_workspace_dest(&ws, ".misakas/inbox/test.txt").unwrap();
-        assert!(dest.starts_with(std::fs::canonicalize(&ws).unwrap()));
+        // Dropping unpromoted stage removes staging directory automatically
+        drop(staged);
+        assert!(!stage_dir.exists());
+
+        // Now test promotion + startup purge
+        let mut staged2 = stage_workspace_files_privately(
+            &state_dir,
+            &workspaces_dir,
+            "th-1",
+            Uuid::new_v4(),
+            "Promote misaka-file://out/ok.txt",
+            DEFAULT_MAX_BLOB_BYTES,
+        )
+        .await
+        .unwrap();
+        let store = BlobStore::from_config(&BlobStorageConfig::Fs {
+            root: state_dir.join("blobs"),
+        })
+        .unwrap();
+        let manifests = publish_staged_blobs(&store, &mut staged2.stage, DEFAULT_MAX_BLOB_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(manifests.len(), 1);
+        assert!(store.exists(&manifests[0].sha256).await.unwrap());
+
+        std::fs::create_dir_all(state_dir.join("staging/leftover")).unwrap();
+        purge_staging_dir(&state_dir).unwrap();
+        assert!(!state_dir.join("staging").exists());
+    }
+
+    #[tokio::test]
+    async fn peer_blob_scoping_checks_committed_and_target_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = FedDb::open(tmp.path().join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let sha_a = sha256_hex(b"blob-a");
+        let sha_b = sha256_hex(b"blob-b");
+
+        sqlx::query(
+            "INSERT INTO fed_attachments (site_id, sha256, media_type, size_bytes) VALUES ('site-a', $1, 'text/plain', 6), ('site-a', $2, 'text/plain', 6)",
+        )
+        .bind(&sha_a)
+        .bind(&sha_b)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let outbox_payload = serde_json::json!({
+            "signed_envelope": {
+                "envelope": {
+                    "attachments": [{ "name": "a.txt", "media_type": "text/plain", "size_bytes": 6, "sha256": sha_a }]
+                }
+            }
+        });
+        sqlx::query(
+            "INSERT INTO fed_outbox (id, site_id, kind, target_site, target_recipient, message_id, payload_json, status)
+             VALUES ('o1', 'site-a', 'envelope', 'site-b', 'r@site-b~11111111-1111-4111-8111-111111111111', 'm1', $1, 'pending')",
+        )
+        .bind(outbox_payload.to_string())
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        assert!(
+            is_blob_authorized_for_peer(db.pool(), "site-a", "site-b", &sha_a)
+                .await
+                .unwrap()
+        );
+        // Cross-tenant site-c MUST NOT see site-b's blob
+        assert!(
+            !is_blob_authorized_for_peer(db.pool(), "site-a", "site-c", &sha_a)
+                .await
+                .unwrap()
+        );
+        // Unreferenced blob sha_b MUST NOT be served
+        assert!(
+            !is_blob_authorized_for_peer(db.pool(), "site-a", "site-b", &sha_b)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

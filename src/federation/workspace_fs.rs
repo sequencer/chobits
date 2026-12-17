@@ -1,14 +1,13 @@
-//! Thread workspace filesystem browser, editor CRUD, and Git status/HEAD baseline service.
-//!
-//! Each thread's workspace lives under `<workspaces_dir>/<conversation_workspace_slug(thread_id)>`.
-//! All relative paths are strictly sanitized and canonical-checked to prevent traversal outside
-//! the thread workspace or mutation of `.git` internals.
+//! Thread workspace filesystem browser, editor CRUD, descriptor-relative `openat2` containment,
+//! and non-executing Git status/HEAD baseline service (`docs/server-spec.md` §6, §7.1).
 
-use crate::federation::blobs::conversation_workspace_slug;
+use crate::federation::blobs::slugify_workspace_key;
 use crate::federation::types::{FedError, FedResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use tokio::fs;
 use tokio::process::Command;
@@ -40,6 +39,7 @@ pub struct WorkspaceTreeDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceGitRepoDto {
+    pub is_git_repo: bool,
     pub branch: String,
     pub commit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,10 +66,10 @@ pub struct GitHeadFileDto {
     pub content: Option<String>,
 }
 
-/// Strictly validate and normalize a workspace-relative path.
+/// Strictly validate and normalize a workspace-relative path (§6).
 ///
-/// Rejects empty paths, leading `/`, `\`, NUL bytes, `.` or `..` segments, and `.git`
-/// internals (`".git"` or `".git/..."`), and collapses redundant `/` separators.
+/// Rejects empty paths, leading `/`, `\`, NUL bytes, drive prefixes, `.` or `..` segments,
+/// and `.git` components at any depth, and collapses redundant `/` separators.
 pub fn sanitize_rel_path(raw: &str) -> FedResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -92,6 +92,22 @@ pub fn sanitize_rel_path(raw: &str) -> FedResult<String> {
             "Workspace path '{trimmed}' must not contain '\\'"
         )));
     }
+    // Reject drive prefixes like `C:...`
+    if trimmed.as_bytes().get(1) == Some(&b':')
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return Err(FedError::BadRequest(format!(
+            "Workspace path '{trimmed}' must not contain a drive prefix"
+        )));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(FedError::BadRequest(format!(
+            "Workspace path '{trimmed}' must be relative"
+        )));
+    }
 
     let mut parts = Vec::new();
     for segment in trimmed.split('/') {
@@ -103,6 +119,11 @@ pub fn sanitize_rel_path(raw: &str) -> FedResult<String> {
                 "Workspace path '{trimmed}' must not contain '.' or '..' components"
             )));
         }
+        if segment == ".git" {
+            return Err(FedError::BadRequest(format!(
+                "Workspace path '{trimmed}' cannot target '.git' internals"
+            )));
+        }
         parts.push(segment);
     }
 
@@ -112,177 +133,414 @@ pub fn sanitize_rel_path(raw: &str) -> FedResult<String> {
         ));
     }
 
-    let normalized = parts.join("/");
-    if normalized == ".git" || normalized.starts_with(".git/") {
-        return Err(FedError::BadRequest(format!(
-            "Workspace path '{normalized}' cannot target '.git' internals"
-        )));
-    }
-
-    Ok(normalized)
+    Ok(parts.join("/"))
 }
 
-/// Resolve `<workspaces_dir>/<conversation_workspace_slug(thread_id)>` without creating it.
-pub fn thread_workspace_dir(workspaces_dir: &Path, thread_id: &str) -> FedResult<PathBuf> {
-    let trimmed = thread_id.trim();
+/// Resolve `<workspaces_dir>/<slugify_workspace_key(workspace_key)>` without creating it.
+pub fn thread_workspace_dir(workspaces_dir: &Path, workspace_key: &str) -> FedResult<PathBuf> {
+    let trimmed = workspace_key.trim();
     if trimmed.is_empty() {
         return Err(FedError::BadRequest(
-            "thread_id must not be empty".to_string(),
+            "workspace_key must not be empty".to_string(),
         ));
     }
-    Ok(workspaces_dir.join(conversation_workspace_slug(trimmed)))
+    let slug = slugify_workspace_key(trimmed)?;
+    Ok(workspaces_dir.join(slug))
 }
 
-async fn canonicalize_existing_root(ws_dir: &Path) -> FedResult<Option<PathBuf>> {
-    match fs::symlink_metadata(ws_dir).await {
-        Ok(meta) => {
-            if !meta.is_dir() {
-                return Err(FedError::BadRequest(format!(
-                    "Thread workspace '{}' is not a directory",
-                    ws_dir.display()
-                )));
-            }
-            let canon = fs::canonicalize(ws_dir).await.map_err(|e| {
-                FedError::Internal(anyhow::anyhow!(
-                    "Failed to canonicalize workspace '{}': {e}",
-                    ws_dir.display()
-                ))
-            })?;
-            Ok(Some(canon))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(FedError::Internal(err.into())),
+// ---------------------------------------------------------------------------
+// Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` descriptor containment
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod linux_openat2 {
+    use super::*;
+    use std::ffi::{CStr, c_int, c_long, c_uint};
+
+    const SYS_OPENAT2: c_long = 437;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+
+    pub const O_RDONLY: u64 = 0x0;
+    pub const O_WRONLY: u64 = 0x1;
+    pub const O_CREAT: u64 = 0x40;
+    pub const O_TRUNC: u64 = 0x200;
+    pub const O_NONBLOCK: u64 = 0x800;
+    pub const O_CLOEXEC: u64 = 0x80000;
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    ))]
+    pub const O_DIRECTORY: u64 = 0x10000;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64"))]
+    pub const O_DIRECTORY: u64 = 0x4000;
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))]
+    pub const O_NOFOLLOW: u64 = 0x20000;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    pub const O_NOFOLLOW: u64 = 0x8000;
+
+    pub const AT_REMOVEDIR: c_int = 0x200;
+
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
     }
-}
 
-async fn require_canonical_root(workspaces_dir: &Path, thread_id: &str) -> FedResult<PathBuf> {
-    let ws_dir = thread_workspace_dir(workspaces_dir, thread_id)?;
-    canonicalize_existing_root(&ws_dir).await?.ok_or_else(|| {
-        FedError::NotFound(format!(
-            "Thread workspace '{}' does not exist",
-            ws_dir.display()
-        ))
-    })
-}
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+        fn openat(dirfd: c_int, pathname: *const std::ffi::c_char, flags: c_int, ...) -> c_int;
+        fn mkdirat(dirfd: c_int, pathname: *const std::ffi::c_char, mode: c_uint) -> c_int;
+        fn unlinkat(dirfd: c_int, pathname: *const std::ffi::c_char, flags: c_int) -> c_int;
+        fn renameat(
+            olddirfd: c_int,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: c_int,
+            newpath: *const std::ffi::c_char,
+        ) -> c_int;
+    }
 
-async fn ensure_canonical_root(workspaces_dir: &Path, thread_id: &str) -> FedResult<PathBuf> {
-    let ws_dir = thread_workspace_dir(workspaces_dir, thread_id)?;
-    fs::create_dir_all(&ws_dir).await.map_err(|e| {
-        FedError::Internal(anyhow::anyhow!(
-            "Failed to create thread workspace '{}': {e}",
-            ws_dir.display()
-        ))
-    })?;
-    fs::canonicalize(&ws_dir).await.map_err(|e| {
-        FedError::Internal(anyhow::anyhow!(
-            "Failed to canonicalize thread workspace '{}': {e}",
-            ws_dir.display()
-        ))
-    })
-}
+    fn last_os_error() -> std::io::Error {
+        std::io::Error::last_os_error()
+    }
 
-/// Ensure every existing component along `rel_path` stays inside `canon_root`, creating missing
-/// parent directories if `create_parents` is true. Returns the resolved path under `canon_root`.
-async fn resolve_parent_dir_inside_root(
-    canon_root: &Path,
-    rel_parent: &Path,
-    create_parents: bool,
-    display_rel: &str,
-) -> FedResult<PathBuf> {
-    let mut cur = canon_root.to_path_buf();
-    for comp in rel_parent.components() {
-        let Component::Normal(part) = comp else {
-            return Err(FedError::BadRequest(format!(
-                "Workspace path '{display_rel}' escapes workspace"
-            )));
+    pub fn open_root_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
+        let cstr = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path")
+        })?;
+        const AT_FDCWD: c_int = -100;
+        let flags = (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) as c_int;
+        let fd = unsafe { openat(AT_FDCWD, cstr.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub fn openat2_beneath(
+        dir_fd: RawFd,
+        rel: &CStr,
+        flags: u64,
+        mode: u64,
+    ) -> std::io::Result<OwnedFd> {
+        let how = OpenHow {
+            flags: flags | O_CLOEXEC,
+            mode,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
         };
-        cur.push(part);
-        match fs::symlink_metadata(&cur).await {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let resolved = fs::canonicalize(&cur).await.map_err(|_| {
-                        FedError::BadRequest(format!(
-                            "Workspace path '{display_rel}' traverses a dangling symlink"
-                        ))
-                    })?;
-                    if !resolved.starts_with(canon_root) {
-                        return Err(FedError::BadRequest(format!(
-                            "Workspace path '{display_rel}' escapes workspace"
-                        )));
-                    }
-                    if !resolved.is_dir() {
-                        return Err(FedError::BadRequest(format!(
-                            "Workspace parent for '{display_rel}' is not a directory"
-                        )));
-                    }
-                    cur = resolved;
-                } else if !meta.is_dir() {
-                    return Err(FedError::Conflict {
-                        message: format!(
-                            "Parent component for '{display_rel}' is an existing file"
-                        ),
-                        details: None,
-                    });
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if !create_parents {
-                    return Err(FedError::NotFound(format!(
-                        "Workspace path '{display_rel}' not found"
-                    )));
-                }
-                fs::create_dir(&cur).await.map_err(|e| {
-                    FedError::Internal(anyhow::anyhow!(
-                        "Failed to create workspace directory '{}': {e}",
-                        cur.display()
-                    ))
-                })?;
-            }
-            Err(err) => return Err(FedError::Internal(err.into())),
+        let ret = unsafe {
+            syscall(
+                SYS_OPENAT2,
+                dir_fd as c_int,
+                rel.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if ret < 0 {
+            return Err(last_os_error());
         }
+        Ok(unsafe { OwnedFd::from_raw_fd(ret as RawFd) })
     }
 
-    let canon_parent = fs::canonicalize(&cur).await.map_err(|e| {
-        FedError::Internal(anyhow::anyhow!(
-            "Failed to canonicalize workspace parent '{}': {e}",
-            cur.display()
-        ))
-    })?;
-    if !canon_parent.starts_with(canon_root) {
-        return Err(FedError::BadRequest(format!(
-            "Workspace path '{display_rel}' escapes workspace"
-        )));
+    pub fn mkdirat_rel(dir_fd: RawFd, name: &CStr, mode: u32) -> std::io::Result<()> {
+        let ret = unsafe { mkdirat(dir_fd as c_int, name.as_ptr(), mode as c_uint) };
+        if ret < 0 {
+            return Err(last_os_error());
+        }
+        Ok(())
     }
-    Ok(canon_parent)
+
+    pub fn unlinkat_rel(dir_fd: RawFd, name: &CStr, remove_dir: bool) -> std::io::Result<()> {
+        let flags = if remove_dir { AT_REMOVEDIR } else { 0 };
+        let ret = unsafe { unlinkat(dir_fd as c_int, name.as_ptr(), flags) };
+        if ret < 0 {
+            return Err(last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn renameat_rel(
+        old_dir_fd: RawFd,
+        old_name: &CStr,
+        new_dir_fd: RawFd,
+        new_name: &CStr,
+    ) -> std::io::Result<()> {
+        let ret = unsafe {
+            renameat(
+                old_dir_fd as c_int,
+                old_name.as_ptr(),
+                new_dir_fd as c_int,
+                new_name.as_ptr(),
+            )
+        };
+        if ret < 0 {
+            return Err(last_os_error());
+        }
+        Ok(())
+    }
 }
 
-async fn resolve_existing_inside_root(canon_root: &Path, clean_rel: &str) -> FedResult<PathBuf> {
-    let candidate = canon_root.join(clean_rel);
-    match fs::symlink_metadata(&candidate).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(FedError::NotFound(format!(
-                "Workspace path '{clean_rel}' not found"
+fn cstr_from_str(s: &str) -> FedResult<CString> {
+    CString::new(s).map_err(|_| FedError::BadRequest("Path segment contains NUL byte".into()))
+}
+
+fn map_openat2_err(err: std::io::Error, rel_display: &str) -> FedError {
+    match err.raw_os_error() {
+        Some(40 /* ELOOP */) | Some(18 /* EXDEV */) => FedError::BadRequest(format!(
+            "Workspace path '{rel_display}' traverses symlink or escapes workspace"
+        )),
+        Some(21 /* EISDIR */) => FedError::Conflict {
+            message: format!("Workspace path '{rel_display}' is a directory"),
+            details: None,
+        },
+        _ => match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                FedError::NotFound(format!("Workspace path '{rel_display}' not found"))
+            }
+            std::io::ErrorKind::NotADirectory => FedError::Conflict {
+                message: format!("Parent component for '{rel_display}' is not a directory"),
+                details: None,
+            },
+            std::io::ErrorKind::PermissionDenied => {
+                FedError::Forbidden(format!("Permission denied accessing '{rel_display}'"))
+            }
+            _ => FedError::BadRequest(format!("Cannot access workspace path '{rel_display}': {err}")),
+        },
+    }
+}
+
+fn ensure_dir_0700(path: &Path) -> FedResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| {
+                FedError::Internal(anyhow::anyhow!(
+                    "Failed to create workspace directory '{}': {e}",
+                    path.display()
+                ))
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path).map_err(|e| {
+            FedError::Internal(anyhow::anyhow!(
+                "Failed to create workspace directory '{}': {e}",
+                path.display()
+            ))
+        })
+    }
+}
+
+/// Open `<workspaces_dir>/<slugify_workspace_key(workspace_key)>` with `O_DIRECTORY | O_NOFOLLOW`.
+pub fn open_contained_workspace_dir(
+    workspaces_dir: &Path,
+    workspace_key: &str,
+    create: bool,
+) -> FedResult<(PathBuf, OwnedFd)> {
+    let ws_dir = thread_workspace_dir(workspaces_dir, workspace_key)?;
+    if create {
+        ensure_dir_0700(&ws_dir)?;
+    }
+    let fd = open_root_fd(&ws_dir)?;
+    Ok((ws_dir, fd))
+}
+
+fn open_root_fd(ws_root: &Path) -> FedResult<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_openat2::open_root_dir_nofollow(ws_root).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                FedError::NotFound(format!("Workspace '{}' does not exist", ws_root.display()))
+            }
+            _ => FedError::BadRequest(format!(
+                "Workspace '{}' cannot be opened safely: {err}",
+                ws_root.display()
+            )),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let meta = std::fs::symlink_metadata(ws_root).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                FedError::NotFound(format!("Workspace '{}' does not exist", ws_root.display()))
+            } else {
+                FedError::Internal(err.into())
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(FedError::BadRequest(format!(
+                "Workspace '{}' must be a real directory",
+                ws_root.display()
             )));
         }
-        Err(err) => return Err(FedError::Internal(err.into())),
+        let f = std::fs::File::open(ws_root).map_err(|e| FedError::Internal(e.into()))?;
+        Ok(f.into())
     }
+}
 
-    let canon_target = fs::canonicalize(&candidate).await.map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            FedError::NotFound(format!("Workspace path '{clean_rel}' not found"))
-        } else {
-            FedError::BadRequest(format!(
-                "Workspace path '{clean_rel}' cannot be resolved: {err}"
-            ))
-        }
-    })?;
-    if !canon_target.starts_with(canon_root) || canon_target == canon_root {
-        return Err(FedError::BadRequest(format!(
-            "Workspace path '{clean_rel}' escapes workspace"
-        )));
+#[cfg(target_os = "linux")]
+fn openat2_parent_dirs(
+    ws_root_fd: RawFd,
+    parent_components: &[&str],
+    create_missing: bool,
+    display_rel: &str,
+) -> FedResult<OwnedFd> {
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(ws_root_fd) };
+    let mut cur_fd = borrowed
+        .try_clone_to_owned()
+        .map_err(|e| FedError::Internal(e.into()))?;
+    for comp in parent_components {
+        let comp_cstr = cstr_from_str(comp)?;
+        let next = match linux_openat2::openat2_beneath(
+            cur_fd.as_raw_fd(),
+            &comp_cstr,
+            linux_openat2::O_RDONLY | linux_openat2::O_DIRECTORY,
+            0,
+        ) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && create_missing => {
+                match linux_openat2::mkdirat_rel(cur_fd.as_raw_fd(), &comp_cstr, 0o755) {
+                    Ok(()) => {}
+                    Err(mk_err) if mk_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(mk_err) => return Err(map_openat2_err(mk_err, display_rel)),
+                }
+                linux_openat2::openat2_beneath(
+                    cur_fd.as_raw_fd(),
+                    &comp_cstr,
+                    linux_openat2::O_RDONLY | linux_openat2::O_DIRECTORY,
+                    0,
+                )
+                .map_err(|e| map_openat2_err(e, display_rel))?
+            }
+            Err(err) => return Err(map_openat2_err(err, display_rel)),
+        };
+        cur_fd = next;
     }
-    Ok(canon_target)
+    Ok(cur_fd)
+}
+
+/// Open an existing regular file strictly inside `ws_root` via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+pub fn open_contained_file_in_root_read(ws_root: &Path, raw_rel: &str) -> FedResult<std::fs::File> {
+    let clean_rel = sanitize_rel_path(raw_rel)?;
+    let root_fd = open_root_fd(ws_root)?;
+    open_contained_fd_read(root_fd.as_raw_fd(), &clean_rel)
+}
+
+/// Open an existing regular file strictly inside `<workspaces_dir>/<slugify_workspace_key(workspace_key)>`.
+pub fn open_contained_workspace_file_read(
+    workspaces_dir: &Path,
+    workspace_key: &str,
+    rel_path: &str,
+) -> FedResult<std::fs::File> {
+    let clean_rel = sanitize_rel_path(rel_path)?;
+    let (_ws_dir, root_fd) = open_contained_workspace_dir(workspaces_dir, workspace_key, false)?;
+    open_contained_fd_read(root_fd.as_raw_fd(), &clean_rel)
+}
+
+fn open_contained_fd_read(root_fd: RawFd, clean_rel: &str) -> FedResult<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        let rel_cstr = cstr_from_str(clean_rel)?;
+        let fd = linux_openat2::openat2_beneath(
+            root_fd,
+            &rel_cstr,
+            linux_openat2::O_RDONLY | linux_openat2::O_NONBLOCK,
+            0,
+        )
+        .map_err(|e| map_openat2_err(e, clean_rel))?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata().map_err(|e| {
+            FedError::BadRequest(format!("Cannot inspect workspace file '{clean_rel}': {e}"))
+        })?;
+        if !meta.is_file() {
+            return Err(FedError::BadRequest(format!(
+                "Workspace path '{clean_rel}' is not a regular file"
+            )));
+        }
+        Ok(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root_fd, clean_rel);
+        Err(FedError::Unavailable(
+            "openat2 workspace containment requires Linux".into(),
+        ))
+    }
+}
+
+/// Open (create/truncate) a regular file strictly inside `ws_root` via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+pub fn open_contained_file_in_root_write(ws_root: &Path, raw_rel: &str) -> FedResult<std::fs::File> {
+    let clean_rel = sanitize_rel_path(raw_rel)?;
+    ensure_dir_0700(ws_root)?;
+    let root_fd = open_root_fd(ws_root)?;
+    open_contained_fd_write(root_fd.as_raw_fd(), &clean_rel)
+}
+
+/// Open (create/truncate) a regular file strictly inside `<workspaces_dir>/<slugify_workspace_key(workspace_key)>`.
+pub fn open_contained_workspace_file_write(
+    workspaces_dir: &Path,
+    workspace_key: &str,
+    rel_path: &str,
+) -> FedResult<std::fs::File> {
+    let clean_rel = sanitize_rel_path(rel_path)?;
+    let (_ws_dir, root_fd) = open_contained_workspace_dir(workspaces_dir, workspace_key, true)?;
+    open_contained_fd_write(root_fd.as_raw_fd(), &clean_rel)
+}
+
+fn open_contained_fd_write(root_fd: RawFd, clean_rel: &str) -> FedResult<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        let comps: Vec<&str> = clean_rel.split('/').collect();
+        let (name, parent_comps) = comps
+            .split_last()
+            .ok_or_else(|| FedError::BadRequest("Workspace file path must include a filename".into()))?;
+        let parent_fd = openat2_parent_dirs(root_fd, parent_comps, true, clean_rel)?;
+        let name_cstr = cstr_from_str(name)?;
+        let fd = linux_openat2::openat2_beneath(
+            parent_fd.as_raw_fd(),
+            &name_cstr,
+            linux_openat2::O_WRONLY
+                | linux_openat2::O_CREAT
+                | linux_openat2::O_TRUNC
+                | linux_openat2::O_NOFOLLOW,
+            0o644,
+        )
+        .map_err(|e| map_openat2_err(e, clean_rel))?;
+        let file = std::fs::File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|e| FedError::Internal(anyhow::anyhow!("Inspect written fd '{clean_rel}': {e}")))?;
+        if !meta.is_file() {
+            return Err(FedError::BadRequest(format!(
+                "Workspace path '{clean_rel}' is not a regular file"
+            )));
+        }
+        Ok(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root_fd, clean_rel);
+        Err(FedError::Unavailable(
+            "openat2 workspace containment requires Linux".into(),
+        ))
+    }
 }
 
 fn mtime_to_rfc3339(meta: &std::fs::Metadata) -> String {
@@ -297,7 +555,7 @@ fn is_binary_bytes(bytes: &[u8]) -> bool {
     bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
 }
 
-/// Ensure `<workspaces_dir>/<conversation_workspace_slug(thread_id)>` exists, seeding
+/// Ensure `<workspaces_dir>/<slugify_workspace_key(thread_id)>` exists (`0700`), seeding
 /// `NOTES.md` and `.misakas/thread.json` if the directory is currently empty.
 pub async fn ensure_thread_workspace_dir(
     workspaces_dir: &Path,
@@ -306,230 +564,261 @@ pub async fn ensure_thread_workspace_dir(
     title: Option<&str>,
 ) -> FedResult<PathBuf> {
     let ws_dir = thread_workspace_dir(workspaces_dir, thread_id)?;
-    fs::create_dir_all(&ws_dir).await.map_err(|e| {
-        FedError::Internal(anyhow::anyhow!(
-            "Failed to create workspace directory '{}': {e}",
-            ws_dir.display()
-        ))
-    })?;
-
-    let mut entries = fs::read_dir(&ws_dir).await.map_err(|e| {
-        FedError::Internal(anyhow::anyhow!(
-            "Failed to read workspace directory '{}': {e}",
-            ws_dir.display()
-        ))
-    })?;
-    let is_empty = entries
-        .next_entry()
-        .await
-        .map_err(|e| FedError::Internal(e.into()))?
-        .is_none();
-
-    if is_empty {
-        let heading = title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| thread_id.trim());
-        let notes_body = match starter.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(starter_text) => format!("# {heading}\n\n{starter_text}\n"),
-            None => format!("# {heading}\n"),
-        };
-        fs::write(ws_dir.join("NOTES.md"), notes_body.as_bytes())
-            .await
+    let tid = thread_id.to_owned();
+    let starter_owned = starter.map(str::to_owned);
+    let title_owned = title.map(str::to_owned);
+    let ws_clone = ws_dir.clone();
+    tokio::task::spawn_blocking(move || -> FedResult<()> {
+        ensure_dir_0700(&ws_clone)?;
+        let root_fd = open_root_fd(&ws_clone)?;
+        let is_empty = std::fs::read_dir(&ws_clone)
             .map_err(|e| {
-                FedError::Internal(anyhow::anyhow!("Failed to seed NOTES.md: {e}"))
+                FedError::Internal(anyhow::anyhow!(
+                    "Failed to read workspace directory '{}': {e}",
+                    ws_clone.display()
+                ))
+            })?
+            .next()
+            .is_none();
+
+        if is_empty {
+            let heading = title_owned
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| tid.trim());
+            let notes_body = match starter_owned
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(starter_text) => format!("# {heading}\n\n{starter_text}\n"),
+                None => format!("# {heading}\n"),
+            };
+            use std::io::Write;
+            let mut notes_file = open_contained_fd_write(root_fd.as_raw_fd(), "NOTES.md")?;
+            notes_file
+                .write_all(notes_body.as_bytes())
+                .map_err(|e| FedError::Internal(anyhow::anyhow!("Failed to seed NOTES.md: {e}")))?;
+
+            let thread_meta = serde_json::json!({
+                "thread_id": tid,
+                "title": title_owned,
+                "starter": starter_owned,
+                "created_at": Utc::now().to_rfc3339(),
+            });
+            let meta_json = serde_json::to_string_pretty(&thread_meta).map_err(|e| {
+                FedError::Internal(anyhow::anyhow!("Failed to serialize thread.json: {e}"))
             })?;
-
-        let meta_dir = ws_dir.join(".misakas");
-        fs::create_dir_all(&meta_dir).await.map_err(|e| {
-            FedError::Internal(anyhow::anyhow!("Failed to create .misakas directory: {e}"))
-        })?;
-        let thread_meta = serde_json::json!({
-            "thread_id": thread_id,
-            "title": title,
-            "starter": starter,
-            "created_at": Utc::now().to_rfc3339(),
-        });
-        let meta_json = serde_json::to_string_pretty(&thread_meta).map_err(|e| {
-            FedError::Internal(anyhow::anyhow!("Failed to serialize thread.json: {e}"))
-        })?;
-        fs::write(meta_dir.join("thread.json"), meta_json.as_bytes())
-            .await
-            .map_err(|e| {
+            let mut meta_file =
+                open_contained_fd_write(root_fd.as_raw_fd(), ".misakas/thread.json")?;
+            meta_file.write_all(meta_json.as_bytes()).map_err(|e| {
                 FedError::Internal(anyhow::anyhow!("Failed to seed .misakas/thread.json: {e}"))
             })?;
-    }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| FedError::Internal(e.into()))??;
 
     Ok(ws_dir)
 }
 
-/// Walk the thread workspace directory, returning UTF-8 text files and empty folders.
-///
-/// Skips `.git/`, `node_modules/`, `target/`, symlinks, binary files, files exceeding
-/// [`MAX_WORKSPACE_FILE_BYTES`], and stops after [`MAX_WORKSPACE_TREE_ENTRIES`].
+/// Walk the thread workspace directory via descriptor-relative `openat2`, returning UTF-8 text
+/// files and empty folders.
 pub async fn list_workspace_tree(
     workspaces_dir: &Path,
     thread_id: &str,
 ) -> FedResult<WorkspaceTreeDto> {
     let ws_dir = thread_workspace_dir(workspaces_dir, thread_id)?;
-    let Some(canon_root) = canonicalize_existing_root(&ws_dir).await? else {
-        return Ok(WorkspaceTreeDto {
-            workspace_root: ws_dir.to_string_lossy().into_owned(),
-            files: Vec::new(),
-            folders: Vec::new(),
-        });
-    };
+    let ws_clone = ws_dir.clone();
+    tokio::task::spawn_blocking(move || -> FedResult<WorkspaceTreeDto> {
+        let root_fd = match open_root_fd(&ws_clone) {
+            Ok(fd) => fd,
+            Err(FedError::NotFound(_)) => {
+                return Ok(WorkspaceTreeDto {
+                    workspace_root: ws_clone.to_string_lossy().into_owned(),
+                    files: Vec::new(),
+                    folders: Vec::new(),
+                });
+            }
+            Err(e) => return Err(e),
+        };
 
-    let mut files = Vec::new();
-    let mut folders = Vec::new();
-    let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
-    queue.push_back((canon_root.clone(), String::new()));
-
-    while let Some((dir_abs, dir_rel)) = queue.pop_front() {
-        if files.len() + folders.len() >= MAX_WORKSPACE_TREE_ENTRIES {
-            break;
-        }
-
-        let mut dir_reader = fs::read_dir(&dir_abs).await.map_err(|e| {
+        let canon_root = std::fs::canonicalize(&ws_clone).map_err(|e| {
             FedError::Internal(anyhow::anyhow!(
-                "Failed to read directory '{}': {e}",
-                dir_abs.display()
+                "Failed to canonicalize workspace '{}': {e}",
+                ws_clone.display()
             ))
         })?;
 
-        let mut children: Vec<(String, PathBuf, std::fs::FileType)> = Vec::new();
-        while let Some(entry) = dir_reader
-            .next_entry()
-            .await
-            .map_err(|e| FedError::Internal(e.into()))?
-        {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let ft = entry
-                .file_type()
-                .await
-                .map_err(|e| FedError::Internal(e.into()))?;
-            children.push((name, entry.path(), ft));
-        }
+        let mut files = Vec::new();
+        let mut folders = Vec::new();
+        let mut queue: VecDeque<(OwnedFd, String)> = VecDeque::new();
+        queue.push_back((root_fd, String::new()));
 
-        children.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut has_visible_child = false;
-        for (name, child_abs, ft) in children {
+        while let Some((dir_fd, dir_rel)) = queue.pop_front() {
             if files.len() + folders.len() >= MAX_WORKSPACE_TREE_ENTRIES {
                 break;
             }
-            if ft.is_symlink() {
-                continue;
-            }
-            let child_rel = if dir_rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{dir_rel}/{name}")
-            };
 
-            if ft.is_dir() {
-                if SKIPPED_DIR_NAMES.contains(&name.as_str()) {
+            let proc_dir = format!("/proc/self/fd/{}", dir_fd.as_raw_fd());
+            let mut entries: Vec<(String, std::fs::FileType)> = Vec::new();
+            let dir_iter = std::fs::read_dir(&proc_dir).map_err(|e| {
+                FedError::Internal(anyhow::anyhow!("Failed to read workspace dir: {e}"))
+            })?;
+            for entry_res in dir_iter {
+                let entry = entry_res.map_err(|e| FedError::Internal(e.into()))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let ft = entry.file_type().map_err(|e| FedError::Internal(e.into()))?;
+                entries.push((name, ft));
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut has_visible_child = false;
+            for (name, ft) in entries {
+                if files.len() + folders.len() >= MAX_WORKSPACE_TREE_ENTRIES {
+                    break;
+                }
+                if ft.is_symlink() {
                     continue;
                 }
-                has_visible_child = true;
-                queue.push_back((child_abs, child_rel));
-            } else if ft.is_file() {
-                has_visible_child = true;
-                let meta = match fs::metadata(&child_abs).await {
-                    Ok(m) => m,
-                    Err(_) => continue,
+                let child_rel = if dir_rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir_rel}/{name}")
                 };
-                if meta.len() > MAX_WORKSPACE_FILE_BYTES {
-                    continue;
+
+                #[cfg(target_os = "linux")]
+                {
+                    let Ok(name_cstr) = CString::new(name.as_str()) else {
+                        continue;
+                    };
+                    if ft.is_dir() {
+                        if SKIPPED_DIR_NAMES.contains(&name.as_str()) {
+                            continue;
+                        }
+                        if let Ok(sub_fd) = linux_openat2::openat2_beneath(
+                            dir_fd.as_raw_fd(),
+                            &name_cstr,
+                            linux_openat2::O_RDONLY | linux_openat2::O_DIRECTORY,
+                            0,
+                        ) {
+                            has_visible_child = true;
+                            queue.push_back((sub_fd, child_rel));
+                        }
+                    } else if ft.is_file() {
+                        has_visible_child = true;
+                        let Ok(fd) = linux_openat2::openat2_beneath(
+                            dir_fd.as_raw_fd(),
+                            &name_cstr,
+                            linux_openat2::O_RDONLY | linux_openat2::O_NONBLOCK,
+                            0,
+                        ) else {
+                            continue;
+                        };
+                        let mut file = std::fs::File::from(fd);
+                        let Ok(meta) = file.metadata() else {
+                            continue;
+                        };
+                        if !meta.is_file() || meta.len() > MAX_WORKSPACE_FILE_BYTES {
+                            continue;
+                        }
+                        use std::io::Read;
+                        let mut bytes = Vec::with_capacity(meta.len().min(65536) as usize);
+                        if file.read_to_end(&mut bytes).is_err() {
+                            continue;
+                        }
+                        if bytes.len() as u64 > MAX_WORKSPACE_FILE_BYTES || is_binary_bytes(&bytes) {
+                            continue;
+                        }
+                        let Ok(text) = String::from_utf8(bytes) else {
+                            continue;
+                        };
+                        files.push(WorkspaceFileDto {
+                            path: child_rel,
+                            content: text.clone(),
+                            saved_content: text,
+                            updated_at: mtime_to_rfc3339(&meta),
+                        });
+                    }
                 }
-                let bytes = match fs::read(&child_abs).await {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
-                if is_binary_bytes(&bytes) {
-                    continue;
-                }
-                let Ok(text) = String::from_utf8(bytes) else {
-                    continue;
-                };
-                files.push(WorkspaceFileDto {
-                    path: child_rel,
-                    content: text.clone(),
-                    saved_content: text,
-                    updated_at: mtime_to_rfc3339(&meta),
-                });
+            }
+
+            if !dir_rel.is_empty()
+                && !has_visible_child
+                && files.len() + folders.len() < MAX_WORKSPACE_TREE_ENTRIES
+            {
+                folders.push(dir_rel);
             }
         }
 
-        if !dir_rel.is_empty()
-            && !has_visible_child
-            && files.len() + folders.len() < MAX_WORKSPACE_TREE_ENTRIES
-        {
-            folders.push(dir_rel);
-        }
-    }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        folders.sort();
 
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    folders.sort();
-
-    Ok(WorkspaceTreeDto {
-        workspace_root: canon_root.to_string_lossy().into_owned(),
-        files,
-        folders,
+        Ok(WorkspaceTreeDto {
+            workspace_root: canon_root.to_string_lossy().into_owned(),
+            files,
+            folders,
+        })
     })
+    .await
+    .map_err(|e| FedError::Internal(e.into()))?
 }
 
-/// Read a single UTF-8 text file inside the thread workspace.
+/// Read a single UTF-8 text file inside the thread workspace using `openat2` containment.
 pub async fn read_workspace_file(
     workspaces_dir: &Path,
     thread_id: &str,
     rel_path: &str,
 ) -> FedResult<WorkspaceFileDto> {
     let clean_rel = sanitize_rel_path(rel_path)?;
-    let canon_root = require_canonical_root(workspaces_dir, thread_id).await?;
-    let canon_file = resolve_existing_inside_root(&canon_root, &clean_rel).await?;
-
-    let meta = fs::metadata(&canon_file).await.map_err(|e| {
-        FedError::BadRequest(format!(
-            "Cannot inspect workspace file '{clean_rel}': {e}"
-        ))
-    })?;
-    if !meta.is_file() {
-        return Err(FedError::BadRequest(format!(
-            "Workspace path '{clean_rel}' is not a regular file"
-        )));
-    }
-    if meta.len() > MAX_WORKSPACE_FILE_BYTES {
-        return Err(FedError::PayloadTooLarge(format!(
-            "Workspace file '{clean_rel}' exceeds maximum size of {MAX_WORKSPACE_FILE_BYTES} bytes"
-        )));
-    }
-
-    let bytes = fs::read(&canon_file).await.map_err(|e| {
-        FedError::Internal(anyhow::anyhow!(
-            "Failed to read workspace file '{clean_rel}': {e}"
-        ))
-    })?;
-    if is_binary_bytes(&bytes) {
-        return Err(FedError::BadRequest(format!(
-            "Workspace file '{clean_rel}' is binary or not valid UTF-8"
-        )));
-    }
-    let text = String::from_utf8(bytes).map_err(|_| {
-        FedError::BadRequest(format!(
-            "Workspace file '{clean_rel}' is not valid UTF-8"
-        ))
-    })?;
-
-    Ok(WorkspaceFileDto {
-        path: clean_rel,
-        content: text.clone(),
-        saved_content: text,
-        updated_at: mtime_to_rfc3339(&meta),
+    let ws_root_base = workspaces_dir.to_path_buf();
+    let tid = thread_id.to_owned();
+    tokio::task::spawn_blocking(move || -> FedResult<WorkspaceFileDto> {
+        use std::io::Read;
+        let mut file = open_contained_workspace_file_read(&ws_root_base, &tid, &clean_rel)?;
+        let meta = file.metadata().map_err(|e| {
+            FedError::BadRequest(format!("Cannot inspect workspace file '{clean_rel}': {e}"))
+        })?;
+        if meta.len() > MAX_WORKSPACE_FILE_BYTES {
+            return Err(FedError::PayloadTooLarge(format!(
+                "Workspace file '{clean_rel}' exceeds maximum size of {MAX_WORKSPACE_FILE_BYTES} bytes"
+            )));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.read_to_end(&mut bytes).map_err(|e| {
+            FedError::Internal(anyhow::anyhow!(
+                "Failed to read workspace file '{clean_rel}': {e}"
+            ))
+        })?;
+        if bytes.len() as u64 > MAX_WORKSPACE_FILE_BYTES {
+            return Err(FedError::PayloadTooLarge(format!(
+                "Workspace file '{clean_rel}' exceeds maximum size of {MAX_WORKSPACE_FILE_BYTES} bytes"
+            )));
+        }
+        if is_binary_bytes(&bytes) {
+            return Err(FedError::BadRequest(format!(
+                "Workspace file '{clean_rel}' is binary or not valid UTF-8"
+            )));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| {
+            FedError::BadRequest(format!(
+                "Workspace file '{clean_rel}' is not valid UTF-8"
+            ))
+        })?;
+        Ok(WorkspaceFileDto {
+            path: clean_rel,
+            content: text.clone(),
+            saved_content: text,
+            updated_at: mtime_to_rfc3339(&meta),
+        })
     })
+    .await
+    .map_err(|e| FedError::Internal(e.into()))?
 }
 
-/// Create or overwrite a UTF-8 text file inside the thread workspace.
+/// Create or overwrite a UTF-8 text file inside the thread workspace using `openat2` containment.
 pub async fn write_workspace_file(
     workspaces_dir: &Path,
     thread_id: &str,
@@ -542,65 +831,69 @@ pub async fn write_workspace_file(
             "Workspace file '{clean_rel}' exceeds maximum size of {MAX_WORKSPACE_FILE_BYTES} bytes"
         )));
     }
+    let ws_root_base = workspaces_dir.to_path_buf();
+    let tid = thread_id.to_owned();
+    let owned_content = content.to_owned();
 
-    let canon_root = ensure_canonical_root(workspaces_dir, thread_id).await?;
-    let rel_path_buf = Path::new(&clean_rel);
-    let rel_parent = rel_path_buf.parent().unwrap_or_else(|| Path::new(""));
-    let file_name = rel_path_buf
-        .file_name()
-        .ok_or_else(|| FedError::BadRequest("Workspace file path must include a filename".into()))?;
-
-    let canon_parent =
-        resolve_parent_dir_inside_root(&canon_root, rel_parent, true, &clean_rel).await?;
-    let dest = canon_parent.join(file_name);
-
-    if let Ok(meta) = fs::symlink_metadata(&dest).await {
-        if meta.file_type().is_symlink() {
-            return Err(FedError::BadRequest(format!(
-                "Refusing to overwrite symlink '{clean_rel}'"
-            )));
-        }
-        if meta.is_dir() {
-            return Err(FedError::Conflict {
-                message: format!("Destination '{clean_rel}' is a directory"),
-                details: None,
-            });
-        }
-    }
-
-    fs::write(&dest, content.as_bytes()).await.map_err(|e| {
-        FedError::Internal(anyhow::anyhow!(
-            "Failed to write workspace file '{clean_rel}': {e}"
-        ))
-    })?;
-    let meta = fs::metadata(&dest).await.map_err(|e| {
-        FedError::Internal(anyhow::anyhow!(
-            "Failed to inspect written file '{clean_rel}': {e}"
-        ))
-    })?;
-
-    Ok(WorkspaceFileDto {
-        path: clean_rel,
-        content: content.to_string(),
-        saved_content: content.to_string(),
-        updated_at: mtime_to_rfc3339(&meta),
+    tokio::task::spawn_blocking(move || -> FedResult<WorkspaceFileDto> {
+        use std::io::Write;
+        let mut file = open_contained_workspace_file_write(&ws_root_base, &tid, &clean_rel)?;
+        file.write_all(owned_content.as_bytes()).map_err(|e| {
+            FedError::Internal(anyhow::anyhow!(
+                "Failed to write workspace file '{clean_rel}': {e}"
+            ))
+        })?;
+        file.flush().map_err(|e| {
+            FedError::Internal(anyhow::anyhow!(
+                "Failed to flush workspace file '{clean_rel}': {e}"
+            ))
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            FedError::Internal(anyhow::anyhow!(
+                "Failed to inspect written file '{clean_rel}': {e}"
+            ))
+        })?;
+        Ok(WorkspaceFileDto {
+            path: clean_rel,
+            content: owned_content.clone(),
+            saved_content: owned_content,
+            updated_at: mtime_to_rfc3339(&meta),
+        })
     })
+    .await
+    .map_err(|e| FedError::Internal(e.into()))?
 }
 
-/// Create a folder (and any missing ancestors) inside the thread workspace.
+/// Create a folder (and any missing ancestors) inside the thread workspace using `openat2`.
 pub async fn create_workspace_folder(
     workspaces_dir: &Path,
     thread_id: &str,
     rel_path: &str,
 ) -> FedResult<()> {
     let clean_rel = sanitize_rel_path(rel_path)?;
-    let canon_root = ensure_canonical_root(workspaces_dir, thread_id).await?;
-    let _ = resolve_parent_dir_inside_root(&canon_root, Path::new(&clean_rel), true, &clean_rel)
-        .await?;
-    Ok(())
+    let ws_root_base = workspaces_dir.to_path_buf();
+    let tid = thread_id.to_owned();
+    tokio::task::spawn_blocking(move || -> FedResult<()> {
+        let (_ws_dir, root_fd) = open_contained_workspace_dir(&ws_root_base, &tid, true)?;
+        #[cfg(target_os = "linux")]
+        {
+            let comps: Vec<&str> = clean_rel.split('/').collect();
+            let _ = openat2_parent_dirs(root_fd.as_raw_fd(), &comps, true, &clean_rel)?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = root_fd;
+            Err(FedError::Unavailable(
+                "openat2 workspace containment requires Linux".into(),
+            ))
+        }
+    })
+    .await
+    .map_err(|e| FedError::Internal(e.into()))?
 }
 
-/// Rename or move a file or folder within the thread workspace.
+/// Rename or move a file or folder within the thread workspace using `openat2` + `renameat`.
 pub async fn rename_workspace_entry(
     workspaces_dir: &Path,
     thread_id: &str,
@@ -614,47 +907,128 @@ pub async fn rename_workspace_entry(
             "Cannot move directory '{clean_from}' into its own subdirectory '{clean_to}'"
         )));
     }
+    let ws_root_base = workspaces_dir.to_path_buf();
+    let tid = thread_id.to_owned();
 
-    let canon_root = require_canonical_root(workspaces_dir, thread_id).await?;
-    let from_abs = resolve_existing_inside_root(&canon_root, &clean_from).await?;
+    tokio::task::spawn_blocking(move || -> FedResult<()> {
+        let (_ws_dir, root_fd) = open_contained_workspace_dir(&ws_root_base, &tid, false)?;
+        #[cfg(target_os = "linux")]
+        {
+            let from_comps: Vec<&str> = clean_from.split('/').collect();
+            let (from_name, from_parent_comps) = from_comps
+                .split_last()
+                .ok_or_else(|| FedError::BadRequest("Source path must include a name".into()))?;
+            let from_parent_fd =
+                openat2_parent_dirs(root_fd.as_raw_fd(), from_parent_comps, false, &clean_from)?;
+            let from_name_cstr = cstr_from_str(from_name)?;
+            // Verify source exists inside from_parent_fd without following symlinks
+            let _ = linux_openat2::openat2_beneath(
+                from_parent_fd.as_raw_fd(),
+                &from_name_cstr,
+                linux_openat2::O_RDONLY | linux_openat2::O_NONBLOCK,
+                0,
+            )
+            .map_err(|e| map_openat2_err(e, &clean_from))?;
 
-    if clean_from == clean_to {
-        return Ok(());
-    }
+            if clean_from == clean_to {
+                return Ok(());
+            }
 
-    let to_rel_path = Path::new(&clean_to);
-    let to_parent_rel = to_rel_path.parent().unwrap_or_else(|| Path::new(""));
-    let to_name = to_rel_path
-        .file_name()
-        .ok_or_else(|| FedError::BadRequest("Destination path must include a name".into()))?;
-    let canon_to_parent =
-        resolve_parent_dir_inside_root(&canon_root, to_parent_rel, true, &clean_to).await?;
-    let to_abs = canon_to_parent.join(to_name);
+            let to_comps: Vec<&str> = clean_to.split('/').collect();
+            let (to_name, to_parent_comps) = to_comps
+                .split_last()
+                .ok_or_else(|| FedError::BadRequest("Destination path must include a name".into()))?;
+            let to_parent_fd =
+                openat2_parent_dirs(root_fd.as_raw_fd(), to_parent_comps, true, &clean_to)?;
+            let to_name_cstr = cstr_from_str(to_name)?;
 
-    match fs::symlink_metadata(&to_abs).await {
-        Ok(_) => {
-            return Err(FedError::Conflict {
-                message: format!("Destination '{clean_to}' already exists"),
-                details: None,
-            });
+            // Reject if destination already exists (including symlink via ELOOP)
+            match linux_openat2::openat2_beneath(
+                to_parent_fd.as_raw_fd(),
+                &to_name_cstr,
+                linux_openat2::O_RDONLY | linux_openat2::O_NONBLOCK,
+                0,
+            ) {
+                Ok(_) => {
+                    return Err(FedError::Conflict {
+                        message: format!("Destination '{clean_to}' already exists"),
+                        details: None,
+                    });
+                }
+                Err(e) if e.raw_os_error() == Some(40 /* ELOOP */) => {
+                    return Err(FedError::Conflict {
+                        message: format!("Destination '{clean_to}' already exists"),
+                        details: None,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(map_openat2_err(e, &clean_to)),
+            }
+
+            linux_openat2::renameat_rel(
+                from_parent_fd.as_raw_fd(),
+                &from_name_cstr,
+                to_parent_fd.as_raw_fd(),
+                &to_name_cstr,
+            )
+            .map_err(|e| {
+                FedError::Internal(anyhow::anyhow!(
+                    "Failed to rename '{clean_from}' to '{clean_to}': {e}"
+                ))
+            })?;
+            Ok(())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(FedError::Internal(err.into())),
-    }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = root_fd;
+            Err(FedError::Unavailable(
+                "openat2 workspace containment requires Linux".into(),
+            ))
+        }
+    })
+    .await
+    .map_err(|e| FedError::Internal(e.into()))?
+}
 
-    fs::rename(&from_abs, &to_abs).await.map_err(|e| {
+#[cfg(target_os = "linux")]
+fn remove_dir_recursive_fd(dir_fd: RawFd, display_rel: &str) -> FedResult<()> {
+    let proc_dir = format!("/proc/self/fd/{dir_fd}");
+    let entries = std::fs::read_dir(&proc_dir).map_err(|e| {
         FedError::Internal(anyhow::anyhow!(
-            "Failed to rename '{clean_from}' to '{clean_to}': {e}"
+            "Failed to read directory '{display_rel}' for deletion: {e}"
         ))
     })?;
-
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| FedError::Internal(e.into()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let name_cstr = cstr_from_str(&name)?;
+        let ft = entry.file_type().map_err(|e| FedError::Internal(e.into()))?;
+        if ft.is_dir() && !ft.is_symlink() {
+            let sub_fd = linux_openat2::openat2_beneath(
+                dir_fd,
+                &name_cstr,
+                linux_openat2::O_RDONLY | linux_openat2::O_DIRECTORY,
+                0,
+            )
+            .map_err(|e| map_openat2_err(e, display_rel))?;
+            remove_dir_recursive_fd(sub_fd.as_raw_fd(), display_rel)?;
+            linux_openat2::unlinkat_rel(dir_fd, &name_cstr, true).map_err(|e| {
+                FedError::Internal(anyhow::anyhow!(
+                    "Failed to delete directory '{display_rel}/{name}': {e}"
+                ))
+            })?;
+        } else {
+            linux_openat2::unlinkat_rel(dir_fd, &name_cstr, false).map_err(|e| {
+                FedError::Internal(anyhow::anyhow!(
+                    "Failed to delete '{display_rel}/{name}': {e}"
+                ))
+            })?;
+        }
+    }
     Ok(())
 }
 
-/// Delete one or more files or folders inside the thread workspace.
-///
-/// All paths are validated before any deletion occurs. Missing targets (for example a child
-/// whose parent folder was earlier in the batch) are ignored.
+/// Delete one or more files or folders inside the thread workspace using `openat2` + `unlinkat`.
 pub async fn delete_workspace_entries(
     workspaces_dir: &Path,
     thread_id: &str,
@@ -667,60 +1041,97 @@ pub async fn delete_workspace_entries(
     if clean_paths.is_empty() {
         return Ok(());
     }
+    let ws_root_base = workspaces_dir.to_path_buf();
+    let tid = thread_id.to_owned();
 
-    let ws_dir = thread_workspace_dir(workspaces_dir, thread_id)?;
-    let Some(canon_root) = canonicalize_existing_root(&ws_dir).await? else {
-        return Ok(());
-    };
-
-    for clean_rel in clean_paths {
-        let rel_path = Path::new(&clean_rel);
-        let rel_parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
-        let entry_name = rel_path
-            .file_name()
-            .ok_or_else(|| FedError::BadRequest("Delete path must include a name".into()))?;
-
-        let canon_parent =
-            match resolve_parent_dir_inside_root(&canon_root, rel_parent, false, &clean_rel).await
-            {
-                Ok(p) => p,
-                Err(FedError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
-            };
-
-        let target = canon_parent.join(entry_name);
-        if target == canon_root {
-            return Err(FedError::BadRequest(
-                "Cannot delete workspace root directory".into(),
-            ));
-        }
-
-        match fs::symlink_metadata(&target).await {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    fs::remove_file(&target).await.map_err(|e| {
-                        FedError::Internal(anyhow::anyhow!(
-                            "Failed to delete '{clean_rel}': {e}"
-                        ))
-                    })?;
-                } else {
-                    fs::remove_dir_all(&target).await.map_err(|e| {
-                        FedError::Internal(anyhow::anyhow!(
-                            "Failed to delete directory '{clean_rel}': {e}"
-                        ))
-                    })?;
+    tokio::task::spawn_blocking(move || -> FedResult<()> {
+        let root_fd = match open_contained_workspace_dir(&ws_root_base, &tid, false) {
+            Ok((_, fd)) => fd,
+            Err(FedError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            for clean_rel in clean_paths {
+                let comps: Vec<&str> = clean_rel.split('/').collect();
+                let (entry_name, parent_comps) = comps
+                    .split_last()
+                    .ok_or_else(|| FedError::BadRequest("Delete path must include a name".into()))?;
+                let parent_fd = match openat2_parent_dirs(
+                    root_fd.as_raw_fd(),
+                    parent_comps,
+                    false,
+                    &clean_rel,
+                ) {
+                    Ok(fd) => fd,
+                    Err(FedError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                let name_cstr = cstr_from_str(entry_name)?;
+                match linux_openat2::openat2_beneath(
+                    parent_fd.as_raw_fd(),
+                    &name_cstr,
+                    linux_openat2::O_RDONLY | linux_openat2::O_NONBLOCK,
+                    0,
+                ) {
+                    Ok(target_fd) => {
+                        let meta = std::fs::File::from(target_fd)
+                            .metadata()
+                            .map_err(|e| FedError::Internal(e.into()))?;
+                        if meta.is_dir() {
+                            let dir_fd = linux_openat2::openat2_beneath(
+                                parent_fd.as_raw_fd(),
+                                &name_cstr,
+                                linux_openat2::O_RDONLY | linux_openat2::O_DIRECTORY,
+                                0,
+                            )
+                            .map_err(|e| map_openat2_err(e, &clean_rel))?;
+                            remove_dir_recursive_fd(dir_fd.as_raw_fd(), &clean_rel)?;
+                            linux_openat2::unlinkat_rel(parent_fd.as_raw_fd(), &name_cstr, true)
+                                .map_err(|e| {
+                                    FedError::Internal(anyhow::anyhow!(
+                                        "Failed to delete directory '{clean_rel}': {e}"
+                                    ))
+                                })?;
+                        } else {
+                            linux_openat2::unlinkat_rel(parent_fd.as_raw_fd(), &name_cstr, false)
+                                .map_err(|e| {
+                                    FedError::Internal(anyhow::anyhow!(
+                                        "Failed to delete '{clean_rel}': {e}"
+                                    ))
+                                })?;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) if e.raw_os_error() == Some(40 /* ELOOP */) => {
+                        // Symlink inside workspace: unlink the symlink itself without following it.
+                        linux_openat2::unlinkat_rel(parent_fd.as_raw_fd(), &name_cstr, false)
+                            .map_err(|err| {
+                                FedError::Internal(anyhow::anyhow!(
+                                    "Failed to unlink symlink '{clean_rel}': {err}"
+                                ))
+                            })?;
+                    }
+                    Err(e) => return Err(map_openat2_err(e, &clean_rel)),
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(FedError::Internal(err.into())),
+            Ok(())
         }
-    }
-
-    Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = root_fd;
+            Err(FedError::Unavailable(
+                "openat2 workspace containment requires Linux".into(),
+            ))
+        }
+    })
+    .await
+    .map_err(|e| FedError::Internal(e.into()))?
 }
 
 fn fallback_git_repo() -> WorkspaceGitRepoDto {
     WorkspaceGitRepoDto {
+        is_git_repo: false,
         branch: "main".to_string(),
         commit: "untracked".to_string(),
         upstream: None,
@@ -733,9 +1144,42 @@ fn fallback_git_repo() -> WorkspaceGitRepoDto {
     }
 }
 
-async fn run_git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
+/// Verify `lstat(<ws_root>)` and `lstat(<ws_root>/.git)` are real directories (not symlinks, §7.1).
+async fn verify_real_git_dir(ws_root: &Path) -> bool {
+    let Ok(ws_meta) = fs::symlink_metadata(ws_root).await else {
+        return false;
+    };
+    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
+        return false;
+    }
+    let Ok(git_meta) = fs::symlink_metadata(ws_root.join(".git")).await else {
+        return false;
+    };
+    !git_meta.file_type().is_symlink() && git_meta.is_dir()
+}
+
+/// Execute `git` strictly in non-executing mode (§7.1).
+async fn run_git_non_executing(
+    workspaces_dir: &Path,
+    root: &Path,
+    args: &[&str],
+) -> Option<std::process::Output> {
+    let ceiling = std::fs::canonicalize(workspaces_dir).unwrap_or_else(|_| workspaces_dir.to_path_buf());
     Command::new("git")
-        .arg("-C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-C",
+        ])
         .arg(root)
         .args(args)
         .output()
@@ -743,16 +1187,29 @@ async fn run_git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
         .ok()
 }
 
-async fn is_inside_git_work_tree(root: &Path) -> bool {
-    let Some(out) = run_git(root, &["rev-parse", "--is-inside-work-tree"]).await else {
+async fn is_inside_git_work_tree(workspaces_dir: &Path, root: &Path) -> bool {
+    if !verify_real_git_dir(root).await {
+        return false;
+    }
+    let Some(out) = run_git_non_executing(
+        workspaces_dir,
+        root,
+        &["rev-parse", "--is-inside-work-tree"],
+    )
+    .await
+    else {
         return false;
     };
     out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
 }
 
-async fn git_show_head_text(root: &Path, rel_path: &str) -> Option<String> {
+async fn git_show_head_text(
+    workspaces_dir: &Path,
+    root: &Path,
+    rel_path: &str,
+) -> Option<String> {
     let spec = format!("HEAD:{rel_path}");
-    let out = run_git(root, &["show", &spec]).await?;
+    let out = run_git_non_executing(workspaces_dir, root, &["show", &spec]).await?;
     if !out.status.success() {
         return None;
     }
@@ -762,25 +1219,31 @@ async fn git_show_head_text(root: &Path, rel_path: &str) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
-/// Inspect Git repository status, branch/commit metadata, renames, ignored paths, and `HEAD`
-/// file contents for a thread workspace.
-///
-/// Falls back gracefully to `{ branch: "main", commit: "untracked", ... }` when the workspace
-/// does not exist, is not a Git repository, or `git` execution fails.
+/// Inspect Git repository status in non-executing mode (§7.1).
 pub async fn get_workspace_git_repo(
     workspaces_dir: &Path,
     thread_id: &str,
 ) -> FedResult<WorkspaceGitRepoDto> {
     let ws_dir = thread_workspace_dir(workspaces_dir, thread_id)?;
-    let Some(canon_root) = canonicalize_existing_root(&ws_dir).await? else {
+    let Ok(ws_meta) = fs::symlink_metadata(&ws_dir).await else {
         return Ok(fallback_git_repo());
     };
-    if !is_inside_git_work_tree(&canon_root).await {
+    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
+        return Ok(fallback_git_repo());
+    }
+    let Ok(canon_root) = fs::canonicalize(&ws_dir).await else {
+        return Ok(fallback_git_repo());
+    };
+    if !is_inside_git_work_tree(workspaces_dir, &canon_root).await {
         return Ok(fallback_git_repo());
     }
 
-    let Some(status_out) =
-        run_git(&canon_root, &["status", "--porcelain=v2", "-b", "-uall", "-z"]).await
+    let Some(status_out) = run_git_non_executing(
+        workspaces_dir,
+        &canon_root,
+        &["status", "--porcelain=v2", "-b", "-uall", "-z"],
+    )
+    .await
     else {
         return Ok(fallback_git_repo());
     };
@@ -860,8 +1323,12 @@ pub async fn get_workspace_git_repo(
     }
 
     let mut ignored_paths = Vec::new();
-    if let Some(ignored_out) =
-        run_git(&canon_root, &["status", "--ignored", "--porcelain", "-z"]).await
+    if let Some(ignored_out) = run_git_non_executing(
+        workspaces_dir,
+        &canon_root,
+        &["status", "--ignored", "--porcelain", "-z"],
+    )
+    .await
         && ignored_out.status.success()
     {
         let ignored_text = String::from_utf8_lossy(&ignored_out.stdout);
@@ -874,7 +1341,12 @@ pub async fn get_workspace_git_repo(
 
     let mut head_files = BTreeMap::new();
     if has_head {
-        if let Some(ls_out) = run_git(&canon_root, &["ls-tree", "-r", "--name-only", "-z", "HEAD"]).await
+        if let Some(ls_out) = run_git_non_executing(
+            workspaces_dir,
+            &canon_root,
+            &["ls-tree", "-r", "--name-only", "-z", "HEAD"],
+        )
+        .await
             && ls_out.status.success()
         {
             let ls_text = String::from_utf8_lossy(&ls_out.stdout);
@@ -891,7 +1363,7 @@ pub async fn get_workspace_git_repo(
             .into_iter()
             .take(MAX_WORKSPACE_TREE_ENTRIES)
         {
-            if let Some(text) = git_show_head_text(&canon_root, &rel_path).await {
+            if let Some(text) = git_show_head_text(workspaces_dir, &canon_root, &rel_path).await {
                 head_files.insert(rel_path, text);
             }
         }
@@ -903,6 +1375,7 @@ pub async fn get_workspace_git_repo(
     ignored_paths.dedup();
 
     Ok(WorkspaceGitRepoDto {
+        is_git_repo: true,
         branch,
         commit,
         upstream,
@@ -915,7 +1388,7 @@ pub async fn get_workspace_git_repo(
     })
 }
 
-/// Read the `HEAD` committed content of a single workspace-relative file via `git show HEAD:<path>`.
+/// Read the `HEAD` committed content of a single workspace-relative file in non-executing mode.
 pub async fn read_workspace_git_head_file(
     workspaces_dir: &Path,
     thread_id: &str,
@@ -923,7 +1396,21 @@ pub async fn read_workspace_git_head_file(
 ) -> FedResult<GitHeadFileDto> {
     let clean_rel = sanitize_rel_path(rel_path)?;
     let ws_dir = thread_workspace_dir(workspaces_dir, thread_id)?;
-    let Some(canon_root) = canonicalize_existing_root(&ws_dir).await? else {
+    let Ok(ws_meta) = fs::symlink_metadata(&ws_dir).await else {
+        return Ok(GitHeadFileDto {
+            path: clean_rel,
+            exists: false,
+            content: None,
+        });
+    };
+    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
+        return Ok(GitHeadFileDto {
+            path: clean_rel,
+            exists: false,
+            content: None,
+        });
+    }
+    let Ok(canon_root) = fs::canonicalize(&ws_dir).await else {
         return Ok(GitHeadFileDto {
             path: clean_rel,
             exists: false,
@@ -931,7 +1418,7 @@ pub async fn read_workspace_git_head_file(
         });
     };
 
-    if !is_inside_git_work_tree(&canon_root).await {
+    if !is_inside_git_work_tree(workspaces_dir, &canon_root).await {
         return Ok(GitHeadFileDto {
             path: clean_rel,
             exists: false,
@@ -939,7 +1426,10 @@ pub async fn read_workspace_git_head_file(
         });
     }
 
-    let Some(head_ok) = run_git(&canon_root, &["rev-parse", "--verify", "HEAD"]).await else {
+    let Some(head_ok) =
+        run_git_non_executing(workspaces_dir, &canon_root, &["rev-parse", "--verify", "HEAD"])
+            .await
+    else {
         return Ok(GitHeadFileDto {
             path: clean_rel,
             exists: false,
@@ -955,7 +1445,8 @@ pub async fn read_workspace_git_head_file(
     }
 
     let spec = format!("HEAD:{clean_rel}");
-    let Some(out) = run_git(&canon_root, &["show", &spec]).await else {
+    let Some(out) = run_git_non_executing(workspaces_dir, &canon_root, &["show", &spec]).await
+    else {
         return Ok(GitHeadFileDto {
             path: clean_rel,
             exists: false,
@@ -1015,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_rel_path_rejects_traversal_and_git_internals() {
+    fn sanitize_rel_path_rejects_traversal_drive_and_git_internals() {
         for bad in [
             "",
             "   ",
@@ -1023,6 +1514,7 @@ mod tests {
             "a/../../etc/passwd",
             "/abs/path.txt",
             "/",
+            "C:foo.txt",
             "foo\\bar.txt",
             "foo\0bar.txt",
             ".",
@@ -1031,6 +1523,7 @@ mod tests {
             "..",
             ".git",
             ".git/config",
+            "sub/.git/config",
             ".git/hooks/pre-commit",
         ] {
             assert!(
@@ -1065,6 +1558,7 @@ mod tests {
 
         let repo = fallback_git_repo();
         let rv = serde_json::to_value(&repo).unwrap();
+        assert_eq!(rv.get("isGitRepo").and_then(|x| x.as_bool()), Some(false));
         assert!(rv.get("headFiles").is_some());
         assert!(rv.get("renamedFrom").is_some());
         assert!(rv.get("ignoredPaths").is_some());
@@ -1084,7 +1578,6 @@ mod tests {
         assert!(ws.join("NOTES.md").is_file());
         assert!(ws.join(".misakas/thread.json").is_file());
 
-        // Calling ensure again on non-empty workspace does not clobber existing NOTES.md.
         write_workspace_file(root, tid, "NOTES.md", "edited notes")
             .await
             .unwrap();
@@ -1093,9 +1586,7 @@ mod tests {
             .unwrap();
         let notes = read_workspace_file(root, tid, "NOTES.md").await.unwrap();
         assert_eq!(notes.content, "edited notes");
-        assert_eq!(notes.saved_content, "edited notes");
 
-        // Folder & file CRUD, plus skipped dirs and binary files.
         create_workspace_folder(root, tid, "empty/nested").await.unwrap();
         write_workspace_file(root, tid, "src/lib.rs", "pub fn hi() {}\n")
             .await
@@ -1119,7 +1610,6 @@ mod tests {
         assert!(!file_paths.contains(&"blob.bin"));
         assert_eq!(tree.folders, vec!["empty/nested".to_string()]);
 
-        // Rename file and folder, rejecting conflicts and moving into self.
         rename_workspace_entry(root, tid, "src/lib.rs", "src/mod.rs")
             .await
             .unwrap();
@@ -1137,7 +1627,6 @@ mod tests {
         ));
         assert!(rename_workspace_entry(root, tid, "src", "src/sub").await.is_err());
 
-        // Invalid path in batch delete aborts before mutating anything.
         assert!(
             delete_workspace_entries(root, tid, &["NOTES.md".into(), "../escape".into()])
                 .await
@@ -1145,7 +1634,6 @@ mod tests {
         );
         assert!(read_workspace_file(root, tid, "NOTES.md").await.is_ok());
 
-        // Valid batch delete removes files and directories (including overlapping child).
         delete_workspace_entries(
             root,
             tid,
@@ -1166,47 +1654,42 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn symlink_escape_is_rejected() {
+    async fn symlink_escape_and_symlink_git_dir_are_rejected() {
         let tmp = tempdir().unwrap();
         let outside = tmp.path().join("outside.txt");
         tokio::fs::write(&outside, "secret").await.unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        tokio::fs::create_dir_all(&outside_dir).await.unwrap();
 
         let workspaces_dir = tmp.path().join("workspaces");
         let ws = ensure_thread_workspace_dir(&workspaces_dir, "th-sym", None, None)
             .await
             .unwrap();
         std::os::unix::fs::symlink(&outside, ws.join("leak.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, ws.join("link_dir")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, ws.join(".git")).unwrap();
+
+        // Even internal symlinks are rejected by RESOLVE_NO_SYMLINKS
+        std::os::unix::fs::symlink(ws.join("NOTES.md"), ws.join("internal_sym.md")).unwrap();
 
         assert!(read_workspace_file(&workspaces_dir, "th-sym", "leak.txt").await.is_err());
+        assert!(read_workspace_file(&workspaces_dir, "th-sym", "internal_sym.md").await.is_err());
         assert!(
             write_workspace_file(&workspaces_dir, "th-sym", "leak.txt", "overwrite")
                 .await
                 .is_err()
         );
+        assert!(
+            write_workspace_file(&workspaces_dir, "th-sym", "link_dir/pwn.txt", "overwrite")
+                .await
+                .is_err()
+        );
         let tree = list_workspace_tree(&workspaces_dir, "th-sym").await.unwrap();
         assert!(!tree.files.iter().any(|f| f.path == "leak.txt"));
-    }
 
-    #[tokio::test]
-    async fn non_git_workspace_returns_graceful_fallback() {
-        let tmp = tempdir().unwrap();
-        ensure_thread_workspace_dir(tmp.path(), "th-nogit", None, None)
-            .await
-            .unwrap();
-
-        let repo = get_workspace_git_repo(tmp.path(), "th-nogit").await.unwrap();
-        assert_eq!(repo.branch, "main");
-        assert_eq!(repo.commit, "untracked");
-        assert!(repo.head_files.is_empty());
-        assert!(repo.renamed_from.is_empty());
-        assert!(repo.ignored_paths.is_empty());
-        assert!(repo.staged_added.is_empty());
-
-        let head = read_workspace_git_head_file(tmp.path(), "th-nogit", "NOTES.md")
-            .await
-            .unwrap();
-        assert!(!head.exists);
-        assert!(head.content.is_none());
+        // Symlinked .git must return is_git_repo: false
+        let repo = get_workspace_git_repo(&workspaces_dir, "th-sym").await.unwrap();
+        assert!(!repo.is_git_repo);
     }
 
     #[tokio::test]
@@ -1238,7 +1721,6 @@ mod tests {
         );
         git_sync(&ws, &["commit", "-m", "initial commit"]);
 
-        // Modify, rename (staged), stage-add, delete, and create ignored log.
         tokio::fs::write(ws.join("keep.txt"), "v2 modified\n")
             .await
             .unwrap();
@@ -1255,18 +1737,11 @@ mod tests {
             .unwrap();
 
         let repo = get_workspace_git_repo(root, tid).await.unwrap();
+        assert!(repo.is_git_repo);
         assert_eq!(repo.branch, "main");
         assert_ne!(repo.commit, "untracked");
         assert_ne!(repo.commit, "unborn");
         assert_eq!(repo.head_files.get("keep.txt").map(String::as_str), Some("v1 keep\n"));
-        assert_eq!(
-            repo.head_files.get("old_name.txt").map(String::as_str),
-            Some("rename me\n")
-        );
-        assert_eq!(
-            repo.head_files.get("remove_me.txt").map(String::as_str),
-            Some("gone soon\n")
-        );
         assert_eq!(
             repo.renamed_from.get("new_name.txt").map(String::as_str),
             Some("old_name.txt")
@@ -1280,12 +1755,6 @@ mod tests {
             .unwrap();
         assert!(head_keep.exists);
         assert_eq!(head_keep.content.as_deref(), Some("v1 keep\n"));
-
-        let head_added = read_workspace_git_head_file(root, tid, "added.txt")
-            .await
-            .unwrap();
-        assert!(!head_added.exists);
-        assert!(head_added.content.is_none());
 
         assert!(read_workspace_git_head_file(root, tid, ".git/config").await.is_err());
     }

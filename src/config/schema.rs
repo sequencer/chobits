@@ -1,4 +1,4 @@
-//! Nested JSON configuration schema and the legacy environment bindings.
+//! Nested TOML/JSON configuration schema (`deny_unknown_fields`) and environment bindings.
 use crate::federation::types::SiteFeatures;
 use crate::worker::WorkerMcpServer;
 use anyhow::{Context, Result};
@@ -19,6 +19,7 @@ pub enum DeploymentMode {
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub(super) site: SiteOptions,
+    pub(super) federation: FederationOptions,
     pub(super) directory: DirectoryOptions,
     pub(super) worker: WorkerOptions,
     pub(super) openbao: OpenBaoOptions,
@@ -27,6 +28,36 @@ pub struct Settings {
     pub(super) logging: LoggingOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) agents: Option<Vec<AutoPublishSpec>>,
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct FederationOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) auth_proxy_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) worker_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspaces_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) max_agent_hop_depth: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_list"
+    )]
+    pub(super) outbound_approvers: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) allow_loopback_peers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) default_worker_permission: Option<String>,
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct SiteStudioOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) max_agent_hop_depth: Option<u32>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +73,18 @@ pub(super) struct SiteOptions {
         deserialize_with = "string_list"
     )]
     pub(super) admins: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_list"
+    )]
+    pub(super) outbound_approvers: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) auth_proxy_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) allow_loopback_peers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) default_worker_permission: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,6 +98,8 @@ pub(super) struct SiteOptions {
     pub(super) state_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) studio_dist: Option<PathBuf>,
+    pub(super) studio: SiteStudioOptions,
+    pub(super) federation: FederationOptions,
     pub(super) compaction: SiteCompactionOptions,
     pub(super) workers: SiteWorkersOptions,
     pub(super) storage: SiteStorageOptions,
@@ -117,6 +162,10 @@ pub struct AutoPublishSpec {
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_owners: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -140,6 +189,8 @@ impl Default for AutoPublishSpec {
             name: None,
             harness: None,
             model: None,
+            permission: None,
+            local_owners: Vec::new(),
             allow: Vec::new(),
             hold: Vec::new(),
             approvers: Vec::new(),
@@ -182,6 +233,10 @@ pub(super) struct SiteWorkersOptions {
     pub(super) auto_discover: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) workspaces_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) local_owners: Option<BTreeMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) entries: Option<Vec<ManagedWorkerSpec>>,
 }
@@ -229,13 +284,25 @@ pub(super) struct WorkerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) harness_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) state_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspaces_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) conversation_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) server_spiffe_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) renew_interval_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) heartbeat_interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) poll_interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) max_concurrency: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) max_warm_sessions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) session_idle_ttl_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) permission: Option<String>,
     pub(super) codex: WorkerCodexOptions,
@@ -358,6 +425,8 @@ pub(super) struct SandboxOptions {
     pub(super) bwrap_bin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) mask_paths: Option<Vec<PathBuf>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) harness_state_dirs: Option<Vec<PathBuf>>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -432,6 +501,29 @@ impl Settings {
             }
         }
         env.list("MISAKAS_SITE_ADMINS", &mut self.site.admins);
+        env.list(
+            "MISAKAS_OUTBOUND_APPROVERS",
+            &mut self.site.outbound_approvers,
+        );
+        env.string("MISAKAS_AUTH_PROXY_TOKEN", &mut self.site.auth_proxy_token);
+        env.flag(
+            "MISAKAS_ALLOW_LOOPBACK_PEERS",
+            &mut self.site.allow_loopback_peers,
+        );
+        env.string(
+            "MISAKAS_DEFAULT_WORKER_PERMISSION",
+            &mut self.site.default_worker_permission,
+        );
+        if let Some(val) = env.text("MISAKAS_MAX_AGENT_HOP_DEPTH") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                self.site.studio.max_agent_hop_depth = Some(
+                    trimmed
+                        .parse()
+                        .context("MISAKAS_MAX_AGENT_HOP_DEPTH must be an integer in 1..=256")?,
+                );
+            }
+        }
         env.string("MISAKAS_SITE_DESCRIPTION", &mut self.site.description);
         env.string("MISAKAS_SITE_ENDPOINT", &mut self.site.http.public_url);
         env.string("MISAKAS_DATABASE_URL", &mut self.site.database_url);
@@ -444,8 +536,14 @@ impl Settings {
         env.string("MISAKAS_S3_PREFIX", &mut self.site.storage.prefix);
         env.string("MISAKAS_S3_REGION", &mut self.site.storage.region);
         env.string("MISAKAS_S3_ENDPOINT", &mut self.site.storage.endpoint);
-        env.string("MISAKAS_S3_ACCESS_KEY_ID", &mut self.site.storage.access_key_id);
-        env.string("MISAKAS_S3_SECRET_ACCESS_KEY", &mut self.site.storage.secret_access_key);
+        env.string(
+            "MISAKAS_S3_ACCESS_KEY_ID",
+            &mut self.site.storage.access_key_id,
+        );
+        env.string(
+            "MISAKAS_S3_SECRET_ACCESS_KEY",
+            &mut self.site.storage.secret_access_key,
+        );
         if let Some(value) = env.text("MISAKAS_MAX_BLOB_BYTES") {
             self.site.storage.max_blob_bytes = Some(
                 value
@@ -454,13 +552,19 @@ impl Settings {
             );
         }
         env.flag("MISAKAS_MANAGED_WORKERS", &mut self.site.workers.managed);
-        env.path("MISAKAS_WORKSPACES_DIR", &mut self.site.workers.workspaces_dir);
+        env.path(
+            "MISAKAS_WORKSPACES_DIR",
+            &mut self.site.workers.workspaces_dir,
+        );
         if let Some(raw) = read("MISAKAS_LISTEN_ADDR") {
             self.site.http.listen_addr = Some(raw.into_string().map_err(|_| {
                 anyhow::anyhow!("MISAKAS_LISTEN_ADDR must be an IP address and port")
             })?);
         }
-        env.string("MISAKAS_PEER_LISTEN_ADDR", &mut self.site.http.peer_listen_addr);
+        env.string(
+            "MISAKAS_PEER_LISTEN_ADDR",
+            &mut self.site.http.peer_listen_addr,
+        );
         env.flag(
             "MISAKAS_FEDERATION_ALLOW_NON_LOOPBACK",
             &mut self.site.http.allow_non_loopback,
@@ -504,6 +608,8 @@ impl Settings {
         env.string("MISAKAS_WORKER_ID", &mut self.worker.id);
         env.string("MISAKAS_WORKER_TOKEN", &mut self.worker.token);
         env.string("MISAKAS_HARNESS_NAME", &mut self.worker.harness_name);
+        env.path("MISAKAS_STATE_DIR", &mut self.worker.state_dir);
+        env.path("MISAKAS_WORKSPACES_DIR", &mut self.worker.workspaces_dir);
         env.string(
             "MISAKAS_CONVERSATION_ADDRESS",
             &mut self.worker.conversation_address,
@@ -517,8 +623,21 @@ impl Settings {
             &mut self.worker.renew_interval_ms,
         );
         env.number(
-            "MISAKAS_POLL_INTERVAL_MS",
-            &mut self.worker.poll_interval_ms,
+            "MISAKAS_HEARTBEAT_INTERVAL_MS",
+            &mut self.worker.heartbeat_interval_ms,
+        );
+        env.number("MISAKAS_POLL_INTERVAL_MS", &mut self.worker.poll_interval_ms);
+        env.number(
+            "MISAKAS_WORKER_MAX_CONCURRENCY",
+            &mut self.worker.max_concurrency,
+        );
+        env.number(
+            "MISAKAS_MAX_WARM_SESSIONS",
+            &mut self.worker.max_warm_sessions,
+        );
+        env.number(
+            "MISAKAS_SESSION_IDLE_TTL_SECS",
+            &mut self.worker.session_idle_ttl_secs,
         );
         env.string("MISAKAS_AGENT_PERMISSION", &mut self.worker.permission);
         env.string("MISAKAS_CODEX_BIN", &mut self.worker.codex.binary);
@@ -541,6 +660,10 @@ impl Settings {
         env.string("MISAKAS_BAO_MCP_URL", &mut self.openbao.mcp.url);
         env.string("MISAKAS_BWRAP_BIN", &mut self.sandbox.bwrap_bin);
         env.paths("MISAKAS_SANDBOX_MASK_PATHS", &mut self.sandbox.mask_paths);
+        env.paths(
+            "MISAKAS_HARNESS_STATE_DIRS",
+            &mut self.sandbox.harness_state_dirs,
+        );
         if let Some(socket) = env
             .text("MISAKAS_SPIFFE_SOCKET")
             .or_else(|| env.text("SPIFFE_ENDPOINT_SOCKET"))

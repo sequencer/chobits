@@ -2,9 +2,10 @@ use super::{
     AutoPublishSpec, DeploymentMode, ManagedWorkerSpec, Settings, TextSetting, detect_site_features,
 };
 use crate::federation::blobs::BlobStorageConfig;
-use crate::federation::types::SiteFeatures;
+use crate::federation::types::{SiteFeatures, normalize_permission};
 use crate::spiffe::SpiffeTransport;
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -27,10 +28,15 @@ pub struct SiteSettings {
     pub default_codex_approval_policy: Option<String>,
     pub default_meka_permission: Option<String>,
     pub worker_token: Option<String>,
+    pub auth_proxy_token: Option<String>,
     pub site_id: String,
     pub site_id_explicit: bool,
     pub mode: DeploymentMode,
     pub admins: Vec<String>,
+    pub outbound_approvers: Vec<String>,
+    pub worker_local_owners: std::collections::BTreeMap<String, Vec<String>>,
+    pub allow_loopback_peers: bool,
+    pub max_agent_hop_depth: u32,
     pub description: String,
     pub features: SiteFeatures,
     pub publish: Vec<AutoPublishSpec>,
@@ -47,15 +53,56 @@ pub struct SiteSettings {
 }
 
 impl SiteSettings {
-    /// Enforce that `DeploymentMode::Federation` has an initialized SPIFFE X.509-SVID transport.
+    /// Enforce that `DeploymentMode::Federation` has an initialized SPIFFE X.509-SVID transport,
+    /// non-empty `auth_proxy_token` (`MISAKAS_AUTH_PROXY_TOKEN`), and non-empty `worker_token` (§2.1).
     pub fn validate_spiffe_mode(&self, transport: &SpiffeTransport) -> Result<()> {
-        if self.mode == DeploymentMode::Federation && transport.svid.is_none() {
-            anyhow::bail!(
-                "site.mode = 'federation' requires SPIFFE X.509-SVID configuration (spiffe.socket or spiffe.tls)"
+        if self.mode == DeploymentMode::Federation {
+            if transport.svid.is_none() {
+                anyhow::bail!(
+                    "site.mode = 'federation' requires SPIFFE X.509-SVID configuration (spiffe.socket or spiffe.tls)"
+                );
+            }
+            self.validate_federation_tokens()?;
+        }
+        Ok(())
+    }
+
+    /// Enforce non-empty `auth_proxy_token` and `worker_token` when `mode == DeploymentMode::Federation` (§2.1).
+    pub fn validate_federation_tokens(&self) -> Result<()> {
+        if self.mode == DeploymentMode::Federation {
+            let has_proxy = self
+                .auth_proxy_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            anyhow::ensure!(
+                has_proxy,
+                "site.mode = 'federation' requires non-empty auth_proxy_token (MISAKAS_AUTH_PROXY_TOKEN)"
+            );
+            let has_worker = self
+                .worker_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            anyhow::ensure!(
+                has_worker,
+                "site.mode = 'federation' requires non-empty worker_token (MISAKAS_WORKER_TOKEN)"
             );
         }
         Ok(())
     }
+}
+
+fn validate_site_id(site_id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !site_id.is_empty()
+            && site_id.len() <= 128
+            && site_id
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-')),
+        "Invalid site_id '{site_id}': must be 1..=128 lowercase ASCII [a-z0-9._-]"
+    );
+    Ok(())
 }
 
 fn resolve_agent_spec(mut spec: AutoPublishSpec, site_id: &str) -> Result<AutoPublishSpec> {
@@ -83,6 +130,10 @@ fn resolve_agent_spec(mut spec: AutoPublishSpec, site_id: &str) -> Result<AutoPu
         );
         spec.unmatched = Some(norm);
     }
+    if let Some(ref perm) = spec.permission {
+        normalize_permission(perm)
+            .map_err(|e| anyhow::anyhow!("Invalid permission for '{}': {e}", spec.address))?;
+    }
     Ok(spec)
 }
 
@@ -98,6 +149,7 @@ impl Settings {
         }
         Ok(())
     }
+
     pub fn site(&self) -> Result<SiteSettings> {
         let listen_addr = self
             .site
@@ -122,12 +174,16 @@ impl Settings {
             .site
             .state_dir
             .clone()
+            .or_else(|| self.worker.state_dir.clone())
             .unwrap_or_else(|| ".misakas".into());
         let workspaces_dir: PathBuf = self
             .site
             .workers
             .workspaces_dir
             .clone()
+            .or_else(|| self.site.federation.workspaces_dir.clone())
+            .or_else(|| self.federation.workspaces_dir.clone())
+            .or_else(|| self.worker.workspaces_dir.clone())
             .unwrap_or_else(|| state_dir.join("workspaces"));
         let database_url = self
             .site
@@ -156,7 +212,9 @@ impl Settings {
                     .storage
                     .bucket
                     .trimmed_string()
-                    .ok_or_else(|| anyhow::anyhow!("site.storage.bucket is required for S3 backend"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("site.storage.bucket is required for S3 backend")
+                    })?;
                 BlobStorageConfig::S3 {
                     bucket,
                     root: self.site.storage.prefix.trimmed_string(),
@@ -174,7 +232,33 @@ impl Settings {
                 )
             }
         };
+
         let worker_entries = self.site.workers.entries.clone().unwrap_or_default();
+        // §2.4: Reject duplicate `harness` entries in `site.workers.entries[]` to preserve 1:1 isolation.
+        let mut seen_harnesses = HashSet::new();
+        for entry in &worker_entries {
+            let eff_harness = entry
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry.name.trim())
+                .to_ascii_lowercase();
+            anyhow::ensure!(
+                !eff_harness.is_empty(),
+                "site.workers.entries[] requires a non-empty 'harness' or 'name'"
+            );
+            anyhow::ensure!(
+                seen_harnesses.insert(eff_harness.clone()),
+                "Duplicate harness '{eff_harness}' in site.workers.entries[] (1 worker : 1 harness required)"
+            );
+            if let Some(perm) = entry.permission.as_deref() {
+                normalize_permission(perm).map_err(|e| {
+                    anyhow::anyhow!("Invalid permission for worker '{}': {e}", entry.name)
+                })?;
+            }
+        }
+
         let configured_harnesses: Vec<String> = worker_entries
             .iter()
             .filter(|e| e.enabled.unwrap_or(true))
@@ -182,8 +266,61 @@ impl Settings {
             .collect();
         let site_id_explicit = self.site.id.trimmed().is_some();
         let site_id = self.site.id.trimmed().unwrap_or("local").to_owned();
+        validate_site_id(&site_id)?;
+
         let mode = self.site.mode.unwrap_or_default();
         let admins = self.site.admins.clone().unwrap_or_default();
+        let outbound_approvers = self
+            .site
+            .outbound_approvers
+            .clone()
+            .or_else(|| self.site.federation.outbound_approvers.clone())
+            .or_else(|| self.federation.outbound_approvers.clone())
+            .unwrap_or_default();
+        let allow_loopback_peers = self
+            .site
+            .allow_loopback_peers
+            .or(self.site.federation.allow_loopback_peers)
+            .or(self.federation.allow_loopback_peers)
+            .unwrap_or(false);
+        let max_agent_hop_depth = self
+            .site
+            .studio
+            .max_agent_hop_depth
+            .or(self.site.federation.max_agent_hop_depth)
+            .or(self.federation.max_agent_hop_depth)
+            .unwrap_or(16);
+        anyhow::ensure!(
+            (1..=256).contains(&max_agent_hop_depth),
+            "max_agent_hop_depth must be within 1..=256 (got {max_agent_hop_depth})"
+        );
+
+        let default_worker_permission = self
+            .site
+            .default_worker_permission
+            .trimmed_string()
+            .or_else(|| self.site.federation.default_worker_permission.trimmed_string())
+            .or_else(|| self.federation.default_worker_permission.trimmed_string())
+            .or_else(|| self.worker.permission.trimmed_string());
+        if let Some(ref perm) = default_worker_permission {
+            normalize_permission(perm)
+                .map_err(|e| anyhow::anyhow!("Invalid default_worker_permission: {e}"))?;
+        }
+
+        let worker_token = self
+            .worker
+            .token
+            .clone()
+            .or_else(|| self.site.workers.token.clone())
+            .or_else(|| self.site.federation.worker_token.clone())
+            .or_else(|| self.federation.worker_token.clone());
+        let auth_proxy_token = self
+            .site
+            .auth_proxy_token
+            .trimmed_string()
+            .or_else(|| self.site.federation.auth_proxy_token.trimmed_string())
+            .or_else(|| self.federation.auth_proxy_token.trimmed_string());
+
         let auto_accept_peers = self.spiffe.auto_accept_peers.clone().unwrap_or_default();
 
         let publish: Vec<AutoPublishSpec> = self
@@ -230,15 +367,20 @@ impl Settings {
             worker_entries,
             default_codex_bin: self.worker.codex.binary.trimmed_string(),
             default_meka_url: self.worker.meka.url.trimmed_string(),
-            default_worker_permission: self.worker.permission.trimmed_string(),
+            default_worker_permission,
             default_codex_sandbox: self.worker.codex.sandbox.trimmed_string(),
             default_codex_approval_policy: self.worker.codex.approval_policy.trimmed_string(),
             default_meka_permission: self.worker.meka.permission.trimmed_string(),
-            worker_token: self.worker.token.clone(),
+            worker_token,
+            auth_proxy_token,
             site_id,
             site_id_explicit,
             mode,
             admins,
+            outbound_approvers,
+            worker_local_owners: self.site.workers.local_owners.clone().unwrap_or_default(),
+            allow_loopback_peers,
+            max_agent_hop_depth,
             description: self.site.description.trimmed_string().unwrap_or_default(),
             features,
             publish,

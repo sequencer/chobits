@@ -222,9 +222,11 @@ impl Settings {
                 Vec::new()
             }
         });
+        let harness_state_dirs = self.sandbox.harness_state_dirs.clone().unwrap_or_default();
         crate::sandbox::SandboxConfig {
             bwrap_bin,
             mask_paths,
+            harness_state_dirs,
         }
     }
 }
@@ -572,5 +574,66 @@ unmatched = "hold"
         assert_eq!(site.agents.len(), 1);
         assert_eq!(site.agents[0].address, "reviewer@fed-node-1");
         assert!(site.validate_spiffe_mode(&crate::spiffe::SpiffeTransport::default()).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_harnesses_and_invalid_hop_depth_and_validates_v2_federation_config() {
+        let dup_toml = r#"
+[site]
+id = "site-a"
+[[site.workers.entries]]
+name = "codex-1"
+harness = "codex"
+[[site.workers.entries]]
+name = "codex-2"
+harness = "codex"
+"#;
+        let dup_settings = parse_settings_str(dup_toml, Some(Path::new("cfg.toml"))).unwrap();
+        assert!(dup_settings.site().is_err());
+
+        let bad_hop = r#"{"site":{"studio":{"max_agent_hop_depth":257}}}"#;
+        let bad_hop_settings = parse_settings_str(bad_hop, Some(Path::new("cfg.json"))).unwrap();
+        assert!(bad_hop_settings.site().is_err());
+
+        // Unknown field in JSON or TOML rejected
+        assert!(parse_settings_str(r#"{"federation":{"unknown_key":1}}"#, None).is_err());
+        assert!(parse_settings_str("[site.studio]\nbogus = 1\n", Some(Path::new("c.toml"))).is_err());
+
+        // Valid v2 federation config resolves all v2 fields
+        let v2_toml = r#"
+[site]
+id = "site-a"
+mode = "federation"
+auth_proxy_token = "proxy-secret"
+allow_loopback_peers = true
+
+[site.studio]
+max_agent_hop_depth = 12
+
+[site.workers]
+workspaces_dir = "/tmp/ws-a"
+
+[worker]
+token = "worker-secret"
+heartbeat_interval_ms = 5000
+max_concurrency = 4
+max_warm_sessions = 8
+session_idle_ttl_secs = 180
+
+[sandbox]
+harness_state_dirs = ["/home/user/.codex"]
+"#;
+        let v2_settings = parse_settings_str(v2_toml, Some(Path::new("cfg.toml"))).unwrap();
+        let site = v2_settings.site().unwrap();
+        assert_eq!(site.auth_proxy_token.as_deref(), Some("proxy-secret"));
+        assert_eq!(site.worker_token.as_deref(), Some("worker-secret"));
+        assert_eq!(site.workspaces_dir, PathBuf::from("/tmp/ws-a"));
+        assert_eq!(site.max_agent_hop_depth, 12);
+        assert!(site.allow_loopback_peers);
+        site.validate_federation_tokens().unwrap();
+
+        // Missing auth_proxy_token or worker_token fails federation validation
+        let missing_tok = parse_settings_str(r#"{"site":{"id":"site-a","mode":"federation"}}"#, None).unwrap();
+        assert!(missing_tok.site().unwrap().validate_federation_tokens().is_err());
     }
 }
