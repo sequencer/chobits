@@ -1,5 +1,5 @@
 -- Misakas Studio, Collaborative Threads, Projects, Wiki, Workspace UI,
--- Same-Site Resource Sharing & SPIFFE Peer Pairing schema.
+-- Same-Site Resource Sharing & SPIFFE Peer Pairing v2 schema (`docs/server-spec.md`).
 
 CREATE TABLE IF NOT EXISTS studio_user_preferences (
     site_id TEXT NOT NULL,
@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS studio_thread_participants (
     subscribed INTEGER NOT NULL DEFAULT 1,
     trigger_policy TEXT,
     last_seen_post_seq INTEGER NOT NULL DEFAULT 0,
+    consumed_post_seqs TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     PRIMARY KEY (thread_id, address)
 );
@@ -92,6 +93,8 @@ CREATE TABLE IF NOT EXISTS studio_thread_post_receipts (
     viewer_address TEXT NOT NULL,
     unread INTEGER NOT NULL DEFAULT 0,
     unhandled_mention INTEGER NOT NULL DEFAULT 0,
+    read_at TEXT,
+    mention_handled_at TEXT,
     PRIMARY KEY (thread_id, post_seq, viewer_address)
 );
 
@@ -109,9 +112,12 @@ CREATE TABLE IF NOT EXISTS studio_thread_runs (
     run_id TEXT NOT NULL UNIQUE,
     thread_id TEXT NOT NULL REFERENCES studio_threads(id) ON DELETE CASCADE,
     turn_id TEXT,
+    pending_request_id TEXT,
+    kind TEXT NOT NULL DEFAULT 'thread_wake' CHECK (kind IN ('thread_wake', 'summary_refresh')),
     agent TEXT NOT NULL,
-    triggered_by_seq INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
+    triggered_by_seq INTEGER,
+    hop_depth INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'completed', 'failed', 'cancelled', 'session_lost', 'uncertain', 'expired')),
     started_at TEXT NOT NULL,
     finished_at TEXT,
     duration TEXT NOT NULL DEFAULT '0s',
@@ -179,7 +185,7 @@ CREATE TABLE IF NOT EXISTS studio_gate_policy (
 CREATE TABLE IF NOT EXISTS studio_hold_meta (
     hold_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL,
-    triggered_by_seq INTEGER NOT NULL,
+    triggered_by_seq INTEGER,
     run_id TEXT,
     sender TEXT NOT NULL,
     sender_harness TEXT NOT NULL DEFAULT '',
@@ -201,7 +207,7 @@ CREATE TABLE IF NOT EXISTS fed_agent_policies (
     hold_json TEXT NOT NULL DEFAULT '[]',
     approvers_json TEXT NOT NULL DEFAULT '[]',
     sharable INTEGER NOT NULL DEFAULT 1,
-    unmatched_action TEXT NOT NULL DEFAULT 'allow',
+    unmatched_action TEXT NOT NULL DEFAULT 'hold',
     updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     PRIMARY KEY (site_id, agent_address)
 );
@@ -221,16 +227,21 @@ CREATE TABLE IF NOT EXISTS fed_resource_shares (
     UNIQUE (site_id, resource_address, grantor_address, grantee_address)
 );
 
+-- AgentProfile accounts (§1.5, §7.2).
 CREATE TABLE IF NOT EXISTS studio_agents (
     address TEXT PRIMARY KEY,
     site_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     display_name TEXT NOT NULL DEFAULT '',
     worker_address TEXT NOT NULL,
     harness TEXT NOT NULL DEFAULT '',
+    workspace_id TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     reasoning_effort TEXT NOT NULL DEFAULT '',
     sandbox_mode TEXT NOT NULL DEFAULT '',
+    permission_policy_version INTEGER NOT NULL DEFAULT 1,
+    permission_updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     creator_address TEXT NOT NULL DEFAULT '',
     origin_thread_id TEXT,
     archived INTEGER NOT NULL DEFAULT 0,
@@ -242,6 +253,9 @@ CREATE TABLE IF NOT EXISTS studio_agents (
 
 CREATE INDEX IF NOT EXISTS idx_studio_agents_site
     ON studio_agents (site_id, archived, name);
+
+CREATE INDEX IF NOT EXISTS idx_studio_agents_identity
+    ON studio_agents (site_id, agent_id);
 
 CREATE TABLE IF NOT EXISTS studio_approval_history (
     id TEXT PRIMARY KEY,
@@ -266,10 +280,12 @@ CREATE TABLE IF NOT EXISTS fed_peer_requests (
     peer_site_id TEXT NOT NULL,
     peer_site_uuid TEXT NOT NULL,
     peer_spiffe_id TEXT,
+    peer_trust_domain TEXT,
     peer_public_key_b64 TEXT NOT NULL,
     peer_endpoint TEXT NOT NULL,
     peer_description TEXT NOT NULL DEFAULT '',
     peer_features_json TEXT NOT NULL DEFAULT '{}',
+    pair_nonce TEXT NOT NULL DEFAULT '',
     direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
     decided_by TEXT,
@@ -277,6 +293,7 @@ CREATE TABLE IF NOT EXISTS fed_peer_requests (
     created_at TEXT NOT NULL
 );
 
+-- Strict 1:1 site_id pinning: one trust_domain, site_uuid, and public_key_b64 per remote_site_id (§3.1).
 CREATE TABLE IF NOT EXISTS fed_site_pins (
     site_id TEXT NOT NULL,
     remote_site_id TEXT NOT NULL,
@@ -284,5 +301,5 @@ CREATE TABLE IF NOT EXISTS fed_site_pins (
     trust_domain TEXT,
     public_key_b64 TEXT NOT NULL,
     pinned_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
-    PRIMARY KEY (site_id, remote_site_id, public_key_b64)
+    PRIMARY KEY (site_id, remote_site_id)
 );

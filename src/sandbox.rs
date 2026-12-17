@@ -1,4 +1,4 @@
-//! Shared child-process sandboxing (`bubblewrap`) and environment scrubbing helpers.
+//! Shared child-process sandboxing (`bubblewrap`) and environment scrubbing helpers (`worker-spec.md` §5.1).
 
 use std::path::PathBuf;
 use tokio::process::Command;
@@ -8,10 +8,11 @@ use tokio::process::Command;
 pub struct SandboxConfig {
     pub bwrap_bin: Option<String>,
     pub mask_paths: Vec<PathBuf>,
+    pub harness_state_dirs: Vec<PathBuf>,
 }
 
 /// Returns true for environment variables holding SPIFFE, SPIRE, OpenBao, Vault, MCP config,
-/// database, or Misakas credentials that must never be inherited by sandboxed child processes.
+/// auth proxy tokens, database, or Misakas credentials that must never be inherited by child processes.
 pub fn is_sensitive_sandbox_env(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper.contains("SPIFFE")
@@ -24,11 +25,15 @@ pub fn is_sensitive_sandbox_env(key: &str) -> bool {
         || upper.starts_with("MISAKAS_DATABASE_")
         || matches!(
             upper.as_str(),
-            "MISAKAS_CONFIG_FILE" | "MISAKAS_WORKER_TOKEN" | "MISAKAS_MEKA_TOKEN" | "DATABASE_URL"
+            "MISAKAS_CONFIG_FILE"
+                | "MISAKAS_WORKER_TOKEN"
+                | "MISAKAS_MEKA_TOKEN"
+                | "MISAKAS_AUTH_PROXY_TOKEN"
+                | "DATABASE_URL"
         )
 }
 
-/// Removes all sensitive Misakas, SPIFFE, SPIRE, OpenBao, MCP, and database env vars from a child command.
+/// Removes all sensitive Misakas, SPIFFE, SPIRE, OpenBao, MCP, auth proxy, and database env vars from a child command.
 pub fn scrub_sensitive_child_env(cmd: &mut Command) {
     for (raw_key, _) in std::env::vars_os() {
         if raw_key.to_str().is_some_and(is_sensitive_sandbox_env) {
@@ -49,6 +54,11 @@ mod tests {
             "MISAKAS_BAO_URL",
             "MISAKAS_MCP_SERVERS",
             "MISAKAS_WORKER_TOKEN",
+            "MISAKAS_MEKA_TOKEN",
+            "MISAKAS_AUTH_PROXY_TOKEN",
+            "misakas_auth_proxy_token",
+            "MISAKAS_TLS_KEY",
+            "MISAKAS_DATABASE_URL",
             "BAO_TOKEN",
             "DATABASE_URL",
             "vault_addr",
