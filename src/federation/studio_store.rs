@@ -15,7 +15,7 @@ use crate::federation::gate::{HoldDecisionAction, HoldDecisionRequest, StudioWak
 use crate::federation::peering::is_valid_share_policy;
 use crate::federation::types::{
     Actor, Address, AgentAccessDecision, AgentPolicyRule, AttachmentManifest, CorrespondentKind,
-    FedError, FedResult, HarnessBinding, Payload, deleted_sentinel_address,
+    FedError, FedResult, HarnessBinding, Payload, WorkerStatusEvent, deleted_sentinel_address,
     derive_local_owner_uuid, new_uuid_v4, normalize_permission, perm_rank, same_account_id,
 };
 use crate::federation::worker_api::{
@@ -730,10 +730,167 @@ pub struct AttachmentDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunToolEventDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub time: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub label: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+pub(crate) const MAX_RUN_STATUS_EVENTS: usize = 200;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn collapse_ws_and_truncate(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for part in raw.split_whitespace() {
+        if !out.is_empty() {
+            if out.len() + 1 >= max_bytes {
+                break;
+            }
+            out.push(' ');
+        }
+        let rem = max_bytes.saturating_sub(out.len());
+        if rem == 0 {
+            break;
+        }
+        if part.len() <= rem {
+            out.push_str(part);
+        } else {
+            out.push_str(&truncate_utf8_bytes(part, rem));
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_worker_status_event(
+    ev: &WorkerStatusEvent,
+    fallback_time: &str,
+) -> Option<RunToolEventDto> {
+    let label = collapse_ws_and_truncate(ev.label.trim(), 96);
+    if label.is_empty() {
+        return None;
+    }
+    let kind = match ev.kind.trim().to_ascii_lowercase().as_str() {
+        "tool" => "tool",
+        "thought" | "thinking" | "reasoning" => "thought",
+        "response" | "assistant" | "answer" => "response",
+        "blob" => "blob",
+        "mail" => "mail",
+        _ => "tool",
+    }
+    .to_owned();
+    let status = match ev.status.as_deref().unwrap_or("running").trim().to_ascii_lowercase().as_str() {
+        "done" | "completed" | "ok" | "success" => "done",
+        "error" | "failed" | "cancelled" | "canceled" => "error",
+        _ => "running",
+    }
+    .to_owned();
+    let id = ev
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8_bytes(s, 128));
+    let time = {
+        let t = ev.time.trim();
+        if t.is_empty() {
+            fallback_time.to_owned()
+        } else {
+            truncate_utf8_bytes(t, 64)
+        }
+    };
+    let detail = collapse_ws_and_truncate(&ev.detail, 240);
+    Some(RunToolEventDto {
+        id,
+        time,
+        kind,
+        status: Some(status),
+        label,
+        detail,
+        duration_ms: ev.duration_ms,
+    })
+}
+
+pub(crate) fn merge_status_events(
+    existing: &mut Vec<RunToolEventDto>,
+    incoming: &[WorkerStatusEvent],
+    fallback_time: &str,
+) {
+    for raw in incoming {
+        let Some(norm) = normalize_worker_status_event(raw, fallback_time) else {
+            continue;
+        };
+        if let Some(ref incoming_id) = norm.id
+            && let Some(slot) = existing
+                .iter_mut()
+                .find(|cur| cur.id.as_deref() == Some(incoming_id.as_str()))
+        {
+            slot.kind = norm.kind;
+            slot.status = norm.status;
+            slot.label = norm.label;
+            slot.detail = norm.detail;
+            if !raw.time.trim().is_empty() || slot.time.trim().is_empty() {
+                slot.time = norm.time;
+            }
+            if norm.duration_ms.is_some() {
+                slot.duration_ms = norm.duration_ms;
+            }
+            continue;
+        }
+        existing.push(norm);
+    }
+    if existing.len() > MAX_RUN_STATUS_EVENTS {
+        let excess = existing.len() - MAX_RUN_STATUS_EVENTS;
+        existing.drain(0..excess);
+    }
+}
+
+pub(crate) fn derive_stream_preview(events: &[RunToolEventDto]) -> Option<String> {
+    let target = events
+        .iter()
+        .rev()
+        .find(|ev| ev.status.as_deref() == Some("running"))
+        .or_else(|| events.last())?;
+    let text = if target.detail.trim().is_empty() {
+        target.label.clone()
+    } else {
+        format!("{}: {}", target.label, target.detail)
+    };
+    let trimmed = truncate_utf8_bytes(text.trim(), 160);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub(crate) fn settle_terminal_status_events(events: &mut [RunToolEventDto], run_status: &str) {
+    let settled = if run_status == "completed" {
+        "done"
+    } else {
+        "error"
+    };
+    for ev in events.iter_mut() {
+        if ev.status.as_deref() == Some("running") {
+            ev.status = Some(settled.to_owned());
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7836,7 +7993,7 @@ impl FederationEngine {
     ) -> FedResult<Option<StudioRunUpdate>> {
         let turn_id_str = turn_id.to_string();
         let row = sqlx::query(
-            "SELECT r.run_id, r.thread_id, r.started_at, t.project_id
+            "SELECT r.run_id, r.thread_id, r.started_at, t.project_id, r.events_json
              FROM studio_thread_runs r
              JOIN studio_threads t ON t.id = r.thread_id
              WHERE r.turn_id = $1 AND r.status = 'running'
@@ -7852,12 +8009,16 @@ impl FederationEngine {
         let thread_id: String = r.get(1);
         let started_at_str: String = r.get(2);
         let project_id: Option<String> = r.get(3);
+        let mut events: Vec<RunToolEventDto> =
+            serde_json::from_str(r.get::<&str, _>(4)).unwrap_or_default();
         let run_status = match status {
             "completed" | "failed" | "cancelled" | "session_lost" | "uncertain" | "expired" => {
                 status
             }
             _ => "failed",
         };
+        settle_terminal_status_events(&mut events, run_status);
+        let events_json = to_json(&events)?;
         let finished_at = dt_to_iso(now);
         let duration = DateTime::parse_from_rfc3339(&started_at_str)
             .map(|s| format_duration_secs(s.with_timezone(&Utc), now))
@@ -7866,7 +8027,8 @@ impl FederationEngine {
         sqlx::query(
             "UPDATE studio_thread_runs
              SET status = $2, finished_at = $3, duration = $4, summary = $5,
-                 stream_preview = NULL, produced_post_seq = COALESCE($6, produced_post_seq)
+                 stream_preview = NULL, events_json = $6,
+                 produced_post_seq = COALESCE($7, produced_post_seq)
              WHERE run_id = $1",
         )
         .bind(&run_id)
@@ -7874,6 +8036,7 @@ impl FederationEngine {
         .bind(&finished_at)
         .bind(&duration)
         .bind(summary)
+        .bind(&events_json)
         .bind(produced_post_seq)
         .execute(&mut *tx)
         .await?;
@@ -7891,6 +8054,8 @@ impl FederationEngine {
                 "finishedAt": finished_at,
                 "duration": duration,
                 "summary": summary,
+                "streamPreview": Value::Null,
+                "events": events,
                 "producedPostSeq": produced_post_seq,
             }),
         }))
@@ -9134,10 +9299,13 @@ impl FederationEngine {
 
         let visible_actor = visible_identity_addr(&actor_addr);
         events.push(RunToolEventDto {
+            id: None,
             time: now_iso(),
             kind: "mail".into(),
+            status: Some("done".into()),
             label: "steer_directive".into(),
             detail: format!("@{visible_actor}: {trimmed}"),
+            duration_ms: None,
         });
         let events_json = to_json(&events)?;
         let preview = format!("Steered by @{visible_actor}: {trimmed}");
@@ -11086,5 +11254,92 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(lookup.status_code(), 404);
+    }
+
+    #[test]
+    fn status_events_merge_upsert_cap_preview_and_settlement() {
+        let mut events: Vec<RunToolEventDto> = Vec::new();
+        merge_status_events(
+            &mut events,
+            &[
+                WorkerStatusEvent {
+                    id: Some("step-1".into()),
+                    kind: "tool".into(),
+                    status: Some("running".into()),
+                    label: "run_command".into(),
+                    detail: "git   status\n--short".into(),
+                    time: "2026-12-17T12:00:00Z".into(),
+                    duration_ms: None,
+                },
+                WorkerStatusEvent {
+                    id: Some("step-2".into()),
+                    kind: "thought".into(),
+                    status: Some("running".into()),
+                    label: "thinking".into(),
+                    detail: "Checking diff".into(),
+                    time: "".into(),
+                    duration_ms: None,
+                },
+            ],
+            "2026-12-17T12:00:01Z",
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].detail, "git status --short");
+        assert_eq!(events[1].time, "2026-12-17T12:00:01Z");
+        assert_eq!(
+            derive_stream_preview(&events).as_deref(),
+            Some("thinking: Checking diff")
+        );
+
+        // Upsert step-1 from running -> done with duration_ms, keeping original time if incoming is empty.
+        merge_status_events(
+            &mut events,
+            &[WorkerStatusEvent {
+                id: Some("step-1".into()),
+                kind: "tool".into(),
+                status: Some("done".into()),
+                label: "run_command".into(),
+                detail: "git status --short".into(),
+                time: "".into(),
+                duration_ms: Some(340),
+            }],
+            "2026-12-17T12:00:02Z",
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].status.as_deref(), Some("done"));
+        assert_eq!(events[0].duration_ms, Some(340));
+        assert_eq!(events[0].time, "2026-12-17T12:00:00Z");
+
+        // Cap at MAX_RUN_STATUS_EVENTS (200)
+        let burst: Vec<WorkerStatusEvent> = (0..210)
+            .map(|i| WorkerStatusEvent {
+                id: Some(format!("burst-{i}")),
+                kind: "tool".into(),
+                status: Some("done".into()),
+                label: format!("tool_{i}"),
+                detail: "ok".into(),
+                time: "2026-12-17T12:00:03Z".into(),
+                duration_ms: Some(10),
+            })
+            .collect();
+        merge_status_events(&mut events, &burst, "2026-12-17T12:00:03Z");
+        assert_eq!(events.len(), MAX_RUN_STATUS_EVENTS);
+        assert_eq!(events.last().unwrap().label, "tool_209");
+
+        // Terminal settlement flips remaining running entries to done/error.
+        events.push(RunToolEventDto {
+            id: Some("tail".into()),
+            time: "2026-12-17T12:00:04Z".into(),
+            kind: "tool".into(),
+            status: Some("running".into()),
+            label: "tail_tool".into(),
+            detail: "".into(),
+            duration_ms: None,
+        });
+        settle_terminal_status_events(&mut events, "completed");
+        assert_eq!(events.last().unwrap().status.as_deref(), Some("done"));
+        events.last_mut().unwrap().status = Some("running".into());
+        settle_terminal_status_events(&mut events, "failed");
+        assert_eq!(events.last().unwrap().status.as_deref(), Some("error"));
     }
 }

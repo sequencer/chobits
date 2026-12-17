@@ -134,11 +134,17 @@ export interface Attachment {
   isText: boolean;
 }
 
+export type RunToolEventKind = 'tool' | 'thought' | 'response' | 'blob' | 'mail';
+export type RunToolEventStatus = 'running' | 'done' | 'error';
+
 export interface RunToolEvent {
+  id?: string;
   time: string;
-  kind: 'tool' | 'blob' | 'thought' | 'mail';
+  kind: RunToolEventKind;
+  status?: RunToolEventStatus;
   label: string;
   detail: string;
+  durationMs?: number;
 }
 
 export interface ThreadPostItem {

@@ -843,6 +843,76 @@ time.sleep(30)
         self.assertEqual(res["state"], "failed")
         self.assertIn("authentication required", self.server.checkpoints[-1]["summary"].lower())
 
+    def test_step_update_translates_to_working_status_abi(self) -> None:
+        ev_active = agy_mod._translate_agy_step_update(
+            {
+                "step_index": 2,
+                "state": "ACTIVE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": {"CommandLine": "cargo test --lib"},
+                },
+            }
+        )
+        assert ev_active is not None
+        self.assertEqual(ev_active["id"], "agy-step-2")
+        self.assertEqual(ev_active["kind"], "tool")
+        self.assertEqual(ev_active["status"], "running")
+        self.assertEqual(ev_active["label"], "run_command")
+        self.assertEqual(ev_active["detail"], "cargo test --lib")
+
+        ev_done = agy_mod._translate_agy_step_update(
+            {
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "read_file",
+                "duration_seconds": 0.687,
+                "tool_info": {
+                    "name": "read_file",
+                    "parameters": {"Path": "/home/user/repo/studio/src/App.tsx"},
+                },
+            }
+        )
+        assert ev_done is not None
+        self.assertEqual(ev_done["status"], "done")
+        self.assertEqual(ev_done["durationMs"], 687)
+        self.assertEqual(ev_done["detail"], "src/App.tsx")
+        self.assertIsNone(agy_mod._translate_agy_step_update({"step_type": "user_input"}))
+
+        cfg = self._make_cfg()
+        fake_agy_tools = _write_fake_agy(
+            self.root / "fake-agy-tools",
+            """
+import json, sys, time
+_ = sys.stdin.read()
+print(json.dumps({"event": "init", "conversation_id": "sid-tools-1"}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "ls -la"}}}}), flush=True)
+time.sleep(0.05)
+print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 0.12, "tool_info": {"parameters": {"CommandLine": "ls -la"}}}}), flush=True)
+print(json.dumps({"event": "result", "result": {"status": "COMPLETED", "response": "ok"}}), flush=True)
+""",
+        )
+        adapter = agy_mod.AgyWorkerAdapter(cfg, str(fake_agy_tools))
+        res = mw.execute_claimed_attempt(
+            cfg,
+            mw.WorkerClient(self.server.url),
+            _sample_claimed_turn(attempt_id="a-tools-1"),
+            adapter,
+            spawner=self.spawner,
+            tick_interval_secs=0.02,
+        )
+        assert res is not None
+        self.assertEqual(res["state"], "completed")
+        all_status = [
+            ev
+            for cp in self.server.checkpoints
+            for ev in (cp.get("status_events") or [])
+        ]
+        self.assertTrue(any(ev.get("label") == "run_command" and ev.get("status") == "done" for ev in all_status))
+
 
 if __name__ == "__main__":
     unittest.main()

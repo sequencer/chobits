@@ -24,6 +24,7 @@ import {
   type DshTokenRingKey,
 } from '../../lib/dshContextTelemetry';
 import { formatCompactTokens, formatUsd } from '../../lib/harnessTelemetry';
+import { formatEventDuration, resolveEventStatus } from '../../lib/runStatus';
 import {
   formatVisibleAddress,
   formatVisibleName,
@@ -39,6 +40,7 @@ export interface AgentRunsSidebarProps {
 function eventKindBadgeClass(kind: RunToolEvent['kind']): string {
   switch (kind) {
     case 'blob':
+    case 'response':
       return 'blue';
     case 'mail':
       return 'purple';
@@ -169,6 +171,8 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
         return tt('eventKindBlob');
       case 'thought':
         return tt('eventKindThought');
+      case 'response':
+        return tt('eventKindResponse');
       case 'mail':
         return tt('eventKindMail');
     }
@@ -820,33 +824,41 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
           )
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
-            {selectedRun.events.map((ev, idx) => (
-              <div key={`${ev.time}-${ev.label}-${idx}`} className="tool-item">
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: 6,
-                    flexWrap: 'wrap',
-                    minWidth: 0,
-                  }}
-                >
-                  <strong className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                    {ev.label}
-                  </strong>
-                  <span
-                    className={`gl-badge ${eventKindBadgeClass(ev.kind)}`}
-                    style={{ flexShrink: 0 }}
+            {selectedRun.events.map((ev, idx) => {
+              const evStatus = resolveEventStatus(ev, selectedRun.status);
+              const durText = formatEventDuration(ev.durationMs);
+              return (
+                <div key={ev.id ?? `${ev.time}-${ev.label}-${idx}`} className="tool-item">
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 6,
+                      flexWrap: 'wrap',
+                      minWidth: 0,
+                    }}
                   >
-                    {translateEventKind(ev.kind)} &middot; {formatLocalTime(ev.time)}
-                  </span>
+                    <strong className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                      {evStatus === 'running' ? '● ' : evStatus === 'error' ? '✕ ' : '✓ '}
+                      {ev.label}
+                    </strong>
+                    <span
+                      className={`gl-badge ${eventKindBadgeClass(ev.kind)}`}
+                      style={{ flexShrink: 0 }}
+                    >
+                      {translateEventKind(ev.kind)}
+                      {durText ? ` · ${durText}` : ''} &middot; {formatLocalTime(ev.time)}
+                    </span>
+                  </div>
+                  {ev.detail && (
+                    <div className="mono" style={{ color: 'var(--text-secondary)' }}>
+                      {prettifyPlainTextMentions(ev.detail, { mode: 'name-only' })}
+                    </div>
+                  )}
                 </div>
-                <div className="mono" style={{ color: 'var(--text-secondary)' }}>
-                  {prettifyPlainTextMentions(ev.detail, { mode: 'name-only' })}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

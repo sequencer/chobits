@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import ctypes
 import ctypes.util
+import datetime
 import json
 import os
 import pathlib
@@ -37,6 +38,10 @@ MAX_FRAME_LINE_BYTES = 256 * 1024            # 256 KiB per raw_frame line
 MAX_PENDING_FRAME_BYTES = 16 * 1024 * 1024   # 16 MiB backpressure ceiling
 MAX_SUMMARY_BYTES = 16 * 1024                # 16 KiB summary cap
 MAX_CHECKPOINT_BATCH_LINES = 64
+MAX_PENDING_STATUS_EVENTS = 256
+MAX_CHECKPOINT_STATUS_EVENTS = 64
+MAX_STATUS_LABEL_BYTES = 96
+MAX_STATUS_DETAIL_BYTES = 240
 
 DEFAULT_RETRY_TIMEOUT_SECS = 15.0
 SHUTDOWN_TERMINAL_TIMEOUT_SECS = 3.0
@@ -134,6 +139,48 @@ def encode_checkpoint_json(obj: Any) -> bytes:
 def serialized_utf8_json_bytes(obj: Any) -> int:
     """Return the exact UTF-8 wire byte length of `encode_checkpoint_json(obj)`."""
     return len(encode_checkpoint_json(obj))
+
+
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _collapse_ws_and_truncate(text: str, max_bytes: int) -> str:
+    collapsed = " ".join(str(text).split())
+    return truncate_valid_utf8(collapsed, max_bytes)
+
+
+def make_status_event(
+    event_id: str | None,
+    kind: str,
+    status: str,
+    label: str,
+    detail: str = "",
+    *,
+    time_iso: str | None = None,
+    duration_ms: int | None = None,
+) -> dict[str, Any]:
+    """Build a normalized v1 working-status event for checkpoint emission."""
+    norm_kind = (kind or "tool").strip().lower()
+    if norm_kind not in ("tool", "thought", "response", "blob", "mail"):
+        norm_kind = "tool"
+    norm_status = (status or "running").strip().lower()
+    if norm_status not in ("running", "done", "error"):
+        norm_status = "running"
+    norm_label = _collapse_ws_and_truncate(label, MAX_STATUS_LABEL_BYTES) or "working"
+    norm_detail = _collapse_ws_and_truncate(detail, MAX_STATUS_DETAIL_BYTES)
+    ev: dict[str, Any] = {
+        "kind": norm_kind,
+        "status": norm_status,
+        "label": norm_label,
+        "detail": norm_detail,
+        "time": (time_iso or "").strip() or _utc_now_iso(),
+    }
+    if event_id is not None and str(event_id).strip():
+        ev["id"] = truncate_valid_utf8(str(event_id).strip(), 128)
+    if duration_ms is not None and duration_ms >= 0:
+        ev["durationMs"] = int(duration_ms)
+    return ev
 
 
 # ---------------------------------------------------------------------------
@@ -1436,6 +1483,7 @@ class AttemptCheckpointer:
         self.pending_session_id: str | None = None
         self.pending_frames: collections.deque[str] = collections.deque()
         self.pending_frame_bytes: int = 0
+        self.pending_status_events: list[dict[str, Any]] = []
         self.last_ack_at: float = self._time_fn()
         self.last_cancel_reason: str | None = None
         self.cancel_enqueued: bool = False
@@ -1515,9 +1563,49 @@ class AttemptCheckpointer:
                 if self.phase == "running":
                     self._wake_event.set()
 
+    def emit_status_event(self, event: dict[str, Any]) -> None:
+        if not isinstance(event, dict):
+            return
+        label = str(event.get("label") or "").strip()
+        if not label:
+            return
+        norm = make_status_event(
+            str(event["id"]) if event.get("id") is not None else None,
+            str(event.get("kind") or "tool"),
+            str(event.get("status") or "running"),
+            label,
+            str(event.get("detail") or ""),
+            time_iso=str(event.get("time") or "") or None,
+            duration_ms=(
+                int(event["durationMs"])
+                if isinstance(event.get("durationMs"), (int, float))
+                else None
+            ),
+        )
+        ev_id = norm.get("id")
+        with self._state_cond:
+            if self.phase == "terminated":
+                return
+            if ev_id:
+                for idx, cur in enumerate(self.pending_status_events):
+                    if cur.get("id") == ev_id:
+                        self.pending_status_events[idx] = norm
+                        if self.phase == "running":
+                            self._wake_event.set()
+                        return
+            self.pending_status_events.append(norm)
+            if len(self.pending_status_events) > MAX_PENDING_STATUS_EVENTS:
+                del self.pending_status_events[:-MAX_PENDING_STATUS_EVENTS]
+            if self.phase == "running":
+                self._wake_event.set()
+
     def _has_pending_data(self) -> bool:
         with self.state_mu:
-            return self.pending_session_id is not None or len(self.pending_frames) > 0
+            return (
+                self.pending_session_id is not None
+                or len(self.pending_frames) > 0
+                or len(self.pending_status_events) > 0
+            )
 
     def _apply_ack_steers_locked(self, resp: dict[str, Any]) -> None:
         steers = list(resp.get("steers") or [])
@@ -1594,10 +1682,29 @@ class AttemptCheckpointer:
         next_seq = self.acked_seq + 1
         steer_seq = self.acked_steer_seq
         batch: list[str] = []
+        status_batch: list[dict[str, Any]] = []
+
+        while self.pending_status_events and len(status_batch) < MAX_CHECKPOINT_STATUS_EVENTS:
+            cand_ev = self.pending_status_events[0]
+            probe_status = {
+                "state": "running",
+                "checkpoint_seq": next_seq,
+                "lease_seconds": self.config.lease_seconds,
+                "acked_steer_seq": steer_seq,
+                "session_id": next_sid,
+                "raw_frames": [],
+                "status_events": status_batch + [cand_ev],
+            }
+            if len(encode_checkpoint_json(probe_status)) <= MAX_CHECKPOINT_BODY_BYTES:
+                status_batch.append(self.pending_status_events.pop(0))
+            else:
+                if not status_batch:
+                    self.pending_status_events.pop(0)
+                break
 
         while self.pending_frames and len(batch) < MAX_CHECKPOINT_BATCH_LINES:
             candidate = self.pending_frames[0]
-            probe_req = {
+            probe_req: dict[str, Any] = {
                 "state": "running",
                 "checkpoint_seq": next_seq,
                 "lease_seconds": self.config.lease_seconds,
@@ -1605,10 +1712,12 @@ class AttemptCheckpointer:
                 "session_id": next_sid,
                 "raw_frames": batch + [candidate],
             }
+            if status_batch:
+                probe_req["status_events"] = status_batch
             if len(encode_checkpoint_json(probe_req)) <= MAX_CHECKPOINT_BODY_BYTES:
                 batch.append(self.pending_frames.popleft())
             else:
-                if not batch:
+                if not batch and not status_batch:
                     # Single frame expanded past 4 MiB due to JSON escaping; trim further to fit.
                     raw_line = self.pending_frames.popleft()
                     trimmed = raw_line
@@ -1624,7 +1733,7 @@ class AttemptCheckpointer:
                         0, self.pending_frame_bytes - len(raw_line.encode("utf-8"))
                     )
                     self._state_cond.notify_all()
-                    req = {
+                    req: dict[str, Any] = {
                         "state": "running",
                         "checkpoint_seq": next_seq,
                         "lease_seconds": self.config.lease_seconds,
@@ -1652,6 +1761,8 @@ class AttemptCheckpointer:
             "session_id": next_sid,
             "raw_frames": batch,
         }
+        if status_batch:
+            req["status_events"] = status_batch
         raw_bytes = encode_checkpoint_json(req)
         self.sealed_inflight = req
         self.sealed_inflight_bytes = raw_bytes
@@ -1843,6 +1954,7 @@ class AttemptCheckpointer:
                 self.pending_session_id = None
                 self.pending_frames.clear()
                 self.pending_frame_bytes = 0
+                self.pending_status_events.clear()
                 self._state_cond.notify_all()
             self._invoke_abort()
             return False
@@ -1858,6 +1970,7 @@ class AttemptCheckpointer:
                 self.pending_session_id = None
                 self.pending_frames.clear()
                 self.pending_frame_bytes = 0
+                self.pending_status_events.clear()
                 self._state_cond.notify_all()
                 raced_shutdown = True
             else:
@@ -1868,6 +1981,7 @@ class AttemptCheckpointer:
                     self.pending_session_id = None
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
+                    self.pending_status_events.clear()
                 self.phase = "running"
                 self._state_cond.notify_all()
 
@@ -1904,12 +2018,14 @@ class AttemptCheckpointer:
                     self.pending_session_id = None
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
+                    self.pending_status_events.clear()
                     self._state_cond.notify_all()
                 return False
             if flush_res == "cancelled":
                 with self._state_cond:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
+                    self.pending_status_events.clear()
                     self._state_cond.notify_all()
                     cur_binding = HarnessBinding(
                         session_id=self.session_id,
@@ -1928,7 +2044,11 @@ class AttemptCheckpointer:
             if self.phase != "running":
                 return
             has_sealed = self.sealed_inflight is not None
-            has_data = (self.pending_session_id is not None) or (len(self.pending_frames) > 0)
+            has_data = (
+                (self.pending_session_id is not None)
+                or (len(self.pending_frames) > 0)
+                or (len(self.pending_status_events) > 0)
+            )
             idle_due = (
                 (self._time_fn() - self.last_ack_at) * 1000.0
                 >= self.config.heartbeat_interval_ms
@@ -2018,6 +2138,7 @@ class AttemptCheckpointer:
                 with self._state_cond:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
+                    self.pending_status_events.clear()
                     self._state_cond.notify_all()
 
         # Drain excess frames via RunningCheckpoint batches when running and non-cancelled
@@ -2030,7 +2151,7 @@ class AttemptCheckpointer:
                     worker_id=binding.worker_id or self.config.worker_id,
                     permission=binding.permission or self.effective_permission,
                 ).to_dict()
-                probe_terminal = {
+                probe_terminal: dict[str, Any] = {
                     "state": outcome,
                     "checkpoint_seq": self.acked_seq + 1,
                     "acked_steer_seq": self.acked_steer_seq,
@@ -2039,11 +2160,14 @@ class AttemptCheckpointer:
                     "final_text": final_text,
                     "summary": safe_sum_probe,
                 }
+                if self.pending_status_events:
+                    probe_terminal["status_events"] = list(self.pending_status_events)
                 needs_drain = (
                     (self.pending_session_id is not None)
                     or (len(self.pending_frames) > MAX_CHECKPOINT_BATCH_LINES)
+                    or (len(self.pending_status_events) > MAX_CHECKPOINT_STATUS_EVENTS)
                     or (
-                        len(self.pending_frames) > 0
+                        (len(self.pending_frames) > 0 or len(self.pending_status_events) > 0)
                         and serialized_utf8_json_bytes(probe_terminal) > MAX_CHECKPOINT_BODY_BYTES
                     )
                 )
@@ -2062,6 +2186,7 @@ class AttemptCheckpointer:
                 with self._state_cond:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
+                    self.pending_status_events.clear()
                     self._state_cond.notify_all()
                 break
 
@@ -2074,8 +2199,10 @@ class AttemptCheckpointer:
                 permission=binding.permission or self.effective_permission,
             ).to_dict()
 
-            if (not was_running or outcome == "cancelled") and self.pending_frames:
-                probe_req = {
+            if (not was_running or outcome == "cancelled") and (
+                self.pending_frames or self.pending_status_events
+            ):
+                probe_req: dict[str, Any] = {
                     "state": outcome,
                     "checkpoint_seq": self.acked_seq + 1,
                     "acked_steer_seq": self.acked_steer_seq,
@@ -2084,16 +2211,21 @@ class AttemptCheckpointer:
                     "final_text": final_text,
                     "summary": safe_summary,
                 }
+                if self.pending_status_events:
+                    probe_req["status_events"] = list(self.pending_status_events)
                 if serialized_utf8_json_bytes(probe_req) > MAX_CHECKPOINT_BODY_BYTES:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
+                    self.pending_status_events.clear()
 
             trailing = list(self.pending_frames)
             self.pending_frames.clear()
             self.pending_frame_bytes = 0
+            trailing_status = list(self.pending_status_events)
+            self.pending_status_events.clear()
             self._state_cond.notify_all()
 
-            req = {
+            req: dict[str, Any] = {
                 "state": outcome,
                 "checkpoint_seq": self.acked_seq + 1,
                 "acked_steer_seq": self.acked_steer_seq,
@@ -2102,6 +2234,8 @@ class AttemptCheckpointer:
                 "final_text": final_text,
                 "summary": safe_summary,
             }
+            if trailing_status:
+                req["status_events"] = trailing_status
             raw_body = encode_checkpoint_json(req)
             if len(raw_body) > MAX_CHECKPOINT_BODY_BYTES:
                 req = {
@@ -2146,6 +2280,7 @@ class AttemptCheckpointer:
                 self.pending_session_id = None
                 self.pending_frames.clear()
                 self.pending_frame_bytes = 0
+                self.pending_status_events.clear()
                 self._state_cond.notify_all()
                 action = "unstarted"
             elif self.phase == "running":
@@ -2261,6 +2396,9 @@ class TurnContext:
 
     def emit_frames(self, lines: list[str | bytes]) -> None:
         self.checkpointer.emit_frames(lines)
+
+    def emit_status_event(self, event: dict[str, Any]) -> None:
+        self.checkpointer.emit_status_event(event)
 
     def set_abort_handler(self, fn: Callable[[], None] | None) -> None:
         self.checkpointer.set_abort_handler(fn)

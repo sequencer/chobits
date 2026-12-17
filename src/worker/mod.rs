@@ -567,6 +567,7 @@ impl AttemptCheckpointer {
                 acked_steer_seq: st.acked_steer_seq,
                 session_id: self.claimed.harness_binding.session_id.clone(),
                 raw_frames: vec![],
+                status_events: vec![],
             }
         };
 
@@ -708,6 +709,7 @@ impl AttemptCheckpointer {
                 acked_steer_seq: st.acked_steer_seq,
                 session_id: st.session_id.clone(),
                 raw_frames: vec![],
+                status_events: vec![],
             }
         };
         let resp = self.post_checkpoint_once(&req).await;
@@ -744,6 +746,7 @@ impl AttemptCheckpointer {
                     acked_steer_seq,
                     session_id: next_sid,
                     raw_frames: batch,
+                    status_events: vec![],
                 });
                 false
             }
@@ -778,6 +781,7 @@ impl AttemptCheckpointer {
                 acked_steer_seq,
                 session_id: session_id.to_owned(),
                 raw_frames: batch.clone(),
+                status_events: vec![],
             };
             let within_cap = serde_json::to_vec(&probe)
                 .map(|b| b.len() <= MAX_CHECKPOINT_BODY_BYTES)
@@ -1086,6 +1090,7 @@ fn make_terminal_request(
             acked_steer_seq,
             harness_binding,
             raw_frames,
+            status_events: vec![],
             final_text,
             summary,
         },
@@ -1094,6 +1099,7 @@ fn make_terminal_request(
             acked_steer_seq,
             harness_binding,
             raw_frames,
+            status_events: vec![],
             final_text,
             summary,
         },
@@ -1102,6 +1108,7 @@ fn make_terminal_request(
             acked_steer_seq,
             harness_binding,
             raw_frames,
+            status_events: vec![],
             final_text,
             summary,
         },

@@ -825,6 +825,70 @@ class TestCodexAdapter(unittest.TestCase):
                 else:
                     os.environ["OPENAI_API_KEY"] = old_api_key
 
+    def test_codex_translates_item_notifications_to_working_status_abi(self) -> None:
+        started_at: dict[str, float] = {}
+        ev_start = codex_mod._translate_codex_notification(
+            "item/started",
+            {
+                "item": {
+                    "id": "cmd-1",
+                    "type": "commandExecution",
+                    "command": ["git", "status"],
+                }
+            },
+            started_at,
+        )
+        assert ev_start is not None
+        self.assertEqual(ev_start["id"], "codex-cmd-1")
+        self.assertEqual(ev_start["kind"], "tool")
+        self.assertEqual(ev_start["status"], "running")
+        self.assertEqual(ev_start["label"], "shell")
+        self.assertEqual(ev_start["detail"], "git status")
+
+        ev_done = codex_mod._translate_codex_notification(
+            "item/completed",
+            {
+                "item": {
+                    "id": "cmd-1",
+                    "type": "commandExecution",
+                    "command": "git status",
+                    "exitCode": 1,
+                    "durationMs": 320,
+                }
+            },
+            started_at,
+        )
+        assert ev_done is not None
+        self.assertEqual(ev_done["status"], "error")
+        self.assertEqual(ev_done["durationMs"], 320)
+
+        ev_fc = codex_mod._translate_codex_notification(
+            "item/completed",
+            {
+                "item": {
+                    "id": "fc-1",
+                    "type": "fileChange",
+                    "changes": [{"path": "/repo/src/main.rs"}],
+                    "status": "completed",
+                }
+            },
+            started_at,
+        )
+        assert ev_fc is not None
+        self.assertEqual(ev_fc["label"], "file_change")
+        self.assertEqual(ev_fc["detail"], "src/main.rs")
+        self.assertEqual(ev_fc["status"], "done")
+
+        ev_reason = codex_mod._translate_codex_notification(
+            "item/started",
+            {"item": {"id": "rs-1", "type": "reasoning", "summary": ["Planning edit"]}},
+            started_at,
+        )
+        assert ev_reason is not None
+        self.assertEqual(ev_reason["kind"], "thought")
+        self.assertEqual(ev_reason["label"], "thinking")
+        self.assertEqual(ev_reason["detail"], "Planning edit")
+
 
 class _FakeMekaDaemon:
     """Fake external Meka HTTP daemon (`/v1/sessions*`)."""

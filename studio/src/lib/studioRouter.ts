@@ -22,6 +22,7 @@ export interface ParsedStudioRoute {
   fileBrowserOpen?: boolean;
   editorFile?: string | null;
   postSeq?: number;
+  focusSeq?: number;
 }
 
 export interface StudioUrlState {
@@ -35,6 +36,7 @@ export interface StudioUrlState {
   fileBrowserOpen: boolean;
   activeEditorFile?: string | null;
   scrollPostSeq?: number;
+  focusPostSeq?: number;
 }
 
 function decodeSegment(seg: string): string {
@@ -164,6 +166,15 @@ export function parseStudioLocation(
     const treeParam = params.get('tree');
     const fileBrowserOpen = treeParam === '1' ? true : undefined;
 
+    const focusParam = params.get('focus');
+    let focusSeq: number | undefined;
+    if (focusParam && /^\d+$/.test(focusParam)) {
+      const parsedFocus = Number.parseInt(focusParam, 10);
+      if (Number.isSafeInteger(parsedFocus) && parsedFocus >= 1) {
+        focusSeq = parsedFocus;
+      }
+    }
+
     const postMatch = hash.match(/^#post-(\d+)$/);
     const parsedSeq = postMatch?.[1] ? Number.parseInt(postMatch[1], 10) : undefined;
 
@@ -177,6 +188,7 @@ export function parseStudioLocation(
       fileBrowserOpen,
       editorFile: fileParam || undefined,
       postSeq: parsedSeq !== undefined && Number.isFinite(parsedSeq) ? parsedSeq : undefined,
+      focusSeq,
     };
   }
 
@@ -242,6 +254,14 @@ export function buildStudioUrl(input: StudioUrlState): string {
             params.set('tree', '1');
           }
         }
+      }
+
+      if (
+        input.focusPostSeq !== undefined &&
+        Number.isSafeInteger(input.focusPostSeq) &&
+        input.focusPostSeq >= 1
+      ) {
+        params.set('focus', String(input.focusPostSeq));
       }
 
       const query = params.toString();

@@ -1212,6 +1212,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                     acked_steer_seq: 0,
                     session_id: "".into(),
                     raw_frames: vec![],
+                    status_events: vec![],
                 }
             )
             .await
@@ -1261,6 +1262,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                 acked_steer_seq: 0,
                 session_id: "".into(),
                 raw_frames: vec![],
+                status_events: vec![],
             },
         )
         .await
@@ -1276,6 +1278,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
             permission: "full-access".into(),
         },
         raw_frames: vec![r#"{"step":1}"#.into()],
+        status_events: vec![],
         final_text: "Answer to first prompt".into(),
         summary: "Done".into(),
     };
@@ -1326,6 +1329,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                 acked_steer_seq: 0,
                 session_id: "t-1".into(),
                 raw_frames: vec![],
+                status_events: vec![],
             },
         )
         .await
@@ -1353,6 +1357,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                 acked_steer_seq: 0,
                 session_id: "t-1".into(),
                 raw_frames: vec!["non-json diagnostic stderr line".into()],
+                status_events: vec![],
             },
         )
         .await
@@ -2560,6 +2565,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                 acked_steer_seq: 0,
                 session_id: "".into(),
                 raw_frames: vec![],
+                status_events: vec![],
             },
         )
         .await
@@ -2584,6 +2590,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                 acked_steer_seq: 0,
                 session_id: "sid-rev-1".into(),
                 raw_frames: vec!["frame-1".into()],
+                status_events: vec![],
             },
         )
         .await
@@ -2611,6 +2618,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                     permission: "workspace-write".into(),
                 },
                 raw_frames: vec![],
+                status_events: vec![],
                 final_text: "See misaka-file://out.txt and ignore `misaka-file://code.txt` and bad misaka-file://../escape.txt".into(),
                 summary: "Done with artifact".into(),
             },

@@ -1049,6 +1049,80 @@ class TestAttemptCheckpointer(unittest.TestCase):
             cp_bp.checkpoint_loop_tick()  # drains 64 lines -> frees 16 MiB!
             self.assertTrue(blocked_done.wait(timeout=1.0))
 
+    def test_status_events_coalescing_checkpoint_and_terminal_drain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._make_cfg(tmp)
+            claimed = _sample_claimed_turn(attempt_id="att-status-1", session_id="sess-s1")
+            sent_payloads: list[dict[str, Any]] = []
+
+            class StatusClient(mw.WorkerClient):
+                def __init__(self) -> None:
+                    super().__init__("http://127.0.0.1:0")
+
+                def checkpoint(self, attempt_id, req=None, *, raw_body=None):
+                    payload = json.loads(raw_body.decode("utf-8")) if raw_body is not None else dict(req or {})
+                    sent_payloads.append(payload)
+                    return {
+                        "attempt_id": attempt_id,
+                        "turn_id": "t1",
+                        "state": payload["state"],
+                        "last_checkpoint_seq": payload["checkpoint_seq"],
+                        "lease_expires_at": "2026-12-17T00:00:00Z",
+                        "cancel_requested": False,
+                        "cancel_reason": None,
+                        "steers": [],
+                    }
+
+            class StatusAdapter:
+                harness_name = "codex"
+                supports_steer = False
+
+                def abort_execution(self) -> None:
+                    pass
+
+            cp = mw.AttemptCheckpointer(
+                config=cfg,
+                client=StatusClient(),
+                claimed_turn=claimed,
+                adapter=StatusAdapter(),
+                effective_permission="full-access",
+            )
+            self.assertTrue(cp.enter_running())
+            self.assertNotIn("status_events", sent_payloads[0])
+
+            # Two updates for the same step id coalesce in place before checkpoint tick.
+            cp.emit_status_event(
+                mw.make_status_event("step-2", "tool", "running", "run_command", "git status")
+            )
+            cp.emit_status_event(
+                mw.make_status_event(
+                    "step-2", "tool", "done", "run_command", "git status", duration_ms=145
+                )
+            )
+            cp.emit_status_event(
+                mw.make_status_event("step-3", "thought", "running", "thinking", "Analyzing diff")
+            )
+            cp.checkpoint_loop_tick()
+            self.assertEqual(sent_payloads[-1]["checkpoint_seq"], 1)
+            self.assertEqual(len(sent_payloads[-1]["status_events"]), 2)
+            self.assertEqual(sent_payloads[-1]["status_events"][0]["status"], "done")
+            self.assertEqual(sent_payloads[-1]["status_events"][0]["durationMs"], 145)
+            self.assertEqual(sent_payloads[-1]["status_events"][1]["kind"], "thought")
+
+            # Trailing status event drains cleanly on terminal commit.
+            cp.emit_status_event(
+                mw.make_status_event("step-4", "response", "done", "responding", "Final answer")
+            )
+            cp.commit_terminal(
+                "completed",
+                mw.HarnessBinding("sess-s1", "codex", "w-test", "full-access"),
+                "Done",
+                "Done",
+            )
+            self.assertEqual(sent_payloads[-1]["state"], "completed")
+            self.assertEqual(len(sent_payloads[-1]["status_events"]), 1)
+            self.assertEqual(sent_payloads[-1]["status_events"][0]["kind"], "response")
+
 
 class TestWarmSessionPool(unittest.TestCase):
     def test_keying_eviction_outcome_and_reaper_timer(self) -> None:

@@ -82,6 +82,8 @@ function runEventInspectorType(kind: RunToolEvent['kind']): string {
   switch (kind) {
     case 'thought':
       return 'block/thought';
+    case 'response':
+      return 'block/response';
     case 'tool':
       return 'tool/call';
     case 'blob':

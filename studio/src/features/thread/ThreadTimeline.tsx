@@ -1,4 +1,16 @@
-import { FileCode2, Minus, Plus, ShieldAlert } from 'lucide-react';
+import {
+  ArrowRight,
+  ArrowUpToLine,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CornerLeftUp,
+  FileCode2,
+  Minus,
+  Plus,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -23,8 +35,17 @@ import { InlineMentionText, MarkdownBody } from '../../lib/markdownLite';
 import {
   ancestorSeqsOf,
   buildRedditCommentTree,
+  isSeqVisibleInPage,
+  maxRelativeDepthForWidth,
+  pageRootForSeq,
+  previousLevelSeqForFocus,
   type RedditCommentNode,
 } from '../../lib/redditTree';
+import {
+  formatEventDuration,
+  resolveEventStatus,
+  summarizeRunActivity,
+} from '../../lib/runStatus';
 import type {
   Thread,
   ThreadEventItem,
@@ -111,6 +132,8 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     openRunInspector,
     cancelAgentRun,
     scrollTargetSeq,
+    threadFocusSeq,
+    setThreadFocusSeq,
     getThreadAccess,
   } = useStudio();
   const { tc } = useI18n();
@@ -127,6 +150,29 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
   const [flashingSeq, setFlashingSeq] = useState<number | null>(null);
   const [pendingScrollSeq, setPendingScrollSeq] = useState<number | null>(null);
   const [selectionQuote, setSelectionQuote] = useState<PendingSelectionQuote | null>(null);
+  const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
+  const [maxRelativeDepth, setMaxRelativeDepth] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth <= 720 ? 3 : 6,
+  );
+
+  useEffect(() => {
+    const el = timelineWrapRef.current;
+    if (!el) return undefined;
+    const updateWidth = (width: number) => {
+      if (width <= 0) return;
+      const next = maxRelativeDepthForWidth(width);
+      setMaxRelativeDepth((prev) => (prev === next ? prev : next));
+    };
+    updateWidth(el.getBoundingClientRect().width);
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const threadHolds = useMemo(
     () => mailHolds.filter((h) => h.threadId === thread.id),
@@ -160,6 +206,82 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
   );
 
   const postsCount = treeData.postsBySeq.size;
+
+  const activeFocusNode =
+    threadFocusSeq !== null ? (nodeBySeq.get(threadFocusSeq) ?? null) : null;
+  const activeFocusSeq = activeFocusNode?.post.seq ?? null;
+
+  const prevLevelSeq = useMemo(
+    () =>
+      previousLevelSeqForFocus(
+        treeData.parentBySeq,
+        activeFocusSeq,
+        maxRelativeDepth,
+      ),
+    [treeData.parentBySeq, activeFocusSeq, maxRelativeDepth],
+  );
+
+  const focusBreadcrumb = useMemo<Array<{ kind: 'seq'; seq: number } | { kind: 'ellipsis' }>>(() => {
+    if (activeFocusSeq === null) return [];
+    const chain = [...ancestorSeqsOf(treeData.parentBySeq, activeFocusSeq)].reverse();
+    chain.push(activeFocusSeq);
+    if (chain.length <= 4) {
+      return chain.map((seq) => ({ kind: 'seq', seq }));
+    }
+    return [
+      { kind: 'seq', seq: chain[0]! },
+      { kind: 'ellipsis' },
+      { kind: 'seq', seq: chain[chain.length - 2]! },
+      { kind: 'seq', seq: activeFocusSeq },
+    ];
+  }, [treeData.parentBySeq, activeFocusSeq]);
+
+  const scrollTimelineToTop = useCallback(() => {
+    const run = () => {
+      const wrap = timelineWrapRef.current;
+      if (!wrap) return;
+      const scroller = wrap.closest('.gl-scroll');
+      if (scroller) {
+        const delta = wrap.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+        const targetTop = Math.max(0, scroller.scrollTop + delta - 8);
+        if (typeof scroller.scrollTo === 'function') {
+          scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
+        } else {
+          scroller.scrollTop = targetTop;
+        }
+        return;
+      }
+      if (typeof wrap.scrollIntoView === 'function') {
+        wrap.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    } else {
+      run();
+    }
+  }, []);
+
+  const navigateToFocus = useCallback(
+    (nextSeq: number | null) => {
+      if (nextSeq !== null) {
+        const node = nodeBySeq.get(nextSeq);
+        if (node && isNodeCollapsed(node)) {
+          toggleRedditCommentCollapsed(thread.id, nextSeq, node.defaultCollapsed);
+        }
+      }
+      setThreadFocusSeq(nextSeq);
+      scrollTimelineToTop();
+    },
+    [
+      isNodeCollapsed,
+      nodeBySeq,
+      scrollTimelineToTop,
+      setThreadFocusSeq,
+      thread.id,
+      toggleRedditCommentCollapsed,
+    ],
+  );
 
   const anyCollapsed = useMemo(() => {
     for (const node of nodeBySeq.values()) {
@@ -199,6 +321,12 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
   const jumpToPostSeq = useCallback(
     (seq: number) => {
       if (!seq) return;
+      if (!isSeqVisibleInPage(treeData.parentBySeq, activeFocusSeq, seq, maxRelativeDepth)) {
+        setThreadFocusSeq(
+          pageRootForSeq(treeData.parentBySeq, seq, maxRelativeDepth),
+          { replace: false },
+        );
+      }
       expandPathToSeq(seq);
       setPendingScrollSeq(seq);
       setFlashingSeq(seq);
@@ -209,7 +337,13 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
         setFlashingSeq((cur) => (cur === seq ? null : cur));
       }, 1600);
     },
-    [expandPathToSeq],
+    [
+      activeFocusSeq,
+      expandPathToSeq,
+      maxRelativeDepth,
+      setThreadFocusSeq,
+      treeData.parentBySeq,
+    ],
   );
 
   useEffect(() => {
@@ -229,7 +363,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
     setPendingScrollSeq(null);
-  }, [pendingScrollSeq, collapsedOverrides, timelineFilter]);
+  }, [pendingScrollSeq, collapsedOverrides, timelineFilter, activeFocusSeq, maxRelativeDepth]);
 
   useEffect(() => {
     return () => {
@@ -242,7 +376,15 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
   useEffect(() => {
     setHoveredBranchSeq(null);
     setSelectionQuote(null);
+    setExpandedRunIds({});
   }, [thread.id]);
+
+  const toggleRunExpanded = useCallback((runId: string) => {
+    setExpandedRunIds((prev) => ({
+      ...prev,
+      [runId]: !prev[runId],
+    }));
+  }, []);
 
   // Floating "Quote selection" button listener
   useEffect(() => {
@@ -427,9 +569,83 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     </div>
   );
 
+  const renderInlineStepsList = (run: ThreadRunItem, showFooterActions: boolean): ReactNode => (
+    <div className="rd-live-steps-panel">
+      <div className="rd-live-steps-list">
+        {run.events.map((ev, idx) => {
+          const evStatus = resolveEventStatus(ev, run.status);
+          const durText = formatEventDuration(ev.durationMs);
+          const detailText = ev.detail.trim()
+            ? prettifyPlainTextMentions(ev.detail.trim(), { mode: 'name-only' })
+            : '';
+          return (
+            <div
+              key={ev.id ?? `${run.runId}-ev-${idx}`}
+              className="rd-live-step-row"
+              data-step-kind={ev.kind}
+              data-step-status={evStatus}
+            >
+              <span className={`rd-live-step-status is-${evStatus}`} aria-hidden="true">
+                {evStatus === 'running' ? (
+                  <span className="gl-spinner" />
+                ) : evStatus === 'error' ? (
+                  <X size={11} strokeWidth={2.5} />
+                ) : (
+                  <Check size={11} strokeWidth={2.5} />
+                )}
+              </span>
+              <span className="rd-live-step-label">{ev.label}</span>
+              {detailText && (
+                <span className="rd-live-step-detail" title={detailText}>
+                  {detailText}
+                </span>
+              )}
+              {durText && <span className="rd-live-step-dur">{durText}</span>}
+            </div>
+          );
+        })}
+      </div>
+      {showFooterActions && (
+        <div className="rd-live-steps-footer">
+          <button
+            type="button"
+            className="btn-sm"
+            onClick={() => openRunInspector(run.runId, thread.id)}
+          >
+            {t('inspectRun')}
+          </button>
+          {access.canTalk && run.status === 'running' && (
+            <button
+              type="button"
+              className="btn-sm btn-danger"
+              onClick={() => cancelAgentRun(thread.id, run.runId)}
+            >
+              {t('cancelRun')}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
   const renderRunRow = (run: ThreadRunItem): ReactNode => {
     const dotCls = run.status === 'completed' ? 'ok' : run.status === 'running' ? 'running' : 'err';
     const badgeCls = runStatusBadgeClass(run.status);
+    const activity = summarizeRunActivity(run);
+    const hasSteps = activity.steps.length > 0;
+    const isExpanded = Boolean(expandedRunIds[run.runId]);
+    const metaText =
+      activity.toolCount > 0
+        ? t('runToolsMeta', {
+            seq: run.triggeredBySeq,
+            tools: activity.toolCount,
+            duration: run.duration,
+          })
+        : t('runInlineMeta', {
+            seq: run.triggeredBySeq,
+            events: activity.steps.length,
+            duration: run.duration,
+          });
 
     return (
       <div key={run.id} className="rd-activity-run" data-devtools-run-id={run.runId}>
@@ -442,43 +658,55 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
             '\u2715'
           )}
         </span>
-        <div className="gl-run-widget">
-          <div className="gl-run-widget-info">
-            <span className={`gl-badge ${badgeCls}`}>{translateRunStatus(run.status, tc)}</span>
-            <Avatar address={run.agent} size="xs" />
-            <IdentityBadge address={run.agent} />
-            <span style={{ color: 'var(--text-muted)' }}>
-              {t('runInlineMeta', {
-                seq: run.triggeredBySeq,
-                events: run.events.length,
-                duration: run.duration,
-              })}
-            </span>
-          </div>
-          <div className="gl-run-widget-actions">
-            <button
-              type="button"
-              className="btn-sm"
-              onClick={() => openRunInspector(run.runId, thread.id)}
-            >
-              {t('inspectRun')}
-            </button>
-            {access.canTalk && run.status === 'running' && (
+        <div className="rd-run-widget-wrap">
+          <div className="gl-run-widget">
+            <div className="gl-run-widget-info">
+              <span className={`gl-badge ${badgeCls}`}>{translateRunStatus(run.status, tc)}</span>
+              <Avatar address={run.agent} size="xs" />
+              <IdentityBadge address={run.agent} />
+              <span style={{ color: 'var(--text-muted)' }}>{metaText}</span>
+            </div>
+            <div className="gl-run-widget-actions">
+              {hasSteps && (
+                <button
+                  type="button"
+                  className="btn-sm rd-run-expand-btn"
+                  aria-expanded={isExpanded}
+                  onClick={() => toggleRunExpanded(run.runId)}
+                >
+                  {isExpanded ? (
+                    <ChevronDown size={12} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={12} aria-hidden="true" />
+                  )}
+                  <span>{isExpanded ? t('collapseToolCalls') : t('expandToolCalls')}</span>
+                </button>
+              )}
               <button
                 type="button"
-                className="btn-sm btn-danger"
-                onClick={() => cancelAgentRun(thread.id, run.runId)}
+                className="btn-sm"
+                onClick={() => openRunInspector(run.runId, thread.id)}
               >
-                {t('cancelRun')}
+                {t('inspectRun')}
               </button>
-            )}
+              {access.canTalk && run.status === 'running' && (
+                <button
+                  type="button"
+                  className="btn-sm btn-danger"
+                  onClick={() => cancelAgentRun(thread.id, run.runId)}
+                >
+                  {t('cancelRun')}
+                </button>
+              )}
+            </div>
           </div>
+          {hasSteps && isExpanded && renderInlineStepsList(run, false)}
         </div>
       </div>
     );
   };
 
-  const renderCommentNode = (node: RedditCommentNode): ReactNode => {
+  const renderCommentNode = (node: RedditCommentNode, relDepth: number): ReactNode => {
     const { post } = node;
     const collapsed = isNodeCollapsed(node);
     const totalSubtreeCount = 1 + node.descendantCount;
@@ -541,6 +769,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
         ),
       })),
       ...activeNodeRuns.map((run) => {
+        const activity = summarizeRunActivity(run);
         const stageText =
           run.deliveryStage === 'queued'
             ? t('silentStageQueued')
@@ -549,31 +778,49 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
               : run.deliveryStage === 'reconciling'
                 ? t('silentStageReconciling')
                 : run.deliveryStage === 'running'
-                  ? run.streamPreview
-                    ? prettifyPlainTextMentions(run.streamPreview, { mode: 'name-only' })
+                  ? activity.activeSummary
+                    ? prettifyPlainTextMentions(activity.activeSummary, { mode: 'name-only' })
                     : t('silentStageRunning')
-                  : run.streamPreview
-                    ? prettifyPlainTextMentions(run.streamPreview, { mode: 'name-only' })
+                  : activity.activeSummary
+                    ? prettifyPlainTextMentions(activity.activeSummary, { mode: 'name-only' })
                     : t('silentStageDispatched');
+        const hasSteps = activity.steps.length > 0;
+        const isExpanded = Boolean(expandedRunIds[run.runId]);
         return {
           key: `silent:${run.runId}`,
           element: (
-            <button
-              type="button"
-              className="rd-silent-delivery-row"
-              data-delivery-stage={run.deliveryStage ?? 'dispatched'}
-              title={t('inspectRun')}
-              onClick={() => openRunInspector(run.runId, thread.id)}
-            >
-              <Avatar address={run.agent} size="xs" disablePopover />
-              <IdentityBadge address={run.agent} disablePopover />
-              <span className="gl-silent-dots" aria-hidden="true">
-                <span />
-                <span />
-                <span />
-              </span>
-              <span className="rd-silent-delivery-text">{stageText}</span>
-            </button>
+            <div className="rd-live-run-wrap">
+              <button
+                type="button"
+                className="rd-silent-delivery-row"
+                data-delivery-stage={run.deliveryStage ?? 'dispatched'}
+                aria-expanded={hasSteps ? isExpanded : undefined}
+                title={hasSteps ? (isExpanded ? t('collapseToolCalls') : t('expandToolCalls')) : t('inspectRun')}
+                onClick={() =>
+                  hasSteps ? toggleRunExpanded(run.runId) : openRunInspector(run.runId, thread.id)
+                }
+              >
+                <Avatar address={run.agent} size="xs" disablePopover />
+                <IdentityBadge address={run.agent} disablePopover />
+                <span className="gl-silent-dots" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+                <span className="rd-silent-delivery-text">{stageText}</span>
+                {activity.toolCount > 0 && (
+                  <span className="rd-live-tool-count">
+                    {t('liveToolCount', { count: activity.toolCount })}
+                  </span>
+                )}
+                {hasSteps && (
+                  <span className="rd-live-chevron" aria-hidden="true">
+                    {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </span>
+                )}
+              </button>
+              {hasSteps && isExpanded && renderInlineStepsList(run, true)}
+            </div>
           ),
         };
       }),
@@ -593,16 +840,18 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     const lineHovered = hoveredBranchSeq === post.seq;
     const hasChildren = node.children.length > 0;
     const hasSubItems = subItems.length > 0;
+    const canRenderInlineChildren = relDepth < maxRelativeDepth;
 
     return (
       <div
         key={post.id}
         className={`rd-comment${lineHovered ? ' is-line-hovered' : ''}`}
         data-comment-depth={node.depth}
+        data-relative-depth={relDepth}
       >
         <div className="rd-self-row">
           <div className="rd-rail-col">
-            <Avatar address={post.author} size={node.depth === 0 ? 'md' : 'sm'} />
+            <Avatar address={post.author} size={relDepth === 0 ? 'md' : 'sm'} />
             <button
               type="button"
               className="rd-collapse-btn"
@@ -651,7 +900,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
               <div className="gl-note-head">
                 <div className="gl-note-author">
                   <IdentityBadge address={post.author} />
-                  {node.parentSeq === null && post.inReplyTo !== null && (
+                  {(relDepth === 0 || node.parentSeq === null) && post.inReplyTo !== null && (
                     <a
                       href={`#post-${post.inReplyTo}`}
                       className="gl-reply-pill"
@@ -745,14 +994,30 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
 
         {hasChildren && (
           <div className="rd-children">
-            {node.children.map((child, childIdx) => {
-              const hasMoreSiblings = childIdx < node.children.length - 1;
-              return (
-                <div key={child.post.id} className="rd-child-wrap">
-                  {hasMoreSiblings && (
+            {canRenderInlineChildren ? (
+              node.children.map((child, childIdx) => {
+                const hasMoreSiblings = childIdx < node.children.length - 1;
+                const childCollapsed = isNodeCollapsed(child);
+                return (
+                  <div key={child.post.id} className="rd-child-wrap">
+                    {hasMoreSiblings && (
+                      <button
+                        type="button"
+                        className="rd-sibling-trunk"
+                        title={t('redditCollapseBranch')}
+                        aria-label={t('redditCollapseBranch')}
+                        onMouseEnter={() => setHoveredBranchSeq(post.seq)}
+                        onMouseLeave={() =>
+                          setHoveredBranchSeq((cur) => (cur === post.seq ? null : cur))
+                        }
+                        onClick={() =>
+                          toggleRedditCommentCollapsed(thread.id, post.seq, node.defaultCollapsed)
+                        }
+                      />
+                    )}
                     <button
                       type="button"
-                      className="rd-sibling-trunk"
+                      className={`rd-elbow${childCollapsed ? ' is-collapsed' : ''}`}
                       title={t('redditCollapseBranch')}
                       aria-label={t('redditCollapseBranch')}
                       onMouseEnter={() => setHoveredBranchSeq(post.seq)}
@@ -763,24 +1028,43 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
                         toggleRedditCommentCollapsed(thread.id, post.seq, node.defaultCollapsed)
                       }
                     />
-                  )}
-                  <button
-                    type="button"
-                    className="rd-elbow"
-                    title={t('redditCollapseBranch')}
-                    aria-label={t('redditCollapseBranch')}
-                    onMouseEnter={() => setHoveredBranchSeq(post.seq)}
-                    onMouseLeave={() =>
-                      setHoveredBranchSeq((cur) => (cur === post.seq ? null : cur))
-                    }
-                    onClick={() =>
-                      toggleRedditCommentCollapsed(thread.id, post.seq, node.defaultCollapsed)
-                    }
-                  />
-                  {renderCommentNode(child)}
-                </div>
-              );
-            })}
+                    {renderCommentNode(child, relDepth + 1)}
+                  </div>
+                );
+              })
+            ) : (
+              <div className="rd-child-wrap is-continue">
+                <button
+                  type="button"
+                  className="rd-elbow is-flush is-continue"
+                  title={t('redditCollapseBranch')}
+                  aria-label={t('redditCollapseBranch')}
+                  onMouseEnter={() => setHoveredBranchSeq(post.seq)}
+                  onMouseLeave={() =>
+                    setHoveredBranchSeq((cur) => (cur === post.seq ? null : cur))
+                  }
+                  onClick={() =>
+                    toggleRedditCommentCollapsed(thread.id, post.seq, node.defaultCollapsed)
+                  }
+                />
+                <button
+                  type="button"
+                  className="rd-continue-btn"
+                  data-continue-from-seq={post.seq}
+                  onClick={() => navigateToFocus(post.seq)}
+                >
+                  <span className="rd-continue-icon" aria-hidden="true">
+                    <Plus size={11} strokeWidth={2.5} />
+                  </span>
+                  <span>
+                    {node.descendantCount === 1
+                      ? t('redditContinueThreadOne', { count: 1 })
+                      : t('redditContinueThreadMany', { count: node.descendantCount })}
+                  </span>
+                  <ArrowRight size={13} aria-hidden="true" className="rd-continue-arrow" />
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -837,32 +1121,103 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
       {mailGateBanner}
 
       <div className="rd-tree">
-        {timelineFilter === 'all' &&
-          treeData.leadingEvents.length > 0 && (
-            <div className="rd-activity-stack">
-              {treeData.leadingEvents.map((ev) => renderEventRow(ev))}
+        {activeFocusNode ? (
+          <>
+            <div className="rd-thread-nav-banner" data-focus-seq={activeFocusNode.post.seq}>
+              <div className="rd-thread-nav-meta">
+                <span className="rd-thread-nav-label">
+                  {t('redditSingleThreadLabel', { depth: activeFocusNode.depth })}
+                </span>
+                <nav
+                  className="rd-thread-breadcrumb"
+                  aria-label={t('redditSingleThreadLabel', { depth: activeFocusNode.depth })}
+                >
+                  {focusBreadcrumb.map((entry, idx) => (
+                    <span
+                      key={entry.kind === 'seq' ? `bc-${entry.seq}` : `bc-el-${idx}`}
+                      className="rd-thread-breadcrumb-item"
+                    >
+                      {idx > 0 && (
+                        <span className="rd-thread-breadcrumb-sep" aria-hidden="true">
+                          &rsaquo;
+                        </span>
+                      )}
+                      {entry.kind === 'ellipsis' ? (
+                        <span className="rd-thread-breadcrumb-ellipsis">&hellip;</span>
+                      ) : entry.seq === activeFocusNode.post.seq ? (
+                        <span className="rd-thread-breadcrumb-current">#{entry.seq}</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="rd-thread-breadcrumb-btn"
+                          onClick={() => navigateToFocus(entry.seq)}
+                        >
+                          #{entry.seq}
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </nav>
+              </div>
+              <div className="rd-thread-nav-actions">
+                <button
+                  type="button"
+                  className="btn-sm rd-thread-nav-btn"
+                  data-nav-action="prev-level"
+                  title={
+                    prevLevelSeq !== null
+                      ? t('redditPreviousLevelTitle', { seq: prevLevelSeq })
+                      : t('redditBackToTopTitle')
+                  }
+                  onClick={() => navigateToFocus(prevLevelSeq)}
+                >
+                  <CornerLeftUp size={13} aria-hidden="true" />
+                  <span>{t('redditPreviousLevel')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-sm rd-thread-nav-btn is-top"
+                  data-nav-action="back-to-top"
+                  title={t('redditBackToTopTitle')}
+                  onClick={() => navigateToFocus(null)}
+                >
+                  <ArrowUpToLine size={13} aria-hidden="true" />
+                  <span>{t('redditBackToTop')}</span>
+                </button>
+              </div>
             </div>
-          )}
+            {renderCommentNode(activeFocusNode, 0)}
+          </>
+        ) : (
+          <>
+            {timelineFilter === 'all' &&
+              treeData.leadingEvents.length > 0 && (
+                <div className="rd-activity-stack">
+                  {treeData.leadingEvents.map((ev) => renderEventRow(ev))}
+                </div>
+              )}
 
-        {treeData.roots.map((root) => renderCommentNode(root))}
+            {treeData.roots.map((root) => renderCommentNode(root, 0))}
 
-        {treeData.orphanHolds.length > 0 && (
-          <div className="rd-hold-stack">
-            {treeData.orphanHolds.map((hold) => (
-              <MailGateHoldCard
-                key={hold.id}
-                hold={hold}
-                canDecide={canDecideMailHold(hold)}
-                variant="thread"
-              />
-            ))}
-          </div>
-        )}
+            {treeData.orphanHolds.length > 0 && (
+              <div className="rd-hold-stack">
+                {treeData.orphanHolds.map((hold) => (
+                  <MailGateHoldCard
+                    key={hold.id}
+                    hold={hold}
+                    canDecide={canDecideMailHold(hold)}
+                    variant="thread"
+                  />
+                ))}
+              </div>
+            )}
 
-        {timelineFilter === 'all' && treeData.orphanRuns.length > 0 && (
-          <div className="rd-activity-stack">
-            {treeData.orphanRuns.map((run) => renderRunRow(run))}
-          </div>
+            {timelineFilter === 'all' && treeData.orphanRuns.length > 0 && (
+              <div className="rd-activity-stack">
+                {treeData.orphanRuns.map((run) => renderRunRow(run))}
+              </div>
+            )}
+          </>
         )}
       </div>
 

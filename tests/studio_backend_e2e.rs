@@ -16,7 +16,7 @@ use misakas::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
 use misakas::federation::peering::AgentAccessDecision;
 use misakas::federation::types::{
     Address, AgentPolicyRule, CheckpointRequest, ClaimTurnRequest, ClaimedTurn, CorrespondentKind,
-    FedError, HarnessBinding, HoldHashBinding,
+    FedError, HarnessBinding, HoldHashBinding, WorkerStatusEvent,
 };
 use misakas::federation::worker_api::TurnFramesResponse;
 use misakas::federation::{FederationEngine, SiteConfig};
@@ -814,6 +814,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 acked_steer_seq: 0,
                 session_id: "".into(),
                 raw_frames: vec![],
+                status_events: vec![],
             },
         )
         .await
@@ -831,6 +832,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     permission: "workspace-write".into(),
                 },
                 raw_frames: vec![],
+                status_events: vec![],
                 final_text: "[NO_REPLY]".into(),
                 summary: "[NO_REPLY]".into(),
             },
@@ -1088,6 +1090,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 acked_steer_seq: 0,
                 session_id: "s-ctx-1".into(),
                 raw_frames: vec![],
+                status_events: vec![],
             },
         )
         .await
@@ -1105,6 +1108,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     permission: "workspace-write".into(),
                 },
                 raw_frames: vec![],
+                status_events: vec![],
                 final_text: "Acknowledged context.".into(),
                 summary: "Done".into(),
             },
@@ -1229,6 +1233,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     acked_steer_seq: 0,
                     session_id: c.harness_binding.session_id.clone(),
                     raw_frames: vec![],
+                    status_events: vec![],
                 },
             )
             .await
@@ -1246,6 +1251,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                         permission: "workspace-write".into(),
                     },
                     raw_frames: vec![],
+                    status_events: vec![],
                     final_text: format!("Hop turn #{executed} reply"),
                     summary: "Hop".into(),
                 },
@@ -1518,6 +1524,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
                 acked_steer_seq: 0,
                 session_id: "".into(),
                 raw_frames: vec![],
+                status_events: vec![],
             },
         )
         .await
@@ -1531,6 +1538,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
                 acked_steer_seq: 0,
                 session_id: "sid-sse-1".into(),
                 raw_frames: vec![r#"{"delta":"hello"}"#.into()],
+                status_events: vec![],
             },
         )
         .await
@@ -1705,6 +1713,193 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
         .expect("@name@site must queue an agent run");
     assert_eq!(queued_run["agent"], agent.address);
     assert_eq!(queued_run["deliveryStage"], "queued");
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_studio_worker_status_events_stream_and_settle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |_| {}).await;
+    let http = reqwest::Client::new();
+    let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+
+    let worker_addr = Address::new("agy", "local").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Agy worker",
+            json!({ "harness": "agy", "permission": "full-access" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let agent = engine
+        .spawn_studio_agent(
+            &owner,
+            misakas::federation::studio_store::SpawnAgentReq {
+                name: Some("agy-status".into()),
+                display_name: Some("Agy Status".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: Some("full-access".into()),
+                origin_thread_id: None,
+                initial_policy: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut sse = http
+        .get(format!("{url}/fed/v1/studio/events"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let th_res: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .json(&json!({
+            "title": "Status ABI test",
+            "prompt": format!("@{} run status check", agent.address)
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = th_res["thread"]["id"].as_str().unwrap().to_owned();
+
+    let worker_client = WorkerClient::new(&url, None).unwrap();
+    let inst = Uuid::new_v4();
+    let claimed = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-agy".into(),
+            worker_instance_id: inst,
+            harness: "agy".into(),
+            supports_steer: false,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("claimed turn");
+
+    worker_client
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    worker_client
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 1,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "sid-status-1".into(),
+                raw_frames: vec![],
+                status_events: vec![WorkerStatusEvent {
+                    id: Some("agy-step-1".into()),
+                    kind: "tool".into(),
+                    status: Some("running".into()),
+                    label: "run_command".into(),
+                    detail: "cargo test".into(),
+                    time: "2026-12-17T12:00:01Z".into(),
+                    duration_ms: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut sse_buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !sse_buf.contains("run_command: cargo test") && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(400), sse.chunk()).await
+        {
+            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    assert!(
+        sse_buf.contains("event: run_updated") && sse_buf.contains("run_command: cargo test"),
+        "SSE must emit run_updated with streamPreview and events: {sse_buf}"
+    );
+
+    // Terminal checkpoint updates existing step to done and clears streamPreview.
+    worker_client
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 2,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-status-1".into(),
+                    harness: "agy".into(),
+                    worker_id: "w-agy".into(),
+                    permission: "full-access".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![WorkerStatusEvent {
+                    id: Some("agy-step-1".into()),
+                    kind: "tool".into(),
+                    status: Some("done".into()),
+                    label: "run_command".into(),
+                    detail: "cargo test".into(),
+                    time: "".into(),
+                    duration_ms: Some(512),
+                }],
+                final_text: "All tests passed.".into(),
+                summary: "Done".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let th_after: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done_run = th_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "run")
+        .expect("completed run");
+    assert_eq!(done_run["status"], "completed");
+    assert!(done_run["streamPreview"].is_null());
+    let evs = done_run["events"].as_array().unwrap();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0]["id"], "agy-step-1");
+    assert_eq!(evs[0]["status"], "done");
+    assert_eq!(evs[0]["durationMs"], 512);
 
     for h in handles {
         h.abort();

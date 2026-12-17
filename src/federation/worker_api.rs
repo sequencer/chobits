@@ -10,10 +10,13 @@ use crate::federation::crypto::{checkpoint_hash, sha256_hex};
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_uuid, to_json};
 use crate::federation::gate::{RevalidateMetadataResult, StudioWakeContext};
 use crate::federation::mail::{inline_uploads_within_threshold, store_attachments_tx};
-use crate::federation::studio_store::StudioRunUpdate;
+use crate::federation::studio_store::{
+    RunToolEventDto, StudioRunUpdate, derive_stream_preview, merge_status_events,
+};
 pub use crate::federation::types::{
     CheckpointRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, CorrespondenceItem,
     HarnessBinding, InputSnapshot, PermissionAuthorization, ThreadContextPost, TurnSteerDirective,
+    WorkerStatusEvent,
 };
 use crate::federation::types::{
     Actor, Address, AgentAccessDecision, AttachmentManifest, AttachmentUpload, ENVELOPE_VERSION,
@@ -2820,11 +2823,13 @@ impl FederationEngine {
                 acked_steer_seq,
                 session_id,
                 raw_frames,
+                status_events,
                 ..
             } = &req
             {
                 let is_dup_replay = att_last_seq >= 1 && raw_hash == att_last_hash;
-                let is_idle_or_start = raw_frames.is_empty() && session_id == &att_sid;
+                let is_idle_or_start =
+                    raw_frames.is_empty() && status_events.is_empty() && session_id == &att_sid;
                 if is_dup_replay || is_idle_or_start {
                     if matches!(att_status.as_str(), "claimed" | "expired_reconciling") {
                         sqlx::query("UPDATE fed_turn_attempts SET status = 'running' WHERE id = $1")
@@ -2905,12 +2910,15 @@ impl FederationEngine {
             acked_steer_seq,
             session_id,
             raw_frames,
+            status_events,
         } = &req
         {
             let existing_sid = non_empty_trimmed(Some(att_sid.as_str()))
                 .or_else(|| non_empty_trimmed(Some(conv.harness_binding.session_id.as_str())));
             let incoming_sid = session_id.trim();
-            if (raw_frames.is_empty() && (incoming_sid.is_empty() || incoming_sid == att_sid))
+            if (raw_frames.is_empty()
+                && status_events.is_empty()
+                && (incoming_sid.is_empty() || incoming_sid == att_sid))
                 || (existing_sid.is_some() && incoming_sid.is_empty())
                 || (existing_sid.is_some() && existing_sid != Some(incoming_sid))
             {
@@ -3009,6 +3017,14 @@ impl FederationEngine {
                 }
             }
 
+            if !status_events.is_empty()
+                && let Some(upd) = self
+                    .apply_run_status_events_tx(&mut *tx, turn_id, status_events, now, false)
+                    .await?
+            {
+                effects.push_run_update(upd);
+            }
+
             let steers = self
                 .acknowledge_and_fetch_steers_tx(&mut *tx, attempt_id, *acked_steer_seq, now)
                 .await?;
@@ -3036,6 +3052,7 @@ impl FederationEngine {
                 acked_steer_seq,
                 harness_binding,
                 raw_frames,
+                status_events,
                 final_text,
                 summary,
             }
@@ -3044,6 +3061,7 @@ impl FederationEngine {
                 acked_steer_seq,
                 harness_binding,
                 raw_frames,
+                status_events,
                 final_text,
                 summary,
             }
@@ -3052,6 +3070,7 @@ impl FederationEngine {
                 acked_steer_seq,
                 harness_binding,
                 raw_frames,
+                status_events,
                 final_text,
                 summary,
             } => {
@@ -3175,6 +3194,12 @@ impl FederationEngine {
                 .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
+
+                if !status_events.is_empty() {
+                    let _ = self
+                        .apply_run_status_events_tx(&mut *tx, turn_id, &status_events, now, true)
+                        .await?;
+                }
 
                 if effective_state == "completed" {
                     let (candidate_text, imported_blobs, staging_warnings) =
@@ -3983,6 +4008,59 @@ impl FederationEngine {
             .await?;
         }
         Ok((first_seq, seq as u64))
+    }
+
+    async fn apply_run_status_events_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        turn_id: Uuid,
+        status_events: &[WorkerStatusEvent],
+        now: DateTime<Utc>,
+        is_terminal: bool,
+    ) -> FedResult<Option<StudioRunUpdate>> {
+        if status_events.is_empty() {
+            return Ok(None);
+        }
+        let turn_id_str = turn_id.to_string();
+        let row = sqlx::query(
+            "SELECT run_id, events_json
+             FROM studio_thread_runs
+             WHERE turn_id = $1
+             LIMIT 1",
+        )
+        .bind(&turn_id_str)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let run_id: String = r.get(0);
+        let mut events: Vec<RunToolEventDto> =
+            serde_json::from_str(r.get::<&str, _>(1)).unwrap_or_default();
+        let fallback_time = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        merge_status_events(&mut events, status_events, &fallback_time);
+        let events_json = to_json(&events)?;
+        let stream_preview = if is_terminal {
+            None
+        } else {
+            derive_stream_preview(&events)
+        };
+        sqlx::query(
+            "UPDATE studio_thread_runs
+             SET events_json = $2, stream_preview = $3
+             WHERE run_id = $1",
+        )
+        .bind(&run_id)
+        .bind(&events_json)
+        .bind(&stream_preview)
+        .execute(&mut *tx)
+        .await?;
+
+        if is_terminal {
+            Ok(None)
+        } else {
+            self.load_run_update_for_turn_tx(tx, turn_id).await
+        }
     }
 
     async fn acknowledge_and_fetch_steers_tx(

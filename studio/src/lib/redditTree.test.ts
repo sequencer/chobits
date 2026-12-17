@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { INITIAL_MAIL_HOLDS, INITIAL_THREADS } from '../api/demoData';
-import { ancestorSeqsOf, buildRedditCommentTree } from './redditTree';
+import {
+  ancestorSeqsOf,
+  buildRedditCommentTree,
+  isSeqVisibleInPage,
+  maxRelativeDepthForWidth,
+  pageRootForSeq,
+  previousLevelSeqForFocus,
+} from './redditTree';
 
 describe('buildRedditCommentTree', () => {
   it('nests th-42 branch replies under #2 and attaches pending mail gate holds', () => {
@@ -41,5 +48,51 @@ describe('buildRedditCommentTree', () => {
     expect(ancestorSeqsOf(tree.parentBySeq, 5)).toEqual([4, 3, 2, 1]);
     expect(ancestorSeqsOf(tree.parentBySeq, 7)).toEqual([6, 2, 1]);
     expect(ancestorSeqsOf(tree.parentBySeq, 1)).toEqual([]);
+  });
+
+  it('computes responsive depth limits and paginates deep reply chains symmetrically', () => {
+    expect(maxRelativeDepthForWidth(375)).toBe(3);
+    expect(maxRelativeDepthForWidth(390)).toBe(3);
+    expect(maxRelativeDepthForWidth(519)).toBe(3);
+    expect(maxRelativeDepthForWidth(520)).toBe(4);
+    expect(maxRelativeDepthForWidth(779)).toBe(4);
+    expect(maxRelativeDepthForWidth(780)).toBe(6);
+    expect(maxRelativeDepthForWidth(1280)).toBe(6);
+
+    // 10-deep linear chain: 1 -> 2 -> ... -> 10
+    const parentBySeq = new Map<number, number | null>();
+    for (let seq = 1; seq <= 10; seq++) {
+      parentBySeq.set(seq, seq === 1 ? null : seq - 1);
+    }
+
+    // Page 1 (focus = null) shows #1..#4 (depths 0..3)
+    expect(isSeqVisibleInPage(parentBySeq, null, 1, 3)).toBe(true);
+    expect(isSeqVisibleInPage(parentBySeq, null, 4, 3)).toBe(true);
+    expect(isSeqVisibleInPage(parentBySeq, null, 5, 3)).toBe(false);
+
+    // Page 2 (focus = 4) shows #4..#7
+    expect(isSeqVisibleInPage(parentBySeq, 4, 3, 3)).toBe(false);
+    expect(isSeqVisibleInPage(parentBySeq, 4, 4, 3)).toBe(true);
+    expect(isSeqVisibleInPage(parentBySeq, 4, 7, 3)).toBe(true);
+    expect(isSeqVisibleInPage(parentBySeq, 4, 8, 3)).toBe(false);
+
+    // Page 3 (focus = 7) shows #7..#10
+    expect(isSeqVisibleInPage(parentBySeq, 7, 7, 3)).toBe(true);
+    expect(isSeqVisibleInPage(parentBySeq, 7, 10, 3)).toBe(true);
+
+    // pageRootForSeq maps targets to the exact focus root
+    expect(pageRootForSeq(parentBySeq, 1, 3)).toBeNull();
+    expect(pageRootForSeq(parentBySeq, 4, 3)).toBeNull();
+    expect(pageRootForSeq(parentBySeq, 5, 3)).toBe(4);
+    expect(pageRootForSeq(parentBySeq, 6, 3)).toBe(4);
+    expect(pageRootForSeq(parentBySeq, 7, 3)).toBe(7);
+    expect(pageRootForSeq(parentBySeq, 9, 3)).toBe(7);
+    expect(pageRootForSeq(parentBySeq, 10, 3)).toBe(10);
+
+    // previousLevelSeqForFocus steps back symmetrically by maxRelativeDepth
+    expect(previousLevelSeqForFocus(parentBySeq, null, 3)).toBeNull();
+    expect(previousLevelSeqForFocus(parentBySeq, 4, 3)).toBeNull();
+    expect(previousLevelSeqForFocus(parentBySeq, 7, 3)).toBe(4);
+    expect(previousLevelSeqForFocus(parentBySeq, 10, 3)).toBe(7);
   });
 });

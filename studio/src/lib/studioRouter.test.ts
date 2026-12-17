@@ -115,6 +115,25 @@ describe('studioRouter URL parsing & building', () => {
     });
     expect(hiddenPanel.rightPanelOpen).toBe(false);
 
+    const focused = parseStudioLocation({
+      pathname: '/threads/th-8',
+      search: '?focus=4',
+      hash: '',
+    });
+    expect(focused.centerView).toBe('thread');
+    expect(focused.threadRef).toBe('th-8');
+    expect(focused.focusSeq).toBe(4);
+
+    expect(
+      parseStudioLocation({ pathname: '/threads/th-8', search: '?focus=0', hash: '' }).focusSeq,
+    ).toBeUndefined();
+    expect(
+      parseStudioLocation({ pathname: '/threads/th-8', search: '?focus=-1', hash: '' }).focusSeq,
+    ).toBeUndefined();
+    expect(
+      parseStudioLocation({ pathname: '/threads/th-8', search: '?focus=abc', hash: '' }).focusSeq,
+    ).toBeUndefined();
+
     const legacyHash = parseStudioLocation({
       pathname: '/',
       search: '',
@@ -155,6 +174,20 @@ describe('studioRouter URL parsing & building', () => {
         scrollPostSeq: 6,
       }),
     ).toBe('/threads/th-42?panel=editor&file=rtl%2Fcache_ctrl.sv&tree=1#post-6');
+
+    expect(
+      buildStudioUrl({
+        centerView: 'thread',
+        threadId: 'th-8',
+        projectId: null,
+        wikiSlug: null,
+        rightPanelOpen: false,
+        rightPanelMode: 'info',
+        fileBrowserOpen: false,
+        focusPostSeq: 4,
+        scrollPostSeq: 5,
+      }),
+    ).toBe('/threads/th-8?panel=none&focus=4#post-5');
 
     expect(
       buildStudioUrl({

@@ -61,6 +61,7 @@ export interface StudioApi {
   openProjectDashboard(projectId: string): void;
   openProjectWiki(projectId: string, slug?: string): void;
   openThread(threadId: string, scrollToSeq?: number): void;
+  setThreadFocusSeq(seq: number | null, options?: { replace?: boolean }): void;
   openSpawnAgentModal(originThreadId?: string | null): void;
   closeSpawnAgentModal(): void;
   spawnAgent(input: SpawnAgentInput): Promise<{ identity?: Identity; error?: string }>;
@@ -253,6 +254,7 @@ export interface StudioContextValue extends StudioApi {
   activeProjectId: string | null;
   activeThreadId: string;
   scrollTargetSeq: { seq: number; nonce: number } | null;
+  threadFocusSeq: number | null;
   sidebarSearch: string;
   sidebarFilter: SidebarThreadFilter;
   timelineFilter: TimelineFilter;

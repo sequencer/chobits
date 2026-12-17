@@ -875,4 +875,59 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
       `Please review @agy-delta-302@local~${agyUuid} and \`@bob@local\`, mail user@example.com.`,
     );
   });
+
+  it('preserves live SSE status events and streamPreview when stale thread snapshot arrives', () => {
+    const baseThread = requireItem(INITIAL_THREADS[0], 'th-42');
+    const liveRun = {
+      type: 'run' as const,
+      id: 'run-live-ev',
+      runId: 'r-live-ev',
+      turnId: 'turn-live-ev',
+      attemptId: 'att-live-ev',
+      agent: 'agy-relay@local~1111',
+      triggeredBySeq: 99,
+      status: 'running' as const,
+      deliveryStage: 'running' as const,
+      startedAt: '2026-12-17T10:00:00.000Z',
+      duration: '5s',
+      summary: 'Running',
+      streamPreview: 'run_command: cargo test',
+      events: [
+        {
+          id: 'agy-step-2',
+          time: '2026-12-17T10:00:02.000Z',
+          kind: 'tool' as const,
+          status: 'running' as const,
+          label: 'run_command',
+          detail: 'cargo test',
+        },
+      ],
+    };
+    const staleServerRun = {
+      type: 'run' as const,
+      id: 'run-live-ev',
+      runId: 'r-live-ev',
+      turnId: 'turn-live-ev',
+      agent: 'agy-relay@local~1111',
+      triggeredBySeq: 99,
+      status: 'running' as const,
+      deliveryStage: 'running' as const,
+      startedAt: '2026-12-17T10:00:00.000Z',
+      duration: '0s',
+      summary: 'Running',
+      events: [],
+    };
+
+    const merged = mergeThreadPreservingLiveRuns(
+      { ...baseThread, items: [liveRun] },
+      { ...baseThread, items: [staleServerRun] },
+    );
+    const mergedRun = merged.items[0];
+    expect(mergedRun?.type).toBe('run');
+    if (mergedRun?.type === 'run') {
+      expect(mergedRun.events).toHaveLength(1);
+      expect(mergedRun.events[0]?.label).toBe('run_command');
+      expect(mergedRun.streamPreview).toBe('run_command: cargo test');
+    }
+  });
 });

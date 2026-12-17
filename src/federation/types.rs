@@ -962,6 +962,24 @@ pub struct ClaimedTurn {
     pub lease_expires_at: DateTime<Utc>,
 }
 
+/// Common v1 Working-Status Event ABI emitted by workers and rendered by Studio UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerStatusEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub time: String,
+    #[serde(default, alias = "duration_ms", skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
 /// Tagged-union worker checkpoint request (`POST /fed/v1/worker/attempts/{attempt_id}/checkpoint`, §5.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -972,12 +990,16 @@ pub enum CheckpointRequest {
         acked_steer_seq: u64,
         session_id: String,
         raw_frames: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_events: Vec<WorkerStatusEvent>,
     },
     Completed {
         checkpoint_seq: u64,
         acked_steer_seq: u64,
         harness_binding: HarnessBinding,
         raw_frames: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_events: Vec<WorkerStatusEvent>,
         final_text: String,
         summary: String,
     },
@@ -986,6 +1008,8 @@ pub enum CheckpointRequest {
         acked_steer_seq: u64,
         harness_binding: HarnessBinding,
         raw_frames: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_events: Vec<WorkerStatusEvent>,
         final_text: String,
         summary: String,
     },
@@ -994,6 +1018,8 @@ pub enum CheckpointRequest {
         acked_steer_seq: u64,
         harness_binding: HarnessBinding,
         raw_frames: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_events: Vec<WorkerStatusEvent>,
         final_text: String,
         summary: String,
     },
@@ -1585,6 +1611,7 @@ mod tests {
             acked_steer_seq: 0,
             session_id: "".into(),
             raw_frames: vec![],
+            status_events: vec![],
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["state"], "running");
@@ -1601,6 +1628,7 @@ mod tests {
                 permission: "full-access".into(),
             },
             raw_frames: vec!["{}".into()],
+            status_events: vec![],
             final_text: "done".into(),
             summary: "done".into(),
         };

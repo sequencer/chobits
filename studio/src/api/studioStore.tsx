@@ -20,6 +20,7 @@ import type {
   ResourceShare,
   ResourceSharePolicy,
   RightPanelMode,
+  RunToolEvent,
   SettingsSection,
   SidebarThreadFilter,
   SiteInfo,
@@ -254,6 +255,19 @@ export function mergeThreadPreservingLiveRuns(
       item.lastFrameSeq ?? 0,
       sameAttempt ? (prevRun.lastFrameSeq ?? 0) : 0,
     );
+    const preserveLiveEvents =
+      item.status === 'running' &&
+      prevRun.status === 'running' &&
+      sameAttempt &&
+      item.events.length === 0 &&
+      prevRun.events.length > 0;
+    const mergedEvents = preserveLiveEvents ? prevRun.events : item.events;
+    const mergedStreamPreview =
+      item.streamPreview !== undefined
+        ? item.streamPreview
+        : preserveLiveEvents
+          ? prevRun.streamPreview
+          : undefined;
 
     let mergedStage = item.deliveryStage;
     let preservedStaleMetadata = false;
@@ -287,6 +301,8 @@ export function mergeThreadPreservingLiveRuns(
     if (
       mergedRawFrames === item.rawFrames &&
       mergedLastFrameSeq === (item.lastFrameSeq ?? 0) &&
+      mergedEvents === item.events &&
+      mergedStreamPreview === item.streamPreview &&
       mergedStage === item.deliveryStage &&
       !preservedStaleMetadata
     ) {
@@ -321,6 +337,8 @@ export function mergeThreadPreservingLiveRuns(
         preservedStaleMetadata && prevRun.leaseExpiresAt
           ? prevRun.leaseExpiresAt
           : item.leaseExpiresAt,
+      streamPreview: mergedStreamPreview,
+      events: mergedEvents,
       rawFrames: mergedRawFrames,
       lastFrameSeq:
         mergedLastFrameSeq > 0 ? mergedLastFrameSeq : item.lastFrameSeq,
@@ -872,6 +890,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         ? { seq: initialRoute.postSeq, nonce: 1 }
         : null,
   );
+  const [threadFocusSeq, setThreadFocusSeqState] = useState<number | null>(
+    () => initialRoute.focusSeq ?? null,
+  );
 
   const [sidebarSearch, setSidebarSearchState] = useState<string>('');
   const [sidebarFilter, setSidebarFilterState] = useState<SidebarThreadFilter>('all');
@@ -1027,6 +1048,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const lastWrittenPathRef = useRef(
     typeof window !== 'undefined' ? window.location.pathname : '/',
   );
+  const lastWrittenFocusRef = useRef<number | null>(initialRoute.focusSeq ?? null);
+  const replaceNextFocusRef = useRef<boolean>(false);
 
   const applyBootstrap = useCallback((data: StudioBootstrapResponse) => {
     if (data.deploymentMode) {
@@ -1401,7 +1424,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               leaseExpiresAt?: string;
               cancelRequestedAt?: string;
               summary?: string;
-              streamPreview?: string;
+              streamPreview?: string | null;
+              events?: RunToolEvent[];
               producedPostSeq?: number;
               hopBudgetPaused?: boolean;
             };
@@ -1448,9 +1472,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                         ru.cancelRequestedAt ?? item.cancelRequestedAt,
                       summary: ru.summary !== undefined ? ru.summary : item.summary,
                       streamPreview:
-                        ru.streamPreview !== undefined
-                          ? ru.streamPreview
-                          : item.streamPreview,
+                        ru.streamPreview === null ||
+                        (ru.status && ru.status !== 'running' && ru.streamPreview === undefined)
+                          ? undefined
+                          : ru.streamPreview !== undefined
+                            ? ru.streamPreview
+                            : item.streamPreview,
+                      events: Array.isArray(ru.events) ? ru.events : item.events,
                       producedPostSeq:
                         ru.producedPostSeq !== undefined
                           ? ru.producedPostSeq
@@ -1569,6 +1597,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       initialRouteRef.current = route;
       skipNextHistoryWriteRef.current = true;
       lastWrittenPathRef.current = window.location.pathname;
+      const nextRouteFocus = route.centerView === 'thread' ? (route.focusSeq ?? null) : null;
+      lastWrittenFocusRef.current = nextRouteFocus;
+      replaceNextFocusRef.current = false;
 
       if (route.centerView === 'thread') {
         const matched = resolveThreadFromRef(threadsRef.current, route.threadRef);
@@ -1580,6 +1611,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           setActiveThreadId(matched?.id ?? route.threadRef);
           setActiveProjectId(null);
           setCenterView('thread');
+          setThreadFocusSeqState(nextRouteFocus);
           setRightPanelOpen(route.rightPanelOpen ?? defaultRightPanelOpen());
           setRightPanelMode(route.rightPanelMode ?? 'info');
           setFileBrowserOpenState(route.fileBrowserOpen ?? false);
@@ -1589,6 +1621,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           setActiveThreadId(matched.id);
           setActiveProjectId(null);
           setCenterView('thread');
+          setThreadFocusSeqState(nextRouteFocus);
           setRightPanelOpen(route.rightPanelOpen ?? defaultRightPanelOpen());
           setRightPanelMode(route.rightPanelMode ?? 'info');
           setFileBrowserOpenState(route.fileBrowserOpen ?? false);
@@ -1617,9 +1650,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         } else {
           setCenterView('dashboard');
           setActiveProjectId(null);
+          setThreadFocusSeqState(null);
         }
         return;
       }
+
+      setThreadFocusSeqState(null);
 
       if (route.centerView === 'project' || route.centerView === 'project-wiki') {
         if (!bootstrapSettledRef.current && route.projectId) {
@@ -1679,9 +1715,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       fileBrowserOpen,
       activeEditorFile: activeThreadId ? (activeFileByThread[activeThreadId] ?? null) : null,
       scrollPostSeq: centerView === 'thread' ? scrollTargetSeq?.seq : undefined,
+      focusPostSeq:
+        centerView === 'thread' && threadFocusSeq !== null ? threadFocusSeq : undefined,
     });
 
     const nextPathname = nextUrl.split(/[?#]/)[0] || '/';
+    const nextFocus = centerView === 'thread' ? threadFocusSeq : null;
+    const focusChanged = nextFocus !== lastWrittenFocusRef.current;
     if (
       centerView === 'project-wiki' &&
       window.location.pathname === nextPathname &&
@@ -1698,21 +1738,26 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       hasSyncedInitialUrlRef.current = true;
       skipNextHistoryWriteRef.current = false;
       optimisticSwapRef.current = false;
+      replaceNextFocusRef.current = false;
       lastWrittenPathRef.current = nextPathname;
+      lastWrittenFocusRef.current = nextFocus;
       return;
     }
 
     if (skipNextHistoryWriteRef.current) {
       skipNextHistoryWriteRef.current = false;
       hasSyncedInitialUrlRef.current = true;
+      replaceNextFocusRef.current = false;
       lastWrittenPathRef.current = nextPathname;
+      lastWrittenFocusRef.current = nextFocus;
       return;
     }
 
     const shouldReplace =
       (!hasSyncedInitialUrlRef.current && !userNavigatedRef.current) ||
       optimisticSwapRef.current ||
-      nextPathname === lastWrittenPathRef.current;
+      (nextPathname === lastWrittenPathRef.current &&
+        (!focusChanged || replaceNextFocusRef.current));
 
     try {
       if (shouldReplace) {
@@ -1726,7 +1771,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
     hasSyncedInitialUrlRef.current = true;
     optimisticSwapRef.current = false;
+    replaceNextFocusRef.current = false;
     lastWrittenPathRef.current = nextPathname;
+    lastWrittenFocusRef.current = nextFocus;
   }, [
     bootstrapSettled,
     centerView,
@@ -1740,6 +1787,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     fileBrowserOpen,
     activeFileByThread,
     scrollTargetSeq,
+    threadFocusSeq,
   ]);
 
   useEffect(() => {
@@ -2680,6 +2728,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setCenterView('thread');
       setActiveProjectId(null);
 
+      if (threadId !== activeThreadId || scrollToSeq === undefined) {
+        setThreadFocusSeqState(null);
+      }
+
       if (scrollToSeq !== undefined) {
         scrollNonceRef.current += 1;
         setScrollTargetSeq({ seq: scrollToSeq, nonce: scrollNonceRef.current });
@@ -2702,6 +2754,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
     },
     [
+      activeThreadId,
       getProject,
       isSiteAdmin,
       loadThreadWorkspace,
@@ -2710,6 +2763,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       threads,
       viewer,
     ],
+  );
+
+  const setThreadFocusSeq = useCallback(
+    (seq: number | null, options?: { replace?: boolean }) => {
+      userNavigatedRef.current = true;
+      replaceNextFocusRef.current = Boolean(options?.replace);
+      setThreadFocusSeqState(seq);
+    },
+    [],
   );
 
   const setSidebarSearch = useCallback((query: string) => {
@@ -5658,6 +5720,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       activeProjectId,
       activeThreadId,
       scrollTargetSeq,
+      threadFocusSeq,
       sidebarSearch,
       sidebarFilter,
       timelineFilter,
@@ -5715,6 +5778,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       openProjectDashboard,
       openProjectWiki,
       openThread,
+      setThreadFocusSeq,
       setSidebarSearch,
       setSidebarFilter,
       setTimelineFilter,
@@ -5857,6 +5921,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       activeProjectId,
       activeThreadId,
       scrollTargetSeq,
+      threadFocusSeq,
       sidebarSearch,
       sidebarFilter,
       timelineFilter,
@@ -5914,6 +5979,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       openProjectDashboard,
       openProjectWiki,
       openThread,
+      setThreadFocusSeq,
       setSidebarSearch,
       setSidebarFilter,
       setTimelineFilter,

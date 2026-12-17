@@ -5,7 +5,7 @@ use crate::federation::types::{
     Address, AttachmentManifest, AttachmentUpload, CheckpointRequest, DeliveryReceipt,
     ENVELOPE_VERSION, Envelope, MessageKind, Payload, PeerControlPayload, PeerPairAckPayload,
     PeerPairRequestPayload, SignedEnvelope, SignedPeerControl, SignedPeerPair, SignedPeerPairAck,
-    derive_site_uuid, derive_uuid_v8,
+    WorkerStatusEvent, derive_site_uuid, derive_uuid_v8,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -1101,6 +1101,29 @@ fn update_lp_frames(hasher: &mut Sha256, frames: &[String]) {
     }
 }
 
+fn update_lp_status_events(hasher: &mut Sha256, status_events: &[WorkerStatusEvent]) {
+    if status_events.is_empty() {
+        return;
+    }
+    update_lp_str(hasher, "status_events_v1");
+    hasher.update(&(status_events.len() as u64).to_be_bytes());
+    for ev in status_events {
+        update_lp_str(hasher, ev.id.as_deref().unwrap_or(""));
+        update_lp_str(hasher, &ev.kind);
+        update_lp_str(hasher, ev.status.as_deref().unwrap_or(""));
+        update_lp_str(hasher, &ev.label);
+        update_lp_str(hasher, &ev.detail);
+        update_lp_str(hasher, &ev.time);
+        match ev.duration_ms {
+            Some(ms) => {
+                hasher.update(&[1]);
+                hasher.update(&ms.to_be_bytes());
+            }
+            None => hasher.update(&[0]),
+        }
+    }
+}
+
 /// Canonical length-prefixed checkpoint digest (`checkpoint_hash(req)`) for idempotent replay (§5.2).
 pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
     let mut hasher = Sha256::new();
@@ -1109,17 +1132,20 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             checkpoint_seq,
             session_id,
             raw_frames,
+            status_events,
             ..
         } => {
             update_lp_str(&mut hasher, "running");
             hasher.update(&checkpoint_seq.to_be_bytes());
             update_lp_str(&mut hasher, session_id);
             update_lp_frames(&mut hasher, raw_frames);
+            update_lp_status_events(&mut hasher, status_events);
         }
         CheckpointRequest::Completed {
             checkpoint_seq,
             harness_binding,
             raw_frames,
+            status_events,
             final_text,
             summary,
             ..
@@ -1128,6 +1154,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             checkpoint_seq,
             harness_binding,
             raw_frames,
+            status_events,
             final_text,
             summary,
             ..
@@ -1136,6 +1163,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             checkpoint_seq,
             harness_binding,
             raw_frames,
+            status_events,
             final_text,
             summary,
             ..
@@ -1149,6 +1177,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             update_lp_frames(&mut hasher, raw_frames);
             update_lp_str(&mut hasher, final_text);
             update_lp_str(&mut hasher, summary);
+            update_lp_status_events(&mut hasher, status_events);
         }
         CheckpointRequest::SessionLost {
             checkpoint_seq,
@@ -1349,6 +1378,7 @@ mod tests {
             acked_steer_seq: 0,
             session_id: "s1".into(),
             raw_frames: vec!["line1".into()],
+            status_events: vec![],
         };
         let r2 = CheckpointRequest::Running {
             checkpoint_seq: 1,
@@ -1356,6 +1386,7 @@ mod tests {
             acked_steer_seq: 5,
             session_id: "s1".into(),
             raw_frames: vec!["line1".into()],
+            status_events: vec![],
         };
         assert_eq!(checkpoint_hash(&r1), checkpoint_hash(&r2));
 
@@ -1369,6 +1400,7 @@ mod tests {
                 permission: "full-access".into(),
             },
             raw_frames: vec![],
+            status_events: vec![],
             final_text: "hi".into(),
             summary: "ok".into(),
         };

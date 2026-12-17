@@ -230,3 +230,64 @@ export function ancestorSeqsOf(
   }
   return ancestors;
 }
+
+/**
+ * Returns the maximum relative nesting depth rendered inline before paginating to a child page.
+ */
+export function maxRelativeDepthForWidth(containerWidth: number): number {
+  if (containerWidth < 520) return 3;
+  if (containerWidth < 780) return 4;
+  return 6;
+}
+
+/**
+ * Returns true if `seq` is rendered inline on the page rooted at `focusSeq` (or full view when null).
+ */
+export function isSeqVisibleInPage(
+  parentBySeq: Map<number, number | null>,
+  focusSeq: number | null,
+  seq: number,
+  maxRelativeDepth: number,
+): boolean {
+  const limit = Math.max(1, maxRelativeDepth);
+  if (focusSeq === null) {
+    return ancestorSeqsOf(parentBySeq, seq).length <= limit;
+  }
+  if (focusSeq === seq) {
+    return true;
+  }
+  const idx = ancestorSeqsOf(parentBySeq, seq).indexOf(focusSeq);
+  return idx !== -1 && idx + 1 <= limit;
+}
+
+/**
+ * Returns the focus root seq needed to display `seq` within `maxRelativeDepth`, or null for top-level.
+ */
+export function pageRootForSeq(
+  parentBySeq: Map<number, number | null>,
+  seq: number,
+  maxRelativeDepth: number,
+): number | null {
+  const step = Math.max(1, maxRelativeDepth);
+  const ancestors = ancestorSeqsOf(parentBySeq, seq);
+  if (ancestors.length <= step) return null;
+  const chain = [...ancestors].reverse();
+  chain.push(seq);
+  const pageIndex = Math.floor(ancestors.length / step) * step;
+  return chain[pageIndex] ?? null;
+}
+
+/**
+ * Returns the previous page focus seq when stepping up by `maxRelativeDepth` levels, or null for top-level.
+ */
+export function previousLevelSeqForFocus(
+  parentBySeq: Map<number, number | null>,
+  focusSeq: number | null,
+  maxRelativeDepth: number,
+): number | null {
+  if (focusSeq === null) return null;
+  const step = Math.max(1, maxRelativeDepth);
+  const ancestors = ancestorSeqsOf(parentBySeq, focusSeq);
+  if (ancestors.length <= step) return null;
+  return ancestors[step - 1] ?? null;
+}

@@ -5041,6 +5041,16 @@ button.gl-proj-pin-btn.is-pinned {
 
 /* Nested Thread Tree & Collapse Connectors */
 .rd-tree {
+  --rd-rail-w: 32px;
+  --rd-rail-gap: 8px;
+  --rd-indent: 40px;
+  --rd-line-w: 2px;
+  --rd-child-pad-top: 10px;
+  --rd-elbow-y: 24px;
+  --rd-elbow-reach: 4px;
+  --rd-elbow-radius: 10px;
+  --rd-line-left: calc(var(--rd-rail-w) / 2 - var(--rd-indent) - var(--rd-line-w) / 2);
+  --rd-elbow-flush-w: calc(var(--rd-indent) - var(--rd-rail-w) / 2 + var(--rd-line-w) / 2);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -5053,8 +5063,8 @@ button.gl-proj-pin-btn.is-pinned {
 }
 .rd-self-row {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr);
-  gap: 8px;
+  grid-template-columns: var(--rd-rail-w) minmax(0, 1fr);
+  gap: var(--rd-rail-gap);
   align-items: stretch;
 }
 .rd-rail-col {
@@ -5091,7 +5101,7 @@ button.rd-collapse-btn.is-collapsed {
   color: var(--blue);
 }
 button.rd-thread-line {
-  width: 18px;
+  width: var(--rd-rail-w);
   flex: 1;
   min-height: 12px;
   margin-top: 4px;
@@ -5105,8 +5115,8 @@ button.rd-thread-line {
 }
 button.rd-thread-line::after {
   content: '';
-  width: 2px;
-  border-radius: 1px;
+  width: var(--rd-line-w);
+  border-radius: 1px 1px 0 0;
   background: var(--spine);
   transition: background-color 0.12s ease;
 }
@@ -5117,18 +5127,18 @@ button.rd-thread-line::after {
   gap: 8px;
 }
 .rd-children {
-  margin-left: 40px;
+  margin-left: var(--rd-indent);
   display: flex;
   flex-direction: column;
   gap: 0;
 }
 .rd-child-wrap {
   position: relative;
-  padding-top: 10px;
+  padding-top: var(--rd-child-pad-top);
 }
 button.rd-sibling-trunk {
   position: absolute;
-  left: -30px;
+  left: calc(var(--rd-line-left) - 5px);
   top: 0;
   bottom: 0;
   width: 12px;
@@ -5145,26 +5155,33 @@ button.rd-sibling-trunk::after {
   left: 5px;
   top: 0;
   bottom: 0;
-  width: 2px;
+  width: var(--rd-line-w);
   background: var(--spine);
   transition: background-color 0.12s ease;
 }
 button.rd-elbow {
   position: absolute;
-  left: -25px;
+  left: var(--rd-line-left);
   top: 0;
-  width: 27px;
-  height: 24px;
+  width: calc(var(--rd-elbow-flush-w) + var(--rd-elbow-reach));
+  height: var(--rd-elbow-y);
   min-width: 0;
   min-height: 0;
   padding: 0;
   border: 0;
-  border-left: 2px solid var(--spine);
-  border-bottom: 2px solid var(--spine);
-  border-radius: 0 0 0 8px;
+  border-left: var(--rd-line-w) solid var(--spine);
+  border-bottom: var(--rd-line-w) solid var(--spine);
+  border-radius: 0 0 0 var(--rd-elbow-radius);
   background: transparent;
   cursor: pointer;
   transition: border-color 0.12s ease;
+}
+button.rd-elbow.is-collapsed,
+button.rd-elbow.is-flush {
+  width: var(--rd-elbow-flush-w);
+}
+button.rd-elbow.is-continue {
+  height: calc(var(--rd-child-pad-top) + 15px);
 }
 .rd-comment.is-line-hovered > .rd-self-row > .rd-rail-col > button.rd-thread-line::after,
 button.rd-thread-line:hover::after,
@@ -5180,7 +5197,7 @@ button.rd-thread-line:hover::after,
   background: transparent;
 }
 .rd-sub-items {
-  margin-left: 40px;
+  margin-left: var(--rd-indent);
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -5191,26 +5208,132 @@ button.rd-thread-line:hover::after,
 }
 .rd-sub-trunk {
   position: absolute;
-  left: -25px;
+  left: var(--rd-line-left);
   top: 0;
   bottom: 0;
-  width: 2px;
+  width: var(--rd-line-w);
   background: var(--spine);
   pointer-events: none;
   transition: background-color 0.12s ease;
 }
 .rd-sub-elbow {
   position: absolute;
-  left: -25px;
+  left: var(--rd-line-left);
   top: 0;
-  width: 25px;
-  height: calc(50% + 3px);
-  border-left: 2px solid var(--spine);
-  border-bottom: 2px solid var(--spine);
-  border-radius: 0 0 0 8px;
+  width: var(--rd-elbow-flush-w);
+  height: 22px;
+  border-left: var(--rd-line-w) solid var(--spine);
+  border-bottom: var(--rd-line-w) solid var(--spine);
+  border-radius: 0 0 0 var(--rd-elbow-radius);
   background: transparent;
   pointer-events: none;
   transition: border-color 0.12s ease;
+}
+button.rd-continue-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  max-width: 100%;
+  padding: 4px 12px 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--blue-border);
+  background: var(--blue-bg);
+  color: var(--blue);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+button.rd-continue-btn:hover {
+  border-color: var(--blue);
+  background: var(--bg-subtle);
+}
+.rd-continue-icon {
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  border-radius: 999px;
+  border: 1px solid var(--blue-border);
+  background: var(--bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.rd-continue-arrow {
+  flex-shrink: 0;
+}
+.rd-thread-nav-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--blue-border);
+  border-left: 3px solid var(--blue);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+.rd-thread-nav-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.rd-thread-nav-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.rd-thread-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.rd-thread-breadcrumb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rd-thread-breadcrumb-sep {
+  color: var(--text-muted);
+}
+button.rd-thread-breadcrumb-btn {
+  padding: 1px 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--blue);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+button.rd-thread-breadcrumb-btn:hover {
+  background: var(--blue-bg);
+  text-decoration: underline;
+}
+.rd-thread-breadcrumb-current {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.rd-thread-nav-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+button.rd-thread-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 .rd-collapsed-bar {
   display: flex;
@@ -5246,12 +5369,27 @@ button.rd-thread-line:hover::after,
 .rd-activity-event,
 .rd-activity-run {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
-  padding: 4px 8px;
+  padding: 5px 8px;
   border-radius: 6px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
+}
+.rd-activity-run .gl-spine-dot {
+  margin-top: 2px;
+}
+.rd-run-widget-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rd-run-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .rd-activity-event .gl-sys-content,
 .rd-activity-run .gl-run-widget {
@@ -7541,6 +7679,105 @@ button.rd-silent-delivery-row:hover {
   white-space: nowrap;
   min-width: 0;
 }
+.rd-live-run-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+.rd-live-tool-count {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.rd-live-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.rd-live-steps-panel {
+  width: 100%;
+  max-width: 620px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rd-live-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.rd-live-step-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.35;
+  min-width: 0;
+}
+.rd-live-step-row:hover {
+  background: var(--bg-subtle);
+}
+.rd-live-step-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+.rd-live-step-status.is-done {
+  color: var(--ok);
+}
+.rd-live-step-status.is-error {
+  color: var(--err);
+}
+.rd-live-step-label {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  flex-shrink: 0;
+}
+.rd-live-step-detail {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.rd-live-step-dur {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.rd-live-steps-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
 .gl-silent-dots {
   display: inline-flex;
   align-items: center;
@@ -8020,12 +8257,40 @@ button.gl-mobile-right-btn,
   .gl-editor-tabs {
     height: 30px;
   }
-  .rd-children {
-    margin-left: 14px;
+  .rd-tree {
+    --rd-rail-w: 24px;
+    --rd-rail-gap: 6px;
+    --rd-indent: 24px;
+    --rd-child-pad-top: 8px;
+    --rd-elbow-y: 20px;
+    --rd-elbow-reach: 2px;
+    --rd-elbow-radius: 8px;
   }
-  button.rd-sibling-trunk {
-    left: -12px;
-    width: 10px;
+  .rd-rail-col img.gl-avatar.md {
+    width: 24px;
+    min-width: 24px;
+    height: 24px;
+    min-height: 24px;
+  }
+  .rd-rail-col img.gl-avatar.sm {
+    width: 20px;
+    min-width: 20px;
+    height: 20px;
+    min-height: 20px;
+  }
+  .rd-rail-col button.rd-collapse-btn {
+    width: 16px;
+    height: 16px;
+    min-width: 16px;
+    min-height: 16px;
+    margin-top: 4px;
+  }
+  .rd-thread-nav-banner {
+    padding: 8px 10px;
+  }
+  .rd-thread-nav-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 
   /* Contain wide markdown tables, code blocks, and media within note body */

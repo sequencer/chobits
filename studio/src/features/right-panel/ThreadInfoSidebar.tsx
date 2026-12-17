@@ -10,6 +10,7 @@ import {
   formatVisibleAddress,
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
+import { summarizeRunActivity } from '../../lib/runStatus';
 import {
   normalizeTriggerPolicy,
   type AgentTriggerPolicy,
@@ -352,7 +353,10 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                   const busySummary =
                     liveStatus === 'busy'
                       ? prettifyPlainTextMentions(
-                          activeRun?.streamPreview ?? activeRun?.summary ?? t('agentBusyFallback'),
+                          (activeRun ? summarizeRunActivity(activeRun).activeSummary : null) ??
+                            activeRun?.streamPreview ??
+                            activeRun?.summary ??
+                            t('agentBusyFallback'),
                           { mode: 'name-only' },
                         )
                       : null;

@@ -19,6 +19,7 @@ from misaka_worker import (
     WorkerConfig,
     WorkerPreflightError,
     load_worker_config,
+    make_status_event,
     normalize_permission,
     run_forever,
     run_launch_preflight,
@@ -143,6 +144,123 @@ def _extract_assistant_text_from_message(obj: dict[str, Any]) -> str:
         if isinstance(val, str) and val:
             return val
     return ""
+
+
+def _summarize_agy_tool_params(tool_name: str, params: Any) -> str:
+    """Extract a concise 1-line preview from agy tool parameters."""
+    if not isinstance(params, dict) or not params:
+        return ""
+    lower_tool = tool_name.strip().lower()
+    if any(k in lower_tool for k in ("command", "shell", "exec", "bash")):
+        for key in ("toolSummary", "CommandLine", "command", "cmd"):
+            val = params.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if any(k in lower_tool for k in ("file", "read", "write", "edit", "replace", "view", "sed")):
+        for key in ("Path", "TargetFile", "AbsolutePath", "path", "file_path"):
+            val = params.get(key)
+            if isinstance(val, str) and val.strip():
+                p = val.strip().rstrip("/")
+                parts = [seg for seg in p.split("/") if seg]
+                return "/".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else p)
+    if any(k in lower_tool for k in ("search", "grep", "find", "web")):
+        for key in ("Query", "query", "Pattern", "pattern", "SearchPath", "url"):
+            val = params.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if any(k in lower_tool for k in ("subagent", "agent", "message")):
+        for key in ("Role", "TypeName", "Recipient", "Description"):
+            val = params.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for key in ("toolSummary", "Description", "Path", "Query", "CommandLine", "url"):
+        val = params.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for val in params.values():
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _translate_agy_step_update(su: dict[str, Any]) -> dict[str, Any] | None:
+    """Translate an `agy` `step_update` payload into the common v1 working-status ABI."""
+    if not isinstance(su, dict):
+        return None
+    step_type = str(su.get("step_type") or "").strip().lower()
+    if step_type in ("user_input", "system_message", ""):
+        return None
+
+    step_idx = su.get("step_index")
+    ev_id = f"agy-step-{step_idx}" if isinstance(step_idx, int) else None
+
+    state_raw = str(su.get("state") or "").strip().upper()
+    if state_raw in ("DONE", "COMPLETED", "SUCCEEDED"):
+        status = "done"
+    elif state_raw in ("ERROR", "FAILED", "CANCELED", "CANCELLED"):
+        status = "error"
+    else:
+        status = "running"
+
+    dur_raw = su.get("duration_seconds")
+    duration_ms = (
+        max(0, int(round(float(dur_raw) * 1000)))
+        if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool)
+        else None
+    )
+
+    if step_type == "tool":
+        tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+        tool_name = (
+            (su.get("tool_name") if isinstance(su.get("tool_name"), str) else "")
+            or (tool_info.get("name") if isinstance(tool_info.get("name"), str) else "")
+            or "tool"
+        ).strip()
+        detail = _summarize_agy_tool_params(tool_name, tool_info.get("parameters"))
+        return make_status_event(
+            ev_id,
+            "tool",
+            status,
+            tool_name,
+            detail,
+            duration_ms=duration_ms,
+        )
+
+    if step_type in ("thought", "thinking", "reasoning"):
+        text = ""
+        for key in ("thought", "response", "text", "text_delta", "delta"):
+            val = su.get(key)
+            if isinstance(val, str) and val.strip():
+                text = val.strip()
+                break
+        return make_status_event(
+            ev_id,
+            "thought",
+            status,
+            "thinking",
+            text,
+            duration_ms=duration_ms,
+        )
+
+    if step_type in ("agent_response", "assistant_message", "response"):
+        if not state_raw and isinstance(su.get("text_delta"), str) and ev_id is None:
+            return None
+        text = ""
+        for key in ("response", "text", "text_delta", "delta"):
+            val = su.get(key)
+            if isinstance(val, str) and val.strip():
+                text = val.strip()
+                break
+        return make_status_event(
+            ev_id,
+            "response",
+            status,
+            "responding",
+            text,
+            duration_ms=duration_ms,
+        )
+
+    return None
 
 
 def _deliver_stdin_best_effort(proc: subprocess.Popen[bytes], prompt: str) -> None:
@@ -307,6 +425,7 @@ class AgyWorkerAdapter:
         parse_lock = threading.Lock()
         resume_confirmed = not is_resume
         held_frames: list[str] = []
+        held_status_events: list[dict[str, Any]] = []
         observed_sid = bound_sid
         streamed_deltas: list[str] = []
         last_step_response = ""
@@ -322,19 +441,29 @@ class AgyWorkerAdapter:
         auth_required_msg = ""
         stderr_lines: list[str] = []
 
-        def _confirm_resume_locked() -> list[str]:
+        def _confirm_resume_locked() -> tuple[list[str], list[dict[str, Any]]]:
             nonlocal resume_confirmed
             if resume_confirmed:
-                return []
+                return ([], [])
             resume_confirmed = True
             flushed = list(held_frames)
             held_frames.clear()
-            return flushed
+            flushed_status = list(held_status_events)
+            held_status_events.clear()
+            return (flushed, flushed_status)
 
         def _emit_or_hold_locked(line: str) -> list[str]:
             if resume_confirmed:
                 return [line]
             held_frames.append(line)
+            return []
+
+        def _emit_status_or_hold_locked(ev: dict[str, Any] | None) -> list[dict[str, Any]]:
+            if ev is None:
+                return []
+            if resume_confirmed:
+                return [ev]
+            held_status_events.append(ev)
             return []
 
         def _terminate_current_proc() -> None:
@@ -350,6 +479,7 @@ class AgyWorkerAdapter:
             nonlocal saw_structured_event, saw_auth_required, auth_required_msg
 
             to_emit: list[str] = []
+            status_to_emit: list[dict[str, Any]] = []
             sid_to_bind: str | None = None
             should_kill_auth = False
 
@@ -382,7 +512,9 @@ class AgyWorkerAdapter:
 
                     if ev_name == "init":
                         saw_structured_event = True
-                        to_emit.extend(_confirm_resume_locked())
+                        flushed_f, flushed_s = _confirm_resume_locked()
+                        to_emit.extend(flushed_f)
+                        status_to_emit.extend(flushed_s)
                         if ev_sid:
                             observed_sid = ev_sid
                             sid_to_bind = ev_sid
@@ -390,7 +522,9 @@ class AgyWorkerAdapter:
 
                     elif ev_name == "step_update":
                         saw_structured_event = True
-                        to_emit.extend(_confirm_resume_locked())
+                        flushed_f, flushed_s = _confirm_resume_locked()
+                        to_emit.extend(flushed_f)
+                        status_to_emit.extend(flushed_s)
                         if ev_sid:
                             observed_sid = ev_sid
                             sid_to_bind = ev_sid
@@ -413,6 +547,9 @@ class AgyWorkerAdapter:
                         if isinstance(resp_part, str) and resp_part:
                             last_step_response = resp_part
                         to_emit.extend(_emit_or_hold_locked(line))
+                        status_to_emit.extend(
+                            _emit_status_or_hold_locked(_translate_agy_step_update(su))
+                        )
 
                     elif ev_name == "result":
                         saw_structured_event = True
@@ -450,7 +587,9 @@ class AgyWorkerAdapter:
                             to_emit.extend(_emit_or_hold_locked(line))
                         else:
                             if not is_err:
-                                to_emit.extend(_confirm_resume_locked())
+                                flushed_f, flushed_s = _confirm_resume_locked()
+                                to_emit.extend(flushed_f)
+                                status_to_emit.extend(flushed_s)
                             if ev_sid and resume_confirmed:
                                 observed_sid = ev_sid
                                 sid_to_bind = ev_sid
@@ -473,12 +612,16 @@ class AgyWorkerAdapter:
                             to_emit.extend(_emit_or_hold_locked(line))
                         else:
                             if ev_name in ("assistant", "message", "text", "text_delta"):
-                                to_emit.extend(_confirm_resume_locked())
+                                flushed_f, flushed_s = _confirm_resume_locked()
+                                to_emit.extend(flushed_f)
+                                status_to_emit.extend(flushed_s)
                                 txt = _extract_assistant_text_from_message(obj)
                                 if txt:
                                     last_assistant_text = txt
                             elif ev_sid and not err_raw:
-                                to_emit.extend(_confirm_resume_locked())
+                                flushed_f, flushed_s = _confirm_resume_locked()
+                                to_emit.extend(flushed_f)
+                                status_to_emit.extend(flushed_s)
                             if ev_sid and resume_confirmed:
                                 observed_sid = ev_sid
                                 sid_to_bind = ev_sid
@@ -488,6 +631,9 @@ class AgyWorkerAdapter:
                 ctx.bind_session(sid_to_bind)
             if to_emit:
                 ctx.emit_frames(to_emit)
+            if status_to_emit and hasattr(ctx, "emit_status_event") and callable(ctx.emit_status_event):
+                for status_ev in status_to_emit:
+                    ctx.emit_status_event(status_ev)
             if should_kill_auth:
                 _terminate_current_proc()
 
@@ -596,6 +742,8 @@ class AgyWorkerAdapter:
                 confirmed = resume_confirmed
                 held_copy = list(held_frames)
                 held_frames.clear()
+                held_status_copy = list(held_status_events)
+                held_status_events.clear()
                 lost = saw_session_lost
                 lost_msg = session_lost_summary
                 res_status = result_status
@@ -620,6 +768,9 @@ class AgyWorkerAdapter:
             # Not session_lost: flush any remaining pre-resume diagnostic frames
             if held_copy:
                 ctx.emit_frames(held_copy)
+            if held_status_copy and hasattr(ctx, "emit_status_event") and callable(ctx.emit_status_event):
+                for status_ev in held_status_copy:
+                    ctx.emit_status_event(status_ev)
 
             if res_status in ("CANCELED", "CANCELLED") or fin_reason in (
                 "cancelled",
