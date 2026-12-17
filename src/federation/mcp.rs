@@ -1,16 +1,16 @@
 //! Fenced per-attempt Streamable HTTP MCP endpoint (`/fed/v1/mcp/{attempt_id}`).
 //!
-//! Each claimed/dispatched worker attempt gets an ephemeral capability URL on the site's local
-//! HTTP listener. The server verifies that the attempt lease is active and derives `Actor`
-//! strictly from the turn's `conversation_address`, so sandboxed agents cannot spoof `From`
-//! or access peer SPIFFE credentials.
+//! Each claimed worker attempt gets an ephemeral capability URL on the site's local
+//! HTTP listener. The server verifies that the attempt lease is active (`claimed` or `running`,
+//! `lease_expires_at > now`) and derives `Actor` strictly from the turn's `conversation_address`,
+//! so sandboxed agents cannot spoof `From` or access peer SPIFFE credentials.
 
 use crate::federation::FederationEngine;
 use crate::federation::blobs::{BlobStore, sanitize_attachment_name};
 use crate::federation::db::parse_uuid;
 use crate::federation::mail::SubmitMessageRequest;
 use crate::federation::types::{
-    Actor, Address, AttachmentManifest, MessageKind, Payload, SiteConnectivity,
+    Actor, Address, AttachmentManifest, InputSnapshot, MessageKind, Payload, SiteConnectivity,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use axum::{
@@ -20,7 +20,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::Row;
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
@@ -91,6 +91,42 @@ struct MisakaThreadContextArgs {
     limit: Option<i64>,
 }
 
+/// Resolve the turn's workspace key matching `server-spec.md` §5.2 & `worker-spec.md` §4.1:
+/// `studio_thread_id` (if non-empty) or `"conv-<site>-<workspace_id>"`.
+fn resolve_workspace_key(
+    input_snapshot_json: &str,
+    conv_addr: &Address,
+    workspace_id_opt: Option<&str>,
+) -> String {
+    if let Ok(snap) = serde_json::from_str::<InputSnapshot>(input_snapshot_json) {
+        if let Some(tid) = snap
+            .payload
+            .metadata
+            .get("studio_thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return tid.to_owned();
+        }
+    } else if let Ok(val) = serde_json::from_str::<Value>(input_snapshot_json)
+        && let Some(tid) = val
+            .pointer("/payload/metadata/studio_thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return tid.to_owned();
+    }
+
+    let ws_id = workspace_id_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| conv_addr.discriminator_id())
+        .unwrap_or("default");
+    format!("conv-{}-{ws_id}", conv_addr.site)
+}
+
 async fn authorize_attempt(
     engine: &FederationEngine,
     attempt_id_raw: &str,
@@ -100,9 +136,12 @@ async fn authorize_attempt(
 
     let row = sqlx::query(
         "SELECT t.conversation_address, t.status, t.current_attempt_id,
-                a.status, a.lease_expires_at, t.input_snapshot
+                a.status, a.lease_expires_at, t.input_snapshot,
+                sa.workspace_id
          FROM fed_turn_attempts a
          JOIN fed_turns t ON t.id = a.turn_id
+         LEFT JOIN studio_agents sa
+           ON sa.site_id = a.site_id AND sa.address = t.conversation_address
          WHERE a.site_id = $1 AND a.id = $2",
     )
     .bind(engine.site_id())
@@ -120,9 +159,10 @@ async fn authorize_attempt(
     let attempt_status: String = row.get(3);
     let lease_expires_at: i64 = row.get(4);
     let input_snapshot: String = row.get(5);
+    let workspace_id_opt: Option<String> = row.get(6);
 
     let now_ms = Utc::now().timestamp_millis();
-    let valid_status = matches!(attempt_status.as_str(), "claimed" | "dispatched")
+    let valid_status = matches!(attempt_status.as_str(), "claimed" | "running")
         && matches!(turn_status.as_str(), "claimed" | "running")
         && current_attempt.as_deref() == Some(&attempt_str)
         && lease_expires_at > now_ms;
@@ -132,7 +172,10 @@ async fn authorize_attempt(
     }
 
     let addr = Address::from_str(&conv_str).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let ws_key = FederationEngine::workspace_key_for_input_snapshot(&input_snapshot, &conv_str);
+    if !addr.is_account() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let ws_key = resolve_workspace_key(&input_snapshot, &addr, workspace_id_opt.as_deref());
     let actor = engine
         .resolve_local_actor(&addr)
         .await
@@ -145,7 +188,7 @@ fn mcp_tools_schema() -> Value {
         "tools": [
             {
                 "name": "misaka_discover",
-                "description": "Discover known Misakas sites (with static host hardware/environment features and human descriptions) and published remote agent/service addresses.",
+                "description": "Discover known Misakas sites (with static host hardware/environment features and human descriptions) and published remote agent/service addresses from the local directory cache.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -159,7 +202,7 @@ fn mcp_tools_schema() -> Value {
             },
             {
                 "name": "misaka_send",
-                "description": "Send a federation message or job_request from this conversation to another agent/service address, checking target site health/connectivity. Any misaka-file://<rel_path> URIs in text or entries in attachments are automatically imported from this conversation's workspace into content-addressed blob storage and materialized on the receiver.",
+                "description": "Send a v2 federation message or job_request from this conversation to another agent/human account (<name>@<site>~<id>), checking target site health/connectivity. Any misaka-file://<rel_path> URIs in text or entries in attachments are automatically imported from this conversation's workspace into content-addressed blob storage.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -168,7 +211,7 @@ fn mcp_tools_schema() -> Value {
                                 { "type": "string" },
                                 { "type": "array", "items": { "type": "string" } }
                             ],
-                            "description": "Recipient address or list of addresses in <local>@<site> form."
+                            "description": "Recipient address or list of addresses in canonical <name>@<site>~<id> form."
                         },
                         "text": {
                             "type": "string",
@@ -184,11 +227,11 @@ fn mcp_tools_schema() -> Value {
                                 { "type": "string" },
                                 { "type": "array", "items": { "type": "string" } }
                             ],
-                            "description": "Optional Cc recipient address(es)."
+                            "description": "Optional Cc recipient address(es) in <name>@<site>~<id> form."
                         },
                         "harness": {
                             "type": "string",
-                            "description": "Optional target harness hint (e.g. 'codex', 'meka')."
+                            "description": "Optional target harness hint (must match the target conversation's bound harness if set)."
                         },
                         "in_reply_to": {
                             "type": "string",
@@ -224,7 +267,7 @@ fn mcp_tools_schema() -> Value {
             },
             {
                 "name": "misaka_fetch_attachment",
-                "description": "Download an attachment blob belonging to this conversation into a relative path inside the conversation workspace (typically used for oversized attachments above the worker auto-materialization cap).",
+                "description": "Download an attachment blob belonging to this conversation into a relative path inside the conversation workspace.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -276,7 +319,7 @@ fn mcp_tools_schema() -> Value {
             },
             {
                 "name": "misaka_thread_context",
-                "description": "Fetch full Studio thread posts, participants, summary, and the original wake-up message given a wake-up message link (e.g. 'misaka-thread://<site>/<thread_id>#post-<seq>' or '<server_url>/threads/<thread_id>#post-<seq>') or thread_id. Omit link to inspect the thread that triggered the current turn.",
+                "description": "Fetch gate-filtered Studio thread posts, participants, summary, and the wake-up post given a wake-up message link (e.g. 'misaka-thread://<site>/<thread_id>#post-<seq>' or '<server_url>/threads/<thread_id>#post-<seq>') or thread_id. Omit link to inspect the thread that triggered the current turn.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -300,11 +343,17 @@ fn mcp_tools_schema() -> Value {
     })
 }
 
-fn parse_addresses(raw: Vec<String>) -> Result<Vec<Address>> {
+fn parse_account_addresses(raw: Vec<String>) -> Result<Vec<Address>> {
     raw.into_iter()
         .map(|s| {
             let trimmed = s.trim();
-            Address::from_str(trimmed).with_context(|| format!("Invalid address '{trimmed}'"))
+            let addr = Address::from_str(trimmed)
+                .with_context(|| format!("Invalid address '{trimmed}'"))?;
+            anyhow::ensure!(
+                addr.is_account(),
+                "Recipient address must be a Human or Agent Account (<name>@<site>~<id>): '{trimmed}'"
+            );
+            Ok(addr)
         })
         .collect()
 }
@@ -315,12 +364,12 @@ async fn run_misaka_send(
     ws_key: &str,
     args: MisakaSendArgs,
 ) -> Result<Value> {
-    let to_addrs = parse_addresses(args.to.into_vec())?;
+    let to_addrs = parse_account_addresses(args.to.into_vec())?;
     if to_addrs.is_empty() {
         bail!("'to' must specify at least one recipient address");
     }
     let cc_addrs = match args.cc {
-        Some(raw) => parse_addresses(raw.into_vec())?,
+        Some(raw) => parse_account_addresses(raw.into_vec())?,
         None => Vec::new(),
     };
     let kind = match args.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -449,8 +498,7 @@ async fn run_misaka_send(
                     outcome: None,
                     turn_id: None,
                     request_message_id: None,
-                    canonical_message_id: None,
-                    metadata: None,
+                    metadata: Value::Object(Map::new()),
                 },
                 attachments: Vec::new(),
                 attachment_refs: attachment_refs.clone(),
@@ -508,8 +556,9 @@ async fn handle_tool_call(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            // Agent calls read strictly local directory cache without triggering remote sync (§3.2).
             engine
-                .discover_all(query)
+                .discover_all_cached(query)
                 .await
                 .map(|(sites, resources)| json!({ "sites": sites, "resources": resources }))
                 .map_err(|e| anyhow!("{e}"))
@@ -530,7 +579,7 @@ async fn handle_tool_call(
                 .filter(|s| !s.is_empty());
             match msg_id {
                 Some(id) => engine
-                    .get_message_status(id)
+                    .get_message_status(actor, id)
                     .await
                     .map_err(|e| anyhow!("{e}"))
                     .and_then(|st| serde_json::to_value(st).map_err(Into::into)),
@@ -548,7 +597,7 @@ async fn handle_tool_call(
                 .unwrap_or(20)
                 .clamp(1, 100);
             engine
-                .fetch_mailbox(&actor.address, after_cursor, limit)
+                .fetch_mailbox(actor, &actor.address, after_cursor, limit)
                 .await
                 .map(|entries| {
                     json!({
@@ -618,7 +667,7 @@ pub async fn mcp_post(
                         "name": "misakas",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Use misaka_discover to inspect sites (features and descriptions) and agent addresses, misaka_send to delegate jobs or message remote agents (reference workspace files as misaka-file://<rel_path> or in attachments to share blobs automatically), misaka_fetch_attachment to download oversized blobs by sha256 into your workspace, misaka_message_status to track deliveries, misaka_mailbox to inspect incoming mail, and misaka_thread_context to follow wake-up message links and read full Studio thread context."
+                    "instructions": "Use misaka_discover to inspect sites (features and descriptions) and canonical <name>@<site>~<id> agent addresses, misaka_send to delegate jobs or message remote agents (reference workspace files as misaka-file://<rel_path> or in attachments to share blobs automatically), misaka_fetch_attachment to download oversized blobs by sha256 into your workspace, misaka_message_status to track deliveries, misaka_mailbox to inspect incoming mail, and misaka_thread_context to follow wake-up message links and read gate-filtered Studio thread context."
                 }
             })
         }

@@ -1,34 +1,44 @@
-//! Misakas Studio backend data & execution service.
+//! Misakas Studio backend domain, lifecycle, RBAC, Thread execution & SSE service (`docs/server-spec.md` §1.5, §7).
 //!
-//! Owns collaborative projects, ACLs, project wikis, threads, posts, unread/mention receipts,
-//! participant subscriptions, agent spawn/archive lifecycle, mail gate holds, resource shares,
-//! approval history, user preferences, virtual directories, and thread drafts backed by `sql/003_studio_backend.sql`.
+//! Owns unified human/agent account lifecycle (`Active`/`Archived`/`Deleted`), agent spawn/edit/rename/teardown,
+//! remote peer agent proxies, Projects, Wikis, Unassigned Thread privacy, post submission with `Idempotency-Key`
+//! and `openat2`-contained `misaka-file://` ingestion, causal `hop_depth` wakes, and live ACL-filtered SSE events.
 
 use crate::federation::FederationEngine;
-use crate::federation::blobs::guess_media_type;
-use crate::federation::db::{ms_to_dt, parse_json, parse_uuid, to_json};
-use crate::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
-use crate::federation::mail::SubmitMessageRequest;
-use crate::federation::peering::{OutboundResourceDecision, is_valid_share_policy};
+use crate::federation::blobs::{
+    extract_misaka_file_refs, format_blob_uri, guess_media_type, markdown_code_ranges,
+    sanitize_attachment_name,
+};
+use crate::federation::crypto::{canonical_hash, sha256_hex};
+use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, parse_uuid, to_json};
+use crate::federation::gate::{HoldDecisionAction, HoldDecisionRequest, StudioWakeContext};
+use crate::federation::peering::is_valid_share_policy;
 use crate::federation::types::{
-    Actor, Address, AttachmentManifest, CorrespondentKind, FedError, FedResult, MessageKind,
-    Payload, SenderState,
+    Actor, Address, AgentAccessDecision, AgentPolicyRule, AttachmentManifest, CorrespondentKind,
+    FedError, FedResult, HarnessBinding, Payload, deleted_sentinel_address,
+    derive_local_owner_uuid, new_uuid_v4, normalize_permission, perm_rank, same_account_id,
 };
 use crate::federation::worker_api::{
-    CancelTurnRequest, CompactConversationRequest, CompactConversationResponse, SteerTurnRequest,
+    CancelTurnRequest, ExpiryScope, ReconcileTurnRequest, SteerTurnRequest,
+};
+use crate::federation::workspace_fs::{
+    open_contained_workspace_file_read, thread_workspace_dir,
 };
 use crate::supervisor::WorkerSupervisorSnapshot;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::{Row, SqliteConnection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
-use std::time::Duration;
 use uuid::Uuid;
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn dt_to_iso(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
 fn short_hex(len: usize) -> String {
@@ -45,11 +55,467 @@ where
 }
 
 fn normalize_trigger_policy(raw: Option<String>) -> Option<String> {
-    raw.map(|p| match p.trim() {
-        "auto" | "free" => "free".to_owned(),
+    raw.map(|p| match p.trim().to_ascii_lowercase().as_str() {
+        "auto" | "free" => "auto".to_owned(),
         "mention" | "" => "mention".to_owned(),
         other => other.to_owned(),
     })
+}
+
+fn is_valid_idempotency_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_graphic() || b == b' ')
+}
+
+pub fn validate_idempotency_key_header(raw: Option<&str>) -> FedResult<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if !is_valid_idempotency_key(trimmed) {
+        return Err(FedError::BadRequest(
+            "Idempotency-Key must be 1..=128 printable ASCII characters".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn actor_idempotency_key(actor: &Actor) -> String {
+    match actor.address.discriminator_id() {
+        Some(id) => format!("{}~{id}", actor.address.site),
+        None => actor.address.as_canonical(),
+    }
+}
+
+/// Filter OS username to `[A-Za-z0-9._-]`, truncate to 128 bytes, falling back to `"local-owner"`
+/// if empty or case-insensitively `"deleted"` (§1.5.3).
+fn sanitize_local_owner_name(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        .take(128)
+        .collect();
+    if filtered.is_empty() || filtered.eq_ignore_ascii_case("deleted") {
+        "local-owner".to_owned()
+    } else {
+        filtered
+    }
+}
+
+fn validate_explicit_agent_name(raw: &str) -> FedResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 || trimmed.len() > 128 {
+        return Err(FedError::BadRequest(
+            "Agent name must be 2..=128 valid ASCII characters [A-Za-z0-9._-]".into(),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(FedError::BadRequest(format!(
+            "Invalid characters in agent name '{trimmed}': allowed [A-Za-z0-9._-]"
+        )));
+    }
+    if trimmed.eq_ignore_ascii_case("deleted") {
+        return Err(FedError::conflict(
+            "Account name 'deleted' is permanently reserved",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_local_part(raw: &str, fallback: &str) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            clean.push(ch);
+        } else {
+            clean.push('-');
+        }
+    }
+    let trimmed = clean.trim_matches('-');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("deleted") {
+        fallback.to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn sanitize_slug(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn decode_percent_str(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_thread_wake_link(raw: &str) -> (Option<String>, Option<i64>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let (base_part, frag_part) = match trimmed.split_once('#') {
+        Some((b, f)) => (b.trim(), Some(f.trim())),
+        None => (trimmed, None),
+    };
+    let post_seq = frag_part.and_then(|frag| {
+        frag.strip_prefix("post-")
+            .unwrap_or(frag)
+            .parse::<i64>()
+            .ok()
+    });
+    let no_query = base_part.split('?').next().unwrap_or(base_part).trim();
+    let raw_tid = if let Some(rest) = no_query.strip_prefix("misaka-thread://") {
+        rest.split_once('/').map(|(_, tid)| tid).unwrap_or("")
+    } else if let Some(idx) = no_query.find("/fed/v1/threads/") {
+        let after = &no_query[idx + "/fed/v1/threads/".len()..];
+        after.split('/').next().unwrap_or("")
+    } else if let Some(idx) = no_query.find("/threads/") {
+        let after = &no_query[idx + "/threads/".len()..];
+        after.split('/').next().unwrap_or("")
+    } else {
+        no_query.trim_matches('/')
+    };
+    let clean_tid = decode_percent_str(raw_tid.trim_matches('/'))
+        .trim()
+        .to_owned();
+    let tid_opt = if clean_tid.is_empty() {
+        None
+    } else {
+        Some(clean_tid)
+    };
+    (tid_opt, post_seq)
+}
+
+fn visible_identity_addr(addr: &str) -> String {
+    let trimmed = addr.trim().trim_start_matches('@');
+    if let Some((name, rest)) = trimmed.split_once('@') {
+        let site = rest.split('~').next().unwrap_or(rest);
+        format!("{name}@{site}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn derive_thread_title(prompt: &str) -> String {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return "New Thread".into();
+    }
+    let mut rest = first_line;
+    loop {
+        let trimmed = rest.trim_start();
+        if !trimmed.starts_with('@') {
+            rest = trimmed;
+            break;
+        }
+        if let Some(idx) =
+            trimmed.find(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';'))
+        {
+            rest = trimmed[idx..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | ':' | ';')
+            });
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    let candidate = if rest.trim().is_empty() {
+        first_line
+    } else {
+        rest.trim()
+    };
+    let capped: String = candidate.chars().take(68).collect();
+    let trimmed = capped.trim();
+    if trimmed.is_empty() {
+        "New Thread".into()
+    } else {
+        let mut chars = trimmed.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => "New Thread".into(),
+        }
+    }
+}
+
+fn validate_permission(perm: &str) -> FedResult<&'static str> {
+    match perm.trim() {
+        "read" => Ok("read"),
+        "talk" => Ok("talk"),
+        "admin" => Ok("admin"),
+        other => Err(FedError::BadRequest(format!(
+            "Invalid project permission '{other}' (expected read|talk|admin)"
+        ))),
+    }
+}
+
+fn normalize_agent_permission_opt(raw: Option<&str>) -> FedResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(normalize_permission(trimmed)?.map(str::to_owned))
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn attachment_from_manifest(m: &AttachmentManifest) -> AttachmentDto {
+    let mt = if m.media_type.trim().is_empty() {
+        guess_media_type(&m.name).to_owned()
+    } else {
+        m.media_type.clone()
+    };
+    let lower_name = m.name.to_ascii_lowercase();
+    let is_image = mt.starts_with("image/");
+    let is_diff = lower_name.ends_with(".diff") || lower_name.ends_with(".patch");
+    let is_code = lower_name.ends_with(".rs")
+        || lower_name.ends_with(".ts")
+        || lower_name.ends_with(".tsx")
+        || lower_name.ends_with(".js")
+        || lower_name.ends_with(".py")
+        || lower_name.ends_with(".sv")
+        || lower_name.ends_with(".v")
+        || lower_name.ends_with(".sql")
+        || lower_name.ends_with(".toml")
+        || lower_name.ends_with(".json");
+    let is_text = !is_image
+        && (is_diff
+            || is_code
+            || mt.starts_with("text/")
+            || mt.contains("json")
+            || mt.contains("yaml")
+            || mt.contains("toml")
+            || mt.contains("python")
+            || mt.contains("rust")
+            || mt.contains("javascript"));
+    let kind = if is_image {
+        "image"
+    } else if is_diff {
+        "diff"
+    } else if is_code {
+        "code"
+    } else if is_text {
+        "text"
+    } else {
+        "binary"
+    };
+    AttachmentDto {
+        name: m.name.clone(),
+        uri: format_blob_uri(&m.sha256, &m.name),
+        path: m.name.clone(),
+        size: format_bytes_human(m.size_bytes),
+        kind: kind.into(),
+        is_text,
+    }
+}
+
+fn format_duration_secs(started_at: DateTime<Utc>, finished_at: DateTime<Utc>) -> String {
+    let secs = (finished_at - started_at).num_milliseconds().max(0) as f64 / 1000.0;
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        let mins = (secs / 60.0).floor() as u64;
+        let rem = secs % 60.0;
+        format!("{mins}m {rem:.0}s")
+    }
+}
+
+fn truncate_run_summary(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect()
+}
+
+fn is_mention_boundary_prev(ch: char) -> bool {
+    !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '~' | '-' | '@'))
+}
+
+fn is_mention_boundary_next(rest: &str, byte_len: usize) -> bool {
+    if byte_len >= rest.len() {
+        return true;
+    }
+    let tail = &rest[byte_len..];
+    let Some(next) = tail.chars().next() else {
+        return true;
+    };
+    if next == '@' || next.is_ascii_alphanumeric() || matches!(next, '_' | '-' | '~') {
+        return false;
+    }
+    if next == '.'
+        && let Some(after_dot) = tail[next.len_utf8()..].chars().next()
+        && (after_dot.is_ascii_alphanumeric() || matches!(after_dot, '_' | '-' | '~'))
+    {
+        return false;
+    }
+    true
+}
+
+/// Parse `@mentions` in Markdown text (§7.3):
+/// - Skips fenced code blocks (```` ``` ```` / `~~~`) and inline code spans (`` `...` ``).
+/// - Requires non-word prefix boundary `(?<![A-Za-z0-9._~-])@`.
+/// - Canonical `@<name>@<site>~<id>` resolves by immutable `(site, id)` across `all_identities`.
+/// - Short `@<name>` resolves ASCII case-insensitively strictly against `participant_identities`
+///   (ignored if ambiguous).
+pub fn parse_studio_mentions_v2(
+    text: &str,
+    all_identities: &[StudioIdentityDto],
+    participant_identities: &[StudioIdentityDto],
+) -> Vec<String> {
+    if text.is_empty() || (all_identities.is_empty() && participant_identities.is_empty()) {
+        return Vec::new();
+    }
+    let code_ranges = markdown_code_ranges(text);
+    let in_code = |off: usize| code_ranges.iter().any(|&(s, e)| off >= s && off < e);
+
+    let mut canonical_parsed: Vec<(Address, &StudioIdentityDto)> = all_identities
+        .iter()
+        .filter_map(|id| {
+            Address::from_str(&id.address)
+                .ok()
+                .filter(|a| a.is_account())
+                .map(|a| (a, id))
+        })
+        .collect();
+    canonical_parsed.sort_by(|a, b| b.1.address.len().cmp(&a.1.address.len()));
+
+    let mut part_by_name: Vec<&StudioIdentityDto> = participant_identities.iter().collect();
+    part_by_name.sort_by(|a, b| b.name.len().cmp(&a.name.len()));
+
+    let mut found = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if in_code(i) {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'@' {
+            let ch = text[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        if i > 0
+            && let Some(prev) = text[..i].chars().next_back()
+            && !is_mention_boundary_prev(prev)
+        {
+            i += 1;
+            continue;
+        }
+
+        let rest = &text[i + 1..];
+        let token_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-' | '@')))
+            .unwrap_or(rest.len());
+        let mut trimmed_len = token_len;
+        while trimmed_len > 0 && rest.as_bytes()[trimmed_len - 1] == b'.' {
+            trimmed_len -= 1;
+        }
+        let token = &rest[..trimmed_len];
+
+        let mut matched: Option<(&StudioIdentityDto, usize)> = None;
+
+        // 1. Canonical `@<name>@<site>~<id>` (matched by immutable (site, id)).
+        if token.contains('@')
+            && token.contains('~')
+            && let Ok(parsed_tok) = Address::from_str(token)
+            && parsed_tok.is_account()
+            && is_mention_boundary_next(rest, trimmed_len)
+            && let Some((_, id)) = canonical_parsed
+                .iter()
+                .find(|(cand, _)| cand.same_account_id(&parsed_tok))
+        {
+            matched = Some((*id, trimmed_len));
+        }
+
+        // 2. Short `@<name>` matched ASCII case-insensitively strictly against Active ThreadParticipants.
+        if matched.is_none() && !token.contains('@') && !token.contains('~') {
+            for id in &part_by_name {
+                if rest.len() >= id.name.len()
+                    && rest[..id.name.len()].eq_ignore_ascii_case(&id.name)
+                    && is_mention_boundary_next(rest, id.name.len())
+                {
+                    let ci_matches: Vec<&StudioIdentityDto> = participant_identities
+                        .iter()
+                        .filter(|x| x.name.eq_ignore_ascii_case(&id.name))
+                        .collect();
+                    if ci_matches.len() == 1 {
+                        matched = Some((ci_matches[0], id.name.len()));
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some((id, len)) = matched {
+            if seen_ids.insert(id.address.clone()) {
+                found.push(id.address.clone());
+            }
+            i += 1 + len;
+        } else {
+            i += 1;
+        }
+    }
+
+    found
+}
+
+/// Compatibility helper matching against a single identity list.
+pub fn parse_studio_mentions(text: &str, identities: &[StudioIdentityDto]) -> Vec<String> {
+    parse_studio_mentions_v2(text, identities, identities)
 }
 
 // ============================================================================
@@ -124,6 +590,10 @@ pub struct StudioIdentityDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_thread_iid: Option<i64>,
@@ -143,6 +613,8 @@ pub struct WorkerResourceDto {
     pub harness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
     pub status: String,
     pub description: String,
     #[serde(default)]
@@ -273,7 +745,13 @@ pub struct ThreadRunItemDto {
     pub id: String,
     pub run_id: String,
     pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub kind: String,
     pub triggered_by_seq: i64,
+    #[serde(default)]
+    pub hop_depth: u32,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_stage: Option<String>,
@@ -442,7 +920,7 @@ pub struct StudioLiveEvent {
     pub kind: String,
     pub thread_id: Option<String>,
     pub project_id: Option<String>,
-    pub payload: serde_json::Value,
+    pub payload: Value,
     pub emitted_at: DateTime<Utc>,
 }
 
@@ -482,6 +960,21 @@ pub struct StudioInboxDashboardDto {
     pub actionable_count: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct StudioRunUpdate {
+    pub thread_id: String,
+    pub project_id: Option<String>,
+    pub run_id: String,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct StudioPostPublishResult {
+    pub post_seq: Option<i64>,
+    pub affected_harnesses: Vec<String>,
+    pub sse_events: Vec<(String, Option<String>, Option<String>, Value)>,
+}
+
 // ============================================================================
 // Request DTOs
 // ============================================================================
@@ -497,17 +990,6 @@ pub struct UpdatePreferencesReq {
     pub editor_word_wrap: Option<bool>,
     #[serde(default)]
     pub compare_side_by_side: Option<bool>,
-}
-
-fn map_turn_delivery_stage(run_status: &str, turn_status: Option<&str>) -> Option<String> {
-    if run_status != "running" {
-        return None;
-    }
-    match turn_status {
-        Some("running") => Some("dispatched".into()),
-        Some("claimed") => Some("claimed".into()),
-        _ => Some("queued".into()),
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -567,6 +1049,8 @@ pub struct SpawnAgentReq {
     pub sandbox_mode: Option<String>,
     #[serde(default)]
     pub origin_thread_id: Option<String>,
+    #[serde(default)]
+    pub initial_policy: Option<AgentPolicyRule>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -579,11 +1063,23 @@ pub struct UpdateAgentReq {
     #[serde(default)]
     pub worker_address: Option<String>,
     #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default, alias = "permission", alias = "sandbox_mode")]
     pub sandbox_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerAgentProxyReq {
+    pub actor: Address,
+    #[serde(default)]
+    pub payload: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -718,7 +1214,7 @@ pub struct UpdateGatePolicyReq {
 pub struct DecideHoldReq {
     pub action: String,
     #[serde(default)]
-    pub revision: Option<i32>,
+    pub revision: Option<u64>,
     #[serde(default)]
     pub content_hash: Option<String>,
     #[serde(default)]
@@ -727,373 +1223,29 @@ pub struct DecideHoldReq {
     pub attachments_hash: Option<String>,
     #[serde(default)]
     pub grant_policy: Option<String>,
+    #[serde(default)]
+    pub confirm_ancestor_approval: bool,
+    #[serde(default)]
+    pub confirmed_ancestor_holds: Vec<crate::federation::types::HoldHashBinding>,
+    #[serde(default)]
+    pub confirm_rejected_ancestors: bool,
 }
 
 // ============================================================================
-// Pure Domain Helpers
+// RBAC & Delivery Stage Helpers
 // ============================================================================
 
-fn normalize_agent_permission_opt(raw: Option<&str>) -> FedResult<Option<String>> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let lower = trimmed.to_ascii_lowercase().replace('_', "-");
-    match lower.as_str() {
-        "default" | "inherit" => Ok(None),
-        "read-only" | "readonly" | "read" | "ro" => Ok(Some("read-only".to_owned())),
-        "workspace-write" | "write" | "rw" => Ok(Some("workspace-write".to_owned())),
-        "full-access" | "danger-full-access" | "full" | "admin" => {
-            Ok(Some("full-access".to_owned()))
-        }
-        _ => Err(FedError::BadRequest(format!(
-            "Unsupported agent permission '{trimmed}' (expected 'read-only', 'workspace-write', or 'full-access')"
-        ))),
-    }
-}
-
-fn sanitize_local_part(raw: &str, fallback: &str) -> String {
-    let mut clean = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-            clean.push(ch);
-        } else {
-            clean.push('-');
-        }
-    }
-    let trimmed = clean.trim_matches('-');
-    if trimmed.is_empty() {
-        fallback.to_owned()
-    } else {
-        trimmed.chars().take(48).collect()
-    }
-}
-
-fn sanitize_slug(raw: &str, fallback: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        fallback.to_owned()
-    } else {
-        trimmed.chars().take(64).collect()
-    }
-}
-
-fn decode_percent_str(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn parse_thread_wake_link(raw: &str) -> (Option<String>, Option<i64>) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (None, None);
-    }
-    let (base_part, frag_part) = match trimmed.split_once('#') {
-        Some((b, f)) => (b.trim(), Some(f.trim())),
-        None => (trimmed, None),
-    };
-    let post_seq = frag_part.and_then(|frag| {
-        frag.strip_prefix("post-")
-            .unwrap_or(frag)
-            .parse::<i64>()
-            .ok()
-    });
-    let no_query = base_part.split('?').next().unwrap_or(base_part).trim();
-    let raw_tid = if let Some(rest) = no_query.strip_prefix("misaka-thread://") {
-        rest.split_once('/').map(|(_, tid)| tid).unwrap_or("")
-    } else if let Some(idx) = no_query.find("/fed/v1/threads/") {
-        let after = &no_query[idx + "/fed/v1/threads/".len()..];
-        after.split('/').next().unwrap_or("")
-    } else if let Some(idx) = no_query.find("/threads/") {
-        let after = &no_query[idx + "/threads/".len()..];
-        after.split('/').next().unwrap_or("")
-    } else {
-        no_query.trim_matches('/')
-    };
-    let clean_tid = decode_percent_str(raw_tid.trim_matches('/')).trim().to_owned();
-    let tid_opt = if clean_tid.is_empty() {
-        None
-    } else {
-        Some(clean_tid)
-    };
-    (tid_opt, post_seq)
-}
-
-fn derive_thread_title(prompt: &str) -> String {
-    let first_line = prompt
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    if first_line.is_empty() {
-        return "New Thread".into();
-    }
-    let mut rest = first_line;
-    loop {
-        let trimmed = rest.trim_start();
-        if !trimmed.starts_with('@') {
-            rest = trimmed;
-            break;
-        }
-        if let Some(idx) = trimmed.find(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';')) {
-            rest = trimmed[idx..].trim_start_matches(|c: char| {
-                c.is_whitespace() || matches!(c, ',' | ':' | ';')
-            });
-        } else {
-            rest = "";
-            break;
-        }
-    }
-    let candidate = if rest.trim().is_empty() {
-        first_line
-    } else {
-        rest.trim()
-    };
-    let capped: String = candidate.chars().take(68).collect();
-    let trimmed = capped.trim();
-    if trimmed.is_empty() {
-        "New Thread".into()
-    } else {
-        let mut chars = trimmed.chars();
-        match chars.next() {
-            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-            None => "New Thread".into(),
-        }
-    }
-}
-
-fn strip_markdown_code(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if input[i..].starts_with("```") {
-            out.push(' ');
-            i += 3;
-            if let Some(end) = input[i..].find("```") {
-                i += end + 3;
-            } else {
-                break;
-            }
-        } else if bytes[i] == b'`' {
-            out.push(' ');
-            i += 1;
-            if let Some(end) = input[i..].find('`') {
-                i += end + 1;
-            } else {
-                break;
-            }
-        } else {
-            let ch = input[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-fn is_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '~')
-}
-
-fn is_name_cont_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '~')
-}
-
-fn is_valid_after_token(rest: &str, byte_len: usize) -> bool {
-    if byte_len >= rest.len() {
+fn can_view_project_dto(project: &ProjectDto, viewer: &str, is_admin: bool) -> bool {
+    if is_admin {
         return true;
     }
-    let tail = &rest[byte_len..];
-    let Some(next) = tail.chars().next() else {
-        return true;
-    };
-    if next == '@' || is_name_cont_char(next) {
-        return false;
-    }
-    if next == '.'
-        && let Some(after_dot) = tail[next.len_utf8()..].chars().next()
-        && is_name_cont_char(after_dot)
-    {
-        return false;
-    }
-    true
-}
-
-/// Format an identity address for human-facing prose without exposing the `~<uuid>` discriminator.
-fn visible_identity_addr(addr: &str) -> String {
-    let trimmed = addr.trim().trim_start_matches('@');
-    if let Some((local, site)) = trimmed.split_once('@') {
-        let name = local.split('~').next().unwrap_or(local);
-        format!("{name}@{site}")
-    } else {
-        trimmed.split('~').next().unwrap_or(trimmed).to_owned()
-    }
-}
-
-/// Parse `@mentions` from markdown text (ignoring fenced and inline code spans).
-///
-/// Matches in priority order:
-/// 1. Full `<name>~<uuid>@<site>` (or exact canonical address)
-/// 2. `<name>@<site>` (resolved uniquely when `<name>~<uuid>@<site>` shares `<name>` and `<site>`)
-/// 3. Unique bare `<name>` (only if exactly one identity matches that short name)
-pub fn parse_studio_mentions(text: &str, identities: &[StudioIdentityDto]) -> Vec<String> {
-    if text.is_empty() || identities.is_empty() {
-        return Vec::new();
-    }
-    let stripped = strip_markdown_code(text);
-
-    let mut by_address: Vec<&StudioIdentityDto> = identities.iter().collect();
-    by_address.sort_by(|a, b| b.address.len().cmp(&a.address.len()));
-
-    // Precompute `<name>@<site>` aliases sorted longest-first.
-    let mut short_site_pairs: Vec<(String, &StudioIdentityDto)> = identities
-        .iter()
-        .map(|id| (format!("{}@{}", id.name, id.site), id))
-        .collect();
-    short_site_pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-
-    let mut by_name: Vec<&StudioIdentityDto> = identities.iter().collect();
-    by_name.sort_by(|a, b| b.name.len().cmp(&a.name.len()));
-
-    let mut found = Vec::new();
-    let mut seen = HashSet::new();
-    let mut i = 0;
-
-    while i < stripped.len() {
-        let ch = stripped[i..].chars().next().unwrap();
-        if ch != '@' {
-            i += ch.len_utf8();
-            continue;
-        }
-        if i > 0
-            && let Some(prev) = stripped[..i].chars().next_back()
-            && (prev == '@' || is_ident_char(prev))
-        {
-            i += 1;
-            continue;
-        }
-
-        let rest = &stripped[i + 1..];
-        let rest_lower = rest.to_ascii_lowercase();
-        let mut matched: Option<(&StudioIdentityDto, usize)> = None;
-
-        // 1. Exact full address `<name>~<uuid>@<site>` or `<name>@<site>`
-        for id in &by_address {
-            if rest.starts_with(&id.address) && is_valid_after_token(rest, id.address.len()) {
-                matched = Some((id, id.address.len()));
-                break;
-            }
-        }
-        if matched.is_none() {
-            for id in &by_address {
-                let lower = id.address.to_ascii_lowercase();
-                if rest_lower.starts_with(&lower) && is_valid_after_token(rest, id.address.len()) {
-                    matched = Some((id, id.address.len()));
-                    break;
-                }
-            }
-        }
-
-        // 2. `<name>@<site>` resolving uniquely to `<name>~<uuid>@<site>`
-        if matched.is_none() {
-            for (alias, _) in &short_site_pairs {
-                let alias_lower = alias.to_ascii_lowercase();
-                let is_match = (rest.starts_with(alias.as_str())
-                    || rest_lower.starts_with(&alias_lower))
-                    && is_valid_after_token(rest, alias.len());
-                if is_match {
-                    let exact_matches: Vec<&StudioIdentityDto> = short_site_pairs
-                        .iter()
-                        .filter(|(a, _)| a == alias)
-                        .map(|(_, id)| *id)
-                        .collect();
-                    if exact_matches.len() == 1 {
-                        matched = Some((exact_matches[0], alias.len()));
-                    } else {
-                        let ci_matches: Vec<&StudioIdentityDto> = short_site_pairs
-                            .iter()
-                            .filter(|(a, _)| a.eq_ignore_ascii_case(alias))
-                            .map(|(_, id)| *id)
-                            .collect();
-                        if ci_matches.len() == 1 {
-                            matched = Some((ci_matches[0], alias.len()));
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        // 3. Unique bare `<name>`
-        if matched.is_none() {
-            for id in &by_name {
-                let name_lower = id.name.to_ascii_lowercase();
-                let is_match = (rest.starts_with(&id.name) || rest_lower.starts_with(&name_lower))
-                    && is_valid_after_token(rest, id.name.len());
-                if is_match {
-                    let exact_count = identities.iter().filter(|x| x.name == id.name).count();
-                    if exact_count == 1 && rest.starts_with(&id.name) {
-                        matched = Some((id, id.name.len()));
-                    } else {
-                        let ci_matches: Vec<&StudioIdentityDto> = identities
-                            .iter()
-                            .filter(|x| x.name.eq_ignore_ascii_case(&id.name))
-                            .collect();
-                        if ci_matches.len() == 1 {
-                            matched = Some((ci_matches[0], id.name.len()));
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        if let Some((id, len)) = matched {
-            if seen.insert(id.address.clone()) {
-                found.push(id.address.clone());
-            }
-            i += 1 + len;
-        } else {
-            i += 1;
-        }
-    }
-
-    found
-}
-
-fn can_view_project_dto(project: &ProjectDto, viewer: &str) -> bool {
     project.creator == viewer || project.members.iter().any(|m| m.address == viewer)
 }
 
-fn can_manage_project_dto(project: &ProjectDto, viewer: &str) -> bool {
+fn can_manage_project_dto(project: &ProjectDto, viewer: &str, is_admin: bool) -> bool {
+    if is_admin {
+        return true;
+    }
     project.creator == viewer
         || project
             .members
@@ -1101,7 +1253,10 @@ fn can_manage_project_dto(project: &ProjectDto, viewer: &str) -> bool {
             .any(|m| m.address == viewer && m.permission == "admin")
 }
 
-fn can_talk_project_dto(project: &ProjectDto, viewer: &str) -> bool {
+fn can_talk_project_dto(project: &ProjectDto, viewer: &str, is_admin: bool) -> bool {
+    if is_admin {
+        return true;
+    }
     project.creator == viewer
         || project
             .members
@@ -1109,114 +1264,46 @@ fn can_talk_project_dto(project: &ProjectDto, viewer: &str) -> bool {
             .any(|m| m.address == viewer && matches!(m.permission.as_str(), "talk" | "admin"))
 }
 
-fn validate_permission(perm: &str) -> FedResult<&str> {
-    match perm.trim() {
-        "read" => Ok("read"),
-        "talk" => Ok("talk"),
-        "admin" => Ok("admin"),
-        other => Err(FedError::BadRequest(format!(
-            "Invalid project permission '{other}' (expected read|talk|admin)"
-        ))),
+/// Inline Studio `delivery_stage` projection (§4.2):
+/// `null` if run is non-running, turn is terminal, or claimed attempt expired with cancel requested.
+fn project_delivery_stage(
+    run_status: &str,
+    turn_status: Option<&str>,
+    attempt_lease_expires_at: Option<i64>,
+    cancel_requested_at: Option<i64>,
+    pr_status: Option<&str>,
+    now_ms: i64,
+) -> Option<String> {
+    if run_status != "running" {
+        return None;
     }
-}
-
-fn format_bytes_human(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
-fn attachment_from_manifest(m: &AttachmentManifest) -> AttachmentDto {
-    let mt = if m.media_type.trim().is_empty() {
-        guess_media_type(&m.name).to_owned()
-    } else {
-        m.media_type.clone()
-    };
-    let lower_name = m.name.to_ascii_lowercase();
-    let is_image = mt.starts_with("image/");
-    let is_diff = lower_name.ends_with(".diff") || lower_name.ends_with(".patch");
-    let is_code = lower_name.ends_with(".rs")
-        || lower_name.ends_with(".ts")
-        || lower_name.ends_with(".tsx")
-        || lower_name.ends_with(".js")
-        || lower_name.ends_with(".py")
-        || lower_name.ends_with(".sv")
-        || lower_name.ends_with(".v")
-        || lower_name.ends_with(".sql")
-        || lower_name.ends_with(".toml")
-        || lower_name.ends_with(".json");
-    let is_text = !is_image
-        && (is_diff
-            || is_code
-            || mt.starts_with("text/")
-            || mt.contains("json")
-            || mt.contains("yaml")
-            || mt.contains("toml")
-            || mt.contains("python")
-            || mt.contains("rust")
-            || mt.contains("javascript"));
-    let kind = if is_image {
-        "image"
-    } else if is_diff {
-        "diff"
-    } else if is_code {
-        "code"
-    } else if is_text {
-        "text"
-    } else {
-        "binary"
-    };
-    AttachmentDto {
-        name: m.name.clone(),
-        uri: crate::federation::blobs::format_blob_uri(&m.sha256, &m.name),
-        path: m.name.clone(),
-        size: format_bytes_human(m.size_bytes),
-        kind: kind.into(),
-        is_text,
-    }
-}
-
-fn format_duration_secs(started_at: DateTime<Utc>, finished_at: DateTime<Utc>) -> String {
-    let secs = (finished_at - started_at).num_milliseconds().max(0) as f64 / 1000.0;
-    if secs < 60.0 {
-        format!("{secs:.1}s")
-    } else {
-        let mins = (secs / 60.0).floor() as u64;
-        let rem = secs % 60.0;
-        format!("{mins}m {rem:.0}s")
-    }
-}
-
-fn turn_event_to_tool_event(ev_kind: &str, payload: &Value, created_at: DateTime<Utc>) -> RunToolEventDto {
-    let time = created_at.to_rfc3339_opts(SecondsFormat::Micros, true);
-    let kind = match ev_kind {
-        "thought" | "reasoning" => "thought",
-        "blob" | "blob_import" => "blob",
-        "mail" | "misaka_send" | "steer_directive" => "mail",
-        _ => "tool",
-    };
-    let label = payload
-        .get("label")
-        .or_else(|| payload.get("tool"))
-        .and_then(Value::as_str)
-        .unwrap_or(ev_kind)
-        .to_owned();
-    let detail = payload
-        .get("detail")
-        .or_else(|| payload.get("message"))
-        .or_else(|| payload.get("text"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| payload.to_string());
-    RunToolEventDto {
-        time,
-        kind: kind.into(),
-        label,
-        detail,
+    match turn_status {
+        Some("completed" | "failed" | "cancelled" | "session_lost" | "uncertain") => None,
+        Some("reconciling") => Some("reconciling".into()),
+        Some("running") => {
+            if attempt_lease_expires_at.is_some_and(|exp| now_ms >= exp) {
+                Some("reconciling".into())
+            } else {
+                Some("running".into())
+            }
+        }
+        Some("claimed") => {
+            if attempt_lease_expires_at.is_some_and(|exp| now_ms >= exp) {
+                if cancel_requested_at.is_some() {
+                    None
+                } else {
+                    Some("queued".into())
+                }
+            } else {
+                Some("claimed".into())
+            }
+        }
+        Some("queued") => Some("queued".into()),
+        None => match pr_status {
+            Some("waiting") => Some("queued".into()),
+            _ => Some("queued".into()),
+        },
+        _ => Some("queued".into()),
     }
 }
 
@@ -1289,17 +1376,17 @@ fn build_thread_summary_markdown(thread: &ThreadDto) -> String {
 // ============================================================================
 
 impl FederationEngine {
-    /// Resolve the local Studio owner `<os_user>~<actor_uuid>@<site_id>`, inserting into
+    /// Resolve the local Studio owner `<name>@<site>~<uuidv8>`, inserting into
     /// `fed_users` / `fed_correspondents` if missing, and seeding 1 starter project + welcome
-    /// thread on a brand-new empty database.
+    /// thread on a brand-new empty database (§1.5.3).
     pub async fn resolve_or_seed_local_owner(&self) -> FedResult<Actor> {
         let raw_user = std::env::var("USER")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "owner".into());
-        let local_name = sanitize_local_part(&raw_user, "owner");
-        let actor_uuid = self.identity.actor_uuid("human", "local-owner");
+            .unwrap_or_else(|| "local-owner".into());
+        let local_name = sanitize_local_owner_name(&raw_user);
+        let actor_uuid = derive_local_owner_uuid(&self.public_key_b64());
         let addr = Address::with_id(&local_name, &actor_uuid, self.site_id())
             .map_err(|e| FedError::BadRequest(e.to_string()))?;
         let canonical = addr.as_canonical();
@@ -1317,10 +1404,10 @@ impl FederationEngine {
             self.ensure_local_name_unique_tx(&mut tx, addr.short_name(), Some(&canonical))
                 .await?;
         }
-        let user_id_str = actor_uuid.to_string();
+        let user_id_str = actor_uuid.hyphenated().to_string();
         let row = sqlx::query(
-            "INSERT INTO fed_users (id, site_id, issuer, subject, address, display_name)
-             VALUES ($1, $2, 'local', 'local-owner', $3, $4)
+            "INSERT INTO fed_users (id, site_id, issuer, subject, address, display_name, archived)
+             VALUES ($1, $2, 'local', 'local-owner', $3, $4, 0)
              ON CONFLICT (site_id, issuer, subject) DO UPDATE SET
                 display_name = excluded.display_name
              RETURNING id, address",
@@ -1338,8 +1425,8 @@ impl FederationEngine {
 
         sqlx::query(
             "INSERT INTO fed_correspondents
-                (id, site_id, address, kind, description, published)
-             VALUES ($1, $2, $3, 'human', $4, 0)
+                (id, site_id, address, kind, description, published, archived)
+             VALUES ($1, $2, $3, 'human', $4, 0, 0)
              ON CONFLICT (site_id, address) DO NOTHING",
         )
         .bind(Uuid::new_v4().to_string())
@@ -1416,8 +1503,8 @@ impl FederationEngine {
 
             sqlx::query(
                 "INSERT INTO studio_thread_participants
-                    (thread_id, address, subscribed, trigger_policy)
-                 VALUES ($1, $2, 1, NULL)",
+                    (thread_id, address, subscribed, trigger_policy, last_seen_post_seq, consumed_post_seqs)
+                 VALUES ($1, $2, 1, NULL, 1, '[]')",
             )
             .bind(thread_id)
             .bind(&resolved_addr_str)
@@ -1448,7 +1535,626 @@ impl FederationEngine {
         })
     }
 
-    /// Build the full bootstrap payload for the Misakas Studio SPA.
+    async fn is_local_owner_addr_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        addr: &Address,
+    ) -> FedResult<bool> {
+        if addr.site != self.site_id() {
+            return Ok(false);
+        }
+        let local_owner_uuid = derive_local_owner_uuid(&self.public_key_b64())
+            .hyphenated()
+            .to_string();
+        if addr.discriminator_id() == Some(local_owner_uuid.as_str()) {
+            return Ok(true);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fed_users
+             WHERE site_id = $1 AND issuer = 'local' AND subject = 'local-owner' AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(addr.as_canonical())
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok(count > 0)
+    }
+
+    async fn count_active_site_admins_tx(&self, tx: &mut SqliteConnection) -> FedResult<usize> {
+        let rows = sqlx::query(
+            "SELECT id, address FROM fed_users WHERE site_id = $1 AND archived = 0",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut count = 0usize;
+        for r in rows {
+            let uid = parse_uuid(r.get::<&str, _>(0)).ok();
+            if let Ok(addr) = Address::from_str(r.get::<&str, _>(1)) {
+                let candidate = Actor {
+                    address: addr,
+                    is_human: true,
+                    user_id: uid,
+                };
+                if self.is_site_admin(&candidate) {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    /// Check whether `actor` owns any configured local worker resource (for `/fed/v1/local/workers` RBAC).
+    pub fn is_any_worker_owner(&self, actor: &Actor) -> bool {
+        if !actor.is_human || actor.address.site != self.site_id() {
+            return false;
+        }
+        if self.is_site_admin(actor) {
+            return true;
+        }
+        self.config.worker_local_owners.values().any(|owners| {
+            owners
+                .iter()
+                .any(|pat| actor.address.matches_acl_pattern(pat))
+        })
+    }
+
+    async fn is_agent_manager_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        actor: &Actor,
+        creator_addr: &str,
+        worker_address: &str,
+    ) -> FedResult<bool> {
+        if !actor.is_human {
+            return Ok(false);
+        }
+        if self.is_site_admin(actor) {
+            return Ok(true);
+        }
+        if let Ok(creator_parsed) = Address::from_str(creator_addr)
+            && same_account_id(&actor.address, &creator_parsed)
+        {
+            return Ok(true);
+        }
+        if let Ok(wa) = Address::from_str(worker_address) {
+            return self.is_worker_owner_or_admin_tx(tx, actor, &wa).await;
+        }
+        Ok(false)
+    }
+
+    // ========================================================================
+    // Unified Human Account Lifecycle (§1.5.5)
+    // ========================================================================
+
+    async fn lookup_local_human_by_address_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        addr_raw: &str,
+    ) -> FedResult<(Uuid, Address, String, bool, bool)> {
+        let parsed = Address::from_str(addr_raw.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid user address: {e}")))?;
+        if parsed.site != self.site_id() || !parsed.is_account() {
+            return Err(FedError::NotFound(format!(
+                "Local human account '{parsed}' not found"
+            )));
+        }
+        let target_id = parsed.discriminator_id().unwrap_or("");
+        let rows = sqlx::query(
+            "SELECT id, issuer, subject, address, display_name, archived
+             FROM fed_users
+             WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for row in rows {
+            let uid_str: String = row.get(0);
+            let issuer: String = row.get(1);
+            let subject: String = row.get(2);
+            let stored_addr_str: String = row.get(3);
+            let display_name: String = row.get(4);
+            let archived = row.get::<i64, _>(5) != 0;
+            if let Ok(stored_addr) = Address::from_str(&stored_addr_str)
+                && stored_addr.discriminator_id() == Some(target_id)
+            {
+                let uid = parse_uuid(&uid_str)?;
+                let is_owner = issuer == "local" && subject == "local-owner";
+                return Ok((uid, stored_addr, display_name, archived, is_owner));
+            }
+        }
+        Err(FedError::NotFound(format!(
+            "Local human account '{parsed}' not found"
+        )))
+    }
+
+    pub async fn archive_human_user(
+        &self,
+        actor: &Actor,
+        user_address: &str,
+    ) -> FedResult<Value> {
+        if !self.is_site_admin(actor) {
+            return Err(FedError::Forbidden(
+                "Only site_admin may archive human accounts".into(),
+            ));
+        }
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let now_str = dt_to_iso(now_dt);
+        let actor_addr = actor.address.as_canonical();
+
+        let mut tx = self.db.begin_write().await?;
+        let (uid, target_addr, display_name, _was_archived, is_owner) =
+            self.lookup_local_human_by_address_tx(&mut *tx, user_address).await?;
+        if is_owner || self.is_local_owner_addr_tx(&mut *tx, &target_addr).await? {
+            return Err(FedError::conflict(
+                "Cannot archive the implicit local-owner account",
+            ));
+        }
+        let target_actor = Actor {
+            address: target_addr.clone(),
+            is_human: true,
+            user_id: Some(uid),
+        };
+        if self.is_site_admin(&target_actor)
+            && self.count_active_site_admins_tx(&mut *tx).await? <= 1
+        {
+            return Err(FedError::conflict(
+                "Cannot archive or delete the sole active site_admin",
+            ));
+        }
+
+        self.materialize_expired_state_tx(&mut *tx, ExpiryScope::All, now_dt)
+            .await?;
+
+        let canonical = target_addr.as_canonical();
+        sqlx::query(
+            "UPDATE fed_users
+             SET archived = 1, archived_at = COALESCE(archived_at, $3), archived_by = COALESCE(archived_by, $4)
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(&now_str)
+        .bind(&actor_addr)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE fed_correspondents
+             SET archived = 1, archived_at = COALESCE(archived_at, $3), archived_by = COALESCE(archived_by, $4),
+                 updated_at = $5
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(&now_str)
+        .bind(&actor_addr)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        // Invalidate pending outbound holds originated by this human.
+        let outbound_hold_rows = sqlx::query(
+            "SELECT h.id, h.origin_delivery_id
+             FROM fed_holds h
+             JOIN fed_envelopes e
+               ON e.site_id = h.site_id AND e.origin_site = h.site_id AND e.message_id = h.message_id
+             WHERE h.site_id = $1 AND h.direction = 'outbound' AND h.status = 'pending'
+               AND e.from_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .fetch_all(&mut *tx)
+        .await?;
+        for hr in outbound_hold_rows {
+            let hid: String = hr.get(0);
+            let odid: Option<String> = hr.get(1);
+            sqlx::query(
+                "UPDATE fed_holds SET status = 'invalidated', decided_by = $2, decided_at = $3 WHERE id = $1",
+            )
+            .bind(&hid)
+            .bind(&actor_addr)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(delivery_id) = odid {
+                sqlx::query(
+                    "UPDATE fed_origin_deliveries
+                     SET status = 'withdrawn', last_error = 'Sender archived', updated_at = $2
+                     WHERE id = $1 AND status IN ('held_outbound', 'pending_outbound', 'pending')",
+                )
+                .bind(&delivery_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        self.unpublish_directory_resources_tx(&mut *tx, &canonical)
+            .await?;
+        tx.commit().await?;
+
+        let _ = self.sync_directory_unpublication(&target_addr).await;
+        self.publish_studio_event(
+            "account_archived",
+            None,
+            None,
+            &json!({ "address": canonical, "kind": "human" }),
+        );
+
+        Ok(json!({
+            "user_id": uid,
+            "address": canonical,
+            "display_name": display_name,
+            "archived": true,
+            "archived_at": now_str,
+        }))
+    }
+
+    pub async fn unarchive_human_user(
+        &self,
+        actor: &Actor,
+        user_address: &str,
+    ) -> FedResult<Value> {
+        if !self.is_site_admin(actor) {
+            return Err(FedError::Forbidden(
+                "Only site_admin may unarchive human accounts".into(),
+            ));
+        }
+        let now_ms = dt_to_ms(Utc::now());
+        let mut tx = self.db.begin_write().await?;
+        let (uid, target_addr, display_name, _was_archived, _is_owner) =
+            self.lookup_local_human_by_address_tx(&mut *tx, user_address).await?;
+        let canonical = target_addr.as_canonical();
+
+        sqlx::query(
+            "UPDATE fed_users
+             SET archived = 0, archived_at = NULL, archived_by = NULL
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE fed_correspondents
+             SET archived = 0, archived_at = NULL, archived_by = NULL, updated_at = $3
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        self.publish_studio_event(
+            "account_unarchived",
+            None,
+            None,
+            &json!({ "address": canonical, "kind": "human" }),
+        );
+
+        Ok(json!({
+            "user_id": uid,
+            "address": canonical,
+            "display_name": display_name,
+            "archived": false,
+        }))
+    }
+
+    pub async fn delete_human_user_explicit(
+        &self,
+        actor: &Actor,
+        user_address: &str,
+    ) -> FedResult<Value> {
+        if !self.is_site_admin(actor) {
+            return Err(FedError::Forbidden(
+                "Only site_admin may delete human accounts".into(),
+            ));
+        }
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let actor_addr = actor.address.as_canonical();
+        let deleted_addr = deleted_sentinel_address(self.site_id(), &self.public_key_b64())?
+            .as_canonical();
+
+        let mut tx = self.db.begin_write().await?;
+        let (uid, target_addr, _display_name, was_archived, is_owner) =
+            self.lookup_local_human_by_address_tx(&mut *tx, user_address).await?;
+        if is_owner || self.is_local_owner_addr_tx(&mut *tx, &target_addr).await? {
+            return Err(FedError::conflict(
+                "Cannot delete the implicit local-owner account",
+            ));
+        }
+        let target_actor = Actor {
+            address: target_addr.clone(),
+            is_human: true,
+            user_id: Some(uid),
+        };
+        if !was_archived
+            && self.is_site_admin(&target_actor)
+            && self.count_active_site_admins_tx(&mut *tx).await? <= 1
+        {
+            return Err(FedError::conflict(
+                "Cannot archive or delete the sole active site_admin",
+            ));
+        }
+
+        self.materialize_expired_state_tx(&mut *tx, ExpiryScope::All, now_dt)
+            .await?;
+
+        let canonical = target_addr.as_canonical();
+        let outbound_hold_rows = sqlx::query(
+            "SELECT h.id, h.origin_delivery_id
+             FROM fed_holds h
+             JOIN fed_envelopes e
+               ON e.site_id = h.site_id AND e.origin_site = h.site_id AND e.message_id = h.message_id
+             WHERE h.site_id = $1 AND h.direction = 'outbound' AND h.status = 'pending'
+               AND e.from_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .fetch_all(&mut *tx)
+        .await?;
+        for hr in outbound_hold_rows {
+            let hid: String = hr.get(0);
+            let odid: Option<String> = hr.get(1);
+            sqlx::query(
+                "UPDATE fed_holds SET status = 'invalidated', decided_by = $2, decided_at = $3 WHERE id = $1",
+            )
+            .bind(&hid)
+            .bind(&actor_addr)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(delivery_id) = odid {
+                sqlx::query(
+                    "UPDATE fed_origin_deliveries
+                     SET status = 'withdrawn', last_error = 'Sender deleted', updated_at = $2
+                     WHERE id = $1 AND status IN ('held_outbound', 'pending_outbound', 'pending')",
+                )
+                .bind(&delivery_id)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        // Delete personal & membership rows for this human.
+        sqlx::query("DELETE FROM studio_thread_participants WHERE address = $1")
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM studio_project_members
+             WHERE address = $1
+               AND project_id IN (SELECT id FROM studio_projects WHERE site_id = $2)",
+        )
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM studio_thread_post_receipts WHERE viewer_address = $1")
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+        for tbl in [
+            "studio_user_preferences",
+        ] {
+            let q = format!("DELETE FROM {tbl} WHERE site_id = $1 AND user_address = $2");
+            sqlx::query(&q)
+                .bind(self.site_id())
+                .bind(&canonical)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for tbl in [
+            "studio_user_pins",
+            "studio_user_archives",
+            "studio_user_virtual_dirs",
+            "studio_user_thread_dirs",
+            "studio_user_thread_drafts",
+        ] {
+            let q = format!("DELETE FROM {tbl} WHERE site_id = $1 AND viewer_address = $2");
+            sqlx::query(&q)
+                .bind(self.site_id())
+                .bind(&canonical)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "DELETE FROM fed_resource_shares
+             WHERE site_id = $1 AND (resource_address = $2 OR grantor_address = $2 OR grantee_address = $2)",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM fed_directory_resources WHERE site_id = $1 AND address = $2")
+            .bind(self.site_id())
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+
+        // Re-attribute historical audit/authorship references to `deleted@<site>~<deleted_uuid>`.
+        sqlx::query(
+            "UPDATE studio_thread_posts SET author = $1
+             WHERE author = $2 AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $3)",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_project_wiki SET updated_by = $1
+             WHERE updated_by = $2 AND project_id IN (SELECT id FROM studio_projects WHERE site_id = $3)",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE studio_projects SET creator = $1 WHERE site_id = $3 AND creator = $2")
+            .bind(&deleted_addr)
+            .bind(&canonical)
+            .bind(self.site_id())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE studio_agents SET creator_address = $1 WHERE site_id = $3 AND creator_address = $2",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_approval_history SET approver_address = $1 WHERE site_id = $3 AND approver_address = $2",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_thread_events SET actor = $1
+             WHERE actor = $2 AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $3)",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM fed_users WHERE site_id = $1 AND address = $2")
+            .bind(self.site_id())
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM fed_correspondents WHERE site_id = $1 AND address = $2")
+            .bind(self.site_id())
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        let _ = self.sync_directory_unpublication(&target_addr).await;
+        self.publish_studio_event(
+            "account_deleted",
+            None,
+            None,
+            &json!({ "address": canonical, "kind": "human" }),
+        );
+
+        Ok(json!({
+            "deleted": true,
+            "address": canonical,
+            "deleted_sentinel": deleted_addr,
+        }))
+    }
+
+    pub async fn is_viewer_active(&self, viewer: &Actor) -> bool {
+        self.ensure_account_active(viewer).await.is_ok()
+    }
+
+    pub async fn ensure_account_active(&self, actor: &Actor) -> FedResult<()> {
+        if let Ok(deleted) = deleted_sentinel_address(self.site_id(), &self.public_key_b64())
+            && actor.address == deleted
+        {
+            return Err(FedError::Forbidden(
+                "Deleted sentinel account cannot authenticate".into(),
+            ));
+        }
+        let canonical = actor.address.as_canonical();
+        if actor.is_human {
+            let arch = sqlx::query_scalar::<_, i64>(
+                "SELECT archived FROM fed_users WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&canonical)
+            .fetch_optional(self.db.pool())
+            .await?;
+            match arch {
+                Some(0) => Ok(()),
+                Some(_) => Err(FedError::Forbidden("Human account is archived".into())),
+                None => Err(FedError::Unauthorized("Unknown local human account".into())),
+            }
+        } else {
+            let arch = sqlx::query_scalar::<_, i64>(
+                "SELECT archived FROM fed_correspondents WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&canonical)
+            .fetch_optional(self.db.pool())
+            .await?;
+            match arch {
+                Some(0) => Ok(()),
+                Some(_) => Err(FedError::Forbidden("Agent account is archived".into())),
+                None => Err(FedError::Unauthorized("Unknown local agent account".into())),
+            }
+        }
+    }
+
+    /// Check whether `actor` holds RBAC permission to inspect or mutate `/fed/v1/gate/policy` (§9.2).
+    pub async fn can_access_gate_policy(&self, actor: &Actor) -> FedResult<bool> {
+        if !actor.is_human || actor.address.site != self.site_id() {
+            return Ok(false);
+        }
+        if self.is_site_admin(actor) || self.is_any_worker_owner(actor) {
+            return Ok(true);
+        }
+        let canonical = actor.address.as_canonical();
+        let owns_agent = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM studio_agents WHERE site_id = $1 AND creator_address = $2 LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .fetch_optional(self.db.pool())
+        .await?
+        .is_some();
+        if owns_agent {
+            return Ok(true);
+        }
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT capabilities_json FROM fed_correspondents WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+        for cap_json in rows {
+            if let Ok(cap) = serde_json::from_str::<Value>(&cap_json) {
+                if cap
+                    .get("owner")
+                    .and_then(Value::as_str)
+                    .is_some_and(|o| o == canonical)
+                {
+                    return Ok(true);
+                }
+                if cap
+                    .get("owners")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .any(|pat| actor.address.matches_acl_pattern(pat))
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    // ========================================================================
+    // Bootstrap & Identities (§1.5.5, §7.1, §7.2)
+    // ========================================================================
+
     pub async fn studio_bootstrap(
         &self,
         viewer: &Actor,
@@ -1457,15 +2163,33 @@ impl FederationEngine {
         let viewer_addr = viewer.address.as_canonical();
         let preferences = self.get_user_preferences(viewer).await?;
         let sites = self.list_studio_sites().await?;
-        let identities = self.list_studio_identities(workers).await?;
+        let mut identities = self.list_studio_identities(workers).await?;
         let worker_resources = self.list_studio_worker_resources(workers).await?;
         let projects = self.list_visible_projects(viewer).await?;
         let threads = self.list_visible_threads(viewer).await?;
+        let visible_thread_ids: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
+        self.redact_identities_for_threads(&mut identities, &visible_thread_ids);
+
         let wikis_by_project = self.list_global_wikis(viewer).await?;
-        let user_pinned_ids = self.list_user_pinned_threads(viewer).await?;
-        let user_archived_ids = self.list_user_archived_threads(viewer).await?;
+        let user_pinned_ids = self
+            .list_user_pinned_threads(viewer)
+            .await?
+            .into_iter()
+            .filter(|tid| visible_thread_ids.contains(tid))
+            .collect();
+        let user_archived_ids = self
+            .list_user_archived_threads(viewer)
+            .await?
+            .into_iter()
+            .filter(|tid| visible_thread_ids.contains(tid))
+            .collect();
         let user_virtual_dirs = self.list_user_virtual_dirs(viewer).await?;
-        let user_thread_dirs = self.list_user_thread_dirs(viewer).await?;
+        let user_thread_dirs = self
+            .list_user_thread_dirs(viewer)
+            .await?
+            .into_iter()
+            .filter(|(tid, _)| visible_thread_ids.contains(tid))
+            .collect();
         let user_thread_drafts = self.list_user_thread_drafts(viewer).await?;
         let mail_holds = self.list_studio_holds(viewer, None).await?;
         let mail_gate_policy = self.get_studio_gate_policy().await?;
@@ -1477,11 +2201,15 @@ impl FederationEngine {
             .map(|item| serde_json::to_value(item).map_err(anyhow::Error::from))
             .collect::<Result<Vec<Value>, _>>()?;
 
-        let raw_peers = self.list_peer_requests(None).await?;
-        let peer_requests = raw_peers
-            .into_iter()
-            .map(|item| serde_json::to_value(item).map_err(anyhow::Error::from))
-            .collect::<Result<Vec<Value>, _>>()?;
+        let peer_requests = if self.is_site_admin(viewer) {
+            self.list_peer_requests(None)
+                .await?
+                .into_iter()
+                .map(|item| serde_json::to_value(item).map_err(anyhow::Error::from))
+                .collect::<Result<Vec<Value>, _>>()?
+        } else {
+            Vec::new()
+        };
 
         Ok(StudioBootstrapDto {
             viewer: viewer_addr,
@@ -1511,9 +2239,68 @@ impl FederationEngine {
         })
     }
 
+    fn redact_identities_for_threads(
+        &self,
+        identities: &mut [StudioIdentityDto],
+        visible_thread_ids: &HashSet<String>,
+    ) {
+        for id in identities {
+            id.working_threads
+                .retain(|wt| visible_thread_ids.contains(&wt.id));
+            if let Some(ref oid) = id.origin_thread_id
+                && !visible_thread_ids.contains(oid)
+            {
+                id.origin_thread_id = None;
+                id.origin_thread_iid = None;
+                id.origin_thread_title = None;
+            }
+        }
+    }
+
+    pub async fn list_studio_identities_for_viewer(
+        &self,
+        viewer: &Actor,
+        workers: Option<&WorkerSupervisorSnapshot>,
+    ) -> FedResult<Vec<StudioIdentityDto>> {
+        let mut identities = self.list_studio_identities(workers).await?;
+        let threads = self.list_visible_threads(viewer).await?;
+        let visible_ids: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
+        self.redact_identities_for_threads(&mut identities, &visible_ids);
+        Ok(identities)
+    }
+
+    /// Project an arbitrary local address into a human-safe canonical string (`deleted@...` if unresolved).
+    pub async fn resolve_display_identity_or_deleted(&self, addr_str: &str) -> String {
+        let Ok(parsed) = Address::from_str(addr_str) else {
+            return addr_str.to_owned();
+        };
+        if parsed.site != self.site_id() {
+            return parsed.as_canonical();
+        }
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT (
+                EXISTS(SELECT 1 FROM fed_users WHERE site_id = $1 AND address = $2)
+                OR EXISTS(SELECT 1 FROM studio_agents WHERE site_id = $1 AND address = $2)
+                OR EXISTS(SELECT 1 FROM fed_correspondents WHERE site_id = $1 AND address = $2)
+            )",
+        )
+        .bind(self.site_id())
+        .bind(parsed.as_canonical())
+        .fetch_one(self.db.pool())
+        .await
+        .unwrap_or(0);
+        if exists != 0 {
+            parsed.as_canonical()
+        } else {
+            deleted_sentinel_address(self.site_id(), &self.public_key_b64())
+                .map(|a| a.as_canonical())
+                .unwrap_or_else(|_| addr_str.to_owned())
+        }
+    }
+
     async fn list_studio_sites(&self) -> FedResult<Vec<StudioSiteDto>> {
         let rows = sqlx::query(
-            "SELECT remote_site_id, endpoint, description, features, blocked
+            "SELECT remote_site_id, endpoint, description, features, blocked, trust_domain
              FROM fed_directory_sites
              WHERE site_id = $1
              ORDER BY CASE WHEN remote_site_id = $1 THEN 0 ELSE 1 END, remote_site_id ASC",
@@ -1529,6 +2316,7 @@ impl FederationEngine {
             let endpoint: String = row.get(1);
             let desc: String = row.get(2);
             let blocked: bool = row.get::<i64, _>(4) != 0;
+            let trust_domain: Option<String> = row.get(5);
             if id == self.site_id() {
                 seen_local = true;
             }
@@ -1538,7 +2326,9 @@ impl FederationEngine {
                 } else {
                     desc
                 },
-                trust_domain: format!("spiffe://misakas.mesh/site/{id}"),
+                trust_domain: trust_domain
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("spiffe://misakas.mesh/site/{id}")),
                 subnet: endpoint,
                 transport: if self.config.require_spiffe_peers {
                     "SPIFFE mTLS".into()
@@ -1555,6 +2345,12 @@ impl FederationEngine {
         }
         if !seen_local {
             let local_id = self.site_id().to_owned();
+            let local_td = self
+                .config
+                .spiffe_svid
+                .as_ref()
+                .map(|s| s.current_spiffe_id().as_str().to_owned())
+                .unwrap_or_else(|| format!("spiffe://misakas.mesh/site/{local_id}"));
             sites.insert(
                 0,
                 StudioSiteDto {
@@ -1563,7 +2359,7 @@ impl FederationEngine {
                     } else {
                         self.config.description.clone()
                     },
-                    trust_domain: format!("spiffe://misakas.mesh/site/{local_id}"),
+                    trust_domain: local_td,
                     subnet: self.config.endpoint.clone(),
                     transport: if self.config.require_spiffe_peers {
                         "SPIFFE mTLS".into()
@@ -1578,8 +2374,7 @@ impl FederationEngine {
         Ok(sites)
     }
 
-    /// Build `<name>~<uuid>@<site>` (and published) identities from `fed_users`,
-    /// `fed_correspondents`, `fed_directory_resources`, and live `workers`.
+    /// Build identities from `fed_users`, `fed_correspondents`, `studio_agents`, and `fed_directory_resources`.
     pub async fn list_studio_identities(
         &self,
         workers: Option<&WorkerSupervisorSnapshot>,
@@ -1593,7 +2388,6 @@ impl FederationEngine {
 
         let mut map: BTreeMap<String, StudioIdentityDto> = BTreeMap::new();
 
-        // Active turns or running studio runs indicate busy agents.
         let mut busy_convs: HashSet<String> = sqlx::query_scalar::<_, String>(
             "SELECT DISTINCT conversation_address
              FROM fed_turns
@@ -1615,9 +2409,9 @@ impl FederationEngine {
         .await?;
         busy_convs.extend(busy_agents);
 
-        // 1. Local authenticated users (`fed_users`).
+        // 1. Local authenticated humans (`fed_users`).
         let user_rows = sqlx::query(
-            "SELECT issuer, subject, address, display_name
+            "SELECT issuer, subject, address, display_name, archived, archived_at
              FROM fed_users
              WHERE site_id = $1
              ORDER BY created_at ASC",
@@ -1631,6 +2425,8 @@ impl FederationEngine {
             let subject: String = row.get(1);
             let addr_str: String = row.get(2);
             let display_name: String = row.get(3);
+            let archived = row.get::<i64, _>(4) != 0;
+            let archived_at: Option<String> = row.get(5);
             if let Ok(addr) = Address::from_str(&addr_str) {
                 let role = if issuer == "local" && subject == "local-owner" {
                     "Local Owner"
@@ -1655,11 +2451,13 @@ impl FederationEngine {
                         context_window: None,
                         sandbox_mode: None,
                         reasoning_effort: None,
-                        status: "online".into(),
+                        status: if archived { "archived".into() } else { "online".into() },
                         worker_address: None,
                         creator: None,
-                        archived: false,
-                        archived_at: None,
+                        archived,
+                        archived_at,
+                        workspace_id: None,
+                        permission_policy_version: None,
                         origin_thread_id: None,
                         origin_thread_iid: None,
                         origin_thread_title: None,
@@ -1669,9 +2467,9 @@ impl FederationEngine {
             }
         }
 
-        // 2. Local human correspondents (`fed_correspondents`, skipping services and spawned agents).
+        // 2. Local human correspondents (`fed_correspondents`).
         let corr_rows = sqlx::query(
-            "SELECT address, description
+            "SELECT address, description, archived, archived_at
              FROM fed_correspondents
              WHERE site_id = $1 AND parent_service_address IS NULL AND kind = 'human'
              ORDER BY created_at ASC",
@@ -1683,6 +2481,8 @@ impl FederationEngine {
         for row in corr_rows {
             let addr_str: String = row.get(0);
             let description: String = row.get(1);
+            let archived = row.get::<i64, _>(2) != 0;
+            let archived_at: Option<String> = row.get(3);
             let Ok(addr) = Address::from_str(&addr_str) else {
                 continue;
             };
@@ -1702,11 +2502,13 @@ impl FederationEngine {
                 context_window: None,
                 sandbox_mode: None,
                 reasoning_effort: None,
-                status: "online".into(),
+                status: if archived { "archived".into() } else { "online".into() },
                 worker_address: None,
                 creator: None,
-                archived: false,
-                archived_at: None,
+                archived,
+                archived_at,
+                workspace_id: None,
+                permission_policy_version: None,
                 origin_thread_id: None,
                 origin_thread_iid: None,
                 origin_thread_title: None,
@@ -1714,7 +2516,7 @@ impl FederationEngine {
             });
         }
 
-        // Collect active thread references per agent for profile provenance.
+        // Collect participating thread refs per agent.
         let mut working_map: BTreeMap<String, Vec<AgentThreadRefDto>> = BTreeMap::new();
         let mut seen_work: HashSet<(String, String)> = HashSet::new();
         let work_rows = sqlx::query(
@@ -1769,11 +2571,11 @@ impl FederationEngine {
             })
             .unwrap_or_default();
 
-        // 3. Explicitly spawned local agent mailboxes (`studio_agents`).
-        // Fresh sites have ZERO local agents until spawned.
+        // 3. Explicitly spawned local agent accounts (`studio_agents`).
         let agent_rows = sqlx::query(
             "SELECT a.address, a.name, a.display_name, a.worker_address, a.harness,
-                    a.model, a.reasoning_effort, a.sandbox_mode, a.creator_address, a.origin_thread_id,
+                    a.workspace_id, a.model, a.reasoning_effort, a.sandbox_mode,
+                    a.permission_policy_version, a.creator_address, a.origin_thread_id,
                     a.archived, a.archived_at, t.iid, t.title
              FROM studio_agents a
              LEFT JOIN studio_threads t ON t.id = a.origin_thread_id
@@ -1790,15 +2592,17 @@ impl FederationEngine {
             let display_name: String = row.get(2);
             let worker_address: String = row.get(3);
             let harness: String = row.get(4);
-            let model: String = row.get(5);
-            let reasoning_effort: String = row.get(6);
-            let sandbox_mode: String = row.get(7);
-            let creator_address: String = row.get(8);
-            let origin_thread_id: Option<String> = row.get(9);
-            let archived: bool = row.get::<i64, _>(10) != 0;
-            let archived_at: Option<String> = row.get(11);
-            let origin_thread_iid: Option<i64> = row.get(12);
-            let origin_thread_title: Option<String> = row.get(13);
+            let workspace_id: String = row.get(5);
+            let model: String = row.get(6);
+            let reasoning_effort: String = row.get(7);
+            let sandbox_mode: String = row.get(8);
+            let policy_ver: i64 = row.get(9);
+            let creator_address: String = row.get(10);
+            let origin_thread_id: Option<String> = row.get(11);
+            let archived: bool = row.get::<i64, _>(12) != 0;
+            let archived_at: Option<String> = row.get(13);
+            let origin_thread_iid: Option<i64> = row.get(14);
+            let origin_thread_title: Option<String> = row.get(15);
 
             let Ok(addr) = Address::from_str(&addr_str) else {
                 continue;
@@ -1853,6 +2657,8 @@ impl FederationEngine {
                     creator: (!creator_address.is_empty()).then_some(creator_address),
                     archived,
                     archived_at,
+                    workspace_id: (!workspace_id.is_empty()).then_some(workspace_id),
+                    permission_policy_version: Some(policy_ver.max(1) as u64),
                     origin_thread_id,
                     origin_thread_iid,
                     origin_thread_title,
@@ -1861,8 +2667,7 @@ impl FederationEngine {
             );
         }
 
-        // 4. Cached REMOTE directory identities (`fed_directory_resources` from peer sites).
-        // Local resources stay in `worker_resources` until explicitly spawned into `studio_agents`.
+        // 4. Cached remote directory identities (`fed_directory_resources` from peer sites).
         let dir_rows = sqlx::query(
             "SELECT address, resource_site, kind, description, capabilities
              FROM fed_directory_resources
@@ -1887,14 +2692,8 @@ impl FederationEngine {
                 continue;
             };
             let is_human = kind_raw == "human";
-            let harness = caps
-                .get("harness")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let model = caps
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let harness = caps.get("harness").and_then(Value::as_str).map(str::to_owned);
+            let model = caps.get("model").and_then(Value::as_str).map(str::to_owned);
             let context_window = caps
                 .get("contextWindow")
                 .or_else(|| caps.get("context_window"))
@@ -1942,10 +2741,21 @@ impl FederationEngine {
                     sandbox_mode,
                     reasoning_effort,
                     status: "online".into(),
-                    worker_address: None,
-                    creator: None,
+                    worker_address: caps
+                        .get("workerAddress")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    creator: caps
+                        .get("creator")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     archived: false,
                     archived_at: None,
+                    workspace_id: caps
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    permission_policy_version: None,
                     origin_thread_id: None,
                     origin_thread_iid: None,
                     origin_thread_title: None,
@@ -1972,12 +2782,31 @@ impl FederationEngine {
         .into_iter()
         .collect();
 
-        // 1. Local registered services/agent resources (`fed_correspondents`), skipping spawned mailboxes & conversations.
+        // Lookup configured worker permissions from `site.workers.entries[]`.
+        let configured_perm_by_harness: HashMap<String, String> = self
+            .config
+            .worker_entries
+            .iter()
+            .filter_map(|e| {
+                let h = e
+                    .harness
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| e.name.trim())
+                    .to_ascii_lowercase();
+                e.permission
+                    .as_deref()
+                    .and_then(|p| normalize_permission(p).ok().flatten())
+                    .map(|p| (h, p.to_owned()))
+            })
+            .collect();
+
         let corr_rows = sqlx::query(
             "SELECT id, address, kind, description, capabilities, last_harness
              FROM fed_correspondents
              WHERE site_id = $1 AND parent_service_address IS NULL
-               AND kind IN ('service', 'agent')
+               AND kind = 'service' AND archived = 0
              ORDER BY address ASC",
         )
         .bind(self.site_id())
@@ -2006,6 +2835,12 @@ impl FederationEngine {
                 .get("model")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let permission = caps
+                .get("permission")
+                .and_then(Value::as_str)
+                .and_then(|p| normalize_permission(p).ok().flatten())
+                .map(str::to_owned)
+                .or_else(|| configured_perm_by_harness.get(&harness.to_ascii_lowercase()).cloned());
             let owners: Vec<String> = self
                 .resolve_local_resource_owners(&addr)
                 .await
@@ -2027,6 +2862,7 @@ impl FederationEngine {
                     site: addr.site,
                     harness,
                     default_model,
+                    permission,
                     status: "online".into(),
                     description,
                     owners,
@@ -2035,13 +2871,12 @@ impl FederationEngine {
             );
         }
 
-        // 2. Overlay or append locally supervised workers from `WorkerSupervisorSnapshot`.
         if let Some(snap) = workers {
             for w in &snap.workers {
                 let clean_name = sanitize_local_part(&w.name, "worker");
-                let mut matched_addr: Option<String> = out_map
+                let matched_addr: Option<String> = out_map
                     .values()
-                    .find(|res| res.site == self.site_id() && res.name == clean_name)
+                    .find(|res| res.site == self.site_id() && res.name.eq_ignore_ascii_case(&clean_name))
                     .map(|res| res.address.clone());
                 let status = if w.state == "running" {
                     "online"
@@ -2069,16 +2904,19 @@ impl FederationEngine {
                         .collect(),
                     None => Vec::new(),
                 };
-                let _ = matched_addr.take();
+                let permission = configured_perm_by_harness
+                    .get(&w.harness.to_ascii_lowercase())
+                    .cloned();
                 out_map.insert(
                     addr_str.clone(),
                     WorkerResourceDto {
-                        id: format!("worker-{}", clean_name),
+                        id: format!("worker-{clean_name}"),
                         address: addr_str,
                         name: clean_name,
                         site: self.site_id().to_owned(),
                         harness: w.harness.clone(),
                         default_model: None,
+                        permission,
                         status: status.into(),
                         description: format!("Local {} worker ({})", w.harness, w.state),
                         owners,
@@ -2088,7 +2926,7 @@ impl FederationEngine {
             }
         }
 
-        // 3. Cached remote directory resources (`fed_directory_resources`).
+        // Cached remote directory service resources.
         let dir_rows = sqlx::query(
             "SELECT address, resource_site, description, capabilities
              FROM fed_directory_resources
@@ -2107,6 +2945,9 @@ impl FederationEngine {
             let Ok(addr) = Address::from_str(&addr_str) else {
                 continue;
             };
+            if addr.is_account() {
+                continue;
+            }
             let description: String = row.get(2);
             let caps = parse_json(row.get::<&str, _>(3)).unwrap_or_else(|_| json!({}));
             let harness = caps
@@ -2117,6 +2958,11 @@ impl FederationEngine {
             let default_model = caps
                 .get("model")
                 .and_then(Value::as_str)
+                .map(str::to_owned);
+            let permission = caps
+                .get("permission")
+                .and_then(Value::as_str)
+                .and_then(|p| normalize_permission(p).ok().flatten())
                 .map(str::to_owned);
             let owners = self
                 .resolve_local_resource_owners(&addr)
@@ -2139,6 +2985,7 @@ impl FederationEngine {
                     site: addr.site,
                     harness,
                     default_model,
+                    permission,
                     status: "online".into(),
                     description,
                     owners,
@@ -2150,53 +2997,222 @@ impl FederationEngine {
         Ok(out_map.into_values().collect())
     }
 
-    /// Spawn a persistent local agent mailbox (`<name>~<uuid>@<site>`) backed by a worker resource.
+    // ========================================================================
+    // Agent Spawn, Edit, Rename, Archive/Unarchive & Explicit DELETE (§1.5.3-1.5.5)
+    // ========================================================================
+
+    async fn resolve_local_worker_spec(
+        &self,
+        worker_addr_raw: &str,
+        workers: Option<&WorkerSupervisorSnapshot>,
+    ) -> FedResult<WorkerResourceDto> {
+        let resources = self.list_studio_worker_resources(workers).await?;
+        let found = resources.into_iter().find(|r| {
+            r.site == self.site_id()
+                && (r.address.eq_ignore_ascii_case(worker_addr_raw)
+                    || r.name.eq_ignore_ascii_case(worker_addr_raw))
+        });
+        found.ok_or_else(|| {
+            FedError::NotFound(format!("Local worker resource '{worker_addr_raw}' not found"))
+        })
+    }
+
+    async fn evaluate_worker_spawn_policy_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        actor: &Actor,
+        worker_addr: &Address,
+        now: DateTime<Utc>,
+    ) -> FedResult<()> {
+        let policy_row = sqlx::query(
+            "SELECT access_mode, allow_json, hold_json, approvers_json, sharable, unmatched_action
+             FROM fed_agent_policies
+             WHERE site_id = $1 AND agent_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(worker_addr.as_canonical())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = policy_row else {
+            return Ok(());
+        };
+
+        let access_mode: String = row.get(0);
+        let allow: Vec<String> = serde_json::from_str(row.get::<&str, _>(1)).unwrap_or_default();
+        let hold: Vec<String> = serde_json::from_str(row.get::<&str, _>(2)).unwrap_or_default();
+        let _approvers: Vec<String> =
+            serde_json::from_str(row.get::<&str, _>(3)).unwrap_or_default();
+        let _sharable: bool = row.get::<i64, _>(4) != 0;
+        let unmatched_action: String = row.get(5);
+
+        if access_mode == "local" && actor.address.site != self.site_id() {
+            return Err(FedError::Forbidden(
+                "Local-mode worker resource rejects remote spawn".into(),
+            ));
+        }
+
+        if self
+            .is_worker_owner_or_admin_tx(&mut *tx, actor, worker_addr)
+            .await?
+        {
+            return Ok(());
+        }
+
+        let matches_allow = allow
+            .iter()
+            .any(|p| actor.address.matches_acl_pattern(p));
+        if matches_allow {
+            return Ok(());
+        }
+
+        let has_share = self
+            .has_active_local_gate_share_tx(&mut *tx, worker_addr, &actor.address, now)
+            .await?;
+        if has_share {
+            return Ok(());
+        }
+
+        let matches_hold = hold.iter().any(|p| actor.address.matches_acl_pattern(p));
+        if matches_hold || unmatched_action == "hold" {
+            return Err(FedError::Forbidden(format!(
+                "Worker resource '{}' spawn requires owner approval or standing share",
+                worker_addr
+            )));
+        }
+        if unmatched_action == "allow" {
+            return Ok(());
+        }
+        Err(FedError::Forbidden(format!(
+            "Worker resource '{}' spawn denied by policy",
+            worker_addr
+        )))
+    }
+
     pub async fn spawn_studio_agent(
         &self,
         actor: &Actor,
         req: SpawnAgentReq,
         workers: Option<&WorkerSupervisorSnapshot>,
     ) -> FedResult<StudioIdentityDto> {
+        self.spawn_studio_agent_with_idempotency(actor, req, workers, None)
+            .await
+    }
+
+    pub async fn spawn_studio_agent_with_idempotency(
+        &self,
+        actor: &Actor,
+        req: SpawnAgentReq,
+        workers: Option<&WorkerSupervisorSnapshot>,
+        idempotency_key: Option<&str>,
+    ) -> FedResult<StudioIdentityDto> {
         if !actor.is_human {
             return Err(FedError::Forbidden(
                 "Only authenticated humans can spawn agent accounts".into(),
             ));
         }
+        let idem_key = validate_idempotency_key_header(idempotency_key)?;
         let worker_addr_raw = req.worker_address.trim();
         if worker_addr_raw.is_empty() {
             return Err(FedError::BadRequest("workerAddress is required".into()));
         }
-        let resources = self.list_studio_worker_resources(workers).await?;
-        let resource = resources
-            .into_iter()
-            .find(|r| r.address == worker_addr_raw || r.name == worker_addr_raw);
-        let (worker_address, harness, default_model) = match resource {
-            Some(r) => (r.address, r.harness, r.default_model),
-            None => {
-                let parsed = Address::from_str(worker_addr_raw).map_err(|_| {
-                    FedError::NotFound(format!("Worker resource '{worker_addr_raw}' not found"))
-                })?;
-                (parsed.as_canonical(), "misaka".into(), None)
-            }
-        };
 
-        let base_harness = sanitize_local_part(&harness, "agent");
-        let chosen_short = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw_name) => {
-                let clean = sanitize_local_part(raw_name, &base_harness);
-                if clean.len() < 2 {
-                    return Err(FedError::BadRequest(
-                        "Agent name must contain at least 2 valid characters".into(),
+        // Check whether `worker_address` targets a remote site (`<worker>@<remote_site>`).
+        if let Ok(parsed_worker) = Address::from_str(worker_addr_raw)
+            && parsed_worker.site != self.site_id()
+        {
+            if parsed_worker.is_account() {
+                return Err(FedError::BadRequest(
+                    "workerAddress must be a bare Worker Resource (<worker>@<site>)".into(),
+                ));
+            }
+            return self
+                .proxy_remote_agent_spawn(actor, &parsed_worker, &req, idem_key.as_deref())
+                .await;
+        }
+
+        self.spawn_local_agent_inner(
+            actor,
+            req,
+            workers,
+            idem_key.as_deref(),
+            "/fed/v1/studio/agents",
+        )
+        .await
+    }
+
+    async fn spawn_local_agent_inner(
+        &self,
+        actor: &Actor,
+        req: SpawnAgentReq,
+        workers: Option<&WorkerSupervisorSnapshot>,
+        idempotency_key: Option<&str>,
+        endpoint: &str,
+    ) -> FedResult<StudioIdentityDto> {
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let now_str = dt_to_iso(now_dt);
+
+        let intent_hash = canonical_hash(&json!({
+            "actor": actor.address.as_canonical(),
+            "display_name": req.display_name,
+            "initial_policy": req.initial_policy,
+            "model": req.model,
+            "name": req.name,
+            "origin_thread_id": req.origin_thread_id,
+            "reasoning_effort": req.reasoning_effort,
+            "sandbox_mode": req.sandbox_mode,
+            "worker_address": req.worker_address,
+        }))
+        .map_err(FedError::Internal)?;
+        let actor_key = actor_idempotency_key(actor);
+
+        if let Some(key) = idempotency_key {
+            let existing = sqlx::query(
+                "SELECT intent_hash, response_json FROM fed_idempotency_keys
+                 WHERE site_id = $1 AND actor_key = $2 AND endpoint = $3 AND idempotency_key = $4
+                   AND expires_at > $5",
+            )
+            .bind(self.site_id())
+            .bind(&actor_key)
+            .bind(endpoint)
+            .bind(key)
+            .bind(now_ms)
+            .fetch_optional(self.db.pool())
+            .await?;
+            if let Some(r) = existing {
+                let stored_hash: String = r.get(0);
+                if stored_hash != intent_hash {
+                    return Err(FedError::conflict(
+                        "Idempotency-Key reused with different spawn payload",
                     ));
                 }
-                clean
+                let cached: StudioIdentityDto = serde_json::from_str(r.get::<&str, _>(1))
+                    .map_err(|e| FedError::Internal(e.into()))?;
+                return Ok(cached);
             }
+        }
+
+        let worker_res = self
+            .resolve_local_worker_spec(req.worker_address.trim(), workers)
+            .await?;
+        let worker_address = worker_res.address.clone();
+        let worker_addr_parsed = Address::from_str(&worker_address)
+            .map_err(|e| FedError::BadRequest(format!("Invalid worker address: {e}")))?;
+        let harness = worker_res.harness.clone();
+        let default_model = worker_res.default_model.clone();
+
+        let sandbox_mode = normalize_agent_permission_opt(req.sandbox_mode.as_deref())?
+            .unwrap_or_default();
+
+        let chosen_short = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_name) => validate_explicit_agent_name(raw_name)?,
             None => {
-                // Auto-generate a readable unique `<harness>-<adj>-<hex>` name.
                 const ADJECTIVES: &[&str] = &[
                     "amber", "brisk", "calm", "delta", "ember", "frost", "hazel", "ivory",
                     "lumen", "nova", "orbit", "prism", "pulse", "quark", "relay", "solar",
                 ];
+                let base_harness = sanitize_local_part(&harness, "agent");
                 let existing_names: HashSet<String> = self
                     .list_studio_identities(None)
                     .await?
@@ -2208,7 +3224,9 @@ impl FederationEngine {
                 for _ in 0..16 {
                     let adj = ADJECTIVES[(Uuid::new_v4().as_u128() as usize) % ADJECTIVES.len()];
                     let cand = format!("{base_harness}-{adj}-{}", short_hex(3));
-                    if !existing_names.contains(&cand.to_ascii_lowercase()) {
+                    if !existing_names.contains(&cand.to_ascii_lowercase())
+                        && !cand.eq_ignore_ascii_case("deleted")
+                    {
                         picked = cand;
                         break;
                     }
@@ -2217,7 +3235,8 @@ impl FederationEngine {
             }
         };
 
-        let agent_uuid = Uuid::new_v4();
+        let agent_uuid = new_uuid_v4();
+        let workspace_id = agent_uuid.hyphenated().to_string();
         let addr = Address::with_id(&chosen_short, &agent_uuid, self.site_id())
             .map_err(|e| FedError::BadRequest(format!("Invalid agent name: {e}")))?;
         let canonical = addr.as_canonical();
@@ -2243,8 +3262,6 @@ impl FederationEngine {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_default();
-        let sandbox_mode = normalize_agent_permission_opt(req.sandbox_mode.as_deref())?
-            .unwrap_or_default();
         let origin_thread_id = req
             .origin_thread_id
             .as_deref()
@@ -2252,61 +3269,106 @@ impl FederationEngine {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let creator_addr = actor.address.as_canonical();
-        let now = now_iso();
 
         let mut tx = self.db.begin_write().await?;
-        self.ensure_local_name_unique_tx(&mut tx, addr.short_name(), None)
-            .await?;
 
-        if let Some(ref tid) = origin_thread_id {
-            let exists: bool = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS(SELECT 1 FROM studio_threads WHERE site_id = $1 AND id = $2)",
+        // Re-check Idempotency-Key inside write tx.
+        if let Some(key) = idempotency_key {
+            let existing = sqlx::query(
+                "SELECT intent_hash, response_json FROM fed_idempotency_keys
+                 WHERE site_id = $1 AND actor_key = $2 AND endpoint = $3 AND idempotency_key = $4
+                   AND expires_at > $5",
             )
             .bind(self.site_id())
-            .bind(tid)
-            .fetch_one(&mut *tx)
-            .await?
-                != 0;
-            if !exists {
-                return Err(FedError::NotFound(format!("Origin thread '{tid}' not found")));
+            .bind(&actor_key)
+            .bind(endpoint)
+            .bind(key)
+            .bind(now_ms)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(r) = existing {
+                let stored_hash: String = r.get(0);
+                if stored_hash != intent_hash {
+                    return Err(FedError::conflict(
+                        "Idempotency-Key reused with different spawn payload",
+                    ));
+                }
+                let cached: StudioIdentityDto = serde_json::from_str(r.get::<&str, _>(1))
+                    .map_err(|e| FedError::Internal(e.into()))?;
+                return Ok(cached);
             }
         }
 
+        // Enforce worker spawn policy & worker_ceiling (§1.5.3).
+        self.evaluate_worker_spawn_policy_tx(&mut *tx, actor, &worker_addr_parsed, now_dt)
+            .await?;
+
+        let ceiling = crate::federation::gate::resolve_worker_ceiling(
+            worker_res.permission.as_deref(),
+            self.config.default_worker_permission.as_deref(),
+        );
+        if !sandbox_mode.is_empty()
+            && perm_rank(&sandbox_mode).unwrap_or(0) > perm_rank(ceiling).unwrap_or(2)
+            && !self
+                .is_worker_owner_or_admin_tx(&mut *tx, actor, &worker_addr_parsed)
+                .await?
+        {
+            return Err(FedError::Forbidden(format!(
+                "Requested sandbox_mode '{sandbox_mode}' exceeds worker ceiling '{ceiling}'"
+            )));
+        }
+
+        self.ensure_local_name_unique_tx(&mut tx, addr.short_name(), None)
+            .await?;
+
         sqlx::query(
             "INSERT INTO studio_agents
-                (address, site_id, name, display_name, worker_address, harness,
-                 model, reasoning_effort, sandbox_mode, creator_address, origin_thread_id,
-                 archived, archived_at, archived_by, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0, NULL, NULL, $12, $12)",
+                (address, site_id, agent_id, name, display_name, worker_address, harness,
+                 workspace_id, model, reasoning_effort, sandbox_mode,
+                 permission_policy_version, permission_updated_at,
+                 creator_address, origin_thread_id, archived, archived_at, archived_by,
+                 created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, 0, NULL, NULL, $15, $15)",
         )
         .bind(&canonical)
         .bind(self.site_id())
+        .bind(&workspace_id)
         .bind(&chosen_short)
         .bind(&display_name)
         .bind(&worker_address)
         .bind(&harness)
+        .bind(&workspace_id)
         .bind(&model)
         .bind(&reasoning_effort)
         .bind(&sandbox_mode)
+        .bind(now_ms)
         .bind(&creator_addr)
         .bind(&origin_thread_id)
-        .bind(&now)
+        .bind(&now_str)
         .execute(&mut *tx)
         .await?;
 
+        let binding = HarnessBinding {
+            session_id: String::new(),
+            harness: harness.clone(),
+            worker_id: String::new(),
+            permission: sandbox_mode.clone(),
+        };
         let caps = json!({
             "harness": harness,
             "model": (!model.is_empty()).then_some(&model),
             "reasoningEffort": (!reasoning_effort.is_empty()).then_some(&reasoning_effort),
             "sandboxMode": (!sandbox_mode.is_empty()).then_some(&sandbox_mode),
             "workerAddress": worker_address,
+            "workspaceId": workspace_id,
             "creator": creator_addr,
             "displayName": display_name,
         });
         sqlx::query(
             "INSERT INTO fed_correspondents
-                (id, site_id, address, kind, description, capabilities, published, last_harness)
-             VALUES ($1, $2, $3, $4, $5, $6, 0, $7)
+                (id, site_id, address, kind, description, capabilities, published,
+                 harness_binding, last_harness, archived)
+             VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, 0)
              ON CONFLICT (site_id, address) DO NOTHING",
         )
         .bind(Uuid::new_v4().to_string())
@@ -2315,138 +3377,357 @@ impl FederationEngine {
         .bind(CorrespondentKind::Conversation.as_str())
         .bind(&display_name)
         .bind(to_json(&caps)?)
+        .bind(to_json(&binding)?)
         .bind((!harness.is_empty()).then_some(&harness))
         .execute(&mut *tx)
         .await?;
 
-        if let Some(ref tid) = origin_thread_id {
+        // Seed initial AgentPolicy (§1.5.3).
+        let seeded_policy: Option<AgentPolicyRule> = if let Some(mut pol) = req.initial_policy {
+            pol.agent_address = canonical.clone();
+            Some(pol)
+        } else if !self.is_local_mode() {
+            Some(AgentPolicyRule {
+                agent_address: canonical.clone(),
+                access_mode: "local".into(),
+                allow: vec![creator_addr.clone()],
+                hold: Vec::new(),
+                approvers: vec![creator_addr.clone()],
+                sharable: true,
+                unmatched_action: "hold".into(),
+            })
+        } else {
+            None
+        };
+        if let Some(pol) = seeded_policy {
             sqlx::query(
-                "INSERT INTO studio_thread_participants
-                    (thread_id, address, subscribed, trigger_policy)
-                 VALUES ($1, $2, 1, 'mention')
-                 ON CONFLICT (thread_id, address) DO UPDATE SET
-                    subscribed = 1",
+                "INSERT INTO fed_agent_policies
+                    (site_id, agent_address, access_mode, allow_json, hold_json,
+                     approvers_json, sharable, unmatched_action)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             )
-            .bind(tid)
+            .bind(self.site_id())
             .bind(&canonical)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(format!("ev-{}", short_hex(8)))
-            .bind(tid)
-            .bind(&creator_addr)
-            .bind(format!(
-                "Spawned agent @{} ({})",
-                visible_identity_addr(&canonical),
-                harness
-            ))
-            .bind((!model.is_empty()).then(|| format!("model: {model}")))
-            .bind(&now)
+            .bind(&pol.access_mode)
+            .bind(to_json(&pol.allow)?)
+            .bind(to_json(&pol.hold)?)
+            .bind(to_json(&pol.approvers)?)
+            .bind(if pol.sharable { 1i64 } else { 0i64 })
+            .bind(&pol.unmatched_action)
             .execute(&mut *tx)
             .await?;
         }
+
+        // Only enroll in local `studio_threads` if `origin_thread_id` exists locally (cross-site spawns omit FK).
+        let mut local_origin_exists = false;
+        if let Some(ref tid) = origin_thread_id {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM studio_threads WHERE site_id = $1 AND id = $2)",
+            )
+            .bind(self.site_id())
+            .bind(tid)
+            .fetch_one(&mut *tx)
+            .await?;
+            if exists != 0 {
+                local_origin_exists = true;
+                let head_seq: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(seq), 0) FROM studio_thread_posts WHERE thread_id = $1",
+                )
+                .bind(tid)
+                .fetch_one(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO studio_thread_participants
+                        (thread_id, address, subscribed, trigger_policy, last_seen_post_seq, consumed_post_seqs)
+                     VALUES ($1, $2, 1, 'mention', $3, '[]')
+                     ON CONFLICT (thread_id, address) DO UPDATE SET subscribed = 1",
+                )
+                .bind(tid)
+                .bind(&canonical)
+                .bind(head_seq)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(format!("ev-{}", short_hex(8)))
+                .bind(tid)
+                .bind(&creator_addr)
+                .bind(format!(
+                    "Spawned agent @{} ({})",
+                    visible_identity_addr(&canonical),
+                    harness
+                ))
+                .bind((!model.is_empty()).then(|| format!("model: {model}")))
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        // Persist Idempotency-Key response before commit.
+        let identity = StudioIdentityDto {
+            address: canonical.clone(),
+            name: chosen_short.clone(),
+            site: self.site_id().to_owned(),
+            kind: "agent".into(),
+            display_name: display_name.clone(),
+            role: format!(
+                "{} agent{}",
+                if harness.is_empty() { "misaka" } else { &harness },
+                if model.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {model}")
+                }
+            ),
+            harness: (!harness.is_empty()).then_some(harness.clone()),
+            model: (!model.is_empty()).then_some(model.clone()),
+            context_window: None,
+            sandbox_mode: (!sandbox_mode.is_empty()).then_some(sandbox_mode.clone()),
+            reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort.clone()),
+            status: "online".into(),
+            worker_address: Some(worker_address.clone()),
+            creator: Some(creator_addr.clone()),
+            archived: false,
+            archived_at: None,
+            workspace_id: Some(workspace_id.clone()),
+            permission_policy_version: Some(1),
+            origin_thread_id: origin_thread_id.clone(),
+            origin_thread_iid: None,
+            origin_thread_title: None,
+            working_threads: Vec::new(),
+        };
+        if let Some(key) = idempotency_key {
+            let resp_json = to_json(&identity)?;
+            sqlx::query(
+                "INSERT OR REPLACE INTO fed_idempotency_keys
+                    (site_id, actor_key, endpoint, idempotency_key, intent_hash, status_code, response_json, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, 201, $6, $7)",
+            )
+            .bind(self.site_id())
+            .bind(&actor_key)
+            .bind(endpoint)
+            .bind(key)
+            .bind(&intent_hash)
+            .bind(&resp_json)
+            .bind(now_ms + 86_400_000)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         tx.commit().await?;
 
-        let identity = self
+        let hydrated = self
             .list_studio_identities(workers)
             .await?
             .into_iter()
             .find(|i| i.address == canonical)
-            .ok_or_else(|| FedError::Internal(anyhow::anyhow!("Spawned agent missing after commit")))?;
+            .unwrap_or(identity);
 
         self.publish_studio_event(
             "agent_spawned",
-            origin_thread_id.as_deref(),
+            local_origin_exists.then_some(origin_thread_id.as_deref()).flatten(),
             None,
-            &serde_json::to_value(&identity).unwrap_or(Value::Null),
+            &serde_json::to_value(&hydrated).unwrap_or(Value::Null),
         );
+        Ok(hydrated)
+    }
+
+    async fn proxy_remote_agent_spawn(
+        &self,
+        actor: &Actor,
+        worker_addr: &Address,
+        req: &SpawnAgentReq,
+        idempotency_key: Option<&str>,
+    ) -> FedResult<StudioIdentityDto> {
+        let remote_site = &worker_addr.site;
+        let pinned = self
+            .resolve_pinned_peer(remote_site)
+            .await?
+            .ok_or_else(|| {
+                FedError::Forbidden(format!(
+                    "Remote site '{remote_site}' is not paired and pinned"
+                ))
+            })?;
+        let spiffe_path = format!("/site/{remote_site}");
+        let client = self.http_client_for_spiffe_path(&spiffe_path)?;
+        let url = format!("{}/fed/v1/peer/agents/spawn", pinned.endpoint.trim_end_matches('/'));
+        let mut builder = client.post(&url).json(&json!({
+            "actor": actor.address,
+            "req": req,
+        }));
+        if let Some(key) = idempotency_key {
+            builder = builder.header("Idempotency-Key", key);
+        }
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| FedError::Unavailable(format!("Remote peer '{remote_site}' unreachable: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_remote_http_error(status.as_u16(), &text));
+        }
+        let identity: StudioIdentityDto = serde_json::from_str(&text)
+            .map_err(|e| FedError::Internal(anyhow::anyhow!("Invalid remote spawn response: {e}")))?;
         Ok(identity)
     }
 
-    /// Archive an active agent mailbox, preventing future wakes while keeping its `<name>` reserved.
-    pub async fn archive_studio_agent(
+    async fn proxy_remote_agent_op(
         &self,
         actor: &Actor,
-        agent_address: &str,
-    ) -> FedResult<StudioIdentityDto> {
-        if !actor.is_human {
-            return Err(FedError::Forbidden(
-                "Only authenticated humans can archive agent accounts".into(),
-            ));
-        }
-        let target = Address::from_str(agent_address.trim())
-            .map_err(|e| FedError::BadRequest(format!("Invalid agent address: {e}")))?;
-        let canonical = target.as_canonical();
-        let row = sqlx::query(
-            "SELECT creator_address, worker_address, origin_thread_id, archived
-             FROM studio_agents
-             WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&canonical)
-        .fetch_optional(self.db.pool())
-        .await?
-        .ok_or_else(|| FedError::NotFound(format!("Spawned agent '{canonical}' not found")))?;
-
-        let creator_addr: String = row.get(0);
-        let worker_address: String = row.get(1);
-        let origin_thread_id: Option<String> = row.get(2);
-        let actor_addr = actor.address.as_canonical();
-
-        let is_worker_owner = match Address::from_str(&worker_address) {
-            Ok(wa) => self
-                .resolve_local_resource_owners(&wa)
-                .await
-                .unwrap_or_default()
-                .iter()
-                .any(|o| o.as_canonical() == actor_addr),
-            Err(_) => false,
-        };
-        if creator_addr != actor_addr && !is_worker_owner && !self.is_site_admin(actor) {
-            return Err(FedError::Forbidden(
-                "Only the agent creator, resource owner, or site admin may archive this agent"
-                    .into(),
-            ));
-        }
-
-        let now = now_iso();
-        sqlx::query(
-            "UPDATE studio_agents
-             SET archived = 1,
-                 archived_at = COALESCE(archived_at, $3),
-                 archived_by = COALESCE(archived_by, $4),
-                 updated_at = $3
-             WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&canonical)
-        .bind(&now)
-        .bind(&actor_addr)
-        .execute(self.db.pool())
-        .await?;
-
-        let updated = self
-            .list_studio_identities(None)
+        agent_addr: &Address,
+        method: reqwest::Method,
+        suffix: &str,
+        body: Option<&Value>,
+    ) -> FedResult<Value> {
+        let remote_site = &agent_addr.site;
+        let pinned = self
+            .resolve_pinned_peer(remote_site)
             .await?
-            .into_iter()
-            .find(|i| i.address == canonical)
-            .ok_or_else(|| FedError::NotFound(format!("Spawned agent '{canonical}' not found")))?;
-
-        self.publish_studio_event(
-            "agent_archived",
-            origin_thread_id.as_deref(),
-            None,
-            &serde_json::to_value(&updated).unwrap_or(Value::Null),
+            .ok_or_else(|| {
+                FedError::Forbidden(format!(
+                    "Remote site '{remote_site}' is not paired and pinned"
+                ))
+            })?;
+        let spiffe_path = format!("/site/{remote_site}");
+        let client = self.http_client_for_spiffe_path(&spiffe_path)?;
+        let encoded = urlencoding_addr(&agent_addr.as_canonical());
+        let url = format!(
+            "{}/fed/v1/peer/agents/{encoded}{suffix}",
+            pinned.endpoint.trim_end_matches('/')
         );
-        Ok(updated)
+        let mut builder = client.request(method, &url).json(&PeerAgentProxyReq {
+            actor: actor.address.clone(),
+            payload: body.cloned().unwrap_or_else(|| json!({})),
+        });
+        builder = builder.header("x-misakas-forwarded-actor", actor.address.as_canonical());
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| FedError::Unavailable(format!("Remote peer '{remote_site}' unreachable: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_remote_http_error(status.as_u16(), &text));
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({ "ok": true }));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| FedError::Internal(anyhow::anyhow!("Invalid remote proxy response: {e}")))
     }
 
-    /// Update an active local spawned agent mailbox (name, worker binding, model, or effort).
-    /// Renaming preserves the canonical UUID component and cascades the address across local state.
+    pub async fn peer_spawn_agent(
+        &self,
+        peer_site: Option<&str>,
+        actor_addr: &Address,
+        req: SpawnAgentReq,
+        idempotency_key: Option<&str>,
+    ) -> FedResult<StudioIdentityDto> {
+        if let Some(ps) = peer_site
+            && ps != actor_addr.site
+        {
+            return Err(FedError::Forbidden(format!(
+                "Verified SPIFFE site '{ps}' cannot act for actor '{}'",
+                actor_addr
+            )));
+        }
+        if !actor_addr.is_account() {
+            return Err(FedError::BadRequest(
+                "Forwarded actor must be a valid Human Account".into(),
+            ));
+        }
+        let actor = Actor {
+            address: actor_addr.clone(),
+            is_human: true,
+            user_id: actor_addr.id_uuid(),
+        };
+        let worker_addr = Address::from_str(req.worker_address.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid workerAddress: {e}")))?;
+        if worker_addr.site != self.site_id() {
+            return Err(FedError::BadRequest(format!(
+                "Worker resource '{}' does not belong to site '{}'",
+                worker_addr,
+                self.site_id()
+            )));
+        }
+        let workers = self.worker_supervisor_snapshot().await;
+        self.spawn_local_agent_inner(
+            &actor,
+            req,
+            workers.as_ref(),
+            idempotency_key,
+            "/fed/v1/peer/agents/spawn",
+        )
+        .await
+    }
+
+    async fn load_local_agent_by_addr_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        agent_address: &str,
+    ) -> FedResult<(String, String, String, String, String, String, String, String, String, String, String, Option<String>, bool, i64)> {
+        let parsed = Address::from_str(agent_address.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid agent address: {e}")))?;
+        if parsed.site != self.site_id() {
+            return Err(FedError::NotFound(format!(
+                "Local agent '{}' not found",
+                agent_address
+            )));
+        }
+        let row = if let Some(id) = parsed.discriminator_id() {
+            sqlx::query(
+                "SELECT address, agent_id, name, display_name, worker_address, harness, workspace_id,
+                        model, reasoning_effort, sandbox_mode, creator_address, origin_thread_id,
+                        archived, permission_policy_version
+                 FROM studio_agents
+                 WHERE site_id = $1 AND (agent_id = $2 OR address = $3)",
+            )
+            .bind(self.site_id())
+            .bind(id)
+            .bind(parsed.as_canonical())
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT address, agent_id, name, display_name, worker_address, harness, workspace_id,
+                        model, reasoning_effort, sandbox_mode, creator_address, origin_thread_id,
+                        archived, permission_policy_version
+                 FROM studio_agents
+                 WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(parsed.as_canonical())
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        .ok_or_else(|| FedError::NotFound(format!("Spawned agent '{parsed}' not found")))?;
+
+        Ok((
+            row.get(0),
+            row.get(1),
+            row.get(2),
+            row.get(3),
+            row.get(4),
+            row.get(5),
+            row.get(6),
+            row.get(7),
+            row.get(8),
+            row.get(9),
+            row.get(10),
+            row.get(11),
+            row.get::<i64, _>(12) != 0,
+            row.get(13),
+        ))
+    }
+
+    /// Update an active agent account (`PATCH /fed/v1/studio/agents/{addr}`), enforcing
+    /// immutable `worker_address`/`harness`/`workspace_id`, `worker_ceiling`, idle rename guard,
+    /// atomic rename cascade across all tables, and `permission_policy_version` bump (§1.5.4).
     pub async fn update_studio_agent(
         &self,
         actor: &Actor,
@@ -2459,108 +3740,162 @@ impl FederationEngine {
                 "Only authenticated humans can edit agent accounts".into(),
             ));
         }
-        let old_parsed = Address::from_str(agent_address.trim())
+        let target_parsed = Address::from_str(agent_address.trim())
             .map_err(|e| FedError::BadRequest(format!("Invalid agent address: {e}")))?;
-        let old_canonical = old_parsed.as_canonical();
+        if target_parsed.site != self.site_id() {
+            let body = serde_json::to_value(&req).map_err(|e| FedError::Internal(e.into()))?;
+            let val = self
+                .proxy_remote_agent_op(actor, &target_parsed, reqwest::Method::PATCH, "", Some(&body))
+                .await?;
+            return serde_json::from_value(val).map_err(|e| FedError::Internal(e.into()));
+        }
 
-        let row = sqlx::query(
-            "SELECT name, display_name, worker_address, harness, model, reasoning_effort,
-                    sandbox_mode, creator_address, origin_thread_id, archived
-             FROM studio_agents
-             WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&old_canonical)
-        .fetch_optional(self.db.pool())
-        .await?
-        .ok_or_else(|| FedError::NotFound(format!("Spawned agent '{old_canonical}' not found")))?;
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let now_str = dt_to_iso(now_dt);
+        let mut tx = self.db.begin_write().await?;
 
-        let old_short: String = row.get(0);
-        let old_display_name: String = row.get(1);
-        let old_worker_address: String = row.get(2);
-        let old_harness: String = row.get(3);
-        let old_model: String = row.get(4);
-        let old_effort: String = row.get(5);
-        let old_sandbox_mode: String = row.get(6);
-        let creator_addr: String = row.get(7);
-        let origin_thread_id: Option<String> = row.get(8);
-        let archived: bool = row.get::<i64, _>(9) != 0;
+        let (
+            old_canonical,
+            agent_id,
+            old_short,
+            old_display_name,
+            old_worker_address,
+            old_harness,
+            old_workspace_id,
+            old_model,
+            old_effort,
+            old_sandbox_mode,
+            creator_addr,
+            origin_thread_id,
+            archived,
+            old_policy_ver,
+        ) = self
+            .load_local_agent_by_addr_tx(&mut *tx, agent_address)
+            .await?;
 
         if archived {
-            return Err(FedError::BadRequest(
-                "Archived agents cannot be edited".into(),
-            ));
+            return Err(FedError::conflict("Archived agents cannot be edited"));
         }
-
-        let actor_addr = actor.address.as_canonical();
-        let is_worker_owner = match Address::from_str(&old_worker_address) {
-            Ok(wa) => self
-                .resolve_local_resource_owners(&wa)
-                .await
-                .unwrap_or_default()
-                .iter()
-                .any(|o| o.as_canonical() == actor_addr),
-            Err(_) => false,
-        };
-        if creator_addr != actor_addr && !is_worker_owner && !self.is_site_admin(actor) {
+        if !self
+            .is_agent_manager_tx(&mut *tx, actor, &creator_addr, &old_worker_address)
+            .await?
+        {
             return Err(FedError::Forbidden(
-                "Only the agent creator, resource owner, or site admin may edit this agent".into(),
+                "Only the agent creator, worker owner, or site admin may edit this agent".into(),
             ));
         }
 
-        let resources = self.list_studio_worker_resources(workers).await?;
-        let requested_worker = req
-            .worker_address
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let (next_worker_address, next_harness, worker_default_model) = match requested_worker {
-            Some(w_raw) => match resources
-                .into_iter()
-                .find(|r| r.address == w_raw || r.name == w_raw)
-            {
-                Some(r) => (r.address, r.harness, r.default_model),
-                None => {
-                    return Err(FedError::NotFound(format!(
-                        "Worker resource '{w_raw}' not found"
-                    )));
-                }
-            },
-            None => {
-                let matched_default = resources
-                    .into_iter()
-                    .find(|r| r.address == old_worker_address || r.name == old_worker_address)
-                    .and_then(|r| r.default_model);
-                (old_worker_address.clone(), old_harness.clone(), matched_default)
-            }
-        };
-
-        let base_harness = sanitize_local_part(&next_harness, "agent");
-        let next_short = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw_name) => {
-                let clean = sanitize_local_part(raw_name, &base_harness);
-                if clean.len() < 2 {
+        // Forbid changing immutable worker_address, harness, or workspace_id (400 Bad Request).
+        if let Some(ref w_raw) = req.worker_address {
+            let w_trim = w_raw.trim();
+            if !w_trim.is_empty() && !w_trim.eq_ignore_ascii_case(&old_worker_address) {
+                let w_short = Address::from_str(&old_worker_address)
+                    .map(|a| a.short_name().to_owned())
+                    .unwrap_or_default();
+                if !w_trim.eq_ignore_ascii_case(&w_short) {
                     return Err(FedError::BadRequest(
-                        "Agent name must contain at least 2 valid characters".into(),
+                        "Cannot change immutable 'worker_address' after agent spawn".into(),
                     ));
                 }
-                clean
             }
+        }
+        if let Some(ref h_raw) = req.harness {
+            let h_trim = h_raw.trim();
+            if !h_trim.is_empty() && h_trim != old_harness {
+                return Err(FedError::BadRequest(
+                    "Cannot change immutable 'harness' after agent spawn".into(),
+                ));
+            }
+        }
+        if let Some(ref ws_raw) = req.workspace_id {
+            let ws_trim = ws_raw.trim();
+            if !ws_trim.is_empty() && ws_trim != old_workspace_id {
+                return Err(FedError::BadRequest(
+                    "Cannot change immutable 'workspace_id' after agent spawn".into(),
+                ));
+            }
+        }
+
+        let worker_addr_parsed = Address::from_str(&old_worker_address).ok();
+        let next_sandbox_mode = match req.sandbox_mode.as_deref() {
+            Some(raw) => normalize_agent_permission_opt(Some(raw))?.unwrap_or_default(),
+            None => old_sandbox_mode.clone(),
+        };
+        let sandbox_supplied = req.sandbox_mode.is_some();
+
+        // Enforce worker_ceiling unless worker_owner or site_admin.
+        if sandbox_supplied && !next_sandbox_mode.is_empty() {
+            let worker_perm = self
+                .config
+                .worker_entries
+                .iter()
+                .find(|e| {
+                    e.harness
+                        .as_deref()
+                        .unwrap_or(&e.name)
+                        .eq_ignore_ascii_case(&old_harness)
+                })
+                .and_then(|e| e.permission.as_deref());
+            let ceiling = crate::federation::gate::resolve_worker_ceiling(
+                worker_perm,
+                self.config.default_worker_permission.as_deref(),
+            );
+            let is_owner_or_admin = match worker_addr_parsed.as_ref() {
+                Some(wa) => self.is_worker_owner_or_admin_tx(&mut *tx, actor, wa).await?,
+                None => self.is_site_admin(actor),
+            };
+            if perm_rank(&next_sandbox_mode).unwrap_or(0) > perm_rank(ceiling).unwrap_or(2)
+                && !is_owner_or_admin
+            {
+                return Err(FedError::Forbidden(format!(
+                    "Requested sandbox_mode '{next_sandbox_mode}' exceeds worker ceiling '{ceiling}'"
+                )));
+            }
+        }
+
+        let next_short = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_name) => validate_explicit_agent_name(raw_name)?,
             None => old_short.clone(),
         };
 
-        let existing_disc = old_parsed.discriminator_id();
+        let old_parsed = Address::from_str(&old_canonical)?;
+        let uuid_part = old_parsed
+            .discriminator_id()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&agent_id);
         let new_canonical = if next_short == old_short {
             old_canonical.clone()
         } else {
-            let rebuilt = match existing_disc {
-                Some(disc) => Address::new(format!("{next_short}~{disc}"), self.site_id()),
-                None => Address::with_id(&next_short, &Uuid::new_v4(), self.site_id()),
-            };
-            rebuilt
-                .map_err(|e| FedError::BadRequest(format!("Invalid agent name: {e}")))?
-                .as_canonical()
+            let rebuilt = Address::from_parts(&next_short, self.site_id(), Some(uuid_part.to_owned()))
+                .map_err(|e| FedError::BadRequest(format!("Invalid agent name: {e}")))?;
+            rebuilt.as_canonical()
         };
+
+        if !next_short.eq_ignore_ascii_case(&old_short) {
+            self.ensure_local_name_unique_tx(&mut tx, &next_short, Some(&old_canonical))
+                .await?;
+        }
+        if new_canonical != old_canonical {
+            self.materialize_expired_state_tx(&mut *tx, ExpiryScope::Conversation(old_parsed.clone()), now_dt)
+                .await?;
+            let has_active_turn: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM fed_turns
+                    WHERE site_id = $1 AND conversation_address = $2
+                      AND status IN ('queued', 'claimed', 'running', 'reconciling')
+                )",
+            )
+            .bind(self.site_id())
+            .bind(&old_canonical)
+            .fetch_one(&mut *tx)
+            .await?;
+            if has_active_turn != 0 {
+                return Err(FedError::conflict(
+                    "Cannot rename agent while a turn is active",
+                ));
+            }
+        }
 
         let next_display_name = match req
             .display_name
@@ -2574,80 +3909,73 @@ impl FederationEngine {
             }
             None => old_display_name,
         };
-
         let next_model = match req.model.as_deref().map(str::trim) {
-            Some(m) if !m.is_empty() => m.to_owned(),
-            Some(_) => worker_default_model.unwrap_or_default(),
+            Some(m) => m.to_owned(),
             None => old_model,
         };
         let next_effort = match req.reasoning_effort.as_deref().map(str::trim) {
             Some(e) => e.to_owned(),
             None => old_effort,
         };
-        let next_sandbox_mode = match req.sandbox_mode.as_deref() {
-            Some(raw) => normalize_agent_permission_opt(Some(raw))?.unwrap_or_default(),
-            None => old_sandbox_mode,
-        };
-        let now = now_iso();
 
-        let mut tx = self.db.begin_write().await?;
-        if !next_short.eq_ignore_ascii_case(&old_short) {
-            self.ensure_local_name_unique_tx(&mut tx, &next_short, Some(&old_canonical))
-                .await?;
-        }
-        if new_canonical != old_canonical {
-            let has_active_turn: bool = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS(
-                    SELECT 1 FROM fed_turns
-                    WHERE site_id = $1 AND conversation_address = $2
-                      AND status IN ('queued', 'claimed', 'running', 'reconciling')
-                )",
-            )
-            .bind(self.site_id())
-            .bind(&old_canonical)
-            .fetch_one(&mut *tx)
-            .await?
-                != 0;
-            if has_active_turn {
-                return Err(FedError::conflict(
-                    "Cannot rename agent while a turn is active",
-                ));
-            }
-        }
+        let (next_policy_ver, next_policy_updated_at) = if sandbox_supplied {
+            (old_policy_ver + 1, Some(now_ms))
+        } else {
+            (old_policy_ver, None)
+        };
 
         sqlx::query(
             "UPDATE studio_agents
              SET address = $1,
                  name = $2,
                  display_name = $3,
-                 worker_address = $4,
-                 harness = $5,
-                 model = $6,
-                 reasoning_effort = $7,
-                 sandbox_mode = $8,
+                 model = $4,
+                 reasoning_effort = $5,
+                 sandbox_mode = $6,
+                 permission_policy_version = $7,
+                 permission_updated_at = COALESCE($8, permission_updated_at),
                  updated_at = $9
              WHERE site_id = $10 AND address = $11",
         )
         .bind(&new_canonical)
         .bind(&next_short)
         .bind(&next_display_name)
-        .bind(&next_worker_address)
-        .bind(&next_harness)
         .bind(&next_model)
         .bind(&next_effort)
         .bind(&next_sandbox_mode)
-        .bind(&now)
+        .bind(next_policy_ver)
+        .bind(next_policy_updated_at)
+        .bind(&now_str)
         .bind(self.site_id())
         .bind(&old_canonical)
         .execute(&mut *tx)
         .await?;
 
+        let existing_binding_raw: Option<String> = sqlx::query_scalar(
+            "SELECT harness_binding FROM fed_correspondents WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&old_canonical)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut binding: HarnessBinding = existing_binding_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| HarnessBinding {
+                session_id: String::new(),
+                harness: old_harness.clone(),
+                worker_id: String::new(),
+                permission: next_sandbox_mode.clone(),
+            });
+        binding.permission = next_sandbox_mode.clone();
+
         let caps = json!({
-            "harness": next_harness,
+            "harness": old_harness,
             "model": (!next_model.is_empty()).then_some(&next_model),
             "reasoningEffort": (!next_effort.is_empty()).then_some(&next_effort),
             "sandboxMode": (!next_sandbox_mode.is_empty()).then_some(&next_sandbox_mode),
-            "workerAddress": next_worker_address,
+            "workerAddress": old_worker_address,
+            "workspaceId": old_workspace_id,
             "creator": creator_addr,
             "displayName": next_display_name,
         });
@@ -2656,99 +3984,26 @@ impl FederationEngine {
              SET address = $1,
                  description = $2,
                  capabilities = $3,
-                 last_harness = $4
-             WHERE site_id = $5 AND address = $6",
+                 harness_binding = $4,
+                 updated_at = $5
+             WHERE site_id = $6 AND address = $7",
         )
         .bind(&new_canonical)
         .bind(&next_display_name)
         .bind(to_json(&caps)?)
-        .bind((!next_harness.is_empty()).then_some(&next_harness))
+        .bind(to_json(&binding)?)
+        .bind(now_ms)
         .bind(self.site_id())
         .bind(&old_canonical)
         .execute(&mut *tx)
         .await?;
 
+        // Atomic rename cascade across all tables (§1.5.4).
         if new_canonical != old_canonical {
-            sqlx::query("UPDATE studio_thread_participants SET address = $1 WHERE address = $2")
-                .bind(&new_canonical)
-                .bind(&old_canonical)
-                .execute(&mut *tx)
+            Self::cascade_agent_rename_tx(&mut *tx, self.site_id(), &old_canonical, &new_canonical)
                 .await?;
-            sqlx::query(
-                "UPDATE studio_threads SET summary_agent = $1 WHERE site_id = $2 AND summary_agent = $3",
-            )
-            .bind(&new_canonical)
-            .bind(self.site_id())
-            .bind(&old_canonical)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE studio_user_thread_drafts SET summary_agent = $1 WHERE site_id = $2 AND summary_agent = $3",
-            )
-            .bind(&new_canonical)
-            .bind(self.site_id())
-            .bind(&old_canonical)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("UPDATE studio_thread_runs SET agent = $1 WHERE agent = $2")
-                .bind(&new_canonical)
-                .bind(&old_canonical)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("UPDATE studio_thread_posts SET author = $1 WHERE author = $2")
-                .bind(&new_canonical)
-                .bind(&old_canonical)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                "UPDATE fed_turns SET conversation_address = $1 WHERE site_id = $2 AND conversation_address = $3",
-            )
-            .bind(&new_canonical)
-            .bind(self.site_id())
-            .bind(&old_canonical)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE fed_turn_events SET conversation_address = $1 WHERE site_id = $2 AND conversation_address = $3",
-            )
-            .bind(&new_canonical)
-            .bind(self.site_id())
-            .bind(&old_canonical)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE fed_canonical_history SET conversation_address = $1 WHERE site_id = $2 AND conversation_address = $3",
-            )
-            .bind(&new_canonical)
-            .bind(self.site_id())
-            .bind(&old_canonical)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE fed_compactions SET conversation_address = $1 WHERE site_id = $2 AND conversation_address = $3",
-            )
-            .bind(&new_canonical)
-            .bind(self.site_id())
-            .bind(&old_canonical)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE fed_mailbox_deliveries SET local_recipient = $1 WHERE site_id = $2 AND local_recipient = $3",
-            )
-            .bind(&new_canonical)
-            .bind(self.site_id())
-            .bind(&old_canonical)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE fed_agent_policies SET agent_address = $1 WHERE site_id = $2 AND agent_address = $3",
-            )
-            .bind(&new_canonical)
-            .bind(self.site_id())
-            .bind(&old_canonical)
-            .execute(&mut *tx)
-            .await?;
         }
+
         tx.commit().await?;
 
         let updated = self
@@ -2768,6 +4023,837 @@ impl FederationEngine {
         );
         Ok(updated)
     }
+
+    async fn cascade_agent_rename_tx(
+        tx: &mut SqliteConnection,
+        site_id: &str,
+        old_canonical: &str,
+        new_canonical: &str,
+    ) -> FedResult<()> {
+        // 1. AgentPolicy (agent_address + local refs inside allow/hold/approvers).
+        sqlx::query(
+            "UPDATE fed_agent_policies SET agent_address = $1 WHERE site_id = $2 AND agent_address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+
+        let policy_rows = sqlx::query(
+            "SELECT agent_address, allow_json, hold_json, approvers_json
+             FROM fed_agent_policies
+             WHERE site_id = $1",
+        )
+        .bind(site_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for pr in policy_rows {
+            let p_addr: String = pr.get(0);
+            let mut allow: Vec<String> = serde_json::from_str(pr.get::<&str, _>(1)).unwrap_or_default();
+            let mut hold: Vec<String> = serde_json::from_str(pr.get::<&str, _>(2)).unwrap_or_default();
+            let mut approvers: Vec<String> = serde_json::from_str(pr.get::<&str, _>(3)).unwrap_or_default();
+            let mut changed = false;
+            for list in [&mut allow, &mut hold, &mut approvers] {
+                for item in list.iter_mut() {
+                    if item == old_canonical {
+                        *item = new_canonical.to_owned();
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                sqlx::query(
+                    "UPDATE fed_agent_policies
+                     SET allow_json = $1, hold_json = $2, approvers_json = $3
+                     WHERE site_id = $4 AND agent_address = $5",
+                )
+                .bind(to_json(&allow)?)
+                .bind(to_json(&hold)?)
+                .bind(to_json(&approvers)?)
+                .bind(site_id)
+                .bind(&p_addr)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        // 2. ResourceShare
+        sqlx::query(
+            "UPDATE fed_resource_shares SET resource_address = $1 WHERE site_id = $2 AND resource_address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE fed_resource_shares SET grantor_address = $1 WHERE site_id = $2 AND grantor_address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE fed_resource_shares SET grantee_address = $1 WHERE site_id = $2 AND grantee_address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+
+        // 3. DirectoryResource
+        sqlx::query(
+            "UPDATE fed_directory_resources SET address = $1 WHERE site_id = $2 AND address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+
+        // 4. ThreadParticipant, Thread.summary_agent, ThreadDraft.summary_agent, ThreadPostReceipt
+        sqlx::query(
+            "UPDATE studio_thread_participants SET address = $1
+             WHERE address = $2 AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $3)",
+        )
+        .bind(new_canonical)
+        .bind(old_canonical)
+        .bind(site_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_threads SET summary_agent = $1 WHERE site_id = $2 AND summary_agent = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_user_thread_drafts SET summary_agent = $1 WHERE site_id = $2 AND summary_agent = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_thread_post_receipts SET viewer_address = $1
+             WHERE viewer_address = $2 AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $3)",
+        )
+        .bind(new_canonical)
+        .bind(old_canonical)
+        .bind(site_id)
+        .execute(&mut *tx)
+        .await?;
+
+        // 5. PendingRequest.conversation_address, MailboxDelivery.bound_child_address, GateHold.target_address, StudioHoldMeta.recipient
+        sqlx::query(
+            "UPDATE fed_pending_requests SET conversation_address = $1
+             WHERE site_id = $2 AND conversation_address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE fed_mailbox_deliveries SET bound_child_address = $1
+             WHERE site_id = $2 AND bound_child_address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE fed_holds SET target_address = $1 WHERE site_id = $2 AND target_address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_hold_meta SET recipient = $1
+             WHERE recipient = $2 AND hold_id IN (SELECT id FROM fed_holds WHERE site_id = $3)",
+        )
+        .bind(new_canonical)
+        .bind(old_canonical)
+        .bind(site_id)
+        .execute(&mut *tx)
+        .await?;
+
+        // Historical Studio & Turn references
+        sqlx::query(
+            "UPDATE studio_thread_runs SET agent = $1
+             WHERE agent = $2 AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $3)",
+        )
+        .bind(new_canonical)
+        .bind(old_canonical)
+        .bind(site_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_thread_posts SET author = $1
+             WHERE author = $2 AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $3)",
+        )
+        .bind(new_canonical)
+        .bind(old_canonical)
+        .bind(site_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE fed_turns SET conversation_address = $1
+             WHERE site_id = $2 AND conversation_address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Archive an active agent account (§1.5.5).
+    pub async fn archive_studio_agent(
+        &self,
+        actor: &Actor,
+        agent_address: &str,
+    ) -> FedResult<StudioIdentityDto> {
+        if !actor.is_human {
+            return Err(FedError::Forbidden(
+                "Only authenticated humans can archive agent accounts".into(),
+            ));
+        }
+        let target_parsed = Address::from_str(agent_address.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid agent address: {e}")))?;
+        if target_parsed.site != self.site_id() {
+            let val = self
+                .proxy_remote_agent_op(
+                    actor,
+                    &target_parsed,
+                    reqwest::Method::POST,
+                    "/archive",
+                    None,
+                )
+                .await?;
+            return serde_json::from_value(val).map_err(|e| FedError::Internal(e.into()));
+        }
+
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let now_str = dt_to_iso(now_dt);
+        let actor_addr = actor.address.as_canonical();
+
+        let mut tx = self.db.begin_write().await?;
+        let (
+            canonical,
+            _agent_id,
+            _short,
+            _display_name,
+            worker_address,
+            _harness,
+            _workspace_id,
+            _model,
+            _effort,
+            _sandbox,
+            creator_addr,
+            origin_thread_id,
+            _was_archived,
+            _pol_ver,
+        ) = self
+            .load_local_agent_by_addr_tx(&mut *tx, agent_address)
+            .await?;
+
+        if !self
+            .is_agent_manager_tx(&mut *tx, actor, &creator_addr, &worker_address)
+            .await?
+        {
+            return Err(FedError::Forbidden(
+                "Only the agent creator, worker owner, or site admin may archive this agent".into(),
+            ));
+        }
+
+        let canonical_parsed = Address::from_str(&canonical)?;
+        self.materialize_expired_state_tx(
+            &mut *tx,
+            ExpiryScope::Conversation(canonical_parsed.clone()),
+            now_dt,
+        )
+        .await?;
+
+        sqlx::query(
+            "UPDATE studio_agents
+             SET archived = 1,
+                 archived_at = COALESCE(archived_at, $3),
+                 archived_by = COALESCE(archived_by, $4),
+                 updated_at = $3
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(&now_str)
+        .bind(&actor_addr)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE fed_correspondents
+             SET archived = 1,
+                 archived_at = COALESCE(archived_at, $3),
+                 archived_by = COALESCE(archived_by, $4),
+                 updated_at = $5
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(&now_str)
+        .bind(&actor_addr)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        self.cancel_active_turns_and_pending_for_agent_tx(
+            &mut *tx,
+            &canonical,
+            &actor.address,
+            "Account archived",
+            now_dt,
+        )
+        .await?;
+
+        sqlx::query(
+            "UPDATE studio_threads SET summary_agent = NULL WHERE site_id = $1 AND summary_agent = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
+
+        self.unpublish_directory_resources_tx(&mut *tx, &canonical)
+            .await?;
+        tx.commit().await?;
+
+        let _ = self.sync_directory_unpublication(&canonical_parsed).await;
+        self.refresh_deadline_timer();
+
+        let updated = self
+            .list_studio_identities(None)
+            .await?
+            .into_iter()
+            .find(|i| i.address == canonical)
+            .ok_or_else(|| FedError::NotFound(format!("Spawned agent '{canonical}' not found")))?;
+
+        self.publish_studio_event(
+            "agent_archived",
+            origin_thread_id.as_deref(),
+            None,
+            &serde_json::to_value(&updated).unwrap_or(Value::Null),
+        );
+        Ok(updated)
+    }
+
+    pub async fn unarchive_studio_agent(
+        &self,
+        actor: &Actor,
+        agent_address: &str,
+    ) -> FedResult<StudioIdentityDto> {
+        if !actor.is_human {
+            return Err(FedError::Forbidden(
+                "Only authenticated humans can unarchive agent accounts".into(),
+            ));
+        }
+        let target_parsed = Address::from_str(agent_address.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid agent address: {e}")))?;
+        if target_parsed.site != self.site_id() {
+            let val = self
+                .proxy_remote_agent_op(
+                    actor,
+                    &target_parsed,
+                    reqwest::Method::POST,
+                    "/unarchive",
+                    None,
+                )
+                .await?;
+            return serde_json::from_value(val).map_err(|e| FedError::Internal(e.into()));
+        }
+
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let now_str = dt_to_iso(now_dt);
+        let mut tx = self.db.begin_write().await?;
+        let (
+            canonical,
+            _,
+            _,
+            _,
+            worker_address,
+            _,
+            _,
+            _,
+            _,
+            _,
+            creator_addr,
+            origin_thread_id,
+            _,
+            _,
+        ) = self
+            .load_local_agent_by_addr_tx(&mut *tx, agent_address)
+            .await?;
+
+        if !self
+            .is_agent_manager_tx(&mut *tx, actor, &creator_addr, &worker_address)
+            .await?
+        {
+            return Err(FedError::Forbidden(
+                "Only the agent creator, worker owner, or site admin may unarchive this agent"
+                    .into(),
+            ));
+        }
+
+        sqlx::query(
+            "UPDATE studio_agents
+             SET archived = 0, archived_at = NULL, archived_by = NULL, updated_at = $3
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE fed_correspondents
+             SET archived = 0, archived_at = NULL, archived_by = NULL, updated_at = $3
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        let updated = self
+            .list_studio_identities(None)
+            .await?
+            .into_iter()
+            .find(|i| i.address == canonical)
+            .ok_or_else(|| FedError::NotFound(format!("Spawned agent '{canonical}' not found")))?;
+
+        self.publish_studio_event(
+            "agent_unarchived",
+            origin_thread_id.as_deref(),
+            None,
+            &serde_json::to_value(&updated).unwrap_or(Value::Null),
+        );
+        Ok(updated)
+    }
+
+    /// Explicit `DELETE` full teardown without inheritance (§1.5.5).
+    pub async fn delete_studio_agent(
+        &self,
+        actor: &Actor,
+        agent_address: &str,
+    ) -> FedResult<Value> {
+        if !actor.is_human {
+            return Err(FedError::Forbidden(
+                "Only authenticated humans can delete agent accounts".into(),
+            ));
+        }
+        let target_parsed = Address::from_str(agent_address.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid agent address: {e}")))?;
+        if target_parsed.site != self.site_id() {
+            return self
+                .proxy_remote_agent_op(actor, &target_parsed, reqwest::Method::DELETE, "", None)
+                .await;
+        }
+
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let deleted_addr = deleted_sentinel_address(self.site_id(), &self.public_key_b64())?
+            .as_canonical();
+
+        let mut tx = self.db.begin_write().await?;
+        let (
+            canonical,
+            agent_id,
+            _short,
+            _display_name,
+            worker_address,
+            _harness,
+            workspace_id,
+            _model,
+            _effort,
+            _sandbox,
+            creator_addr,
+            origin_thread_id,
+            _archived,
+            _pol_ver,
+        ) = self
+            .load_local_agent_by_addr_tx(&mut *tx, agent_address)
+            .await?;
+
+        if !self
+            .is_agent_manager_tx(&mut *tx, actor, &creator_addr, &worker_address)
+            .await?
+        {
+            return Err(FedError::Forbidden(
+                "Only the agent creator, worker owner, or site admin may delete this agent".into(),
+            ));
+        }
+
+        let canonical_parsed = Address::from_str(&canonical)?;
+        self.materialize_expired_state_tx(
+            &mut *tx,
+            ExpiryScope::Conversation(canonical_parsed.clone()),
+            now_dt,
+        )
+        .await?;
+
+        self.cancel_active_turns_and_pending_for_agent_tx(
+            &mut *tx,
+            &canonical,
+            &actor.address,
+            "Account deleted",
+            now_dt,
+        )
+        .await?;
+
+        sqlx::query("DELETE FROM studio_thread_participants WHERE address = $1")
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM studio_project_members
+             WHERE address = $1 AND project_id IN (SELECT id FROM studio_projects WHERE site_id = $2)",
+        )
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM studio_thread_post_receipts WHERE viewer_address = $1")
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+        for tbl in ["studio_user_preferences"] {
+            let q = format!("DELETE FROM {tbl} WHERE site_id = $1 AND user_address = $2");
+            sqlx::query(&q)
+                .bind(self.site_id())
+                .bind(&canonical)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for tbl in [
+            "studio_user_pins",
+            "studio_user_archives",
+            "studio_user_virtual_dirs",
+            "studio_user_thread_dirs",
+            "studio_user_thread_drafts",
+        ] {
+            let q = format!("DELETE FROM {tbl} WHERE site_id = $1 AND viewer_address = $2");
+            sqlx::query(&q)
+                .bind(self.site_id())
+                .bind(&canonical)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        sqlx::query(
+            "UPDATE studio_threads SET summary_agent = NULL WHERE site_id = $1 AND summary_agent = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_user_thread_drafts SET summary_agent = NULL
+             WHERE site_id = $1 AND summary_agent = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM fed_agent_policies WHERE site_id = $1 AND agent_address = $2")
+            .bind(self.site_id())
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM fed_resource_shares
+             WHERE site_id = $1 AND (resource_address = $2 OR grantor_address = $2 OR grantee_address = $2)",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM fed_directory_resources WHERE site_id = $1 AND address = $2")
+            .bind(self.site_id())
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+
+        let retired_id = canonical_parsed
+            .discriminator_id()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&agent_id);
+        sqlx::query(
+            "DELETE FROM fed_retired_session_aliases
+             WHERE site_id = $1 AND (target_id = $2 OR old_id = $2)",
+        )
+        .bind(self.site_id())
+        .bind(retired_id)
+        .execute(&mut *tx)
+        .await?;
+
+        // Re-attribute historical audit/authorship references to `deleted@<site>~<deleted_uuid>`.
+        sqlx::query(
+            "UPDATE studio_thread_posts SET author = $1
+             WHERE author = $2 AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $3)",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_project_wiki SET updated_by = $1
+             WHERE updated_by = $2 AND project_id IN (SELECT id FROM studio_projects WHERE site_id = $3)",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE studio_projects SET creator = $1 WHERE site_id = $3 AND creator = $2")
+            .bind(&deleted_addr)
+            .bind(&canonical)
+            .bind(self.site_id())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE studio_agents SET creator_address = $1 WHERE site_id = $3 AND creator_address = $2",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_approval_history SET approver_address = $1
+             WHERE site_id = $3 AND approver_address = $2",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_thread_events SET actor = $1
+             WHERE actor = $2 AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $3)",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_thread_runs SET agent = $1
+             WHERE agent = $2 AND status <> 'running'
+               AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $3)",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE fed_turns SET conversation_address = $1
+             WHERE site_id = $3 AND conversation_address = $2
+               AND status NOT IN ('queued', 'claimed', 'running', 'reconciling')",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM studio_agents WHERE site_id = $1 AND address = $2")
+            .bind(self.site_id())
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM fed_correspondents WHERE site_id = $1 AND address = $2")
+            .bind(self.site_id())
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
+        let _ = now_ms;
+        tx.commit().await?;
+
+        // Post-commit teardown: delete conv-<site>-<workspace_id> workspace directory.
+        let ws_key = format!(
+            "conv-{}-{}",
+            self.site_id(),
+            if workspace_id.is_empty() {
+                retired_id
+            } else {
+                &workspace_id
+            }
+        );
+        if let Some(ws_root) = self.config.workspaces_dir.as_deref()
+            && let Ok(ws_dir) = thread_workspace_dir(ws_root, &ws_key)
+            && ws_dir.exists()
+        {
+            let _ = std::fs::remove_dir_all(&ws_dir);
+        }
+
+        let _ = self.sync_directory_unpublication(&canonical_parsed).await;
+        self.refresh_deadline_timer();
+        self.publish_studio_event(
+            "agent_deleted",
+            origin_thread_id.as_deref(),
+            None,
+            &json!({ "address": canonical }),
+        );
+
+        Ok(json!({
+            "deleted": true,
+            "address": canonical,
+            "deleted_sentinel": deleted_addr,
+        }))
+    }
+
+    async fn cancel_active_turns_and_pending_for_agent_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        canonical: &str,
+        actor_addr: &Address,
+        reason: &str,
+        now_dt: DateTime<Utc>,
+    ) -> FedResult<()> {
+        let now_ms = dt_to_ms(now_dt);
+        let actor_str = actor_addr.as_canonical();
+
+        let active_turn_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM fed_turns
+             WHERE site_id = $1 AND conversation_address = $2
+               AND status IN ('queued', 'claimed', 'running', 'reconciling')",
+        )
+        .bind(self.site_id())
+        .bind(canonical)
+        .fetch_all(&mut *tx)
+        .await?;
+        for tid_str in active_turn_ids {
+            if let Ok(tid) = parse_uuid(&tid_str) {
+                self.force_cancel_turn_tx(&mut *tx, tid, actor_addr, reason, now_ms)
+                    .await?;
+            }
+        }
+
+        let pr_rows = sqlx::query(
+            "SELECT id, origin_site, message_id
+             FROM fed_pending_requests
+             WHERE site_id = $1 AND COALESCE(conversation_address, target_address) = $2
+               AND status IN ('held', 'waiting')",
+        )
+        .bind(self.site_id())
+        .bind(canonical)
+        .fetch_all(&mut *tx)
+        .await?;
+        for pr_row in pr_rows {
+            let pr_id_str: String = pr_row.get(0);
+            let origin_site: String = pr_row.get(1);
+            let message_id: String = pr_row.get(2);
+            let pr_uuid = parse_uuid(&pr_id_str)?;
+            sqlx::query(
+                "UPDATE fed_pending_requests SET status = 'rejected', updated_at = $2 WHERE id = $1",
+            )
+            .bind(&pr_id_str)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            self.invalidate_open_holds_tx(&mut *tx, pr_uuid, now_dt)
+                .await?;
+            let _ = self
+                .finalize_pre_admission_thread_run_tx(&mut *tx, pr_uuid, "cancelled", reason, now_dt)
+                .await?;
+            self.retract_unconsumed_cc_deliveries_tx(&mut *tx, &origin_site, &message_id, now_dt)
+                .await?;
+            let _ = self
+                .sync_origin_delivery_and_optional_peer_receipt_tx(
+                    &mut *tx,
+                    pr_uuid,
+                    true,
+                    None,
+                    now_dt,
+                )
+                .await?;
+        }
+
+        // Invalidate standalone passive inbound holds and sender outbound holds.
+        sqlx::query(
+            "UPDATE fed_holds
+             SET status = 'invalidated', decided_by = $3, decided_at = $4
+             WHERE site_id = $1 AND direction = 'inbound' AND pending_request_id IS NULL
+               AND target_address = $2 AND status = 'pending'",
+        )
+        .bind(self.site_id())
+        .bind(canonical)
+        .bind(&actor_str)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        let out_holds = sqlx::query(
+            "SELECT h.id, h.origin_delivery_id
+             FROM fed_holds h
+             JOIN fed_envelopes e
+               ON e.site_id = h.site_id AND e.origin_site = h.site_id AND e.message_id = h.message_id
+             WHERE h.site_id = $1 AND h.direction = 'outbound' AND h.status = 'pending'
+               AND e.from_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(canonical)
+        .fetch_all(&mut *tx)
+        .await?;
+        for oh in out_holds {
+            let hid: String = oh.get(0);
+            let odid: Option<String> = oh.get(1);
+            sqlx::query(
+                "UPDATE fed_holds SET status = 'invalidated', decided_by = $2, decided_at = $3 WHERE id = $1",
+            )
+            .bind(&hid)
+            .bind(&actor_str)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(delivery_id) = odid {
+                sqlx::query(
+                    "UPDATE fed_origin_deliveries
+                     SET status = 'withdrawn', last_error = $2, updated_at = $3
+                     WHERE id = $1 AND status IN ('held_outbound', 'pending_outbound', 'pending')",
+                )
+                .bind(&delivery_id)
+                .bind(reason)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    // ========================================================================
+    // Approval History & User Preferences
+    // ========================================================================
 
     pub async fn list_approval_history(
         &self,
@@ -2824,10 +4910,6 @@ impl FederationEngine {
         }
         Ok(out)
     }
-
-    // ========================================================================
-    // User Preferences
-    // ========================================================================
 
     pub async fn get_user_preferences(&self, viewer: &Actor) -> FedResult<UserPreferencesDto> {
         let row = sqlx::query(
@@ -2904,7 +4986,7 @@ impl FederationEngine {
     }
 
     // ========================================================================
-    // Projects & ACLs
+    // Projects & ACLs (§7.1)
     // ========================================================================
 
     async fn load_project_by_id(&self, project_id: &str) -> FedResult<ProjectDto> {
@@ -2949,25 +5031,53 @@ impl FederationEngine {
         })
     }
 
+    pub async fn get_studio_project(
+        &self,
+        viewer: &Actor,
+        project_id: &str,
+    ) -> FedResult<ProjectDto> {
+        let project = self.load_project_by_id(project_id).await?;
+        if !can_view_project_dto(&project, &viewer.address.as_canonical(), self.is_site_admin(viewer))
+        {
+            return Err(FedError::Forbidden(format!(
+                "No read access to project '{project_id}'"
+            )));
+        }
+        Ok(project)
+    }
+
     pub async fn list_visible_projects(&self, viewer: &Actor) -> FedResult<Vec<ProjectDto>> {
         let viewer_addr = viewer.address.as_canonical();
-        let rows = sqlx::query(
-            "SELECT id, name, description, status, creator, created_at
-             FROM studio_projects p
-             WHERE p.site_id = $1
-               AND (
-                    p.creator = $2
-                    OR EXISTS (
-                        SELECT 1 FROM studio_project_members m
-                        WHERE m.project_id = p.id AND m.address = $2
-                    )
-               )
-             ORDER BY p.created_at DESC, p.id ASC",
-        )
-        .bind(self.site_id())
-        .bind(&viewer_addr)
-        .fetch_all(self.db.pool())
-        .await?;
+        let is_admin = self.is_site_admin(viewer);
+        let rows = if is_admin {
+            sqlx::query(
+                "SELECT id, name, description, status, creator, created_at
+                 FROM studio_projects p
+                 WHERE p.site_id = $1
+                 ORDER BY p.created_at DESC, p.id ASC",
+            )
+            .bind(self.site_id())
+            .fetch_all(self.db.pool())
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, name, description, status, creator, created_at
+                 FROM studio_projects p
+                 WHERE p.site_id = $1
+                   AND (
+                        p.creator = $2
+                        OR EXISTS (
+                            SELECT 1 FROM studio_project_members m
+                            WHERE m.project_id = p.id AND m.address = $2
+                        )
+                   )
+                 ORDER BY p.created_at DESC, p.id ASC",
+            )
+            .bind(self.site_id())
+            .bind(&viewer_addr)
+            .fetch_all(self.db.pool())
+            .await?
+        };
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -3007,6 +5117,11 @@ impl FederationEngine {
         actor: &Actor,
         req: CreateProjectReq,
     ) -> FedResult<ProjectDto> {
+        if !actor.is_human {
+            return Err(FedError::Forbidden(
+                "Only authenticated humans may create projects".into(),
+            ));
+        }
         let name = if req.name.trim().is_empty() {
             return Err(FedError::BadRequest("Project name cannot be empty".into()));
         } else {
@@ -3064,7 +5179,6 @@ impl FederationEngine {
             .await?;
         }
 
-        // Seed initial Wiki home page.
         sqlx::query(
             "INSERT INTO studio_project_wiki
                 (project_id, slug, group_name, title, body, updated_at, updated_by)
@@ -3097,9 +5211,9 @@ impl FederationEngine {
         req: UpdateProjectReq,
     ) -> FedResult<ProjectDto> {
         let project = self.load_project_by_id(project_id).await?;
-        if !can_manage_project_dto(&project, &actor.address.as_canonical()) {
+        if !can_manage_project_dto(&project, &actor.address.as_canonical(), self.is_site_admin(actor)) {
             return Err(FedError::Forbidden(
-                "Only project creator or admin may update project settings".into(),
+                "Only project creator, admin, or site_admin may update project settings".into(),
             ));
         }
         let next_name = match req.name {
@@ -3153,6 +5267,54 @@ impl FederationEngine {
         Ok(dto)
     }
 
+    pub async fn delete_studio_project(
+        &self,
+        actor: &Actor,
+        project_id: &str,
+    ) -> FedResult<()> {
+        let project = self.load_project_by_id(project_id).await?;
+        let actor_addr = actor.address.as_canonical();
+        if project.creator != actor_addr && !self.is_site_admin(actor) {
+            return Err(FedError::Forbidden(
+                "Only project creator or site_admin may delete a project".into(),
+            ));
+        }
+
+        let mut tx = self.db.begin_write().await?;
+        sqlx::query(
+            "UPDATE studio_threads
+             SET project_id = NULL, pinned = 0, pinned_at = NULL, pinned_by = NULL
+             WHERE site_id = $1 AND project_id = $2",
+        )
+        .bind(self.site_id())
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM studio_projects WHERE site_id = $1 AND id = $2")
+            .bind(self.site_id())
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        self.publish_studio_event(
+            "project_deleted",
+            None,
+            Some(project_id),
+            &json!({ "id": project_id }),
+        );
+        Ok(())
+    }
+
+    pub async fn list_studio_project_members(
+        &self,
+        viewer: &Actor,
+        project_id: &str,
+    ) -> FedResult<Vec<ProjectMemberDto>> {
+        let project = self.get_studio_project(viewer, project_id).await?;
+        Ok(project.members)
+    }
+
     async fn append_project_threads_event_tx(
         tx: &mut SqliteConnection,
         site_id: &str,
@@ -3192,9 +5354,9 @@ impl FederationEngine {
     ) -> FedResult<ProjectDto> {
         let project = self.load_project_by_id(project_id).await?;
         let actor_addr = actor.address.as_canonical();
-        if !can_manage_project_dto(&project, &actor_addr) {
+        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
             return Err(FedError::Forbidden(
-                "Only project creator or admin may manage members".into(),
+                "Only project creator, admin, or site_admin may manage members".into(),
             ));
         }
         let target_addr = Address::from_str(req.address.trim())
@@ -3255,15 +5417,20 @@ impl FederationEngine {
     ) -> FedResult<ProjectDto> {
         let project = self.load_project_by_id(project_id).await?;
         let actor_addr = actor.address.as_canonical();
-        if !can_manage_project_dto(&project, &actor_addr) {
+        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
             return Err(FedError::Forbidden(
-                "Only project creator or admin may manage members".into(),
+                "Only project creator, admin, or site_admin may manage members".into(),
             ));
         }
         let perm = validate_permission(permission)?;
         let target_addr = Address::from_str(member_address.trim())
             .map_err(|e| FedError::BadRequest(format!("Invalid member address: {e}")))?
             .as_canonical();
+        if target_addr == project.creator {
+            return Err(FedError::BadRequest(
+                "Cannot demote the project creator".into(),
+            ));
+        }
 
         let mut tx = self.db.begin_write().await?;
         let updated = sqlx::query(
@@ -3315,9 +5482,9 @@ impl FederationEngine {
     ) -> FedResult<ProjectDto> {
         let project = self.load_project_by_id(project_id).await?;
         let actor_addr = actor.address.as_canonical();
-        if !can_manage_project_dto(&project, &actor_addr) {
+        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
             return Err(FedError::Forbidden(
-                "Only project creator or admin may remove members".into(),
+                "Only project creator, admin, or site_admin may remove members".into(),
             ));
         }
         let target_addr = Address::from_str(member_address.trim())
@@ -3344,6 +5511,29 @@ impl FederationEngine {
             )));
         }
 
+        // §7.1: Atomically evict removed human from ThreadParticipants and prune directory assignments.
+        sqlx::query(
+            "DELETE FROM studio_thread_participants
+             WHERE address = $1
+               AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $2 AND project_id = $3)",
+        )
+        .bind(&target_addr)
+        .bind(self.site_id())
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM studio_user_thread_dirs
+             WHERE site_id = $1 AND viewer_address = $2
+               AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $1 AND project_id = $3)",
+        )
+        .bind(self.site_id())
+        .bind(&target_addr)
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await?;
+
         Self::append_project_threads_event_tx(
             &mut *tx,
             self.site_id(),
@@ -3369,7 +5559,7 @@ impl FederationEngine {
     }
 
     // ========================================================================
-    // Project Wiki
+    // Project Wiki (§7.1)
     // ========================================================================
 
     pub async fn list_global_wikis(
@@ -3385,7 +5575,10 @@ impl FederationEngine {
         Ok(out)
     }
 
-    async fn fetch_project_wiki_pages(&self, project_id: &str) -> FedResult<Vec<ProjectWikiPageDto>> {
+    async fn fetch_project_wiki_pages(
+        &self,
+        project_id: &str,
+    ) -> FedResult<Vec<ProjectWikiPageDto>> {
         let rows = sqlx::query(
             "SELECT slug, group_name, title, body, updated_at, updated_by
              FROM studio_project_wiki
@@ -3415,12 +5608,26 @@ impl FederationEngine {
         project_id: &str,
     ) -> FedResult<Vec<ProjectWikiPageDto>> {
         let project = self.load_project_by_id(project_id).await?;
-        if !can_view_project_dto(&project, &viewer.address.as_canonical()) {
+        if !can_view_project_dto(&project, &viewer.address.as_canonical(), self.is_site_admin(viewer))
+        {
             return Err(FedError::Forbidden(format!(
                 "No read access to project '{project_id}'"
             )));
         }
         self.fetch_project_wiki_pages(project_id).await
+    }
+
+    pub async fn get_project_wiki_page(
+        &self,
+        viewer: &Actor,
+        project_id: &str,
+        slug: &str,
+    ) -> FedResult<ProjectWikiPageDto> {
+        let pages = self.list_project_wiki(viewer, project_id).await?;
+        pages
+            .into_iter()
+            .find(|p| p.slug == slug)
+            .ok_or_else(|| FedError::NotFound(format!("Wiki page '{slug}' not found")))
     }
 
     pub async fn upsert_project_wiki_page(
@@ -3431,7 +5638,7 @@ impl FederationEngine {
     ) -> FedResult<ProjectWikiPageDto> {
         let project = self.load_project_by_id(project_id).await?;
         let actor_addr = actor.address.as_canonical();
-        if !can_talk_project_dto(&project, &actor_addr) {
+        if !can_talk_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
             return Err(FedError::Forbidden(
                 "Read-only project members cannot edit wiki pages".into(),
             ));
@@ -3517,9 +5724,10 @@ impl FederationEngine {
         slug: &str,
     ) -> FedResult<()> {
         let project = self.load_project_by_id(project_id).await?;
-        if !can_manage_project_dto(&project, &actor.address.as_canonical()) {
+        if !can_manage_project_dto(&project, &actor.address.as_canonical(), self.is_site_admin(actor))
+        {
             return Err(FedError::Forbidden(
-                "Only project creator or admin may delete wiki pages".into(),
+                "Only project creator, admin, or site_admin may delete wiki pages".into(),
             ));
         }
         let mut tx = self.db.begin_write().await?;
@@ -3559,10 +5767,11 @@ impl FederationEngine {
     }
 
     // ========================================================================
-    // Thread Hydration & Access Control
+    // Thread Hydration, Access Control & Gate-Filtered Agent Reads (§7.1, §7.3)
     // ========================================================================
 
     async fn hydrate_thread(&self, thread_id: &str) -> FedResult<ThreadDto> {
+        let now_ms = dt_to_ms(Utc::now());
         let row = sqlx::query(
             "SELECT id, iid, project_id, host_site, title, status,
                     pinned, pinned_at, pinned_by, starter, labels_json,
@@ -3596,7 +5805,6 @@ impl FederationEngine {
             })
             .collect();
 
-        // Receipts indexed by post_seq -> (unreadFor, unhandledMentionFor)
         let receipt_rows = sqlx::query(
             "SELECT post_seq, viewer_address, unread, unhandled_mention
              FROM studio_thread_post_receipts
@@ -3692,11 +5900,14 @@ impl FederationEngine {
         }
 
         let run_rows = sqlx::query(
-            "SELECT r.rowid, r.id, r.run_id, r.agent, r.triggered_by_seq, r.status,
-                    r.started_at, r.duration, r.summary, r.stream_preview, r.events_json,
-                    r.produced_post_seq, r.usage_json, ft.status
+            "SELECT r.rowid, r.id, r.run_id, r.agent, r.turn_id, r.kind, r.triggered_by_seq,
+                    r.hop_depth, r.status, r.started_at, r.duration, r.summary, r.stream_preview,
+                    r.events_json, r.produced_post_seq, r.usage_json,
+                    ft.status, ft.cancel_requested_at, fa.lease_expires_at, pr.status
              FROM studio_thread_runs r
              LEFT JOIN fed_turns ft ON ft.site_id = $2 AND ft.id = r.turn_id
+             LEFT JOIN fed_turn_attempts fa ON fa.site_id = $2 AND fa.id = ft.current_attempt_id
+             LEFT JOIN fed_pending_requests pr ON pr.site_id = $2 AND pr.id = r.pending_request_id
              WHERE r.thread_id = $1
              ORDER BY r.started_at ASC, r.rowid ASC",
         )
@@ -3707,15 +5918,19 @@ impl FederationEngine {
 
         for rr in run_rows {
             let rowid: i64 = rr.get(0);
-            let run_status: String = rr.get(5);
-            let started_at: String = rr.get(6);
-            let turn_status: Option<String> = rr.get(13);
+            let run_status: String = rr.get(8);
+            let started_at: String = rr.get(9);
             let events: Vec<RunToolEventDto> =
-                serde_json::from_str(rr.get::<&str, _>(10)).unwrap_or_default();
+                serde_json::from_str(rr.get::<&str, _>(13)).unwrap_or_default();
             let usage: Option<RunUsageMetricsDto> = rr
-                .get::<Option<String>, _>(12)
+                .get::<Option<String>, _>(15)
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok());
+            let turn_status: Option<String> = rr.get(16);
+            let cancel_requested_at: Option<i64> = rr.get(17);
+            let lease_expires_at: Option<i64> = rr.get(18);
+            let pr_status: Option<String> = rr.get(19);
+
             timeline_with_sort.push((
                 started_at.clone(),
                 2,
@@ -3724,15 +5939,25 @@ impl FederationEngine {
                     id: rr.get(1),
                     run_id: rr.get(2),
                     agent: rr.get(3),
-                    triggered_by_seq: rr.get(4),
-                    delivery_stage: map_turn_delivery_stage(&run_status, turn_status.as_deref()),
+                    turn_id: rr.get(4),
+                    kind: rr.get(5),
+                    triggered_by_seq: rr.get::<Option<i64>, _>(6).unwrap_or(0),
+                    hop_depth: rr.get::<i64, _>(7).max(0) as u32,
+                    delivery_stage: project_delivery_stage(
+                        &run_status,
+                        turn_status.as_deref(),
+                        lease_expires_at,
+                        cancel_requested_at,
+                        pr_status.as_deref(),
+                        now_ms,
+                    ),
                     status: run_status,
                     started_at,
-                    duration: rr.get(7),
-                    summary: rr.get(8),
-                    stream_preview: rr.get(9),
+                    duration: rr.get(10),
+                    summary: rr.get(11),
+                    stream_preview: rr.get(12),
                     events,
-                    produced_post_seq: rr.get(11),
+                    produced_post_seq: rr.get(14),
                     usage,
                 }),
             ));
@@ -3769,51 +5994,167 @@ impl FederationEngine {
     async fn check_thread_access(
         &self,
         thread: &ThreadDto,
-        viewer_addr: &str,
+        viewer: &Actor,
     ) -> FedResult<(bool, bool, Option<ProjectDto>)> {
-        let first_post_author = thread.items.iter().find_map(|item| match item {
-            ThreadTimelineItemDto::Post(p) => Some(p.author.as_str()),
-            _ => None,
-        });
-        let is_participant = thread.starter == viewer_addr
-            || first_post_author == Some(viewer_addr)
-            || thread
+        let viewer_addr = viewer.address.as_canonical();
+        let is_admin = self.is_site_admin(viewer);
+
+        if !viewer.is_human {
+            // Agent access: strictly ThreadParticipant or Thread.summary_agent on this site (§2.1, §7.3).
+            let is_agent_member = thread
                 .participants
                 .iter()
-                .any(|p| p.address == viewer_addr && p.subscribed)
-            || thread.items.iter().any(|item| match item {
-                ThreadTimelineItemDto::Post(p) => p.mentions.iter().any(|m| m == viewer_addr),
-                _ => false,
-            });
+                .any(|p| p.address == viewer_addr)
+                || thread.summary_agent.as_deref() == Some(viewer_addr.as_str());
+            return Ok((is_agent_member, is_agent_member, None));
+        }
 
         if let Some(pid) = thread.project_id.as_deref() {
             let Ok(proj) = self.load_project_by_id(pid).await else {
-                return Ok((false, false, None));
+                return Ok((is_admin, is_admin, None));
             };
-            let mut can_read = can_view_project_dto(&proj, viewer_addr);
-            let mut can_talk = can_talk_project_dto(&proj, viewer_addr);
-            if !can_read && is_participant {
-                let is_local_agent: bool = sqlx::query_scalar::<_, i64>(
-                    "SELECT (
-                        EXISTS(SELECT 1 FROM studio_agents WHERE site_id = $1 AND address = $2)
-                        OR EXISTS(SELECT 1 FROM fed_correspondents WHERE site_id = $1 AND address = $2 AND kind = 'conversation')
-                    )",
-                )
-                .bind(self.site_id())
-                .bind(viewer_addr)
-                .fetch_one(self.db.pool())
-                .await
-                .unwrap_or(0)
-                    != 0;
-                if is_local_agent {
-                    can_read = true;
-                    can_talk = true;
-                }
-            }
+            let can_read = can_view_project_dto(&proj, &viewer_addr, is_admin);
+            let can_talk = can_talk_project_dto(&proj, &viewer_addr, is_admin);
             return Ok((can_read, can_talk, Some(proj)));
         }
 
-        Ok((is_participant, is_participant, None))
+        // Unassigned Thread (`project_id == None`): strictly creator, explicit human ThreadParticipants, or site_admin (§7.1).
+        if is_admin || thread.starter == viewer_addr {
+            return Ok((true, true, None));
+        }
+        if let Some(part) = thread
+            .participants
+            .iter()
+            .find(|p| p.address == viewer_addr)
+        {
+            let can_talk = !matches!(part.trigger_policy.as_deref(), Some("read"));
+            return Ok((true, can_talk, None));
+        }
+        Ok((false, false, None))
+    }
+
+    /// Filter `ThreadDto.items` for an agent caller so pending/held/rejected/invalidated
+    /// posts are NEVER exposed over HTTP `GET /fed/v1/threads/{id}` or MCP (§2.1, §7.3).
+    async fn filter_thread_posts_for_agent(
+        &self,
+        agent_addr: &Address,
+        thread: &mut ThreadDto,
+    ) -> FedResult<()> {
+        let now_dt = Utc::now();
+        let mut conn = self.db.pool().acquire().await?;
+        let mut allowed_seqs: HashSet<i64> = HashSet::new();
+        for item in &thread.items {
+            if let ThreadTimelineItemDto::Post(p) = item {
+                let Ok(author_addr) = Address::from_str(&p.author) else {
+                    continue;
+                };
+                if same_account_id(&author_addr, agent_addr) {
+                    allowed_seqs.insert(p.seq);
+                    continue;
+                }
+                // Check any existing hold or pending request for this (thread, post_seq, agent).
+                let hold_statuses: Vec<String> = sqlx::query_scalar(
+                    "SELECT status FROM fed_holds
+                     WHERE site_id = $1 AND direction = 'inbound' AND target_address = $2
+                       AND thread_id = $3 AND thread_post_seq = $4",
+                )
+                .bind(self.site_id())
+                .bind(agent_addr.as_canonical())
+                .bind(&thread.id)
+                .bind(p.seq)
+                .fetch_all(&mut *conn)
+                .await?;
+                if hold_statuses
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "pending" | "rejected" | "invalidated"))
+                {
+                    continue;
+                }
+                let pr_statuses: Vec<String> = sqlx::query_scalar(
+                    "SELECT pr.status
+                     FROM fed_pending_requests pr
+                     JOIN studio_hold_meta m ON m.hold_id IN (
+                         SELECT id FROM fed_holds h WHERE h.pending_request_id = pr.id
+                     )
+                     WHERE pr.site_id = $1
+                       AND COALESCE(pr.conversation_address, pr.target_address) = $2
+                       AND m.thread_id = $3 AND m.triggered_by_seq = $4",
+                )
+                .bind(self.site_id())
+                .bind(agent_addr.as_canonical())
+                .bind(&thread.id)
+                .bind(p.seq)
+                .fetch_all(&mut *conn)
+                .await?;
+                if pr_statuses
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "held" | "rejected" | "withdrawn" | "expired"))
+                {
+                    continue;
+                }
+                if hold_statuses.iter().any(|s| s == "released")
+                    || pr_statuses.iter().any(|s| matches!(s.as_str(), "waiting" | "admitted"))
+                {
+                    allowed_seqs.insert(p.seq);
+                    continue;
+                }
+                let decision = self
+                    .evaluate_inbound_access_tx(
+                        &mut *conn,
+                        agent_addr,
+                        &author_addr,
+                        Some(&author_addr),
+                        None,
+                        now_dt,
+                    )
+                    .await?;
+                if matches!(decision, AgentAccessDecision::Allow { .. }) {
+                    allowed_seqs.insert(p.seq);
+                } else if matches!(decision, AgentAccessDecision::Hold { .. })
+                    && self
+                        .has_active_local_gate_share_tx(&mut *conn, agent_addr, &author_addr, now_dt)
+                        .await
+                        .unwrap_or(false)
+                {
+                    allowed_seqs.insert(p.seq);
+                }
+            }
+        }
+        thread.items.retain(|item| match item {
+            ThreadTimelineItemDto::Post(p) => allowed_seqs.contains(&p.seq),
+            _ => true,
+        });
+        Ok(())
+    }
+
+    pub async fn authorize_thread_read_for_actor(
+        &self,
+        actor: &Actor,
+        thread_id: &str,
+    ) -> FedResult<()> {
+        let dto = self.hydrate_thread(thread_id).await?;
+        let (can_read, _, _) = self.check_thread_access(&dto, actor).await?;
+        if !can_read {
+            return Err(FedError::Forbidden(format!(
+                "No read access to thread '{thread_id}'"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn authorize_thread_control_for_actor(
+        &self,
+        actor: &Actor,
+        thread_id: &str,
+    ) -> FedResult<()> {
+        let dto = self.hydrate_thread(thread_id).await?;
+        let (_, can_talk, _) = self.check_thread_access(&dto, actor).await?;
+        if !can_talk {
+            return Err(FedError::Forbidden(format!(
+                "No talk/control access to thread '{thread_id}'"
+            )));
+        }
+        Ok(())
     }
 
     pub async fn get_agent_thread_context(
@@ -3858,18 +6199,17 @@ impl FederationEngine {
             }
         });
 
-        let thread = self.hydrate_thread(&target_thread_id).await?;
-        let same_wake_thread = snap_thread_id.as_deref() == Some(target_thread_id.as_str());
-        if !same_wake_thread {
-            let (can_read, _, _) = self
-                .check_thread_access(&thread, &actor.address.as_canonical())
+        let mut thread = self.hydrate_thread(&target_thread_id).await?;
+        let (can_read, _, _) = self.check_thread_access(&thread, actor).await?;
+        if !can_read {
+            return Err(FedError::Forbidden(format!(
+                "Actor '{}' does not have read access to thread '{}'",
+                actor.address, target_thread_id
+            )));
+        }
+        if !actor.is_human {
+            self.filter_thread_posts_for_agent(&actor.address, &mut thread)
                 .await?;
-            if !can_read {
-                return Err(FedError::Forbidden(format!(
-                    "Agent '{}' does not have read access to thread '{}'",
-                    actor.address, target_thread_id
-                )));
-            }
         }
 
         let mut all_posts: Vec<ThreadPostItemDto> = thread
@@ -3916,7 +6256,6 @@ impl FederationEngine {
     }
 
     pub async fn list_visible_threads(&self, viewer: &Actor) -> FedResult<Vec<ThreadDto>> {
-        let viewer_addr = viewer.address.as_canonical();
         let thread_ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM studio_threads
              WHERE site_id = $1
@@ -3928,9 +6267,13 @@ impl FederationEngine {
 
         let mut visible = Vec::new();
         for tid in thread_ids {
-            let dto = self.hydrate_thread(&tid).await?;
-            let (can_read, _, _) = self.check_thread_access(&dto, &viewer_addr).await?;
+            let mut dto = self.hydrate_thread(&tid).await?;
+            let (can_read, _, _) = self.check_thread_access(&dto, viewer).await?;
             if can_read {
+                if !viewer.is_human {
+                    self.filter_thread_posts_for_agent(&viewer.address, &mut dto)
+                        .await?;
+                }
                 visible.push(dto);
             }
         }
@@ -3943,15 +6286,17 @@ impl FederationEngine {
         thread_id: &str,
         write: bool,
     ) -> FedResult<ThreadDto> {
-        let dto = self.hydrate_thread(thread_id).await?;
-        let (can_read, can_talk, _) = self
-            .check_thread_access(&dto, &viewer.address.as_canonical())
-            .await?;
+        let mut dto = self.hydrate_thread(thread_id).await?;
+        let (can_read, can_talk, _) = self.check_thread_access(&dto, viewer).await?;
         if !can_read || (write && !can_talk) {
             return Err(FedError::Forbidden(format!(
                 "No {} access to thread '{thread_id}'",
                 if write { "talk" } else { "read" }
             )));
+        }
+        if !viewer.is_human {
+            self.filter_thread_posts_for_agent(&viewer.address, &mut dto)
+                .await?;
         }
         Ok(dto)
     }
@@ -3960,11 +6305,56 @@ impl FederationEngine {
         self.require_thread_access(viewer, thread_id, false).await
     }
 
+    async fn validate_local_active_agent_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        raw_addr: &str,
+    ) -> FedResult<String> {
+        let parsed = Address::from_str(raw_addr.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid agent address '{raw_addr}': {e}")))?;
+        if parsed.site != self.site_id() {
+            return Err(FedError::BadRequest(format!(
+                "Thread agents must be local Active accounts on site '{}' (got '{}')",
+                self.site_id(),
+                parsed
+            )));
+        }
+        let target_id = parsed.discriminator_id().unwrap_or("");
+        let row = sqlx::query(
+            "SELECT address, archived FROM studio_agents
+             WHERE site_id = $1 AND (agent_id = $2 OR address = $3)",
+        )
+        .bind(self.site_id())
+        .bind(target_id)
+        .bind(parsed.as_canonical())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            FedError::BadRequest(format!(
+                "Agent '{}' is not a local Active agent on site '{}'",
+                parsed,
+                self.site_id()
+            ))
+        })?;
+        if row.get::<i64, _>(1) != 0 {
+            return Err(FedError::BadRequest(format!(
+                "Agent '{}' is archived and cannot be added to a Thread",
+                parsed
+            )));
+        }
+        Ok(row.get(0))
+    }
+
     pub async fn create_studio_thread(
         &self,
         actor: &Actor,
         req: CreateThreadReq,
     ) -> FedResult<ThreadDto> {
+        if !actor.is_human {
+            return Err(FedError::Forbidden(
+                "Only authenticated humans may create threads".into(),
+            ));
+        }
         let prompt = req.prompt.trim().to_owned();
         if prompt.is_empty() {
             return Err(FedError::BadRequest(
@@ -3972,9 +6362,10 @@ impl FederationEngine {
             ));
         }
         let actor_addr = actor.address.as_canonical();
+        let is_admin = self.is_site_admin(actor);
         if let Some(pid) = req.project_id.as_deref() {
             let proj = self.load_project_by_id(pid).await?;
-            if !can_talk_project_dto(&proj, &actor_addr) {
+            if !can_talk_project_dto(&proj, &actor_addr, is_admin) {
                 return Err(FedError::Forbidden(format!(
                     "No talk access in project '{pid}'"
                 )));
@@ -3990,6 +6381,16 @@ impl FederationEngine {
         let labels_json = to_json(&req.labels)?;
 
         let mut tx = self.db.begin_write().await?;
+        let summary_agent = match req
+            .summary_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sa) => Some(self.validate_local_active_agent_tx(&mut *tx, sa).await?),
+            None => None,
+        };
+
         let next_iid: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(iid), 0) + 1 FROM studio_threads WHERE site_id = $1",
         )
@@ -4024,15 +6425,15 @@ impl FederationEngine {
         .bind(&title)
         .bind(&actor_addr)
         .bind(&labels_json)
-        .bind(&req.summary_agent)
+        .bind(&summary_agent)
         .bind(&created_at)
         .execute(&mut *tx)
         .await?;
 
         sqlx::query(
             "INSERT INTO studio_thread_participants
-                (thread_id, address, subscribed, trigger_policy)
-             VALUES ($1, $2, 1, NULL)",
+                (thread_id, address, subscribed, trigger_policy, last_seen_post_seq, consumed_post_seqs)
+             VALUES ($1, $2, 1, NULL, 0, '[]')",
         )
         .bind(&thread_id)
         .bind(&actor_addr)
@@ -4046,9 +6447,10 @@ impl FederationEngine {
             spawn_req.origin_thread_id = Some(thread_id.clone());
             match self.spawn_studio_agent(actor, spawn_req, None).await {
                 Ok(spawned) => {
-                    let already_mentioned = parse_studio_mentions(&post_body, std::slice::from_ref(&spawned))
-                        .iter()
-                        .any(|addr| addr == &spawned.address);
+                    let already_mentioned =
+                        parse_studio_mentions_v2(&post_body, std::slice::from_ref(&spawned), std::slice::from_ref(&spawned))
+                            .iter()
+                            .any(|addr| addr == &spawned.address);
                     if !already_mentioned {
                         post_body = format!("@{} {}", spawned.address, post_body);
                     }
@@ -4061,23 +6463,6 @@ impl FederationEngine {
                         .await;
                     return Err(err);
                 }
-            }
-        }
-
-        if let Ok(all_ids) = self.list_studio_identities(None).await {
-            for mentioned_addr in parse_studio_mentions(&post_body, &all_ids) {
-                let _ = sqlx::query(
-                    "UPDATE studio_agents
-                     SET origin_thread_id = $1
-                     WHERE site_id = $2 AND address = $3
-                       AND origin_thread_id IS NULL AND creator_address = $4",
-                )
-                .bind(&thread_id)
-                .bind(self.site_id())
-                .bind(&mentioned_addr)
-                .bind(&actor_addr)
-                .execute(self.db.pool())
-                .await;
             }
         }
 
@@ -4113,7 +6498,8 @@ impl FederationEngine {
     ) -> FedResult<ThreadDto> {
         let thread = self.hydrate_thread(thread_id).await?;
         let actor_addr = actor.address.as_canonical();
-        let (_, can_talk, _) = self.check_thread_access(&thread, &actor_addr).await?;
+        let is_admin = self.is_site_admin(actor);
+        let (_, can_talk, source_proj_opt) = self.check_thread_access(&thread, actor).await?;
         if !can_talk {
             return Err(FedError::Forbidden(
                 "No talk permission to update this thread".into(),
@@ -4151,19 +6537,35 @@ impl FederationEngine {
         let mut next_project_id = thread.project_id.clone();
         let mut move_event = None;
         let mut clear_pin = false;
-        if let Some(target_proj_opt) = req.project_id {
+        if let Some(target_proj_opt) = req.project_id
+            && target_proj_opt != next_project_id
+        {
+            // Moving a Thread between Projects requires admin/creator on BOTH source & destination (§7.1).
+            let has_source_admin = match source_proj_opt.as_ref() {
+                Some(src_proj) => can_manage_project_dto(src_proj, &actor_addr, is_admin),
+                None => is_admin || thread.starter == actor_addr,
+            };
+            if !has_source_admin {
+                return Err(FedError::Forbidden(
+                    "Moving thread requires admin or creator role on the source scope".into(),
+                ));
+            }
             if let Some(ref pid) = target_proj_opt {
                 let target_proj = self.load_project_by_id(pid).await?;
-                if !can_talk_project_dto(&target_proj, &actor_addr) {
+                if !can_manage_project_dto(&target_proj, &actor_addr, is_admin) {
                     return Err(FedError::Forbidden(format!(
-                        "No talk permission in target project '{pid}'"
+                        "Moving thread requires admin or creator role on target project '{pid}'"
                     )));
                 }
-                if next_project_id.as_deref() != Some(pid.as_str()) {
-                    move_event = Some(format!("Moved thread into project '{}'", target_proj.name));
-                    clear_pin = true;
+                move_event = Some(format!("Moved thread into project '{}'", target_proj.name));
+                clear_pin = true;
+            } else {
+                if !is_admin && thread.starter != actor_addr {
+                    return Err(FedError::Forbidden(
+                        "Moving thread to unassigned scope requires thread creator or site_admin"
+                            .into(),
+                    ));
                 }
-            } else if next_project_id.is_some() {
                 move_event = Some("Moved thread out of project to direct participants".into());
                 clear_pin = true;
             }
@@ -4245,9 +6647,9 @@ impl FederationEngine {
             FedError::BadRequest("Only project threads can be project-pinned".into())
         })?;
         let project = self.load_project_by_id(pid).await?;
-        if !can_manage_project_dto(&project, &actor_addr) {
+        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
             return Err(FedError::Forbidden(
-                "Only project creator or admin may pin threads".into(),
+                "Only project creator, admin, or site_admin may pin threads".into(),
             ));
         }
 
@@ -4300,64 +6702,71 @@ impl FederationEngine {
     }
 
     // ========================================================================
-    // Post Submission, @mention Routing, Gate Checks & Turn Watcher Bridge
+    // Post Submission, `misaka-file://` Ingestion, Wakes & HopGuard (§6, §7.3)
     // ========================================================================
 
-    async fn resolve_agent_target_address(
+    async fn ingest_human_post_file_refs(
         &self,
         thread_id: &str,
-        agent_identity: &StudioIdentityDto,
-    ) -> FedResult<Address> {
-        let agent_addr = Address::from_str(&agent_identity.address)?;
-        if agent_addr.site != self.site_id() {
-            return Ok(agent_addr);
+        raw_body: &str,
+    ) -> FedResult<(String, Vec<AttachmentManifest>)> {
+        let refs = extract_misaka_file_refs(raw_body);
+        if refs.is_empty() {
+            return Ok((raw_body.to_owned(), Vec::new()));
         }
+        let ws_root = self.config.workspaces_dir.as_deref().ok_or_else(|| {
+            FedError::BadRequest(
+                "Conversation workspaces are not configured; cannot ingest misaka-file://".into(),
+            )
+        })?;
+        let mut cache: HashMap<String, AttachmentManifest> = HashMap::new();
+        let mut manifests = Vec::new();
+        let mut seen_sha = HashSet::new();
+        let mut out = String::with_capacity(raw_body.len());
+        let mut last = 0usize;
 
-        // If already registered in `fed_correspondents` (e.g. published service/conversation),
-        // target it directly; otherwise create a thread-scoped local conversation slug.
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT kind FROM fed_correspondents WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(agent_addr.as_canonical())
-        .fetch_optional(self.db.pool())
-        .await?;
-
-        if existing.is_some() {
-            return Ok(agent_addr);
+        for r in refs {
+            let manifest = if let Some(cached) = cache.get(&r.rel_path) {
+                cached.clone()
+            } else {
+                let file = open_contained_workspace_file_read(ws_root, thread_id, &r.rel_path)?;
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                let mut reader = std::io::BufReader::new(file);
+                reader.read_to_end(&mut bytes).map_err(|e| {
+                    FedError::Internal(anyhow::anyhow!(
+                        "Failed reading workspace file '{}': {e}",
+                        r.rel_path
+                    ))
+                })?;
+                if bytes.len() as u64 > self.config.max_blob_bytes {
+                    return Err(FedError::PayloadTooLarge(format!(
+                        "Workspace file '{}' exceeds max blob size",
+                        r.rel_path
+                    )));
+                }
+                let sha256 = sha256_hex(&bytes);
+                self.blobs.put_verified(&sha256, &bytes).await?;
+                let name = sanitize_attachment_name(&r.rel_path);
+                let media_type = guess_media_type(&name).to_owned();
+                let m = AttachmentManifest {
+                    name,
+                    media_type,
+                    size_bytes: bytes.len() as u64,
+                    sha256,
+                };
+                cache.insert(r.rel_path.clone(), m.clone());
+                m
+            };
+            if seen_sha.insert(manifest.sha256.clone()) {
+                manifests.push(manifest.clone());
+            }
+            out.push_str(&raw_body[last..r.start]);
+            out.push_str(&format_blob_uri(&manifest.sha256, &manifest.name));
+            last = r.end;
         }
-
-        let conv_local = format!(
-            "{}-{}",
-            sanitize_local_part(&agent_identity.name, "agent"),
-            sanitize_local_part(thread_id, "thread")
-        );
-        let conv_addr = Address::new(conv_local, self.site_id())
-            .map_err(|e| FedError::BadRequest(e.to_string()))?;
-        let mut caps = serde_json::Map::new();
-        if let Some(h) = &agent_identity.harness {
-            caps.insert("harness".into(), json!(h));
-        }
-        if let Some(m) = &agent_identity.model {
-            caps.insert("model".into(), json!(m));
-        }
-        let caps_str = to_json(&Value::Object(caps))?;
-        sqlx::query(
-            "INSERT INTO fed_correspondents
-                (id, site_id, address, kind, description, capabilities, published, last_harness)
-             VALUES ($1, $2, $3, 'conversation', $4, $5, 0, $6)
-             ON CONFLICT (site_id, address) DO NOTHING",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(self.site_id())
-        .bind(conv_addr.as_canonical())
-        .bind(&agent_identity.role)
-        .bind(&caps_str)
-        .bind(&agent_identity.harness)
-        .execute(self.db.pool())
-        .await?;
-
-        Ok(conv_addr)
+        out.push_str(&raw_body[last..]);
+        Ok((out, manifests))
     }
 
     pub async fn submit_studio_post(
@@ -4366,33 +6775,135 @@ impl FederationEngine {
         thread_id: &str,
         req: SubmitPostReq,
     ) -> FedResult<ThreadDto> {
-        let thread = self.hydrate_thread(thread_id).await?;
-        let actor_addr = actor.address.as_canonical();
-        let (_, can_talk, project_opt) = self.check_thread_access(&thread, &actor_addr).await?;
-        if !can_talk {
-            return Err(FedError::Forbidden(
-                "No talk permission in this thread".into(),
-            ));
-        }
+        self.submit_studio_post_with_idempotency(actor, thread_id, req, None)
+            .await
+    }
 
-        let body = req.body.trim().to_owned();
-        if body.is_empty() && req.attachments.is_empty() {
+    pub async fn submit_studio_post_with_idempotency(
+        &self,
+        actor: &Actor,
+        thread_id: &str,
+        req: SubmitPostReq,
+        idempotency_key: Option<&str>,
+    ) -> FedResult<ThreadDto> {
+        let idem_key = validate_idempotency_key_header(idempotency_key)?;
+        let raw_body = req.body.trim().to_owned();
+        if raw_body.is_empty() && req.attachments.is_empty() {
             return Err(FedError::BadRequest(
                 "Post body and attachments cannot both be empty".into(),
             ));
         }
 
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let endpoint = format!("/fed/v1/threads/{thread_id}/posts");
+        let actor_key = actor_idempotency_key(actor);
+        let intent_hash = canonical_hash(&json!({
+            "actor": actor.address.as_canonical(),
+            "attachments": req.attachments,
+            "body": raw_body,
+            "in_reply_to": req.in_reply_to,
+            "skipped_agents": req.skipped_agents,
+            "skipped_humans": req.skipped_humans,
+            "skipped_targets": req.skipped_targets,
+            "thread_id": thread_id,
+        }))
+        .map_err(FedError::Internal)?;
+
+        if let Some(ref key) = idem_key
+            && let Some(row) = sqlx::query(
+                "SELECT intent_hash, response_json FROM fed_idempotency_keys
+                 WHERE site_id = $1 AND actor_key = $2 AND endpoint = $3 AND idempotency_key = $4
+                   AND expires_at > $5",
+            )
+            .bind(self.site_id())
+            .bind(&actor_key)
+            .bind(&endpoint)
+            .bind(key)
+            .bind(now_ms)
+            .fetch_optional(self.db.pool())
+            .await?
+        {
+            let stored_hash: String = row.get(0);
+            if stored_hash != intent_hash {
+                return Err(FedError::conflict(
+                    "Idempotency-Key reused with different post payload",
+                ));
+            }
+            let cached: ThreadDto = serde_json::from_str(row.get::<&str, _>(1))
+                .map_err(|e| FedError::Internal(e.into()))?;
+            return Ok(cached);
+        }
+
+        let thread = self.hydrate_thread(thread_id).await?;
+        let actor_addr = actor.address.as_canonical();
+        let (_, can_talk, project_opt) = self.check_thread_access(&thread, actor).await?;
+        if !can_talk {
+            return Err(FedError::Forbidden(
+                "No talk permission in this thread".into(),
+            ));
+        }
+        if thread.status == "closed" {
+            return Err(FedError::conflict(
+                "Cannot submit post to a closed thread",
+            ));
+        }
+
+        // Ingest any `misaka-file://` references strictly via openat2 BEFORE acquiring the write lock.
+        let (rewritten_body, ingested_manifests) =
+            self.ingest_human_post_file_refs(thread_id, &raw_body).await?;
+
+        let mut all_attachments = req.attachments.clone();
+        let mut attachment_refs = self.resolve_attachment_refs(&req.attachments).await;
+        let mut seen_sha: HashSet<String> =
+            attachment_refs.iter().map(|m| m.sha256.clone()).collect();
+        for m in &ingested_manifests {
+            if seen_sha.insert(m.sha256.clone()) {
+                attachment_refs.push(m.clone());
+                all_attachments.push(attachment_from_manifest(m));
+            }
+        }
+
         let identities = self.list_studio_identities(None).await?;
-        let active_identities: Vec<StudioIdentityDto> = identities
+        let local_active_ids: Vec<StudioIdentityDto> = identities
+            .iter()
+            .filter(|i| !i.archived && i.site == self.site_id())
+            .cloned()
+            .collect();
+        let part_addrs: HashSet<String> = thread
+            .participants
+            .iter()
+            .filter(|p| p.subscribed)
+            .map(|p| p.address.clone())
+            .collect();
+        let participant_active_ids: Vec<StudioIdentityDto> = local_active_ids
+            .iter()
+            .filter(|i| part_addrs.contains(&i.address))
+            .cloned()
+            .collect();
+        let all_active_ids: Vec<StudioIdentityDto> = identities
             .iter()
             .filter(|i| !i.archived)
             .cloned()
             .collect();
-        let id_by_addr: HashMap<String, StudioIdentityDto> = active_identities
+
+        // Parse mentions: canonical across local/project active identities, short `@<name>` strictly against active participants.
+        let mut allowed_canonical = local_active_ids.clone();
+        for id in &all_active_ids {
+            if id.kind == "human" && !allowed_canonical.iter().any(|x| x.address == id.address) {
+                allowed_canonical.push(id.clone());
+            }
+        }
+        let mentions = parse_studio_mentions_v2(
+            &rewritten_body,
+            &allowed_canonical,
+            &participant_active_ids,
+        );
+
+        let id_by_addr: HashMap<String, StudioIdentityDto> = all_active_ids
             .iter()
             .map(|id| (id.address.clone(), id.clone()))
             .collect();
-        let mentions = parse_studio_mentions(&body, &active_identities);
 
         let mut skipped_agents: HashSet<String> = req.skipped_agents.into_iter().collect();
         let mut skipped_humans: HashSet<String> = req.skipped_humans.into_iter().collect();
@@ -4401,7 +6912,6 @@ impl FederationEngine {
             skipped_humans.insert(skipped);
         }
 
-        // Compute wake targets: (address, is_mention)
         let mut wake_agents: Vec<(String, bool)> = Vec::new();
         let mut seen_agents = HashSet::new();
         let mut wake_humans: Vec<(String, bool)> = Vec::new();
@@ -4415,7 +6925,7 @@ impl FederationEngine {
                 continue;
             };
             if id.kind == "agent" {
-                if !id.archived && seen_agents.insert(m_addr.clone()) {
+                if !id.archived && id.site == self.site_id() && seen_agents.insert(m_addr.clone()) {
                     wake_agents.push((m_addr.clone(), true));
                 }
             } else if seen_humans.insert(m_addr.clone()) {
@@ -4432,7 +6942,8 @@ impl FederationEngine {
             };
             if id.kind == "agent" {
                 if !id.archived
-                    && matches!(p.trigger_policy.as_deref(), Some("free") | Some("auto"))
+                    && id.site == self.site_id()
+                    && matches!(p.trigger_policy.as_deref(), Some("auto") | Some("free"))
                     && seen_agents.insert(p.address.clone())
                 {
                     wake_agents.push((p.address.clone(), false));
@@ -4443,31 +6954,67 @@ impl FederationEngine {
         }
 
         let active_agents: Vec<(String, bool)> = wake_agents
-            .iter()
+            .into_iter()
             .filter(|(addr, _)| !skipped_agents.contains(addr))
-            .cloned()
             .collect();
         let active_humans: Vec<(String, bool)> = wake_humans
-            .iter()
+            .into_iter()
             .filter(|(addr, _)| !skipped_humans.contains(addr))
-            .cloned()
             .collect();
 
-        let now = now_iso();
+        let now_str = dt_to_iso(now_dt);
         let mut extra_events: Vec<(String, String, Option<String>)> = Vec::new();
 
         let mut tx = self.db.begin_write().await?;
 
-        // Mark existing unread / unhandled mentions as handled for the author posting now.
-        sqlx::query(
-            "UPDATE studio_thread_post_receipts
-             SET unread = 0, unhandled_mention = 0
-             WHERE thread_id = $1 AND viewer_address = $2",
+        if let Some(ref key) = idem_key
+            && let Some(row) = sqlx::query(
+                "SELECT intent_hash, response_json FROM fed_idempotency_keys
+                 WHERE site_id = $1 AND actor_key = $2 AND endpoint = $3 AND idempotency_key = $4
+                   AND expires_at > $5",
+            )
+            .bind(self.site_id())
+            .bind(&actor_key)
+            .bind(&endpoint)
+            .bind(key)
+            .bind(now_ms)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            let stored_hash: String = row.get(0);
+            if stored_hash != intent_hash {
+                return Err(FedError::conflict(
+                    "Idempotency-Key reused with different post payload",
+                ));
+            }
+            let cached: ThreadDto = serde_json::from_str(row.get::<&str, _>(1))
+                .map_err(|e| FedError::Internal(e.into()))?;
+            return Ok(cached);
+        }
+
+        // Re-check thread status inside write tx.
+        let cur_status: String = sqlx::query_scalar(
+            "SELECT status FROM studio_threads WHERE site_id = $1 AND id = $2",
         )
+        .bind(self.site_id())
         .bind(thread_id)
-        .bind(&actor_addr)
-        .execute(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Thread '{thread_id}' not found")))?;
+        if cur_status == "closed" {
+            return Err(FedError::conflict(
+                "Cannot submit post to a closed thread",
+            ));
+        }
+
+        for m in &ingested_manifests {
+            crate::federation::mail::store_attachments_tx(
+                &mut *tx,
+                self.site_id(),
+                std::slice::from_ref(m),
+            )
+            .await?;
+        }
 
         let next_seq: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(seq), 0) + 1
@@ -4476,6 +7023,41 @@ impl FederationEngine {
         )
         .bind(thread_id)
         .fetch_one(&mut *tx)
+        .await?;
+
+        // Validate `in_reply_to`: null or 1 <= in_reply_to < next_seq for existing post (§7.3).
+        if let Some(reply_seq) = req.in_reply_to {
+            if reply_seq < 1 || reply_seq >= next_seq {
+                return Err(FedError::BadRequest(format!(
+                    "Invalid in_reply_to seq {reply_seq} (must reference an existing post 1..{next_seq})"
+                )));
+            }
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM studio_thread_posts WHERE thread_id = $1 AND seq = $2)",
+            )
+            .bind(thread_id)
+            .bind(reply_seq)
+            .fetch_one(&mut *tx)
+            .await?;
+            if exists == 0 {
+                return Err(FedError::BadRequest(format!(
+                    "in_reply_to post #{reply_seq} does not exist in thread '{thread_id}'"
+                )));
+            }
+        }
+
+        // Mark existing unread / unhandled mentions as handled for posting human.
+        sqlx::query(
+            "UPDATE studio_thread_post_receipts
+             SET unread = 0, unhandled_mention = 0,
+                 read_at = COALESCE(read_at, $3),
+                 mention_handled_at = COALESCE(mention_handled_at, $3)
+             WHERE thread_id = $1 AND viewer_address = $2",
+        )
+        .bind(thread_id)
+        .bind(&actor_addr)
+        .bind(&now_str)
+        .execute(&mut *tx)
         .await?;
 
         // Ensure author is subscribed.
@@ -4489,22 +7071,24 @@ impl FederationEngine {
         .await?;
         if author_was_sub != Some(1) {
             sqlx::query(
-                "INSERT INTO studio_thread_participants (thread_id, address, subscribed, trigger_policy)
-                 VALUES ($1, $2, 1, NULL)
+                "INSERT INTO studio_thread_participants
+                    (thread_id, address, subscribed, trigger_policy, last_seen_post_seq, consumed_post_seqs)
+                 VALUES ($1, $2, 1, NULL, $3, '[]')
                  ON CONFLICT (thread_id, address) DO UPDATE SET subscribed = 1",
             )
             .bind(thread_id)
             .bind(&actor_addr)
+            .bind(next_seq - 1)
             .execute(&mut *tx)
             .await?;
             extra_events.push((actor_addr.clone(), "Joined and subscribed to thread".into(), None));
         }
 
-        // Update human participants & create receipts.
+        let is_admin = self.is_site_admin(actor);
         let mut human_receipts: Vec<(String, bool)> = Vec::new();
         for (h_addr, is_mention) in &active_humans {
             if let Some(ref proj) = project_opt
-                && !can_view_project_dto(proj, h_addr)
+                && !can_view_project_dto(proj, h_addr, false)
             {
                 if *is_mention {
                     extra_events.push((
@@ -4516,6 +7100,14 @@ impl FederationEngine {
                         None,
                     ));
                 }
+                continue;
+            }
+            // In unassigned threads, mentioning a human does not grant access unless already creator/participant or invited by creator/admin.
+            if project_opt.is_none()
+                && !thread.participants.iter().any(|p| &p.address == h_addr)
+                && thread.starter != actor_addr
+                && !is_admin
+            {
                 continue;
             }
             human_receipts.push((h_addr.clone(), *is_mention));
@@ -4530,12 +7122,14 @@ impl FederationEngine {
                 .await?;
                 if was_sub != Some(1) {
                     sqlx::query(
-                        "INSERT INTO studio_thread_participants (thread_id, address, subscribed, trigger_policy)
-                         VALUES ($1, $2, 1, NULL)
+                        "INSERT INTO studio_thread_participants
+                            (thread_id, address, subscribed, trigger_policy, last_seen_post_seq, consumed_post_seqs)
+                         VALUES ($1, $2, 1, NULL, $3, '[]')
                          ON CONFLICT (thread_id, address) DO UPDATE SET subscribed = 1",
                     )
                     .bind(thread_id)
                     .bind(h_addr)
+                    .bind(next_seq - 1)
                     .execute(&mut *tx)
                     .await?;
                     extra_events.push((
@@ -4547,7 +7141,7 @@ impl FederationEngine {
             }
         }
 
-        // Update mentioned agent participants.
+        // Only authorized `"talk"`+ human posts may auto-enroll a newly @mentioned local Active agent (§7.3).
         for (a_addr, is_mention) in &active_agents {
             if *is_mention {
                 let row = sqlx::query(
@@ -4561,13 +7155,15 @@ impl FederationEngine {
                 .await?;
                 match row {
                     None => {
+                        // Initialize join-at-head (`last_seen_post_seq = next_seq - 1`, `consumed_post_seqs = '[]'`).
                         sqlx::query(
                             "INSERT INTO studio_thread_participants
-                                (thread_id, address, subscribed, trigger_policy)
-                             VALUES ($1, $2, 1, 'mention')",
+                                (thread_id, address, subscribed, trigger_policy, last_seen_post_seq, consumed_post_seqs)
+                             VALUES ($1, $2, 1, 'mention', $3, '[]')",
                         )
                         .bind(thread_id)
                         .bind(a_addr)
+                        .bind(next_seq - 1)
                         .execute(&mut *tx)
                         .await?;
                         extra_events.push((
@@ -4617,7 +7213,7 @@ impl FederationEngine {
 
         let post_id = format!("msg-{}", short_hex(8));
         let mentions_json = to_json(&mentions)?;
-        let attachments_json = to_json(&req.attachments)?;
+        let attachments_json = to_json(&all_attachments)?;
 
         sqlx::query(
             "INSERT INTO studio_thread_posts
@@ -4630,10 +7226,10 @@ impl FederationEngine {
         .bind(next_seq)
         .bind(&actor_addr)
         .bind(req.in_reply_to)
-        .bind(&body)
+        .bind(&rewritten_body)
         .bind(&mentions_json)
         .bind(&attachments_json)
-        .bind(&now)
+        .bind(&now_str)
         .execute(&mut *tx)
         .await?;
 
@@ -4659,7 +7255,7 @@ impl FederationEngine {
         )
         .bind(self.site_id())
         .bind(thread_id)
-        .bind(&now)
+        .bind(&now_str)
         .execute(&mut *tx)
         .await?;
 
@@ -4673,46 +7269,64 @@ impl FederationEngine {
             .bind(&ev_actor)
             .bind(&ev_action)
             .bind(&ev_detail)
-            .bind(&now)
+            .bind(&now_str)
             .execute(&mut *tx)
             .await?;
         }
 
         tx.commit().await?;
 
-        // Dispatch active agents (outside the write tx so `submit_message` can acquire its own tx).
+        // Dispatch wakes for active agents (human posts start at hop_depth = 0).
+        let mut wake_harnesses: Vec<String> = Vec::new();
         if !active_agents.is_empty() {
-            let gate_policy = self.get_studio_gate_policy().await?;
-            let attachment_paths: Vec<String> =
-                req.attachments.iter().map(|a| a.path.clone()).collect();
-            let attachment_refs = self.resolve_attachment_refs(&req.attachments).await;
-
-            for (agent_addr_str, is_mention) in active_agents {
-                let Some(agent_identity) = id_by_addr.get(&agent_addr_str).cloned() else {
-                    continue;
-                };
-                if agent_identity.archived {
-                    continue;
-                }
-                let _ = self
-                    .dispatch_agent_for_post(
-                        actor,
-                        None,
-                        &thread,
-                        next_seq,
-                        &body,
-                        is_mention,
-                        false,
-                        &attachment_paths,
-                        &attachment_refs,
-                        &agent_identity,
-                        &gate_policy,
-                    )
-                    .await?;
+            let mut wake_tx = self.db.begin_write().await?;
+            let res = self
+                .dispatch_studio_wakes_tx(
+                    &mut *wake_tx,
+                    actor,
+                    &thread,
+                    next_seq,
+                    req.in_reply_to,
+                    &rewritten_body,
+                    false,
+                    0,
+                    &active_agents,
+                    &id_by_addr,
+                    &attachment_refs,
+                    now_dt,
+                )
+                .await?;
+            wake_harnesses = res.0;
+            let sse_list = res.1;
+            wake_tx.commit().await?;
+            for (kind, tid_opt, pid_opt, payload) in sse_list {
+                self.publish_studio_event(&kind, tid_opt.as_deref(), pid_opt.as_deref(), &payload);
             }
         }
 
         let dto = self.hydrate_thread(thread_id).await?;
+        if let Some(ref key) = idem_key {
+            let resp_json = to_json(&dto)?;
+            sqlx::query(
+                "INSERT OR REPLACE INTO fed_idempotency_keys
+                    (site_id, actor_key, endpoint, idempotency_key, intent_hash, status_code, response_json, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, 200, $6, $7)",
+            )
+            .bind(self.site_id())
+            .bind(&actor_key)
+            .bind(&endpoint)
+            .bind(key)
+            .bind(&intent_hash)
+            .bind(&resp_json)
+            .bind(now_ms + 86_400_000)
+            .execute(self.db.pool())
+            .await?;
+        }
+
+        if !wake_harnesses.is_empty() {
+            self.notify_turn_queued();
+            self.refresh_deadline_timer();
+        }
         self.publish_studio_event(
             "post_created",
             Some(thread_id),
@@ -4722,7 +7336,10 @@ impl FederationEngine {
         Ok(dto)
     }
 
-    async fn resolve_attachment_refs(&self, attachments: &[AttachmentDto]) -> Vec<AttachmentManifest> {
+    async fn resolve_attachment_refs(
+        &self,
+        attachments: &[AttachmentDto],
+    ) -> Vec<AttachmentManifest> {
         let mut out = Vec::new();
         for att in attachments {
             if let Some(rest) = att.uri.strip_prefix("misaka-blob://sha256/")
@@ -4740,915 +7357,672 @@ impl FederationEngine {
         out
     }
 
-    async fn build_agent_turn_prompt(
-        &self,
-        thread: &ThreadDto,
-        agent_addr: &str,
-        post_seq: i64,
-        latest_body: &str,
-        trigger_is_mention: bool,
-        triggered_by_agent: bool,
-    ) -> FedResult<String> {
-        let last_seen: i64 = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT last_seen_post_seq
-             FROM studio_thread_participants
-             WHERE thread_id = $1 AND address = $2",
-        )
-        .bind(&thread.id)
-        .bind(agent_addr)
-        .fetch_optional(self.db.pool())
-        .await?
-        .flatten()
-        .unwrap_or(0);
-
-        let unseen_rows = sqlx::query(
-            "SELECT seq, author, body
-             FROM studio_thread_posts
-             WHERE thread_id = $1 AND seq > $2 AND seq <= $3
-             ORDER BY seq ASC",
-        )
-        .bind(&thread.id)
-        .bind(last_seen)
-        .bind(post_seq)
-        .fetch_all(self.db.pool())
-        .await?;
-
-        let mut parts: Vec<String> = Vec::new();
-        let prior_posts: Vec<(i64, String, String)> = unseen_rows
-            .into_iter()
-            .filter_map(|r| {
-                let s: i64 = r.get(0);
-                if s < post_seq {
-                    Some((s, r.get(1), r.get(2)))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if !prior_posts.is_empty() {
-            parts.push(format!(
-                "Thread #{} ({}) — unseen thread context since your last turn:",
-                thread.iid, thread.title
-            ));
-            for (seq, author, text) in prior_posts {
-                parts.push(format!(
-                    "[#{} @{}]: {}",
-                    seq,
-                    visible_identity_addr(&author),
-                    text.trim()
-                ));
-            }
-            parts.push("---".to_owned());
-        }
-
-        parts.push(latest_body.to_owned());
-
-        if !trigger_is_mention || triggered_by_agent {
-            parts.push(
-                "[Studio Collaboration Note: You share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]"
-                    .to_owned(),
-            );
-        }
-
-        Ok(parts.join("\n"))
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_agent_for_post<'a>(
-        &'a self,
-        actor: &'a Actor,
-        requester_override: Option<&'a Address>,
-        thread: &'a ThreadDto,
+    async fn dispatch_studio_wakes_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        requester_actor: &Actor,
+        thread: &ThreadDto,
         post_seq: i64,
-        body: &'a str,
-        trigger_is_mention: bool,
+        in_reply_to: Option<i64>,
+        body: &str,
         triggered_by_agent: bool,
-        attachment_paths: &'a [String],
-        attachment_refs: &'a [AttachmentManifest],
-        agent_identity: &'a StudioIdentityDto,
-        gate_policy: &'a MailGatePolicyDto,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = FedResult<Option<String>>> + Send + 'a>> {
-        Box::pin(async move {
-        if agent_identity.archived {
-            return Ok(None);
-        }
-        let target_conv = self
-            .resolve_agent_target_address(&thread.id, agent_identity)
-            .await?;
-        let agent_addr = Address::from_str(&agent_identity.address)
-            .unwrap_or_else(|_| target_conv.clone());
-        let resource_addr = agent_identity
-            .worker_address
-            .as_deref()
-            .and_then(|s| Address::from_str(s).ok())
-            .unwrap_or_else(|| agent_addr.clone());
+        hop_depth: u32,
+        targets: &[(String, bool)],
+        id_by_addr: &HashMap<String, StudioIdentityDto>,
+        attachment_refs: &[AttachmentManifest],
+        now_dt: DateTime<Utc>,
+    ) -> FedResult<(Vec<String>, Vec<(String, Option<String>, Option<String>, Value)>)> {
+        let mut affected_harnesses = Vec::new();
+        let mut sse_events = Vec::new();
+        let now_str = dt_to_iso(now_dt);
 
-        let actor_addr = actor.address.as_canonical();
-        let effective_requester = requester_override
-            .cloned()
-            .unwrap_or_else(|| actor.address.clone());
-        let requester_addr_str = effective_requester.as_canonical();
-
-        let sender_harness = if actor.is_human {
-            "studio-web".to_owned()
-        } else {
-            "misaka".to_owned()
-        };
-        let sender_site = effective_requester.site.clone();
-        let recipient_harness = agent_identity
-            .harness
-            .clone()
-            .unwrap_or_else(|| "misaka".into());
-        let recipient_site = resource_addr.site.clone();
-
-        // Evaluate resource ownership & share policy for the requesting human.
-        let mut conn = self.db.pool().acquire().await?;
-        let outbound_decision = self
-            .evaluate_outbound_resource_access_tx(&mut conn, &effective_requester, &resource_addr)
-            .await?;
-        let mut resolved_sponsor = match &outbound_decision {
-            OutboundResourceDecision::Allowed { sponsor } => sponsor.clone(),
-            OutboundResourceDecision::NeedsApproval { .. } => None,
-        };
-
-        let mut hold_reasons: Vec<String> = Vec::new();
-        let mut hold_approvers: Vec<String> = Vec::new();
-        if let OutboundResourceDecision::NeedsApproval { owners, reason } = outbound_decision {
-            for owner in &owners {
-                let _ = self
-                    .record_resource_request_tx(
-                        &mut conn,
-                        &resource_addr,
-                        owner,
-                        &effective_requester,
-                    )
-                    .await;
-                let owner_str = owner.as_canonical();
-                if !hold_approvers.contains(&owner_str) {
-                    hold_approvers.push(owner_str);
-                }
-            }
-            hold_reasons.push(reason);
-        } else if resolved_sponsor.is_none() {
-            resolved_sponsor = self
-                .resolve_outbound_sponsor_tx(&mut conn, &effective_requester, &agent_addr)
-                .await?;
-        }
-        drop(conn);
-
-        if resource_addr.site == self.site_id() || agent_addr.site == self.site_id() {
-            let access_decision = self
-                .evaluate_agent_access(
-                    &resource_addr,
-                    &actor.address,
-                    Some(&effective_requester),
-                    resolved_sponsor.as_ref(),
-                )
-                .await?;
-            if let Some(deny_reason) = access_decision.denied_reason()
-                && hold_reasons.is_empty()
-            {
-                let now = now_iso();
-                sqlx::query(
-                    "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
-                     VALUES ($1, $2, 'access-guard', $3, $4, $5)",
-                )
-                .bind(format!("ev-{}", short_hex(8)))
-                .bind(&thread.id)
-                .bind(format!(
-                    "Blocked dispatch to @{}",
-                    visible_identity_addr(&agent_identity.address)
-                ))
-                .bind(&deny_reason)
-                .bind(&now)
-                .execute(self.db.pool())
-                .await?;
-                return Ok(None);
-            }
-            if let Some(access_hold) = access_decision.hold_reason()
-                && hold_reasons.is_empty()
-            {
-                hold_reasons.push(access_hold);
-                if let Some(app_list) = match access_decision {
-                    crate::federation::peering::AgentAccessDecision::Hold { approvers, .. } => {
-                        Some(approvers)
-                    }
-                    _ => None,
-                } {
-                    for a in app_list {
-                        if !hold_approvers.contains(&a) {
-                            hold_approvers.push(a);
-                        }
-                    }
-                }
-            }
+        if targets.is_empty() || thread.status == "closed" {
+            return Ok((affected_harnesses, sse_events));
         }
 
-        if let Some(ps) = gate_policy.paused_senders.get(&actor_addr)
-            && ps.paused
-        {
-            hold_reasons.push(if ps.reason.is_empty() {
-                "Sender paused by human stop control".into()
-            } else {
-                ps.reason.clone()
-            });
-        }
-        let inbound_held = gate_policy
-            .inbound_hold_targets
-            .get(&agent_identity.address)
-            .copied()
-            .unwrap_or(false)
-            || gate_policy
-                .inbound_hold_targets
-                .get(&target_conv.as_canonical())
-                .copied()
-                .unwrap_or(false);
-        if inbound_held {
-            hold_reasons.push(format!(
-                "Target @{} has inbound hold enabled",
-                agent_identity.address
-            ));
-        }
-
-        let should_hold_outbound = !hold_reasons.is_empty();
-        let combined_reason = hold_reasons.join(" · ");
-
-        let composed_prompt = self
-            .build_agent_turn_prompt(
-                thread,
-                &agent_identity.address,
-                post_seq,
-                body,
-                trigger_is_mention,
-                triggered_by_agent,
-            )
-            .await?;
-
-        let submit_resp = self
-            .submit_message(
-                actor,
-                SubmitMessageRequest {
-                    idempotency_key: Some(format!(
-                        "studio-{}-seq{}-{}",
-                        thread.id, post_seq, target_conv
-                    )),
-                    to: vec![target_conv.clone()],
-                    cc: Vec::new(),
-                    in_reply_to: None,
-                    references: Vec::new(),
-                    expires_at: None,
-                    kind: MessageKind::JobRequest,
-                    payload: Payload {
-                        text: composed_prompt,
-                        model: agent_identity.model.clone(),
-                        harness: agent_identity.harness.clone(),
-                        outcome: None,
-                        turn_id: None,
-                        request_message_id: None,
-                        canonical_message_id: None,
-                        metadata: Some(json!({
-                            "studio_thread_id": thread.id,
-                            "studio_thread_iid": thread.iid,
-                            "studio_thread_title": thread.title,
-                            "studio_post_seq": post_seq,
-                            "wake_link": format!("misaka-thread://{}/{}#post-{}", self.site_id(), thread.id, post_seq),
-                            "studio_thread_path": format!("/threads/{}#post-{}", thread.id, post_seq),
-                            "invoked_by": requester_addr_str,
-                            "sponsored_by": resolved_sponsor.as_ref().map(Address::as_canonical),
-                            "reasoning_effort": agent_identity.reasoning_effort,
-                            "permission": agent_identity.sandbox_mode,
-                            "sandbox_mode": agent_identity.sandbox_mode,
-                        })),
-                    },
-                    attachments: Vec::new(),
-                    attachment_refs: attachment_refs.to_vec(),
-                    hold_outbound: should_hold_outbound,
-                    hold_reason: should_hold_outbound.then(|| combined_reason.clone()),
-                },
-            )
-            .await?;
-
-        let delivery = submit_resp.deliveries.first();
-        let hold_id = delivery.and_then(|d| d.hold_id);
-        let admitted_turn_id = delivery.and_then(|d| d.admitted_turn_id);
-
-        if let Some(hid) = hold_id {
-            let scope = "resource-owner";
-            let preview: String = body.chars().take(180).collect();
-            let att_paths_json = to_json(&attachment_paths)?;
-            let approvers_json = to_json(&hold_approvers)?;
-            let hid_str = hid.to_string();
-            let now = now_iso();
-
-            let mut tx = self.db.begin_write().await?;
-            sqlx::query(
-                "INSERT INTO studio_hold_meta
-                    (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
-                     sender_site, recipient, recipient_harness, recipient_site, scope,
-                     payload_preview, attachment_paths_json, approvers_json)
-                 VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-                 ON CONFLICT (hold_id) DO NOTHING",
-            )
-            .bind(&hid_str)
-            .bind(&thread.id)
-            .bind(post_seq)
-            .bind(&requester_addr_str)
-            .bind(&sender_harness)
-            .bind(&sender_site)
-            .bind(resource_addr.as_canonical())
-            .bind(&recipient_harness)
-            .bind(&recipient_site)
-            .bind(scope)
-            .bind(&preview)
-            .bind(&att_paths_json)
-            .bind(&approvers_json)
-            .execute(&mut *tx)
-            .await?;
-
+        // Enforce causal hop_depth ceiling (§7.3).
+        if hop_depth > self.config.max_agent_hop_depth {
+            let msg = format!(
+                "Paused autonomous agent chaining after {} consecutive agent hops; post a human reply to resume",
+                self.config.max_agent_hop_depth
+            );
             sqlx::query(
                 "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
-                 VALUES ($1, $2, 'mail-gate', $3, $4, $5)",
+                 VALUES ($1, $2, 'system', $3, NULL, $4)",
             )
             .bind(format!("ev-{}", short_hex(8)))
             .bind(&thread.id)
-            .bind(format!(
-                "Held request from @{} to @{}",
-                visible_identity_addr(&requester_addr_str),
-                visible_identity_addr(&resource_addr.as_canonical())
-            ))
-            .bind(&combined_reason)
-            .bind(&now)
+            .bind(&msg)
+            .bind(&now_str)
             .execute(&mut *tx)
             .await?;
-            tx.commit().await?;
-
-            self.publish_studio_event(
-                "hold_created",
-                Some(&thread.id),
-                thread.project_id.as_deref(),
-                &json!({ "holdId": hid_str, "threadId": thread.id, "seq": post_seq }),
-            );
-            return Ok(None);
+            sse_events.push((
+                "run_updated".into(),
+                Some(thread.id.clone()),
+                thread.project_id.clone(),
+                json!({ "threadId": thread.id, "hopBudgetPaused": true, "message": msg }),
+            ));
+            return Ok((affected_harnesses, sse_events));
         }
 
-        // Advance `last_seen_post_seq` for this agent participant so subsequent turns don't repeat older messages.
-        sqlx::query(
-            "UPDATE studio_thread_participants
-             SET last_seen_post_seq = MAX(last_seen_post_seq, $3)
-             WHERE thread_id = $1 AND address = $2",
-        )
-        .bind(&thread.id)
-        .bind(&agent_identity.address)
-        .bind(post_seq)
-        .execute(self.db.pool())
-        .await?;
+        for (agent_addr_str, is_mention) in targets {
+            let Some(agent_identity) = id_by_addr.get(agent_addr_str) else {
+                continue;
+            };
+            if agent_identity.archived || agent_identity.site != self.site_id() {
+                continue;
+            }
+            let Ok(target_conv) = Address::from_str(&agent_identity.address) else {
+                continue;
+            };
 
-        let run_id = self
-            .start_run_and_spawn_watcher(
-                &thread.id,
-                thread.project_id.as_deref(),
+            let studio_ctx = StudioWakeContext {
+                thread_id: thread.id.clone(),
+                thread_iid: thread.iid,
+                thread_title: thread.title.clone(),
                 post_seq,
-                agent_identity,
-                &target_conv,
-                &submit_resp.message_id,
-                admitted_turn_id,
-            )
-            .await?;
-        Ok(Some(run_id))
-        })
+                in_reply_to,
+                wake_mode: "thread_wake".into(),
+                wake_link: format!(
+                    "misaka-thread://{}/{}#post-{}",
+                    self.site_id(),
+                    thread.id,
+                    post_seq
+                ),
+                trigger_is_mention: *is_mention,
+                triggered_by_agent,
+                hop_depth,
+            };
+            let payload = Payload {
+                text: body.to_owned(),
+                model: agent_identity.model.clone(),
+                harness: agent_identity.harness.clone(),
+                outcome: None,
+                turn_id: None,
+                request_message_id: None,
+                metadata: Value::Object(Map::new()),
+            };
+
+            let wake_res = self
+                .submit_studio_wake_tx(
+                    &mut *tx,
+                    requester_actor,
+                    &requester_actor.address,
+                    &target_conv,
+                    payload,
+                    attachment_refs,
+                    &studio_ctx,
+                    false,
+                    None,
+                    None,
+                    now_dt,
+                )
+                .await;
+
+            match wake_res {
+                Ok(res) => {
+                    let run_id = format!("r-{}", short_hex(6));
+                    let run_item_id = format!("run-item-{}", short_hex(8));
+                    let summary = format!(
+                        "Running {} ({}) for #{}",
+                        agent_identity.display_name,
+                        agent_identity.harness.as_deref().unwrap_or("misaka"),
+                        post_seq
+                    );
+                    let preview = if res.hold_id.is_some() {
+                        format!("Held at Mail Gate for post #{post_seq}...")
+                    } else {
+                        format!("Queued turn on {} for post #{post_seq}...", target_conv)
+                    };
+                    let turn_id_str = res.admitted_turn_id.map(|u| u.to_string());
+                    let pr_id_str = res.pending_request_id.to_string();
+
+                    sqlx::query(
+                        "INSERT INTO studio_thread_runs
+                            (id, run_id, thread_id, turn_id, pending_request_id, kind,
+                             agent, triggered_by_seq, hop_depth, status,
+                             started_at, duration, summary, stream_preview, events_json)
+                         VALUES ($1, $2, $3, $4, $5, 'thread_wake', $6, $7, $8, 'running', $9, '0s', $10, $11, '[]')",
+                    )
+                    .bind(&run_item_id)
+                    .bind(&run_id)
+                    .bind(&thread.id)
+                    .bind(&turn_id_str)
+                    .bind(&pr_id_str)
+                    .bind(&agent_identity.address)
+                    .bind(post_seq)
+                    .bind(hop_depth as i64)
+                    .bind(&now_str)
+                    .bind(&summary)
+                    .bind(&preview)
+                    .execute(&mut *tx)
+                    .await?;
+
+                    let triggered_raw: Option<String> = sqlx::query_scalar(
+                        "SELECT triggered_runs_json FROM studio_thread_posts
+                         WHERE thread_id = $1 AND seq = $2",
+                    )
+                    .bind(&thread.id)
+                    .bind(post_seq)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(raw) = triggered_raw {
+                        let mut runs: Vec<String> =
+                            serde_json::from_str(&raw).unwrap_or_default();
+                        if !runs.contains(&run_id) {
+                            runs.push(run_id.clone());
+                            sqlx::query(
+                                "UPDATE studio_thread_posts
+                                 SET triggered_runs_json = $3
+                                 WHERE thread_id = $1 AND seq = $2",
+                            )
+                            .bind(&thread.id)
+                            .bind(post_seq)
+                            .bind(to_json(&runs)?)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
+
+                    if let Some(hid) = res.hold_id {
+                        let hid_str = hid.to_string();
+                        sqlx::query(
+                            "UPDATE studio_hold_meta SET run_id = $2 WHERE hold_id = $1",
+                        )
+                        .bind(&hid_str)
+                        .bind(&run_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        sse_events.push((
+                            "hold_created".into(),
+                            Some(thread.id.clone()),
+                            thread.project_id.clone(),
+                            json!({ "holdId": hid_str, "threadId": thread.id, "seq": post_seq }),
+                        ));
+                    } else if let Some(ref h) = agent_identity.harness
+                        && !affected_harnesses.contains(h)
+                    {
+                        affected_harnesses.push(h.clone());
+                    }
+
+                    sse_events.push((
+                        "run_updated".into(),
+                        Some(thread.id.clone()),
+                        thread.project_id.clone(),
+                        json!({
+                            "threadId": thread.id,
+                            "runId": run_id,
+                            "agent": agent_identity.address,
+                            "triggeredBySeq": post_seq,
+                            "turnId": turn_id_str,
+                            "status": "running",
+                        }),
+                    ));
+                }
+                Err(FedError::Forbidden(reason)) => {
+                    sqlx::query(
+                        "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
+                         VALUES ($1, $2, 'access-guard', $3, $4, $5)",
+                    )
+                    .bind(format!("ev-{}", short_hex(8)))
+                    .bind(&thread.id)
+                    .bind(format!(
+                        "Blocked dispatch to @{}",
+                        visible_identity_addr(&agent_identity.address)
+                    ))
+                    .bind(&reason)
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok((affected_harnesses, sse_events))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn start_run_and_spawn_watcher(
-        &self,
-        thread_id: &str,
-        project_id: Option<&str>,
-        post_seq: i64,
-        agent_identity: &StudioIdentityDto,
-        target_conv: &Address,
-        message_id: &str,
-        admitted_turn_id: Option<Uuid>,
-    ) -> FedResult<String> {
-        let run_id = format!("r-{}", short_hex(6));
-        let run_item_id = format!("run-item-{}", short_hex(8));
-        let started_at_dt = Utc::now();
-        let started_at = started_at_dt.to_rfc3339_opts(SecondsFormat::Micros, true);
-        let summary = format!(
-            "Running {} ({}) for #{}",
-            agent_identity.display_name,
-            agent_identity.harness.as_deref().unwrap_or("misaka"),
-            post_seq
-        );
-        let preview = format!(
-            "Queued turn on {} for post #{}...",
-            target_conv, post_seq
-        );
-        let turn_id_str = admitted_turn_id.map(|u| u.to_string());
+    // ========================================================================
+    // Hooks for `worker_api.rs` & `gate.rs` / `mail.rs` (§5.2, §7.3, §8)
+    // ========================================================================
 
-        let mut tx = self.db.begin_write().await?;
+    pub(crate) async fn append_thread_event_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread_id: &str,
+        actor: &str,
+        action: &str,
+        detail: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> FedResult<()> {
         sqlx::query(
-            "INSERT INTO studio_thread_runs
-                (id, run_id, thread_id, turn_id, agent, triggered_by_seq, status,
-                 started_at, duration, summary, stream_preview, events_json)
-             VALUES ($1, $2, $3, $4, $5, $6, 'running', $7, '0s', $8, $9, '[]')",
+            "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
-        .bind(&run_item_id)
-        .bind(&run_id)
+        .bind(format!("ev-{}", short_hex(8)))
         .bind(thread_id)
+        .bind(actor)
+        .bind(action)
+        .bind(detail)
+        .bind(dt_to_iso(now))
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn finalize_active_thread_run_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        turn_id: Uuid,
+        status: &str,
+        summary: &str,
+        produced_post_seq: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> FedResult<Option<StudioRunUpdate>> {
+        let turn_id_str = turn_id.to_string();
+        let row = sqlx::query(
+            "SELECT r.run_id, r.thread_id, r.started_at, t.project_id
+             FROM studio_thread_runs r
+             JOIN studio_threads t ON t.id = r.thread_id
+             WHERE r.turn_id = $1 AND r.status = 'running'
+             LIMIT 1",
+        )
         .bind(&turn_id_str)
-        .bind(&agent_identity.address)
-        .bind(post_seq)
-        .bind(&started_at)
-        .bind(&summary)
-        .bind(&preview)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let run_id: String = r.get(0);
+        let thread_id: String = r.get(1);
+        let started_at_str: String = r.get(2);
+        let project_id: Option<String> = r.get(3);
+        let run_status = match status {
+            "completed" | "failed" | "cancelled" | "session_lost" | "uncertain" | "expired" => {
+                status
+            }
+            _ => "failed",
+        };
+        let finished_at = dt_to_iso(now);
+        let duration = DateTime::parse_from_rfc3339(&started_at_str)
+            .map(|s| format_duration_secs(s.with_timezone(&Utc), now))
+            .unwrap_or_else(|_| "0s".into());
+
+        sqlx::query(
+            "UPDATE studio_thread_runs
+             SET status = $2, finished_at = $3, duration = $4, summary = $5,
+                 stream_preview = NULL, produced_post_seq = COALESCE($6, produced_post_seq)
+             WHERE run_id = $1",
+        )
+        .bind(&run_id)
+        .bind(run_status)
+        .bind(&finished_at)
+        .bind(&duration)
+        .bind(summary)
+        .bind(produced_post_seq)
         .execute(&mut *tx)
         .await?;
 
-        let triggered_raw: Option<String> = sqlx::query_scalar(
-            "SELECT triggered_runs_json FROM studio_thread_posts
-             WHERE thread_id = $1 AND seq = $2",
+        Ok(Some(StudioRunUpdate {
+            thread_id: thread_id.clone(),
+            project_id,
+            run_id: run_id.clone(),
+            payload: json!({
+                "threadId": thread_id,
+                "runId": run_id,
+                "turnId": turn_id_str,
+                "status": run_status,
+                "summary": summary,
+                "producedPostSeq": produced_post_seq,
+            }),
+        }))
+    }
+
+    pub(crate) async fn finalize_pre_admission_thread_run_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        pending_request_id: Uuid,
+        status: &str,
+        summary: &str,
+        now: DateTime<Utc>,
+    ) -> FedResult<Option<StudioRunUpdate>> {
+        let pr_id_str = pending_request_id.to_string();
+        let row = sqlx::query(
+            "SELECT r.run_id, r.thread_id, r.started_at, t.project_id
+             FROM studio_thread_runs r
+             JOIN studio_threads t ON t.id = r.thread_id
+             WHERE r.pending_request_id = $1 AND r.status = 'running'
+             LIMIT 1",
         )
-        .bind(thread_id)
-        .bind(post_seq)
+        .bind(&pr_id_str)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(raw) = triggered_raw {
-            let mut runs: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-            if !runs.contains(&run_id) {
-                runs.push(run_id.clone());
-                let updated_json = to_json(&runs)?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let run_id: String = r.get(0);
+        let thread_id: String = r.get(1);
+        let started_at_str: String = r.get(2);
+        let project_id: Option<String> = r.get(3);
+        let run_status = match status {
+            "completed" | "failed" | "cancelled" | "session_lost" | "uncertain" | "expired" => {
+                status
+            }
+            _ => "cancelled",
+        };
+        let finished_at = dt_to_iso(now);
+        let duration = DateTime::parse_from_rfc3339(&started_at_str)
+            .map(|s| format_duration_secs(s.with_timezone(&Utc), now))
+            .unwrap_or_else(|_| "0s".into());
+
+        sqlx::query(
+            "UPDATE studio_thread_runs
+             SET status = $2, finished_at = $3, duration = $4, summary = $5, stream_preview = NULL
+             WHERE run_id = $1",
+        )
+        .bind(&run_id)
+        .bind(run_status)
+        .bind(&finished_at)
+        .bind(&duration)
+        .bind(summary)
+        .execute(&mut *tx)
+        .await?;
+
+        Ok(Some(StudioRunUpdate {
+            thread_id: thread_id.clone(),
+            project_id,
+            run_id: run_id.clone(),
+            payload: json!({
+                "threadId": thread_id,
+                "runId": run_id,
+                "status": run_status,
+                "summary": summary,
+            }),
+        }))
+    }
+
+    /// Reconcile orphaned active ThreadRuns on startup (§8):
+    /// Reconciles ONLY active ThreadRuns whose linked Turn is terminal/missing OR whose
+    /// pre-admission PendingRequest is terminal/missing; preserves active pre-admission
+    /// ThreadRuns (`turn_id IS NULL`) whose `PendingRequest.status IN ('held', 'waiting')`.
+    pub(crate) async fn reconcile_orphaned_thread_runs_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        now: DateTime<Utc>,
+    ) -> FedResult<()> {
+        let now_str = dt_to_iso(now);
+        let rows = sqlx::query(
+            "SELECT r.run_id, r.turn_id, r.pending_request_id, ft.status, pr.status
+             FROM studio_thread_runs r
+             JOIN studio_threads t ON t.id = r.thread_id
+             LEFT JOIN fed_turns ft ON ft.site_id = $1 AND ft.id = r.turn_id
+             LEFT JOIN fed_pending_requests pr ON pr.site_id = $1 AND pr.id = r.pending_request_id
+             WHERE t.site_id = $1 AND r.status = 'running'",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for row in rows {
+            let run_id: String = row.get(0);
+            let turn_id_opt: Option<String> = row.get(1);
+            let pr_id_opt: Option<String> = row.get(2);
+            let turn_status_opt: Option<String> = row.get(3);
+            let pr_status_opt: Option<String> = row.get(4);
+
+            let new_status: Option<(&str, &str)> = if turn_id_opt.is_some() {
+                match turn_status_opt.as_deref() {
+                    Some("queued" | "claimed" | "running" | "reconciling") => None,
+                    Some(term @ ("completed" | "failed" | "cancelled" | "session_lost" | "uncertain")) => {
+                        Some((term, "Reconciled terminal turn on startup"))
+                    }
+                    _ => Some(("failed", "Turn missing on startup")),
+                }
+            } else if pr_id_opt.is_some() {
+                match pr_status_opt.as_deref() {
+                    Some("held" | "waiting") => None, // Preserve active pre-admission ThreadRuns!
+                    Some("admitted") => Some(("failed", "Admitted turn missing on startup")),
+                    Some("expired") => Some(("expired", "Request expired before admission")),
+                    Some("withdrawn" | "rejected") => Some(("cancelled", "Request closed before admission")),
+                    _ => Some(("failed", "Pending request missing on startup")),
+                }
+            } else {
+                Some(("failed", "Orphaned run without turn or pending request"))
+            };
+
+            if let Some((st, sum)) = new_status {
                 sqlx::query(
-                    "UPDATE studio_thread_posts
-                     SET triggered_runs_json = $3
-                     WHERE thread_id = $1 AND seq = $2",
+                    "UPDATE studio_thread_runs
+                     SET status = $2, finished_at = $3, summary = $4, stream_preview = NULL
+                     WHERE run_id = $1",
                 )
-                .bind(thread_id)
-                .bind(post_seq)
-                .bind(&updated_json)
+                .bind(&run_id)
+                .bind(st)
+                .bind(&now_str)
+                .bind(sum)
                 .execute(&mut *tx)
                 .await?;
             }
         }
-        tx.commit().await?;
-
-        self.publish_studio_event(
-            "run_started",
-            Some(thread_id),
-            project_id,
-            &json!({
-                "threadId": thread_id,
-                "runId": run_id,
-                "agent": agent_identity.address,
-                "triggeredBySeq": post_seq,
-                "turnId": turn_id_str,
-            }),
-        );
-
-        // Spawn non-blocking watcher task polling until terminal outcome.
-        let engine = self.clone();
-        let watcher_thread_id = thread_id.to_owned();
-        let watcher_project_id = project_id.map(str::to_owned);
-        let watcher_run_id = run_id.clone();
-        let watcher_agent = agent_identity.address.clone();
-        let watcher_conv = target_conv.clone();
-        let watcher_msg_id = message_id.to_owned();
-        tokio::spawn(async move {
-            engine
-                .watch_studio_run_until_terminal(
-                    watcher_thread_id,
-                    watcher_project_id,
-                    watcher_run_id,
-                    watcher_agent,
-                    watcher_conv,
-                    watcher_msg_id,
-                    post_seq,
-                    started_at_dt,
-                )
-                .await;
-        });
-
-        Ok(run_id)
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn watch_studio_run_until_terminal(
+    pub(crate) async fn publish_studio_turn_post_and_wakes_tx(
         &self,
-        thread_id: String,
-        project_id: Option<String>,
-        run_id: String,
-        agent_address: String,
-        conv_addr: Address,
-        message_id: String,
-        triggered_by_seq: i64,
-        started_at: DateTime<Utc>,
-    ) {
-        let mut live_rx = self.subscribe_live(&conv_addr.as_canonical());
-        let mut last_event_seq: i64 = 0;
-        let mut last_turn_status = String::new();
+        tx: &mut SqliteConnection,
+        turn_id: Uuid,
+        conv_addr: &Address,
+        thread_id: &str,
+        triggered_by_seq: Option<i64>,
+        wake_mode: &str,
+        body: &str,
+        attachments: &[AttachmentManifest],
+        now: DateTime<Utc>,
+    ) -> FedResult<StudioPostPublishResult> {
+        let mut sse_events: Vec<(String, Option<String>, Option<String>, Value)> = Vec::new();
+        let finished_at = dt_to_iso(now);
+        let project_id: Option<String> = sqlx::query_scalar(
+            "SELECT project_id FROM studio_threads WHERE site_id = $1 AND id = $2",
+        )
+        .bind(self.site_id())
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
 
-        for _ in 0..360_000 {
-            let Ok(run_status_opt) = sqlx::query_scalar::<_, String>(
-                "SELECT status FROM studio_thread_runs WHERE run_id = $1",
-            )
-            .bind(&run_id)
-            .fetch_optional(self.db.pool())
-            .await
-            else {
-                return;
-            };
-            let Some(run_status) = run_status_opt else {
-                return;
-            };
-            if run_status != "running" {
-                return;
-            }
-
-            // Refresh message status to discover `admitted_turn_id` or remote terminal states.
-            let mut resolved_turn_id: Option<Uuid> = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT turn_id FROM studio_thread_runs WHERE run_id = $1",
-            )
-            .bind(&run_id)
-            .fetch_optional(self.db.pool())
-            .await
-            .ok()
-            .flatten()
-            .flatten()
-            .and_then(|s| Uuid::parse_str(&s).ok());
-
-            if let Ok(msg_status) = self.get_message_status(&message_id).await
-                && let Some(del) = msg_status.deliveries.first()
-            {
-                if resolved_turn_id.is_none()
-                    && let Some(tid) = del.admitted_turn_id
-                {
-                    resolved_turn_id = Some(tid);
-                    let _ = sqlx::query(
-                        "UPDATE studio_thread_runs SET turn_id = $2 WHERE run_id = $1",
-                    )
-                    .bind(&run_id)
-                    .bind(tid.to_string())
-                    .execute(self.db.pool())
-                    .await;
-                }
-
-                // Remote or rejected/expired delivery resolution.
-                if del.result_verified
-                    && let Some(res_msg_id) = &del.result_message_id
-                    && let Ok(Some(env_json_str)) = sqlx::query_scalar::<_, String>(
-                        "SELECT envelope_json FROM fed_envelopes
-                         WHERE site_id = $1 AND message_id = $2
-                         LIMIT 1",
-                    )
-                    .bind(self.site_id())
-                    .bind(res_msg_id)
-                    .fetch_optional(self.db.pool())
-                    .await
-                    && let Ok(env) = serde_json::from_str::<crate::federation::types::Envelope>(&env_json_str)
-                {
-                    let outcome = env
-                        .payload
-                        .outcome
-                        .map(|o| o.as_str().to_owned())
-                        .unwrap_or_else(|| "completed".into());
-                    let mut final_text = env.payload.text.clone();
-                    let mut atts: Vec<AttachmentDto> = env
-                        .attachments
-                        .iter()
-                        .map(attachment_from_manifest)
-                        .collect();
-                    if let Some(fmid) = env.payload.canonical_message_id
-                        && let Ok(Some(hrow)) = sqlx::query(
-                            "SELECT content, artifacts
-                             FROM fed_canonical_history
-                             WHERE site_id = $1 AND id = $2",
-                        )
-                        .bind(self.site_id())
-                        .bind(fmid.to_string())
-                        .fetch_optional(self.db.pool())
-                        .await
-                    {
-                        final_text = hrow.get(0);
-                        if let Ok(manifests) =
-                            serde_json::from_str::<Vec<AttachmentManifest>>(hrow.get::<&str, _>(1))
-                            && !manifests.is_empty()
-                        {
-                            atts = manifests.iter().map(attachment_from_manifest).collect();
-                        }
-                    }
-                    let _ = self
-                        .finalize_studio_run(
-                            &thread_id,
-                            project_id.as_deref(),
-                            &run_id,
-                            &agent_address,
-                            triggered_by_seq,
-                            started_at,
-                            &outcome,
-                            &final_text,
-                            &atts,
-                        )
-                        .await;
-                    return;
-                }
-
-                if matches!(
-                    del.state,
-                    SenderState::Rejected | SenderState::Expired | SenderState::Withdrawn
-                ) {
-                    let _ = self
-                        .finalize_studio_run(
-                            &thread_id,
-                            project_id.as_deref(),
-                            &run_id,
-                            &agent_address,
-                            triggered_by_seq,
-                            started_at,
-                            "failed",
-                            "",
-                            &[],
-                        )
-                        .await;
-                    return;
-                }
-            }
-
-            // Local turn monitoring: incremental `fed_turn_events` & terminal `fed_turns` status.
-            if let Some(tid) = resolved_turn_id {
-                let tid_str = tid.to_string();
-                if let Ok(ev_rows) = sqlx::query(
-                    "SELECT seq, kind, payload, created_at
-                     FROM fed_turn_events
-                     WHERE site_id = $1 AND turn_id = $2 AND seq > $3
-                     ORDER BY seq ASC",
-                )
-                .bind(self.site_id())
-                .bind(&tid_str)
-                .bind(last_event_seq)
-                .fetch_all(self.db.pool())
-                .await
-                    && !ev_rows.is_empty()
-                {
-                    let mut current_events: Vec<RunToolEventDto> = sqlx::query_scalar::<_, String>(
-                        "SELECT events_json FROM studio_thread_runs WHERE run_id = $1",
-                    )
-                    .bind(&run_id)
-                    .fetch_optional(self.db.pool())
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
-
-                    let mut latest_preview: Option<String> = None;
-                    let mut latest_usage: Option<RunUsageMetricsDto> = None;
-
-                    for er in ev_rows {
-                        let seq: i64 = er.get(0);
-                        last_event_seq = last_event_seq.max(seq);
-                        let kind: String = er.get(1);
-                        let payload = parse_json(er.get::<&str, _>(2)).unwrap_or(Value::Null);
-                        let created_at = ms_to_dt(er.get(3));
-
-                        if kind == "usage"
-                            && let Ok(u) = serde_json::from_value::<RunUsageMetricsDto>(payload.clone())
-                        {
-                            latest_usage = Some(u);
-                        }
-                        if let Some(p) = payload
-                            .get("streamPreview")
-                            .or_else(|| payload.get("preview"))
-                            .or_else(|| payload.get("delta"))
-                            .and_then(Value::as_str)
-                        {
-                            latest_preview = Some(p.to_owned());
-                        }
-                        if kind != "turn_finished" {
-                            current_events.push(turn_event_to_tool_event(&kind, &payload, created_at));
-                        }
-                    }
-
-                    let events_json = serde_json::to_string(&current_events).unwrap_or_else(|_| "[]".into());
-                    let duration = format_duration_secs(started_at, Utc::now());
-                    let usage_json = latest_usage
-                        .as_ref()
-                        .and_then(|u| serde_json::to_string(u).ok());
-                    let _ = sqlx::query(
-                        "UPDATE studio_thread_runs
-                         SET events_json = $2,
-                             duration = $3,
-                             stream_preview = COALESCE($4, stream_preview),
-                             usage_json = COALESCE($5, usage_json)
-                         WHERE run_id = $1 AND status = 'running'",
-                    )
-                    .bind(&run_id)
-                    .bind(&events_json)
-                    .bind(&duration)
-                    .bind(&latest_preview)
-                    .bind(&usage_json)
-                    .execute(self.db.pool())
-                    .await;
-
-                    self.publish_studio_event(
-                        "run_updated",
-                        Some(&thread_id),
-                        project_id.as_deref(),
-                        &json!({ "threadId": thread_id, "runId": run_id, "duration": duration }),
-                    );
-                }
-
-                if let Ok(Some(trow)) = sqlx::query(
-                    "SELECT status, outcome_summary, final_message_id
-                     FROM fed_turns
+        if wake_mode == "summary_refresh" {
+            let trimmed = body.trim();
+            if !trimmed.is_empty() && trimmed != "[NO_REPLY]" {
+                sqlx::query(
+                    "UPDATE studio_threads
+                     SET summary = $3, summary_updated_at = $4
                      WHERE site_id = $1 AND id = $2",
                 )
                 .bind(self.site_id())
-                .bind(&tid_str)
-                .fetch_optional(self.db.pool())
-                .await
-                {
-                    let tstatus: String = trow.get(0);
-                    if matches!(tstatus.as_str(), "queued" | "claimed" | "running")
-                        && tstatus != last_turn_status
-                    {
-                        last_turn_status = tstatus.clone();
-                        if let Ok(thread_dto) = self.hydrate_thread(&thread_id).await {
-                            self.publish_studio_event(
-                                "run_stage_updated",
-                                Some(&thread_id),
-                                project_id.as_deref(),
-                                &json!({ "thread": thread_dto }),
-                            );
-                        }
-                    }
-                    if matches!(
-                        tstatus.as_str(),
-                        "completed" | "failed" | "cancelled" | "uncertain"
-                    ) {
-                        let outcome_summary: Option<String> = trow.get(1);
-                        let final_msg_id: Option<String> = trow.get(2);
-                        let mut final_text = outcome_summary.unwrap_or_default();
-                        let mut atts = Vec::new();
-                        if let Some(fmid) = final_msg_id
-                            && let Ok(Some(hrow)) = sqlx::query(
-                                "SELECT content, artifacts
-                                 FROM fed_canonical_history
-                                 WHERE site_id = $1 AND id = $2",
-                            )
-                            .bind(self.site_id())
-                            .bind(&fmid)
-                            .fetch_optional(self.db.pool())
-                            .await
-                        {
-                            final_text = hrow.get(0);
-                            if let Ok(manifests) =
-                                serde_json::from_str::<Vec<AttachmentManifest>>(hrow.get::<&str, _>(1))
-                            {
-                                atts = manifests.iter().map(attachment_from_manifest).collect();
-                            }
-                        }
-                        let _ = self
-                            .finalize_studio_run(
-                                &thread_id,
-                                project_id.as_deref(),
-                                &run_id,
-                                &agent_address,
-                                triggered_by_seq,
-                                started_at,
-                                &tstatus,
-                                &final_text,
-                                &atts,
-                            )
-                            .await;
-                        return;
-                    }
-                }
+                .bind(thread_id)
+                .bind(trimmed)
+                .bind(&finished_at)
+                .execute(&mut *tx)
+                .await?;
+                sse_events.push((
+                    "thread_summary_updated".into(),
+                    Some(thread_id.to_owned()),
+                    project_id.clone(),
+                    json!({ "threadId": thread_id, "summary": trimmed }),
+                ));
             }
-
-            tokio::select! {
-                _ = live_rx.recv() => {}
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            if let Some(upd) = self
+                .finalize_active_thread_run_tx(&mut *tx, turn_id, "completed", "Summary updated", None, now)
+                .await?
+            {
+                sse_events.push((
+                    "run_updated".into(),
+                    Some(upd.thread_id),
+                    upd.project_id,
+                    upd.payload,
+                ));
             }
+            return Ok(StudioPostPublishResult {
+                post_seq: None,
+                affected_harnesses: Vec::new(),
+                sse_events,
+            });
         }
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn finalize_studio_run(
-        &self,
-        thread_id: &str,
-        project_id: Option<&str>,
-        run_id: &str,
-        agent_address: &str,
-        triggered_by_seq: i64,
-        started_at: DateTime<Utc>,
-        turn_outcome: &str,
-        final_text: &str,
-        attachments: &[AttachmentDto],
-    ) -> FedResult<()> {
-        let run_status = match turn_outcome {
-            "completed" => "completed",
-            "cancelled" => "cancelled",
-            _ => "failed",
-        };
-        let finished_dt = Utc::now();
-        let finished_at = finished_dt.to_rfc3339_opts(SecondsFormat::Micros, true);
-        let duration = format_duration_secs(started_at, finished_dt);
+        let trimmed = body.trim();
+        if (trimmed.is_empty() || trimmed == "[NO_REPLY]") && attachments.is_empty() {
+            if let Some(upd) = self
+                .finalize_active_thread_run_tx(&mut *tx, turn_id, "completed", "[NO_REPLY]", None, now)
+                .await?
+            {
+                sse_events.push((
+                    "run_updated".into(),
+                    Some(upd.thread_id),
+                    upd.project_id,
+                    upd.payload,
+                ));
+            }
+            return Ok(StudioPostPublishResult {
+                post_seq: None,
+                affected_harnesses: Vec::new(),
+                sse_events,
+            });
+        }
 
-        let identities = self.list_studio_identities(None).await.unwrap_or_default();
-        let active_identities: Vec<StudioIdentityDto> = identities
-            .iter()
-            .filter(|i| !i.archived)
-            .cloned()
-            .collect();
-        let is_no_reply =
-            run_status == "completed" && attachments.is_empty() && final_text.trim() == "[NO_REPLY]";
-        let mentions = if is_no_reply {
-            Vec::new()
-        } else {
-            parse_studio_mentions(final_text, &active_identities)
-        };
-        let mentions_json = to_json(&mentions)?;
-        let attachments_json = to_json(&attachments)?;
-
-        let mut tx = self.db.begin_write().await?;
-        let cur_status: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM studio_thread_runs WHERE run_id = $1",
+        // Lookup run hop_depth BEFORE finalizing.
+        let turn_id_str = turn_id.to_string();
+        let parent_hop: u32 = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT hop_depth FROM studio_thread_runs WHERE turn_id = $1 AND status = 'running' LIMIT 1",
         )
-        .bind(run_id)
+        .bind(&turn_id_str)
         .fetch_optional(&mut *tx)
+        .await?
+        .flatten()
+        .unwrap_or(0)
+        .max(0) as u32;
+
+        // Collect active local participants & identities for mention parsing (agent posts NEVER auto-enroll non-participants).
+        let part_rows = sqlx::query(
+            "SELECT p.address, p.subscribed, p.trigger_policy, a.name, a.harness, a.model, a.archived
+             FROM studio_thread_participants p
+             LEFT JOIN studio_agents a ON a.site_id = $2 AND a.address = p.address
+             WHERE p.thread_id = $1",
+        )
+        .bind(thread_id)
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
         .await?;
-        if cur_status.as_deref() != Some("running") {
-            tx.commit().await?;
-            return Ok(());
+
+        let mut participant_dtos = Vec::new();
+        let mut participant_meta: Vec<(String, bool, Option<String>, bool)> = Vec::new();
+        for pr in part_rows {
+            let p_addr: String = pr.get(0);
+            let sub = pr.get::<i64, _>(1) != 0;
+            let trig = normalize_trigger_policy(pr.get(2));
+            let name_opt: Option<String> = pr.get(3);
+            let harness_opt: Option<String> = pr.get(4);
+            let model_opt: Option<String> = pr.get(5);
+            let archived = pr.get::<Option<i64>, _>(6).unwrap_or(0) != 0;
+            if let Ok(parsed) = Address::from_str(&p_addr) {
+                let is_agent = harness_opt.is_some();
+                if sub && !archived {
+                    participant_dtos.push(StudioIdentityDto {
+                        address: p_addr.clone(),
+                        name: name_opt.unwrap_or_else(|| parsed.short_name().to_owned()),
+                        site: parsed.site.clone(),
+                        kind: if is_agent { "agent".into() } else { "human".into() },
+                        display_name: parsed.short_name().to_owned(),
+                        role: String::new(),
+                        harness: harness_opt.clone(),
+                        model: model_opt.clone(),
+                        context_window: None,
+                        sandbox_mode: None,
+                        reasoning_effort: None,
+                        status: "online".into(),
+                        worker_address: None,
+                        creator: None,
+                        archived: false,
+                        archived_at: None,
+                        workspace_id: None,
+                        permission_policy_version: None,
+                        origin_thread_id: None,
+                        origin_thread_iid: None,
+                        origin_thread_title: None,
+                        working_threads: Vec::new(),
+                    });
+                }
+                participant_meta.push((p_addr, sub, trig, is_agent));
+            }
         }
 
-        let mut produced_seq: Option<i64> = None;
-        if run_status == "completed"
-            && !is_no_reply
-            && (!final_text.trim().is_empty() || !attachments.is_empty())
+        // Agent posts only resolve mentions against existing Active ThreadParticipants (§7.3).
+        let mentions = parse_studio_mentions_v2(body, &participant_dtos, &participant_dtos);
+        let conv_str = conv_addr.as_canonical();
+
+        let reply_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM studio_thread_posts WHERE thread_id = $1",
+        )
+        .bind(thread_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let post_dtos: Vec<AttachmentDto> = attachments.iter().map(attachment_from_manifest).collect();
+        let post_id = format!("msg-{}", short_hex(8));
+        sqlx::query(
+            "INSERT INTO studio_thread_posts
+                (id, thread_id, seq, author, in_reply_to, body,
+                 mentions_json, attachments_json, triggered_runs_json, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]', $9)",
+        )
+        .bind(&post_id)
+        .bind(thread_id)
+        .bind(reply_seq)
+        .bind(&conv_str)
+        .bind(triggered_by_seq)
+        .bind(body)
+        .bind(to_json(&mentions)?)
+        .bind(to_json(&post_dtos)?)
+        .bind(&finished_at)
+        .execute(&mut *tx)
+        .await?;
+
+        // Record speaking agent's own post in `consumed_post_seqs` and advance seen cursor.
+        if let Some(consumed_raw) = sqlx::query_scalar::<_, String>(
+            "SELECT consumed_post_seqs FROM studio_thread_participants
+             WHERE thread_id = $1 AND address = $2",
+        )
+        .bind(thread_id)
+        .bind(&conv_str)
+        .fetch_optional(&mut *tx)
+        .await?
         {
-            let reply_seq: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(seq), 0) + 1
-                 FROM studio_thread_posts
-                 WHERE thread_id = $1",
-            )
-            .bind(thread_id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            let post_id = format!("msg-{}", short_hex(8));
-            sqlx::query(
-                "INSERT INTO studio_thread_posts
-                    (id, thread_id, seq, author, in_reply_to, body,
-                     mentions_json, attachments_json, triggered_runs_json, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]', $9)",
-            )
-            .bind(&post_id)
-            .bind(thread_id)
-            .bind(reply_seq)
-            .bind(agent_address)
-            .bind(Some(triggered_by_seq))
-            .bind(final_text)
-            .bind(&mentions_json)
-            .bind(&attachments_json)
-            .bind(&finished_at)
-            .execute(&mut *tx)
-            .await?;
-
-            // Advance speaking agent's own seen cursor so it won't re-read its own post.
+            let mut consumed: Vec<i64> = serde_json::from_str(&consumed_raw).unwrap_or_default();
+            if !consumed.contains(&reply_seq) {
+                consumed.push(reply_seq);
+                consumed.sort_unstable();
+            }
             sqlx::query(
                 "UPDATE studio_thread_participants
-                 SET last_seen_post_seq = MAX(last_seen_post_seq, $3)
+                 SET consumed_post_seqs = $3
                  WHERE thread_id = $1 AND address = $2",
             )
             .bind(thread_id)
-            .bind(agent_address)
-            .bind(reply_seq)
+            .bind(&conv_str)
+            .bind(to_json(&consumed)?)
             .execute(&mut *tx)
             .await?;
+            let _ = self
+                .advance_contiguous_thread_seen_cursor_tx(&mut *tx, thread_id, conv_addr, now)
+                .await?;
+        }
 
-            // Notify subscribed human participants of the agent's reply.
-            let sub_humans: Vec<String> = sqlx::query_scalar(
-                "SELECT p.address
-                 FROM studio_thread_participants p
-                 JOIN studio_threads t ON t.id = p.thread_id
-                 LEFT JOIN fed_correspondents c
-                   ON c.site_id = t.site_id AND c.address = p.address
-                 WHERE p.thread_id = $1
-                   AND p.subscribed = 1
-                   AND p.address <> $2
-                   AND (c.kind = 'human' OR EXISTS (
-                       SELECT 1 FROM fed_users u WHERE u.site_id = t.site_id AND u.address = p.address
-                   ))",
-            )
-            .bind(thread_id)
-            .bind(agent_address)
-            .fetch_all(&mut *tx)
-            .await?;
-
-            let mention_set: HashSet<&str> = mentions.iter().map(String::as_str).collect();
-            for h_addr in sub_humans {
-                let is_mentioned = mention_set.contains(h_addr.as_str());
+        // Notify subscribed human participants of the agent's reply.
+        let mention_set: HashSet<&str> = mentions.iter().map(String::as_str).collect();
+        for (p_addr, sub, _, is_agent) in &participant_meta {
+            if *sub && !*is_agent && p_addr != &conv_str {
+                let is_mentioned = mention_set.contains(p_addr.as_str());
                 sqlx::query(
                     "INSERT INTO studio_thread_post_receipts
                         (thread_id, post_seq, viewer_address, unread, unhandled_mention)
@@ -5659,155 +8033,158 @@ impl FederationEngine {
                 )
                 .bind(thread_id)
                 .bind(reply_seq)
-                .bind(&h_addr)
+                .bind(p_addr)
                 .bind(is_mentioned)
                 .execute(&mut *tx)
                 .await?;
             }
+        }
 
-            sqlx::query(
-                "UPDATE studio_threads SET updated_at = $2 WHERE id = $1",
-            )
+        sqlx::query("UPDATE studio_threads SET updated_at = $2 WHERE id = $1")
             .bind(thread_id)
             .bind(&finished_at)
             .execute(&mut *tx)
             .await?;
 
-            produced_seq = Some(reply_seq);
+        if let Some(upd) = self
+            .finalize_active_thread_run_tx(
+                &mut *tx,
+                turn_id,
+                "completed",
+                &truncate_run_summary(body),
+                Some(reply_seq),
+                now,
+            )
+            .await?
+        {
+            sse_events.push((
+                "run_updated".into(),
+                Some(upd.thread_id),
+                upd.project_id,
+                upd.payload,
+            ));
         }
 
-        let summary: String = if is_no_reply {
-            "Stayed silent ([NO_REPLY])".into()
-        } else if final_text.trim().is_empty() {
-            format!("Run {run_status}")
-        } else {
-            final_text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(120)
-                .collect()
-        };
+        sse_events.push((
+            "post_created".into(),
+            Some(thread_id.to_owned()),
+            project_id.clone(),
+            json!({ "threadId": thread_id, "seq": reply_seq }),
+        ));
 
-        sqlx::query(
-            "UPDATE studio_thread_runs
-             SET status = $2,
-                 finished_at = $3,
-                 duration = $4,
-                 summary = $5,
-                 stream_preview = NULL,
-                 produced_post_seq = $6
-             WHERE run_id = $1",
+        // Load current thread status & details for downstream wakes.
+        let t_row = sqlx::query(
+            "SELECT iid, title, status, starter FROM studio_threads WHERE site_id = $1 AND id = $2",
         )
-        .bind(run_id)
-        .bind(run_status)
-        .bind(&finished_at)
-        .bind(&duration)
-        .bind(&summary)
-        .bind(produced_seq)
-        .execute(&mut *tx)
+        .bind(self.site_id())
+        .bind(thread_id)
+        .fetch_one(&mut *tx)
         .await?;
+        let thread_status: String = t_row.get(2);
+        let mut affected_harnesses = Vec::new();
+        if thread_status == "open" {
+            let id_by_addr: HashMap<String, StudioIdentityDto> = participant_dtos
+                .iter()
+                .map(|id| (id.address.clone(), id.clone()))
+                .collect();
+            let mut peer_targets: Vec<(String, bool)> = Vec::new();
+            let mut seen_peers: HashSet<String> = HashSet::new();
 
-        tx.commit().await?;
-
-        self.publish_studio_event(
-            "run_finished",
-            Some(thread_id),
-            project_id,
-            &json!({
-                "threadId": thread_id,
-                "runId": run_id,
-                "status": run_status,
-                "producedPostSeq": produced_seq,
-            }),
-        );
-        if let Some(pseq) = produced_seq {
-            self.publish_studio_event(
-                "post_created",
-                Some(thread_id),
-                project_id,
-                &json!({ "threadId": thread_id, "seq": pseq }),
-            );
-
-            // Peer agent chaining: wake explicitly @mentioned agents or subscribed `free`-policy agents.
-            if let Ok(thread) = self.hydrate_thread(thread_id).await {
-                let id_by_addr: HashMap<String, StudioIdentityDto> = active_identities
-                    .iter()
-                    .map(|id| (id.address.clone(), id.clone()))
-                    .collect();
-                let mut peer_targets: Vec<(String, bool)> = Vec::new();
-                let mut seen_peers: HashSet<String> = HashSet::new();
-
-                for m_addr in &mentions {
-                    if m_addr == agent_address {
-                        continue;
-                    }
-                    if let Some(id) = id_by_addr.get(m_addr)
-                        && id.kind == "agent"
-                        && !id.archived
-                        && seen_peers.insert(m_addr.clone())
-                    {
-                        peer_targets.push((m_addr.clone(), true));
-                    }
-                }
-                for p in &thread.participants {
-                    if !p.subscribed || p.address == agent_address {
-                        continue;
-                    }
-                    if matches!(p.trigger_policy.as_deref(), Some("free") | Some("auto"))
-                        && let Some(id) = id_by_addr.get(&p.address)
-                        && id.kind == "agent"
-                        && !id.archived
-                        && seen_peers.insert(p.address.clone())
-                    {
-                        peer_targets.push((p.address.clone(), false));
-                    }
-                }
-
-                if !peer_targets.is_empty()
-                    && let Ok(sender_parsed) = Address::from_str(agent_address)
+            for m_addr in &mentions {
+                if let Some(parsed_m) = Address::from_str(m_addr).ok()
+                    && same_account_id(&parsed_m, conv_addr)
                 {
-                    let peer_actor = Actor {
-                        address: sender_parsed,
-                        is_human: false,
-                        user_id: None,
-                    };
-                    // Attribute resource ACL check to the agent's human creator or thread starter.
-                    let requester_human = id_by_addr
-                        .get(agent_address)
-                        .and_then(|id| id.creator.as_deref())
-                        .and_then(|s| Address::from_str(s).ok())
-                        .or_else(|| Address::from_str(&thread.starter).ok());
-                    let gate_policy = self.get_studio_gate_policy().await?;
-                    let att_paths: Vec<String> = attachments.iter().map(|a| a.path.clone()).collect();
-                    let att_refs = self.resolve_attachment_refs(attachments).await;
-                    for (peer_addr, is_mention) in peer_targets {
-                        if let Some(peer_id) = id_by_addr.get(&peer_addr) {
-                            let _ = Box::pin(self.dispatch_agent_for_post(
-                                &peer_actor,
-                                requester_human.as_ref(),
-                                &thread,
-                                pseq,
-                                final_text,
-                                is_mention,
-                                true,
-                                &att_paths,
-                                &att_refs,
-                                peer_id,
-                                &gate_policy,
-                            ))
-                            .await;
-                        }
-                    }
+                    continue; // Ignore self-@mentions
+                }
+                if let Some(id) = id_by_addr.get(m_addr)
+                    && id.kind == "agent"
+                    && !id.archived
+                    && seen_peers.insert(m_addr.clone())
+                {
+                    peer_targets.push((m_addr.clone(), true));
                 }
             }
+            for (p_addr, sub, trig, is_agent) in &participant_meta {
+                if !*sub || !*is_agent || p_addr == &conv_str {
+                    continue;
+                }
+                if matches!(trig.as_deref(), Some("auto") | Some("free"))
+                    && id_by_addr.contains_key(p_addr)
+                    && seen_peers.insert(p_addr.clone())
+                {
+                    peer_targets.push((p_addr.clone(), false));
+                }
+            }
+
+            if !peer_targets.is_empty() {
+                let creator_str: Option<String> = sqlx::query_scalar(
+                    "SELECT creator_address FROM studio_agents WHERE site_id = $1 AND address = $2",
+                )
+                .bind(self.site_id())
+                .bind(&conv_str)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let starter_str: String = t_row.get(3);
+                let req_addr = creator_str
+                    .as_deref()
+                    .and_then(|s| Address::from_str(s).ok())
+                    .or_else(|| Address::from_str(&starter_str).ok())
+                    .unwrap_or_else(|| conv_addr.clone());
+                let requester_actor = Actor {
+                    address: req_addr,
+                    is_human: true,
+                    user_id: None,
+                };
+                let stub_thread = ThreadDto {
+                    id: thread_id.to_owned(),
+                    iid: t_row.get(0),
+                    project_id: project_id.clone(),
+                    host_site: self.site_id().to_owned(),
+                    title: t_row.get(1),
+                    status: thread_status,
+                    pinned: None,
+                    pinned_at: None,
+                    pinned_by: None,
+                    starter: starter_str,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                    labels: Vec::new(),
+                    summary_agent: None,
+                    summary: String::new(),
+                    summary_updated_at: None,
+                    participants: Vec::new(),
+                    items: Vec::new(),
+                };
+                let (harnesses, wake_sse) = self
+                    .dispatch_studio_wakes_tx(
+                        &mut *tx,
+                        &requester_actor,
+                        &stub_thread,
+                        reply_seq,
+                        triggered_by_seq,
+                        body,
+                        true,
+                        parent_hop + 1,
+                        &peer_targets,
+                        &id_by_addr,
+                        attachments,
+                        now,
+                    )
+                    .await?;
+                affected_harnesses = harnesses;
+                sse_events.extend(wake_sse);
+            }
         }
-        Ok(())
+
+        Ok(StudioPostPublishResult {
+            post_seq: Some(reply_seq),
+            affected_harnesses,
+            sse_events,
+        })
     }
 
     // ========================================================================
-    // Thread Summary
+    // Thread Summary, Participants & Run Controls (§7.3)
     // ========================================================================
 
     pub async fn set_studio_summary_agent(
@@ -5818,22 +8195,26 @@ impl FederationEngine {
     ) -> FedResult<ThreadDto> {
         let thread = self.hydrate_thread(thread_id).await?;
         let actor_addr = actor.address.as_canonical();
-        let (_, can_talk, _) = self.check_thread_access(&thread, &actor_addr).await?;
+        let (_, can_talk, _) = self.check_thread_access(&thread, actor).await?;
         if !can_talk {
             return Err(FedError::Forbidden(
                 "No talk permission to update summary agent".into(),
             ));
         }
 
-        let next_agent = req
+        let raw_opt = req
             .summary_agent
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .filter(|s| !s.is_empty());
         let now = now_iso();
 
         let mut tx = self.db.begin_write().await?;
+        let next_agent = match raw_opt {
+            Some(raw) => Some(self.validate_local_active_agent_tx(&mut *tx, raw).await?),
+            None => None,
+        };
+
         sqlx::query(
             "UPDATE studio_threads
              SET summary_agent = $3
@@ -5878,9 +8259,7 @@ impl FederationEngine {
         req: UpdateSummaryReq,
     ) -> FedResult<ThreadDto> {
         let thread = self.hydrate_thread(thread_id).await?;
-        let (_, can_talk, _) = self
-            .check_thread_access(&thread, &actor.address.as_canonical())
-            .await?;
+        let (_, can_talk, _) = self.check_thread_access(&thread, actor).await?;
         if !can_talk {
             return Err(FedError::Forbidden(
                 "No talk permission to edit thread summary".into(),
@@ -5922,12 +8301,118 @@ impl FederationEngine {
     ) -> FedResult<ThreadDto> {
         let thread = self.hydrate_thread(thread_id).await?;
         let actor_addr = actor.address.as_canonical();
-        let (_, can_talk, _) = self.check_thread_access(&thread, &actor_addr).await?;
+        let (_, can_talk, _) = self.check_thread_access(&thread, actor).await?;
         if !can_talk {
             return Err(FedError::Forbidden(
                 "No talk permission to refresh thread summary".into(),
             ));
         }
+
+        // If a local Active `summary_agent` is configured, enqueue a `summary_refresh` ThreadRun (`read-only`).
+        if let Some(ref sa_str) = thread.summary_agent
+            && let Ok(sa_addr) = Address::from_str(sa_str)
+            && sa_addr.site == self.site_id()
+        {
+            let now_dt = Utc::now();
+            let now_str = dt_to_iso(now_dt);
+            let mut tx = self.db.begin_write().await?;
+            let is_active: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM studio_agents WHERE site_id = $1 AND address = $2 AND archived = 0)",
+            )
+            .bind(self.site_id())
+            .bind(sa_str)
+            .fetch_one(&mut *tx)
+            .await?;
+            if is_active != 0 {
+                let last_seq: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(seq), 0) FROM studio_thread_posts WHERE thread_id = $1",
+                )
+                .bind(thread_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let studio_ctx = StudioWakeContext {
+                    thread_id: thread.id.clone(),
+                    thread_iid: thread.iid,
+                    thread_title: thread.title.clone(),
+                    post_seq: last_seq.max(1),
+                    in_reply_to: None,
+                    wake_mode: "summary_refresh".into(),
+                    wake_link: format!(
+                        "misaka-thread://{}/{}",
+                        self.site_id(),
+                        thread.id
+                    ),
+                    trigger_is_mention: true,
+                    triggered_by_agent: false,
+                    hop_depth: 0,
+                };
+                let prompt = format!(
+                    "Summarize thread #{} ({}) concisely based on its posts and context.",
+                    thread.iid, thread.title
+                );
+                let payload = Payload {
+                    text: prompt,
+                    model: None,
+                    harness: None,
+                    outcome: None,
+                    turn_id: None,
+                    request_message_id: None,
+                    metadata: Value::Object(Map::new()),
+                };
+                if let Ok(res) = self
+                    .submit_studio_wake_tx(
+                        &mut *tx,
+                        actor,
+                        &actor.address,
+                        &sa_addr,
+                        payload,
+                        &[],
+                        &studio_ctx,
+                        false,
+                        None,
+                        None,
+                        now_dt,
+                    )
+                    .await
+                {
+                    let run_id = format!("r-{}", short_hex(6));
+                    let run_item_id = format!("run-item-{}", short_hex(8));
+                    let turn_id_str = res.admitted_turn_id.map(|u| u.to_string());
+                    sqlx::query(
+                        "INSERT INTO studio_thread_runs
+                            (id, run_id, thread_id, turn_id, pending_request_id, kind,
+                             agent, triggered_by_seq, hop_depth, status,
+                             started_at, duration, summary, stream_preview, events_json)
+                         VALUES ($1, $2, $3, $4, $5, 'summary_refresh', $6, $7, 0, 'running', $8, '0s', $9, $10, '[]')",
+                    )
+                    .bind(&run_item_id)
+                    .bind(&run_id)
+                    .bind(&thread.id)
+                    .bind(&turn_id_str)
+                    .bind(res.pending_request_id.to_string())
+                    .bind(sa_str)
+                    .bind(last_seq)
+                    .bind(&now_str)
+                    .bind("Refreshing thread summary")
+                    .bind("Queued summary_refresh turn...")
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    self.notify_turn_queued();
+                    self.refresh_deadline_timer();
+                    let dto = self.hydrate_thread(thread_id).await?;
+                    self.publish_studio_event(
+                        "run_updated",
+                        Some(thread_id),
+                        dto.project_id.as_deref(),
+                        &json!({ "threadId": thread_id, "runId": run_id, "kind": "summary_refresh" }),
+                    );
+                    return Ok(dto);
+                }
+            }
+        }
+
+        // Synchronous fallback when no summary_agent is set.
         let next_summary = build_thread_summary_markdown(&thread);
         let now = now_iso();
         let summary_actor = thread.summary_agent.clone().unwrap_or(actor_addr);
@@ -5967,10 +8452,6 @@ impl FederationEngine {
         Ok(dto)
     }
 
-    // ========================================================================
-    // Participants, Hop Guard, Run Controls & Context Compaction
-    // ========================================================================
-
     pub async fn update_studio_participant(
         &self,
         actor: &Actor,
@@ -5979,12 +8460,11 @@ impl FederationEngine {
     ) -> FedResult<ThreadDto> {
         let thread = self.hydrate_thread(thread_id).await?;
         let actor_addr = actor.address.as_canonical();
-        let (can_read, can_talk, _) = self.check_thread_access(&thread, &actor_addr).await?;
-        let target_addr = Address::from_str(req.address.trim())
-            .map_err(|e| FedError::BadRequest(format!("Invalid participant address: {e}")))?
-            .as_canonical();
+        let (can_read, can_talk, _) = self.check_thread_access(&thread, actor).await?;
+        let target_parsed = Address::from_str(req.address.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid participant address: {e}")))?;
 
-        let self_sub_only = target_addr == actor_addr && req.trigger_policy.is_none();
+        let self_sub_only = same_account_id(&target_parsed, &actor.address) && req.trigger_policy.is_none();
         if self_sub_only {
             if !can_read {
                 return Err(FedError::Forbidden("No access to thread".into()));
@@ -5996,12 +8476,60 @@ impl FederationEngine {
         }
 
         if let Some(ref pol) = req.trigger_policy
-            && !matches!(pol.as_str(), "mention" | "free" | "auto")
+            && !matches!(pol.as_str(), "mention" | "free" | "auto" | "read" | "talk")
         {
             return Err(FedError::BadRequest(format!(
-                "Invalid triggerPolicy '{pol}' (expected 'mention' or 'free')"
+                "Invalid triggerPolicy '{pol}' (expected 'mention' or 'auto')"
             )));
         }
+
+        let now = now_iso();
+        let mut tx = self.db.begin_write().await?;
+
+        // Enforce strictly local Active accounts for ThreadParticipant (§7.3).
+        if target_parsed.site != self.site_id() {
+            return Err(FedError::BadRequest(format!(
+                "Thread participants must be local Active accounts on site '{}'",
+                self.site_id()
+            )));
+        }
+        let target_id = target_parsed.discriminator_id().unwrap_or("");
+        let is_agent = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM studio_agents WHERE site_id = $1 AND (agent_id = $2 OR address = $3))",
+        )
+        .bind(self.site_id())
+        .bind(target_id)
+        .bind(target_parsed.as_canonical())
+        .fetch_one(&mut *tx)
+        .await?
+            != 0;
+
+        let target_addr = if is_agent {
+            self.validate_local_active_agent_tx(&mut *tx, &target_parsed.as_canonical())
+                .await?
+        } else {
+            let row = sqlx::query(
+                "SELECT address, archived FROM fed_users
+                 WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(target_parsed.as_canonical())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                FedError::BadRequest(format!(
+                    "Participant '{}' is not a local Active account",
+                    target_parsed
+                ))
+            })?;
+            if row.get::<i64, _>(1) != 0 {
+                return Err(FedError::BadRequest(format!(
+                    "Participant '{}' is archived",
+                    target_parsed
+                )));
+            }
+            row.get(0)
+        };
 
         let existing = thread
             .participants
@@ -6013,12 +8541,17 @@ impl FederationEngine {
         let next_policy = normalize_trigger_policy(req.trigger_policy)
             .or_else(|| existing.and_then(|p| p.trigger_policy.clone()));
 
-        let now = now_iso();
-        let mut tx = self.db.begin_write().await?;
+        let head_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) FROM studio_thread_posts WHERE thread_id = $1",
+        )
+        .bind(thread_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
         sqlx::query(
             "INSERT INTO studio_thread_participants
-                (thread_id, address, subscribed, trigger_policy)
-             VALUES ($1, $2, $3, $4)
+                (thread_id, address, subscribed, trigger_policy, last_seen_post_seq, consumed_post_seqs)
+             VALUES ($1, $2, $3, $4, $5, '[]')
              ON CONFLICT (thread_id, address) DO UPDATE SET
                 subscribed = excluded.subscribed,
                 trigger_policy = excluded.trigger_policy,
@@ -6028,6 +8561,7 @@ impl FederationEngine {
         .bind(&target_addr)
         .bind(next_subscribed)
         .bind(&next_policy)
+        .bind(head_seq)
         .execute(&mut *tx)
         .await?;
 
@@ -6062,6 +8596,9 @@ impl FederationEngine {
         Ok(dto)
     }
 
+    /// Remove a participant atomically (§7.3): force-cancels active Turns, withdraws held/waiting
+    /// PendingRequests & invalidates open GateHolds for `(thread_id, addr)`, finalizes ThreadRuns,
+    /// clears `Thread.summary_agent`, and deletes the `ThreadParticipant` row.
     pub async fn remove_studio_participant(
         &self,
         actor: &Actor,
@@ -6070,12 +8607,12 @@ impl FederationEngine {
     ) -> FedResult<ThreadDto> {
         let thread = self.hydrate_thread(thread_id).await?;
         let actor_addr = actor.address.as_canonical();
-        let (can_read, can_talk, _) = self.check_thread_access(&thread, &actor_addr).await?;
-        let target_addr = Address::from_str(address.trim())
-            .map_err(|e| FedError::BadRequest(format!("Invalid participant address: {e}")))?
-            .as_canonical();
+        let (can_read, can_talk, _) = self.check_thread_access(&thread, actor).await?;
+        let target_parsed = Address::from_str(address.trim())
+            .map_err(|e| FedError::BadRequest(format!("Invalid participant address: {e}")))?;
+        let target_addr = target_parsed.as_canonical();
 
-        if target_addr == actor_addr {
+        if same_account_id(&target_parsed, &actor.address) {
             if !can_read {
                 return Err(FedError::Forbidden("No access to thread".into()));
             }
@@ -6085,13 +8622,113 @@ impl FederationEngine {
             ));
         }
 
-        let now = now_iso();
+        let now_dt = Utc::now();
+        let now_ms = dt_to_ms(now_dt);
+        let now_str = dt_to_iso(now_dt);
         let mut tx = self.db.begin_write().await?;
+
+        // 1. Force-cancel any active Turn of `addr` for `thread_id`.
+        let active_turn_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT r.turn_id
+             FROM studio_thread_runs r
+             JOIN fed_turns ft ON ft.site_id = $2 AND ft.id = r.turn_id
+             WHERE r.thread_id = $1 AND r.agent = $3
+               AND ft.status IN ('queued', 'claimed', 'running', 'reconciling')
+               AND r.turn_id IS NOT NULL",
+        )
+        .bind(thread_id)
+        .bind(self.site_id())
+        .bind(&target_addr)
+        .fetch_all(&mut *tx)
+        .await?;
+        for tid_str in active_turn_ids {
+            if let Ok(tid) = parse_uuid(&tid_str) {
+                self.force_cancel_turn_tx(
+                    &mut *tx,
+                    tid,
+                    &actor.address,
+                    "Participant removed from Thread",
+                    now_ms,
+                )
+                .await?;
+            }
+        }
+
+        // 2. Withdraw held/waiting PendingRequests and invalidate open GateHolds for (thread_id, addr).
+        let pr_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT r.pending_request_id
+             FROM studio_thread_runs r
+             JOIN fed_pending_requests pr ON pr.site_id = $2 AND pr.id = r.pending_request_id
+             WHERE r.thread_id = $1 AND r.agent = $3
+               AND pr.status IN ('held', 'waiting')
+               AND r.pending_request_id IS NOT NULL",
+        )
+        .bind(thread_id)
+        .bind(self.site_id())
+        .bind(&target_addr)
+        .fetch_all(&mut *tx)
+        .await?;
+        for pr_str in pr_ids {
+            let pr_uuid = parse_uuid(&pr_str)?;
+            sqlx::query(
+                "UPDATE fed_pending_requests SET status = 'withdrawn', updated_at = $2 WHERE id = $1",
+            )
+            .bind(&pr_str)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            self.invalidate_open_holds_tx(&mut *tx, pr_uuid, now_dt)
+                .await?;
+            let _ = self
+                .finalize_pre_admission_thread_run_tx(
+                    &mut *tx,
+                    pr_uuid,
+                    "cancelled",
+                    "Participant removed from Thread",
+                    now_dt,
+                )
+                .await?;
+        }
         sqlx::query(
-            "UPDATE studio_thread_participants
-             SET subscribed = 0,
-                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
-             WHERE thread_id = $1 AND address = $2",
+            "UPDATE fed_holds
+             SET status = 'invalidated', decided_by = $4, decided_at = $5
+             WHERE site_id = $1 AND thread_id = $2 AND target_address = $3 AND status = 'pending'",
+        )
+        .bind(self.site_id())
+        .bind(thread_id)
+        .bind(&target_addr)
+        .bind(&actor_addr)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        // 3. Finalize any remaining running ThreadRuns for `(thread_id, target_addr)`.
+        sqlx::query(
+            "UPDATE studio_thread_runs
+             SET status = 'cancelled', finished_at = $3, summary = 'Participant removed from Thread', stream_preview = NULL
+             WHERE thread_id = $1 AND agent = $2 AND status = 'running'",
+        )
+        .bind(thread_id)
+        .bind(&target_addr)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        // 4. Clear `summary_agent` if it matched `addr`.
+        sqlx::query(
+            "UPDATE studio_threads
+             SET summary_agent = NULL
+             WHERE site_id = $1 AND id = $2 AND summary_agent = $3",
+        )
+        .bind(self.site_id())
+        .bind(thread_id)
+        .bind(&target_addr)
+        .execute(&mut *tx)
+        .await?;
+
+        // 5. Delete the ThreadParticipant row.
+        sqlx::query(
+            "DELETE FROM studio_thread_participants WHERE thread_id = $1 AND address = $2",
         )
         .bind(thread_id)
         .bind(&target_addr)
@@ -6105,12 +8742,13 @@ impl FederationEngine {
         .bind(format!("ev-{}", short_hex(8)))
         .bind(thread_id)
         .bind(&actor_addr)
-        .bind(format!("Unsubscribed @{}", visible_identity_addr(&target_addr)))
-        .bind(&now)
+        .bind(format!("Removed @{}", visible_identity_addr(&target_addr)))
+        .bind(&now_str)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
 
+        self.refresh_deadline_timer();
         let dto = self.hydrate_thread(thread_id).await?;
         self.publish_studio_event(
             "participant_updated",
@@ -6122,12 +8760,16 @@ impl FederationEngine {
     }
 
     async fn load_run_dto(&self, thread_id: &str, run_id: &str) -> FedResult<ThreadRunItemDto> {
+        let now_ms = dt_to_ms(Utc::now());
         let row = sqlx::query(
-            "SELECT r.id, r.run_id, r.agent, r.triggered_by_seq, r.status,
-                    r.started_at, r.duration, r.summary, r.stream_preview,
-                    r.events_json, r.produced_post_seq, r.usage_json, ft.status
+            "SELECT r.id, r.run_id, r.agent, r.turn_id, r.kind, r.triggered_by_seq, r.hop_depth,
+                    r.status, r.started_at, r.duration, r.summary, r.stream_preview,
+                    r.events_json, r.produced_post_seq, r.usage_json,
+                    ft.status, ft.cancel_requested_at, fa.lease_expires_at, pr.status
              FROM studio_thread_runs r
              LEFT JOIN fed_turns ft ON ft.site_id = $3 AND ft.id = r.turn_id
+             LEFT JOIN fed_turn_attempts fa ON fa.site_id = $3 AND fa.id = ft.current_attempt_id
+             LEFT JOIN fed_pending_requests pr ON pr.site_id = $3 AND pr.id = r.pending_request_id
              WHERE r.thread_id = $1 AND (r.run_id = $2 OR r.id = $2)",
         )
         .bind(thread_id)
@@ -6137,27 +8779,40 @@ impl FederationEngine {
         .await?
         .ok_or_else(|| FedError::NotFound(format!("Run '{run_id}' not found")))?;
 
-        let run_status: String = row.get(4);
-        let turn_status: Option<String> = row.get(12);
+        let run_status: String = row.get(7);
         let events: Vec<RunToolEventDto> =
-            serde_json::from_str(row.get::<&str, _>(9)).unwrap_or_default();
+            serde_json::from_str(row.get::<&str, _>(12)).unwrap_or_default();
         let usage: Option<RunUsageMetricsDto> = row
-            .get::<Option<String>, _>(11)
+            .get::<Option<String>, _>(14)
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
+        let turn_status: Option<String> = row.get(15);
+        let cancel_requested_at: Option<i64> = row.get(16);
+        let lease_expires_at: Option<i64> = row.get(17);
+        let pr_status: Option<String> = row.get(18);
         Ok(ThreadRunItemDto {
             id: row.get(0),
             run_id: row.get(1),
             agent: row.get(2),
-            triggered_by_seq: row.get(3),
-            delivery_stage: map_turn_delivery_stage(&run_status, turn_status.as_deref()),
+            turn_id: row.get(3),
+            kind: row.get(4),
+            triggered_by_seq: row.get::<Option<i64>, _>(5).unwrap_or(0),
+            hop_depth: row.get::<i64, _>(6).max(0) as u32,
+            delivery_stage: project_delivery_stage(
+                &run_status,
+                turn_status.as_deref(),
+                lease_expires_at,
+                cancel_requested_at,
+                pr_status.as_deref(),
+                now_ms,
+            ),
             status: run_status,
-            started_at: row.get(5),
-            duration: row.get(6),
-            summary: row.get(7),
-            stream_preview: row.get(8),
+            started_at: row.get(8),
+            duration: row.get(9),
+            summary: row.get(10),
+            stream_preview: row.get(11),
             events,
-            produced_post_seq: row.get(10),
+            produced_post_seq: row.get(13),
             usage,
         })
     }
@@ -6177,7 +8832,7 @@ impl FederationEngine {
         }
         let thread = self.hydrate_thread(thread_id).await?;
         let actor_addr = actor.address.as_canonical();
-        let (_, can_talk, _) = self.check_thread_access(&thread, &actor_addr).await?;
+        let (_, can_talk, _) = self.check_thread_access(&thread, actor).await?;
         if !can_talk {
             return Err(FedError::Forbidden(
                 "No talk permission to steer runs".into(),
@@ -6217,6 +8872,10 @@ impl FederationEngine {
                 },
             )
             .await?;
+        } else {
+            return Err(FedError::conflict(
+                "Cannot steer pre-admission run before turn admission",
+            ));
         }
 
         let visible_actor = visible_identity_addr(&actor_addr);
@@ -6259,7 +8918,7 @@ impl FederationEngine {
     ) -> FedResult<ThreadRunItemDto> {
         let thread = self.hydrate_thread(thread_id).await?;
         let actor_addr = actor.address.as_canonical();
-        let (_, can_talk, _) = self.check_thread_access(&thread, &actor_addr).await?;
+        let (_, can_talk, _) = self.check_thread_access(&thread, actor).await?;
         if !can_talk {
             return Err(FedError::Forbidden(
                 "No talk permission to cancel runs".into(),
@@ -6267,7 +8926,7 @@ impl FederationEngine {
         }
 
         let row = sqlx::query(
-            "SELECT run_id, turn_id, agent, status, started_at
+            "SELECT run_id, turn_id, pending_request_id, agent, status, started_at
              FROM studio_thread_runs
              WHERE thread_id = $1 AND (run_id = $2 OR id = $2)",
         )
@@ -6279,9 +8938,10 @@ impl FederationEngine {
 
         let canonical_run_id: String = row.get(0);
         let turn_id_opt: Option<String> = row.get(1);
-        let agent: String = row.get(2);
-        let status: String = row.get(3);
-        let started_at_str: String = row.get(4);
+        let pr_id_opt: Option<String> = row.get(2);
+        let agent: String = row.get(3);
+        let status: String = row.get(4);
+        let started_at_str: String = row.get(5);
 
         if status != "running" {
             return Err(FedError::conflict(format!(
@@ -6291,54 +8951,71 @@ impl FederationEngine {
 
         if let Some(tid_str) = turn_id_opt {
             let tid = parse_uuid(&tid_str)?;
-            self.cancel_turn(
-                actor,
-                tid,
-                CancelTurnRequest {
-                    reason: reason.map(str::to_owned),
-                },
+            let resp = self
+                .cancel_turn(
+                    actor,
+                    tid,
+                    CancelTurnRequest {
+                        reason: reason.map(str::to_owned),
+                    },
+                )
+                .await?;
+            if resp.status == "cancelled" {
+                let mut tx = self.db.begin_write().await?;
+                self.append_thread_event_tx(
+                    &mut *tx,
+                    thread_id,
+                    &actor_addr,
+                    &format!("Cancelled run {canonical_run_id} (@{})", visible_identity_addr(&agent)),
+                    reason,
+                    Utc::now(),
+                )
+                .await?;
+                tx.commit().await?;
+            }
+        } else if let Some(pr_str) = pr_id_opt {
+            let pr_uuid = parse_uuid(&pr_str)?;
+            let now_dt = Utc::now();
+            let now_ms = dt_to_ms(now_dt);
+            let mut tx = self.db.begin_write().await?;
+            sqlx::query(
+                "UPDATE fed_pending_requests SET status = 'withdrawn', updated_at = $2 WHERE id = $1 AND status IN ('held', 'waiting')",
+            )
+            .bind(&pr_str)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            self.invalidate_open_holds_tx(&mut *tx, pr_uuid, now_dt)
+                .await?;
+            let duration = DateTime::parse_from_rfc3339(&started_at_str)
+                .map(|s| format_duration_secs(s.with_timezone(&Utc), now_dt))
+                .unwrap_or_else(|_| "0s".into());
+            sqlx::query(
+                "UPDATE studio_thread_runs
+                 SET status = 'cancelled', finished_at = $2, duration = $3, summary = $4, stream_preview = NULL
+                 WHERE run_id = $1",
+            )
+            .bind(&canonical_run_id)
+            .bind(dt_to_iso(now_dt))
+            .bind(&duration)
+            .bind(reason.unwrap_or("Cancelled by request"))
+            .execute(&mut *tx)
+            .await?;
+            self.append_thread_event_tx(
+                &mut *tx,
+                thread_id,
+                &actor_addr,
+                &format!("Cancelled run {canonical_run_id} (@{})", visible_identity_addr(&agent)),
+                reason,
+                now_dt,
             )
             .await?;
+            tx.commit().await?;
         }
-
-        let now_dt = Utc::now();
-        let now = now_dt.to_rfc3339_opts(SecondsFormat::Micros, true);
-        let duration = DateTime::parse_from_rfc3339(&started_at_str)
-            .map(|s| format_duration_secs(s.with_timezone(&Utc), now_dt))
-            .unwrap_or_else(|_| "cancelled".into());
-
-        let mut tx = self.db.begin_write().await?;
-        sqlx::query(
-            "UPDATE studio_thread_runs
-             SET status = 'cancelled', finished_at = $2, duration = $3, stream_preview = NULL
-             WHERE run_id = $1",
-        )
-        .bind(&canonical_run_id)
-        .bind(&now)
-        .bind(&duration)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(format!("ev-{}", short_hex(8)))
-        .bind(thread_id)
-        .bind(&actor_addr)
-        .bind(format!(
-            "Cancelled run {canonical_run_id} (@{})",
-            visible_identity_addr(&agent)
-        ))
-        .bind(reason)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
 
         let dto = self.load_run_dto(thread_id, &canonical_run_id).await?;
         self.publish_studio_event(
-            "run_cancelled",
+            "run_updated",
             Some(thread_id),
             thread.project_id.as_deref(),
             &serde_json::to_value(&dto).unwrap_or(Value::Null),
@@ -6346,72 +9023,51 @@ impl FederationEngine {
         Ok(dto)
     }
 
-    pub async fn compact_studio_agent_context(
+    pub async fn reconcile_studio_run(
         &self,
         actor: &Actor,
         thread_id: &str,
-        agent_address: &str,
-        instructions: Option<&str>,
-    ) -> FedResult<CompactConversationResponse> {
+        run_id: &str,
+        req: ReconcileTurnRequest,
+    ) -> FedResult<ThreadRunItemDto> {
         let thread = self.hydrate_thread(thread_id).await?;
-        let actor_addr = actor.address.as_canonical();
-        let (_, can_talk, _) = self.check_thread_access(&thread, &actor_addr).await?;
+        let (_, can_talk, _) = self.check_thread_access(&thread, actor).await?;
         if !can_talk {
             return Err(FedError::Forbidden(
-                "No talk permission to compact agent context".into(),
+                "No talk permission to reconcile runs".into(),
             ));
         }
 
-        let identities = self.list_studio_identities(None).await?;
-        let agent_identity = identities
-            .into_iter()
-            .find(|i| i.address == agent_address)
-            .ok_or_else(|| FedError::NotFound(format!("Agent '{agent_address}' not found")))?;
-        let conv_addr = self
-            .resolve_agent_target_address(thread_id, &agent_identity)
-            .await?;
-
-        let resp = self
-            .compact_conversation(
-                actor,
-                &conv_addr,
-                CompactConversationRequest {
-                    summary: None,
-                    instructions: instructions.map(str::to_owned),
-                    harness: agent_identity.harness,
-                    through_seq: None,
-                },
-            )
-            .await?;
-
-        let now = now_iso();
-        sqlx::query(
-            "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+        let row = sqlx::query(
+            "SELECT run_id, turn_id
+             FROM studio_thread_runs
+             WHERE thread_id = $1 AND (run_id = $2 OR id = $2)",
         )
-        .bind(format!("ev-{}", short_hex(8)))
         .bind(thread_id)
-        .bind(&actor_addr)
-        .bind(format!(
-            "Triggered /compact for @{}",
-            visible_identity_addr(agent_address)
-        ))
-        .bind(resp.turn_id.map(|t| format!("turn {t}")))
-        .bind(&now)
-        .execute(self.db.pool())
-        .await?;
+        .bind(run_id)
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or_else(|| FedError::NotFound(format!("Run '{run_id}' not found")))?;
 
+        let canonical_run_id: String = row.get(0);
+        let turn_id_str: String = row
+            .get::<Option<String>, _>(1)
+            .ok_or_else(|| FedError::conflict("Run has no admitted turn to reconcile"))?;
+        let tid = parse_uuid(&turn_id_str)?;
+        let _ = self.reconcile_turn(actor, tid, req).await?;
+
+        let dto = self.load_run_dto(thread_id, &canonical_run_id).await?;
         self.publish_studio_event(
-            "context_compacted",
+            "run_updated",
             Some(thread_id),
             thread.project_id.as_deref(),
-            &serde_json::to_value(&resp).unwrap_or(Value::Null),
+            &serde_json::to_value(&dto).unwrap_or(Value::Null),
         );
-        Ok(resp)
+        Ok(dto)
     }
 
     // ========================================================================
-    // Inbox Dashboard & Unread / Mention Triage
+    // Inbox Dashboard, Watermarked Unread / Mention Triage (§7.1)
     // ========================================================================
 
     pub async fn get_studio_inbox_dashboard(
@@ -6494,20 +9150,35 @@ impl FederationEngine {
         &self,
         viewer: &Actor,
         thread_id: &str,
+        up_to_seq: Option<i64>,
     ) -> FedResult<()> {
         let thread = self.hydrate_thread(thread_id).await?;
         let viewer_addr = viewer.address.as_canonical();
-        let (can_read, _, _) = self.check_thread_access(&thread, &viewer_addr).await?;
+        let (can_read, _, _) = self.check_thread_access(&thread, viewer).await?;
         if !can_read {
             return Err(FedError::Forbidden("No access to thread".into()));
         }
+        let max_seq = up_to_seq.unwrap_or_else(|| {
+            thread
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    ThreadTimelineItemDto::Post(p) => Some(p.seq),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+        });
+        let now_str = now_iso();
         sqlx::query(
             "UPDATE studio_thread_post_receipts
-             SET unread = 0
-             WHERE thread_id = $1 AND viewer_address = $2 AND unread != 0",
+             SET unread = 0, read_at = COALESCE(read_at, $4)
+             WHERE thread_id = $1 AND viewer_address = $2 AND post_seq <= $3 AND unread != 0",
         )
         .bind(thread_id)
         .bind(&viewer_addr)
+        .bind(max_seq)
+        .bind(&now_str)
         .execute(self.db.pool())
         .await?;
 
@@ -6515,23 +9186,42 @@ impl FederationEngine {
             "thread_read",
             Some(thread_id),
             thread.project_id.as_deref(),
-            &json!({ "threadId": thread_id, "viewer": viewer_addr }),
+            &json!({ "threadId": thread_id, "viewer": viewer_addr, "upToSeq": max_seq }),
         );
         Ok(())
     }
 
-    pub async fn mark_all_studio_threads_read(&self, viewer: &Actor) -> FedResult<u64> {
+    pub async fn mark_all_studio_threads_read(
+        &self,
+        viewer: &Actor,
+        watermarks: Option<&HashMap<String, i64>>,
+    ) -> FedResult<u64> {
         let viewer_addr = viewer.address.as_canonical();
         let threads = self.list_visible_threads(viewer).await?;
+        let now_str = now_iso();
         let mut total = 0u64;
         for t in threads {
+            let max_seq = watermarks
+                .and_then(|m| m.get(&t.id).copied())
+                .unwrap_or_else(|| {
+                    t.items
+                        .iter()
+                        .filter_map(|i| match i {
+                            ThreadTimelineItemDto::Post(p) => Some(p.seq),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0)
+                });
             let res = sqlx::query(
                 "UPDATE studio_thread_post_receipts
-                 SET unread = 0
-                 WHERE thread_id = $1 AND viewer_address = $2 AND unread != 0",
+                 SET unread = 0, read_at = COALESCE(read_at, $4)
+                 WHERE thread_id = $1 AND viewer_address = $2 AND post_seq <= $3 AND unread != 0",
             )
             .bind(&t.id)
             .bind(&viewer_addr)
+            .bind(max_seq)
+            .bind(&now_str)
             .execute(self.db.pool())
             .await?;
             total += res.rows_affected();
@@ -6547,35 +9237,56 @@ impl FederationEngine {
     ) -> FedResult<()> {
         let thread = self.hydrate_thread(thread_id).await?;
         let viewer_addr = viewer.address.as_canonical();
-        let (can_read, _, _) = self.check_thread_access(&thread, &viewer_addr).await?;
+        let (can_read, _, _) = self.check_thread_access(&thread, viewer).await?;
         if !can_read {
             return Err(FedError::Forbidden("No access to thread".into()));
         }
+        let now_str = now_iso();
         sqlx::query(
             "UPDATE studio_thread_post_receipts
-             SET unhandled_mention = 0
+             SET unhandled_mention = 0, mention_handled_at = COALESCE(mention_handled_at, $4)
              WHERE thread_id = $1 AND post_seq = $2 AND viewer_address = $3",
         )
         .bind(thread_id)
         .bind(post_seq)
         .bind(&viewer_addr)
+        .bind(&now_str)
         .execute(self.db.pool())
         .await?;
         Ok(())
     }
 
-    pub async fn mark_all_studio_mentions_handled(&self, viewer: &Actor) -> FedResult<u64> {
+    pub async fn mark_all_studio_mentions_handled(
+        &self,
+        viewer: &Actor,
+        watermarks: Option<&HashMap<String, i64>>,
+    ) -> FedResult<u64> {
         let viewer_addr = viewer.address.as_canonical();
         let threads = self.list_visible_threads(viewer).await?;
+        let now_str = now_iso();
         let mut total = 0u64;
         for t in threads {
+            let max_seq = watermarks
+                .and_then(|m| m.get(&t.id).copied())
+                .unwrap_or_else(|| {
+                    t.items
+                        .iter()
+                        .filter_map(|i| match i {
+                            ThreadTimelineItemDto::Post(p) => Some(p.seq),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0)
+                });
             let res = sqlx::query(
                 "UPDATE studio_thread_post_receipts
-                 SET unhandled_mention = 0
-                 WHERE thread_id = $1 AND viewer_address = $2 AND unhandled_mention != 0",
+                 SET unhandled_mention = 0, mention_handled_at = COALESCE(mention_handled_at, $4)
+                 WHERE thread_id = $1 AND viewer_address = $2 AND post_seq <= $3 AND unhandled_mention != 0",
             )
             .bind(&t.id)
             .bind(&viewer_addr)
+            .bind(max_seq)
+            .bind(&now_str)
             .execute(self.db.pool())
             .await?;
             total += res.rows_affected();
@@ -6584,10 +9295,10 @@ impl FederationEngine {
     }
 
     // ========================================================================
-    // Personal Sidebar: Pins, Virtual Directories & Drafts
+    // Personal Sidebar: Pins, Virtual Directories & Drafts (§7.1 RBAC filtered)
     // ========================================================================
 
-    async fn list_user_pinned_threads(&self, viewer: &Actor) -> FedResult<Vec<String>> {
+    pub async fn list_user_pinned_threads(&self, viewer: &Actor) -> FedResult<Vec<String>> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT thread_id
              FROM studio_user_pins
@@ -6598,7 +9309,13 @@ impl FederationEngine {
         .bind(viewer.address.as_canonical())
         .fetch_all(self.db.pool())
         .await?;
-        Ok(rows)
+        let mut visible = Vec::with_capacity(rows.len());
+        for tid in rows {
+            if self.authorize_thread_read_for_actor(viewer, &tid).await.is_ok() {
+                visible.push(tid);
+            }
+        }
+        Ok(visible)
     }
 
     pub async fn set_user_pinned_thread(
@@ -6634,7 +9351,7 @@ impl FederationEngine {
         self.list_user_pinned_threads(viewer).await
     }
 
-    async fn list_user_archived_threads(&self, viewer: &Actor) -> FedResult<Vec<String>> {
+    pub async fn list_user_archived_threads(&self, viewer: &Actor) -> FedResult<Vec<String>> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT thread_id
              FROM studio_user_archives
@@ -6645,7 +9362,13 @@ impl FederationEngine {
         .bind(viewer.address.as_canonical())
         .fetch_all(self.db.pool())
         .await?;
-        Ok(rows)
+        let mut visible = Vec::with_capacity(rows.len());
+        for tid in rows {
+            if self.authorize_thread_read_for_actor(viewer, &tid).await.is_ok() {
+                visible.push(tid);
+            }
+        }
+        Ok(visible)
     }
 
     pub async fn set_user_archived_thread(
@@ -6686,13 +9409,8 @@ impl FederationEngine {
         viewer: &Actor,
         thread_id: &str,
     ) -> FedResult<Vec<String>> {
-        let thread = self.hydrate_thread(thread_id).await?;
+        let _ = self.require_thread_access(viewer, thread_id, false).await?;
         let viewer_addr = viewer.address.as_canonical();
-        let (can_read, _, _) = self.check_thread_access(&thread, &viewer_addr).await?;
-        if !can_read {
-            return Err(FedError::Forbidden("No access to thread".into()));
-        }
-
         let mut tx = self.db.begin_write().await?;
         let deleted = sqlx::query(
             "DELETE FROM studio_user_pins
@@ -6717,11 +9435,10 @@ impl FederationEngine {
             .await?;
         }
         tx.commit().await?;
-
         self.list_user_pinned_threads(viewer).await
     }
 
-    async fn list_user_virtual_dirs(
+    pub async fn list_user_virtual_dirs(
         &self,
         viewer: &Actor,
     ) -> FedResult<Vec<VirtualThreadDirectoryDto>> {
@@ -6752,7 +9469,10 @@ impl FederationEngine {
             .collect())
     }
 
-    async fn list_user_thread_dirs(&self, viewer: &Actor) -> FedResult<BTreeMap<String, String>> {
+    pub async fn list_user_thread_dirs(
+        &self,
+        viewer: &Actor,
+    ) -> FedResult<BTreeMap<String, String>> {
         let rows = sqlx::query(
             "SELECT thread_id, dir_id
              FROM studio_user_thread_dirs
@@ -6765,7 +9485,10 @@ impl FederationEngine {
 
         let mut map = BTreeMap::new();
         for r in rows {
-            map.insert(r.get(0), r.get(1));
+            let tid: String = r.get(0);
+            if self.authorize_thread_read_for_actor(viewer, &tid).await.is_ok() {
+                map.insert(tid, r.get(1));
+            }
         }
         Ok(map)
     }
@@ -6926,7 +9649,6 @@ impl FederationEngine {
                             "Target parent directory '{target_pid}' not found"
                         )));
                     }
-                    // Walk ancestors from `target_pid` up to root to prevent cycles.
                     let mut cursor = Some(target_pid.clone());
                     let mut visited = HashSet::new();
                     while let Some(cur) = cursor {
@@ -7063,13 +9785,8 @@ impl FederationEngine {
         thread_id: &str,
         dir_id: Option<&str>,
     ) -> FedResult<BTreeMap<String, String>> {
-        let thread = self.hydrate_thread(thread_id).await?;
+        let _ = self.require_thread_access(viewer, thread_id, false).await?;
         let viewer_addr = viewer.address.as_canonical();
-        let (can_read, _, _) = self.check_thread_access(&thread, &viewer_addr).await?;
-        if !can_read {
-            return Err(FedError::Forbidden("No access to thread".into()));
-        }
-
         let target_dir = dir_id.map(str::trim).filter(|s| !s.is_empty());
         let mut tx = self.db.begin_write().await?;
         if let Some(did) = target_dir {
@@ -7125,11 +9842,13 @@ impl FederationEngine {
             .await?;
         }
         tx.commit().await?;
-
         self.list_user_thread_dirs(viewer).await
     }
 
-    async fn list_user_thread_drafts(&self, viewer: &Actor) -> FedResult<Vec<NewThreadDraftDto>> {
+    pub async fn list_user_thread_drafts(
+        &self,
+        viewer: &Actor,
+    ) -> FedResult<Vec<NewThreadDraftDto>> {
         let rows = sqlx::query(
             "SELECT id, title, prompt, project_id, summary_agent, updated_at
              FROM studio_user_thread_drafts
@@ -7141,17 +9860,30 @@ impl FederationEngine {
         .fetch_all(self.db.pool())
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| NewThreadDraftDto {
+        let is_admin = self.is_site_admin(viewer);
+        let viewer_addr = viewer.address.as_canonical();
+        let mut out = Vec::new();
+        for r in rows {
+            let pid_opt: Option<String> = r.get(3);
+            if let Some(ref pid) = pid_opt {
+                if let Ok(proj) = self.load_project_by_id(pid).await {
+                    if !can_view_project_dto(&proj, &viewer_addr, is_admin) {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            out.push(NewThreadDraftDto {
                 id: r.get(0),
                 title: r.get(1),
                 prompt: r.get(2),
-                project_id: r.get(3),
+                project_id: pid_opt,
                 summary_agent: r.get(4),
                 updated_at: r.get(5),
-            })
-            .collect())
+            });
+        }
+        Ok(out)
     }
 
     pub async fn upsert_user_thread_draft(
@@ -7168,6 +9900,15 @@ impl FederationEngine {
             .unwrap_or_else(|| format!("draft-{}", short_hex(8)));
         let updated_at = now_iso();
         let viewer_addr = viewer.address.as_canonical();
+
+        if let Some(ref pid) = req.project_id {
+            let proj = self.load_project_by_id(pid).await?;
+            if !can_talk_project_dto(&proj, &viewer_addr, self.is_site_admin(viewer)) {
+                return Err(FedError::Forbidden(format!(
+                    "No talk access to project '{pid}'"
+                )));
+            }
+        }
 
         sqlx::query(
             "INSERT INTO studio_user_thread_drafts
@@ -7213,16 +9954,37 @@ impl FederationEngine {
         .await?
         .rows_affected();
         if deleted == 0 {
-            return Err(FedError::NotFound(format!(
-                "Draft '{draft_id}' not found"
-            )));
+            return Err(FedError::NotFound(format!("Draft '{draft_id}' not found")));
         }
         Ok(())
     }
 
     // ========================================================================
-    // Mail Gate Policy & Holds
+    // Mail Gate Policy, Studio Holds & Live SSE ACL Filtering (§7.1, §7.3)
     // ========================================================================
+
+    pub async fn can_viewer_read_studio_event(&self, viewer: &Actor, ev: &StudioLiveEvent) -> bool {
+        if !viewer.is_human {
+            return false;
+        }
+        if !self.is_viewer_active(viewer).await {
+            return false;
+        }
+        if self.is_site_admin(viewer) {
+            return true;
+        }
+        let viewer_addr = viewer.address.as_canonical();
+        if let Some(ref tid) = ev.thread_id {
+            return self.authorize_thread_read_for_actor(viewer, tid).await.is_ok();
+        }
+        if let Some(ref pid) = ev.project_id {
+            if let Ok(proj) = self.load_project_by_id(pid).await {
+                return can_view_project_dto(&proj, &viewer_addr, false);
+            }
+            return false;
+        }
+        true
+    }
 
     pub async fn get_studio_gate_policy(&self) -> FedResult<MailGatePolicyDto> {
         let policy_row = sqlx::query(
@@ -7296,6 +10058,14 @@ impl FederationEngine {
         let next_cross_harness = req.gate_cross_harness.unwrap_or(current.gate_cross_harness);
         let next_cross_site = req.gate_cross_site.unwrap_or(current.gate_cross_site);
 
+        if (req.gate_cross_harness.is_some() || req.gate_cross_site.is_some())
+            && !self.is_site_admin(actor)
+        {
+            return Err(FedError::Forbidden(
+                "Only site_admin may modify global gate policy flags".into(),
+            ));
+        }
+
         sqlx::query(
             "INSERT INTO studio_gate_policy (site_id, gate_cross_harness, gate_cross_site)
              VALUES ($1, $2, $3)
@@ -7345,11 +10115,12 @@ impl FederationEngine {
         let rows = if let Some(status) = status_filter {
             sqlx::query(
                 "SELECT h.id, h.direction, h.message_id, h.target_address, h.revision,
-                        h.content_hash, h.recipients_hash, h.attachments_hash, h.reason,
+                        h.authorized_content_hash, h.recipients_hash, h.attachments_hash, h.reason,
                         h.status, h.decided_by, h.decided_at, h.created_at,
-                        m.thread_id, m.triggered_by_seq, m.run_id, m.sender, m.sender_harness,
-                        m.sender_site, m.recipient, m.recipient_harness, m.recipient_site,
-                        m.scope, m.payload_preview, m.attachment_paths_json, m.approvers_json
+                        COALESCE(m.thread_id, h.thread_id), COALESCE(m.triggered_by_seq, h.thread_post_seq),
+                        m.run_id, m.sender, m.sender_harness, m.sender_site, m.recipient,
+                        m.recipient_harness, m.recipient_site, m.scope, m.payload_preview,
+                        m.attachment_paths_json, m.approvers_json
                  FROM fed_holds h
                  LEFT JOIN studio_hold_meta m ON m.hold_id = h.id
                  WHERE h.site_id = $1 AND h.status = $2
@@ -7362,11 +10133,12 @@ impl FederationEngine {
         } else {
             sqlx::query(
                 "SELECT h.id, h.direction, h.message_id, h.target_address, h.revision,
-                        h.content_hash, h.recipients_hash, h.attachments_hash, h.reason,
+                        h.authorized_content_hash, h.recipients_hash, h.attachments_hash, h.reason,
                         h.status, h.decided_by, h.decided_at, h.created_at,
-                        m.thread_id, m.triggered_by_seq, m.run_id, m.sender, m.sender_harness,
-                        m.sender_site, m.recipient, m.recipient_harness, m.recipient_site,
-                        m.scope, m.payload_preview, m.attachment_paths_json, m.approvers_json
+                        COALESCE(m.thread_id, h.thread_id), COALESCE(m.triggered_by_seq, h.thread_post_seq),
+                        m.run_id, m.sender, m.sender_harness, m.sender_site, m.recipient,
+                        m.recipient_harness, m.recipient_site, m.scope, m.payload_preview,
+                        m.attachment_paths_json, m.approvers_json
                  FROM fed_holds h
                  LEFT JOIN studio_hold_meta m ON m.hold_id = h.id
                  WHERE h.site_id = $1
@@ -7377,7 +10149,6 @@ impl FederationEngine {
             .await?
         };
 
-        let viewer_addr = viewer.address.as_canonical();
         let is_admin = self.is_site_admin(viewer);
         let mut out = Vec::new();
         for r in rows {
@@ -7388,16 +10159,12 @@ impl FederationEngine {
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
             let is_approver = approvers.iter().any(|app| {
-                app == &viewer_addr
-                    || Address::from_str(app)
-                        .is_ok_and(|a| {
-                            a.site == viewer.address.site
-                                && a.short_name() == viewer.address.short_name()
-                        })
+                Address::from_str(app)
+                    .is_ok_and(|a| same_account_id(&a, &viewer.address) || viewer.address.matches_acl_pattern(app))
             });
             if let Some(ref tid) = thread_id_opt {
                 if let Ok(thread) = self.hydrate_thread(tid).await {
-                    let (can_read, _, _) = self.check_thread_access(&thread, &viewer_addr).await?;
+                    let (can_read, _, _) = self.check_thread_access(&thread, viewer).await?;
                     if !can_read && !is_approver && !is_admin {
                         continue;
                     }
@@ -7479,16 +10246,15 @@ impl FederationEngine {
         if let Some(ref pol) = req.grant_policy
             && !is_valid_share_policy(pol.trim())
         {
-            return Err(FedError::BadRequest(format!(
-                "Invalid grantPolicy '{pol}'"
-            )));
+            return Err(FedError::BadRequest(format!("Invalid grantPolicy '{pol}'")));
         }
 
         let hold_uuid = parse_uuid(hold_id)?;
         let row = sqlx::query(
-            "SELECT h.revision, h.content_hash, h.recipients_hash, h.attachments_hash,
+            "SELECT h.revision, h.authorized_content_hash, h.recipients_hash, h.attachments_hash,
                     h.message_id, h.target_address, h.reason,
-                    m.thread_id, m.triggered_by_seq, m.recipient, m.sender, m.approvers_json
+                    COALESCE(m.thread_id, h.thread_id), COALESCE(m.triggered_by_seq, h.thread_post_seq),
+                    m.recipient, m.sender
              FROM fed_holds h
              LEFT JOIN studio_hold_meta m ON m.hold_id = h.id
              WHERE h.site_id = $1 AND h.id = $2",
@@ -7499,144 +10265,30 @@ impl FederationEngine {
         .await?
         .ok_or_else(|| FedError::NotFound(format!("Hold '{hold_id}' not found")))?;
 
-        let actor_addr = actor.address.as_canonical();
-        let is_admin = self.is_site_admin(actor);
-        let thread_id_opt: Option<String> = row.get(7);
-        let sender_addr_str: String = row.get::<Option<String>, _>(10).unwrap_or_default();
-        let approvers: Vec<String> = row
-            .get::<Option<String>, _>(11)
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-
-        let is_designated_approver = approvers.iter().any(|app| {
-            app == &actor_addr
-                || Address::from_str(app).is_ok_and(|a| {
-                    a.site == actor.address.site && a.short_name() == actor.address.short_name()
-                })
-        });
-        if !approvers.is_empty() {
-            if !is_designated_approver {
-                return Err(FedError::Forbidden(format!(
-                    "Actor {} is not an authorized owner/approver for this resource request",
-                    actor_addr
-                )));
-            }
-        } else if let Some(ref tid) = thread_id_opt {
-            let t = self.hydrate_thread(tid).await?;
-            let (_, can_talk, _) = self.check_thread_access(&t, &actor_addr).await?;
-            if (!sender_addr_str.is_empty() && sender_addr_str == actor_addr)
-                || (!can_talk && !is_admin)
-            {
-                return Err(FedError::Forbidden(
-                    "Not authorized to decide this hold".into(),
-                ));
-            }
-        } else if !is_admin {
-            return Err(FedError::Forbidden(
-                "Site admin permission required to decide non-thread holds".into(),
-            ));
-        }
-
-        let thread_opt = match thread_id_opt {
-            Some(ref tid) => self.hydrate_thread(tid).await.ok(),
-            None => None,
-        };
-
         let decision = HoldDecisionRequest {
             action,
-            revision: req.revision.unwrap_or_else(|| row.get(0)),
+            revision: req.revision.unwrap_or_else(|| row.get::<i64, _>(0).max(1) as u64),
             content_hash: req.content_hash.unwrap_or_else(|| row.get(1)),
             recipients_hash: req.recipients_hash.unwrap_or_else(|| row.get(2)),
             attachments_hash: req.attachments_hash.unwrap_or_else(|| row.get(3)),
+            grant_policy: req.grant_policy.clone(),
+            confirm_ancestor_approval: req.confirm_ancestor_approval,
+            confirmed_ancestor_holds: req.confirmed_ancestor_holds.clone(),
+            confirm_rejected_ancestors: req.confirm_rejected_ancestors,
         };
 
         let resp = self.decide_hold(actor, hold_uuid, decision).await?;
-        let message_id: String = row.get(4);
-        let target_address_str: String = row.get(5);
-        let hold_reason: String = row.get(6);
-        let triggered_by_seq: i64 = row.get::<Option<i64>, _>(8).unwrap_or(0);
+        let thread_id_opt: Option<String> = row.get(7);
         let recipient_addr: String = row
             .get::<Option<String>, _>(9)
-            .unwrap_or_else(|| target_address_str.clone());
+            .unwrap_or_else(|| row.get(5));
+        let actor_addr = actor.address.as_canonical();
 
-        let policy_applied = req
-            .grant_policy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        if action == HoldDecisionAction::Release
-            && let Some(ref pol) = policy_applied
-            && pol != "always_ask"
-            && let (Ok(res_addr), Ok(grantee_addr)) = (
-                Address::from_str(&recipient_addr),
-                Address::from_str(&sender_addr_str),
-            )
+        if let Some(ref tid) = thread_id_opt
+            && let Ok(thread) = self.hydrate_thread(tid).await
         {
-            let _ = self
-                .set_resource_share_policy(actor, &res_addr, &grantee_addr, pol)
-                .await?;
-        }
-
-        // Append immutable record to `studio_approval_history`.
-        let now = now_iso();
-        let history_id = format!("aph-{}", short_hex(8));
-        sqlx::query(
-            "INSERT INTO studio_approval_history
-                (id, site_id, hold_id, thread_id, resource_address, requester_address,
-                 approver_address, decision, policy_applied, reason, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        )
-        .bind(&history_id)
-        .bind(self.site_id())
-        .bind(hold_id)
-        .bind(&thread_id_opt)
-        .bind(&recipient_addr)
-        .bind(if sender_addr_str.is_empty() {
-            &actor_addr
-        } else {
-            &sender_addr_str
-        })
-        .bind(&actor_addr)
-        .bind(if action == HoldDecisionAction::Release {
-            "approved"
-        } else {
-            "rejected"
-        })
-        .bind(&policy_applied)
-        .bind(&hold_reason)
-        .bind(&now)
-        .execute(self.db.pool())
-        .await?;
-
-        if let Some(ref thread) = thread_opt {
+            let now = now_iso();
             let mut tx = self.db.begin_write().await?;
-            if action == HoldDecisionAction::Release {
-                let participant_addr = if target_address_str != recipient_addr
-                    && self
-                        .list_studio_identities(None)
-                        .await
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|i| i.address == target_address_str)
-                {
-                    &target_address_str
-                } else {
-                    &recipient_addr
-                };
-                sqlx::query(
-                    "INSERT INTO studio_thread_participants
-                        (thread_id, address, subscribed, trigger_policy)
-                     VALUES ($1, $2, 1, 'mention')
-                     ON CONFLICT (thread_id, address) DO UPDATE SET subscribed = 1",
-                )
-                .bind(&thread.id)
-                .bind(participant_addr)
-                .execute(&mut *tx)
-                .await?;
-            }
             sqlx::query(
                 "INSERT INTO studio_thread_events (id, thread_id, actor, action, detail, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6)",
@@ -7656,69 +10308,13 @@ impl FederationEngine {
                 )
             })
             .bind(format!(
-                "{} · rev {} · {}",
-                resp.hold.message_id, resp.hold.revision, resp.hold.content_hash
+                "hold {} · released {:?}",
+                resp.hold_id, resp.released_hold_ids
             ))
             .bind(&now)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
-
-            if action == HoldDecisionAction::Release {
-                let identities = self.list_studio_identities(None).await?;
-                let agent_identity = identities
-                    .into_iter()
-                    .find(|i| i.address == target_address_str || i.address == recipient_addr)
-                    .unwrap_or_else(|| {
-                        let parsed = Address::from_str(&target_address_str).ok();
-                        StudioIdentityDto {
-                            address: target_address_str.clone(),
-                            name: parsed
-                                .as_ref()
-                                .map(|a| a.short_name().to_owned())
-                                .unwrap_or_else(|| target_address_str.clone()),
-                            site: parsed
-                                .as_ref()
-                                .map(|a| a.site.clone())
-                                .unwrap_or_else(|| self.site_id().to_owned()),
-                            kind: "agent".into(),
-                            display_name: target_address_str.clone(),
-                            role: "Agent".into(),
-                            harness: None,
-                            model: None,
-                            context_window: None,
-                            sandbox_mode: None,
-                            reasoning_effort: None,
-                            status: "online".into(),
-                            worker_address: None,
-                            creator: None,
-                            archived: false,
-                            archived_at: None,
-                            origin_thread_id: None,
-                            origin_thread_iid: None,
-                            origin_thread_title: None,
-                            working_threads: Vec::new(),
-                        }
-                    });
-                let conv_addr = Address::from_str(&target_address_str)
-                    .unwrap_or_else(|_| resp.hold.target_address.clone());
-                let run_id = self
-                    .start_run_and_spawn_watcher(
-                        &thread.id,
-                        thread.project_id.as_deref(),
-                        triggered_by_seq,
-                        &agent_identity,
-                        &conv_addr,
-                        &message_id,
-                        resp.admitted_turn_id,
-                    )
-                    .await?;
-                sqlx::query("UPDATE studio_hold_meta SET run_id = $2 WHERE hold_id = $1")
-                    .bind(hold_id)
-                    .bind(&run_id)
-                    .execute(self.db.pool())
-                    .await?;
-            }
         }
 
         let updated = self
@@ -7731,50 +10327,99 @@ impl FederationEngine {
         self.publish_studio_event(
             "hold_decided",
             thread_id_opt.as_deref(),
-            thread_opt.as_ref().and_then(|t| t.project_id.as_deref()),
+            None,
             &serde_json::to_value(&updated).unwrap_or(Value::Null),
         );
         Ok(updated)
     }
 }
 
-// ============================================================================
-// Unit Tests
-// ============================================================================
+fn urlencoding_addr(addr: &str) -> String {
+    let mut out = String::with_capacity(addr.len() + 8);
+    for b in addr.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
+}
+
+fn map_remote_http_error(status: u16, body: &str) -> FedError {
+    let msg = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| body.to_owned());
+    match status {
+        400 => FedError::BadRequest(msg),
+        401 => FedError::Unauthorized(msg),
+        403 => FedError::Forbidden(msg),
+        404 => FedError::NotFound(msg),
+        409 => {
+            if let Ok(v) = serde_json::from_str::<Value>(body)
+                && let Some(d) = v.get("details").cloned()
+            {
+                FedError::conflict_with_details(msg, d)
+            } else {
+                FedError::conflict(msg)
+            }
+        }
+        413 => FedError::PayloadTooLarge(msg),
+        503 => FedError::Unavailable(msg),
+        _ => FedError::Internal(anyhow::anyhow!("Remote peer HTTP {status}: {msg}")),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::federation::SiteConfig;
+    use tempfile::TempDir;
 
-    async fn test_engine(site_id: &str) -> FederationEngine {
+    async fn test_engine(tmp: &TempDir) -> FederationEngine {
+        let db_path = tmp.path().join("test.db");
         let cfg = SiteConfig::builder()
-            .site_id(site_id)
-            .endpoint("http://127.0.0.1:0")
-            .database_url(":memory:")
+            .site_id("alpha")
+            .database_url(format!("sqlite://{}?mode=rwc", db_path.display()))
+            .endpoint("http://127.0.0.1:8787")
+            .key_path(Some(tmp.path().join("site.key")))
+            .workspaces_dir(Some(tmp.path().join("workspaces")))
             .build();
-        FederationEngine::open(cfg).await.unwrap()
+        FederationEngine::open(cfg).await.expect("open test engine")
     }
 
-    fn mk_identity(address: &str, kind: &str) -> StudioIdentityDto {
-        let parsed = Address::from_str(address).unwrap();
+    #[test]
+    fn local_owner_name_sanitization_matches_spec() {
+        assert_eq!(sanitize_local_owner_name("alice"), "alice");
+        assert_eq!(sanitize_local_owner_name("deleted"), "local-owner");
+        assert_eq!(sanitize_local_owner_name("   "), "local-owner");
+        assert_eq!(sanitize_local_owner_name("a/b c@d"), "a_b_c_d");
+        let long = "x".repeat(200);
+        assert_eq!(sanitize_local_owner_name(&long).len(), 128);
+    }
+
+    fn test_identity(address: &str, name: &str) -> StudioIdentityDto {
         StudioIdentityDto {
-            address: address.into(),
-            name: parsed.short_name().into(),
-            site: parsed.site.clone(),
-            kind: kind.into(),
-            display_name: parsed.short_name().into(),
-            role: "test".into(),
-            harness: (kind == "agent").then(|| "codex".into()),
+            address: address.to_owned(),
+            name: name.to_owned(),
+            site: "alpha".to_owned(),
+            kind: "human".to_owned(),
+            display_name: name.to_owned(),
+            role: "member".to_owned(),
+            harness: None,
             model: None,
             context_window: None,
             sandbox_mode: None,
             reasoning_effort: None,
-            status: "online".into(),
+            status: "active".to_owned(),
             worker_address: None,
             creator: None,
             archived: false,
             archived_at: None,
+            workspace_id: None,
+            permission_policy_version: None,
             origin_thread_id: None,
             origin_thread_iid: None,
             origin_thread_title: None,
@@ -7783,240 +10428,78 @@ mod tests {
     }
 
     #[test]
-    fn parse_studio_mentions_supports_tilde_uuid_site_and_unique_shorthand() {
-        let alice_addr = "alice~550e8400-e29b-41d4-a716-446655440000@laptop";
-        let bob_addr = "bob~11111111-2222-3333-4444-555555555555@idc";
-        let codex_addr = "codex~99999999-aaaa-bbbb-cccc-dddddddddddd@laptop";
-        let dup_a = "worker~aaaaaaaa-0000-0000-0000-000000000001@site-a";
-        let dup_b = "worker~bbbbbbbb-0000-0000-0000-000000000002@site-b";
-
-        let ids = vec![
-            mk_identity(alice_addr, "human"),
-            mk_identity(bob_addr, "human"),
-            mk_identity(codex_addr, "agent"),
-            mk_identity(dup_a, "agent"),
-            mk_identity(dup_b, "agent"),
+    fn mention_parser_ignores_code_and_resolves_local_and_canonical_mentions() {
+        let body = "Ignore `@code` and ```\n@fenced\n``` but ping @alice and coder@alpha~11111111-1111-4111-8111-111111111111";
+        let known = vec![
+            test_identity("alice@alpha~22222222-2222-4222-8222-222222222222", "alice"),
+            test_identity("coder@alpha~11111111-1111-4111-8111-111111111111", "coder"),
         ];
-
-        let text = concat!(
-            "Hi @alice~550e8400-e29b-41d4-a716-446655440000@laptop, ",
-            "cc @bob@idc and @codex please check.\n",
-            "Ambiguous @worker should not match, but @worker@site-b should.\n",
-            "Ignore `@alice` and ```\n@codex\n``` and email test@bob.com."
-        );
-        let mentions = parse_studio_mentions(text, &ids);
-        assert_eq!(
-            mentions,
-            vec![
-                alice_addr.to_string(),
-                bob_addr.to_string(),
-                codex_addr.to_string(),
-                dup_b.to_string(),
-            ]
-        );
+        let parsed = parse_studio_mentions_v2(body, &known, &known);
+        assert!(parsed.contains(&"alice@alpha~22222222-2222-4222-8222-222222222222".to_owned()));
+        assert!(parsed.contains(&"coder@alpha~11111111-1111-4111-8111-111111111111".to_owned()));
+        assert!(!parsed.iter().any(|m| m.contains("code") || m.contains("fenced")));
     }
 
     #[tokio::test]
-    async fn resolve_or_seed_local_owner_is_idempotent_and_seeds_once() {
-        let engine = test_engine("laptop").await;
-        let owner1 = engine.resolve_or_seed_local_owner().await.unwrap();
-        let owner2 = engine.resolve_or_seed_local_owner().await.unwrap();
-        assert_eq!(owner1.address, owner2.address);
-        assert!(owner1.address.discriminator_id().is_some());
-        assert_eq!(owner1.address.site, "laptop");
+    async fn human_lifecycle_protects_local_owner_and_maps_federation_users() {
+        let tmp = TempDir::new().unwrap();
+        let engine = test_engine(&tmp).await;
+        let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+        assert!(owner.address.is_account());
+        assert_eq!(owner.user_id, Some(derive_local_owner_uuid(&engine.public_key_b64())));
 
-        let projects = engine.list_visible_projects(&owner1).await.unwrap();
-        assert_eq!(projects.len(), 1);
-        let threads = engine.list_visible_threads(&owner1).await.unwrap();
-        assert_eq!(threads.len(), 1);
-        assert_eq!(threads[0].iid, 1);
-
-        // Calling again does not duplicate starter rows.
-        let _ = engine.resolve_or_seed_local_owner().await.unwrap();
-        assert_eq!(engine.list_visible_projects(&owner1).await.unwrap().len(), 1);
-        assert_eq!(engine.list_visible_threads(&owner1).await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn project_acl_enforces_creator_admin_talk_read_and_last_wiki_guard() {
-        let engine = test_engine("laptop").await;
-        let alice = engine
-            .ensure_human_user("oidc", "alice", "alice", "Alice")
+        // local-owner cannot be archived or deleted (409 Conflict).
+        let err = engine
+            .archive_human_user(&owner, &owner.address.as_canonical())
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(err.status_code(), 409);
+        let err = engine
+            .delete_human_user_explicit(&owner, &owner.address.as_canonical())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), 409);
+
+        // Create second human, archive, unarchive, delete explicitly.
         let bob = engine
-            .ensure_human_user("oidc", "bob", "bob", "Bob")
+            .ensure_human_user("https://idp.example", "sub-bob", "bob", "Bob")
             .await
             .unwrap();
-        let carol = engine
-            .ensure_human_user("oidc", "carol", "carol", "Carol")
-            .await
-            .unwrap();
-        let dave = engine
-            .ensure_human_user("oidc", "dave", "dave", "Dave")
-            .await
-            .unwrap();
-
-        let proj = engine
-            .create_studio_project(
-                &alice,
-                CreateProjectReq {
-                    name: "AXI Core".into(),
-                    description: "RTL checks".into(),
-                    initial_members: vec![
-                        UpsertMemberReq {
-                            address: bob.address.as_canonical(),
-                            permission: "talk".into(),
-                        },
-                        UpsertMemberReq {
-                            address: carol.address.as_canonical(),
-                            permission: "read".into(),
-                        },
-                    ],
-                },
-            )
-            .await
-            .unwrap();
-
-        // Dave is not a member -> cannot see project.
-        assert!(engine.list_visible_projects(&dave).await.unwrap().is_empty());
-        assert!(matches!(
-            engine.list_project_wiki(&dave, &proj.id).await,
-            Err(FedError::Forbidden(_))
-        ));
-
-        // Carol (read) can read wiki, cannot edit wiki or manage members.
-        assert_eq!(engine.list_project_wiki(&carol, &proj.id).await.unwrap().len(), 1);
-        assert!(matches!(
-            engine
-                .upsert_project_wiki_page(
-                    &carol,
-                    &proj.id,
-                    UpsertWikiPageReq {
-                        slug: None,
-                        group: None,
-                        title: "Notes".into(),
-                        body: "hi".into(),
-                    }
-                )
-                .await,
-            Err(FedError::Forbidden(_))
-        ));
-
-        // Bob (talk) can edit wiki, cannot add members or delete wiki pages.
-        let page2 = engine
-            .upsert_project_wiki_page(
-                &bob,
-                &proj.id,
-                UpsertWikiPageReq {
-                    slug: None,
-                    group: Some("Specs".into()),
-                    title: "AXI4 Spec".into(),
-                    body: "# Spec".into(),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            engine
-                .add_studio_project_member(
-                    &bob,
-                    &proj.id,
-                    UpsertMemberReq {
-                        address: dave.address.as_canonical(),
-                        permission: "read".into(),
-                    }
-                )
-                .await,
-            Err(FedError::Forbidden(_))
-        ));
-        assert!(matches!(
-            engine.delete_project_wiki_page(&bob, &proj.id, &page2.slug).await,
-            Err(FedError::Forbidden(_))
-        ));
-
-        // Alice (creator) can delete page2, but cannot delete the last remaining page ('home').
+        assert!(bob.address.is_account());
         engine
-            .delete_project_wiki_page(&alice, &proj.id, &page2.slug)
+            .archive_human_user(&owner, &bob.address.as_canonical())
             .await
             .unwrap();
-        assert!(matches!(
-            engine.delete_project_wiki_page(&alice, &proj.id, "home").await,
-            Err(FedError::BadRequest(_))
-        ));
+        assert!(engine.ensure_account_active(&bob).await.is_err());
 
-        // Promote Bob to admin -> Bob can add/remove Dave, cannot remove Alice.
-        let proj = engine
-            .update_studio_project_member(
-                &alice,
-                &proj.id,
-                &bob.address.as_canonical(),
-                "admin",
-            )
+        engine
+            .unarchive_human_user(&owner, &bob.address.as_canonical())
             .await
             .unwrap();
-        assert_eq!(proj.members.len(), 2);
+        assert!(engine.ensure_account_active(&bob).await.is_ok());
 
-        let proj = engine
-            .add_studio_project_member(
-                &bob,
-                &proj.id,
-                UpsertMemberReq {
-                    address: dave.address.as_canonical(),
-                    permission: "read".into(),
-                },
-            )
+        let del_res = engine
+            .delete_human_user_explicit(&owner, &bob.address.as_canonical())
             .await
             .unwrap();
-        assert_eq!(proj.members.len(), 3);
-        assert!(matches!(
-            engine
-                .remove_studio_project_member(&bob, &proj.id, &alice.address.as_canonical())
-                .await,
-            Err(FedError::BadRequest(_))
-        ));
+        assert_eq!(del_res["deleted"], true);
+
+        // Re-mapping deleted user allocates a fresh UUIDv4.
+        let bob2 = engine
+            .ensure_human_user("https://idp.example", "sub-bob", "bob", "Bob II")
+            .await
+            .unwrap();
+        assert_ne!(bob2.address, bob.address);
+        assert_ne!(bob2.user_id, bob.user_id);
     }
 
     #[tokio::test]
-    async fn thread_creation_and_unread_mention_triage() {
-        let engine = test_engine("laptop").await;
+    async fn unassigned_thread_privacy_and_closed_thread_guard() {
+        let tmp = TempDir::new().unwrap();
+        let engine = test_engine(&tmp).await;
+        let owner = engine.resolve_or_seed_local_owner().await.unwrap();
         let alice = engine
-            .ensure_human_user("oidc", "alice", "alice", "Alice")
-            .await
-            .unwrap();
-        let bob_uuid = engine.identity.actor_uuid("human", "bob-uid");
-        let bob_addr = Address::with_id("bob", &bob_uuid, "laptop").unwrap();
-        let bob = engine
-            .ensure_human_user("oidc", "bob", &bob_addr.local, "Bob")
-            .await
-            .unwrap();
-        let carol = engine
-            .ensure_human_user("oidc", "carol", "carol", "Carol")
-            .await
-            .unwrap();
-        let dave = engine
-            .ensure_human_user("oidc", "dave", "dave", "Dave")
-            .await
-            .unwrap();
-
-        let proj = engine
-            .create_studio_project(
-                &alice,
-                CreateProjectReq {
-                    name: "Triage".into(),
-                    description: "Test".into(),
-                    initial_members: vec![
-                        UpsertMemberReq {
-                            address: bob.address.as_canonical(),
-                            permission: "talk".into(),
-                        },
-                        UpsertMemberReq {
-                            address: carol.address.as_canonical(),
-                            permission: "read".into(),
-                        },
-                    ],
-                },
-            )
+            .ensure_human_user("https://idp.example", "sub-alice", "alice", "Alice")
             .await
             .unwrap();
 
@@ -8024,1119 +10507,162 @@ mod tests {
             .create_studio_thread(
                 &alice,
                 CreateThreadReq {
-                    title: String::new(),
-                    prompt: format!("@{} please review #1", bob.address),
-                    project_id: Some(proj.id.clone()),
+                    title: "Private".into(),
+                    prompt: "Initial".into(),
+                    project_id: None,
                     summary_agent: None,
-                    labels: vec!["review".into()],
+                    labels: vec![],
                     spawn_agent: None,
                 },
             )
             .await
             .unwrap();
-        assert_eq!(thread.title, "Please review #1");
 
-        // Dave has no access; Carol has read-only access.
-        assert!(matches!(
-            engine.get_studio_thread(&dave, &thread.id).await,
-            Err(FedError::Forbidden(_))
-        ));
-        assert!(matches!(
-            engine
-                .submit_studio_post(
-                    &carol,
-                    &thread.id,
-                    SubmitPostReq {
-                        body: "attempt".into(),
-                        ..Default::default()
-                    }
-                )
-                .await,
-            Err(FedError::Forbidden(_))
-        ));
-
-        // Bob has 1 unread subscribed thread and 1 unhandled mention.
-        let dash = engine.get_studio_inbox_dashboard(&bob).await.unwrap();
-        assert_eq!(dash.unhandled_mentions.len(), 1);
-        assert_eq!(dash.subscribed_updates.len(), 1);
-        assert_eq!(dash.actionable_count, 2);
-
-        engine
-            .mark_studio_mention_handled(&bob, &thread.id, 1)
+        // Site admin can read, non-participant human cannot.
+        assert!(engine.get_studio_thread(&alice, &thread.id).await.is_ok());
+        assert!(engine.get_studio_thread(&owner, &thread.id).await.is_ok());
+        let bob = engine
+            .ensure_human_user("https://idp.example", "sub-bob", "bob", "Bob")
             .await
             .unwrap();
-        let dash2 = engine.get_studio_inbox_dashboard(&bob).await.unwrap();
-        assert_eq!(dash2.unhandled_mentions.len(), 0);
-        assert_eq!(dash2.subscribed_updates.len(), 1);
+        assert_eq!(
+            engine.get_studio_thread(&bob, &thread.id).await.unwrap_err().status_code(),
+            403
+        );
 
-        engine.mark_studio_thread_read(&bob, &thread.id).await.unwrap();
-        let dash3 = engine.get_studio_inbox_dashboard(&bob).await.unwrap();
-        assert_eq!(dash3.actionable_count, 0);
+        // Closing the thread blocks new posts with 409 Conflict.
+        engine
+            .update_studio_thread(
+                &alice,
+                &thread.id,
+                UpdateThreadReq {
+                    status: Some("closed".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let post_err = engine
+            .submit_studio_post(
+                &alice,
+                &thread.id,
+                SubmitPostReq {
+                    body: "Should fail".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(post_err.status_code(), 409);
     }
 
     #[tokio::test]
-    async fn virtual_dir_cycle_and_reparent_checks() {
-        let engine = test_engine("laptop").await;
+    async fn agent_spawn_rename_cascade_and_explicit_delete_teardown() {
+        let tmp = TempDir::new().unwrap();
+        let engine = test_engine(&tmp).await;
         let owner = engine.resolve_or_seed_local_owner().await.unwrap();
-        let thread = engine.list_visible_threads(&owner).await.unwrap().remove(0);
 
-        let dirs = engine
-            .create_user_virtual_dir(
-                &owner,
-                CreateVirtualDirReq {
-                    name: "Root".into(),
-                    parent_id: None,
-                    icon: Some("folder".into()),
-                    color: None,
-                },
-            )
-            .await
-            .unwrap();
-        let root_id = dirs[0].id.clone();
-
-        let dirs = engine
-            .create_user_virtual_dir(
-                &owner,
-                CreateVirtualDirReq {
-                    name: "Child".into(),
-                    parent_id: Some(root_id.clone()),
-                    icon: None,
-                    color: None,
-                },
-            )
-            .await
-            .unwrap();
-        let child_id = dirs[1].id.clone();
-
-        let dirs = engine
-            .create_user_virtual_dir(
-                &owner,
-                CreateVirtualDirReq {
-                    name: "Grandchild".into(),
-                    parent_id: Some(child_id.clone()),
-                    icon: None,
-                    color: None,
-                },
-            )
-            .await
-            .unwrap();
-        let grandchild_id = dirs[2].id.clone();
-
-        // Moving Root under itself or under Grandchild must fail with BadRequest.
-        assert!(matches!(
-            engine
-                .update_user_virtual_dir(
-                    &owner,
-                    &root_id,
-                    UpdateVirtualDirReq {
-                        parent_id: Some(Some(root_id.clone())),
-                        ..Default::default()
-                    }
-                )
-                .await,
-            Err(FedError::BadRequest(_))
-        ));
-        assert!(matches!(
-            engine
-                .update_user_virtual_dir(
-                    &owner,
-                    &root_id,
-                    UpdateVirtualDirReq {
-                        parent_id: Some(Some(grandchild_id.clone())),
-                        ..Default::default()
-                    }
-                )
-                .await,
-            Err(FedError::BadRequest(_))
-        ));
-
-        // Assign thread to Child, then delete Child -> Grandchild and thread reparent to Root.
-        let map = engine
-            .assign_thread_virtual_dir(&owner, &thread.id, Some(&child_id))
-            .await
-            .unwrap();
-        assert_eq!(map.get(&thread.id).map(String::as_str), Some(child_id.as_str()));
-
-        let (remaining_dirs, next_map) = engine
-            .delete_user_virtual_dir(&owner, &child_id)
-            .await
-            .unwrap();
-        let gc = remaining_dirs
-            .iter()
-            .find(|d| d.id == grandchild_id)
-            .unwrap();
-        assert_eq!(gc.parent_id.as_deref(), Some(root_id.as_str()));
-        assert_eq!(
-            next_map.get(&thread.id).map(String::as_str),
-            Some(root_id.as_str())
-        );
-    }
-
-    #[tokio::test]
-    async fn per_site_unique_name_enforced_across_humans_active_and_archived_agents() {
-        let site_la = test_engine("site-la").await;
-        let site_nyc = test_engine("site-nyc").await;
-
-        let alice = site_la
-            .ensure_human_user("oidc", "sub-alice-1", "alice", "Alice")
-            .await
-            .unwrap();
-        // Same short name with different UUID or subject on the SAME site must be rejected.
-        let dup_uuid = Uuid::new_v4();
-        let dup_local = format!("ALICE~{dup_uuid}");
-        assert!(matches!(
-            site_la
-                .ensure_human_user("oidc", "sub-alice-2", &dup_local, "Alice Clone")
-                .await,
-            Err(FedError::Conflict { .. })
-        ));
-
-        // Cross-site same short name stays allowed.
-        let remote_alice = site_nyc
-            .ensure_human_user("oidc", "sub-alice-nyc", "alice", "Alice NYC")
-            .await
-            .unwrap();
-        assert_eq!(remote_alice.address.site, "site-nyc");
-
-        // Register a worker resource & spawn an agent, then archive it: `<name>` stays reserved.
-        site_la
+        let worker_addr = Address::from_str("codex@alpha").unwrap();
+        engine
             .register_correspondent(
-                &"codex-pool@site-la".parse().unwrap(),
+                &worker_addr,
                 CorrespondentKind::Service,
-                "Codex Runner",
-                json!({ "harness": "codex" }),
+                "Codex worker",
+                json!({ "harness": "codex", "permission": "workspace-write" }),
                 false,
                 false,
             )
             .await
             .unwrap();
 
-        let spawned = site_la
-            .spawn_studio_agent(
-                &alice,
-                SpawnAgentReq {
-                    name: Some("reviewer".into()),
-                    display_name: None,
-                    worker_address: "codex-pool@site-la".into(),
-                    model: None,
-                    reasoning_effort: None,
-                    sandbox_mode: None,
-                    origin_thread_id: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(spawned.name, "reviewer");
-
-        // Trying to spawn another agent with the same short name (case-insensitive) fails.
-        assert!(matches!(
-            site_la
-                .spawn_studio_agent(
-                    &alice,
-                    SpawnAgentReq {
-                        name: Some("REVIEWER".into()),
-                        display_name: None,
-                        worker_address: "codex-pool@site-la".into(),
-                        model: None,
-                        reasoning_effort: None,
-                        sandbox_mode: None,
-                        origin_thread_id: None,
-                    },
-                    None,
-                )
-                .await,
-            Err(FedError::Conflict { .. })
-        ));
-
-        // Archiving keeps the `<name>` reserved on this site.
-        let archived = site_la
-            .archive_studio_agent(&alice, &spawned.address)
-            .await
-            .unwrap();
-        assert!(archived.archived);
-        assert!(matches!(
-            site_la
-                .spawn_studio_agent(
-                    &alice,
-                    SpawnAgentReq {
-                        name: Some("reviewer".into()),
-                        display_name: None,
-                        worker_address: "codex-pool@site-la".into(),
-                        model: None,
-                        reasoning_effort: None,
-                        sandbox_mode: None,
-                        origin_thread_id: None,
-                    },
-                    None,
-                )
-                .await,
-            Err(FedError::Conflict { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn zero_initial_agents_spawn_reuse_across_threads_and_archive() {
-        let engine = test_engine("laptop").await;
-        let owner = engine
-            .ensure_human_user("oidc", "alice", "alice", "Alice")
-            .await
-            .unwrap();
-
-        let workers = WorkerSupervisorSnapshot {
-            managed: true,
-            workspaces_dir: "/tmp/misakas-test-ws".into(),
-            workers: vec![
-                crate::supervisor::WorkerStatus {
-                    name: "codex-runner".into(),
-                    harness: "codex".into(),
-                    wrapper_path: "/usr/bin/codex".into(),
-                    state: "running".into(),
-                    pid: Some(1234),
-                    restarts: 0,
-                    last_error: None,
-                },
-                crate::supervisor::WorkerStatus {
-                    name: "meka-runner".into(),
-                    harness: "meka".into(),
-                    wrapper_path: "/usr/bin/meka".into(),
-                    state: "running".into(),
-                    pid: Some(1235),
-                    restarts: 0,
-                    last_error: None,
-                },
-            ],
+        let spawn_req = SpawnAgentReq {
+            name: Some("coder".into()),
+            display_name: Some("Coder".into()),
+            worker_address: "codex@alpha".into(),
+            model: Some("gpt-5".into()),
+            reasoning_effort: Some("high".into()),
+            sandbox_mode: Some("read-only".into()),
+            origin_thread_id: None,
+            initial_policy: None,
         };
-
-        // Fresh site has ZERO agent identities even when workers are running.
-        let ids_before = engine.list_studio_identities(Some(&workers)).await.unwrap();
-        assert_eq!(ids_before.iter().filter(|i| i.kind == "agent").count(), 0);
-        let res = engine
-            .list_studio_worker_resources(Some(&workers))
-            .await
-            .unwrap();
-        assert_eq!(res.len(), 2);
-
-        // Create thread #1 with inline agent spawn.
-        let th1 = engine
-            .create_studio_thread(
-                &owner,
-                CreateThreadReq {
-                    title: "Thread One".into(),
-                    prompt: "Initial audit".into(),
-                    project_id: None,
-                    summary_agent: None,
-                    labels: Vec::new(),
-                    spawn_agent: Some(SpawnAgentReq {
-                        name: Some("helper-1".into()),
-                        display_name: Some("Helper 1".into()),
-                        worker_address: "codex-runner@laptop".into(),
-                        model: Some("gpt-5.4".into()),
-                        reasoning_effort: Some("high".into()),
-                        sandbox_mode: None,
-                        origin_thread_id: None,
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-
-        let ids_after = engine.list_studio_identities(Some(&workers)).await.unwrap();
-        let helper = ids_after
-            .iter()
-            .find(|i| i.kind == "agent" && i.name == "helper-1")
-            .expect("spawned agent present");
-        assert_eq!(helper.origin_thread_id.as_deref(), Some(th1.id.as_str()));
-        assert_eq!(helper.origin_thread_iid, Some(th1.iid));
-        assert!(helper.working_threads.iter().any(|t| t.id == th1.id));
-
-        // Mention the same agent in Thread #2 -> reuses the same conversation address!
-        let th2 = engine
-            .create_studio_thread(
-                &owner,
-                CreateThreadReq {
-                    title: "Thread Two".into(),
-                    prompt: format!("@{} check second thread", helper.name),
-                    project_id: None,
-                    summary_agent: None,
-                    labels: Vec::new(),
-                    spawn_agent: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(th2.items.iter().any(|item| matches!(
-            item,
-            ThreadTimelineItemDto::Run(r) if r.agent == helper.address
-        )));
-
-        let ids_both = engine.list_studio_identities(Some(&workers)).await.unwrap();
-        let helper2 = ids_both
-            .iter()
-            .find(|i| i.address == helper.address)
-            .unwrap();
-        assert_eq!(helper2.working_threads.len(), 2);
-
-        // Verify both runs targeted the exact same `conversation_address`.
-        let convs: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT conversation_address FROM fed_turns WHERE site_id = 'laptop'",
-        )
-        .fetch_all(engine.db.pool())
-        .await
-        .unwrap();
-        assert_eq!(convs, vec![helper.address.clone()]);
-
-        // Archive agent -> mention in another post must NOT wake it.
-        engine
-            .archive_studio_agent(&owner, &helper.address)
-            .await
-            .unwrap();
-        let th2_after = engine
-            .submit_studio_post(
-                &owner,
-                &th2.id,
-                SubmitPostReq {
-                    body: format!("@{} are you still awake?", helper.name),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let runs_count = th2_after
-            .items
-            .iter()
-            .filter(|i| matches!(i, ThreadTimelineItemDto::Run(_)))
-            .count();
-        assert_eq!(runs_count, 1);
-    }
-
-    #[tokio::test]
-    async fn shared_context_mention_default_free_chain_and_no_reply() {
-        let engine = test_engine("laptop").await;
-        let alice = engine
-            .ensure_human_user("oidc", "alice", "alice", "Alice")
-            .await
-            .unwrap();
-        engine
-            .register_correspondent(
-                &"codex-pool@laptop".parse().unwrap(),
-                CorrespondentKind::Service,
-                "Codex",
-                json!({ "harness": "codex" }),
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-
-        let alpha = engine
-            .spawn_studio_agent(
-                &alice,
-                SpawnAgentReq {
-                    name: Some("alpha".into()),
-                    display_name: None,
-                    worker_address: "codex-pool@laptop".into(),
-                    model: None,
-                    reasoning_effort: None,
-                    sandbox_mode: None,
-                    origin_thread_id: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        let beta = engine
-            .spawn_studio_agent(
-                &alice,
-                SpawnAgentReq {
-                    name: Some("beta".into()),
-                    display_name: None,
-                    worker_address: "codex-pool@laptop".into(),
-                    model: None,
-                    reasoning_effort: None,
-                    sandbox_mode: None,
-                    origin_thread_id: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        // Mention @alpha in post #1 -> subscribes with default policy = 'mention'.
-        let th = engine
-            .create_studio_thread(
-                &alice,
-                CreateThreadReq {
-                    title: "Swarm chat".into(),
-                    prompt: "Hi @alpha start".into(),
-                    project_id: None,
-                    summary_agent: None,
-                    labels: Vec::new(),
-                    spawn_agent: None,
-                },
-            )
-            .await
-            .unwrap();
-        let alpha_part = th
-            .participants
-            .iter()
-            .find(|p| p.address == alpha.address)
-            .unwrap();
-        assert_eq!(alpha_part.trigger_policy.as_deref(), Some("mention"));
-
-        // Post #2 without mention does NOT wake alpha.
-        let th2 = engine
-            .submit_studio_post(
-                &alice,
-                &th.id,
-                SubmitPostReq {
-                    body: "Just a note for humans".into(),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let alpha_run_id = th2
-            .items
-            .iter()
-            .find_map(|item| match item {
-                ThreadTimelineItemDto::Run(r) if r.agent == alpha.address => Some(r.run_id.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            th2.items
-                .iter()
-                .filter(|item| matches!(item, ThreadTimelineItemDto::Run(_)))
-                .count(),
-            1
-        );
-
-        // Subscribe beta with 'free' policy, then post #3 -> wakes beta with unseen posts context.
-        engine
-            .update_studio_participant(
-                &alice,
-                &th.id,
-                UpdateParticipantReq {
-                    address: beta.address.clone(),
-                    subscribed: Some(true),
-                    trigger_policy: Some("free".into()),
-                },
-            )
-            .await
-            .unwrap();
-        let th3 = engine
-            .submit_studio_post(
-                &alice,
-                &th.id,
-                SubmitPostReq {
-                    body: "Anyone got thoughts on post 2?".into(),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let beta_run_id = th3
-            .items
-            .iter()
-            .find_map(|item| match item {
-                ThreadTimelineItemDto::Run(r) if r.agent == beta.address => Some(r.run_id.clone()),
-                _ => None,
-            })
-            .expect("free-policy beta woke up");
-
-        // Verify beta's queued turn payload included unseen context and `[NO_REPLY]` instruction.
-        let beta_snapshot_raw: String = sqlx::query_scalar(
-            "SELECT input_snapshot FROM fed_turns WHERE conversation_address = $1 ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(&beta.address)
-        .fetch_one(engine.db.pool())
-        .await
-        .unwrap();
-        assert!(beta_snapshot_raw.contains("Just a note for humans"));
-        assert!(beta_snapshot_raw.contains("[NO_REPLY]"));
-
-        // Beta replies `[NO_REPLY]` -> silent completion, no new post created.
-        engine
-            .finalize_studio_run(
-                &th.id,
-                th.project_id.as_deref(),
-                &beta_run_id,
-                &beta.address,
-                3,
-                Utc::now(),
-                "completed",
-                "[NO_REPLY]",
-                &[],
-            )
-            .await
-            .unwrap();
-        let th_after_silent = engine.get_studio_thread(&alice, &th.id).await.unwrap();
-        let post_count = th_after_silent
-            .items
-            .iter()
-            .filter(|i| matches!(i, ThreadTimelineItemDto::Post(_)))
-            .count();
-        assert_eq!(post_count, 3);
-
-        // Alpha finishes mentioning @beta -> chain wakes beta even though alpha ran earlier!
-        engine
-            .finalize_studio_run(
-                &th.id,
-                th.project_id.as_deref(),
-                &alpha_run_id,
-                &alpha.address,
-                1,
-                Utc::now(),
-                "completed",
-                "@beta please verify",
-                &[],
-            )
-            .await
-            .unwrap();
-        let th_after_chain = engine.get_studio_thread(&alice, &th.id).await.unwrap();
-        let beta_runs: Vec<_> = th_after_chain
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                ThreadTimelineItemDto::Run(r) if r.agent == beta.address => Some(r),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(beta_runs.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn resource_owner_gate_share_expiry_and_approval_history() {
-        let site_la = test_engine("site-la").await;
-        let jensen = site_la
-            .ensure_human_user("oidc", "jensen", "jensen", "Jensen")
-            .await
-            .unwrap();
-        let john = site_la
-            .ensure_human_user("oidc", "john", "john", "John")
-            .await
-            .unwrap();
-
-        // Sync remote resource `claude-code-planner@site-nyc` assigned to `jensen@site-la`.
-        let planner_addr: Address = "claude-code-planner@site-nyc".parse().unwrap();
-        site_la
-            .upsert_directory_resource(&crate::federation::directory::UpsertDirectoryResource {
-                address: planner_addr.clone(),
-                site_id: "site-nyc".into(),
-                kind: CorrespondentKind::Service,
-                description: "Claude Code Planner".into(),
-                capabilities: json!({
-                    "harness": "claude",
-                    "acl": {
-                        "accessMode": "mesh",
-                        "allow": ["jensen@site-la"],
-                        "hold": [],
-                        "approvers": [],
-                        "sharable": true,
-                        "unmatchedAction": "reject"
-                    }
-                }),
-                site_endpoint: "http://127.0.0.1:19999".into(),
-                site_public_key: "pk-nyc".into(),
-                refreshed_at: None,
-            })
-            .await
-            .unwrap();
-
-        // Shared project so both Jensen and John can inspect the thread.
-        let proj = site_la
-            .create_studio_project(
-                &jensen,
-                CreateProjectReq {
-                    name: "Cross-Site Work".into(),
-                    description: "Shared".into(),
-                    initial_members: vec![UpsertMemberReq {
-                        address: john.address.as_canonical(),
-                        permission: "talk".into(),
-                    }],
-                },
-            )
-            .await
-            .unwrap();
-
-        // Before John ever requests the resource, he is NOT in Jensen's Resource Control list!
-        assert!(site_la.list_resource_shares(&jensen).await.unwrap().is_empty());
-
-        // John spawns a local agent backed by `claude-code-planner@site-nyc` and mentions it ->
-        // held and routed to local owner Jensen.
-        let john_planner = site_la
-            .spawn_studio_agent(
-                &john,
-                SpawnAgentReq {
-                    name: Some("john-planner".into()),
-                    display_name: None,
-                    worker_address: "claude-code-planner@site-nyc".into(),
-                    model: None,
-                    reasoning_effort: None,
-                    sandbox_mode: None,
-                    origin_thread_id: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let th = site_la
-            .create_studio_thread(
-                &john,
-                CreateThreadReq {
-                    title: "Needs Planner".into(),
-                    prompt: format!("Hi @{} please plan this", john_planner.name),
-                    project_id: Some(proj.id.clone()),
-                    summary_agent: None,
-                    labels: Vec::new(),
-                    spawn_agent: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        let holds = site_la
-            .list_studio_holds(&jensen, Some("pending"))
-            .await
-            .unwrap();
-        assert_eq!(holds.len(), 1);
-        assert!(holds[0].approvers.contains(&jensen.address.as_canonical()));
-
-        // John now appears on Jensen's Resource Control list with default `always_ask`.
-        let shares = site_la.list_resource_shares(&jensen).await.unwrap();
-        assert_eq!(shares.len(), 1);
-        assert_eq!(shares[0].grantor_address, jensen.address);
-        assert_eq!(shares[0].grantee_address, john.address);
-        assert_eq!(shares[0].policy, "always_ask");
-        assert_eq!(shares[0].request_count, 1);
-        assert!(!shares[0].active);
-
-        // John CANNOT self-approve!
-        assert!(matches!(
-            site_la
-                .decide_studio_hold(
-                    &john,
-                    &holds[0].id,
-                    DecideHoldReq {
-                        action: "release".into(),
-                        revision: None,
-                        content_hash: None,
-                        recipients_hash: None,
-                        attachments_hash: None,
-                        grant_policy: None,
-                    },
-                )
-                .await,
-            Err(FedError::Forbidden(_))
-        ));
-
-        // Note: approving remote hold enqueues into `fed_outbox` even if endpoint is unreachable,
-        // or marks delivery. Decide hold with `grant_policy: Some("1d")` records approval history + share.
-        let decided = site_la
-            .decide_studio_hold(
-                &jensen,
-                &holds[0].id,
-                DecideHoldReq {
-                    action: "release".into(),
-                    revision: None,
-                    content_hash: None,
-                    recipients_hash: None,
-                    attachments_hash: None,
-                    grant_policy: Some("1d".into()),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(decided.status, "released");
-
-        let history = site_la.list_approval_history(&jensen).await.unwrap();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].decision, "approved");
-        assert_eq!(history[0].policy_applied.as_deref(), Some("1d"));
-        assert_eq!(history[0].requester_address, john.address.as_canonical());
-
-        // With active 1d share, John's next request dispatches immediately WITHOUT a hold!
-        let _ = site_la
-            .submit_studio_post(
-                &john,
-                &th.id,
-                SubmitPostReq {
-                    body: format!("Follow-up for @{}", john_planner.name),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert!(
-            site_la
-                .list_studio_holds(&jensen, Some("pending"))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        // Reverting policy to `always_ask` causes the next request to hold again.
-        site_la
-            .set_resource_share_policy(&jensen, &planner_addr, &john.address, "always_ask")
-            .await
-            .unwrap();
-        let _ = site_la
-            .submit_studio_post(
-                &john,
-                &th.id,
-                SubmitPostReq {
-                    body: format!("Third ping for @{}", john_planner.name),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            site_la
-                .list_studio_holds(&jensen, Some("pending"))
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn user_archive_threads_and_run_delivery_stage_lifecycle() {
-        let engine = test_engine("site-a").await;
-        let alice = engine
-            .ensure_human_user("oidc", "alice", "alice", "Alice")
-            .await
-            .unwrap();
-
-        let worker_addr: Address = "codex-w@site-a".parse().unwrap();
-        engine
-            .register_correspondent(
-                &worker_addr,
-                CorrespondentKind::Service,
-                "Worker",
-                json!({ "harness": "codex", "default_model": "gpt-5.4" }),
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-
         let spawned = engine
-            .spawn_studio_agent(
-                &alice,
+            .spawn_studio_agent_with_idempotency(&owner, spawn_req.clone(), None, Some("k-1"))
+            .await
+            .unwrap();
+        let spawned_addr = Address::from_str(&spawned.address).unwrap();
+        assert_eq!(spawned_addr.short_name(), "coder");
+        assert!(spawned_addr.is_account());
+        assert_eq!(spawned.harness.as_deref(), Some("codex"));
+        assert_eq!(spawned.sandbox_mode.as_deref(), Some("read-only"));
+
+        // Replay with identical Idempotency-Key returns same agent; different payload returns 409.
+        let replayed = engine
+            .spawn_studio_agent_with_idempotency(&owner, spawn_req.clone(), None, Some("k-1"))
+            .await
+            .unwrap();
+        assert_eq!(replayed.address, spawned.address);
+
+        let mismatch_err = engine
+            .spawn_studio_agent_with_idempotency(
+                &owner,
                 SpawnAgentReq {
-                    name: Some("dev".into()),
-                    display_name: None,
-                    worker_address: worker_addr.as_canonical(),
-                    model: None,
-                    reasoning_effort: None,
-                    sandbox_mode: None,
-                    origin_thread_id: None,
+                    name: Some("other".into()),
+                    ..spawn_req
                 },
                 None,
+                Some("k-1"),
             )
             .await
-            .unwrap();
-        let dev_short = Address::from_str(&spawned.address)
-            .unwrap()
-            .short_name()
-            .to_owned();
+            .unwrap_err();
+        assert_eq!(mismatch_err.status_code(), 409);
 
-        let th = engine
-            .create_studio_thread(
-                &alice,
-                CreateThreadReq {
-                    title: "Delivery tracking".into(),
-                    prompt: format!("@{dev_short} check staging"),
-                    project_id: None,
-                    summary_agent: None,
-                    labels: Vec::new(),
-                    spawn_agent: None,
-                },
-            )
-            .await
-            .unwrap();
-        let th_id = th.id.clone();
-
-        // Initially queued run exposes delivery_stage = Some("queued").
-        let run_stage_0 = th
-            .items
-            .iter()
-            .find_map(|i| match i {
-                ThreadTimelineItemDto::Run(r) => r.delivery_stage.clone(),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(run_stage_0, "queued");
-
-        // Archive and unarchive per viewer.
-        let archived = engine
-            .set_user_archived_thread(&alice, &th_id, true)
-            .await
-            .unwrap();
-        assert_eq!(archived, vec![th_id.clone()]);
-        let boot = engine.studio_bootstrap(&alice, None).await.unwrap();
-        assert_eq!(boot.user_archived_ids, vec![th_id.clone()]);
-
-        let unarchived = engine
-            .set_user_archived_thread(&alice, &th_id, false)
-            .await
-            .unwrap();
-        assert!(unarchived.is_empty());
-
-        // Worker claim -> delivery_stage becomes "claimed".
-        let claimed = engine
-            .claim_turn(crate::federation::worker_api::ClaimTurnRequest {
-                worker_id: "w-dev-1".into(),
-                harness: "codex".into(),
-                supports_steer: false,
-                lease_seconds: 30,
-                conversation_address: None,
-                wait_ms: None,
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        let loaded_claimed = engine.get_studio_thread(&alice, &th_id).await.unwrap();
-        let stage_claimed = loaded_claimed
-            .items
-            .iter()
-            .find_map(|i| match i {
-                ThreadTimelineItemDto::Run(r) => r.delivery_stage.clone(),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(stage_claimed, "claimed");
-
-        // Worker dispatch -> delivery_stage becomes "dispatched".
-        engine.mark_dispatched(claimed.attempt_id).await.unwrap();
-        let loaded_dispatched = engine.get_studio_thread(&alice, &th_id).await.unwrap();
-        let stage_dispatched = loaded_dispatched
-            .items
-            .iter()
-            .find_map(|i| match i {
-                ThreadTimelineItemDto::Run(r) => r.delivery_stage.clone(),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(stage_dispatched, "dispatched");
-    }
-
-    #[tokio::test]
-    async fn update_studio_agent_renames_preserves_uuid_and_updates_config() {
-        let engine = test_engine("site-la").await;
-        let alice = engine
-            .ensure_human_user("oidc", "alice", "alice", "Alice")
-            .await
-            .unwrap();
-        let worker_addr: Address = "codex-pool@site-la".parse().unwrap();
-        engine
-            .register_correspondent(
-                &worker_addr,
-                CorrespondentKind::Service,
-                "Worker",
-                json!({ "harness": "codex", "default_model": "gpt-5" }),
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-
-        let spawned = engine
-            .spawn_studio_agent(
-                &alice,
-                SpawnAgentReq {
-                    worker_address: "codex-pool@site-la".into(),
-                    name: None,
-                    display_name: None,
-                    model: None,
-                    reasoning_effort: None,
-                    sandbox_mode: None,
-                    origin_thread_id: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        let old_disc = Address::from_str(&spawned.address)
-            .unwrap()
-            .discriminator_id()
-            .unwrap()
-            .to_owned();
-
-        let updated = engine
+        // Editing immutable harness returns 400 Bad Request.
+        let bad_edit = engine
             .update_studio_agent(
-                &alice,
+                &owner,
                 &spawned.address,
                 UpdateAgentReq {
-                    name: Some("planner".into()),
-                    display_name: None,
-                    worker_address: Some("codex-pool@site-la".into()),
-                    model: Some("o3".into()),
-                    reasoning_effort: Some("high".into()),
-                    sandbox_mode: None,
+                    harness: Some("claude".into()),
+                    ..Default::default()
                 },
                 None,
             )
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(bad_edit.status_code(), 400);
 
-        assert_eq!(updated.name, "planner");
-        assert_eq!(updated.model.as_deref(), Some("o3"));
-        assert_eq!(updated.reasoning_effort.as_deref(), Some("high"));
-        assert_eq!(
-            Address::from_str(&updated.address)
-                .unwrap()
-                .discriminator_id()
-                .unwrap(),
-            old_disc
-        );
-
-        let dup_err = engine
+        // Rename + sandbox_mode change preserves discriminator id & bumps permission_policy_version.
+        let updated = engine
             .update_studio_agent(
-                &alice,
-                &updated.address,
+                &owner,
+                &spawned.address,
                 UpdateAgentReq {
-                    name: Some("alice".into()),
+                    name: Some("coder-v2".into()),
+                    sandbox_mode: Some("workspace-write".into()),
                     ..Default::default()
                 },
                 None,
             )
-            .await;
-        assert!(dup_err.is_err(), "Renaming to existing site human must fail");
-    }
-
-    #[tokio::test]
-    async fn parse_thread_wake_link_and_agent_thread_context() {
+            .await
+            .unwrap();
+        let updated_addr = Address::from_str(&updated.address).unwrap();
+        assert_eq!(updated_addr.short_name(), "coder-v2");
         assert_eq!(
-            parse_thread_wake_link("misaka-thread://laptop/th-42#post-6"),
-            (Some("th-42".into()), Some(6))
+            updated_addr.discriminator_id(),
+            spawned_addr.discriminator_id()
         );
-        assert_eq!(
-            parse_thread_wake_link("http://127.0.0.1:8787/threads/th-42#post-12"),
-            (Some("th-42".into()), Some(12))
-        );
-        assert_eq!(
-            parse_thread_wake_link("https://hub.example/fed/v1/threads/th%2D9#post-2"),
-            (Some("th-9".into()), Some(2))
-        );
-        assert_eq!(
-            parse_thread_wake_link("th-77"),
-            (Some("th-77".into()), None)
-        );
+        assert_eq!(updated.sandbox_mode.as_deref(), Some("workspace-write"));
 
-        let engine = test_engine("laptop").await;
-        let alice = engine
-            .ensure_human_user("oidc", "alice", "alice", "Alice")
+        // Explicit DELETE tears down studio_agents & conversation correspondent.
+        let del = engine
+            .delete_studio_agent(&owner, &updated.address)
             .await
             .unwrap();
-        let bob = engine
-            .ensure_human_user("oidc", "bob", "bob", "Bob")
+        assert_eq!(del["deleted"], true);
+        let lookup = engine
+            .get_studio_thread(&owner, "nonexistent")
             .await
-            .unwrap();
-        let proj = engine
-            .create_studio_project(
-                &alice,
-                CreateProjectReq {
-                    name: "Core".into(),
-                    description: "".into(),
-                    initial_members: Vec::new(),
-                },
-            )
-            .await
-            .unwrap();
-
-        let worker_addr: Address = "codex-w@laptop".parse().unwrap();
-        engine
-            .register_correspondent(
-                &worker_addr,
-                CorrespondentKind::Service,
-                "Worker",
-                json!({ "harness": "codex", "default_model": "gpt-5" }),
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-        let agent = engine
-            .spawn_studio_agent(
-                &alice,
-                SpawnAgentReq {
-                    name: Some("reviewer".into()),
-                    display_name: None,
-                    worker_address: worker_addr.as_canonical(),
-                    model: None,
-                    reasoning_effort: None,
-                    sandbox_mode: None,
-                    origin_thread_id: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        let th = engine
-            .create_studio_thread(
-                &alice,
-                CreateThreadReq {
-                    title: "Carry bug".into(),
-                    prompt: "Initial context before agent was invited".into(),
-                    project_id: Some(proj.id.clone()),
-                    summary_agent: None,
-                    labels: Vec::new(),
-                    spawn_agent: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        let th2 = engine
-            .submit_studio_post(
-                &alice,
-                &th.id,
-                SubmitPostReq {
-                    body: format!("@{} please review #1", agent.name),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert!(th2.items.iter().any(|i| matches!(i, ThreadTimelineItemDto::Post(p) if p.seq == 2)));
-
-        let row: String = sqlx::query_scalar(
-            "SELECT input_snapshot FROM fed_turns WHERE conversation_address = $1 ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(&agent.address)
-        .fetch_one(engine.db.pool())
-        .await
-        .unwrap();
-        let snap: Value = serde_json::from_str(&row).unwrap();
-        let expected_link = format!("misaka-thread://laptop/{}#post-2", th.id);
-        assert_eq!(
-            snap["payload"]["metadata"]["wake_link"].as_str(),
-            Some(expected_link.as_str())
-        );
-
-        let agent_actor = engine
-            .resolve_local_actor(&Address::from_str(&agent.address).unwrap())
-            .await
-            .unwrap();
-        let ctx = engine
-            .get_agent_thread_context(&agent_actor, &row, Some(&expected_link), None, 50)
-            .await
-            .unwrap();
-        assert_eq!(ctx["thread_id"], th.id);
-        assert_eq!(ctx["wake_post_seq"], 2);
-        assert_eq!(ctx["total_posts"], 2);
-        assert_eq!(ctx["posts"].as_array().unwrap().len(), 2);
-
-        // Non-member human (bob) must still be forbidden from project thread context
-        let bob_err = engine
-            .get_agent_thread_context(&bob, "{}", Some(&expected_link), None, 50)
-            .await;
-        assert!(bob_err.is_err());
+            .unwrap_err();
+        assert_eq!(lookup.status_code(), 404);
     }
 }
