@@ -1,125 +1,31 @@
-//! SPIFFE peer pairing, TOFU/pinning, per-agent ACL policies, and same-site resource sharing.
+//! SPIFFE peer pairing, 1:1 site key pinning, per-agent ACL policies, and same-site resource sharing
+//! (`docs/server-spec.md` §3.1, §3.3).
 
-use crate::config::{AutoPublishSpec, DeploymentMode};
+use crate::config::DeploymentMode;
 use crate::federation::FederationEngine;
-use crate::federation::db::{parse_json, to_json};
+use crate::federation::crypto::{
+    decode_ml_dsa_44_public_key, extract_raw_json_member, verify_signed_peer_pair,
+    verify_signed_peer_pair_ack, verify_signed_peer_pair_ack_verbatim,
+    verify_signed_peer_pair_verbatim,
+};
+use crate::federation::db::{dt_to_ms, parse_json, to_json};
 use crate::federation::types::{
-    Actor, Address, FedError, FedResult, SiteDirectoryEntry, SiteFeatures,
+    Actor, Address, FedError, FedResult, SiteDirectoryEntry, SiteFeatures, derive_site_uuid,
+    same_account_id,
+};
+pub use crate::federation::types::{
+    AgentAccessDecision, AgentPolicyRule, PeerPairAckPayload, PeerPairRequestPayload,
+    SignedPeerPair, SignedPeerPairAck,
 };
 use crate::spiffe::SpiffeId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sqlx::Row;
+use serde_json::{Value, json};
+use sqlx::{Row, SqliteConnection};
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
 use uuid::Uuid;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentPolicyRule {
-    pub agent_address: String,
-    pub access_mode: String,
-    #[serde(default)]
-    pub allow: Vec<String>,
-    #[serde(default)]
-    pub hold: Vec<String>,
-    #[serde(default)]
-    pub approvers: Vec<String>,
-    #[serde(default = "default_true")]
-    pub sharable: bool,
-    #[serde(default = "default_unmatched")]
-    pub unmatched_action: String,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_unmatched() -> String {
-    "allow".to_owned()
-}
-
-impl AgentPolicyRule {
-    /// Build an `AgentPolicyRule` from a resolved `AutoPublishSpec`.
-    pub fn from_auto_publish_spec(
-        spec: &AutoPublishSpec,
-        site_id: &str,
-        mode: DeploymentMode,
-    ) -> FedResult<Self> {
-        let agent_address = if !spec.address.trim().is_empty() {
-            let trimmed = spec.address.trim();
-            if trimmed.contains('@') {
-                trimmed.to_owned()
-            } else {
-                format!("{trimmed}@{site_id}")
-            }
-        } else if let Some(name) = spec.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            format!("{name}@{site_id}")
-        } else {
-            return Err(FedError::BadRequest(
-                "Agent policy requires either 'address' or 'name'".into(),
-            ));
-        };
-
-        let access_mode = if mode == DeploymentMode::Local
-            && spec.allow.is_empty()
-            && spec.hold.is_empty()
-            && spec.unmatched.is_none()
-        {
-            "local".to_owned()
-        } else {
-            "mesh".to_owned()
-        };
-
-        let unmatched_action = match spec.unmatched.as_deref() {
-            Some(raw) => {
-                let norm = raw.trim().to_ascii_lowercase();
-                if !matches!(norm.as_str(), "allow" | "hold" | "reject") {
-                    return Err(FedError::BadRequest(format!(
-                        "Unsupported unmatched action '{raw}' for {agent_address}"
-                    )));
-                }
-                norm
-            }
-            None if !spec.allow.is_empty() => "hold".to_owned(),
-            None => "allow".to_owned(),
-        };
-
-        Ok(Self {
-            agent_address,
-            access_mode,
-            allow: spec.allow.clone(),
-            hold: spec.hold.clone(),
-            approvers: spec.approvers.clone(),
-            sharable: spec.sharable.unwrap_or(true),
-            unmatched_action,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case")]
-pub enum AgentAccessDecision {
-    Allow { sponsor: Option<Address> },
-    Hold { reason: String, approvers: Vec<String> },
-    Reject { reason: String },
-}
-
-impl AgentAccessDecision {
-    pub fn denied_reason(&self) -> Option<String> {
-        match self {
-            Self::Reject { reason } => Some(reason.clone()),
-            _ => None,
-        }
-    }
-
-    pub fn hold_reason(&self) -> Option<String> {
-        match self {
-            Self::Hold { reason, .. } => Some(reason.clone()),
-            _ => None,
-        }
-    }
-}
 
 fn default_share_policy() -> String {
     "always_ask".to_owned()
@@ -156,7 +62,7 @@ pub fn is_share_policy_currently_active(
         "permanent" => true,
         "1d" | "1w" | "1m" | "3m" | "1y" => expires_at
             .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-            .map(|dt| dt.with_timezone(&Utc) > now)
+            .map(|dt| now < dt.with_timezone(&Utc))
             .unwrap_or(false),
         _ => false,
     }
@@ -200,30 +106,6 @@ pub struct ResourceShareRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerPairRequestPayload {
-    pub site_id: String,
-    pub site_uuid: Uuid,
-    pub endpoint: String,
-    pub public_key_b64: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub features: SiteFeatures,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spiffe_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trust_domain: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerPairAckPayload {
-    pub peer_site_id: String,
-    pub approved: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub responder_entry: Option<SiteDirectoryEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerRequestRecord {
     pub id: String,
@@ -233,12 +115,16 @@ pub struct PeerRequestRecord {
     pub peer_site_uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "peer_spiffe_id")]
     pub peer_spiffe_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "peer_trust_domain")]
+    pub peer_trust_domain: Option<String>,
     #[serde(alias = "peer_public_key_b64")]
     pub peer_public_key_b64: String,
     #[serde(alias = "peer_endpoint")]
     pub peer_endpoint: String,
     #[serde(default, alias = "peer_description")]
     pub peer_description: String,
+    #[serde(default, alias = "pair_nonce")]
+    pub pair_nonce: String,
     pub direction: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "decided_by")]
@@ -249,20 +135,19 @@ pub struct PeerRequestRecord {
     pub created_at: String,
 }
 
-fn address_matches_any(addr: &Address, patterns: &[String]) -> bool {
-    patterns.iter().any(|pat| addr.matches_pattern(pat))
+/// Pinned peer site record from `fed_site_pins` joined with endpoint/block state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPeer {
+    pub site_id: String,
+    pub site_uuid: Option<Uuid>,
+    pub trust_domain: Option<String>,
+    pub public_key_b64: String,
+    pub endpoint: String,
+    pub blocked: bool,
 }
 
-fn admin_matches_pattern(addr: &Address, pattern: &str) -> bool {
-    let pat = pattern.trim();
-    if pat.is_empty() {
-        return false;
-    }
-    if pat == "*" || pat.contains('@') {
-        addr.matches_pattern(pat)
-    } else {
-        addr.short_name() == pat || addr.local == pat
-    }
+pub(crate) fn address_matches_any(addr: &Address, patterns: &[String]) -> bool {
+    patterns.iter().any(|pat| addr.matches_acl_pattern(pat))
 }
 
 fn pattern_matches_wildcard(value: &str, pattern: &str) -> bool {
@@ -277,20 +162,217 @@ fn pattern_matches_wildcard(value: &str, pattern: &str) -> bool {
     }
 }
 
+/// Validate a peer endpoint URL per §3.1:
+/// Must be an `https://` origin without userinfo, path, query, fragment, link-local IP
+/// (`169.254.0.0/16` / `fe80::/10`), or loopback IP (unless `allow_loopback == true`).
+pub fn validate_peer_endpoint_url(endpoint: &str, allow_loopback: bool) -> FedResult<String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err(FedError::BadRequest("Peer endpoint must not be empty".into()));
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| FedError::BadRequest(format!("Invalid peer endpoint URL '{trimmed}': {e}")))?;
+    if url.scheme() != "https" {
+        return Err(FedError::BadRequest(format!(
+            "Peer endpoint '{trimmed}' must use https:// scheme"
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(FedError::BadRequest(format!(
+            "Peer endpoint '{trimmed}' must not contain userinfo"
+        )));
+    }
+    if url.path() != "/" && !url.path().is_empty() {
+        return Err(FedError::BadRequest(format!(
+            "Peer endpoint '{trimmed}' must be an origin without a path"
+        )));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(FedError::BadRequest(format!(
+            "Peer endpoint '{trimmed}' must not contain query or fragment"
+        )));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| FedError::BadRequest(format!("Peer endpoint '{trimmed}' missing host")))?;
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+
+    let check_ip = |ip: IpAddr| -> FedResult<()> {
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+                    return Err(FedError::BadRequest(format!(
+                        "Peer endpoint host '{host}' uses forbidden IP range"
+                    )));
+                }
+                if v4.is_loopback() && !allow_loopback {
+                    return Err(FedError::BadRequest(format!(
+                        "Loopback peer endpoint '{trimmed}' is disabled (set allow_loopback_peers = true to enable)"
+                    )));
+                }
+            }
+            IpAddr::V6(v6) => {
+                if (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified() || v6.is_multicast() {
+                    return Err(FedError::BadRequest(format!(
+                        "Peer endpoint host '{host}' uses forbidden IPv6 range"
+                    )));
+                }
+                if v6.is_loopback() && !allow_loopback {
+                    return Err(FedError::BadRequest(format!(
+                        "Loopback peer endpoint '{trimmed}' is disabled (set allow_loopback_peers = true to enable)"
+                    )));
+                }
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    if mapped.is_link_local() || mapped.is_unspecified() || mapped.is_multicast() {
+                        return Err(FedError::BadRequest(format!(
+                            "Peer endpoint host '{host}' uses forbidden IPv4-mapped range"
+                        )));
+                    }
+                    if mapped.is_loopback() && !allow_loopback {
+                        return Err(FedError::BadRequest(format!(
+                            "Loopback peer endpoint '{trimmed}' is disabled"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        check_ip(ip)?;
+    } else {
+        let lower = host_unbracketed.to_ascii_lowercase();
+        if (lower == "localhost" || lower.ends_with(".localhost")) && !allow_loopback {
+            return Err(FedError::BadRequest(format!(
+                "Loopback peer endpoint '{trimmed}' is disabled (set allow_loopback_peers = true to enable)"
+            )));
+        }
+    }
+
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+/// Evaluate a single `AgentPolicyRule` against `(caller, invoked_by, sponsored_by)` per §3.3.
+pub fn evaluate_policy_rule(
+    policy: &AgentPolicyRule,
+    local_site: &str,
+    target_agent: &Address,
+    caller: &Address,
+    invoked_by: Option<&Address>,
+    sponsored_by: Option<&Address>,
+) -> AgentAccessDecision {
+    let effective_caller = invoked_by.unwrap_or(caller);
+    if policy.access_mode == "local"
+        && (caller.site != local_site || effective_caller.site != local_site)
+    {
+        return AgentAccessDecision::Reject {
+            reason: format!(
+                "Local-mode agent {} rejects non-local caller {}",
+                target_agent, effective_caller
+            ),
+        };
+    }
+
+    let is_indirect = !same_account_id(effective_caller, caller);
+    let caller_held = is_indirect
+        && address_matches_any(caller, &policy.hold)
+        && !address_matches_any(caller, &policy.allow);
+
+    if address_matches_any(effective_caller, &policy.allow) {
+        if caller_held {
+            return AgentAccessDecision::Hold {
+                reason: format!(
+                    "Indirect caller {} held for approval on {}",
+                    caller, target_agent
+                ),
+                approvers: policy.approvers.clone(),
+            };
+        }
+        return AgentAccessDecision::Allow { sponsor: None };
+    }
+
+    if let Some(sponsor) = sponsored_by {
+        if policy.sharable
+            && sponsor.site == caller.site
+            && sponsor.site == effective_caller.site
+            && address_matches_any(sponsor, &policy.allow)
+        {
+            if caller_held {
+                return AgentAccessDecision::Hold {
+                    reason: format!(
+                        "Indirect caller {} held for approval on {}",
+                        caller, target_agent
+                    ),
+                    approvers: policy.approvers.clone(),
+                };
+            }
+            return AgentAccessDecision::Allow {
+                sponsor: Some(sponsor.clone()),
+            };
+        }
+        return AgentAccessDecision::Reject {
+            reason: format!(
+                "Invalid or unauthorized sponsor {} for {} calling {}",
+                sponsor, effective_caller, target_agent
+            ),
+        };
+    }
+
+    // Un-sponsored cross-site indirect calls reject; same-site indirect calls evaluate hold / unmatched_action.
+    if is_indirect && (caller.site != local_site || effective_caller.site != local_site) {
+        return AgentAccessDecision::Reject {
+            reason: format!(
+                "Cross-site indirect caller {} lacks direct allow or valid sponsor for {}",
+                effective_caller, target_agent
+            ),
+        };
+    }
+
+    if address_matches_any(effective_caller, &policy.hold) || caller_held {
+        return AgentAccessDecision::Hold {
+            reason: format!(
+                "Inbound caller {} requires approval to access {}",
+                effective_caller, target_agent
+            ),
+            approvers: policy.approvers.clone(),
+        };
+    }
+
+    match policy.unmatched_action.as_str() {
+        "allow" => AgentAccessDecision::Allow { sponsor: None },
+        "hold" => AgentAccessDecision::Hold {
+            reason: format!(
+                "Unmatched caller {} held for approval on {}",
+                effective_caller, target_agent
+            ),
+            approvers: policy.approvers.clone(),
+        },
+        _ => AgentAccessDecision::Reject {
+            reason: format!(
+                "Caller {} is rejected by policy on {}",
+                effective_caller, target_agent
+            ),
+        },
+    }
+}
+
 fn peer_request_from_row(row: &sqlx::sqlite::SqliteRow) -> PeerRequestRecord {
     PeerRequestRecord {
         id: row.get(0),
         peer_site_id: row.get(1),
         peer_site_uuid: row.get(2),
         peer_spiffe_id: row.get(3),
-        peer_public_key_b64: row.get(4),
-        peer_endpoint: row.get(5),
-        peer_description: row.get(6),
-        direction: row.get(7),
-        status: row.get(8),
-        decided_by: row.get(9),
-        decided_at: row.get(10),
-        created_at: row.get(11),
+        peer_trust_domain: row.get(4),
+        peer_public_key_b64: row.get(5),
+        peer_endpoint: row.get(6),
+        peer_description: row.get(7),
+        pair_nonce: row.get(8),
+        direction: row.get(9),
+        status: row.get(10),
+        decided_by: row.get(11),
+        decided_at: row.get(12),
+        created_at: row.get(13),
     }
 }
 
@@ -300,25 +382,159 @@ impl FederationEngine {
         self.config.mode == DeploymentMode::Local
     }
 
+    /// Check whether `addr` matches a principal pattern (`Address` / ACL pattern or `oidc:<issuer>|<subject>`).
+    pub(crate) async fn matches_principal_entry_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        addr: &Address,
+        entry: &str,
+    ) -> FedResult<bool> {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if let Some(oidc_spec) = trimmed.strip_prefix("oidc:") {
+            let Some((expected_issuer, expected_subject)) = oidc_spec.split_once('|') else {
+                return Ok(false);
+            };
+            let rows = sqlx::query(
+                "SELECT address, issuer, subject FROM fed_users WHERE site_id = $1 AND archived = 0",
+            )
+            .bind(self.site_id())
+            .fetch_all(&mut *conn)
+            .await?;
+            for r in rows {
+                let row_addr_str: String = r.get(0);
+                if let Ok(parsed) = Address::from_str(&row_addr_str)
+                    && same_account_id(&parsed, addr)
+                {
+                    let iss: String = r.get(1);
+                    let sub: String = r.get(2);
+                    return Ok(iss == expected_issuer && sub == expected_subject);
+                }
+            }
+            return Ok(false);
+        }
+        Ok(addr.matches_acl_pattern(trimmed))
+    }
+
     /// Check whether `actor` is an authorized administrator for this site.
     ///
-    /// In Local mode (or when `site.admins` is empty), any authenticated local human is admin.
-    /// Otherwise requires `actor.is_human`, same site, and matching one of `site.admins`.
+    /// In Local mode (or when `site.admins` is empty in Local mode), any authenticated local human is admin.
+    /// In Federation mode, requires `actor.is_human`, `actor.address.site == local_site`, and matching
+    /// `site.admins` (supports canonical ACL patterns; use `is_site_admin_tx` for `oidc:` matching).
     pub fn is_site_admin(&self, actor: &Actor) -> bool {
         if !actor.is_human || actor.address.site != self.site_id() {
             return false;
         }
-        if self.is_local_mode() || self.config.admins.is_empty() {
+        if self.is_local_mode() {
             return true;
+        }
+        if self.config.admins.is_empty() {
+            return false;
         }
         self.config
             .admins
             .iter()
-            .any(|pat| admin_matches_pattern(&actor.address, pat))
+            .any(|pat| actor.address.matches_acl_pattern(pat.trim()))
+    }
+
+    /// Check whether `actor` is an active local site admin (supporting both ACL patterns and `oidc:<issuer>|<subject>`).
+    pub(crate) async fn is_site_admin_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        actor: &Actor,
+    ) -> FedResult<bool> {
+        if !actor.is_human || actor.address.site != self.site_id() {
+            return Ok(false);
+        }
+        if !self.is_account_active_tx(conn, &actor.address).await? {
+            return Ok(false);
+        }
+        if self.is_local_mode() {
+            return Ok(true);
+        }
+        for pat in &self.config.admins {
+            if self
+                .matches_principal_entry_tx(conn, &actor.address, pat)
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Check whether `addr` refers to a currently `Active` (non-archived, non-deleted) local account.
+    pub(crate) async fn is_account_active_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        addr: &Address,
+    ) -> FedResult<bool> {
+        if addr.site != self.site_id() || addr.name.eq_ignore_ascii_case("deleted") {
+            return Ok(false);
+        }
+        if let Some(id) = addr.discriminator_id() {
+            // Check studio_agents by immutable (site_id, agent_id)
+            let agent_archived: Option<i64> = sqlx::query_scalar(
+                "SELECT archived FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(arch) = agent_archived {
+                return Ok(arch == 0);
+            }
+
+            // Check fed_users by address / id
+            let user_rows = sqlx::query(
+                "SELECT address, archived FROM fed_users WHERE site_id = $1",
+            )
+            .bind(self.site_id())
+            .fetch_all(&mut *conn)
+            .await?;
+            for r in user_rows {
+                let row_addr_str: String = r.get(0);
+                if let Ok(parsed) = Address::from_str(&row_addr_str)
+                    && same_account_id(&parsed, addr)
+                {
+                    return Ok(r.get::<i64, _>(1) == 0);
+                }
+            }
+        }
+
+        // Check fed_correspondents by address (or matching (site, id))
+        let corr_rows = sqlx::query(
+            "SELECT address, archived FROM fed_correspondents WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *conn)
+        .await?;
+        for r in corr_rows {
+            let row_addr_str: String = r.get(0);
+            if let Ok(parsed) = Address::from_str(&row_addr_str)
+                && same_account_id(&parsed, addr)
+            {
+                return Ok(r.get::<i64, _>(1) == 0);
+            }
+        }
+        Ok(false)
     }
 
     /// Persist or update an agent ACL policy rule in `fed_agent_policies`.
     pub async fn upsert_agent_policy(&self, rule: &AgentPolicyRule) -> FedResult<()> {
+        let mut tx = self.db.begin_write().await?;
+        self.upsert_agent_policy_tx(&mut *tx, rule).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn upsert_agent_policy_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        rule: &AgentPolicyRule,
+    ) -> FedResult<()> {
         let allow_json = to_json(&rule.allow)?;
         let hold_json = to_json(&rule.hold)?;
         let approvers_json = to_json(&rule.approvers)?;
@@ -345,11 +561,9 @@ impl FederationEngine {
         .bind(&approvers_json)
         .bind(sharable_i64)
         .bind(&rule.unmatched_action)
-        .execute(self.db.pool())
+        .execute(&mut *conn)
         .await?;
 
-        // Mirror ACL metadata into local correspondent & directory cache capabilities
-        // so federated sites can discover authorized resource owners / approvers.
         let acl_value = json!({
             "accessMode": rule.access_mode,
             "allow": rule.allow,
@@ -371,7 +585,7 @@ impl FederationEngine {
             )
             .bind(self.site_id())
             .bind(&candidate)
-            .fetch_optional(self.db.pool())
+            .fetch_optional(&mut *conn)
             .await?
             {
                 let mut caps = parse_json(&existing_caps).unwrap_or_else(|_| json!({}));
@@ -391,7 +605,7 @@ impl FederationEngine {
                 .bind(&caps_str)
                 .bind(self.site_id())
                 .bind(&candidate)
-                .execute(self.db.pool())
+                .execute(&mut *conn)
                 .await?;
             }
             if let Some(existing_caps) = sqlx::query_scalar::<_, String>(
@@ -399,7 +613,7 @@ impl FederationEngine {
             )
             .bind(self.site_id())
             .bind(&candidate)
-            .fetch_optional(self.db.pool())
+            .fetch_optional(&mut *conn)
             .await?
             {
                 let mut caps = parse_json(&existing_caps).unwrap_or_else(|_| json!({}));
@@ -418,7 +632,7 @@ impl FederationEngine {
                 .bind(&caps_str)
                 .bind(self.site_id())
                 .bind(&candidate)
-                .execute(self.db.pool())
+                .execute(&mut *conn)
                 .await?;
             }
         }
@@ -440,90 +654,42 @@ impl FederationEngine {
 
         let mut rules = Vec::with_capacity(rows.len());
         for row in rows {
-            let allow: Vec<String> = serde_json::from_value(parse_json(row.get::<&str, _>(2))?)
-                .map_err(|e| FedError::Internal(e.into()))?;
-            let hold: Vec<String> = serde_json::from_value(parse_json(row.get::<&str, _>(3))?)
-                .map_err(|e| FedError::Internal(e.into()))?;
-            let approvers: Vec<String> =
-                serde_json::from_value(parse_json(row.get::<&str, _>(4))?)
-                    .map_err(|e| FedError::Internal(e.into()))?;
-            rules.push(AgentPolicyRule {
-                agent_address: row.get(0),
-                access_mode: row.get(1),
-                allow,
-                hold,
-                approvers,
-                sharable: row.get::<i64, _>(5) != 0,
-                unmatched_action: row.get(6),
-            });
+            rules.push(row_to_agent_policy(&row)?);
         }
         Ok(rules)
     }
 
+    /// Load an `AgentPolicyRule` matching `target_agent` (matching `(site, id)` across renames,
+    /// or bare `<worker>@<site>` for worker resources).
     pub(crate) async fn load_agent_policy_tx(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut SqliteConnection,
         target_agent: &Address,
     ) -> FedResult<Option<AgentPolicyRule>> {
-        let candidates = if target_agent.discriminator_id().is_some() {
-            vec![
-                target_agent.as_canonical(),
-                format!("{}@{}", target_agent.short_name(), target_agent.site),
-            ]
-        } else {
-            vec![target_agent.as_canonical()]
-        };
-        for addr in candidates {
-            let row = sqlx::query(
-                "SELECT agent_address, access_mode, allow_json, hold_json,
-                        approvers_json, sharable, unmatched_action
-                 FROM fed_agent_policies
-                 WHERE site_id = $1 AND agent_address = $2",
-            )
-            .bind(self.site_id())
-            .bind(&addr)
-            .fetch_optional(&mut *conn)
-            .await?;
-            if let Some(row) = row {
-                let allow: Vec<String> =
-                    serde_json::from_value(parse_json(row.get::<&str, _>(2))?)
-                        .map_err(|e| FedError::Internal(e.into()))?;
-                let hold: Vec<String> =
-                    serde_json::from_value(parse_json(row.get::<&str, _>(3))?)
-                        .map_err(|e| FedError::Internal(e.into()))?;
-                let approvers: Vec<String> =
-                    serde_json::from_value(parse_json(row.get::<&str, _>(4))?)
-                        .map_err(|e| FedError::Internal(e.into()))?;
-                return Ok(Some(AgentPolicyRule {
-                    agent_address: row.get(0),
-                    access_mode: row.get(1),
-                    allow,
-                    hold,
-                    approvers,
-                    sharable: row.get::<i64, _>(5) != 0,
-                    unmatched_action: row.get(6),
-                }));
+        let rows = sqlx::query(
+            "SELECT agent_address, access_mode, allow_json, hold_json,
+                    approvers_json, sharable, unmatched_action
+             FROM fed_agent_policies
+             WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *conn)
+        .await?;
+
+        for row in &rows {
+            let addr_str: String = row.get(0);
+            if let Ok(parsed) = Address::from_str(&addr_str)
+                && same_account_id(&parsed, target_agent)
+            {
+                return Ok(Some(row_to_agent_policy(row)?));
             }
         }
         Ok(None)
     }
 
-    /// Resolve a same-site 1-hop resource share sponsor for an outbound call from `caller` to `resource`.
-    ///
-    /// Strictly refuses to resolve sponsors for cross-site callers.
-    pub async fn resolve_outbound_sponsor(
-        &self,
-        caller: &Address,
-        resource: &Address,
-    ) -> FedResult<Option<Address>> {
-        let mut conn = self.db.pool().acquire().await?;
-        self.resolve_outbound_sponsor_tx(&mut conn, caller, resource)
-            .await
-    }
-
     pub(crate) async fn load_effective_resource_acl_tx(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut SqliteConnection,
         resource: &Address,
     ) -> FedResult<Option<AgentPolicyRule>> {
         if let Some(local_policy) = self.load_agent_policy_tx(conn, resource).await? {
@@ -543,43 +709,41 @@ impl FederationEngine {
                     .bind(&addr)
                     .fetch_optional(&mut *conn)
                     .await?
+                    && let Ok(caps) = parse_json(&caps_str)
+                    && let Some(acl) = caps.get("acl")
                 {
-                    if let Ok(caps) = parse_json(&caps_str) {
-                        if let Some(acl) = caps.get("acl") {
-                            let access_mode = acl
-                                .get("accessMode")
-                                .and_then(Value::as_str)
-                                .unwrap_or("mesh")
-                                .to_owned();
-                            let parse_list = |key: &str| -> Vec<String> {
-                                acl.get(key)
-                                    .and_then(Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(Value::as_str)
-                                            .map(ToOwned::to_owned)
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            return Ok(Some(AgentPolicyRule {
-                                agent_address: resource.as_canonical(),
-                                access_mode,
-                                allow: parse_list("allow"),
-                                hold: parse_list("hold"),
-                                approvers: parse_list("approvers"),
-                                sharable: acl
-                                    .get("sharable")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(true),
-                                unmatched_action: acl
-                                    .get("unmatchedAction")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("hold")
-                                    .to_owned(),
-                            }));
-                        }
-                    }
+                    let access_mode = acl
+                        .get("accessMode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("mesh")
+                        .to_owned();
+                    let parse_list = |key: &str| -> Vec<String> {
+                        acl.get(key)
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    return Ok(Some(AgentPolicyRule {
+                        agent_address: resource.as_canonical(),
+                        access_mode,
+                        allow: parse_list("allow"),
+                        hold: parse_list("hold"),
+                        approvers: parse_list("approvers"),
+                        sharable: acl
+                            .get("sharable")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        unmatched_action: acl
+                            .get("unmatchedAction")
+                            .and_then(Value::as_str)
+                            .unwrap_or("hold")
+                            .to_owned(),
+                    }));
                 }
             }
         }
@@ -587,22 +751,23 @@ impl FederationEngine {
     }
 
     /// Resolve human owners / approvers on `self.site_id()` responsible for approving requests to
-    /// `resource` (e.g., `jensen@site-la` when `claude-code-planner@site-nyc` is assigned to Jensen).
+    /// `resource`.
     pub async fn resolve_local_resource_owners(
         &self,
         resource: &Address,
     ) -> FedResult<Vec<Address>> {
         let mut conn = self.db.pool().acquire().await?;
-        self.resolve_local_resource_owners_tx(&mut conn, resource).await
+        self.resolve_local_resource_owners_tx(&mut conn, resource)
+            .await
     }
 
     pub(crate) async fn resolve_local_resource_owners_tx(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut SqliteConnection,
         resource: &Address,
     ) -> FedResult<Vec<Address>> {
         let local_humans: Vec<Address> = sqlx::query_scalar::<_, String>(
-            "SELECT address FROM fed_users WHERE site_id = $1 ORDER BY created_at ASC",
+            "SELECT address FROM fed_users WHERE site_id = $1 AND archived = 0 ORDER BY created_at ASC",
         )
         .bind(self.site_id())
         .fetch_all(&mut *conn)
@@ -613,7 +778,7 @@ impl FederationEngine {
 
         let mut owners: Vec<Address> = Vec::new();
         let mut push_unique = |addr: Address| {
-            if !owners.contains(&addr) {
+            if !owners.iter().any(|o| same_account_id(o, &addr)) {
                 owners.push(addr);
             }
         };
@@ -626,22 +791,38 @@ impl FederationEngine {
                 }
                 let mut matched_existing = false;
                 for human in &local_humans {
-                    if human.matches_pattern(pat) {
+                    if self.matches_principal_entry_tx(conn, human, pat).await? {
                         push_unique(human.clone());
                         matched_existing = true;
                     }
                 }
-                if !matched_existing {
-                    if let Ok(parsed) = Address::from_str(pat) {
-                        if parsed.site == self.site_id() && parsed.short_name() != "*" {
-                            push_unique(parsed);
+                if !matched_existing
+                    && let Ok(parsed) = Address::from_str(pat)
+                    && parsed.site == self.site_id()
+                    && parsed.is_account()
+                {
+                    push_unique(parsed);
+                }
+            }
+        }
+
+        // Also include worker_local_owners configured in site config if resource is a local worker resource.
+        if resource.site == self.site_id() {
+            let key_canon = resource.as_canonical();
+            let key_short = resource.short_name();
+            for (wk, configured_owners) in &self.config.worker_local_owners {
+                if wk == &key_canon || wk.eq_ignore_ascii_case(key_short) {
+                    for pat in configured_owners {
+                        for human in &local_humans {
+                            if self.matches_principal_entry_tx(conn, human, pat).await? {
+                                push_unique(human.clone());
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Also check explicit "owner"/"owners" fields inside correspondent/directory capabilities.
         for table in ["fed_directory_resources", "fed_correspondents"] {
             let sql = format!("SELECT capabilities FROM {table} WHERE site_id = $1 AND address = $2");
             if let Some(caps_str) = sqlx::query_scalar::<_, String>(&sql)
@@ -649,22 +830,22 @@ impl FederationEngine {
                 .bind(resource.as_canonical())
                 .fetch_optional(&mut *conn)
                 .await?
+                && let Ok(caps) = parse_json(&caps_str)
             {
-                if let Ok(caps) = parse_json(&caps_str) {
-                    if let Some(single) = caps.get("owner").and_then(Value::as_str) {
-                        if let Ok(parsed) = Address::from_str(single) {
-                            if parsed.site == self.site_id() {
-                                push_unique(parsed);
-                            }
-                        }
-                    }
-                    if let Some(arr) = caps.get("owners").and_then(Value::as_array) {
-                        for item in arr.iter().filter_map(Value::as_str) {
-                            if let Ok(parsed) = Address::from_str(item) {
-                                if parsed.site == self.site_id() {
-                                    push_unique(parsed);
-                                }
-                            }
+                if let Some(single) = caps.get("owner").and_then(Value::as_str)
+                    && let Ok(parsed) = Address::from_str(single)
+                    && parsed.site == self.site_id()
+                    && parsed.is_account()
+                {
+                    push_unique(parsed);
+                }
+                if let Some(arr) = caps.get("owners").and_then(Value::as_array) {
+                    for item in arr.iter().filter_map(Value::as_str) {
+                        if let Ok(parsed) = Address::from_str(item)
+                            && parsed.site == self.site_id()
+                            && parsed.is_account()
+                        {
+                            push_unique(parsed);
                         }
                     }
                 }
@@ -674,9 +855,329 @@ impl FederationEngine {
         Ok(owners)
     }
 
+    /// Evaluate inbound ACL access for `target_conv` per §3.3:
+    /// - Rejects cross-site `invoked_by` forgery (`invoked_by.site != caller.site`).
+    /// - Resolves `conv` by `(target_conv.site, target_conv.id)` and loads its `worker_address`.
+    /// - Intersects `worker_res.agent_policy` and `conv`'s `AgentPolicy`.
+    /// - Removes any `mesh` empty-list shortcuts.
+    pub(crate) async fn evaluate_inbound_access_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        target_conv: &Address,
+        original_from: &Address,
+        invoked_by: Option<&Address>,
+        sponsored_by: Option<&Address>,
+        _now: DateTime<Utc>,
+    ) -> FedResult<AgentAccessDecision> {
+        if let Some(invoked) = invoked_by
+            && invoked.site != original_from.site
+        {
+            return Ok(AgentAccessDecision::Reject {
+                reason: "Cross-site invoked_by forgery rejected".into(),
+            });
+        }
+
+        // Load agent by immutable (site, id) if present, to find worker_address and current canonical address.
+        let mut conv_address = target_conv.clone();
+        let mut worker_address: Option<Address> = None;
+
+        if let Some(id) = target_conv.discriminator_id() {
+            if let Some(row) = sqlx::query(
+                "SELECT address, worker_address FROM studio_agents
+                 WHERE site_id = $1 AND agent_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                let addr_str: String = row.get(0);
+                let worker_str: String = row.get(1);
+                if let Ok(a) = Address::from_str(&addr_str) {
+                    conv_address = a;
+                }
+                if let Ok(w) = Address::from_str(&worker_str) {
+                    worker_address = Some(w);
+                }
+            }
+        }
+
+        let worker_decision = if let Some(ref wa) = worker_address {
+            if let Some(w_policy) = self.load_agent_policy_tx(tx, wa).await? {
+                evaluate_policy_rule(
+                    &w_policy,
+                    self.site_id(),
+                    &conv_address,
+                    original_from,
+                    invoked_by,
+                    sponsored_by,
+                )
+            } else {
+                AgentAccessDecision::Allow { sponsor: None }
+            }
+        } else {
+            AgentAccessDecision::Allow { sponsor: None }
+        };
+
+        if matches!(worker_decision, AgentAccessDecision::Reject { .. }) {
+            return Ok(worker_decision);
+        }
+
+        let agent_decision = if let Some(policy) = self.load_agent_policy_tx(tx, &conv_address).await? {
+            evaluate_policy_rule(
+                &policy,
+                self.site_id(),
+                &conv_address,
+                original_from,
+                invoked_by,
+                sponsored_by,
+            )
+        } else {
+            AgentAccessDecision::Allow { sponsor: None }
+        };
+
+        if matches!(agent_decision, AgentAccessDecision::Reject { .. }) {
+            return Ok(agent_decision);
+        }
+        if matches!(worker_decision, AgentAccessDecision::Hold { .. }) {
+            return Ok(worker_decision);
+        }
+        Ok(agent_decision)
+    }
+
+    /// Evaluate inbound ACL policy (convenience wrapper over `evaluate_inbound_access_tx`).
+    pub async fn evaluate_agent_access(
+        &self,
+        target_agent: &Address,
+        caller: &Address,
+        invoked_by: Option<&Address>,
+        sponsored_by: Option<&Address>,
+    ) -> FedResult<AgentAccessDecision> {
+        let mut conn = self.db.pool().acquire().await?;
+        self.evaluate_inbound_access_tx(
+            &mut conn,
+            target_agent,
+            caller,
+            invoked_by,
+            sponsored_by,
+            Utc::now(),
+        )
+        .await
+    }
+
+    pub(crate) async fn evaluate_agent_access_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        target_agent: &Address,
+        caller: &Address,
+        invoked_by: Option<&Address>,
+        sponsored_by: Option<&Address>,
+    ) -> FedResult<AgentAccessDecision> {
+        self.evaluate_inbound_access_tx(
+            conn,
+            target_agent,
+            caller,
+            invoked_by,
+            sponsored_by,
+            Utc::now(),
+        )
+        .await
+    }
+
+    /// Check whether a `ResourceShare` row is active at `now`:
+    /// - `policy != "always_ask"` and `(expires_at is null or now < expires_at)`
+    /// - `grantor`, `grantee`, and (if local) `resource` are all `Active`.
+    pub(crate) async fn is_share_row_active_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        resource: &Address,
+        grantor: &Address,
+        grantee: &Address,
+        policy: &str,
+        expires_at: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> FedResult<bool> {
+        if !is_share_policy_currently_active(policy, expires_at, now) {
+            return Ok(false);
+        }
+        if grantor.site != self.site_id() || grantee.site != self.site_id() {
+            return Ok(false);
+        }
+        if !self.is_account_active_tx(conn, grantor).await? {
+            return Ok(false);
+        }
+        if !self.is_account_active_tx(conn, grantee).await? {
+            return Ok(false);
+        }
+        if resource.site == self.site_id() && !self.is_account_active_tx(conn, resource).await? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Check whether an active standing sponsor share exists for `(resource, grantor, grantee)` at `now`.
+    pub(crate) async fn has_active_sponsor_share_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        resource: &Address,
+        grantor: &Address,
+        grantee: &Address,
+        now: DateTime<Utc>,
+    ) -> FedResult<bool> {
+        if grantor.site != self.site_id() || grantee.site != self.site_id() {
+            return Ok(false);
+        }
+        let rows = sqlx::query(
+            "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
+             FROM fed_resource_shares
+             WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *conn)
+        .await?;
+
+        for row in rows {
+            let row_res = Address::from_str(row.get::<&str, _>(0))?;
+            let row_grantor = Address::from_str(row.get::<&str, _>(1))?;
+            let row_grantee = Address::from_str(row.get::<&str, _>(2))?;
+            if !same_account_id(&row_res, resource)
+                || !same_account_id(&row_grantor, grantor)
+                || !same_account_id(&row_grantee, grantee)
+            {
+                continue;
+            }
+            let policy: String = row.get(3);
+            let expires_at: Option<String> = row.get(4);
+            if self
+                .is_share_row_active_tx(
+                    conn,
+                    &row_res,
+                    &row_grantor,
+                    &row_grantee,
+                    &policy,
+                    expires_at.as_deref(),
+                    now,
+                )
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Check whether an active target-site local Mail Gate hold-bypass share exists for
+    /// `(resource, grantee)` at `now` (§3.3).
+    pub(crate) async fn has_active_local_gate_share_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        resource: &Address,
+        grantee: &Address,
+        now: DateTime<Utc>,
+    ) -> FedResult<bool> {
+        if resource.site != self.site_id() || grantee.site != self.site_id() {
+            return Ok(false);
+        }
+        let rows = sqlx::query(
+            "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
+             FROM fed_resource_shares
+             WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *conn)
+        .await?;
+
+        for row in rows {
+            let row_res = Address::from_str(row.get::<&str, _>(0))?;
+            let row_grantor = Address::from_str(row.get::<&str, _>(1))?;
+            let row_grantee = Address::from_str(row.get::<&str, _>(2))?;
+            if !same_account_id(&row_res, resource) || !same_account_id(&row_grantee, grantee) {
+                continue;
+            }
+            let policy: String = row.get(3);
+            let expires_at: Option<String> = row.get(4);
+            if self
+                .is_share_row_active_tx(
+                    conn,
+                    &row_res,
+                    &row_grantor,
+                    &row_grantee,
+                    &policy,
+                    expires_at.as_deref(),
+                    now,
+                )
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Resolve a same-site 1-hop resource share sponsor for an outbound call from `caller` to `resource`.
+    pub async fn resolve_outbound_sponsor(
+        &self,
+        caller: &Address,
+        resource: &Address,
+    ) -> FedResult<Option<Address>> {
+        let mut conn = self.db.pool().acquire().await?;
+        self.resolve_outbound_sponsor_tx(&mut conn, caller, resource)
+            .await
+    }
+
+    pub(crate) async fn resolve_outbound_sponsor_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        caller: &Address,
+        resource: &Address,
+    ) -> FedResult<Option<Address>> {
+        if caller.site != self.site_id() {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let rows = sqlx::query(
+            "SELECT resource_address, grantor_address, grantee_address, policy, expires_at
+             FROM fed_resource_shares
+             WHERE site_id = $1
+             ORDER BY created_at ASC",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *conn)
+        .await?;
+
+        for row in rows {
+            let row_res = Address::from_str(row.get::<&str, _>(0))?;
+            if !same_account_id(&row_res, resource) {
+                continue;
+            }
+            let grantor = Address::from_str(row.get::<&str, _>(1))?;
+            let grantee = Address::from_str(row.get::<&str, _>(2))?;
+            if !same_account_id(&grantee, caller) {
+                continue;
+            }
+            let policy: String = row.get(3);
+            let expires_at: Option<String> = row.get(4);
+            if self
+                .is_share_row_active_tx(
+                    conn,
+                    &row_res,
+                    &grantor,
+                    &grantee,
+                    &policy,
+                    expires_at.as_deref(),
+                    now,
+                )
+                .await?
+            {
+                return Ok(Some(grantor));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn evaluate_outbound_resource_access_tx(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut SqliteConnection,
         caller: &Address,
         resource: &Address,
     ) -> FedResult<OutboundResourceDecision> {
@@ -685,30 +1186,22 @@ impl FederationEngine {
 
         let directly_allowed = match &acl {
             Some(rule) => {
-                let explicit_allow = address_matches_any(caller, &rule.allow);
-                let in_approvers = address_matches_any(caller, &rule.approvers);
-                let in_hold = address_matches_any(caller, &rule.hold);
-                if explicit_allow || in_approvers {
-                    true
-                } else if in_hold {
+                if rule.access_mode == "local"
+                    && (caller.site != self.site_id() || resource.site != self.site_id())
+                {
                     false
-                } else if rule.access_mode == "mesh" && rule.allow.is_empty() && rule.hold.is_empty() && owners.is_empty() {
-                    true
-                } else if rule.access_mode == "local"
-                    && rule.allow.is_empty()
-                    && rule.approvers.is_empty()
-                    && caller.site == self.site_id()
-                    && resource.site == self.site_id()
+                } else if address_matches_any(caller, &rule.allow)
+                    || address_matches_any(caller, &rule.approvers)
                 {
                     true
+                } else if address_matches_any(caller, &rule.hold) {
+                    false
                 } else {
                     rule.unmatched_action == "allow" && owners.is_empty()
                 }
             }
             None => {
-                // Without any ACL metadata: local resources default allow for local callers
-                // unless explicit local owners require gating; remote resources default allow if no ACL cached.
-                owners.is_empty() || owners.iter().any(|o| o == caller || o.short_name() == caller.short_name())
+                owners.is_empty() || owners.iter().any(|o| same_account_id(o, caller))
             }
         };
 
@@ -716,32 +1209,35 @@ impl FederationEngine {
             return Ok(OutboundResourceDecision::Allowed { sponsor: None });
         }
 
-        if let Some(sponsor) = self.resolve_outbound_sponsor_tx(conn, caller, resource).await? {
+        if let Some(sponsor) = self
+            .resolve_outbound_sponsor_tx(conn, caller, resource)
+            .await?
+        {
             return Ok(OutboundResourceDecision::Allowed {
                 sponsor: Some(sponsor),
             });
         }
 
         let effective_owners = if owners.is_empty() {
-            // Fall back to configured local site admins when resource requires approval.
             let mut fallback = Vec::new();
             let admins: Vec<Address> = sqlx::query_scalar::<_, String>(
-                "SELECT address FROM fed_users WHERE site_id = $1",
+                "SELECT address FROM fed_users WHERE site_id = $1 AND archived = 0",
             )
             .bind(self.site_id())
             .fetch_all(&mut *conn)
             .await?
             .into_iter()
             .filter_map(|s| Address::from_str(&s).ok())
-            .filter(|addr| {
-                self.config
-                    .admins
-                    .iter()
-                    .any(|pat| admin_matches_pattern(addr, pat))
-            })
             .collect();
             for admin in admins {
-                if !fallback.contains(&admin) {
+                let mut is_adm = false;
+                for pat in &self.config.admins {
+                    if self.matches_principal_entry_tx(conn, &admin, pat).await? {
+                        is_adm = true;
+                        break;
+                    }
+                }
+                if is_adm && !fallback.iter().any(|a| same_account_id(a, &admin)) {
                     fallback.push(admin);
                 }
             }
@@ -751,7 +1247,6 @@ impl FederationEngine {
         };
 
         if effective_owners.is_empty() {
-            // Let remote site or caller proceed when no local owners/approvers exist to gate it.
             return Ok(OutboundResourceDecision::Allowed { sponsor: None });
         }
 
@@ -764,12 +1259,9 @@ impl FederationEngine {
         })
     }
 
-    /// Record that `grantee` requested `resource` owned/sponsored by `grantor`.
-    /// Inserts with default `policy = 'always_ask'` if missing; increments `request_count` otherwise
-    /// without altering the owner's configured `policy` or `expires_at`.
     pub(crate) async fn record_resource_request_tx(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut SqliteConnection,
         resource: &Address,
         grantor: &Address,
         grantee: &Address,
@@ -799,7 +1291,17 @@ impl FederationEngine {
 
         let policy: String = row.get(1);
         let expires_at: Option<String> = row.get(2);
-        let active = is_share_policy_currently_active(&policy, expires_at.as_deref(), now);
+        let active = self
+            .is_share_row_active_tx(
+                conn,
+                resource,
+                grantor,
+                grantee,
+                &policy,
+                expires_at.as_deref(),
+                now,
+            )
+            .await?;
         Ok(ResourceShareRecord {
             id: row.get(0),
             resource_address: resource.clone(),
@@ -815,48 +1317,6 @@ impl FederationEngine {
         })
     }
 
-    pub(crate) async fn resolve_outbound_sponsor_tx(
-        &self,
-        conn: &mut sqlx::SqliteConnection,
-        caller: &Address,
-        resource: &Address,
-    ) -> FedResult<Option<Address>> {
-        if caller.site != self.site_id() {
-            return Ok(None);
-        }
-        let now = Utc::now();
-        let rows = sqlx::query(
-            "SELECT grantor_address, grantee_address, policy, expires_at
-             FROM fed_resource_shares
-             WHERE site_id = $1 AND resource_address = $2
-             ORDER BY created_at ASC",
-        )
-        .bind(self.site_id())
-        .bind(resource.as_canonical())
-        .fetch_all(&mut *conn)
-        .await?;
-
-        for row in rows {
-            let grantor = Address::from_str(row.get::<&str, _>(0))?;
-            let grantee = Address::from_str(row.get::<&str, _>(1))?;
-            let policy: String = row.get(2);
-            let expires_at: Option<String> = row.get(3);
-            if !is_share_policy_currently_active(&policy, expires_at.as_deref(), now) {
-                continue;
-            }
-            if grantor.site != self.site_id() || grantee.site != self.site_id() {
-                continue;
-            }
-            let grantee_matches = grantee == *caller
-                || (grantee.discriminator_id().is_none()
-                    && grantee.short_name() == caller.short_name());
-            if grantee_matches {
-                return Ok(Some(grantor));
-            }
-        }
-        Ok(None)
-    }
-
     /// Update or create the owner's standing share policy (`always_ask`, `1d`, `1w`, `1m`, `3m`, `1y`,
     /// or `permanent`) for `grantee` on `resource`.
     pub async fn set_resource_share_policy(
@@ -866,9 +1326,26 @@ impl FederationEngine {
         grantee: &Address,
         policy: &str,
     ) -> FedResult<ResourceShareRecord> {
-        if !actor.is_human {
+        let mut tx = self.db.begin_write().await?;
+        let rec = self
+            .set_resource_share_policy_tx(&mut *tx, actor, resource, grantee, policy, Utc::now())
+            .await?;
+        tx.commit().await?;
+        Ok(rec)
+    }
+
+    pub(crate) async fn set_resource_share_policy_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        actor: &Actor,
+        resource: &Address,
+        grantee: &Address,
+        policy: &str,
+        now: DateTime<Utc>,
+    ) -> FedResult<ResourceShareRecord> {
+        if !actor.is_human || !self.is_account_active_tx(conn, &actor.address).await? {
             return Err(FedError::Forbidden(
-                "Only an authenticated human user may configure resource share policies".into(),
+                "Only an active authenticated human user may configure resource share policies".into(),
             ));
         }
         if actor.address.site != self.site_id() {
@@ -885,15 +1362,25 @@ impl FederationEngine {
                 self.site_id()
             )));
         }
-        let now = Utc::now();
+        if !self.is_account_active_tx(conn, grantee).await? {
+            return Err(FedError::Forbidden(format!(
+                "Grantee {} is not an active account on site {}",
+                grantee,
+                self.site_id()
+            )));
+        }
+        if resource.site == self.site_id() && !self.is_account_active_tx(conn, resource).await? {
+            return Err(FedError::Conflict {
+                message: format!("Resource {} is not active on site {}", resource, self.site_id()),
+                details: None,
+            });
+        }
+
         let expires_at = compute_share_expiry(policy, now)?;
         let now_str = now.to_rfc3339();
         let id = Uuid::new_v4().to_string();
 
-        // Check authorization: actor must be a resolved owner of the resource, already a grantor,
-        // or a site admin.
-        let mut conn = self.db.pool().acquire().await?;
-        let owners = self.resolve_local_resource_owners_tx(&mut conn, resource).await?;
+        let owners = self.resolve_local_resource_owners_tx(conn, resource).await?;
         let existing_grantor = sqlx::query_scalar::<_, String>(
             "SELECT grantor_address FROM fed_resource_shares
              WHERE site_id = $1 AND resource_address = $2 AND grantor_address = $3 AND grantee_address = $4",
@@ -904,20 +1391,34 @@ impl FederationEngine {
         .bind(grantee.as_canonical())
         .fetch_optional(&mut *conn)
         .await?;
-        drop(conn);
 
-        let is_owner = owners.iter().any(|o| {
-            o == &actor.address
-                || (o.discriminator_id().is_none() && o.short_name() == actor.address.short_name())
-        });
+        let is_owner = owners.iter().any(|o| same_account_id(o, &actor.address));
+        let is_admin = self.is_site_admin_tx(conn, actor).await?;
+        let is_creator = if let Some(res_id) = resource.discriminator_id()
+            && resource.site == self.site_id()
+        {
+            sqlx::query_scalar::<_, String>(
+                "SELECT creator_address FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(res_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .as_deref()
+            .and_then(|c| Address::from_str(c).ok())
+            .is_some_and(|c| same_account_id(&c, &actor.address))
+        } else {
+            false
+        };
+
         if !owners.is_empty() {
-            if !is_owner && existing_grantor.is_none() {
+            if !is_owner && !is_creator && existing_grantor.is_none() && !is_admin {
                 return Err(FedError::Forbidden(format!(
                     "Actor {} is not an authorized owner of resource {}",
                     actor.address, resource
                 )));
             }
-        } else if existing_grantor.is_none() && !self.is_site_admin(actor) {
+        } else if !is_creator && existing_grantor.is_none() && !is_admin {
             return Err(FedError::Forbidden(format!(
                 "Actor {} is not an authorized owner of resource {}",
                 actor.address, resource
@@ -943,12 +1444,22 @@ impl FederationEngine {
         .bind(policy)
         .bind(&expires_at)
         .bind(&now_str)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *conn)
         .await?;
 
         let stored_policy: String = row.get(1);
         let stored_exp: Option<String> = row.get(2);
-        let active = is_share_policy_currently_active(&stored_policy, stored_exp.as_deref(), now);
+        let active = self
+            .is_share_row_active_tx(
+                conn,
+                resource,
+                &actor.address,
+                grantee,
+                &stored_policy,
+                stored_exp.as_deref(),
+                now,
+            )
+            .await?;
         Ok(ResourceShareRecord {
             id: row.get(0),
             resource_address: resource.clone(),
@@ -964,69 +1475,15 @@ impl FederationEngine {
         })
     }
 
-    /// Grant a same-site resource share allowing `grantee` (at this same site) to use
-    /// `resource` under `actor`'s 1-hop sponsorship (`permanent` policy).
+    /// Grant a same-site resource share (`permanent` policy).
     pub async fn grant_resource_share(
         &self,
         actor: &Actor,
         resource: &Address,
         grantee: &Address,
     ) -> FedResult<ResourceShareRecord> {
-        if !actor.is_human {
-            return Err(FedError::Forbidden(
-                "Only an authenticated human user may grant a resource share".into(),
-            ));
-        }
-        if actor.address.site != self.site_id() {
-            return Err(FedError::Forbidden(format!(
-                "Actor {} does not belong to site {}",
-                actor.address,
-                self.site_id()
-            )));
-        }
-        if grantee.site != self.site_id() {
-            return Err(FedError::Forbidden(format!(
-                "Cross-site resource sharing is forbidden: grantee {} is not on site {}",
-                grantee,
-                self.site_id()
-            )));
-        }
-
-        let id = Uuid::new_v4().to_string();
-        let created_at = Utc::now().to_rfc3339();
-        let row = sqlx::query(
-            "INSERT INTO fed_resource_shares
-                (id, site_id, resource_address, grantor_address, grantee_address,
-                 policy, expires_at, last_requested_at, request_count, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, 'permanent', NULL, NULL, 0, $6, $6)
-             ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
-                policy = 'permanent',
-                expires_at = NULL,
-                updated_at = excluded.updated_at
-             RETURNING id, policy, expires_at, last_requested_at, request_count, created_at, updated_at",
-        )
-        .bind(&id)
-        .bind(self.site_id())
-        .bind(resource.as_canonical())
-        .bind(actor.address.as_canonical())
-        .bind(grantee.as_canonical())
-        .bind(&created_at)
-        .fetch_one(self.db.pool())
-        .await?;
-
-        Ok(ResourceShareRecord {
-            id: row.get(0),
-            resource_address: resource.clone(),
-            grantor_address: actor.address.clone(),
-            grantee_address: grantee.clone(),
-            policy: row.get(1),
-            expires_at: row.get(2),
-            last_requested_at: row.get(3),
-            request_count: row.get(4),
-            active: true,
-            created_at: row.get(5),
-            updated_at: row.get(6),
-        })
+        self.set_resource_share_policy(actor, resource, grantee, "permanent")
+            .await
     }
 
     /// Revoke a resource share by ID. Only the original grantor or a site admin may revoke.
@@ -1038,18 +1495,21 @@ impl FederationEngine {
                 self.site_id()
             )));
         }
+        let mut conn = self.db.pool().acquire().await?;
         let row = sqlx::query(
             "SELECT grantor_address FROM fed_resource_shares WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
         .bind(share_id)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| FedError::NotFound(format!("Resource share '{share_id}' not found")))?;
 
         let grantor_str: String = row.get(0);
-        let is_grantor = grantor_str == actor.address.as_canonical();
-        if !is_grantor && !self.is_site_admin(actor) {
+        let is_grantor = Address::from_str(&grantor_str)
+            .is_ok_and(|g| same_account_id(&g, &actor.address));
+        let is_admin = self.is_site_admin_tx(&mut conn, actor).await?;
+        if !is_grantor && !is_admin {
             return Err(FedError::Forbidden(
                 "Only the share grantor or a site admin may revoke a resource share".into(),
             ));
@@ -1058,7 +1518,7 @@ impl FederationEngine {
         sqlx::query("DELETE FROM fed_resource_shares WHERE site_id = $1 AND id = $2")
             .bind(self.site_id())
             .bind(share_id)
-            .execute(self.db.pool())
+            .execute(&mut *conn)
             .await?;
         Ok(())
     }
@@ -1072,43 +1532,49 @@ impl FederationEngine {
                 self.site_id()
             )));
         }
-        let rows = if self.is_site_admin(viewer) {
-            sqlx::query(
-                "SELECT id, resource_address, grantor_address, grantee_address,
-                        policy, expires_at, last_requested_at, request_count, created_at, updated_at
-                 FROM fed_resource_shares
-                 WHERE site_id = $1
-                 ORDER BY created_at ASC",
-            )
-            .bind(self.site_id())
-            .fetch_all(self.db.pool())
-            .await?
-        } else {
-            let viewer_addr = viewer.address.as_canonical();
-            sqlx::query(
-                "SELECT id, resource_address, grantor_address, grantee_address,
-                        policy, expires_at, last_requested_at, request_count, created_at, updated_at
-                 FROM fed_resource_shares
-                 WHERE site_id = $1 AND (grantor_address = $2 OR grantee_address = $2)
-                 ORDER BY created_at ASC",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_addr)
-            .fetch_all(self.db.pool())
-            .await?
-        };
+        let mut conn = self.db.pool().acquire().await?;
+        let is_admin = self.is_site_admin_tx(&mut conn, viewer).await?;
+        let rows = sqlx::query(
+            "SELECT id, resource_address, grantor_address, grantee_address,
+                    policy, expires_at, last_requested_at, request_count, created_at, updated_at
+             FROM fed_resource_shares
+             WHERE site_id = $1
+             ORDER BY created_at ASC",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *conn)
+        .await?;
 
         let now = Utc::now();
-        let mut records = Vec::with_capacity(rows.len());
+        let mut records = Vec::new();
         for row in rows {
+            let res_addr = Address::from_str(row.get::<&str, _>(1))?;
+            let grantor_addr = Address::from_str(row.get::<&str, _>(2))?;
+            let grantee_addr = Address::from_str(row.get::<&str, _>(3))?;
+            if !is_admin
+                && !same_account_id(&grantor_addr, &viewer.address)
+                && !same_account_id(&grantee_addr, &viewer.address)
+            {
+                continue;
+            }
             let policy: String = row.get(4);
             let expires_at: Option<String> = row.get(5);
-            let active = is_share_policy_currently_active(&policy, expires_at.as_deref(), now);
+            let active = self
+                .is_share_row_active_tx(
+                    &mut conn,
+                    &res_addr,
+                    &grantor_addr,
+                    &grantee_addr,
+                    &policy,
+                    expires_at.as_deref(),
+                    now,
+                )
+                .await?;
             records.push(ResourceShareRecord {
                 id: row.get(0),
-                resource_address: Address::from_str(row.get::<&str, _>(1))?,
-                grantor_address: Address::from_str(row.get::<&str, _>(2))?,
-                grantee_address: Address::from_str(row.get::<&str, _>(3))?,
+                resource_address: res_addr,
+                grantor_address: grantor_addr,
+                grantee_address: grantee_addr,
                 policy,
                 expires_at,
                 last_requested_at: row.get(6),
@@ -1121,121 +1587,114 @@ impl FederationEngine {
         Ok(records)
     }
 
-    /// Evaluate inbound ACL policy for `caller` (optionally attributed to `invoked_by` and sponsored by `sponsored_by`) targeting `target_agent`.
-    pub async fn evaluate_agent_access(
-        &self,
-        target_agent: &Address,
-        caller: &Address,
-        invoked_by: Option<&Address>,
-        sponsored_by: Option<&Address>,
-    ) -> FedResult<AgentAccessDecision> {
+    /// Look up a pinned peer in `fed_site_pins` (1:1 per `remote_site_id`), joined with endpoint and block status.
+    pub async fn resolve_pinned_peer(&self, remote_site_id: &str) -> FedResult<Option<PinnedPeer>> {
         let mut conn = self.db.pool().acquire().await?;
-        self.evaluate_agent_access_tx(&mut conn, target_agent, caller, invoked_by, sponsored_by)
-            .await
+        self.resolve_pinned_peer_tx(&mut conn, remote_site_id).await
     }
 
-    pub(crate) async fn evaluate_agent_access_tx(
+    pub(crate) async fn resolve_pinned_peer_tx(
         &self,
-        conn: &mut sqlx::SqliteConnection,
-        target_agent: &Address,
-        caller: &Address,
-        invoked_by: Option<&Address>,
-        sponsored_by: Option<&Address>,
-    ) -> FedResult<AgentAccessDecision> {
-        let Some(policy) = self.load_agent_policy_tx(conn, target_agent).await? else {
-            return Ok(AgentAccessDecision::Allow { sponsor: None });
+        conn: &mut SqliteConnection,
+        remote_site_id: &str,
+    ) -> FedResult<Option<PinnedPeer>> {
+        let row = sqlx::query(
+            "SELECT p.remote_site_uuid, p.trust_domain, p.public_key_b64,
+                    s.endpoint, s.blocked
+             FROM fed_site_pins p
+             LEFT JOIN fed_directory_sites s
+               ON s.site_id = p.site_id AND s.remote_site_id = p.remote_site_id
+             WHERE p.site_id = $1 AND p.remote_site_id = $2
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(remote_site_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
         };
+        let uuid_str: Option<String> = row.get(0);
+        let site_uuid = uuid_str.as_deref().and_then(|s| Uuid::parse_str(s).ok());
+        let trust_domain: Option<String> = row.get(1);
+        let public_key_b64: String = row.get(2);
+        let mut endpoint: String = row.get::<Option<String>, _>(3).unwrap_or_default();
+        let blocked = row.get::<Option<i64>, _>(4).unwrap_or(0) != 0;
 
-        let effective_caller = invoked_by.unwrap_or(caller);
-
-        if policy.access_mode == "local"
-            && (caller.site != self.site_id() || effective_caller.site != self.site_id())
+        if endpoint.trim().is_empty()
+            && let Some(req_ep) = sqlx::query_scalar::<_, String>(
+                "SELECT peer_endpoint FROM fed_peer_requests
+                 WHERE site_id = $1 AND peer_site_id = $2 AND status = 'approved'
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(remote_site_id)
+            .fetch_optional(&mut *conn)
+            .await?
         {
-            return Ok(AgentAccessDecision::Reject {
-                reason: format!(
-                    "Agent {} is in local mode and rejects caller {} from site {}",
-                    target_agent, effective_caller, effective_caller.site
-                ),
-            });
+            endpoint = req_ep;
         }
 
-        if policy.access_mode == "mesh" && policy.allow.is_empty() && policy.hold.is_empty() {
-            return Ok(AgentAccessDecision::Allow { sponsor: None });
-        }
-
-        // Reject attempts to launder a non-allowlisted guest trigger under an allowlisted starter/caller.
-        if effective_caller != caller && !address_matches_any(effective_caller, &policy.allow) {
-            if let Some(sponsor) = sponsored_by {
-                if policy.sharable
-                    && sponsor.site == effective_caller.site
-                    && address_matches_any(sponsor, &policy.allow)
-                {
-                    return Ok(AgentAccessDecision::Allow {
-                        sponsor: Some(sponsor.clone()),
-                    });
-                }
-            }
-            return Ok(AgentAccessDecision::Reject {
-                reason: format!(
-                    "Invoking actor {} is not permitted to trigger {} via {}",
-                    effective_caller, target_agent, caller
-                ),
-            });
-        }
-
-        if address_matches_any(effective_caller, &policy.allow) {
-            return Ok(AgentAccessDecision::Allow { sponsor: None });
-        }
-
-        if let Some(sponsor) = sponsored_by {
-            if policy.sharable
-                && sponsor.site == effective_caller.site
-                && address_matches_any(sponsor, &policy.allow)
-            {
-                return Ok(AgentAccessDecision::Allow {
-                    sponsor: Some(sponsor.clone()),
-                });
-            }
-            return Ok(AgentAccessDecision::Reject {
-                reason: format!(
-                    "Sponsor {} is not permitted to share access to {} for {}",
-                    sponsor, target_agent, effective_caller
-                ),
-            });
-        }
-
-        if address_matches_any(effective_caller, &policy.hold) {
-            return Ok(AgentAccessDecision::Hold {
-                reason: format!(
-                    "Inbound caller {} requires approval to access {}",
-                    effective_caller, target_agent
-                ),
-                approvers: policy.approvers,
-            });
-        }
-
-        match policy.unmatched_action.as_str() {
-            "allow" => Ok(AgentAccessDecision::Allow { sponsor: None }),
-            "hold" => Ok(AgentAccessDecision::Hold {
-                reason: format!(
-                    "Unmatched caller {} held for approval on {}",
-                    effective_caller, target_agent
-                ),
-                approvers: policy.approvers,
-            }),
-            _ => Ok(AgentAccessDecision::Reject {
-                reason: format!(
-                    "Caller {} is rejected by policy on {}",
-                    effective_caller, target_agent
-                ),
-            }),
-        }
+        Ok(Some(PinnedPeer {
+            site_id: remote_site_id.to_owned(),
+            site_uuid,
+            trust_domain,
+            public_key_b64,
+            endpoint,
+            blocked,
+        }))
     }
 
-    /// Pin and verify a remote site's ML-DSA-44 public key in `fed_site_pins`.
-    ///
-    /// Rejects conflicting keys for the same `remote_site_id` within the same `trust_domain`
-    /// or without `site_uuid` distinction (`FedError::conflict`).
+    /// Build an outbound HTTP client configured with SPIFFE URI SAN pinning
+    /// (`spiffe://<pinned_trust_domain>/site/<target_site_id>`) when SPIFFE is enabled (§2.3, §3.1).
+    pub(crate) async fn http_client_for_pinned_peer(
+        &self,
+        target_site_id: &str,
+    ) -> FedResult<reqwest::Client> {
+        let Some(svid) = &self.config.spiffe_svid else {
+            return Ok(self.http_client.clone());
+        };
+        let pinned = self.resolve_pinned_peer(target_site_id).await?;
+        let allowed_tds = match pinned.and_then(|p| p.trust_domain) {
+            Some(td) if !td.trim().is_empty() => vec![td],
+            _ => self.config.spiffe_trust_domains.clone(),
+        };
+        crate::spiffe::build_reqwest_client(
+            svid,
+            allowed_tds,
+            Some(format!("/site/{target_site_id}")),
+            Duration::from_secs(15),
+        )
+        .map_err(FedError::Internal)
+    }
+
+    fn http_client_for_pairing_target(
+        &self,
+        target_site_id: &str,
+        trust_domain: Option<&str>,
+        endpoint: &str,
+    ) -> FedResult<reqwest::Client> {
+        if endpoint.trim().starts_with("https://")
+            && let Some(svid) = &self.config.spiffe_svid
+        {
+            let allowed_tds = match trust_domain.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(td) => vec![td.to_owned()],
+                None => self.config.spiffe_trust_domains.clone(),
+            };
+            return crate::spiffe::build_reqwest_client(
+                svid,
+                allowed_tds,
+                Some(format!("/site/{target_site_id}")),
+                Duration::from_secs(15),
+            )
+            .map_err(FedError::Internal);
+        }
+        Ok(self.http_client.clone())
+    }
+
+    /// Pin and verify a remote site's `(trust_domain, site_uuid, public_key_b64)` 1:1 in `fed_site_pins` (§3.1).
+    /// Returns `Ok(true)` if already pinned identically, `Ok(false)` if newly pinned, or `409 Conflict` on mismatch.
     pub async fn pin_and_verify_remote_site(
         &self,
         remote_site_id: &str,
@@ -1243,6 +1702,28 @@ impl FederationEngine {
         trust_domain: Option<&str>,
         public_key_b64: &str,
     ) -> FedResult<()> {
+        let mut tx = self.db.begin_write().await?;
+        let _ = self
+            .pin_and_verify_remote_site_tx(
+                &mut *tx,
+                remote_site_id,
+                remote_site_uuid,
+                trust_domain,
+                public_key_b64,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn pin_and_verify_remote_site_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        remote_site_id: &str,
+        remote_site_uuid: Option<Uuid>,
+        trust_domain: Option<&str>,
+        public_key_b64: &str,
+    ) -> FedResult<bool> {
         let remote_site_id = remote_site_id.trim();
         let public_key_b64 = public_key_b64.trim();
         if remote_site_id.is_empty() || public_key_b64.is_empty() {
@@ -1250,58 +1731,59 @@ impl FederationEngine {
                 "remote_site_id and public_key_b64 must be non-empty".into(),
             ));
         }
+        let _ = decode_ml_dsa_44_public_key(public_key_b64)
+            .map_err(|e| FedError::BadRequest(format!("Invalid ML-DSA-44 public key: {e}")))?;
 
-        let rows = sqlx::query(
+        let derived_uuid = derive_site_uuid(public_key_b64);
+        if let Some(u) = remote_site_uuid
+            && u != derived_uuid
+        {
+            return Err(FedError::BadRequest(format!(
+                "site_uuid {u} does not match public key derivation {derived_uuid}"
+            )));
+        }
+        let effective_uuid = remote_site_uuid.unwrap_or(derived_uuid).to_string();
+        let normalized_td = trust_domain.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(row) = sqlx::query(
             "SELECT remote_site_uuid, trust_domain, public_key_b64
              FROM fed_site_pins
              WHERE site_id = $1 AND remote_site_id = $2",
         )
         .bind(self.site_id())
         .bind(remote_site_id)
-        .fetch_all(self.db.pool())
-        .await?;
-
-        let new_uuid_str = remote_site_uuid.map(|u| u.to_string());
-        let mut exact_match_exists = false;
-        for row in &rows {
+        .fetch_optional(&mut *tx)
+        .await?
+        {
             let existing_uuid: Option<String> = row.get(0);
             let existing_td: Option<String> = row.get(1);
             let existing_pk: String = row.get(2);
-            if existing_pk == public_key_b64 {
-                if existing_td.as_deref() == trust_domain {
-                    exact_match_exists = true;
-                }
-                continue;
-            }
-            let same_trust_domain = existing_td.as_deref() == trust_domain;
-            let uuid_distinct = match (existing_uuid.as_deref(), new_uuid_str.as_deref()) {
-                (Some(a), Some(b)) => a != b,
-                _ => false,
-            };
-            if same_trust_domain || !uuid_distinct {
+
+            if existing_pk != public_key_b64
+                || existing_td.as_deref() != normalized_td
+                || existing_uuid.as_deref() != Some(effective_uuid.as_str())
+            {
                 return Err(FedError::conflict(format!(
-                    "Pinned public key mismatch for remote site '{remote_site_id}'"
+                    "Pinned identity mismatch for remote site '{remote_site_id}' (1:1 key pinning conflict)"
                 )));
             }
+            return Ok(true);
         }
 
-        if !exact_match_exists {
-            sqlx::query(
-                "INSERT INTO fed_site_pins
-                    (site_id, remote_site_id, remote_site_uuid, trust_domain, public_key_b64)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (site_id, remote_site_id, public_key_b64) DO NOTHING",
-            )
-            .bind(self.site_id())
-            .bind(remote_site_id)
-            .bind(new_uuid_str.as_deref())
-            .bind(trust_domain)
-            .bind(public_key_b64)
-            .execute(self.db.pool())
-            .await?;
-        }
+        sqlx::query(
+            "INSERT INTO fed_site_pins
+                (site_id, remote_site_id, remote_site_uuid, trust_domain, public_key_b64)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(self.site_id())
+        .bind(remote_site_id)
+        .bind(&effective_uuid)
+        .bind(normalized_td)
+        .bind(public_key_b64)
+        .execute(&mut *tx)
+        .await?;
 
-        Ok(())
+        Ok(false)
     }
 
     fn matches_auto_accept(&self, site_id: &str, spiffe_id: Option<&str>, verified: bool) -> bool {
@@ -1321,149 +1803,214 @@ impl FederationEngine {
         })
     }
 
-    /// Receive an inbound peer pairing request, pin its ML-DSA-44 key, and auto-accept if configured.
+    /// Verify and process a raw JSON `SignedPeerPair` (`POST /fed/v1/peer/pair`, §3.1)
+    /// using verbatim RFC 8785 canonical JSON bytes.
+    pub async fn receive_peer_pair_request_raw(
+        &self,
+        raw_body: &[u8],
+        peer_site: Option<&str>,
+        peer_spiffe: Option<&str>,
+        peer_trust_domain: Option<&str>,
+    ) -> FedResult<PeerRequestRecord> {
+        let raw_str = std::str::from_utf8(raw_body)
+            .map_err(|_| FedError::BadRequest("Pair payload must be valid UTF-8".into()))?;
+        let signed: SignedPeerPair = serde_json::from_str(raw_str)
+            .map_err(|e| FedError::BadRequest(format!("Invalid SignedPeerPair JSON: {e}")))?;
+        let raw_payload = extract_raw_json_member(raw_str, "payload")
+            .map_err(|e| FedError::BadRequest(format!("Invalid SignedPeerPair payload JSON: {e}")))?
+            .ok_or_else(|| FedError::BadRequest("Missing 'payload' member in SignedPeerPair".into()))?;
+        verify_signed_peer_pair_verbatim(&raw_payload, &signed.signature_b64)
+            .map_err(|e| FedError::Forbidden(format!("PeerPair PoP verification failed: {e}")))?;
+        self.receive_peer_pair_request(signed, peer_site, peer_spiffe, peer_trust_domain)
+            .await
+    }
+
+    /// Receive a `SignedPeerPair` request (`POST /fed/v1/peer/pair`, §3.1):
+    /// - Verifies `payload.site_id == peer_site`, `payload.site_id != local_site`,
+    ///   `payload.trust_domain == cert_trust_domain`, `payload.spiffe_id == cert_spiffe_id`,
+    ///   valid 1312-byte ML-DSA-44 key, `derive_site_uuid(pk) == site_uuid`, PoP signature (`"misakas/pair/v2"`),
+    ///   strict `https://` origin endpoint, `pair_nonce` uniqueness, and 1:1 pinning.
     pub async fn receive_peer_pair_request(
         &self,
-        payload: PeerPairRequestPayload,
-        verified_spiffe_id: Option<&str>,
+        signed: SignedPeerPair,
+        peer_site: Option<&str>,
+        peer_spiffe: Option<&str>,
+        peer_trust_domain: Option<&str>,
     ) -> FedResult<PeerRequestRecord> {
-        let peer_site_id = payload.site_id.trim();
+        verify_signed_peer_pair(&signed)
+            .map_err(|e| FedError::Forbidden(format!("PeerPair PoP verification failed: {e}")))?;
+
+        let payload = signed.payload;
+        let peer_site_id = payload.site_id.trim().to_owned();
         if peer_site_id.is_empty() || peer_site_id == self.site_id() {
             return Err(FedError::BadRequest(format!(
                 "Invalid peer site_id '{}'",
                 payload.site_id
             )));
         }
-        if payload.endpoint.trim().is_empty() || payload.public_key_b64.trim().is_empty() {
-            return Err(FedError::BadRequest(
-                "Peer pair request requires non-empty endpoint and public_key_b64".into(),
-            ));
+        if let Some(expected_site) = peer_site
+            && expected_site != peer_site_id
+        {
+            return Err(FedError::Forbidden(format!(
+                "Peer SVID site '{expected_site}' does not match payload.site_id '{peer_site_id}'"
+            )));
+        }
+        if let Some(cert_td) = peer_trust_domain
+            && payload.trust_domain.as_deref() != Some(cert_td)
+        {
+            return Err(FedError::Forbidden(format!(
+                "Peer SVID trust_domain '{cert_td}' does not match payload.trust_domain {:?}",
+                payload.trust_domain
+            )));
+        }
+        if let Some(cert_spiffe) = peer_spiffe
+            && payload.spiffe_id.as_deref() != Some(cert_spiffe)
+        {
+            return Err(FedError::Forbidden(format!(
+                "Peer SVID spiffe_id '{cert_spiffe}' does not match payload.spiffe_id {:?}",
+                payload.spiffe_id
+            )));
         }
 
-        let effective_spiffe = verified_spiffe_id
+        let endpoint = validate_peer_endpoint_url(&payload.endpoint, self.config.allow_loopback_peers)?;
+        let effective_spiffe = peer_spiffe
             .map(str::to_owned)
             .or_else(|| payload.spiffe_id.clone());
-        let parsed_td = effective_spiffe
-            .as_deref()
-            .and_then(|s| SpiffeId::parse(s).ok())
-            .map(|id| id.trust_domain().to_owned())
+        let effective_td = peer_trust_domain
+            .map(str::to_owned)
+            .or_else(|| {
+                effective_spiffe
+                    .as_deref()
+                    .and_then(|s| SpiffeId::parse(s).ok())
+                    .map(|id| id.trust_domain().to_owned())
+            })
             .or_else(|| payload.trust_domain.clone());
 
-        self.pin_and_verify_remote_site(
-            peer_site_id,
-            Some(payload.site_uuid),
-            parsed_td.as_deref(),
-            &payload.public_key_b64,
-        )
-        .await?;
-
-        let auto_accepted = self.matches_auto_accept(
-            peer_site_id,
-            effective_spiffe.as_deref(),
-            verified_spiffe_id.is_some(),
-        );
-        let now_iso = Utc::now().to_rfc3339();
-        let status = if auto_accepted { "approved" } else { "pending" };
-        let decided_by = auto_accepted.then(|| "auto_accept".to_owned());
-        let decided_at = auto_accepted.then(|| now_iso.clone());
-        let features_json = to_json(&payload.features)?;
         let uuid_str = payload.site_uuid.to_string();
+        let nonce_str = payload.pair_nonce.to_string();
+        let features_json = to_json(&payload.features)?;
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
 
-        let existing = sqlx::query(
-            "SELECT id, created_at
-             FROM fed_peer_requests
-             WHERE site_id = $1 AND peer_site_id = $2 AND direction = 'inbound' AND status = 'pending'
-             ORDER BY created_at DESC
-             LIMIT 1",
+        let mut tx = self.db.begin_write().await?;
+
+        // Check pair_nonce uniqueness across prior inbound requests for this peer.
+        let nonce_used: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fed_peer_requests
+             WHERE site_id = $1 AND peer_site_id = $2 AND pair_nonce = $3",
         )
         .bind(self.site_id())
-        .bind(peer_site_id)
-        .fetch_optional(self.db.pool())
+        .bind(&peer_site_id)
+        .bind(&nonce_str)
+        .fetch_one(&mut *tx)
         .await?;
+        if nonce_used > 0 {
+            return Err(FedError::conflict(format!(
+                "Duplicate pair_nonce '{}' for peer '{}'",
+                nonce_str, peer_site_id
+            )));
+        }
 
-        let (id, created_at) = if let Some(row) = existing {
-            let existing_id: String = row.get(0);
-            let existing_created: String = row.get(1);
-            sqlx::query(
-                "UPDATE fed_peer_requests
-                 SET peer_site_uuid = $2,
-                     peer_spiffe_id = $3,
-                     peer_public_key_b64 = $4,
-                     peer_endpoint = $5,
-                     peer_description = $6,
-                     peer_features_json = $7,
-                     status = $8,
-                     decided_by = $9,
-                     decided_at = $10
-                 WHERE id = $1",
-            )
-            .bind(&existing_id)
-            .bind(&uuid_str)
-            .bind(effective_spiffe.as_deref())
-            .bind(&payload.public_key_b64)
-            .bind(&payload.endpoint)
-            .bind(&payload.description)
-            .bind(&features_json)
-            .bind(status)
-            .bind(decided_by.as_deref())
-            .bind(decided_at.as_deref())
-            .execute(self.db.pool())
-            .await?;
-            (existing_id, existing_created)
+        // Check if peer is already 1:1 pinned in fed_site_pins.
+        let existing_pin = self.resolve_pinned_peer_tx(&mut *tx, &peer_site_id).await?;
+        let already_pinned_match = if let Some(ref pin) = existing_pin {
+            if pin.public_key_b64 != payload.public_key_b64
+                || pin.trust_domain.as_deref() != effective_td.as_deref()
+                || pin.site_uuid != Some(payload.site_uuid)
+            {
+                return Err(FedError::conflict(format!(
+                    "Pinned identity mismatch for peer '{peer_site_id}' (key/trust_domain/site_uuid substitution rejected)"
+                )));
+            }
+            true
         } else {
-            let new_id = Uuid::new_v4().to_string();
-            sqlx::query(
-                "INSERT INTO fed_peer_requests
-                    (id, site_id, peer_site_id, peer_site_uuid, peer_spiffe_id,
-                     peer_public_key_b64, peer_endpoint, peer_description, peer_features_json,
-                     direction, status, decided_by, decided_at, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'inbound', $10, $11, $12, $13)",
-            )
-            .bind(&new_id)
-            .bind(self.site_id())
-            .bind(peer_site_id)
-            .bind(&uuid_str)
-            .bind(effective_spiffe.as_deref())
-            .bind(&payload.public_key_b64)
-            .bind(&payload.endpoint)
-            .bind(&payload.description)
-            .bind(&features_json)
-            .bind(status)
-            .bind(decided_by.as_deref())
-            .bind(decided_at.as_deref())
-            .bind(&now_iso)
-            .execute(self.db.pool())
-            .await?;
-            (new_id, now_iso)
+            false
         };
 
+        let auto_accepted = already_pinned_match
+            || self.matches_auto_accept(
+                &peer_site_id,
+                effective_spiffe.as_deref(),
+                peer_spiffe.is_some(),
+            );
+        let status = if auto_accepted { "approved" } else { "pending" };
+        let decided_by = if already_pinned_match {
+            Some("pinned_re_pair".to_owned())
+        } else if auto_accepted {
+            Some("auto_accept".to_owned())
+        } else {
+            None
+        };
+        let decided_at = auto_accepted.then(|| now_iso.clone());
+
         if auto_accepted {
-            self.upsert_directory_site(&SiteDirectoryEntry {
-                site_id: peer_site_id.to_owned(),
-                endpoint: payload.endpoint.clone(),
+            if !already_pinned_match {
+                self.pin_and_verify_remote_site_tx(
+                    &mut *tx,
+                    &peer_site_id,
+                    Some(payload.site_uuid),
+                    effective_td.as_deref(),
+                    &payload.public_key_b64,
+                )
+                .await?;
+            }
+            let dir_entry = SiteDirectoryEntry {
+                site_id: peer_site_id.clone(),
+                endpoint: endpoint.clone(),
                 public_key_b64: payload.public_key_b64.clone(),
                 site_uuid: Some(payload.site_uuid),
-                trust_domain: parsed_td,
+                trust_domain: effective_td.clone(),
                 description: payload.description.clone(),
                 features: payload.features.clone(),
-                refreshed_at: Utc::now(),
-            })
-            .await?;
+                refreshed_at: now,
+            };
+            self.upsert_pinned_directory_site_tx(&mut *tx, &dir_entry)
+                .await?;
         }
+
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO fed_peer_requests
+                (id, site_id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
+                 peer_public_key_b64, peer_endpoint, peer_description, peer_features_json,
+                 pair_nonce, direction, status, decided_by, decided_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'inbound', $12, $13, $14, $15)",
+        )
+        .bind(&id)
+        .bind(self.site_id())
+        .bind(&peer_site_id)
+        .bind(&uuid_str)
+        .bind(effective_spiffe.as_deref())
+        .bind(effective_td.as_deref())
+        .bind(&payload.public_key_b64)
+        .bind(&endpoint)
+        .bind(&payload.description)
+        .bind(&features_json)
+        .bind(&nonce_str)
+        .bind(status)
+        .bind(decided_by.as_deref())
+        .bind(decided_at.as_deref())
+        .bind(&now_iso)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
 
         Ok(PeerRequestRecord {
             id,
-            peer_site_id: peer_site_id.to_owned(),
+            peer_site_id,
             peer_site_uuid: uuid_str,
             peer_spiffe_id: effective_spiffe,
+            peer_trust_domain: effective_td,
             peer_public_key_b64: payload.public_key_b64,
-            peer_endpoint: payload.endpoint,
+            peer_endpoint: endpoint,
             peer_description: payload.description,
+            pair_nonce: nonce_str,
             direction: "inbound".to_owned(),
             status: status.to_owned(),
             decided_by,
             decided_at,
-            created_at,
+            created_at: now_iso,
         })
     }
 
@@ -1474,8 +2021,8 @@ impl FederationEngine {
     ) -> FedResult<Vec<PeerRequestRecord>> {
         let rows = if let Some(status) = status_filter {
             sqlx::query(
-                "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id,
-                        peer_public_key_b64, peer_endpoint, peer_description,
+                "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
+                        peer_public_key_b64, peer_endpoint, peer_description, pair_nonce,
                         direction, status, decided_by, decided_at, created_at
                  FROM fed_peer_requests
                  WHERE site_id = $1 AND status = $2
@@ -1487,8 +2034,8 @@ impl FederationEngine {
             .await?
         } else {
             sqlx::query(
-                "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id,
-                        peer_public_key_b64, peer_endpoint, peer_description,
+                "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
+                        peer_public_key_b64, peer_endpoint, peer_description, pair_nonce,
                         direction, status, decided_by, decided_at, created_at
                  FROM fed_peer_requests
                  WHERE site_id = $1
@@ -1503,29 +2050,30 @@ impl FederationEngine {
     }
 
     /// Approve or reject a pending peer pairing request (requires site admin).
+    /// On inbound request decision, transmits `SignedPeerPairAck` over SPIFFE mTLS to `/fed/v1/peer/pair/ack`.
     pub async fn decide_peer_request(
         &self,
         actor: &Actor,
         request_id: &str,
         approved: bool,
     ) -> FedResult<PeerRequestRecord> {
-        if !self.is_site_admin(actor) {
+        let mut tx = self.db.begin_write().await?;
+        if !self.is_site_admin_tx(&mut *tx, actor).await? {
             return Err(FedError::Forbidden(
                 "Only a site admin may approve or reject peer requests".into(),
             ));
         }
 
         let row = sqlx::query(
-            "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id,
-                    peer_public_key_b64, peer_endpoint, peer_description,
-                    direction, status, decided_by, decided_at, created_at,
-                    peer_features_json
+            "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
+                    peer_public_key_b64, peer_endpoint, peer_description, pair_nonce,
+                    direction, status, decided_by, decided_at, created_at, peer_features_json
              FROM fed_peer_requests
              WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
         .bind(request_id)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| FedError::NotFound(format!("Peer request '{request_id}' not found")))?;
 
@@ -1536,12 +2084,45 @@ impl FederationEngine {
                 record.status
             )));
         }
-        let features_raw: String = row.get(12);
+        let features_raw: String = row.get(14);
         let features: SiteFeatures = serde_json::from_str(&features_raw).unwrap_or_default();
 
         let new_status = if approved { "approved" } else { "rejected" };
         let decided_by = actor.address.as_canonical();
         let decided_at = Utc::now().to_rfc3339();
+
+        if approved {
+            let parsed_uuid = Uuid::parse_str(&record.peer_site_uuid).ok();
+            let parsed_td = record.peer_trust_domain.clone().or_else(|| {
+                record
+                    .peer_spiffe_id
+                    .as_deref()
+                    .and_then(|s| SpiffeId::parse(s).ok())
+                    .map(|id| id.trust_domain().to_owned())
+            });
+            self.pin_and_verify_remote_site_tx(
+                &mut *tx,
+                &record.peer_site_id,
+                parsed_uuid,
+                parsed_td.as_deref(),
+                &record.peer_public_key_b64,
+            )
+            .await?;
+            self.upsert_pinned_directory_site_tx(
+                &mut *tx,
+                &SiteDirectoryEntry {
+                    site_id: record.peer_site_id.clone(),
+                    endpoint: record.peer_endpoint.clone(),
+                    public_key_b64: record.peer_public_key_b64.clone(),
+                    site_uuid: parsed_uuid,
+                    trust_domain: parsed_td,
+                    description: record.peer_description.clone(),
+                    features,
+                    refreshed_at: Utc::now(),
+                },
+            )
+            .await?;
+        }
 
         sqlx::query(
             "UPDATE fed_peer_requests
@@ -1553,124 +2134,257 @@ impl FederationEngine {
         .bind(new_status)
         .bind(&decided_by)
         .bind(&decided_at)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await?;
+
+        tx.commit().await?;
 
         record.status = new_status.to_owned();
         record.decided_by = Some(decided_by);
         record.decided_at = Some(decided_at);
 
-        if approved {
-            let parsed_uuid = Uuid::parse_str(&record.peer_site_uuid).ok();
-            let parsed_td = record
-                .peer_spiffe_id
-                .as_deref()
-                .and_then(|s| SpiffeId::parse(s).ok())
-                .map(|id| id.trust_domain().to_owned());
-            self.pin_and_verify_remote_site(
-                &record.peer_site_id,
-                parsed_uuid,
-                parsed_td.as_deref(),
-                &record.peer_public_key_b64,
-            )
-            .await?;
-            self.upsert_directory_site(&SiteDirectoryEntry {
-                site_id: record.peer_site_id.clone(),
-                endpoint: record.peer_endpoint.clone(),
-                public_key_b64: record.peer_public_key_b64.clone(),
-                site_uuid: parsed_uuid,
-                trust_domain: parsed_td,
-                description: record.peer_description.clone(),
-                features,
-                refreshed_at: Utc::now(),
-            })
-            .await?;
-        }
-
-        if record.direction == "inbound" && !record.peer_endpoint.trim().is_empty() {
-            let ack = PeerPairAckPayload {
-                peer_site_id: self.site_id().to_owned(),
+        if record.direction == "inbound"
+            && !record.peer_endpoint.trim().is_empty()
+            && let Ok(pair_nonce) = Uuid::parse_str(&record.pair_nonce)
+        {
+            let (local_spiffe_id, local_td) = match &self.config.spiffe_svid {
+                Some(svid) => {
+                    let id = svid.current_spiffe_id();
+                    (
+                        Some(id.as_str().to_owned()),
+                        Some(id.trust_domain().to_owned()),
+                    )
+                }
+                None => (None, None),
+            };
+            let ack_payload = PeerPairAckPayload {
+                peer_site_id: record.peer_site_id.clone(),
+                site_id: self.site_id().to_owned(),
+                site_uuid: self.identity.site_uuid(),
+                endpoint: self.config.endpoint.clone(),
+                public_key_b64: self.identity.public_key_b64(),
+                spiffe_id: local_spiffe_id,
+                trust_domain: local_td,
+                pair_nonce,
                 approved,
                 responder_entry: approved.then(|| self.local_site_entry()),
             };
-            if let Ok(client) = self.pairing_http_client(&record.peer_endpoint) {
+            if let Ok(signed_ack) = self.identity.sign_peer_pair_ack(ack_payload)
+                && let Ok(client) = self.http_client_for_pairing_target(
+                    &record.peer_site_id,
+                    record.peer_trust_domain.as_deref(),
+                    &record.peer_endpoint,
+                )
+            {
                 let ack_url = format!(
-                    "{}/fed/v1/peers/pair/ack",
+                    "{}/fed/v1/peer/pair/ack",
                     record.peer_endpoint.trim_end_matches('/')
                 );
-                let _ = client.post(&ack_url).json(&ack).send().await;
+                let _ = client
+                    .post(&ack_url)
+                    .header("x-misakas-peer-site", self.site_id())
+                    .json(&signed_ack)
+                    .send()
+                    .await;
             }
         }
 
         Ok(record)
     }
 
-    /// Apply a remote peer's pairing acknowledgement to any pending outbound request.
-    pub async fn apply_peer_pair_ack(&self, ack: PeerPairAckPayload) -> FedResult<()> {
+    /// Verify and apply a raw JSON `SignedPeerPairAck` (`POST /fed/v1/peer/pair/ack`, §3.1).
+    pub async fn apply_peer_pair_ack_raw(
+        &self,
+        raw_body: &[u8],
+        peer_site: Option<&str>,
+        peer_trust_domain: Option<&str>,
+    ) -> FedResult<()> {
+        let raw_str = std::str::from_utf8(raw_body)
+            .map_err(|_| FedError::BadRequest("PairAck payload must be valid UTF-8".into()))?;
+        let signed: SignedPeerPairAck = serde_json::from_str(raw_str)
+            .map_err(|e| FedError::BadRequest(format!("Invalid SignedPeerPairAck JSON: {e}")))?;
+        let raw_payload = extract_raw_json_member(raw_str, "payload")
+            .map_err(|e| FedError::BadRequest(format!("Invalid SignedPeerPairAck payload JSON: {e}")))?
+            .ok_or_else(|| FedError::BadRequest("Missing 'payload' member in SignedPeerPairAck".into()))?;
+        verify_signed_peer_pair_ack_verbatim(
+            &raw_payload,
+            &signed.signature_b64,
+            &signed.payload.public_key_b64,
+        )
+        .map_err(|e| FedError::Forbidden(format!("PeerPairAck signature verification failed: {e}")))?;
+        self.apply_peer_pair_ack(signed, peer_site, peer_trust_domain)
+            .await
+    }
+
+    /// Verify and apply a `SignedPeerPairAck` to an active locally initiated outbound pairing record (§3.1).
+    pub async fn apply_peer_pair_ack(
+        &self,
+        signed: SignedPeerPairAck,
+        peer_site: Option<&str>,
+        peer_trust_domain: Option<&str>,
+    ) -> FedResult<()> {
+        let ack = &signed.payload;
+        if ack.peer_site_id != self.site_id() {
+            return Err(FedError::BadRequest(format!(
+                "PeerPairAck peer_site_id '{}' does not match local site '{}'",
+                ack.peer_site_id,
+                self.site_id()
+            )));
+        }
+        if let Some(expected_site) = peer_site
+            && expected_site != ack.site_id
+        {
+            return Err(FedError::Forbidden(format!(
+                "Peer SVID site '{expected_site}' does not match ack.site_id '{}'",
+                ack.site_id
+            )));
+        }
+        if let Some(cert_td) = peer_trust_domain
+            && ack.trust_domain.as_deref() != Some(cert_td)
+        {
+            return Err(FedError::Forbidden(format!(
+                "Peer SVID trust_domain '{cert_td}' does not match ack.trust_domain {:?}",
+                ack.trust_domain
+            )));
+        }
+
+        verify_signed_peer_pair_ack(&signed, &ack.public_key_b64)
+            .map_err(|e| FedError::Forbidden(format!("PeerPairAck signature verification failed: {e}")))?;
+
+        let validated_endpoint = if ack.approved {
+            Some(validate_peer_endpoint_url(
+                &ack.endpoint,
+                self.config.allow_loopback_peers,
+            )?)
+        } else {
+            None
+        };
+
+        let nonce_str = ack.pair_nonce.to_string();
+        let mut tx = self.db.begin_write().await?;
+
+        let req_row = sqlx::query(
+            "SELECT id, peer_public_key_b64, peer_site_uuid, peer_trust_domain
+             FROM fed_peer_requests
+             WHERE site_id = $1 AND peer_site_id = $2 AND pair_nonce = $3
+               AND direction = 'outbound' AND status = 'pending'
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&ack.site_id)
+        .bind(&nonce_str)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            FedError::conflict(format!(
+                "Unsolicited or stale PeerPairAck for ({}, {})",
+                ack.site_id, nonce_str
+            ))
+        })?;
+
+        let req_id: String = req_row.get(0);
+        let expected_pk: String = req_row.get(1);
+        let expected_td: Option<String> = req_row.get(3);
+        if expected_pk != ack.public_key_b64 {
+            return Err(FedError::conflict(format!(
+                "PeerPairAck public_key_b64 does not match initiated peer '{}'",
+                ack.site_id
+            )));
+        }
+        if let (Some(etd), Some(atd)) = (expected_td.as_deref(), ack.trust_domain.as_deref())
+            && etd != atd
+        {
+            return Err(FedError::conflict(format!(
+                "PeerPairAck trust_domain '{atd}' does not match initiated trust_domain '{etd}'"
+            )));
+        }
+
         let new_status = if ack.approved { "approved" } else { "rejected" };
         let decided_at = Utc::now().to_rfc3339();
         sqlx::query(
             "UPDATE fed_peer_requests
              SET status = $3, decided_by = $4, decided_at = $5
-             WHERE site_id = $1 AND peer_site_id = $2 AND direction = 'outbound' AND status = 'pending'",
+             WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
-        .bind(&ack.peer_site_id)
+        .bind(&req_id)
         .bind(new_status)
-        .bind(&ack.peer_site_id)
+        .bind(&ack.site_id)
         .bind(&decided_at)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await?;
 
-        if ack.approved
-            && let Some(entry) = ack.responder_entry
-        {
-            self.pin_and_verify_remote_site(
-                &entry.site_id,
-                entry.site_uuid,
-                entry.trust_domain.as_deref(),
-                &entry.public_key_b64,
+        if ack.approved {
+            self.pin_and_verify_remote_site_tx(
+                &mut *tx,
+                &ack.site_id,
+                Some(ack.site_uuid),
+                ack.trust_domain.as_deref(),
+                &ack.public_key_b64,
             )
             .await?;
-            self.upsert_directory_site(&entry).await?;
+
+            let dir_entry = if let Some(mut entry) = ack.responder_entry.clone() {
+                if entry.site_id != ack.site_id
+                    || entry.public_key_b64 != ack.public_key_b64
+                {
+                    return Err(FedError::conflict(
+                        "PeerPairAck responder_entry identity mismatch".into(),
+                    ));
+                }
+                entry.endpoint = validated_endpoint.unwrap_or(entry.endpoint);
+                entry.site_uuid = Some(ack.site_uuid);
+                entry.trust_domain = ack.trust_domain.clone();
+                entry
+            } else {
+                SiteDirectoryEntry {
+                    site_id: ack.site_id.clone(),
+                    endpoint: validated_endpoint.unwrap_or_else(|| ack.endpoint.clone()),
+                    public_key_b64: ack.public_key_b64.clone(),
+                    site_uuid: Some(ack.site_uuid),
+                    trust_domain: ack.trust_domain.clone(),
+                    description: String::new(),
+                    features: SiteFeatures::default(),
+                    refreshed_at: Utc::now(),
+                }
+            };
+            self.upsert_pinned_directory_site_tx(&mut *tx, &dir_entry)
+                .await?;
         }
+
+        tx.commit().await?;
         Ok(())
     }
 
-    fn pairing_http_client(&self, endpoint: &str) -> FedResult<reqwest::Client> {
-        if endpoint.trim().starts_with("https://")
-            && let Some(svid) = &self.config.spiffe_svid
-        {
-            return crate::spiffe::build_reqwest_client(
-                svid,
-                self.config.spiffe_trust_domains.clone(),
-                None,
-                Duration::from_secs(15),
-            )
-            .map_err(FedError::Internal);
-        }
-        Ok(self.http_client.clone())
-    }
-
-    /// Initiate outbound peer pairing against `peer_endpoint` (requires site admin).
+    /// Initiate outbound peer pairing against `peer_endpoint` (requires site admin, §3.1).
     pub async fn initiate_peer_pairing(
         &self,
         actor: &Actor,
         peer_endpoint: &str,
     ) -> FedResult<PeerRequestRecord> {
-        if !self.is_site_admin(actor) {
-            return Err(FedError::Forbidden(
-                "Only a site admin may initiate peer pairing".into(),
-            ));
+        {
+            let mut conn = self.db.pool().acquire().await?;
+            if !self.is_site_admin_tx(&mut conn, actor).await? {
+                return Err(FedError::Forbidden(
+                    "Only a site admin may initiate peer pairing".into(),
+                ));
+            }
         }
-        let endpoint = peer_endpoint.trim().trim_end_matches('/').to_owned();
-        if endpoint.is_empty() {
-            return Err(FedError::BadRequest("Peer endpoint must not be empty".into()));
-        }
+        let endpoint = validate_peer_endpoint_url(peer_endpoint, self.config.allow_loopback_peers)?;
 
-        let client = self.pairing_http_client(&endpoint)?;
+        let discovery_client = if let Some(svid) = &self.config.spiffe_svid {
+            crate::spiffe::build_reqwest_client(
+                svid,
+                self.config.spiffe_trust_domains.clone(),
+                None,
+                Duration::from_secs(15),
+            )
+            .map_err(FedError::Internal)?
+        } else {
+            self.http_client.clone()
+        };
         let site_url = format!("{endpoint}/fed/v1/site");
-        let site_info: Value = client
+        let site_info: Value = discovery_client
             .get(&site_url)
             .send()
             .await
@@ -1700,6 +2414,20 @@ impl FederationEngine {
                 FedError::Unavailable("Peer /fed/v1/site missing public_key_b64".into())
             })?
             .to_owned();
+        let _ = decode_ml_dsa_44_public_key(&peer_pk)
+            .map_err(|e| FedError::BadRequest(format!("Peer /fed/v1/site invalid ML-DSA-44 key: {e}")))?;
+
+        let peer_uuid = site_info
+            .get("site_uuid")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .unwrap_or_else(|| derive_site_uuid(&peer_pk));
+        if peer_uuid != derive_site_uuid(&peer_pk) {
+            return Err(FedError::conflict(
+                "Peer /fed/v1/site site_uuid does not match public_key_b64 derivation".into(),
+            ));
+        }
+
         let peer_description = site_info
             .get("description")
             .and_then(Value::as_str)
@@ -1710,10 +2438,6 @@ impl FederationEngine {
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        let peer_uuid_opt = site_info
-            .get("site_uuid")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok());
         let peer_td = site_info
             .get("trust_domain")
             .and_then(Value::as_str)
@@ -1723,8 +2447,16 @@ impl FederationEngine {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        self.pin_and_verify_remote_site(&peer_site_id, peer_uuid_opt, peer_td.as_deref(), &peer_pk)
-            .await?;
+        // Verify against any existing 1:1 pin BEFORE proceeding (do NOT pin before peer accepts).
+        if let Some(existing_pin) = self.resolve_pinned_peer(&peer_site_id).await?
+            && (existing_pin.public_key_b64 != peer_pk
+                || existing_pin.trust_domain.as_deref() != peer_td.as_deref()
+                || existing_pin.site_uuid != Some(peer_uuid))
+        {
+            return Err(FedError::conflict(format!(
+                "Pinned identity mismatch for peer '{peer_site_id}'"
+            )));
+        }
 
         let (local_spiffe_id, local_td) = match &self.config.spiffe_svid {
             Some(svid) => {
@@ -1736,6 +2468,8 @@ impl FederationEngine {
             }
             None => (None, None),
         };
+        let pair_nonce = Uuid::new_v4();
+        let nonce_str = pair_nonce.to_string();
         let payload = PeerPairRequestPayload {
             site_id: self.site_id().to_owned(),
             site_uuid: self.identity.site_uuid(),
@@ -1745,24 +2479,82 @@ impl FederationEngine {
             features: self.config.features.clone(),
             spiffe_id: local_spiffe_id,
             trust_domain: local_td,
+            pair_nonce,
         };
+        let signed_pair = self
+            .identity
+            .sign_peer_pair(payload)
+            .map_err(FedError::Internal)?;
 
-        let pair_url = format!("{endpoint}/fed/v1/peers/pair");
-        let resp = client
+        // Insert outbound pending request BEFORE sending so an immediate async /peer/pair/ack correlates.
+        let id = Uuid::new_v4().to_string();
+        let now_iso = Utc::now().to_rfc3339();
+        let peer_uuid_str = peer_uuid.to_string();
+        let features_json = to_json(&peer_features)?;
+        sqlx::query(
+            "INSERT INTO fed_peer_requests
+                (id, site_id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
+                 peer_public_key_b64, peer_endpoint, peer_description, peer_features_json,
+                 pair_nonce, direction, status, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'outbound', 'pending', $12)",
+        )
+        .bind(&id)
+        .bind(self.site_id())
+        .bind(&peer_site_id)
+        .bind(&peer_uuid_str)
+        .bind(peer_spiffe_id.as_deref())
+        .bind(peer_td.as_deref())
+        .bind(&peer_pk)
+        .bind(&endpoint)
+        .bind(&peer_description)
+        .bind(&features_json)
+        .bind(&nonce_str)
+        .bind(&now_iso)
+        .execute(self.db.pool())
+        .await?;
+
+        let client = self.http_client_for_pairing_target(
+            &peer_site_id,
+            peer_td.as_deref(),
+            &endpoint,
+        )?;
+        let pair_url = format!("{endpoint}/fed/v1/peer/pair");
+        let resp = match client
             .post(&pair_url)
-            .json(&payload)
+            .header("x-misakas-peer-site", self.site_id())
+            .json(&signed_pair)
             .send()
             .await
-            .map_err(|e| FedError::Unavailable(format!("Failed to post pair request: {e}")))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = sqlx::query("DELETE FROM fed_peer_requests WHERE id = $1 AND status = 'pending'")
+                    .bind(&id)
+                    .execute(self.db.pool())
+                    .await;
+                return Err(FedError::Unavailable(format!(
+                    "Failed to post pair request: {e}"
+                )));
+            }
+        };
+
         if resp.status().as_u16() == 409 {
+            let _ = sqlx::query("DELETE FROM fed_peer_requests WHERE id = $1 AND status = 'pending'")
+                .bind(&id)
+                .execute(self.db.pool())
+                .await;
             return Err(FedError::conflict(format!(
                 "Peer {peer_site_id} rejected pairing due to identity/key conflict"
             )));
         }
         if !resp.status().is_success() {
+            let code = resp.status();
+            let _ = sqlx::query("DELETE FROM fed_peer_requests WHERE id = $1 AND status = 'pending'")
+                .bind(&id)
+                .execute(self.db.pool())
+                .await;
             return Err(FedError::Unavailable(format!(
-                "Peer pair request returned HTTP {}",
-                resp.status()
+                "Peer pair request returned HTTP {code}"
             )));
         }
         let resp_val: Value = resp
@@ -1781,51 +2573,49 @@ impl FederationEngine {
             })
             .unwrap_or(false);
 
-        let now_iso = Utc::now().to_rfc3339();
-        let status = if approved { "approved" } else { "pending" };
-        let decided_by = approved.then(|| peer_site_id.clone());
-        let decided_at = approved.then(|| now_iso.clone());
-        let id = Uuid::new_v4().to_string();
-        let peer_uuid_str = peer_uuid_opt
-            .unwrap_or_else(Uuid::nil)
-            .to_string();
-        let features_json = to_json(&peer_features)?;
-
-        sqlx::query(
-            "INSERT INTO fed_peer_requests
-                (id, site_id, peer_site_id, peer_site_uuid, peer_spiffe_id,
-                 peer_public_key_b64, peer_endpoint, peer_description, peer_features_json,
-                 direction, status, decided_by, decided_at, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'outbound', $10, $11, $12, $13)",
-        )
-        .bind(&id)
-        .bind(self.site_id())
-        .bind(&peer_site_id)
-        .bind(&peer_uuid_str)
-        .bind(peer_spiffe_id.as_deref())
-        .bind(&peer_pk)
-        .bind(&endpoint)
-        .bind(&peer_description)
-        .bind(&features_json)
-        .bind(status)
-        .bind(decided_by.as_deref())
-        .bind(decided_at.as_deref())
-        .bind(&now_iso)
-        .execute(self.db.pool())
-        .await?;
+        let mut status = "pending".to_owned();
+        let mut decided_by = None;
+        let mut decided_at = None;
 
         if approved {
-            self.upsert_directory_site(&SiteDirectoryEntry {
-                site_id: peer_site_id.clone(),
-                endpoint: endpoint.clone(),
-                public_key_b64: peer_pk.clone(),
-                site_uuid: peer_uuid_opt,
-                trust_domain: peer_td,
-                description: peer_description.clone(),
-                features: peer_features,
-                refreshed_at: Utc::now(),
-            })
+            let decided_ts = Utc::now().to_rfc3339();
+            let mut tx = self.db.begin_write().await?;
+            self.pin_and_verify_remote_site_tx(
+                &mut *tx,
+                &peer_site_id,
+                Some(peer_uuid),
+                peer_td.as_deref(),
+                &peer_pk,
+            )
             .await?;
+            self.upsert_pinned_directory_site_tx(
+                &mut *tx,
+                &SiteDirectoryEntry {
+                    site_id: peer_site_id.clone(),
+                    endpoint: endpoint.clone(),
+                    public_key_b64: peer_pk.clone(),
+                    site_uuid: Some(peer_uuid),
+                    trust_domain: peer_td.clone(),
+                    description: peer_description.clone(),
+                    features: peer_features,
+                    refreshed_at: Utc::now(),
+                },
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE fed_peer_requests
+                 SET status = 'approved', decided_by = $2, decided_at = $3
+                 WHERE id = $1",
+            )
+            .bind(&id)
+            .bind(&peer_site_id)
+            .bind(&decided_ts)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            status = "approved".to_owned();
+            decided_by = Some(peer_site_id.clone());
+            decided_at = Some(decided_ts);
         }
 
         Ok(PeerRequestRecord {
@@ -1833,22 +2623,136 @@ impl FederationEngine {
             peer_site_id,
             peer_site_uuid: peer_uuid_str,
             peer_spiffe_id,
+            peer_trust_domain: peer_td,
             peer_public_key_b64: peer_pk,
             peer_endpoint: endpoint,
             peer_description,
+            pair_nonce: nonce_str,
             direction: "outbound".to_owned(),
-            status: status.to_owned(),
+            status,
             decided_by,
             decided_at,
             created_at: now_iso,
         })
     }
+
+    /// Upsert a site directory entry during verified pairing (allowed to set pinned site metadata).
+    pub(crate) async fn upsert_pinned_directory_site_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        entry: &SiteDirectoryEntry,
+    ) -> FedResult<()> {
+        let features_str = to_json(&entry.features)?;
+        let refreshed_ms = dt_to_ms(entry.refreshed_at);
+        let uuid_str = entry.site_uuid.map(|u| u.to_string());
+        sqlx::query(
+            "INSERT INTO fed_directory_sites
+                (site_id, remote_site_id, endpoint, public_key_b64, site_uuid, trust_domain,
+                 description, features, refreshed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (site_id, remote_site_id) DO UPDATE SET
+                endpoint = excluded.endpoint,
+                public_key_b64 = excluded.public_key_b64,
+                site_uuid = COALESCE(excluded.site_uuid, fed_directory_sites.site_uuid),
+                trust_domain = COALESCE(excluded.trust_domain, fed_directory_sites.trust_domain),
+                description = excluded.description,
+                features = excluded.features,
+                refreshed_at = excluded.refreshed_at",
+        )
+        .bind(self.site_id())
+        .bind(&entry.site_id)
+        .bind(&entry.endpoint)
+        .bind(&entry.public_key_b64)
+        .bind(uuid_str.as_deref())
+        .bind(entry.trust_domain.as_deref())
+        .bind(&entry.description)
+        .bind(&features_str)
+        .bind(refreshed_ms)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+}
+
+fn row_to_agent_policy(row: &sqlx::sqlite::SqliteRow) -> FedResult<AgentPolicyRule> {
+    let allow: Vec<String> = serde_json::from_value(parse_json(row.get::<&str, _>(2))?)
+        .map_err(|e| FedError::Internal(e.into()))?;
+    let hold: Vec<String> = serde_json::from_value(parse_json(row.get::<&str, _>(3))?)
+        .map_err(|e| FedError::Internal(e.into()))?;
+    let approvers: Vec<String> = serde_json::from_value(parse_json(row.get::<&str, _>(4))?)
+        .map_err(|e| FedError::Internal(e.into()))?;
+    Ok(AgentPolicyRule {
+        agent_address: row.get(0),
+        access_mode: row.get(1),
+        allow,
+        hold,
+        approvers,
+        sharable: row.get::<i64, _>(5) != 0,
+        unmatched_action: row.get(6),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::federation::SiteConfig;
+    use crate::federation::crypto::SiteIdentity;
+
+    #[test]
+    fn endpoint_validation_enforces_https_and_rejects_loopback_and_link_local() {
+        assert!(validate_peer_endpoint_url("https://site-b.internal:8788", false).is_ok());
+        assert!(validate_peer_endpoint_url("http://site-b.internal:8788", false).is_err());
+        assert!(validate_peer_endpoint_url("https://user@site-b.internal:8788", false).is_err());
+        assert!(validate_peer_endpoint_url("https://site-b.internal:8788/path", false).is_err());
+        assert!(validate_peer_endpoint_url("https://site-b.internal:8788?q=1", false).is_err());
+        assert!(validate_peer_endpoint_url("https://169.254.169.254:8788", true).is_err());
+        assert!(validate_peer_endpoint_url("https://[fe80::1]:8788", true).is_err());
+        assert!(validate_peer_endpoint_url("https://127.0.0.1:8788", false).is_err());
+        assert!(validate_peer_endpoint_url("https://127.0.0.1:8788", true).is_ok());
+        assert!(validate_peer_endpoint_url("https://localhost:8788", false).is_err());
+        assert!(validate_peer_endpoint_url("https://localhost:8788", true).is_ok());
+    }
+
+    #[test]
+    fn policy_rule_removes_mesh_empty_shortcut_and_checks_caller_held() {
+        let local_site = "site-b";
+        let uid1 = Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap();
+        let uid2 = Uuid::parse_str("22222222-3333-4444-8555-666666666666").unwrap();
+        let uid3 = Uuid::parse_str("33333333-4444-4555-8666-777777777777").unwrap();
+        let target = Address::with_id("planner", &uid1, local_site).unwrap();
+        let alice = Address::with_id("alice", &uid2, "site-a").unwrap();
+        let bob = Address::with_id("bob", &uid3, "site-a").unwrap();
+
+        // Empty mesh rule with unmatched_action = "hold" MUST hold (no empty-list bypass!).
+        let empty_mesh = AgentPolicyRule {
+            agent_address: target.as_canonical(),
+            access_mode: "mesh".into(),
+            allow: vec![],
+            hold: vec![],
+            approvers: vec![],
+            sharable: true,
+            unmatched_action: "hold".into(),
+        };
+        assert!(matches!(
+            evaluate_policy_rule(&empty_mesh, local_site, &target, &alice, None, None),
+            AgentAccessDecision::Hold { .. }
+        ));
+
+        // caller_held: invoked_by is allowed, but intermediate caller is in hold!
+        let indirect_rule = AgentPolicyRule {
+            agent_address: target.as_canonical(),
+            access_mode: "mesh".into(),
+            allow: vec![bob.as_canonical()],
+            hold: vec![alice.as_canonical()],
+            approvers: vec![],
+            sharable: true,
+            unmatched_action: "reject".into(),
+        };
+        assert!(matches!(
+            evaluate_policy_rule(&indirect_rule, local_site, &target, &alice, Some(&bob), None),
+            AgentAccessDecision::Hold { .. }
+        ));
+    }
 
     async fn test_engine(
         site_id: &str,
@@ -1872,200 +2776,91 @@ mod tests {
         };
         let cfg = SiteConfig::builder()
             .site_id(site_id)
-            .endpoint(format!("http://127.0.0.1:8787"))
+            .endpoint("https://127.0.0.1:8788")
             .database_url(":memory:")
             .mode(mode)
             .admins(admins)
             .auto_accept_peers(auto_accept_peers)
+            .allow_loopback_peers(true)
             .spiffe_svid(spiffe_svid)
             .build();
         FederationEngine::open(cfg).await.unwrap()
     }
 
     #[tokio::test]
-    async fn site_admin_and_local_mode_checks() {
-        let local = test_engine("home", DeploymentMode::Local, vec![], vec![]).await;
-        assert!(local.is_local_mode());
-        let owner = Actor {
-            address: "owner@home".parse().unwrap(),
-            is_human: true,
-            user_id: None,
-        };
-        let bot = Actor {
-            address: "codex@home".parse().unwrap(),
-            is_human: false,
-            user_id: None,
-        };
-        assert!(local.is_site_admin(&owner));
-        assert!(!local.is_site_admin(&bot));
-
-        let fed = test_engine(
-            "us-site-01",
-            DeploymentMode::Federation,
-            vec!["alice@us-site-01".into()],
-            vec![],
-        )
-        .await;
-        assert!(!fed.is_local_mode());
-        let alice = Actor {
-            address: "alice@us-site-01".parse().unwrap(),
-            is_human: true,
-            user_id: None,
-        };
-        let bob = Actor {
-            address: "bob@us-site-01".parse().unwrap(),
-            is_human: true,
-            user_id: None,
-        };
-        assert!(fed.is_site_admin(&alice));
-        assert!(!fed.is_site_admin(&bob));
-    }
-
-    #[tokio::test]
-    async fn same_site_resource_sharing_and_agent_acl_policy() {
-        let site1 = test_engine(
-            "us-site-01",
-            DeploymentMode::Federation,
-            vec!["alice@us-site-01".into()],
-            vec![],
-        )
-        .await;
-        let site3 = test_engine(
-            "us-site-03",
-            DeploymentMode::Federation,
-            vec!["bob@us-site-03".into()],
-            vec![],
-        )
-        .await;
-
-        site1
-            .upsert_agent_policy(&AgentPolicyRule {
-                agent_address: "claude@us-site-01".into(),
-                access_mode: "mesh".into(),
-                allow: vec!["bob@us-site-03".into()],
-                hold: vec!["*@us-site-02".into()],
-                approvers: vec!["alice@us-site-01".into()],
-                sharable: true,
-                unmatched_action: "reject".into(),
-            })
-            .await
-            .unwrap();
-
-        let claude: Address = "claude@us-site-01".parse().unwrap();
-        let bob_addr: Address = "bob@us-site-03".parse().unwrap();
-        let tim_site3: Address = "tim@us-site-03".parse().unwrap();
-        let tim_site2: Address = "tim@us-site-02".parse().unwrap();
-
-        let bob_actor = Actor {
-            address: bob_addr.clone(),
-            is_human: true,
-            user_id: None,
-        };
-        // Cross-site share must be forbidden!
-        assert!(matches!(
-            site3
-                .grant_resource_share(&bob_actor, &claude, &tim_site2)
-                .await,
-            Err(FedError::Forbidden(_))
-        ));
-
-        // Same-site share succeeds
-        let share = site3
-            .grant_resource_share(&bob_actor, &claude, &tim_site3)
-            .await
-            .unwrap();
-        assert_eq!(
-            site3.resolve_outbound_sponsor(&tim_site3, &claude).await.unwrap(),
-            Some(bob_addr.clone())
-        );
-        // Never resolves sponsor for cross-site caller
-        assert_eq!(
-            site3.resolve_outbound_sponsor(&tim_site2, &claude).await.unwrap(),
-            None
-        );
-
-        // Destination evaluates sponsored call vs unsponsored hold/reject
-        assert_eq!(
-            site1
-                .evaluate_agent_access(&claude, &tim_site3, None, Some(&bob_addr))
-                .await
-                .unwrap(),
-            AgentAccessDecision::Allow {
-                sponsor: Some(bob_addr.clone()),
-            }
-        );
-        assert!(matches!(
-            site1
-                .evaluate_agent_access(&claude, &tim_site2, None, None)
-                .await
-                .unwrap(),
-            AgentAccessDecision::Hold { .. }
-        ));
-        assert!(matches!(
-            site1
-                .evaluate_agent_access(&claude, &"stranger@us-site-99".parse().unwrap(), None, None)
-                .await
-                .unwrap(),
-            AgentAccessDecision::Reject { .. }
-        ));
-
-        site3.revoke_resource_share(&bob_actor, &share.id).await.unwrap();
-        assert_eq!(
-            site3.resolve_outbound_sponsor(&tim_site3, &claude).await.unwrap(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn pin_and_peer_pairing_detects_conflicts_and_auto_accepts() {
+    async fn strict_1to1_pinning_and_signed_pair_validation() {
         let engine = test_engine(
-            "us-site-01",
+            "site-a",
             DeploymentMode::Federation,
-            vec!["alice@us-site-01".into()],
-            vec!["spiffe://corp.org/site/trusted-*".into()],
+            vec!["alice@site-a~*".into()],
+            vec!["spiffe://misakas.test/site/site-b".into()],
         )
         .await;
 
-        let u1 = Uuid::new_v4();
-        let u2 = Uuid::new_v4();
-        engine
-            .pin_and_verify_remote_site("laptop", Some(u1), Some("corp.org"), "pk1")
-            .await
-            .unwrap();
-        // Same key & trust domain ok
-        engine
-            .pin_and_verify_remote_site("laptop", Some(u1), Some("corp.org"), "pk1")
-            .await
-            .unwrap();
-        // Different key, same trust domain -> conflict
-        assert!(matches!(
-            engine
-                .pin_and_verify_remote_site("laptop", Some(u2), Some("corp.org"), "pk2")
-                .await,
-            Err(FedError::Conflict { .. })
-        ));
-        // Different key, different trust domain, distinct uuid -> allowed
-        engine
-            .pin_and_verify_remote_site("laptop", Some(u2), Some("other.org"), "pk2")
-            .await
+        let id_b = SiteIdentity::generate("site-b");
+        let signed_pair = id_b
+            .sign_peer_pair(PeerPairRequestPayload {
+                site_id: "site-b".into(),
+                site_uuid: id_b.site_uuid(),
+                endpoint: "https://127.0.0.1:9999".into(),
+                public_key_b64: id_b.public_key_b64(),
+                description: "Site B".into(),
+                features: SiteFeatures::default(),
+                spiffe_id: Some("spiffe://misakas.test/site/site-b".into()),
+                trust_domain: Some("misakas.test".into()),
+                pair_nonce: Uuid::new_v4(),
+            })
             .unwrap();
 
         let rec = engine
             .receive_peer_pair_request(
-                PeerPairRequestPayload {
-                    site_id: "trusted-02".into(),
-                    site_uuid: Uuid::new_v4(),
-                    endpoint: "https://127.0.0.1:9999".into(),
-                    public_key_b64: "pk-trusted".into(),
-                    description: "Trusted node".into(),
-                    features: SiteFeatures::default(),
-                    spiffe_id: Some("spiffe://corp.org/site/trusted-02".into()),
-                    trust_domain: Some("corp.org".into()),
-                },
-                Some("spiffe://corp.org/site/trusted-02"),
+                signed_pair.clone(),
+                Some("site-b"),
+                Some("spiffe://misakas.test/site/site-b"),
+                Some("misakas.test"),
             )
             .await
             .unwrap();
         assert_eq!(rec.status, "approved");
+
+        // Duplicate pair_nonce rejected
+        assert!(matches!(
+            engine
+                .receive_peer_pair_request(
+                    signed_pair,
+                    Some("site-b"),
+                    Some("spiffe://misakas.test/site/site-b"),
+                    Some("misakas.test"),
+                )
+                .await,
+            Err(FedError::Conflict { .. })
+        ));
+
+        // Key substitution for same site_id rejected (409 Conflict)
+        let id_b_rogue = SiteIdentity::generate("site-b");
+        let rogue_pair = id_b_rogue
+            .sign_peer_pair(PeerPairRequestPayload {
+                site_id: "site-b".into(),
+                site_uuid: id_b_rogue.site_uuid(),
+                endpoint: "https://127.0.0.1:9998".into(),
+                public_key_b64: id_b_rogue.public_key_b64(),
+                description: "Rogue".into(),
+                features: SiteFeatures::default(),
+                spiffe_id: Some("spiffe://misakas.test/site/site-b".into()),
+                trust_domain: Some("misakas.test".into()),
+                pair_nonce: Uuid::new_v4(),
+            })
+            .unwrap();
+        assert!(matches!(
+            engine
+                .receive_peer_pair_request(
+                    rogue_pair,
+                    Some("site-b"),
+                    Some("spiffe://misakas.test/site/site-b"),
+                    Some("misakas.test"),
+                )
+                .await,
+            Err(FedError::Conflict { .. })
+        ));
     }
 }
