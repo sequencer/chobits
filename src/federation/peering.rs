@@ -965,6 +965,7 @@ impl FederationEngine {
         .await
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn evaluate_agent_access_tx(
         &self,
         conn: &mut SqliteConnection,
@@ -1259,6 +1260,7 @@ impl FederationEngine {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn record_resource_request_tx(
         &self,
         conn: &mut SqliteConnection,
@@ -2329,7 +2331,7 @@ impl FederationEngine {
                     || entry.public_key_b64 != ack.public_key_b64
                 {
                     return Err(FedError::conflict(
-                        "PeerPairAck responder_entry identity mismatch".into(),
+                        "PeerPairAck responder_entry identity mismatch",
                     ));
                 }
                 entry.endpoint = validated_endpoint.unwrap_or(entry.endpoint);
@@ -2424,7 +2426,7 @@ impl FederationEngine {
             .unwrap_or_else(|| derive_site_uuid(&peer_pk));
         if peer_uuid != derive_site_uuid(&peer_pk) {
             return Err(FedError::conflict(
-                "Peer /fed/v1/site site_uuid does not match public_key_b64 derivation".into(),
+                "Peer /fed/v1/site site_uuid does not match public_key_b64 derivation",
             ));
         }
 
@@ -2783,6 +2785,8 @@ mod tests {
             .auto_accept_peers(auto_accept_peers)
             .allow_loopback_peers(true)
             .spiffe_svid(spiffe_svid)
+            .worker_token(Some("test-worker-token".into()))
+            .auth_proxy_token(Some("test-proxy-token".into()))
             .build();
         FederationEngine::open(cfg).await.unwrap()
     }

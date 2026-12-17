@@ -8,7 +8,7 @@ use crate::federation::blobs::is_blob_authorized_for_peer;
 use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
 use crate::federation::gate::{HoldDecisionRequest, HoldRecord};
 use crate::federation::mail::{
-    EditPendingRequestBody, PeerControlAction, SubmitMessageRequest,
+    EditPendingRequestBody, RemoteControlBody, SubmitMessageRequest,
 };
 use crate::federation::studio_store::{
     CreateProjectReq, CreateThreadReq, CreateVirtualDirReq, DecideHoldReq, PeerAgentProxyReq,
@@ -1074,21 +1074,12 @@ async fn withdraw_request(
     Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
 }
 
-#[derive(Deserialize)]
-struct RemoteControlBody {
-    target_recipient: Address,
-    message_id: String,
-    action: PeerControlAction,
-}
-
 async fn remote_control(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Json(body): Json<RemoteControlBody>,
 ) -> FedResult<(StatusCode, Json<Value>)> {
-    let resp = engine
-        .request_remote_control(&actor, &body.target_recipient, &body.message_id, body.action)
-        .await?;
+    let resp = engine.request_remote_control(&actor, body).await?;
     Ok((StatusCode::ACCEPTED, Json(resp)))
 }
 

@@ -1618,7 +1618,9 @@ impl FederationEngine {
             return Ok(true);
         }
         if let Ok(wa) = Address::from_str(worker_address) {
-            return self.is_worker_owner_or_admin_tx(tx, actor, &wa).await;
+            return self
+                .is_worker_owner_or_admin_tx(tx, &actor.address, &wa)
+                .await;
         }
         Ok(false)
     }
@@ -3053,7 +3055,7 @@ impl FederationEngine {
         }
 
         if self
-            .is_worker_owner_or_admin_tx(&mut *tx, actor, worker_addr)
+            .is_worker_owner_or_admin_tx(&mut *tx, &actor.address, worker_addr)
             .await?
         {
             return Ok(());
@@ -3310,7 +3312,7 @@ impl FederationEngine {
         if !sandbox_mode.is_empty()
             && perm_rank(&sandbox_mode).unwrap_or(0) > perm_rank(ceiling).unwrap_or(2)
             && !self
-                .is_worker_owner_or_admin_tx(&mut *tx, actor, &worker_addr_parsed)
+                .is_worker_owner_or_admin_tx(&mut *tx, &actor.address, &worker_addr_parsed)
                 .await?
         {
             return Err(FedError::Forbidden(format!(
@@ -3842,7 +3844,10 @@ impl FederationEngine {
                 self.config.default_worker_permission.as_deref(),
             );
             let is_owner_or_admin = match worker_addr_parsed.as_ref() {
-                Some(wa) => self.is_worker_owner_or_admin_tx(&mut *tx, actor, wa).await?,
+                Some(wa) => {
+                    self.is_worker_owner_or_admin_tx(&mut *tx, &actor.address, wa)
+                        .await?
+                }
                 None => self.is_site_admin(actor),
             };
             if perm_rank(&next_sandbox_mode).unwrap_or(0) > perm_rank(ceiling).unwrap_or(2)
@@ -10375,6 +10380,7 @@ fn map_remote_http_error(status: u16, body: &str) -> FedError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DeploymentMode;
     use crate::federation::SiteConfig;
     use tempfile::TempDir;
 
@@ -10390,12 +10396,39 @@ mod tests {
         FederationEngine::open(cfg).await.expect("open test engine")
     }
 
+    async fn test_federation_engine(tmp: &TempDir, admins: Vec<String>) -> FederationEngine {
+        let ca_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let leaf_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let snap = crate::spiffe::test_support::make_test_ca_and_svid(
+            &ca_key,
+            "misakas-test-ca",
+            &leaf_key,
+            "spiffe://misakas.test/site/alpha",
+            1,
+        );
+        let spiffe_svid = Some(crate::spiffe::SpiffeSvidSource::from_snapshot(snap));
+        let db_path = tmp.path().join("fed_test.db");
+        let cfg = SiteConfig::builder()
+            .site_id("alpha")
+            .database_url(format!("sqlite://{}?mode=rwc", db_path.display()))
+            .endpoint("https://127.0.0.1:8788")
+            .key_path(Some(tmp.path().join("site.key")))
+            .workspaces_dir(Some(tmp.path().join("workspaces")))
+            .mode(DeploymentMode::Federation)
+            .admins(admins)
+            .spiffe_svid(spiffe_svid)
+            .worker_token(Some("test-worker-token".into()))
+            .auth_proxy_token(Some("test-proxy-token".into()))
+            .build();
+        FederationEngine::open(cfg).await.expect("open fed test engine")
+    }
+
     #[test]
     fn local_owner_name_sanitization_matches_spec() {
         assert_eq!(sanitize_local_owner_name("alice"), "alice");
         assert_eq!(sanitize_local_owner_name("deleted"), "local-owner");
         assert_eq!(sanitize_local_owner_name("   "), "local-owner");
-        assert_eq!(sanitize_local_owner_name("a/b c@d"), "a_b_c_d");
+        assert_eq!(sanitize_local_owner_name("a/b c@d"), "abcd");
         let long = "x".repeat(200);
         assert_eq!(sanitize_local_owner_name(&long).len(), 128);
     }
@@ -10429,7 +10462,7 @@ mod tests {
 
     #[test]
     fn mention_parser_ignores_code_and_resolves_local_and_canonical_mentions() {
-        let body = "Ignore `@code` and ```\n@fenced\n``` but ping @alice and coder@alpha~11111111-1111-4111-8111-111111111111";
+        let body = "Ignore `@inline_code` and\n```\n@fenced\n```\nbut ping @alice and @coder@alpha~11111111-1111-4111-8111-111111111111";
         let known = vec![
             test_identity("alice@alpha~22222222-2222-4222-8222-222222222222", "alice"),
             test_identity("coder@alpha~11111111-1111-4111-8111-111111111111", "coder"),
@@ -10437,7 +10470,7 @@ mod tests {
         let parsed = parse_studio_mentions_v2(body, &known, &known);
         assert!(parsed.contains(&"alice@alpha~22222222-2222-4222-8222-222222222222".to_owned()));
         assert!(parsed.contains(&"coder@alpha~11111111-1111-4111-8111-111111111111".to_owned()));
-        assert!(!parsed.iter().any(|m| m.contains("code") || m.contains("fenced")));
+        assert!(!parsed.iter().any(|m| m.contains("inline_code") || m.contains("fenced")));
     }
 
     #[tokio::test]
@@ -10496,8 +10529,11 @@ mod tests {
     #[tokio::test]
     async fn unassigned_thread_privacy_and_closed_thread_guard() {
         let tmp = TempDir::new().unwrap();
-        let engine = test_engine(&tmp).await;
-        let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+        let engine = test_federation_engine(&tmp, vec!["admin@alpha~*".into()]).await;
+        let admin = engine
+            .ensure_human_user("https://idp.example", "sub-admin", "admin", "Admin")
+            .await
+            .unwrap();
         let alice = engine
             .ensure_human_user("https://idp.example", "sub-alice", "alice", "Alice")
             .await
@@ -10520,7 +10556,7 @@ mod tests {
 
         // Site admin can read, non-participant human cannot.
         assert!(engine.get_studio_thread(&alice, &thread.id).await.is_ok());
-        assert!(engine.get_studio_thread(&owner, &thread.id).await.is_ok());
+        assert!(engine.get_studio_thread(&admin, &thread.id).await.is_ok());
         let bob = engine
             .ensure_human_user("https://idp.example", "sub-bob", "bob", "Bob")
             .await

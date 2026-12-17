@@ -496,6 +496,7 @@ impl FederationEngine {
         Ok(root.join(slug))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn workspace_key_for_input_snapshot(
         input_snapshot_json: &str,
         fallback_workspace_id: &str,
@@ -2567,6 +2568,123 @@ impl FederationEngine {
             }
         }
         Ok(true)
+    }
+
+    /// Advance `fed_correspondents.mailbox_cursor` contiguously past finalized deliveries
+    /// (§4.3 `advance_contiguous_mailbox_cursor`).
+    pub(crate) async fn advance_contiguous_mailbox_cursor_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        conv_addr: &Address,
+        now: DateTime<Utc>,
+    ) -> FedResult<i64> {
+        let conv_rows = sqlx::query(
+            "SELECT address, mailbox_cursor
+             FROM fed_correspondents
+             WHERE site_id = $1 AND kind = 'conversation'",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let Some((corr_addr_str, initial_cursor)) = conv_rows.into_iter().find_map(|r| {
+            let addr_str: String = r.get(0);
+            let cursor: i64 = r.get(1);
+            Address::from_str(&addr_str)
+                .ok()
+                .filter(|a| same_account_id(a, conv_addr))
+                .map(|_| (addr_str, cursor))
+        }) else {
+            return Ok(0);
+        };
+
+        let now_ms = dt_to_ms(now);
+        let suffix_like = conv_addr
+            .id
+            .as_deref()
+            .map(|id| format!("%@{}~{}", conv_addr.site, id));
+        let rows = sqlx::query(
+            "SELECT seq, COALESCE(bound_child_address, local_recipient) AS eff_addr,
+                    included_in_turn_id, retracted, expires_at, hold_id, pending_request_id
+             FROM fed_mailbox_deliveries
+             WHERE site_id = $1
+               AND seq > $2
+               AND (COALESCE(bound_child_address, local_recipient) = $3
+                    OR ($4 IS NOT NULL AND LOWER(COALESCE(bound_child_address, local_recipient)) LIKE LOWER($4)))
+             ORDER BY seq ASC",
+        )
+        .bind(self.site_id())
+        .bind(initial_cursor)
+        .bind(&corr_addr_str)
+        .bind(suffix_like.as_deref())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut cursor = initial_cursor;
+        for row in rows {
+            let seq: i64 = row.get(0);
+            let eff_addr_str: String = row.get(1);
+            let Ok(eff_addr) = Address::from_str(&eff_addr_str) else {
+                continue;
+            };
+            if !same_account_id(&eff_addr, conv_addr) {
+                continue;
+            }
+            let included_in_turn_id: Option<String> = row.get(2);
+            let retracted = row.get::<i64, _>(3) != 0;
+            let expires_at: Option<i64> = row.get(4);
+            let hold_id: Option<String> = row.get(5);
+            let pending_request_id: Option<String> = row.get(6);
+
+            let finalized = if included_in_turn_id.is_some()
+                || retracted
+                || expires_at.is_some_and(|exp| exp <= now_ms)
+            {
+                true
+            } else if pending_request_id.is_none()
+                && let Some(hid) = hold_id
+            {
+                let h_status: Option<String> =
+                    sqlx::query_scalar("SELECT status FROM fed_holds WHERE id = $1")
+                        .bind(&hid)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                matches!(h_status.as_deref(), Some("rejected" | "invalidated"))
+            } else if let Some(pr_id) = pending_request_id {
+                let p_status: Option<String> =
+                    sqlx::query_scalar("SELECT status FROM fed_pending_requests WHERE id = $1")
+                        .bind(&pr_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                matches!(
+                    p_status.as_deref(),
+                    Some("rejected" | "withdrawn" | "expired")
+                )
+            } else {
+                false
+            };
+
+            if !finalized {
+                break;
+            }
+            cursor = seq;
+        }
+
+        if cursor != initial_cursor {
+            sqlx::query(
+                "UPDATE fed_correspondents
+                 SET mailbox_cursor = $3, updated_at = $4
+                 WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&corr_addr_str)
+            .bind(cursor)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        Ok(cursor)
     }
 
     /// Retract unconsumed passive CC deliveries for `(origin_site, message_id)` (§4.1, §4.2).

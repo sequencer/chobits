@@ -1020,6 +1020,7 @@ impl FederationEngine {
     }
 
     /// Check whether `actor` is an authorized approver for `hold_id` (§4.2).
+    #[allow(dead_code)]
     pub(crate) async fn is_authorized_hold_approver_tx(
         &self,
         conn: &mut SqliteConnection,
@@ -1999,8 +2000,7 @@ impl FederationEngine {
                 if let Some(pr_str) = d_row.get::<Option<String>, _>(8) {
                     let pr_uuid = parse_uuid(&pr_str)?;
                     drop(tx);
-                    return self
-                        .place_manual_hold(actor, Some(pr_uuid), None, reason)
+                    return Box::pin(self.place_manual_hold(actor, Some(pr_uuid), None, reason))
                         .await;
                 }
 

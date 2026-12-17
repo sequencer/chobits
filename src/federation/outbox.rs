@@ -451,6 +451,7 @@ impl FederationEngine {
         Ok((delivered, retried, failed))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn enqueue_outbox_envelope_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -506,6 +507,7 @@ impl FederationEngine {
         Ok(id)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn enqueue_outbox_control_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -537,6 +539,7 @@ impl FederationEngine {
         Ok(id)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn enqueue_outbox_receipt_tx(
         &self,
         tx: &mut SqliteConnection,

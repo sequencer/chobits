@@ -144,6 +144,7 @@ struct AgentRecord {
     permission_updated_at: i64,
     creator_address: String,
     origin_thread_id: Option<String>,
+    #[allow(dead_code)]
     hold_inbound: bool,
     mailbox_cursor: i64,
     harness_binding: HarnessBinding,
@@ -1357,11 +1358,18 @@ impl FederationEngine {
             return Ok(None);
         }
         let conv_str = conv.address.as_canonical();
-        let candidate_seqs: Vec<i64> = sqlx::query_scalar(
-            "SELECT seq FROM fed_mailbox_deliveries
+        let suffix_like = conv
+            .address
+            .id
+            .as_deref()
+            .map(|id| format!("%@{}~{}", conv.address.site, id));
+        let candidate_rows = sqlx::query(
+            "SELECT seq, COALESCE(bound_child_address, local_recipient)
+             FROM fed_mailbox_deliveries
              WHERE site_id = $1
-               AND COALESCE(bound_child_address, local_recipient) = $2
-               AND seq > $3
+               AND (COALESCE(bound_child_address, local_recipient) = $2
+                    OR ($3 IS NOT NULL AND LOWER(COALESCE(bound_child_address, local_recipient)) LIKE LOWER($3)))
+               AND seq > $4
                AND kind = 'result'
                AND delivery_role = 'to'
                AND wake_attempted = 0
@@ -1369,12 +1377,21 @@ impl FederationEngine {
         )
         .bind(self.site_id())
         .bind(&conv_str)
+        .bind(suffix_like.as_deref())
         .bind(conv.mailbox_cursor)
         .fetch_all(&mut *tx)
         .await?;
 
         let mut has_eligible_result = false;
-        for seq in candidate_seqs {
+        for row in candidate_rows {
+            let seq: i64 = row.get(0);
+            let eff_addr_str: String = row.get(1);
+            if Address::from_str(&eff_addr_str)
+                .ok()
+                .is_none_or(|a| !a.same_account_id(&conv.address))
+            {
+                continue;
+            }
             if self.is_eligible_correspondence_tx(&mut *tx, seq, now).await? {
                 has_eligible_result = true;
                 break;
@@ -1509,22 +1526,29 @@ impl FederationEngine {
         now: DateTime<Utc>,
     ) -> FedResult<Vec<CorrespondenceItem>> {
         let conv_str = conv_addr.as_canonical();
+        let suffix_like = conv_addr
+            .id
+            .as_deref()
+            .map(|id| format!("%@{}~{}", conv_addr.site, id));
         let rows = sqlx::query(
             "SELECT md.seq, md.origin_site, md.message_id, md.from_address,
-                    md.delivery_role, md.kind, e.envelope_json, md.received_at
+                    md.delivery_role, md.kind, e.envelope_json, md.received_at,
+                    COALESCE(md.bound_child_address, md.local_recipient) AS eff_addr
              FROM fed_mailbox_deliveries md
              JOIN fed_envelopes e
                ON e.site_id = md.site_id
               AND e.origin_site = md.origin_site
               AND e.message_id = md.message_id
              WHERE md.site_id = $1
-               AND COALESCE(md.bound_child_address, md.local_recipient) = $2
-               AND md.seq > $3
-               AND ($4 IS NULL OR md.seq <> $4)
+               AND (COALESCE(md.bound_child_address, md.local_recipient) = $2
+                    OR ($3 IS NOT NULL AND LOWER(COALESCE(md.bound_child_address, md.local_recipient)) LIKE LOWER($3)))
+               AND md.seq > $4
+               AND ($5 IS NULL OR md.seq <> $5)
              ORDER BY md.seq ASC",
         )
         .bind(self.site_id())
         .bind(&conv_str)
+        .bind(suffix_like.as_deref())
         .bind(mailbox_cursor)
         .bind(exclude_seq)
         .fetch_all(&mut *tx)
@@ -1532,6 +1556,13 @@ impl FederationEngine {
 
         let mut items = Vec::new();
         for row in rows {
+            let eff_addr_str: String = row.get(8);
+            if Address::from_str(&eff_addr_str)
+                .ok()
+                .is_none_or(|a| !a.same_account_id(conv_addr))
+            {
+                continue;
+            }
             let seq: i64 = row.get(0);
             if !self.is_eligible_correspondence_tx(&mut *tx, seq, now).await? {
                 continue;
@@ -1574,6 +1605,7 @@ impl FederationEngine {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn materialize_expired_state_conv_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -2588,7 +2620,7 @@ impl FederationEngine {
         let att_worker_id: String = att_row.get(1);
         let att_worker_instance = parse_uuid(att_row.get::<&str, _>(2))?;
         let att_harness: String = att_row.get(3);
-        let mut att_status: String = att_row.get(4);
+        let att_status: String = att_row.get(4);
         let mut att_lease_ms: i64 = att_row.get(5);
         let att_last_seq = att_row.get::<i64, _>(6) as u64;
         let att_last_hash: String = att_row.get(7);
@@ -2599,7 +2631,7 @@ impl FederationEngine {
             .as_deref()
             .map(parse_uuid)
             .transpose()?;
-        let mut turn_status: String = att_row.get(11);
+        let turn_status: String = att_row.get(11);
         let conv_addr = Address::from_str(att_row.get::<&str, _>(12))?;
         let request_id = att_row
             .get::<Option<String>, _>(13)
@@ -2712,8 +2744,6 @@ impl FederationEngine {
                 let is_idle_or_start = raw_frames.is_empty() && session_id == &att_sid;
                 if is_dup_replay || is_idle_or_start {
                     if matches!(att_status.as_str(), "claimed" | "expired_reconciling") {
-                        att_status = "running".into();
-                        turn_status = "running".into();
                         sqlx::query("UPDATE fed_turn_attempts SET status = 'running' WHERE id = $1")
                             .bind(&attempt_id_str)
                             .execute(&mut *tx)
@@ -2915,6 +2945,8 @@ impl FederationEngine {
         }
 
         // Branch C: Terminal commit ("completed" | "failed" | "cancelled") at seq == last_checkpoint_seq + 1.
+        let is_completed_req = matches!(req, CheckpointRequest::Completed { .. });
+        let req_state_str = req.state_str();
         match req {
             CheckpointRequest::Completed {
                 checkpoint_seq,
@@ -2949,7 +2981,6 @@ impl FederationEngine {
                 let existing_sid = non_empty_trimmed(Some(att_sid.as_str()))
                     .or_else(|| non_empty_trimmed(Some(conv.harness_binding.session_id.as_str())));
                 let incoming_sid = harness_binding.session_id.trim();
-                let is_completed_req = matches!(req, CheckpointRequest::Completed { .. });
                 if is_completed_req && incoming_sid.is_empty() {
                     return Err(FedError::BadRequest(
                         "Completed turn MUST bind a non-empty native session_id".into(),
@@ -3004,7 +3035,7 @@ impl FederationEngine {
                 let effective_state = if cancel_requested_at.is_some() {
                     "cancelled"
                 } else {
-                    req.state_str()
+                    req_state_str
                 };
                 let binding_json = to_json(&final_binding)?;
                 sqlx::query(
@@ -4138,7 +4169,7 @@ impl FederationEngine {
                     if receipt.admitted_turn_id.is_some() {
                         effects.notify_turns = true;
                     }
-                    Self::apply_receipt_to_origin_delivery_tx(
+                    self.apply_receipt_to_origin_delivery_tx(
                         &mut *tx,
                         self.site_id(),
                         &res_msg_id,
@@ -4214,7 +4245,7 @@ impl FederationEngine {
                 return Ok(());
             }
             if self
-                .is_worker_owner_or_admin_tx(&mut *tx, actor, &conv.worker_address)
+                .is_worker_owner_or_admin_tx(&mut *tx, &actor.address, &conv.worker_address)
                 .await?
             {
                 return Ok(());
@@ -4763,7 +4794,7 @@ impl FederationEngine {
                     {
                         allowed = true;
                     } else if self
-                        .is_worker_owner_or_admin_tx(&mut conn, actor, &conv.worker_address)
+                        .is_worker_owner_or_admin_tx(&mut conn, &actor.address, &conv.worker_address)
                         .await?
                     {
                         allowed = true;
@@ -4878,7 +4909,7 @@ impl FederationEngine {
         }
         if !allowed {
             allowed = self
-                .is_worker_owner_or_admin_tx(&mut conn, actor, &conv.worker_address)
+                .is_worker_owner_or_admin_tx(&mut conn, &actor.address, &conv.worker_address)
                 .await?;
         }
         if !allowed {
