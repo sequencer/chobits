@@ -232,7 +232,15 @@ def meka_permission_for_permission(permission: str | None) -> str:
 
 def agy_flags_for_permission(permission: str | None) -> list[str]:
     norm = normalize_permission(permission) or "full-access"
-    base = ["--print", "--output-format", "stream-json", "--disable-slash-commands"]
+    # agy 1.5.29 parses --print as a string flag (--print="prompt") and enters
+    # non-interactive print mode via stdin + --input-format text.
+    base = [
+        "--input-format",
+        "text",
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+    ]
     if norm == "full-access":
         return base + ["--mode", "auto", "--dangerously-skip-permissions"]
     if norm == "workspace-write":

@@ -288,6 +288,45 @@ class TestConfigAndWorkspaces(unittest.TestCase):
         claimed_omitted = _sample_claimed_turn(metadata={})
         self.assertEqual(mw.resolve_effective_permission(cfg, claimed_omitted), "read-only")
 
+        self.assertEqual(
+            mw.agy_flags_for_permission("full-access"),
+            [
+                "--input-format",
+                "text",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+            ],
+        )
+        self.assertEqual(
+            mw.agy_flags_for_permission("workspace-write"),
+            [
+                "--input-format",
+                "text",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--mode",
+                "accept-edits",
+                "--dangerously-skip-permissions",
+            ],
+        )
+        self.assertEqual(
+            mw.agy_flags_for_permission("read-only"),
+            [
+                "--input-format",
+                "text",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--mode",
+                "plan",
+            ],
+        )
+
 
 class TestSandboxAndProcessSpawner(unittest.TestCase):
     def test_env_scrubbing_and_bwrap_tiers(self) -> None:
