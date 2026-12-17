@@ -40,10 +40,49 @@
             # Unit & integration tests run via `cargo test` and NixOS VMs (`checks.<system>.*`).
             doCheck = false;
           };
+
+          studio = pkgs.buildNpmPackage {
+            pname = "misakas-studio";
+            version = "0.1.0";
+            nodejs = pkgs.nodejs_24;
+            src = fs.toSource {
+              root = ./studio;
+              fileset = fs.unions [
+                ./studio/package.json
+                ./studio/package-lock.json
+                ./studio/index.html
+                ./studio/tsconfig.json
+                ./studio/vite.config.ts
+                ./studio/src
+              ];
+            };
+            npmDepsHash = "sha256-yyYyud69vrklRPaYhlctWQuei+3jClSP+xuHfic44mQ=";
+            npmBuildScript = "build";
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/share/misakas"
+              cp -r dist "$out/share/misakas/studio"
+              runHook postInstall
+            '';
+          };
         in {
-          inherit misakas;
+          inherit misakas studio;
           default = misakas;
         });
+
+      hydraJobs = {
+        localContinuousDeployment = forEachSystem (pkgs:
+          let
+            sys = pkgs.stdenv.hostPlatform.system;
+          in
+          pkgs.symlinkJoin {
+            name = "misakas-local-cd-${self.packages.${sys}.misakas.version}";
+            paths = [
+              self.packages.${sys}.misakas
+              self.packages.${sys}.studio
+            ];
+          });
+      };
 
       nixosModules = {
         misakas = import ./nix/module.nix { inherit self; };

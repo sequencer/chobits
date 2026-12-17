@@ -1,0 +1,10 @@
+[Unit]
+Description=Deploy Misakas local CD branch %i
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=MISAKAS_CD_BRANCH=%i
+EnvironmentFile=-%h/.config/misakas/local-cd.env
+EnvironmentFile=%h/.config/misakas/local-cd-%i.env
+ExecStart=%h/.config/misakas/local-cd/deploy.sh

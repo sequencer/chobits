@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch Misakas bare repo branch %i for local CD
+
+[Path]
+PathChanged=%h/wksp/misakas.git/refs/heads/%i
+Unit=misakas-cd-deploy@%i.service
+
+[Install]
+WantedBy=default.target
