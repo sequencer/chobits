@@ -33,6 +33,12 @@ export const SHELL_MESSAGES = defineSliceCatalog(
     topbarThemeDark: '深色',
     topbarSwitchToLight: '切换为浅色主题',
     topbarSwitchToDark: '切换为深色主题',
+    topbarMobileMenuAria: '打开导航侧边栏',
+    topbarMobileMenuCloseAria: '关闭导航侧边栏',
+    topbarMobileRightAria: '打开辅助信息面板',
+    topbarClosePanel: '关闭面板',
+    topbarProjectMembersTitle: '项目成员与权限',
+    topbarWikiTocTitle: '页面大纲',
 
     // UserSettingsPage
     settingsBackToDashboard: '← 返回控制台',
@@ -342,6 +348,12 @@ export const SHELL_MESSAGES = defineSliceCatalog(
     topbarThemeDark: 'Dark',
     topbarSwitchToLight: 'Switch to Light theme',
     topbarSwitchToDark: 'Switch to Dark theme',
+    topbarMobileMenuAria: 'Open navigation sidebar',
+    topbarMobileMenuCloseAria: 'Close navigation sidebar',
+    topbarMobileRightAria: 'Open details panel',
+    topbarClosePanel: 'Close panel',
+    topbarProjectMembersTitle: 'Project members',
+    topbarWikiTocTitle: 'On this page',
 
     // UserSettingsPage
     settingsBackToDashboard: '← Back to Dashboard',

@@ -465,6 +465,12 @@ impl FederationEngine {
         Ok(false)
     }
 
+    /// Async pool-backed convenience wrapper around [`Self::is_site_admin_tx`] supporting `oidc:` entries.
+    pub async fn is_site_admin_async(&self, actor: &Actor) -> FedResult<bool> {
+        let mut conn = self.db.pool().acquire().await?;
+        self.is_site_admin_tx(&mut *conn, actor).await
+    }
+
     /// Check whether `addr` refers to a currently `Active` (non-archived, non-deleted) local account.
     pub(crate) async fn is_account_active_tx(
         &self,

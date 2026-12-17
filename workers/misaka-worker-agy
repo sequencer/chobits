@@ -17,9 +17,12 @@ from misaka_worker import (
     TurnResult,
     WorkerClient,
     WorkerConfig,
+    WorkerPreflightError,
     load_worker_config,
     normalize_permission,
     run_forever,
+    run_launch_preflight,
+    scrub_child_environment,
     stream_process_pipes,
     terminate_process_group,
 )
@@ -74,6 +77,34 @@ def _is_session_lost_message(text: str) -> bool:
     ):
         return True
     return False
+
+
+_SSH_SESSION_ENV_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+_AUTH_REQUIRED_MARKERS = (
+    "authentication required. please visit the url to log in",
+    "paste the authorization code here and press enter",
+    "please sign in to view",
+)
+
+
+def _is_auth_required_message(text: str) -> bool:
+    low = text.strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _AUTH_REQUIRED_MARKERS)
+
+
+def _format_agy_auth_error(detail: str, env: dict[str, str]) -> str:
+    base = detail.strip() or (
+        "agy authentication required (interactive OAuth cannot run in background worker)"
+    )
+    has_ssh = any(env.get(k) for k in _SSH_SESSION_ENV_KEYS)
+    if has_ssh:
+        return (
+            f"{base} (SSH session detected; agy uses file-based auth under SSH — "
+            "run 'agy login' or unset SSH_CONNECTION)"
+        )
+    return f"{base} (run 'agy login' or check keyring access)"
 
 
 def _extract_session_id(obj: dict[str, Any]) -> str:
@@ -141,6 +172,7 @@ class AgyWorkerAdapter:
         self.harness_name = cfg.harness_name
         self.agy_bin = agy_bin
         self.supports_steer = False
+        self.supports_per_attempt_abort = True
         self._active_lock = threading.Lock()
         self._active_aborts: dict[int, Any] = {}
         self._next_abort_token = 0
@@ -164,6 +196,36 @@ class AgyWorkerAdapter:
     def _unregister_abort(self, tok: int) -> None:
         with self._active_lock:
             self._active_aborts.pop(tok, None)
+
+    def check_launch_preflight(self) -> None:
+        """Fail fast at worker startup if `agy` is missing or not authenticated."""
+        resolved_bin = shutil.which(self.agy_bin)
+        if not resolved_bin:
+            raise WorkerPreflightError(f"agy binary not found: {self.agy_bin}")
+
+        env = scrub_child_environment()
+        try:
+            proc = subprocess.run(
+                [resolved_bin, "login", "--status"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15.0,
+                start_new_session=True,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as err:
+            raise WorkerPreflightError("agy login --status timed out after 15s") from err
+        except OSError as err:
+            raise WorkerPreflightError(f"failed to invoke agy login --status: {err}") from err
+
+        if proc.returncode != 0:
+            err_txt = proc.stderr.decode("utf-8", errors="replace").strip()
+            out_txt = proc.stdout.decode("utf-8", errors="replace").strip()
+            lines = [ln.strip() for ln in (err_txt or out_txt).splitlines() if ln.strip()]
+            detail = lines[-1] if lines else f"agy login --status exited with code {proc.returncode}"
+            raise WorkerPreflightError(_format_agy_auth_error(detail, env))
 
     def execute_turn(self, ctx: TurnContext) -> TurnResult:
         # 1. Non-prompt pre-flight checks strictly BEFORE ctx.enter_running()
@@ -206,16 +268,8 @@ class AgyWorkerAdapter:
         child_env = ctx.scrubbed_env()
         prompt = ctx.build_prompt()
 
-        # 2. Mandatory seq=0 barrier BEFORE spawning agy or delivering prompt
-        if not ctx.enter_running():
-            return TurnResult(
-                state="cancelled",
-                final_text="",
-                summary="Cancelled or lease terminated before execution",
-                harness_binding=ctx.make_binding(),
-            )
-
-        # 3. Launch child strictly after enter_running() returns True
+        # 2. Register per-attempt abort handler before seq=0 barrier so failed seq=0
+        #    never falls back to global adapter abort across sibling attempts.
         proc_lock = threading.Lock()
         proc_ref: list[subprocess.Popen[bytes] | None] = [None]
         aborted_ev = threading.Event()
@@ -232,6 +286,22 @@ class AgyWorkerAdapter:
 
         abort_tok = self._register_abort(_abort_this_turn)
         ctx.set_abort_handler(_abort_this_turn)
+        entered = False
+        try:
+            entered = ctx.enter_running()
+        finally:
+            if not entered:
+                ctx.set_abort_handler(None)
+                self._unregister_abort(abort_tok)
+        if not entered:
+            return TurnResult(
+                state="cancelled",
+                final_text="",
+                summary="Cancelled or lease terminated before execution",
+                harness_binding=ctx.make_binding(),
+            )
+
+        # 3. Launch child strictly after enter_running() returns True
 
         # Stream parsing & pre-resume hold state (Section 3.2 & 4.2)
         parse_lock = threading.Lock()
@@ -247,6 +317,9 @@ class AgyWorkerAdapter:
         finished_reason = ""
         saw_session_lost = False
         session_lost_summary = ""
+        saw_structured_event = False
+        saw_auth_required = False
+        auth_required_msg = ""
         stderr_lines: list[str] = []
 
         def _confirm_resume_locked() -> list[str]:
@@ -264,13 +337,21 @@ class AgyWorkerAdapter:
             held_frames.append(line)
             return []
 
+        def _terminate_current_proc() -> None:
+            with proc_lock:
+                p = proc_ref[0]
+            if p is not None:
+                terminate_process_group(p)
+
         def _on_stdout_line(line: str) -> None:
             nonlocal observed_sid, last_step_response, last_assistant_text
             nonlocal result_response, result_status, result_error, finished_reason
             nonlocal saw_session_lost, session_lost_summary
+            nonlocal saw_structured_event, saw_auth_required, auth_required_msg
 
             to_emit: list[str] = []
             sid_to_bind: str | None = None
+            should_kill_auth = False
 
             stripped = line.strip()
             obj: dict[str, Any] | None = None
@@ -284,16 +365,23 @@ class AgyWorkerAdapter:
 
             with parse_lock:
                 if obj is None:
-                    if _is_session_lost_message(line) and not resume_confirmed:
+                    if not saw_structured_event and _is_auth_required_message(line):
+                        saw_auth_required = True
+                        if not auth_required_msg:
+                            auth_required_msg = stripped
+                        should_kill_auth = True
+                    elif _is_session_lost_message(line) and not resume_confirmed:
                         saw_session_lost = True
                         if not session_lost_summary:
-                            session_lost_summary = line.strip()
-                    to_emit.extend(_emit_or_hold_locked(line))
+                            session_lost_summary = stripped
+                    if not (saw_auth_required and not saw_structured_event):
+                        to_emit.extend(_emit_or_hold_locked(line))
                 else:
                     ev_name = str(obj.get("event") or obj.get("type") or "").strip().lower()
                     ev_sid = _extract_session_id(obj)
 
                     if ev_name == "init":
+                        saw_structured_event = True
                         to_emit.extend(_confirm_resume_locked())
                         if ev_sid:
                             observed_sid = ev_sid
@@ -301,6 +389,7 @@ class AgyWorkerAdapter:
                         to_emit.extend(_emit_or_hold_locked(line))
 
                     elif ev_name == "step_update":
+                        saw_structured_event = True
                         to_emit.extend(_confirm_resume_locked())
                         if ev_sid:
                             observed_sid = ev_sid
@@ -326,6 +415,7 @@ class AgyWorkerAdapter:
                         to_emit.extend(_emit_or_hold_locked(line))
 
                     elif ev_name == "result":
+                        saw_structured_event = True
                         res_obj = (
                             obj.get("result")
                             if isinstance(obj.get("result"), dict)
@@ -398,25 +488,38 @@ class AgyWorkerAdapter:
                 ctx.bind_session(sid_to_bind)
             if to_emit:
                 ctx.emit_frames(to_emit)
+            if should_kill_auth:
+                _terminate_current_proc()
 
         def _on_stderr_line(line: str) -> None:
             nonlocal saw_session_lost, session_lost_summary
+            nonlocal saw_auth_required, auth_required_msg
             to_emit: list[str] = []
+            should_kill_auth = False
             with parse_lock:
                 stderr_lines.append(line)
                 if len(stderr_lines) > 32:
                     del stderr_lines[:-32]
-                if not resume_confirmed and _is_session_lost_message(line):
+                if not saw_structured_event and _is_auth_required_message(line):
+                    saw_auth_required = True
+                    if not auth_required_msg:
+                        auth_required_msg = line.strip()
+                    should_kill_auth = True
+                elif not resume_confirmed and _is_session_lost_message(line):
                     saw_session_lost = True
                     if not session_lost_summary:
                         session_lost_summary = line.strip()
-                to_emit.extend(_emit_or_hold_locked(line))
+                if not (saw_auth_required and not saw_structured_event):
+                    to_emit.extend(_emit_or_hold_locked(line))
             if to_emit:
                 ctx.emit_frames(to_emit)
+            if should_kill_auth:
+                _terminate_current_proc()
 
         proc: subprocess.Popen[bytes] | None = None
         t_out: threading.Thread | None = None
         t_err: threading.Thread | None = None
+        rc: int | None = None
         try:
             proc = ctx.spawner.spawn(
                 sandboxed_cmd,
@@ -469,6 +572,23 @@ class AgyWorkerAdapter:
                     state="cancelled",
                     final_text="",
                     summary=reason,
+                    harness_binding=ctx.make_binding(observed_sid),
+                )
+
+            with parse_lock:
+                auth_hit = saw_auth_required and not saw_structured_event
+                auth_detail = auth_required_msg
+
+            if auth_hit:
+                msg = (
+                    "agy authentication required (interactive OAuth cannot run in background worker)"
+                )
+                if auth_detail and "authentication required" not in auth_detail.lower():
+                    msg = f"{msg}: {auth_detail}"
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary=_format_agy_auth_error(msg, child_env),
                     harness_binding=ctx.make_binding(observed_sid),
                 )
 
@@ -568,6 +688,7 @@ def main() -> None:
     )
     agy_bin = resolve_agy_binary(cfg)
     adapter = AgyWorkerAdapter(cfg, agy_bin)
+    run_launch_preflight(adapter, harness_name=cfg.harness_name)
     client = WorkerClient(cfg.server_url, cfg.token)
     run_forever(cfg, client, adapter)
 

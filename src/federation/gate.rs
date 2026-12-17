@@ -1123,8 +1123,14 @@ impl FederationEngine {
         let (body, atts): (String, Vec<AttachmentManifest>) = match post_row {
             Some(r) => {
                 let b: String = r.get(0);
-                let a: Vec<AttachmentManifest> =
-                    serde_json::from_str(r.get::<&str, _>(1)).unwrap_or_default();
+                let raw_atts: String = r.get(1);
+                let a = crate::federation::worker_api::parse_studio_post_attachments_tx(
+                    &mut *tx,
+                    self.site_id(),
+                    &raw_atts,
+                    true,
+                )
+                .await;
                 (b, a)
             }
             None => (String::new(), Vec::new()),
@@ -2529,7 +2535,7 @@ impl FederationEngine {
                 self.notify_outbox();
             }
             if admitted_turn_id.is_some() {
-                self.notify_turn_queued();
+                self.notify_turn_queued_for_agent(&target_conv).await;
             }
             self.refresh_deadline_timer();
             return Ok(HoldDecisionResponse {

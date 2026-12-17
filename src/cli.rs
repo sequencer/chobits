@@ -805,6 +805,7 @@ pub fn run_configure(
             harness_bin: codex_bin_opt,
             meka_url: None,
             permission: None,
+            default_agent_policy: None,
             enabled: Some(true),
             env: Default::default(),
         });
@@ -820,6 +821,7 @@ pub fn run_configure(
             harness_bin: None,
             meka_url: Some(url),
             permission: None,
+            default_agent_policy: None,
             enabled: Some(true),
             env: Default::default(),
         });
@@ -833,6 +835,7 @@ pub fn run_configure(
             harness_bin: agy_bin_opt,
             meka_url: None,
             permission: None,
+            default_agent_policy: None,
             enabled: Some(true),
             env: Default::default(),
         });

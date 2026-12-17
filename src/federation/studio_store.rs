@@ -406,6 +406,9 @@ fn is_mention_boundary_next(rest: &str, byte_len: usize) -> bool {
 /// - Skips fenced code blocks (```` ``` ```` / `~~~`) and inline code spans (`` `...` ``).
 /// - Requires non-word prefix boundary `(?<![A-Za-z0-9._~-])@`.
 /// - Canonical `@<name>@<site>~<id>` resolves by immutable `(site, id)` across `all_identities`.
+/// - `@<name>@<site>` resolves ASCII case-insensitively on `(name, site)` across active
+///   `all_identities`, falling back to a unique active match in `participant_identities` if
+///   more than one active identity matches.
 /// - Short `@<name>` resolves ASCII case-insensitively strictly against `participant_identities`
 ///   (ignored if ambiguous).
 pub fn parse_studio_mentions_v2(
@@ -481,7 +484,44 @@ pub fn parse_studio_mentions_v2(
             matched = Some((*id, trimmed_len));
         }
 
-        // 2. Short `@<name>` matched ASCII case-insensitively strictly against Active ThreadParticipants.
+        // 2. `@<name>@<site>` matched ASCII case-insensitively on `(name, site)` against active
+        //    identities in `all_identities`, falling back to a unique active match in
+        //    `participant_identities` when ambiguous.
+        if matched.is_none()
+            && token.contains('@')
+            && !token.contains('~')
+            && is_mention_boundary_next(rest, trimmed_len)
+            && let Some((tok_name, tok_site)) = token.split_once('@')
+            && !tok_name.is_empty()
+            && !tok_site.is_empty()
+            && !tok_site.contains('@')
+        {
+            let active_matches: Vec<&StudioIdentityDto> = all_identities
+                .iter()
+                .filter(|id| {
+                    !id.archived
+                        && id.name.eq_ignore_ascii_case(tok_name)
+                        && id.site.eq_ignore_ascii_case(tok_site)
+                })
+                .collect();
+            if active_matches.len() == 1 {
+                matched = Some((active_matches[0], trimmed_len));
+            } else if active_matches.len() > 1 {
+                let part_matches: Vec<&StudioIdentityDto> = participant_identities
+                    .iter()
+                    .filter(|id| {
+                        !id.archived
+                            && id.name.eq_ignore_ascii_case(tok_name)
+                            && id.site.eq_ignore_ascii_case(tok_site)
+                    })
+                    .collect();
+                if part_matches.len() == 1 {
+                    matched = Some((part_matches[0], trimmed_len));
+                }
+            }
+        }
+
+        // 3. Short `@<name>` matched ASCII case-insensitively strictly against Active ThreadParticipants.
         if matched.is_none() && !token.contains('@') && !token.contains('~') {
             for id in &part_by_name {
                 if rest.len() >= id.name.len()
@@ -747,6 +787,8 @@ pub struct ThreadRunItemDto {
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     #[serde(default)]
     pub kind: String,
     pub triggered_by_seq: i64,
@@ -755,7 +797,29 @@ pub struct ThreadRunItemDto {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_frame_seq: Option<i64>,
     pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<String>,
     pub duration: String,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1210,24 +1274,23 @@ pub struct UpdateGatePolicyReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DecideHoldReq {
     pub action: String,
     #[serde(default)]
     pub revision: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "contentHash")]
     pub content_hash: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "recipientsHash")]
     pub recipients_hash: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "attachmentsHash")]
     pub attachments_hash: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "grantPolicy")]
     pub grant_policy: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "confirmAncestorApproval")]
     pub confirm_ancestor_approval: bool,
-    #[serde(default)]
+    #[serde(default, alias = "confirmedAncestorHolds")]
     pub confirmed_ancestor_holds: Vec<crate::federation::types::HoldHashBinding>,
-    #[serde(default)]
+    #[serde(default, alias = "confirmRejectedAncestors")]
     pub confirm_rejected_ancestors: bool,
 }
 
@@ -1266,6 +1329,10 @@ fn can_talk_project_dto(project: &ProjectDto, viewer: &str, is_admin: bool) -> b
 
 /// Inline Studio `delivery_stage` projection (§4.2):
 /// `null` if run is non-running, turn is terminal, or claimed attempt expired with cancel requested.
+fn opt_ms_iso(ms: Option<i64>) -> Option<String> {
+    ms.map(|v| ms_to_dt(v).to_rfc3339_opts(SecondsFormat::Micros, true))
+}
+
 fn project_delivery_stage(
     run_status: &str,
     turn_status: Option<&str>,
@@ -1576,7 +1643,7 @@ impl FederationEngine {
                     is_human: true,
                     user_id: uid,
                 };
-                if self.is_site_admin(&candidate) {
+                if self.is_site_admin_tx(&mut *tx, &candidate).await? {
                     count += 1;
                 }
             }
@@ -1585,18 +1652,35 @@ impl FederationEngine {
     }
 
     /// Check whether `actor` owns any configured local worker resource (for `/fed/v1/local/workers` RBAC).
-    pub fn is_any_worker_owner(&self, actor: &Actor) -> bool {
+    pub async fn is_any_worker_owner(&self, actor: &Actor) -> FedResult<bool> {
         if !actor.is_human || actor.address.site != self.site_id() {
-            return false;
+            return Ok(false);
         }
-        if self.is_site_admin(actor) {
-            return true;
+        let mut conn = self.db.pool().acquire().await?;
+        if self.is_site_admin_tx(&mut *conn, actor).await? {
+            return Ok(true);
         }
-        self.config.worker_local_owners.values().any(|owners| {
-            owners
-                .iter()
-                .any(|pat| actor.address.matches_acl_pattern(pat))
-        })
+        for owners in self.config.worker_local_owners.values() {
+            for pat in owners {
+                if self
+                    .matches_principal_entry_tx(&mut *conn, &actor.address, pat)
+                    .await?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        for spec in &self.config.auto_publish {
+            for pat in &spec.local_owners {
+                if self
+                    .matches_principal_entry_tx(&mut *conn, &actor.address, pat)
+                    .await?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     async fn is_agent_manager_tx(
@@ -1609,7 +1693,7 @@ impl FederationEngine {
         if !actor.is_human {
             return Ok(false);
         }
-        if self.is_site_admin(actor) {
+        if self.is_site_admin_tx(&mut *tx, actor).await? {
             return Ok(true);
         }
         if let Ok(creator_parsed) = Address::from_str(creator_addr)
@@ -1676,7 +1760,7 @@ impl FederationEngine {
         actor: &Actor,
         user_address: &str,
     ) -> FedResult<Value> {
-        if !self.is_site_admin(actor) {
+        if !self.is_site_admin_async(actor).await? {
             return Err(FedError::Forbidden(
                 "Only site_admin may archive human accounts".into(),
             ));
@@ -1699,7 +1783,7 @@ impl FederationEngine {
             is_human: true,
             user_id: Some(uid),
         };
-        if self.is_site_admin(&target_actor)
+        if self.is_site_admin_tx(&mut *tx, &target_actor).await?
             && self.count_active_site_admins_tx(&mut *tx).await? <= 1
         {
             return Err(FedError::conflict(
@@ -1765,7 +1849,7 @@ impl FederationEngine {
                 sqlx::query(
                     "UPDATE fed_origin_deliveries
                      SET status = 'withdrawn', last_error = 'Sender archived', updated_at = $2
-                     WHERE id = $1 AND status IN ('held_outbound', 'pending_outbound', 'pending')",
+                     WHERE id = $1 AND status IN ('held_for_decision', 'pending_delivery', 'delivering_local', 'held_outbound', 'pending_outbound', 'pending')",
                 )
                 .bind(&delivery_id)
                 .bind(now_ms)
@@ -1800,7 +1884,7 @@ impl FederationEngine {
         actor: &Actor,
         user_address: &str,
     ) -> FedResult<Value> {
-        if !self.is_site_admin(actor) {
+        if !self.is_site_admin_async(actor).await? {
             return Err(FedError::Forbidden(
                 "Only site_admin may unarchive human accounts".into(),
             ));
@@ -1853,7 +1937,7 @@ impl FederationEngine {
         actor: &Actor,
         user_address: &str,
     ) -> FedResult<Value> {
-        if !self.is_site_admin(actor) {
+        if !self.is_site_admin_async(actor).await? {
             return Err(FedError::Forbidden(
                 "Only site_admin may delete human accounts".into(),
             ));
@@ -1878,7 +1962,7 @@ impl FederationEngine {
             user_id: Some(uid),
         };
         if !was_archived
-            && self.is_site_admin(&target_actor)
+            && self.is_site_admin_tx(&mut *tx, &target_actor).await?
             && self.count_active_site_admins_tx(&mut *tx).await? <= 1
         {
             return Err(FedError::conflict(
@@ -1917,7 +2001,7 @@ impl FederationEngine {
                 sqlx::query(
                     "UPDATE fed_origin_deliveries
                      SET status = 'withdrawn', last_error = 'Sender deleted', updated_at = $2
-                     WHERE id = $1 AND status IN ('held_outbound', 'pending_outbound', 'pending')",
+                     WHERE id = $1 AND status IN ('held_for_decision', 'pending_delivery', 'delivering_local', 'held_outbound', 'pending_outbound', 'pending')",
                 )
                 .bind(&delivery_id)
                 .bind(now_ms)
@@ -2107,7 +2191,7 @@ impl FederationEngine {
         if !actor.is_human || actor.address.site != self.site_id() {
             return Ok(false);
         }
-        if self.is_site_admin(actor) || self.is_any_worker_owner(actor) {
+        if self.is_site_admin_async(actor).await? || self.is_any_worker_owner(actor).await? {
             return Ok(true);
         }
         let canonical = actor.address.as_canonical();
@@ -2123,7 +2207,7 @@ impl FederationEngine {
             return Ok(true);
         }
         let rows = sqlx::query_scalar::<_, String>(
-            "SELECT capabilities_json FROM fed_correspondents WHERE site_id = $1",
+            "SELECT capabilities FROM fed_correspondents WHERE site_id = $1",
         )
         .bind(self.site_id())
         .fetch_all(self.db.pool())
@@ -2203,7 +2287,8 @@ impl FederationEngine {
             .map(|item| serde_json::to_value(item).map_err(anyhow::Error::from))
             .collect::<Result<Vec<Value>, _>>()?;
 
-        let peer_requests = if self.is_site_admin(viewer) {
+        let is_admin = self.is_site_admin_async(viewer).await?;
+        let peer_requests = if is_admin {
             self.list_peer_requests(None)
                 .await?
                 .into_iter()
@@ -2220,7 +2305,7 @@ impl FederationEngine {
             } else {
                 "federation".into()
             },
-            is_site_admin: self.is_site_admin(viewer),
+            is_site_admin: is_admin,
             preferences,
             sites,
             identities,
@@ -2269,6 +2354,45 @@ impl FederationEngine {
         let visible_ids: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
         self.redact_identities_for_threads(&mut identities, &visible_ids);
         Ok(identities)
+    }
+
+    async fn redact_identity_for_viewer(
+        &self,
+        viewer: &Actor,
+        mut identity: StudioIdentityDto,
+    ) -> FedResult<StudioIdentityDto> {
+        let mut candidate_tids: HashSet<String> = identity
+            .working_threads
+            .iter()
+            .map(|wt| wt.id.clone())
+            .collect();
+        if let Some(ref oid) = identity.origin_thread_id {
+            candidate_tids.insert(oid.clone());
+        }
+        let mut visible_ids = HashSet::new();
+        for tid in candidate_tids {
+            if self.authorize_thread_read_for_actor(viewer, &tid).await.is_ok() {
+                visible_ids.insert(tid);
+            }
+        }
+        self.redact_identities_for_threads(std::slice::from_mut(&mut identity), &visible_ids);
+        Ok(identity)
+    }
+
+    pub async fn redact_studio_event_for_viewer(
+        &self,
+        viewer: &Actor,
+        mut ev: StudioLiveEvent,
+    ) -> FedResult<StudioLiveEvent> {
+        if matches!(
+            ev.kind.as_str(),
+            "agent_spawned" | "agent_updated" | "agent_archived" | "agent_unarchived"
+        ) && let Ok(identity) = serde_json::from_value::<StudioIdentityDto>(ev.payload.clone())
+        {
+            let redacted = self.redact_identity_for_viewer(viewer, identity).await?;
+            ev.payload = serde_json::to_value(redacted).unwrap_or(Value::Null);
+        }
+        Ok(ev)
     }
 
     /// Project an arbitrary local address into a human-safe canonical string (`deleted@...` if unresolved).
@@ -3385,13 +3509,57 @@ impl FederationEngine {
         .await?;
 
         // Seed initial AgentPolicy (§1.5.3).
+        let worker_default_policy = self
+            .config
+            .worker_entries
+            .iter()
+            .find(|entry| {
+                entry.name.eq_ignore_ascii_case(&worker_res.name)
+                    || entry
+                        .harness
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&worker_res.harness))
+            })
+            .and_then(|entry| entry.default_agent_policy.as_ref());
+
         let seeded_policy: Option<AgentPolicyRule> = if let Some(mut pol) = req.initial_policy {
             pol.agent_address = canonical.clone();
             Some(pol)
+        } else if let Some(spec) = worker_default_policy {
+            let default_mode = if self.is_local_mode() || actor.address.site == self.site_id() {
+                "local"
+            } else {
+                "mesh"
+            };
+            Some(AgentPolicyRule {
+                agent_address: canonical.clone(),
+                access_mode: spec
+                    .access_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_mode)
+                    .to_owned(),
+                allow: spec.allow.clone(),
+                hold: spec.hold.clone(),
+                approvers: spec.approvers.clone(),
+                sharable: spec.sharable.unwrap_or(true),
+                unmatched_action: spec
+                    .unmatched_action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("hold")
+                    .to_owned(),
+            })
         } else if !self.is_local_mode() {
             Some(AgentPolicyRule {
                 agent_address: canonical.clone(),
-                access_mode: "local".into(),
+                access_mode: if actor.address.site == self.site_id() {
+                    "local".into()
+                } else {
+                    "mesh".into()
+                },
                 allow: vec![creator_addr.clone()],
                 hold: Vec::new(),
                 approvers: vec![creator_addr.clone()],
@@ -3421,7 +3589,6 @@ impl FederationEngine {
         }
 
         // Only enroll in local `studio_threads` if `origin_thread_id` exists locally (cross-site spawns omit FK).
-        let mut local_origin_exists = false;
         if let Some(ref tid) = origin_thread_id {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM studio_threads WHERE site_id = $1 AND id = $2)",
@@ -3431,7 +3598,6 @@ impl FederationEngine {
             .fetch_one(&mut *tx)
             .await?;
             if exists != 0 {
-                local_origin_exists = true;
                 let head_seq: i64 = sqlx::query_scalar(
                     "SELECT COALESCE(MAX(seq), 0) FROM studio_thread_posts WHERE thread_id = $1",
                 )
@@ -3531,11 +3697,11 @@ impl FederationEngine {
 
         self.publish_studio_event(
             "agent_spawned",
-            local_origin_exists.then_some(origin_thread_id.as_deref()).flatten(),
+            None,
             None,
             &serde_json::to_value(&hydrated).unwrap_or(Value::Null),
         );
-        Ok(hydrated)
+        self.redact_identity_for_viewer(actor, hydrated).await
     }
 
     async fn proxy_remote_agent_spawn(
@@ -3554,8 +3720,7 @@ impl FederationEngine {
                     "Remote site '{remote_site}' is not paired and pinned"
                 ))
             })?;
-        let spiffe_path = format!("/site/{remote_site}");
-        let client = self.http_client_for_spiffe_path(&spiffe_path)?;
+        let client = self.http_client_for_pinned_peer(remote_site).await?;
         let url = format!("{}/fed/v1/peer/agents/spawn", pinned.endpoint.trim_end_matches('/'));
         let mut builder = client.post(&url).json(&json!({
             "actor": actor.address,
@@ -3595,8 +3760,7 @@ impl FederationEngine {
                     "Remote site '{remote_site}' is not paired and pinned"
                 ))
             })?;
-        let spiffe_path = format!("/site/{remote_site}");
-        let client = self.http_client_for_spiffe_path(&spiffe_path)?;
+        let client = self.http_client_for_pinned_peer(remote_site).await?;
         let encoded = urlencoding_addr(&agent_addr.as_canonical());
         let url = format!(
             "{}/fed/v1/peer/agents/{encoded}{suffix}",
@@ -3848,7 +4012,7 @@ impl FederationEngine {
                     self.is_worker_owner_or_admin_tx(&mut *tx, &actor.address, wa)
                         .await?
                 }
-                None => self.is_site_admin(actor),
+                None => self.is_site_admin_tx(&mut *tx, actor).await?,
             };
             if perm_rank(&next_sandbox_mode).unwrap_or(0) > perm_rank(ceiling).unwrap_or(2)
                 && !is_owner_or_admin
@@ -4020,13 +4184,14 @@ impl FederationEngine {
                 FedError::NotFound(format!("Spawned agent '{new_canonical}' not found"))
             })?;
 
+        let _ = origin_thread_id;
         self.publish_studio_event(
             "agent_updated",
-            origin_thread_id.as_deref(),
+            None,
             None,
             &serde_json::to_value(&updated).unwrap_or(Value::Null),
         );
-        Ok(updated)
+        self.redact_identity_for_viewer(actor, updated).await
     }
 
     async fn cascade_agent_rename_tx(
@@ -4354,13 +4519,14 @@ impl FederationEngine {
             .find(|i| i.address == canonical)
             .ok_or_else(|| FedError::NotFound(format!("Spawned agent '{canonical}' not found")))?;
 
+        let _ = origin_thread_id;
         self.publish_studio_event(
             "agent_archived",
-            origin_thread_id.as_deref(),
+            None,
             None,
             &serde_json::to_value(&updated).unwrap_or(Value::Null),
         );
-        Ok(updated)
+        self.redact_identity_for_viewer(actor, updated).await
     }
 
     pub async fn unarchive_studio_agent(
@@ -4452,13 +4618,14 @@ impl FederationEngine {
             .find(|i| i.address == canonical)
             .ok_or_else(|| FedError::NotFound(format!("Spawned agent '{canonical}' not found")))?;
 
+        let _ = origin_thread_id;
         self.publish_studio_event(
             "agent_unarchived",
-            origin_thread_id.as_deref(),
+            None,
             None,
             &serde_json::to_value(&updated).unwrap_or(Value::Null),
         );
-        Ok(updated)
+        self.redact_identity_for_viewer(actor, updated).await
     }
 
     /// Explicit `DELETE` full teardown without inheritance (§1.5.5).
@@ -4713,8 +4880,8 @@ impl FederationEngine {
                 &workspace_id
             }
         );
-        if let Some(ws_root) = self.config.workspaces_dir.as_deref()
-            && let Ok(ws_dir) = thread_workspace_dir(ws_root, &ws_key)
+        let ws_root = self.config.effective_workspaces_dir();
+        if let Ok(ws_dir) = thread_workspace_dir(&ws_root, &ws_key)
             && ws_dir.exists()
         {
             let _ = std::fs::remove_dir_all(&ws_dir);
@@ -4722,9 +4889,10 @@ impl FederationEngine {
 
         let _ = self.sync_directory_unpublication(&canonical_parsed).await;
         self.refresh_deadline_timer();
+        let _ = origin_thread_id;
         self.publish_studio_event(
             "agent_deleted",
-            origin_thread_id.as_deref(),
+            None,
             None,
             &json!({ "address": canonical }),
         );
@@ -4844,7 +5012,7 @@ impl FederationEngine {
                 sqlx::query(
                     "UPDATE fed_origin_deliveries
                      SET status = 'withdrawn', last_error = $2, updated_at = $3
-                     WHERE id = $1 AND status IN ('held_outbound', 'pending_outbound', 'pending')",
+                     WHERE id = $1 AND status IN ('held_for_decision', 'pending_delivery', 'delivering_local', 'held_outbound', 'pending_outbound', 'pending')",
                 )
                 .bind(&delivery_id)
                 .bind(reason)
@@ -4865,7 +5033,7 @@ impl FederationEngine {
         viewer: &Actor,
     ) -> FedResult<Vec<ApprovalHistoryItemDto>> {
         let viewer_addr = viewer.address.as_canonical();
-        let is_admin = self.is_site_admin(viewer);
+        let is_admin = self.is_site_admin_async(viewer).await?;
         let rows = if is_admin {
             sqlx::query(
                 "SELECT h.id, h.hold_id, h.thread_id, t.iid, t.title,
@@ -5042,7 +5210,7 @@ impl FederationEngine {
         project_id: &str,
     ) -> FedResult<ProjectDto> {
         let project = self.load_project_by_id(project_id).await?;
-        if !can_view_project_dto(&project, &viewer.address.as_canonical(), self.is_site_admin(viewer))
+        if !can_view_project_dto(&project, &viewer.address.as_canonical(), self.is_site_admin_async(viewer).await?)
         {
             return Err(FedError::Forbidden(format!(
                 "No read access to project '{project_id}'"
@@ -5053,7 +5221,7 @@ impl FederationEngine {
 
     pub async fn list_visible_projects(&self, viewer: &Actor) -> FedResult<Vec<ProjectDto>> {
         let viewer_addr = viewer.address.as_canonical();
-        let is_admin = self.is_site_admin(viewer);
+        let is_admin = self.is_site_admin_async(viewer).await?;
         let rows = if is_admin {
             sqlx::query(
                 "SELECT id, name, description, status, creator, created_at
@@ -5216,7 +5384,7 @@ impl FederationEngine {
         req: UpdateProjectReq,
     ) -> FedResult<ProjectDto> {
         let project = self.load_project_by_id(project_id).await?;
-        if !can_manage_project_dto(&project, &actor.address.as_canonical(), self.is_site_admin(actor)) {
+        if !can_manage_project_dto(&project, &actor.address.as_canonical(), self.is_site_admin_async(actor).await?) {
             return Err(FedError::Forbidden(
                 "Only project creator, admin, or site_admin may update project settings".into(),
             ));
@@ -5279,7 +5447,7 @@ impl FederationEngine {
     ) -> FedResult<()> {
         let project = self.load_project_by_id(project_id).await?;
         let actor_addr = actor.address.as_canonical();
-        if project.creator != actor_addr && !self.is_site_admin(actor) {
+        if project.creator != actor_addr && !self.is_site_admin_async(actor).await? {
             return Err(FedError::Forbidden(
                 "Only project creator or site_admin may delete a project".into(),
             ));
@@ -5359,7 +5527,7 @@ impl FederationEngine {
     ) -> FedResult<ProjectDto> {
         let project = self.load_project_by_id(project_id).await?;
         let actor_addr = actor.address.as_canonical();
-        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
+        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin_async(actor).await?) {
             return Err(FedError::Forbidden(
                 "Only project creator, admin, or site_admin may manage members".into(),
             ));
@@ -5422,7 +5590,7 @@ impl FederationEngine {
     ) -> FedResult<ProjectDto> {
         let project = self.load_project_by_id(project_id).await?;
         let actor_addr = actor.address.as_canonical();
-        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
+        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin_async(actor).await?) {
             return Err(FedError::Forbidden(
                 "Only project creator, admin, or site_admin may manage members".into(),
             ));
@@ -5487,7 +5655,7 @@ impl FederationEngine {
     ) -> FedResult<ProjectDto> {
         let project = self.load_project_by_id(project_id).await?;
         let actor_addr = actor.address.as_canonical();
-        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
+        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin_async(actor).await?) {
             return Err(FedError::Forbidden(
                 "Only project creator, admin, or site_admin may remove members".into(),
             ));
@@ -5613,7 +5781,7 @@ impl FederationEngine {
         project_id: &str,
     ) -> FedResult<Vec<ProjectWikiPageDto>> {
         let project = self.load_project_by_id(project_id).await?;
-        if !can_view_project_dto(&project, &viewer.address.as_canonical(), self.is_site_admin(viewer))
+        if !can_view_project_dto(&project, &viewer.address.as_canonical(), self.is_site_admin_async(viewer).await?)
         {
             return Err(FedError::Forbidden(format!(
                 "No read access to project '{project_id}'"
@@ -5643,7 +5811,7 @@ impl FederationEngine {
     ) -> FedResult<ProjectWikiPageDto> {
         let project = self.load_project_by_id(project_id).await?;
         let actor_addr = actor.address.as_canonical();
-        if !can_talk_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
+        if !can_talk_project_dto(&project, &actor_addr, self.is_site_admin_async(actor).await?) {
             return Err(FedError::Forbidden(
                 "Read-only project members cannot edit wiki pages".into(),
             ));
@@ -5729,7 +5897,7 @@ impl FederationEngine {
         slug: &str,
     ) -> FedResult<()> {
         let project = self.load_project_by_id(project_id).await?;
-        if !can_manage_project_dto(&project, &actor.address.as_canonical(), self.is_site_admin(actor))
+        if !can_manage_project_dto(&project, &actor.address.as_canonical(), self.is_site_admin_async(actor).await?)
         {
             return Err(FedError::Forbidden(
                 "Only project creator, admin, or site_admin may delete wiki pages".into(),
@@ -5908,10 +6076,20 @@ impl FederationEngine {
             "SELECT r.rowid, r.id, r.run_id, r.agent, r.turn_id, r.kind, r.triggered_by_seq,
                     r.hop_depth, r.status, r.started_at, r.duration, r.summary, r.stream_preview,
                     r.events_json, r.produced_post_seq, r.usage_json,
-                    ft.status, ft.cancel_requested_at, fa.lease_expires_at, pr.status
+                    ft.status, ft.cancel_requested_at, fa.lease_expires_at, pr.status,
+                    fa.id, fa.status, fa.worker_id, fa.harness, fa.session_id,
+                    fa.last_checkpoint_seq, fa.created_at, r.finished_at, ft.finished_at,
+                    (SELECT MAX(frame_seq) FROM fed_turn_frames ff WHERE ff.attempt_id = fa.id)
              FROM studio_thread_runs r
              LEFT JOIN fed_turns ft ON ft.site_id = $2 AND ft.id = r.turn_id
-             LEFT JOIN fed_turn_attempts fa ON fa.site_id = $2 AND fa.id = ft.current_attempt_id
+             LEFT JOIN fed_turn_attempts fa
+               ON fa.site_id = $2
+              AND fa.id = COALESCE(
+                    ft.current_attempt_id,
+                    (SELECT a2.id FROM fed_turn_attempts a2
+                     WHERE a2.site_id = $2 AND a2.turn_id = ft.id
+                     ORDER BY a2.created_at DESC LIMIT 1)
+                  )
              LEFT JOIN fed_pending_requests pr ON pr.site_id = $2 AND pr.id = r.pending_request_id
              WHERE r.thread_id = $1
              ORDER BY r.started_at ASC, r.rowid ASC",
@@ -5935,6 +6113,21 @@ impl FederationEngine {
             let cancel_requested_at: Option<i64> = rr.get(17);
             let lease_expires_at: Option<i64> = rr.get(18);
             let pr_status: Option<String> = rr.get(19);
+            let attempt_id: Option<String> = rr.get(20);
+            let attempt_status: Option<String> = rr.get(21);
+            let worker_id: Option<String> = rr.get(22);
+            let harness: Option<String> = rr.get(23);
+            let session_id: Option<String> = rr
+                .get::<Option<String>, _>(24)
+                .filter(|s| !s.trim().is_empty());
+            let last_checkpoint_seq: Option<i64> = rr.get(25);
+            let claimed_at: Option<String> = opt_ms_iso(rr.get(26));
+            let row_finished_at: Option<String> = rr
+                .get::<Option<String>, _>(27)
+                .filter(|s| !s.trim().is_empty());
+            let ft_finished_at: Option<i64> = rr.get(28);
+            let finished_at = row_finished_at.or_else(|| opt_ms_iso(ft_finished_at));
+            let last_frame_seq: Option<i64> = rr.get(29);
 
             timeline_with_sort.push((
                 started_at.clone(),
@@ -5945,9 +6138,11 @@ impl FederationEngine {
                     run_id: rr.get(2),
                     agent: rr.get(3),
                     turn_id: rr.get(4),
+                    attempt_id,
                     kind: rr.get(5),
                     triggered_by_seq: rr.get::<Option<i64>, _>(6).unwrap_or(0),
                     hop_depth: rr.get::<i64, _>(7).max(0) as u32,
+                    status: run_status.clone(),
                     delivery_stage: project_delivery_stage(
                         &run_status,
                         turn_status.as_deref(),
@@ -5956,8 +6151,18 @@ impl FederationEngine {
                         pr_status.as_deref(),
                         now_ms,
                     ),
-                    status: run_status,
+                    turn_status,
+                    attempt_status,
+                    worker_id,
+                    harness,
+                    session_id,
+                    last_checkpoint_seq,
+                    last_frame_seq,
                     started_at,
+                    claimed_at,
+                    finished_at,
+                    lease_expires_at: opt_ms_iso(lease_expires_at),
+                    cancel_requested_at: opt_ms_iso(cancel_requested_at),
                     duration: rr.get(10),
                     summary: rr.get(11),
                     stream_preview: rr.get(12),
@@ -6002,7 +6207,7 @@ impl FederationEngine {
         viewer: &Actor,
     ) -> FedResult<(bool, bool, Option<ProjectDto>)> {
         let viewer_addr = viewer.address.as_canonical();
-        let is_admin = self.is_site_admin(viewer);
+        let is_admin = self.is_site_admin_async(viewer).await?;
 
         if !viewer.is_human {
             // Agent access: strictly ThreadParticipant or Thread.summary_agent on this site (§2.1, §7.3).
@@ -6367,7 +6572,7 @@ impl FederationEngine {
             ));
         }
         let actor_addr = actor.address.as_canonical();
-        let is_admin = self.is_site_admin(actor);
+        let is_admin = self.is_site_admin_async(actor).await?;
         if let Some(pid) = req.project_id.as_deref() {
             let proj = self.load_project_by_id(pid).await?;
             if !can_talk_project_dto(&proj, &actor_addr, is_admin) {
@@ -6503,7 +6708,7 @@ impl FederationEngine {
     ) -> FedResult<ThreadDto> {
         let thread = self.hydrate_thread(thread_id).await?;
         let actor_addr = actor.address.as_canonical();
-        let is_admin = self.is_site_admin(actor);
+        let is_admin = self.is_site_admin_async(actor).await?;
         let (_, can_talk, source_proj_opt) = self.check_thread_access(&thread, actor).await?;
         if !can_talk {
             return Err(FedError::Forbidden(
@@ -6652,7 +6857,7 @@ impl FederationEngine {
             FedError::BadRequest("Only project threads can be project-pinned".into())
         })?;
         let project = self.load_project_by_id(pid).await?;
-        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin(actor)) {
+        if !can_manage_project_dto(&project, &actor_addr, self.is_site_admin_async(actor).await?) {
             return Err(FedError::Forbidden(
                 "Only project creator, admin, or site_admin may pin threads".into(),
             ));
@@ -7089,7 +7294,7 @@ impl FederationEngine {
             extra_events.push((actor_addr.clone(), "Joined and subscribed to thread".into(), None));
         }
 
-        let is_admin = self.is_site_admin(actor);
+        let is_admin = self.is_site_admin_tx(&mut *tx, actor).await?;
         let mut human_receipts: Vec<(String, bool)> = Vec::new();
         for (h_addr, is_mention) in &active_humans {
             if let Some(ref proj) = project_opt
@@ -7329,7 +7534,9 @@ impl FederationEngine {
         }
 
         if !wake_harnesses.is_empty() {
-            self.notify_turn_queued();
+            for h in &wake_harnesses {
+                self.notify_turn_queued_for_harness(h);
+            }
             self.refresh_deadline_timer();
         }
         self.publish_studio_event(
@@ -7476,9 +7683,9 @@ impl FederationEngine {
                         post_seq
                     );
                     let preview = if res.hold_id.is_some() {
-                        format!("Held at Mail Gate for post #{post_seq}...")
+                        Some(format!("Held at Mail Gate for post #{post_seq}..."))
                     } else {
-                        format!("Queued turn on {} for post #{post_seq}...", target_conv)
+                        None
                     };
                     let turn_id_str = res.admitted_turn_id.map(|u| u.to_string());
                     let pr_id_str = res.pending_request_id.to_string();
@@ -7562,6 +7769,8 @@ impl FederationEngine {
                             "triggeredBySeq": post_seq,
                             "turnId": turn_id_str,
                             "status": "running",
+                            "deliveryStage": "queued",
+                            "turnStatus": if res.admitted_turn_id.is_some() { "queued" } else { "waiting" },
                         }),
                     ));
                 }
@@ -7678,6 +7887,9 @@ impl FederationEngine {
                 "runId": run_id,
                 "turnId": turn_id_str,
                 "status": run_status,
+                "turnStatus": run_status,
+                "finishedAt": finished_at,
+                "duration": duration,
                 "summary": summary,
                 "producedPostSeq": produced_post_seq,
             }),
@@ -8399,11 +8611,11 @@ impl FederationEngine {
                     .bind(last_seq)
                     .bind(&now_str)
                     .bind("Refreshing thread summary")
-                    .bind("Queued summary_refresh turn...")
+                    .bind(None::<String>)
                     .execute(&mut *tx)
                     .await?;
                     tx.commit().await?;
-                    self.notify_turn_queued();
+                    self.notify_turn_queued_for_agent(&sa_addr).await;
                     self.refresh_deadline_timer();
                     let dto = self.hydrate_thread(thread_id).await?;
                     self.publish_studio_event(
@@ -8770,10 +8982,20 @@ impl FederationEngine {
             "SELECT r.id, r.run_id, r.agent, r.turn_id, r.kind, r.triggered_by_seq, r.hop_depth,
                     r.status, r.started_at, r.duration, r.summary, r.stream_preview,
                     r.events_json, r.produced_post_seq, r.usage_json,
-                    ft.status, ft.cancel_requested_at, fa.lease_expires_at, pr.status
+                    ft.status, ft.cancel_requested_at, fa.lease_expires_at, pr.status,
+                    fa.id, fa.status, fa.worker_id, fa.harness, fa.session_id,
+                    fa.last_checkpoint_seq, fa.created_at, r.finished_at, ft.finished_at,
+                    (SELECT MAX(frame_seq) FROM fed_turn_frames ff WHERE ff.attempt_id = fa.id)
              FROM studio_thread_runs r
              LEFT JOIN fed_turns ft ON ft.site_id = $3 AND ft.id = r.turn_id
-             LEFT JOIN fed_turn_attempts fa ON fa.site_id = $3 AND fa.id = ft.current_attempt_id
+             LEFT JOIN fed_turn_attempts fa
+               ON fa.site_id = $3
+              AND fa.id = COALESCE(
+                    ft.current_attempt_id,
+                    (SELECT a2.id FROM fed_turn_attempts a2
+                     WHERE a2.site_id = $3 AND a2.turn_id = ft.id
+                     ORDER BY a2.created_at DESC LIMIT 1)
+                  )
              LEFT JOIN fed_pending_requests pr ON pr.site_id = $3 AND pr.id = r.pending_request_id
              WHERE r.thread_id = $1 AND (r.run_id = $2 OR r.id = $2)",
         )
@@ -8795,14 +9017,31 @@ impl FederationEngine {
         let cancel_requested_at: Option<i64> = row.get(16);
         let lease_expires_at: Option<i64> = row.get(17);
         let pr_status: Option<String> = row.get(18);
+        let attempt_id: Option<String> = row.get(19);
+        let attempt_status: Option<String> = row.get(20);
+        let worker_id: Option<String> = row.get(21);
+        let harness: Option<String> = row.get(22);
+        let session_id: Option<String> = row
+            .get::<Option<String>, _>(23)
+            .filter(|s| !s.trim().is_empty());
+        let last_checkpoint_seq: Option<i64> = row.get(24);
+        let claimed_at: Option<String> = opt_ms_iso(row.get(25));
+        let row_finished_at: Option<String> = row
+            .get::<Option<String>, _>(26)
+            .filter(|s| !s.trim().is_empty());
+        let ft_finished_at: Option<i64> = row.get(27);
+        let finished_at = row_finished_at.or_else(|| opt_ms_iso(ft_finished_at));
+        let last_frame_seq: Option<i64> = row.get(28);
         Ok(ThreadRunItemDto {
             id: row.get(0),
             run_id: row.get(1),
             agent: row.get(2),
             turn_id: row.get(3),
+            attempt_id,
             kind: row.get(4),
             triggered_by_seq: row.get::<Option<i64>, _>(5).unwrap_or(0),
             hop_depth: row.get::<i64, _>(6).max(0) as u32,
+            status: run_status.clone(),
             delivery_stage: project_delivery_stage(
                 &run_status,
                 turn_status.as_deref(),
@@ -8811,8 +9050,18 @@ impl FederationEngine {
                 pr_status.as_deref(),
                 now_ms,
             ),
-            status: run_status,
+            turn_status,
+            attempt_status,
+            worker_id,
+            harness,
+            session_id,
+            last_checkpoint_seq,
+            last_frame_seq,
             started_at: row.get(8),
+            claimed_at,
+            finished_at,
+            lease_expires_at: opt_ms_iso(lease_expires_at),
+            cancel_requested_at: opt_ms_iso(cancel_requested_at),
             duration: row.get(9),
             summary: row.get(10),
             stream_preview: row.get(11),
@@ -9865,7 +10114,7 @@ impl FederationEngine {
         .fetch_all(self.db.pool())
         .await?;
 
-        let is_admin = self.is_site_admin(viewer);
+        let is_admin = self.is_site_admin_async(viewer).await?;
         let viewer_addr = viewer.address.as_canonical();
         let mut out = Vec::new();
         for r in rows {
@@ -9908,7 +10157,7 @@ impl FederationEngine {
 
         if let Some(ref pid) = req.project_id {
             let proj = self.load_project_by_id(pid).await?;
-            if !can_talk_project_dto(&proj, &viewer_addr, self.is_site_admin(viewer)) {
+            if !can_talk_project_dto(&proj, &viewer_addr, self.is_site_admin_async(viewer).await?) {
                 return Err(FedError::Forbidden(format!(
                     "No talk access to project '{pid}'"
                 )));
@@ -9975,7 +10224,7 @@ impl FederationEngine {
         if !self.is_viewer_active(viewer).await {
             return false;
         }
-        if self.is_site_admin(viewer) {
+        if self.is_site_admin_async(viewer).await.unwrap_or(false) {
             return true;
         }
         let viewer_addr = viewer.address.as_canonical();
@@ -10064,7 +10313,7 @@ impl FederationEngine {
         let next_cross_site = req.gate_cross_site.unwrap_or(current.gate_cross_site);
 
         if (req.gate_cross_harness.is_some() || req.gate_cross_site.is_some())
-            && !self.is_site_admin(actor)
+            && !self.is_site_admin_async(actor).await?
         {
             return Err(FedError::Forbidden(
                 "Only site_admin may modify global gate policy flags".into(),
@@ -10154,7 +10403,7 @@ impl FederationEngine {
             .await?
         };
 
-        let is_admin = self.is_site_admin(viewer);
+        let is_admin = self.is_site_admin_async(viewer).await?;
         let mut out = Vec::new();
         for r in rows {
             let thread_id_opt: Option<String> = r.get(13);
@@ -10254,12 +10503,56 @@ impl FederationEngine {
             return Err(FedError::BadRequest(format!("Invalid grantPolicy '{pol}'")));
         }
 
+        let revision = req
+            .revision
+            .filter(|r| *r >= 1)
+            .ok_or_else(|| {
+                FedError::BadRequest(
+                    "Hold decision requires revision, content_hash, recipients_hash, and attachments_hash"
+                        .into(),
+                )
+            })?;
+        let content_hash = req
+            .content_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                FedError::BadRequest(
+                    "Hold decision requires revision, content_hash, recipients_hash, and attachments_hash"
+                        .into(),
+                )
+            })?
+            .to_owned();
+        let recipients_hash = req
+            .recipients_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                FedError::BadRequest(
+                    "Hold decision requires revision, content_hash, recipients_hash, and attachments_hash"
+                        .into(),
+                )
+            })?
+            .to_owned();
+        let attachments_hash = req
+            .attachments_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                FedError::BadRequest(
+                    "Hold decision requires revision, content_hash, recipients_hash, and attachments_hash"
+                        .into(),
+                )
+            })?
+            .to_owned();
+
         let hold_uuid = parse_uuid(hold_id)?;
         let row = sqlx::query(
-            "SELECT h.revision, h.authorized_content_hash, h.recipients_hash, h.attachments_hash,
-                    h.message_id, h.target_address, h.reason,
-                    COALESCE(m.thread_id, h.thread_id), COALESCE(m.triggered_by_seq, h.thread_post_seq),
-                    m.recipient, m.sender
+            "SELECT COALESCE(m.thread_id, h.thread_id), COALESCE(m.triggered_by_seq, h.thread_post_seq),
+                    h.target_address, m.recipient
              FROM fed_holds h
              LEFT JOIN studio_hold_meta m ON m.hold_id = h.id
              WHERE h.site_id = $1 AND h.id = $2",
@@ -10272,10 +10565,10 @@ impl FederationEngine {
 
         let decision = HoldDecisionRequest {
             action,
-            revision: req.revision.unwrap_or_else(|| row.get::<i64, _>(0).max(1) as u64),
-            content_hash: req.content_hash.unwrap_or_else(|| row.get(1)),
-            recipients_hash: req.recipients_hash.unwrap_or_else(|| row.get(2)),
-            attachments_hash: req.attachments_hash.unwrap_or_else(|| row.get(3)),
+            revision,
+            content_hash,
+            recipients_hash,
+            attachments_hash,
             grant_policy: req.grant_policy.clone(),
             confirm_ancestor_approval: req.confirm_ancestor_approval,
             confirmed_ancestor_holds: req.confirmed_ancestor_holds.clone(),
@@ -10283,10 +10576,10 @@ impl FederationEngine {
         };
 
         let resp = self.decide_hold(actor, hold_uuid, decision).await?;
-        let thread_id_opt: Option<String> = row.get(7);
+        let thread_id_opt: Option<String> = row.get(0);
         let recipient_addr: String = row
-            .get::<Option<String>, _>(9)
-            .unwrap_or_else(|| row.get(5));
+            .get::<Option<String>, _>(3)
+            .unwrap_or_else(|| row.get(2));
         let actor_addr = actor.address.as_canonical();
 
         if let Some(ref tid) = thread_id_opt
@@ -10471,6 +10764,99 @@ mod tests {
         assert!(parsed.contains(&"alice@alpha~22222222-2222-4222-8222-222222222222".to_owned()));
         assert!(parsed.contains(&"coder@alpha~11111111-1111-4111-8111-111111111111".to_owned()));
         assert!(!parsed.iter().any(|m| m.contains("inline_code") || m.contains("fenced")));
+    }
+
+    #[test]
+    fn mention_parser_resolves_name_at_site_and_rejects_archived_code_and_emails() {
+        let mut delta_local = test_identity(
+            "agy-delta-302@local~11111111-1111-4111-8111-111111111111",
+            "agy-delta-302",
+        );
+        delta_local.site = "local".to_owned();
+
+        let mut relay_local = test_identity(
+            "agy-relay-615@local~22222222-2222-4222-8222-222222222222",
+            "agy-relay-615",
+        );
+        relay_local.site = "local".to_owned();
+
+        let mut archived_bob = test_identity(
+            "bob@local~33333333-3333-4333-8333-333333333333",
+            "bob",
+        );
+        archived_bob.site = "local".to_owned();
+        archived_bob.archived = true;
+
+        // Ambiguous name@site across all_identities, uniquely disambiguated by participants.
+        let mut dup_all_only = test_identity(
+            "twin@local~44444444-4444-4444-8444-444444444444",
+            "twin",
+        );
+        dup_all_only.site = "local".to_owned();
+        let mut dup_participant = test_identity(
+            "twin@local~55555555-5555-4555-8555-555555555555",
+            "twin",
+        );
+        dup_participant.site = "local".to_owned();
+
+        // Ambiguous even among participants -> ignored.
+        let mut ambig_1 = test_identity(
+            "echo@local~66666666-6666-4666-8666-666666666666",
+            "echo",
+        );
+        ambig_1.site = "local".to_owned();
+        let mut ambig_2 = test_identity(
+            "echo@local~77777777-7777-4777-8777-777777777777",
+            "echo",
+        );
+        ambig_2.site = "local".to_owned();
+
+        // Archived sibling should not cause ambiguity against active identity.
+        let mut active_only = test_identity(
+            "solo@local~88888888-8888-4888-8888-888888888888",
+            "solo",
+        );
+        active_only.site = "local".to_owned();
+        let mut archived_sibling = test_identity(
+            "solo@local~99999999-9999-4999-8999-999999999999",
+            "solo",
+        );
+        archived_sibling.site = "local".to_owned();
+        archived_sibling.archived = true;
+
+        let all = vec![
+            delta_local.clone(),
+            relay_local.clone(),
+            archived_bob,
+            dup_all_only,
+            dup_participant.clone(),
+            ambig_1.clone(),
+            ambig_2.clone(),
+            active_only.clone(),
+            archived_sibling,
+        ];
+        let participants = vec![dup_participant.clone(), ambig_1, ambig_2];
+
+        let body = concat!(
+            "Ping @agy-delta-302@local, @AGY-RELAY-615@LOCAL., @twin@local, and @solo@local! ",
+            "Ignore @bob@local, @echo@local, @agy-delta-302@other, @a@b@c, ",
+            "user@example.com, agy-delta-302@local, `@agy-delta-302@local` ",
+            "and fenced:\n```\n@agy-relay-615@local\n```\n"
+        );
+        let parsed = parse_studio_mentions_v2(body, &all, &participants);
+        assert_eq!(
+            parsed,
+            vec![
+                delta_local.address,
+                relay_local.address,
+                dup_participant.address,
+                active_only.address,
+            ]
+        );
+
+        // Code-only and email-only text yields no mentions.
+        let ignored_only = "Email user@example.com or agy-delta-302@local or `@agy-delta-302@local`";
+        assert!(parse_studio_mentions_v2(ignored_only, &all, &participants).is_empty());
     }
 
     #[tokio::test]

@@ -25,11 +25,13 @@ from misaka_worker import (
     WarmSessionPool,
     WorkerClient,
     WorkerConfig,
+    WorkerPreflightError,
     build_sandboxed_command,
     codex_sandbox_for_permission,
     get_default_spawner,
     load_worker_config,
     normalize_permission,
+    run_launch_preflight,
     scrub_child_environment,
     stream_process_pipes,
     terminate_process_group,
@@ -249,6 +251,7 @@ class CodexWorkerAdapter:
 
         self._active_mu = threading.Lock()
         self._active_aborts: dict[str, Callable[[], None]] = {}
+        self.supports_per_attempt_abort = True
 
     def _register_abort(self, key: str, fn: Callable[[], None]) -> None:
         with self._active_mu:
@@ -276,6 +279,51 @@ class CodexWorkerAdapter:
         if os.path.isabs(self.codex_bin) or os.sep in self.codex_bin:
             return self.codex_bin if os.path.isfile(self.codex_bin) else None
         return shutil.which(self.codex_bin)
+
+    def check_launch_preflight(self) -> None:
+        """Fail fast at worker startup if `codex` is missing or not authenticated."""
+        resolved_bin = self._resolve_binary()
+        if not resolved_bin:
+            raise WorkerPreflightError(f"codex binary not found: {self.codex_bin}")
+
+        env = scrub_child_environment()
+        if env.get("OPENAI_API_KEY", "").strip():
+            return
+
+        try:
+            proc = subprocess.run(
+                [resolved_bin, "login", "status"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15.0,
+                start_new_session=True,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as err:
+            raise WorkerPreflightError("codex login status timed out after 15s") from err
+        except OSError as err:
+            raise WorkerPreflightError(f"failed to invoke codex login status: {err}") from err
+
+        if proc.returncode != 0:
+            err_txt = proc.stderr.decode("utf-8", errors="replace").strip()
+            out_txt = proc.stdout.decode("utf-8", errors="replace").strip()
+            raw_lines = [
+                ln.strip()
+                for ln in (err_txt + "\n" + out_txt).splitlines()
+                if ln.strip()
+            ]
+            non_warn = [ln for ln in raw_lines if not ln.upper().startswith("WARNING:")]
+            picked = non_warn or raw_lines
+            detail = (
+                picked[-1]
+                if picked
+                else f"codex login status exited with code {proc.returncode}"
+            )
+            raise WorkerPreflightError(
+                f"codex login check failed: {detail} (run 'codex login' or set OPENAI_API_KEY)"
+            )
 
     def _spawn_app_server(
         self,
@@ -710,6 +758,7 @@ def main() -> None:
         str(codex_bin),
         approval_policy=str(approval_policy),
     )
+    run_launch_preflight(adapter, harness_name=cfg.harness_name)
     client = WorkerClient(cfg.server_url, cfg.token)
     worker_claim_loop(cfg, client, adapter)
 

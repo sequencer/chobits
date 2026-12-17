@@ -53,7 +53,7 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
     <div className="gl-issue-header">
       <div className="gl-issue-title-row">
         <h1>{thread.title}</h1>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+        <div className="gl-issue-title-actions">
           {access.canRead && (
             <button
               type="button"

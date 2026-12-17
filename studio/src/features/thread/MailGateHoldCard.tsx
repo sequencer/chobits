@@ -1,6 +1,7 @@
 import { useEffect, useState, type KeyboardEvent } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import { useStudio } from '../../api/studioContext';
+import type { AncestorHoldWarningDetails, HoldHashBinding } from '../../api/httpClient';
+import { useStudio, type MailGateDecisionOptions } from '../../api/studioContext';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
@@ -31,13 +32,55 @@ export function MailGateHoldCard({
   const [expanded, setExpanded] = useState(false);
   const [confirmAction, setConfirmAction] = useState<'release' | 'reject' | null>(null);
   const [grantPolicy, setGrantPolicy] = useState<'' | ResourceSharePolicy>('');
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [pendingConflict, setPendingConflict] = useState<AncestorHoldWarningDetails | null>(null);
+  const [pendingDecision, setPendingDecision] = useState<{
+    action: 'release' | 'reject';
+    grantPolicy?: ResourceSharePolicy;
+  } | null>(null);
+  const [confirmedAncestors, setConfirmedAncestors] = useState<HoldHashBinding[]>([]);
 
   const allowedToDecide = canDecide && canDecideMailHold(hold);
 
   useEffect(() => {
     setConfirmAction(null);
     setGrantPolicy('');
+    setSubmitting(false);
+    setErrorMessage(null);
+    setPendingConflict(null);
+    setPendingDecision(null);
+    setConfirmedAncestors([]);
   }, [hold.id, hold.status]);
+
+  const submitDecision = async (
+    action: 'release' | 'reject',
+    chosenPolicy?: ResourceSharePolicy,
+    options?: MailGateDecisionOptions,
+  ) => {
+    setSubmitting(true);
+    setErrorMessage(null);
+    try {
+      const res = await decideMailGateHold(hold.id, action, chosenPolicy, options);
+      if (res.ok) {
+        setConfirmAction(null);
+        setGrantPolicy('');
+        setPendingConflict(null);
+        setPendingDecision(null);
+        setConfirmedAncestors([]);
+        return;
+      }
+      if ('conflict' in res) {
+        setPendingDecision({ action, grantPolicy: chosenPolicy });
+        setPendingConflict(res.conflict);
+        setConfirmAction(null);
+        return;
+      }
+      setErrorMessage(res.error);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   useEffect(() => {
     if (confirmAction === null) return;
@@ -179,13 +222,97 @@ export function MailGateHoldCard({
       )}
 
       <div className="gl-dash-actions">
+        {errorMessage && (
+          <div
+            className="gl-gate-error-banner"
+            style={{ fontSize: 12, color: 'var(--danger-fg, #b42318)', marginBottom: 6 }}
+          >
+            {tt('mailGateDecisionFailed', { error: errorMessage })}
+          </div>
+        )}
         {hold.status === 'pending' ? (
           allowedToDecide ? (
-            activeConfirm === null ? (
+            pendingConflict ? (
+              <div
+                key={`conflict-${pendingConflict.code}`}
+                className="gl-gate-confirm-bar is-release"
+                role="group"
+                style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <strong style={{ fontSize: 12 }}>
+                  {pendingConflict.code === 'unapproved_ancestor_holds'
+                    ? tt('mailGateAncestorUnapprovedTitle')
+                    : tt('mailGateAncestorRejectedTitle')}
+                </strong>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                  {tt('mailGateAncestorDesc', {
+                    count: pendingConflict.ancestor_holds.length,
+                  })}
+                </span>
+                <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+                  {pendingConflict.ancestor_holds.map((anc) => (
+                    <li key={anc.hold_id}>
+                      <strong>{formatVisibleAddress(anc.sender)}</strong> ({anc.reason}):{' '}
+                      {prettifyPlainTextMentions(anc.payload_preview, { mode: 'name-only' })}
+                    </li>
+                  ))}
+                </ul>
+                <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="gl-btn gl-btn-sm gl-gate-silent-btn is-cancel"
+                    disabled={submitting}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPendingConflict(null);
+                      setPendingDecision(null);
+                      setConfirmedAncestors([]);
+                    }}
+                  >
+                    {tt('mailGateAncestorCancelBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    className="gl-btn gl-btn-sm gl-gate-confirm-btn is-release"
+                    disabled={submitting}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!pendingDecision) return;
+                      const mergedMap = new Map<string, HoldHashBinding>(
+                        confirmedAncestors.map((b) => [b.hold_id, b]),
+                      );
+                      if (pendingConflict.code === 'unapproved_ancestor_holds') {
+                        for (const anc of pendingConflict.ancestor_holds) {
+                          mergedMap.set(anc.hold_id, {
+                            hold_id: anc.hold_id,
+                            revision: anc.revision,
+                            content_hash: anc.content_hash,
+                            recipients_hash: anc.recipients_hash,
+                            attachments_hash: anc.attachments_hash,
+                          });
+                        }
+                      }
+                      const nextBindings = Array.from(mergedMap.values());
+                      setConfirmedAncestors(nextBindings);
+                      void submitDecision(pendingDecision.action, pendingDecision.grantPolicy, {
+                        confirmAncestorApproval: nextBindings.length > 0,
+                        confirmedAncestorHolds: nextBindings,
+                        confirmRejectedAncestors:
+                          pendingConflict.code === 'rejected_ancestor_holds',
+                      });
+                    }}
+                  >
+                    {tt('mailGateAncestorConfirmBtn')}
+                  </button>
+                </div>
+              </div>
+            ) : activeConfirm === null ? (
               <div key="idle" className="gl-gate-actions-group">
                 <button
                   type="button"
                   className="gl-btn gl-btn-sm gl-gate-silent-btn is-reject"
+                  disabled={submitting}
                   onClick={(e) => {
                     e.stopPropagation();
                     setConfirmAction('reject');
@@ -196,6 +323,7 @@ export function MailGateHoldCard({
                 <button
                   type="button"
                   className="gl-btn gl-btn-sm gl-gate-silent-btn is-approve"
+                  disabled={submitting}
                   onClick={(e) => {
                     e.stopPropagation();
                     setConfirmAction('release');
@@ -242,6 +370,7 @@ export function MailGateHoldCard({
                 <button
                   type="button"
                   className="gl-btn gl-btn-sm gl-gate-silent-btn is-cancel"
+                  disabled={submitting}
                   onClick={(e) => {
                     e.stopPropagation();
                     setConfirmAction(null);
@@ -252,14 +381,13 @@ export function MailGateHoldCard({
                 <button
                   type="button"
                   className={`gl-btn gl-btn-sm gl-gate-confirm-btn is-${activeConfirm}`}
+                  disabled={submitting}
                   onClick={(e) => {
                     e.stopPropagation();
                     const action = activeConfirm;
                     const chosenPolicy =
                       action === 'release' && grantPolicy ? grantPolicy : undefined;
-                    setConfirmAction(null);
-                    setGrantPolicy('');
-                    decideMailGateHold(hold.id, action, chosenPolicy);
+                    void submitDecision(action, chosenPolicy);
                   }}
                 >
                   {activeConfirm === 'release'

@@ -7,6 +7,7 @@ import {
   buildSessionLogRows,
   filterInspectorRows,
   parseDurationMs,
+  parseHarnessFrame,
   resolvePickedRowKey,
   suggestInspectorTypes,
 } from './dshDevtools';
@@ -91,5 +92,109 @@ describe('dshDevtools models', () => {
     expect(snap.performance.wallMs).toBeGreaterThan(0);
     expect(snap.tokens.input + snap.tokens.output + snap.tokens.cacheRead).toBeGreaterThan(0);
     expect(snap.turns[snap.turns.length - 1]!.defaultOpen).toBe(true);
+  });
+
+  it('parses agy, codex, and generic harness frames and emits lifecycle + frame rows in Session Log', () => {
+    const initParsed = parseHarnessFrame({
+      frameSeq: 1,
+      rawJson: JSON.stringify({
+        event: 'init',
+        conversation_id: '92f8fb49-8819-41aa-8efc-d93b8da69ac1',
+        init: { cwd: '/tmp/ws' },
+      }),
+    });
+    expect(initParsed.type).toBe('harness/init');
+    expect(initParsed.summary).toContain('/tmp/ws');
+
+    const toolParsed = parseHarnessFrame({
+      frameSeq: 2,
+      rawJson: JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 5,
+          state: 'ACTIVE',
+          step_type: 'tool',
+          tool_name: 'run_command',
+        },
+      }),
+    });
+    expect(toolParsed.type).toBe('harness/tool');
+    expect(toolParsed.summary).toContain('run_command');
+
+    const codexDelta = parseHarnessFrame({
+      frameSeq: 3,
+      rawJson: JSON.stringify({
+        method: 'item/agentMessage/delta',
+        params: { delta: 'checking build' },
+      }),
+    });
+    expect(codexDelta.type).toBe('harness/delta');
+    expect(codexDelta.summary).toContain('checking build');
+
+    const traceThread = {
+      ...thread,
+      items: [
+        ...thread.items.slice(0, 1),
+        {
+          type: 'run' as const,
+          id: 'run-live-1',
+          runId: 'r-live1',
+          turnId: 't-live1',
+          attemptId: 'att-live1',
+          agent: 'agy-relay@local~1111',
+          triggeredBySeq: 1,
+          status: 'running' as const,
+          deliveryStage: 'running' as const,
+          turnStatus: 'running',
+          attemptStatus: 'running',
+          workerId: 'local-agy',
+          harness: 'agy',
+          sessionId: 'sid-1',
+          lastCheckpointSeq: 3,
+          lastFrameSeq: 2,
+          startedAt: '2026-12-17T10:00:00.000Z',
+          claimedAt: '2026-12-17T10:00:00.015Z',
+          duration: '6s',
+          summary: 'Running',
+          events: [],
+          rawFrames: [
+            {
+              frameSeq: 1,
+              createdAt: '2026-12-17T10:00:05.000Z',
+              rawJson: JSON.stringify({
+                event: 'init',
+                conversation_id: 'sid-1',
+                init: { cwd: '/tmp/ws' },
+              }),
+            },
+            {
+              frameSeq: 2,
+              createdAt: '2026-12-17T10:00:05.500Z',
+              rawJson: JSON.stringify({
+                event: 'step_update',
+                step_update: {
+                  step_index: 1,
+                  state: 'ACTIVE',
+                  step_type: 'tool',
+                  tool_name: 'read_file',
+                },
+              }),
+            },
+          ],
+        },
+      ],
+    };
+
+    const rows = buildSessionLogRows(traceThread, []);
+    const traceRow = rows.find((r) => r.key === 'log:trace:r-live1');
+    expect(traceRow).toBeDefined();
+    expect(traceRow!.type).toBe('trace/lifecycle');
+    expect(traceRow!.value.claimLatencyMs).toBe(15);
+    expect(traceRow!.value.firstFrameLatencyMs).toBe(5000);
+    expect(traceRow!.value.workerId).toBe('local-agy');
+
+    const frameRows = rows.filter((r) => r.key.startsWith('log:frame:r-live1:'));
+    expect(frameRows.map((r) => r.type)).toEqual(['harness/init', 'harness/tool']);
+    expect(frameRows[1]!.summary).toContain('read_file');
   });
 });

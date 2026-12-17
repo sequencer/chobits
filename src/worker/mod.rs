@@ -351,6 +351,30 @@ impl AttemptCheckpointer {
     }
 
     pub fn effective_permission(&self) -> &str {
+        if let Some(meta_perm) = self
+            .claimed
+            .input_snapshot
+            .payload
+            .metadata
+            .get("permission")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return meta_perm;
+        }
+        if let Some(meta_sandbox) = self
+            .claimed
+            .input_snapshot
+            .payload
+            .metadata
+            .get("sandbox_mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return meta_sandbox;
+        }
         let auth_perm = self
             .claimed
             .input_snapshot
@@ -1938,5 +1962,27 @@ mod tests {
         let s = "hello🦀world";
         assert_eq!(truncate_valid_utf8(s, 7), "hello");
         assert_eq!(truncate_valid_utf8(s, 9), "hello🦀");
+    }
+
+    #[test]
+    fn effective_permission_prefers_revalidated_metadata_over_permission_auth() {
+        let mut claimed = sample_claimed_turn("sess-1");
+        claimed.input_snapshot.permission_auth.authorized_perm = "full-access".into();
+        claimed.harness_binding.permission = "full-access".into();
+        claimed.input_snapshot.payload.metadata = serde_json::json!({
+            "permission": "read-only",
+            "sandbox_mode": "read-only"
+        });
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
+        let (abort_tx, _abort_rx) = watch::channel(false);
+        let cp = AttemptCheckpointer::new(
+            "w-1",
+            WorkerClient::new("http://127.0.0.1:8080", None).unwrap(),
+            claimed,
+            30,
+            ctrl_tx,
+            abort_tx,
+        );
+        assert_eq!(cp.effective_permission(), "read-only");
     }
 }

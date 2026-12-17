@@ -50,6 +50,7 @@ pub struct SiteSettings {
     pub(crate) compact_chars: Option<usize>,
     pub(crate) require_peers: bool,
     pub(crate) directory_path: Option<String>,
+    pub sandbox: crate::sandbox::SandboxConfig,
 }
 
 impl SiteSettings {
@@ -394,6 +395,7 @@ impl Settings {
             compact_chars: self.site.compaction.max_chars,
             require_peers: self.site.require_spiffe_peers.unwrap_or(true),
             directory_path: self.site.directory_spiffe_path.trimmed_string(),
+            sandbox: self.sandbox(),
         })
     }
 }

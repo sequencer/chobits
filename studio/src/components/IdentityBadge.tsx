@@ -1,6 +1,7 @@
 import type { JSX, KeyboardEvent, MouseEvent } from 'react';
 import { useStudio } from '../api/studioContext';
-import { parseIdentityAddress } from '../api/wakePlan';
+import { isDeletedSentinelAddress, parseIdentityAddress } from '../api/wakePlan';
+import { DELETED_ACCOUNT_LABEL } from '../lib/identityPrettifier';
 
 export interface IdentityBadgeProps {
   address: string;
@@ -20,15 +21,17 @@ export function IdentityBadge({
   const { getIdentity, identityPopover, setIdentityPopover } = useStudio();
 
   const parsed = parseIdentityAddress(address);
+  const isDeleted = isDeletedSentinelAddress(address);
   const raw = parsed.canonical;
   const name = parsed.name;
   const site = parsed.site;
-  const displayName = name;
+  const displayName = isDeleted ? DELETED_ACCOUNT_LABEL : name;
 
-  const identity = getIdentity(raw) ?? getIdentity(address);
+  const identity = isDeleted ? undefined : (getIdentity(raw) ?? getIdentity(address));
   const isAgent = identity?.kind === 'agent';
   const interactive =
     !disablePopover &&
+    !isDeleted &&
     !name.startsWith('thread.') &&
     !raw.startsWith('thread.') &&
     !address.startsWith('thread.');
@@ -81,6 +84,14 @@ export function IdentityBadge({
       togglePopover(e.currentTarget);
     }
   };
+
+  if (isDeleted) {
+    return (
+      <span className={`${cls} is-deleted`}>
+        <span className="id-name">{DELETED_ACCOUNT_LABEL}</span>
+      </span>
+    );
+  }
 
   return (
     <span

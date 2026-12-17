@@ -9,11 +9,20 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
-use tokio::sync::{RwLock, watch};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{RwLock, oneshot, watch};
 use tokio::task::JoinHandle;
+
+pub const PREFLIGHT_FAILED_EXIT_CODE: i32 = 78;
+
+fn is_misaka_worker_wrapper(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.starts_with("misaka-worker-") || name.starts_with(".misaka-worker-"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedWorker {
@@ -163,14 +172,51 @@ impl WorkerSupervisor {
             })?;
         }
 
+        let startup_checks: Vec<_> = workers
+            .iter()
+            .cloned()
+            .map(|worker| tokio::spawn(async move { spawn_and_verify_worker(&worker).await }))
+            .collect();
+
+        let mut verified_children: Vec<Option<(Child, JoinHandle<()>)>> =
+            Vec::with_capacity(workers.len());
+        let mut startup_errors: Vec<String> = Vec::new();
+        for join_res in startup_checks {
+            match join_res.await {
+                Ok(Ok(live)) => verified_children.push(Some(live)),
+                Ok(Err(err)) => {
+                    verified_children.push(None);
+                    startup_errors.push(format!("{err:#}"));
+                }
+                Err(join_err) => {
+                    verified_children.push(None);
+                    startup_errors.push(format!("worker startup task panicked: {join_err}"));
+                }
+            }
+        }
+
+        if !startup_errors.is_empty() {
+            for live in verified_children.into_iter().flatten() {
+                let (mut child, stderr_task) = live;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                stderr_task.abort();
+            }
+            anyhow::bail!(
+                "Managed worker launch pre-check failed:\n{}",
+                startup_errors.join("\n")
+            );
+        }
+
         let initial_statuses: Vec<WorkerStatus> = workers
             .iter()
-            .map(|w| WorkerStatus {
+            .zip(verified_children.iter())
+            .map(|(w, live)| WorkerStatus {
                 name: w.name.clone(),
                 harness: w.harness.clone(),
                 wrapper_path: w.wrapper_path.to_string_lossy().into_owned(),
-                state: "starting".into(),
-                pid: None,
+                state: "running".into(),
+                pid: live.as_ref().and_then(|(child, _)| child.id()),
                 restarts: 0,
                 last_error: None,
             })
@@ -180,12 +226,12 @@ impl WorkerSupervisor {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::with_capacity(workers.len());
 
-        for (idx, worker) in workers.into_iter().enumerate() {
+        for (idx, (worker, live)) in workers.into_iter().zip(verified_children).enumerate() {
             let rx = shutdown_rx.clone();
             let statuses_ref = Arc::clone(&statuses);
             let eng_ref = engine.clone();
             tasks.push(tokio::spawn(async move {
-                supervise_worker(idx, worker, statuses_ref, rx, eng_ref).await;
+                supervise_worker(idx, worker, statuses_ref, rx, eng_ref, live).await;
             }));
         }
 
@@ -208,18 +254,176 @@ impl WorkerSupervisor {
     }
 }
 
+fn spawn_worker_process(
+    worker: &ResolvedWorker,
+) -> Result<(
+    Child,
+    Arc<StdMutex<Vec<String>>>,
+    oneshot::Receiver<()>,
+    JoinHandle<()>,
+)> {
+    let mut cmd = Command::new(&worker.wrapper_path);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
+    crate::sandbox::scrub_sensitive_child_env(&mut cmd);
+    cmd.envs(&worker.env);
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn worker '{}' ({}) at {}",
+            worker.name,
+            worker.harness,
+            worker.wrapper_path.display()
+        )
+    })?;
+
+    let captured_stderr = Arc::new(StdMutex::new(Vec::new()));
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let stderr_handle = if let Some(stderr) = child.stderr.take() {
+        let captured_ref = Arc::clone(&captured_stderr);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut ready_opt = Some(ready_tx);
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("{line}");
+                if line.contains("[misaka-worker] worker_id=")
+                    && let Some(tx) = ready_opt.take()
+                {
+                    let _ = tx.send(());
+                }
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && let Ok(mut guard) = captured_ref.lock()
+                {
+                    if guard.len() >= 12 {
+                        guard.remove(0);
+                    }
+                    guard.push(trimmed.to_owned());
+                }
+            }
+        })
+    } else {
+        tokio::spawn(async move {
+            drop(ready_tx);
+        })
+    };
+
+    Ok((child, captured_stderr, ready_rx, stderr_handle))
+}
+
+async fn collect_stderr_tail(
+    stderr_task: JoinHandle<()>,
+    captured_stderr: &Arc<StdMutex<Vec<String>>>,
+) -> String {
+    let _ = tokio::time::timeout(Duration::from_millis(500), stderr_task).await;
+    captured_stderr
+        .lock()
+        .map(|lines| lines.join(" | "))
+        .unwrap_or_default()
+}
+
+async fn spawn_and_verify_worker(worker: &ResolvedWorker) -> Result<(Child, JoinHandle<()>)> {
+    let (mut child, captured_stderr, mut ready_rx, mut stderr_task) = spawn_worker_process(worker)?;
+    let startup_wait = if is_misaka_worker_wrapper(&worker.wrapper_path) {
+        Duration::from_secs(18)
+    } else {
+        Duration::from_millis(250)
+    };
+
+    tokio::select! {
+        biased;
+        ready = &mut ready_rx => {
+            match ready {
+                Ok(()) => Ok((child, stderr_task)),
+                Err(_) => {
+                    let status = child.wait().await;
+                    let tail = collect_stderr_tail(stderr_task, &captured_stderr).await;
+                    let status_str = match status {
+                        Ok(st) => st.to_string(),
+                        Err(err) => format!("wait failed: {err}"),
+                    };
+                    if tail.is_empty() {
+                        anyhow::bail!(
+                            "worker '{}' (harness '{}') exited before becoming ready ({})",
+                            worker.name,
+                            worker.harness,
+                            status_str
+                        );
+                    }
+                    anyhow::bail!(
+                        "worker '{}' (harness '{}') exited before becoming ready ({}): {}",
+                        worker.name,
+                        worker.harness,
+                        status_str,
+                        tail
+                    );
+                }
+            }
+        }
+        status_res = child.wait() => {
+            let tail = collect_stderr_tail(stderr_task, &captured_stderr).await;
+            let status_str = match status_res {
+                Ok(st) => st.to_string(),
+                Err(err) => format!("wait failed: {err}"),
+            };
+            if tail.is_empty() {
+                anyhow::bail!(
+                    "worker '{}' (harness '{}') exited during launch ({})",
+                    worker.name,
+                    worker.harness,
+                    status_str
+                );
+            }
+            anyhow::bail!(
+                "worker '{}' (harness '{}') exited during launch ({}): {}",
+                worker.name,
+                worker.harness,
+                status_str,
+                tail
+            );
+        }
+        _ = tokio::time::sleep(startup_wait) => {
+            // Re-check if the worker exited right as the startup window elapsed.
+            if matches!(
+                ready_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ) && let Ok(Some(status)) = child.try_wait()
+            {
+                let tail = collect_stderr_tail(stderr_task, &captured_stderr).await;
+                let base = format!(
+                    "worker '{}' (harness '{}') exited during launch ({})",
+                    worker.name, worker.harness, status
+                );
+                if tail.is_empty() {
+                    anyhow::bail!(base);
+                }
+                anyhow::bail!("{base}: {tail}");
+            }
+            let _ = &mut stderr_task;
+            Ok((child, stderr_task))
+        }
+    }
+}
+
 async fn supervise_worker(
     idx: usize,
     worker: ResolvedWorker,
     statuses: Arc<RwLock<Vec<WorkerStatus>>>,
     mut shutdown_rx: watch::Receiver<bool>,
     engine: Option<FederationEngine>,
+    mut initial_child: Option<(Child, JoinHandle<()>)>,
 ) {
     let mut backoff_secs = 1u64;
     let mut restarts = 0u64;
 
     loop {
         if *shutdown_rx.borrow() {
+            if let Some((mut child, stderr_task)) = initial_child.take() {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
+            }
             update_status(&statuses, idx, |st| {
                 st.state = "stopped".into();
                 st.pid = None;
@@ -229,15 +433,14 @@ async fn supervise_worker(
         }
 
         let started_at = Instant::now();
-        let mut cmd = Command::new(&worker.wrapper_path);
-        cmd.kill_on_drop(true).stdin(Stdio::null());
-        if !worker.env.contains_key("MISAKAS_CONFIG_FILE") {
-            cmd.env_remove("MISAKAS_CONFIG_FILE");
-        }
-        cmd.envs(&worker.env);
+        let spawned = match initial_child.take() {
+            Some((child, stderr_task)) => Ok((child, None, stderr_task)),
+            None => spawn_worker_process(&worker)
+                .map(|(child, captured, _ready_rx, stderr_task)| (child, Some(captured), stderr_task)),
+        };
 
-        match cmd.spawn() {
-            Ok(mut child) => {
+        match spawned {
+            Ok((mut child, captured_stderr, stderr_task)) => {
                 let pid = child.id();
                 tracing::info!(
                     worker = %worker.name,
@@ -252,28 +455,44 @@ async fn supervise_worker(
                 })
                 .await;
 
-                let exited_err = tokio::select! {
+                enum ExitOutcome {
+                    Shutdown,
+                    Exited {
+                        reason: String,
+                        preflight_failed: bool,
+                    },
+                }
+
+                let outcome = tokio::select! {
                     biased;
                     _ = wait_for_shutdown(&mut shutdown_rx) => {
                         tracing::info!(worker = %worker.name, pid = ?pid, "Stopping managed worker");
                         let _ = child.start_kill();
                         let _ = child.wait().await;
+                        let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
                         update_status(&statuses, idx, |st| {
                             st.state = "stopped".into();
                             st.pid = None;
                         }).await;
-                        return;
+                        ExitOutcome::Shutdown
                     }
                     res = child.wait() => {
-                        let reason = match res {
-                            Ok(status) => format!("exited with status {status}"),
-                            Err(err) => format!("wait failed: {err}"),
+                        let tail = if let Some(ref captured) = captured_stderr {
+                            collect_stderr_tail(stderr_task, captured).await
+                        } else {
+                            let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
+                            String::new()
                         };
-                        update_status(&statuses, idx, |st| {
-                            st.state = "restarting".into();
-                            st.pid = None;
-                        })
-                        .await;
+                        let (mut reason, preflight_failed) = match res {
+                            Ok(status) => (
+                                format!("exited with status {status}"),
+                                status.code() == Some(PREFLIGHT_FAILED_EXIT_CODE),
+                            ),
+                            Err(err) => (format!("wait failed: {err}"), false),
+                        };
+                        if !tail.is_empty() {
+                            reason = format!("{reason}: {tail}");
+                        }
                         if let Some(ref eng) = engine
                             && let Err(err) = eng
                                 .clear_dead_managed_worker_claims(Some(&worker.harness), Utc::now())
@@ -286,6 +505,39 @@ async fn supervise_worker(
                                 "Failed clearing dead managed worker claims on exit"
                             );
                         }
+                        ExitOutcome::Exited { reason, preflight_failed }
+                    }
+                };
+
+                let exited_err = match outcome {
+                    ExitOutcome::Shutdown => return,
+                    ExitOutcome::Exited {
+                        reason,
+                        preflight_failed: true,
+                    } => {
+                        tracing::error!(
+                            worker = %worker.name,
+                            harness = %worker.harness,
+                            reason = %reason,
+                            "Managed worker failed launch preflight; not restarting"
+                        );
+                        update_status(&statuses, idx, |st| {
+                            st.state = "failed".into();
+                            st.pid = None;
+                            st.last_error = Some(reason);
+                        })
+                        .await;
+                        return;
+                    }
+                    ExitOutcome::Exited {
+                        reason,
+                        preflight_failed: false,
+                    } => {
+                        update_status(&statuses, idx, |st| {
+                            st.state = "restarting".into();
+                            st.pid = None;
+                        })
+                        .await;
                         reason
                     }
                 };
@@ -508,6 +760,27 @@ fn build_worker_env(
     if let Some(mperm) = site.default_meka_permission.as_deref() {
         env.insert("MISAKAS_MEKA_PERMISSION".into(), mperm.to_owned());
     }
+    if let Some(bwrap_bin) = site
+        .sandbox
+        .bwrap_bin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        env.insert("MISAKAS_BWRAP_BIN".into(), bwrap_bin.to_owned());
+    }
+    if !site.sandbox.harness_state_dirs.is_empty() {
+        let joined_dirs: Vec<String> = site
+            .sandbox
+            .harness_state_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if !joined_dirs.is_empty() {
+            env.insert("MISAKAS_HARNESS_STATE_DIRS".into(), joined_dirs.join(":"));
+        }
+    }
     if let Some(parent) = wrapper_path.parent()
         && parent.join("misaka_worker.py").is_file()
     {
@@ -526,12 +799,25 @@ fn build_worker_env(
     for (k, v) in extra_env {
         env.insert(k.clone(), v.clone());
     }
-    let merged_masks = append_mask_path(
-        env.get("MISAKAS_SANDBOX_MASK_PATHS")
-            .map(String::as_str)
-            .or(current_mask_paths),
-        &state_dir_str,
-    );
+    let config_masks: Vec<String> = site
+        .sandbox
+        .mask_paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    let base_masks = env
+        .get("MISAKAS_SANDBOX_MASK_PATHS")
+        .map(String::as_str)
+        .or(current_mask_paths)
+        .map(str::to_owned);
+    let combined_base = match (base_masks, config_masks.is_empty()) {
+        (Some(b), true) => Some(b),
+        (Some(b), false) => Some(format!("{}:{}", config_masks.join(":"), b)),
+        (None, false) => Some(config_masks.join(":")),
+        (None, true) => None,
+    };
+    let merged_masks = append_mask_path(combined_base.as_deref(), &state_dir_str);
     env.insert("MISAKAS_SANDBOX_MASK_PATHS".into(), merged_masks);
     env
 }
@@ -846,6 +1132,7 @@ mod tests {
             harness_bin: Some(codex_bin.to_string_lossy().into_owned()),
             meka_url: None,
             permission: None,
+            default_agent_policy: None,
             enabled: Some(true),
             env: BTreeMap::from([("CUSTOM_VAR".into(), "1".into())]),
         }];
@@ -998,5 +1285,114 @@ mod tests {
         fed_site.worker_token = Some("worker-secret".into());
         fed_site.managed_workers = false;
         assert!(WorkerSupervisor::spawn(&fed_site, "http://127.0.0.1:8787", &[]).await.is_ok());
+    }
+
+    #[test]
+    fn build_worker_env_exports_sandbox_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("misaka-worker-codex");
+        std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
+        let settings: Settings = serde_json::from_value(json!({
+            "site": { "state_dir": dir.path().join("state") },
+            "sandbox": {
+                "bwrap_bin": "/usr/bin/bwrap",
+                "mask_paths": ["/etc/secrets"],
+                "harness_state_dirs": ["/var/lib/codex"]
+            }
+        }))
+        .unwrap();
+        let site = settings.site().unwrap();
+        let env = build_worker_env(
+            &site,
+            "http://127.0.0.1:8787",
+            "codex",
+            "codex",
+            &wrapper,
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(env.get("MISAKAS_BWRAP_BIN").map(String::as_str), Some("/usr/bin/bwrap"));
+        assert_eq!(
+            env.get("MISAKAS_HARNESS_STATE_DIRS").map(String::as_str),
+            Some("/var/lib/codex")
+        );
+        let masks: Vec<&str> = env
+            .get("MISAKAS_SANDBOX_MASK_PATHS")
+            .unwrap()
+            .split(':')
+            .collect();
+        assert!(masks.contains(&"/etc/secrets"), "{masks:?}");
+    }
+
+    #[tokio::test]
+    async fn supervisor_propagates_worker_preflight_failure_and_stops_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let healthy_wrapper = dir.path().join("mock-healthy");
+        let failing_wrapper = dir.path().join("mock-failing");
+        let pid_file = dir.path().join("healthy.pid");
+
+        make_exec(
+            &healthy_wrapper,
+            &format!(
+                "#!/bin/sh\necho $$ > {}\nwhile true; do sleep 1; done\n",
+                pid_file.display()
+            ),
+        );
+        make_exec(
+            &failing_wrapper,
+            "#!/bin/sh\necho '[misaka-worker] preflight failed (agy): Error: not signed in' >&2\nexit 78\n",
+        );
+
+        let settings: Settings = serde_json::from_value(json!({
+            "site": {
+                "state_dir": dir.path().join("state"),
+                "workers": {
+                    "managed": true,
+                    "auto_discover": false,
+                    "entries": [
+                        {
+                            "name": "codex",
+                            "wrapper": healthy_wrapper.to_string_lossy(),
+                            "harness": "codex"
+                        },
+                        {
+                            "name": "agy",
+                            "wrapper": failing_wrapper.to_string_lossy(),
+                            "harness": "agy"
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let site = settings.site().unwrap();
+        let err = match WorkerSupervisor::spawn(&site, "http://127.0.0.1:8787", &[]).await {
+            Ok(_) => panic!("expected WorkerSupervisor::spawn to fail when worker preflight exits 78"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Error: not signed in"), "unexpected error: {msg}");
+        assert!(msg.contains("78"), "unexpected error: {msg}");
+
+        if pid_file.is_file() {
+            let pid_str = std::fs::read_to_string(&pid_file).unwrap();
+            let pid: i32 = pid_str.trim().parse().unwrap();
+            let mut stopped = false;
+            for _ in 0..40 {
+                let status = std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .status();
+                if matches!(status, Ok(st) if !st.success()) {
+                    stopped = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(stopped, "healthy sibling worker pid {pid} should have been terminated");
+        }
     }
 }

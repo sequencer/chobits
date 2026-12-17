@@ -332,7 +332,7 @@ export const INITIAL_THREADS: Thread[] = [
       { address: 'bob@laptop', subscribed: false },
       { address: 'carol@idc', subscribed: true },
       { address: 'codex-5.3@laptop', subscribed: true, triggerPolicy: 'mention' },
-      { address: 'claude-opus@idc', subscribed: true, triggerPolicy: 'free' },
+      { address: 'claude-opus@idc', subscribed: true, triggerPolicy: 'auto' },
       { address: 'qwen-coder@laptop', subscribed: true, triggerPolicy: 'mention' },
     ],
     items: [
@@ -581,8 +581,8 @@ export const INITIAL_THREADS: Thread[] = [
       { address: 'carol@idc', subscribed: true },
       { address: 'alice@laptop', subscribed: true },
       { address: 'bob@laptop', subscribed: true },
-      { address: 'claude-opus@idc', subscribed: true, triggerPolicy: 'free' },
-      { address: 'gemini-pro@eu-gpu', subscribed: true, triggerPolicy: 'free' },
+      { address: 'claude-opus@idc', subscribed: true, triggerPolicy: 'auto' },
+      { address: 'gemini-pro@eu-gpu', subscribed: true, triggerPolicy: 'auto' },
     ],
     items: [
       {

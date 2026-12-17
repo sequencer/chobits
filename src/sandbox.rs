@@ -1,6 +1,7 @@
-//! Shared child-process sandboxing (`bubblewrap`) and environment scrubbing helpers (`worker-spec.md` §5.1).
+//! Shared child-process sandboxing (`bubblewrap`) and environment scrubbing helpers (`worker-spec.md` §5.1-5.2).
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 /// Configuration for isolating sandboxed child commands via `bubblewrap`.
@@ -9,6 +10,123 @@ pub struct SandboxConfig {
     pub bwrap_bin: Option<String>,
     pub mask_paths: Vec<PathBuf>,
     pub harness_state_dirs: Vec<PathBuf>,
+}
+
+/// Normalize a raw permission string to a canonical sandbox tier (`"read-only"`, `"workspace-write"`, `"full-access"`).
+pub fn normalize_sandbox_permission(raw: &str) -> &'static str {
+    let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
+    match norm.as_str() {
+        "read-only" | "readonly" | "read" | "ro" => "read-only",
+        "workspace-write" | "write" | "rw" => "workspace-write",
+        _ => "full-access",
+    }
+}
+
+/// Wrap `cmd` in a permission-tiered `bubblewrap` invocation (`worker-spec.md` §5.2).
+/// Returns `cmd.to_vec()` unchanged if `cfg.bwrap_bin` is unset/empty.
+pub fn build_sandboxed_command(
+    cmd: &[String],
+    effective_permission: &str,
+    turn_working_dir: &Path,
+    workspaces_root: &Path,
+    state_dir: Option<&Path>,
+    cfg: &SandboxConfig,
+) -> Vec<String> {
+    let Some(bwrap_bin) = cfg
+        .bwrap_bin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return cmd.to_vec();
+    };
+
+    let tier = normalize_sandbox_permission(effective_permission);
+    let canon_turn_dir = std::fs::canonicalize(turn_working_dir)
+        .unwrap_or_else(|_| turn_working_dir.to_path_buf());
+
+    let mut raw_masks: Vec<PathBuf> = cfg.mask_paths.clone();
+    raw_masks.push(PathBuf::from("/run/spire"));
+    raw_masks.push(PathBuf::from("/run/openbao"));
+    raw_masks.push(workspaces_root.to_path_buf());
+    if let Ok(cwd) = std::env::current_dir() {
+        raw_masks.push(cwd.join(".misakas"));
+    }
+    if let Some(sd) = state_dir {
+        raw_masks.push(sd.to_path_buf());
+    }
+
+    let mut seen_masks = HashSet::new();
+    let mut masks = Vec::new();
+    for m in raw_masks {
+        if m.exists() {
+            let canon = std::fs::canonicalize(&m).unwrap_or(m);
+            if seen_masks.insert(canon.clone()) {
+                masks.push(canon);
+            }
+        }
+    }
+
+    let mut wrapped: Vec<String> = vec![bwrap_bin.to_owned()];
+    if tier == "full-access" {
+        wrapped.extend(["--bind", "/", "/"].into_iter().map(str::to_owned));
+    } else {
+        wrapped.extend(
+            ["--ro-bind", "/", "/", "--tmpfs", "/tmp"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    }
+
+    wrapped.extend(
+        ["--unshare-pid", "--dev", "/dev", "--proc", "/proc"]
+            .into_iter()
+            .map(str::to_owned),
+    );
+
+    if matches!(tier, "workspace-write" | "read-only") {
+        let mut seen_state_dirs = HashSet::new();
+        for d in &cfg.harness_state_dirs {
+            if d.exists() {
+                let canon_d = std::fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+                if seen_state_dirs.insert(canon_d.clone())
+                    && !masks.iter().any(|m| canon_d.starts_with(m))
+                {
+                    let s = canon_d.to_string_lossy().into_owned();
+                    wrapped.push("--bind".into());
+                    wrapped.push(s.clone());
+                    wrapped.push(s);
+                }
+            }
+        }
+    }
+
+    for m in &masks {
+        let ms = m.to_string_lossy().into_owned();
+        if m.is_dir() {
+            wrapped.push("--tmpfs".into());
+            wrapped.push(ms);
+        } else if m.is_file() {
+            wrapped.push("--ro-bind".into());
+            wrapped.push("/dev/null".into());
+            wrapped.push(ms);
+        }
+    }
+
+    let turn_str = canon_turn_dir.to_string_lossy().into_owned();
+    if tier == "read-only" {
+        wrapped.push("--ro-bind".into());
+    } else {
+        wrapped.push("--bind".into());
+    }
+    wrapped.push(turn_str.clone());
+    wrapped.push(turn_str.clone());
+    wrapped.push("--chdir".into());
+    wrapped.push(turn_str);
+    wrapped.push("--die-with-parent".into());
+    wrapped.push("--".into());
+    wrapped.extend(cmd.iter().cloned());
+    wrapped
 }
 
 /// Returns true for environment variables holding SPIFFE, SPIRE, OpenBao, Vault, MCP config,
@@ -44,7 +162,7 @@ pub fn scrub_sensitive_child_env(cmd: &mut Command) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_sensitive_sandbox_env;
+    use super::{SandboxConfig, build_sandboxed_command, is_sensitive_sandbox_env};
 
     #[test]
     fn sensitive_sandbox_env_scrubber_filters_credentials_and_allows_normal_vars() {
@@ -74,5 +192,73 @@ mod tests {
                 "expected {allowed} to remain allowed"
             );
         }
+    }
+
+    #[test]
+    fn build_sandboxed_command_covers_tiers_and_mask_ordering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let workspaces_root = state_dir.join("workspaces");
+        let turn_dir = workspaces_root.join("th-1");
+        let harness_dir = tmp.path().join("codex-home");
+        let masked_harness_sub = state_dir.join("secret-sub");
+        let secret_file = tmp.path().join("secret.key");
+        std::fs::create_dir_all(&turn_dir).unwrap();
+        std::fs::create_dir_all(&harness_dir).unwrap();
+        std::fs::create_dir_all(&masked_harness_sub).unwrap();
+        std::fs::write(&secret_file, "top-secret").unwrap();
+
+        let cfg = SandboxConfig {
+            bwrap_bin: Some("/usr/bin/bwrap".into()),
+            mask_paths: vec![secret_file.clone()],
+            harness_state_dirs: vec![harness_dir.clone(), masked_harness_sub.clone()],
+        };
+        let cmd = vec!["codex".into(), "--json".into()];
+
+        // 1. workspace-write: ro-bind / /, tmpfs /tmp, bind harness_dir (not masked_harness_sub),
+        //    mask state_dir/workspaces/secret.key, bind turn_dir LAST.
+        let ww = build_sandboxed_command(
+            &cmd,
+            "workspace-write",
+            &turn_dir,
+            &workspaces_root,
+            Some(&state_dir),
+            &cfg,
+        );
+        assert_eq!(ww[0..6], ["/usr/bin/bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp"]);
+        let canon_harness = std::fs::canonicalize(&harness_dir).unwrap().to_string_lossy().into_owned();
+        let canon_masked_sub = std::fs::canonicalize(&masked_harness_sub).unwrap().to_string_lossy().into_owned();
+        let canon_turn = std::fs::canonicalize(&turn_dir).unwrap().to_string_lossy().into_owned();
+        let canon_ws = std::fs::canonicalize(&workspaces_root).unwrap().to_string_lossy().into_owned();
+        let canon_secret = std::fs::canonicalize(&secret_file).unwrap().to_string_lossy().into_owned();
+        assert!(ww.windows(3).any(|w| w == ["--bind", &canon_harness, &canon_harness]));
+        assert!(!ww.iter().any(|a| a == &canon_masked_sub));
+        assert!(ww.windows(3).any(|w| w == ["--ro-bind", "/dev/null", &canon_secret]));
+        let ws_mask_idx = ww.windows(2).position(|w| w == ["--tmpfs", &canon_ws]).unwrap();
+        let turn_bind_idx = ww.windows(3).position(|w| w == ["--bind", &canon_turn, &canon_turn]).unwrap();
+        assert!(ws_mask_idx < turn_bind_idx);
+
+        // 2. read-only: ro-bind turn_dir LAST.
+        let ro = build_sandboxed_command(&cmd, "read-only", &turn_dir, &workspaces_root, Some(&state_dir), &cfg);
+        assert!(ro.windows(3).any(|w| w == ["--ro-bind", &canon_turn, &canon_turn]));
+
+        // 3. full-access: bind / /
+        let fa = build_sandboxed_command(&cmd, "full-access", &turn_dir, &workspaces_root, Some(&state_dir), &cfg);
+        assert_eq!(fa[0..4], ["/usr/bin/bwrap", "--bind", "/", "/"]);
+
+        // 4. Unset bwrap_bin returns raw command
+        let raw = build_sandboxed_command(
+            &cmd,
+            "read-only",
+            &turn_dir,
+            &workspaces_root,
+            Some(&state_dir),
+            &SandboxConfig {
+                bwrap_bin: None,
+                mask_paths: vec![],
+                harness_state_dirs: vec![],
+            },
+        );
+        assert_eq!(raw, cmd);
     }
 }

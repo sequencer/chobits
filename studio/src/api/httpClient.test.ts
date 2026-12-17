@@ -1,0 +1,243 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  ApiError,
+  apiCancelStudioRun,
+  apiDecideStudioHold,
+  apiGetTurnFrames,
+  apiHandleAllMentions,
+  apiMarkAllRead,
+  apiMarkThreadRead,
+  apiReconcileStudioRun,
+  apiRenameWorkspaceEntry,
+  apiSteerStudioRun,
+  apiUpdateStudioAgent,
+  openStudioEventStream,
+} from './httpClient';
+
+describe('httpClient v2 wire contracts', () => {
+  const originalFetch = globalThis.fetch;
+  const originalEventSource = globalThis.EventSource;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    globalThis.EventSource = originalEventSource;
+    vi.restoreAllMocks();
+  });
+
+  it('preserves structured details on ApiError for 409 conflict responses', async () => {
+    const details = {
+      code: 'unapproved_ancestor_holds',
+      requires_confirmation: true,
+      target_hold_id: 'hold-2',
+      conversation_address: 'th-1@laptop',
+      ancestor_holds: [
+        {
+          hold_id: 'hold-1',
+          direction: 'outbound',
+          origin_site: 'laptop',
+          message_id: 'msg-1',
+          sender: 'agent-a@laptop~1111',
+          revision: 1,
+          content_hash: 'c1',
+          recipients_hash: 'r1',
+          attachments_hash: 'a1',
+          reason: 'cross_harness',
+          payload_preview: 'earlier hold',
+        },
+      ],
+    };
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: 'Ancestor confirmation required', status: 409, details }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ) as unknown as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await apiDecideStudioHold('hold-2', {
+        action: 'release',
+        revision: 1,
+        content_hash: 'c2',
+        recipients_hash: 'r2',
+        attachments_hash: 'a2',
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    const apiErr = caught as ApiError;
+    expect(apiErr.status).toBe(409);
+    expect(apiErr.message).toBe('Ancestor confirmation required');
+    expect(apiErr.details).toEqual(details);
+  });
+
+  it('subscribes to v2 SSE event names in openStudioEventStream', () => {
+    const listeners = new Map<string, (e: Event) => void>();
+    const closeSpy = vi.fn();
+
+    class FakeEventSource {
+      onmessage: ((e: MessageEvent<string>) => void) | null = null;
+      onerror: ((e: Event) => void) | null = null;
+      url: string;
+      constructor(url: string) {
+        this.url = url;
+      }
+      addEventListener(type: string, cb: (e: Event) => void) {
+        listeners.set(type, cb);
+      }
+      close() {
+        closeSpy();
+      }
+    }
+
+    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+    const received: { type: string; payload: unknown }[] = [];
+    const unsubscribe = openStudioEventStream((ev) => received.push(ev));
+
+    for (const expectedEvent of [
+      'hello',
+      'run_updated',
+      'run_frames',
+      'post_created',
+      'hold_created',
+      'hold_decided',
+      'gate_policy_updated',
+      'thread_created',
+      'thread_updated',
+      'agent_spawned',
+      'account_deleted',
+    ]) {
+      expect(listeners.has(expectedEvent)).toBe(true);
+    }
+
+    listeners.get('hello')?.({ data: JSON.stringify({ bootId: 'boot-1', currentSeq: 7 }) } as MessageEvent<string>);
+    expect(received).toEqual([{ type: 'hello', payload: { bootId: 'boot-1', currentSeq: 7 } }]);
+
+    unsubscribe();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls v2 run, turn frames, read watermarks, files-rename, agent patch, and snake_case hold decision routes', async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await apiGetTurnFrames('turn-uuid-1', { attemptId: 'att-1', afterSeq: 12 });
+    await apiSteerStudioRun('th-1', 'r-1', 'check logs');
+    await apiCancelStudioRun('th-1', 'r-1', 'stop');
+    await apiReconcileStudioRun('th-1', 'r-1', 'uncertain', 'worker lost');
+    await apiRenameWorkspaceEntry('th-1', 'src/a.ts', 'src/b.ts');
+    await apiMarkThreadRead('th-1', 9);
+    await apiMarkAllRead({ 'th-1': 9, 'th-2': 4 });
+    await apiHandleAllMentions({ 'th-1': 9 });
+    await apiUpdateStudioAgent('agent@site~uuid', {
+      name: 'renamed',
+      displayName: 'Renamed',
+      workerAddress: 'should-be-stripped',
+    } as never);
+    await apiDecideStudioHold('hold-1', {
+      action: 'release',
+      revision: 3,
+      content_hash: 'ch',
+      recipients_hash: 'rh',
+      attachments_hash: 'ah',
+      grant_policy: '1d',
+      confirm_ancestor_approval: true,
+      confirmed_ancestor_holds: [
+        {
+          hold_id: 'hold-0',
+          revision: 1,
+          content_hash: 'ch0',
+          recipients_hash: 'rh0',
+          attachments_hash: 'ah0',
+        },
+      ],
+      confirm_rejected_ancestors: true,
+    });
+
+    const calls = fetchMock.mock.calls.map(([url, init]) => ({
+      url: String(url),
+      method: (init as RequestInit | undefined)?.method ?? 'GET',
+      body: (init as RequestInit | undefined)?.body
+        ? JSON.parse(String((init as RequestInit).body))
+        : undefined,
+    }));
+
+    expect(calls[0]).toEqual({
+      url: '/fed/v1/turns/turn-uuid-1/frames?attempt_id=att-1&after_seq=12',
+      method: 'GET',
+      body: undefined,
+    });
+    expect(calls[1]).toEqual({
+      url: '/fed/v1/threads/th-1/runs/r-1/steer',
+      method: 'POST',
+      body: { instruction: 'check logs' },
+    });
+    expect(calls[2]).toEqual({
+      url: '/fed/v1/threads/th-1/runs/r-1/cancel',
+      method: 'POST',
+      body: { reason: 'stop' },
+    });
+    expect(calls[3]).toEqual({
+      url: '/fed/v1/threads/th-1/runs/r-1/reconcile',
+      method: 'POST',
+      body: { outcome: 'uncertain', summary: 'worker lost' },
+    });
+    expect(calls[4]).toEqual({
+      url: '/fed/v1/threads/th-1/files-rename',
+      method: 'POST',
+      body: { fromPath: 'src/a.ts', toPath: 'src/b.ts' },
+    });
+    expect(calls[5]).toEqual({
+      url: '/fed/v1/threads/th-1/read',
+      method: 'POST',
+      body: { up_to_seq: 9 },
+    });
+    expect(calls[6]).toEqual({
+      url: '/fed/v1/inbox/read-all',
+      method: 'POST',
+      body: { watermarks: { 'th-1': 9, 'th-2': 4 } },
+    });
+    expect(calls[7]).toEqual({
+      url: '/fed/v1/inbox/mentions/handle-all',
+      method: 'POST',
+      body: { watermarks: { 'th-1': 9 } },
+    });
+    expect(calls[8]).toEqual({
+      url: '/fed/v1/studio/agents/agent%40site~uuid',
+      method: 'PATCH',
+      body: { name: 'renamed', displayName: 'Renamed' },
+    });
+    expect(calls[9]).toEqual({
+      url: '/fed/v1/studio/holds/hold-1/decision',
+      method: 'POST',
+      body: {
+        action: 'release',
+        revision: 3,
+        content_hash: 'ch',
+        recipients_hash: 'rh',
+        attachments_hash: 'ah',
+        grant_policy: '1d',
+        confirm_ancestor_approval: true,
+        confirmed_ancestor_holds: [
+          {
+            hold_id: 'hold-0',
+            revision: 1,
+            content_hash: 'ch0',
+            recipients_hash: 'rh0',
+            attachments_hash: 'ah0',
+          },
+        ],
+        confirm_rejected_ancestors: true,
+      },
+    });
+  });
+});

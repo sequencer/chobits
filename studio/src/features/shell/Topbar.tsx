@@ -1,12 +1,28 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookOpen, Check, ChevronDown, Settings } from 'lucide-react';
+import { BookOpen, Check, ChevronDown, Menu, PanelRight, Settings, X } from 'lucide-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 
-export function Topbar() {
+export interface TopbarProps {
+  mobileNavAvailable?: boolean;
+  mobileNavOpen?: boolean;
+  onToggleMobileNav?: () => void;
+  mobileRightAvailable?: boolean;
+  mobileRightOpen?: boolean;
+  onToggleMobileRight?: () => void;
+}
+
+export function Topbar({
+  mobileNavAvailable = false,
+  mobileNavOpen = false,
+  onToggleMobileNav,
+  mobileRightAvailable = false,
+  mobileRightOpen = false,
+  onToggleMobileRight,
+}: TopbarProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const {
     viewer,
@@ -27,7 +43,7 @@ export function Topbar() {
   useEffect(() => {
     if (!menuOpen) return;
 
-    const handlePointerDown = (event: MouseEvent) => {
+    const handlePointerDown = (event: PointerEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setMenuOpen(false);
       }
@@ -38,10 +54,10 @@ export function Topbar() {
       }
     };
 
-    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [menuOpen]);
@@ -56,6 +72,18 @@ export function Topbar() {
   return (
     <header className="gl-topbar">
       <div className="gl-top-left">
+        {mobileNavAvailable && onToggleMobileNav && (
+          <button
+            type="button"
+            className={`btn-sm gl-mobile-nav-btn${mobileNavOpen ? ' active' : ''}`}
+            onClick={onToggleMobileNav}
+            aria-label={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')}
+            aria-expanded={mobileNavOpen}
+            title={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')}
+          >
+            {mobileNavOpen ? <X size={16} /> : <Menu size={16} />}
+          </button>
+        )}
         <button
           type="button"
           className="gl-breadcrumb gl-brand-btn"
@@ -63,11 +91,12 @@ export function Topbar() {
           title={t('topbarBrandTooltip')}
         >
           <span className="gl-tanuki">M</span>
-          <strong style={{ fontSize: 14 }}>Misakas Studio</strong>
+          <strong className="gl-brand-label" style={{ fontSize: 14 }}>Misakas Studio</strong>
         </button>
 
         <span
           aria-hidden="true"
+          className="gl-top-divider"
           style={{
             width: 1,
             height: 20,
@@ -110,7 +139,9 @@ export function Topbar() {
             onClick={() => setMenuOpen((prev) => !prev)}
           >
             <Avatar address={viewer} size="sm" disablePopover />
-            <IdentityBadge address={viewer} disablePopover />
+            <span className="gl-viewer-label">
+              <IdentityBadge address={viewer} disablePopover />
+            </span>
             <ChevronDown size={13} style={{ color: 'var(--text-muted)', marginLeft: 2 }} />
           </button>
 
@@ -164,8 +195,20 @@ export function Topbar() {
           aria-current={centerView === 'settings' ? 'page' : undefined}
         >
           <Settings size={14} />
-          <span>{t('topbarSettings')}</span>
+          <span className="gl-settings-label">{t('topbarSettings')}</span>
         </button>
+        {mobileRightAvailable && onToggleMobileRight && (
+          <button
+            type="button"
+            className={`btn-sm gl-mobile-right-btn${mobileRightOpen ? ' btn-confirm' : ''}`}
+            onClick={onToggleMobileRight}
+            aria-label={t('topbarMobileRightAria')}
+            aria-expanded={mobileRightOpen}
+            title={t('topbarMobileRightAria')}
+          >
+            <PanelRight size={15} />
+          </button>
+        )}
       </div>
     </header>
   );

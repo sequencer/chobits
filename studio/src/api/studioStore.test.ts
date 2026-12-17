@@ -13,6 +13,8 @@ import {
 } from './demoData';
 import {
   assignThreadToVirtualDirHelper,
+  buildCreatePostWirePayloadHelper,
+  buildCreateThreadWirePayloadHelper,
   canManageProjectHelper,
   canPinProjectThreadHelper,
   canViewProjectHelper,
@@ -23,12 +25,14 @@ import {
   getThreadWorkspaceSlugHelper,
   isThreadUserPinnedHelper,
   isVirtualDirDescendantHelper,
+  mergeThreadPreservingLiveRuns,
   moveVirtualDirHelper,
   resolveSelectedRunHelper,
   toggleUserPinnedListHelper,
   updateVirtualDirStyleHelper,
   upsertThreadDraftHelper,
 } from './studioStore';
+import { prettifyComposerText } from '../lib/identityPrettifier';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from './wakePlan';
 
 function requireItem<T>(item: T | undefined, label: string): T {
@@ -81,7 +85,7 @@ describe('demoData integrity', () => {
       'th-41',
     );
     expect(
-      th41.participants.some((p) => p.triggerPolicy === 'free'),
+      th41.participants.some((p) => p.triggerPolicy === 'auto'),
     ).toBe(true);
 
     const th19 = requireItem(
@@ -328,18 +332,18 @@ describe('project & thread access helpers', () => {
       isCreator: false,
     });
 
-    // Direct thread (projectId: null)
+    // Direct thread (projectId: null) — strictly private to starter, explicit participants, or site admin
     expect(getThreadAccessHelper(th44, null, 'alice@laptop')).toMatchObject({
       canRead: true,
       canTalk: true,
-      roleLabel: 'Public · Talk',
+      roleLabel: 'Creator',
       isCreator: true,
       project: null,
     });
     expect(getThreadAccessHelper(th44, null, 'bob@laptop')).toMatchObject({
       canRead: true,
       canTalk: true,
-      roleLabel: 'Public · Talk',
+      roleLabel: 'Member · Talk',
       isCreator: false,
       project: null,
     });
@@ -349,6 +353,38 @@ describe('project & thread access helpers', () => {
       roleLabel: 'No access',
       isCreator: false,
       project: null,
+    });
+
+    // Mentioning a non-participant in a private unassigned thread must NOT grant read access
+    const mentionedNonParticipantThread = {
+      ...th44,
+      participants: [{ address: 'alice@laptop', subscribed: true }],
+      items: th44.items.map((item) =>
+        item.type === 'post' && item.seq === 1
+          ? { ...item, mentions: [...item.mentions, 'dave@eu-gpu'] }
+          : item,
+      ),
+    };
+    expect(getThreadAccessHelper(mentionedNonParticipantThread, null, 'dave@eu-gpu')).toMatchObject({
+      canRead: false,
+      canTalk: false,
+      roleLabel: 'No access',
+      isCreator: false,
+      project: null,
+    });
+
+    // isSiteAdmin override grants admin access across private projects and unassigned threads
+    expect(canViewProjectHelper(projSec, 'dave@eu-gpu', true)).toBe(true);
+    expect(canManageProjectHelper(projSec, 'dave@eu-gpu', true)).toBe(true);
+    expect(getThreadAccessHelper(th39, projSec, 'alice@laptop', true)).toMatchObject({
+      canRead: true,
+      canTalk: true,
+      roleLabel: 'Admin',
+    });
+    expect(getThreadAccessHelper(mentionedNonParticipantThread, null, 'dave@eu-gpu', true)).toMatchObject({
+      canRead: true,
+      canTalk: true,
+      roleLabel: 'Admin',
     });
   });
 
@@ -576,7 +612,7 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
 
   const federatedIdentities = [
     {
-      address: `bob~${bobUuid}@us-site-03`,
+      address: `bob@us-site-03~${bobUuid}`,
       name: 'bob',
       site: 'us-site-03',
       kind: 'human' as const,
@@ -585,7 +621,7 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
       status: 'online' as const,
     },
     {
-      address: `alice~${aliceUuid}@us-site-03`,
+      address: `alice@us-site-03~${aliceUuid}`,
       name: 'alice',
       site: 'us-site-03',
       kind: 'human' as const,
@@ -594,7 +630,7 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
       status: 'online' as const,
     },
     {
-      address: `tim~${timUuid}@us-site-02`,
+      address: `tim@us-site-02~${timUuid}`,
       name: 'tim',
       site: 'us-site-02',
       kind: 'human' as const,
@@ -613,21 +649,30 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
     },
   ];
 
-  it('parses <name>~<uuid>@<site> and <name>@<site> addresses cleanly', () => {
-    expect(parseIdentityAddress(`bob~${bobUuid}@us-site-03`)).toEqual({
-      canonical: `bob~${bobUuid}@us-site-03`,
+  it('parses v2 <name>@<site>~<id>, legacy v1 <name>~<uuid>@<site>, and <name>@<site> addresses cleanly', () => {
+    expect(parseIdentityAddress(`bob@us-site-03~${bobUuid}`)).toEqual({
+      canonical: `bob@us-site-03~${bobUuid}`,
       name: 'bob',
       uuid: bobUuid,
       site: 'us-site-03',
       shortAtSite: 'bob@us-site-03',
     });
 
-    expect(parseIdentityAddress(`@alice~${aliceUuid}@us-site-03`)).toEqual({
-      canonical: `alice~${aliceUuid}@us-site-03`,
+    expect(parseIdentityAddress(`@alice@us-site-03~${aliceUuid}`)).toEqual({
+      canonical: `alice@us-site-03~${aliceUuid}`,
       name: 'alice',
       uuid: aliceUuid,
       site: 'us-site-03',
       shortAtSite: 'alice@us-site-03',
+    });
+
+    // Legacy v1 fallback
+    expect(parseIdentityAddress(`bob~${bobUuid}@us-site-03`)).toEqual({
+      canonical: `bob~${bobUuid}@us-site-03`,
+      name: 'bob',
+      uuid: bobUuid,
+      site: 'us-site-03',
+      shortAtSite: 'bob@us-site-03',
     });
 
     expect(parseIdentityAddress('bob@us-site-03')).toEqual({
@@ -639,28 +684,28 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
     });
   });
 
-  it('extracts @name~<uuid>@<site> mentions without splitting on ~ and supports short fallback', () => {
+  it('extracts v2 @name@site~<id> mentions and supports short/bare fallback', () => {
     const exact = extractMentions(
-      `Check @bob~${bobUuid}@us-site-03 and @codex-5.3@us-site-03.`,
+      `Check @bob@us-site-03~${bobUuid} and @codex-5.3@us-site-03.`,
       federatedIdentities,
     );
-    expect(exact).toEqual([`bob~${bobUuid}@us-site-03`, 'codex-5.3@us-site-03']);
+    expect(exact).toEqual([`bob@us-site-03~${bobUuid}`, 'codex-5.3@us-site-03']);
 
-    // Unknown ~uuid must not split on ~ to falsely match @bob
+    // Unknown ~id must not falsely match @bob
     const unknownUuid = extractMentions(
-      `Ignore @bob~${bobOtherUuid}@us-site-03 but ping @alice@us-site-03 and @tim.`,
+      `Ignore @bob@us-site-03~${bobOtherUuid} but ping @alice@us-site-03 and @tim.`,
       federatedIdentities,
     );
     expect(unknownUuid).toEqual([
-      `alice~${aliceUuid}@us-site-03`,
-      `tim~${timUuid}@us-site-02`,
+      `alice@us-site-03~${aliceUuid}`,
+      `tim@us-site-02~${timUuid}`,
     ]);
 
-    // Disambiguates colliding shortAtSite identities by exact ~uuid
+    // Disambiguates colliding shortAtSite identities by exact ~id
     const colliding = [
       ...federatedIdentities,
       {
-        address: `bob~${bobOtherUuid}@us-site-03`,
+        address: `bob@us-site-03~${bobOtherUuid}`,
         name: 'bob',
         site: 'us-site-03',
         kind: 'human' as const,
@@ -669,27 +714,165 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
         status: 'online' as const,
       },
     ];
-    expect(extractMentions(`Ping @bob~${bobOtherUuid}@us-site-03`, colliding)).toEqual([
-      `bob~${bobOtherUuid}@us-site-03`,
+    expect(extractMentions(`Ping @bob@us-site-03~${bobOtherUuid}`, colliding)).toEqual([
+      `bob@us-site-03~${bobOtherUuid}`,
     ]);
   });
 
   it('restricts same-site resource share targets to humans on the exact same site', () => {
     const bobTargets = getSameSiteShareTargetsHelper(
       federatedIdentities,
-      `bob~${bobUuid}@us-site-03`,
+      `bob@us-site-03~${bobUuid}`,
     );
-    expect(bobTargets.map((t) => t.address)).toEqual([`alice~${aliceUuid}@us-site-03`]);
+    expect(bobTargets.map((t) => t.address)).toEqual([`alice@us-site-03~${aliceUuid}`]);
 
     // Tim on us-site-02 has no other humans on us-site-02
     const timTargets = getSameSiteShareTargetsHelper(
       federatedIdentities,
-      `tim~${timUuid}@us-site-02`,
+      `tim@us-site-02~${timUuid}`,
     );
     expect(timTargets).toEqual([]);
 
     // Works cleanly with demoData identities
     const aliceDemoTargets = getSameSiteShareTargetsHelper(INITIAL_IDENTITIES, 'alice@laptop');
     expect(aliceDemoTargets.map((t) => t.address)).toEqual(['bob@laptop']);
+  });
+
+  it('prevents stale queued post responses from regressing claimed/running deliveryStage and preserves rawFrames', () => {
+    const baseThread = requireItem(INITIAL_THREADS[0], 'th-42');
+    const liveRun = {
+      type: 'run' as const,
+      id: 'run-live',
+      runId: 'r-live',
+      turnId: 'turn-live',
+      attemptId: 'att-live',
+      agent: 'agy-relay@local~1111',
+      triggeredBySeq: 99,
+      status: 'running' as const,
+      deliveryStage: 'running' as const,
+      turnStatus: 'running',
+      workerId: 'local-agy',
+      harness: 'agy',
+      lastCheckpointSeq: 2,
+      lastFrameSeq: 2,
+      claimedAt: '2026-12-17T10:00:00.010Z',
+      startedAt: '2026-12-17T10:00:00.000Z',
+      duration: '5s',
+      summary: 'Running',
+      events: [],
+      rawFrames: [
+        { frameSeq: 1, rawJson: '{"event":"init"}', createdAt: '2026-12-17T10:00:05.000Z' },
+        { frameSeq: 2, rawJson: '{"event":"step_update"}', createdAt: '2026-12-17T10:00:05.200Z' },
+      ],
+    };
+    const staleServerRun = {
+      type: 'run' as const,
+      id: 'run-live',
+      runId: 'r-live',
+      turnId: 'turn-live',
+      agent: 'agy-relay@local~1111',
+      triggeredBySeq: 99,
+      status: 'running' as const,
+      deliveryStage: 'queued' as const,
+      startedAt: '2026-12-17T10:00:00.000Z',
+      duration: '0s',
+      summary: 'Running',
+      events: [],
+    };
+
+    const merged = mergeThreadPreservingLiveRuns(
+      { ...baseThread, items: [liveRun] },
+      { ...baseThread, items: [staleServerRun] },
+    );
+    const mergedRun = merged.items[0];
+    expect(mergedRun?.type).toBe('run');
+    if (mergedRun?.type === 'run') {
+      expect(mergedRun.deliveryStage).toBe('running');
+      expect(mergedRun.turnStatus).toBe('running');
+      expect(mergedRun.workerId).toBe('local-agy');
+      expect(mergedRun.rawFrames).toHaveLength(2);
+      expect(mergedRun.lastFrameSeq).toBe(2);
+    }
+  });
+
+  it('canonicalizes @name@site mentions on wire payloads for submitPost and createThread while keeping drafts pretty', () => {
+    const agyUuid = '11111111-1111-4111-8111-111111111111';
+    const bobUuid = '22222222-2222-4222-8222-222222222222';
+    const archivedUuid = '33333333-3333-4333-8333-333333333333';
+    const wireIdentities = [
+      {
+        address: `agy-delta-302@local~${agyUuid}`,
+        name: 'agy-delta-302',
+        site: 'local',
+        kind: 'agent' as const,
+        displayName: 'Agy Delta 302',
+        role: 'Agent',
+        status: 'online' as const,
+        archived: false,
+      },
+      {
+        address: `bob@local~${bobUuid}`,
+        name: 'bob',
+        site: 'local',
+        kind: 'human' as const,
+        displayName: 'Bob',
+        role: 'Reviewer',
+        status: 'online' as const,
+      },
+      {
+        address: `legacy@local~${archivedUuid}`,
+        name: 'legacy',
+        site: 'local',
+        kind: 'agent' as const,
+        displayName: 'Legacy',
+        role: 'Agent',
+        status: 'archived' as const,
+      },
+    ];
+
+    // Composer draft stays visually pretty without ~<uuid>
+    const prettyDraft = prettifyComposerText(
+      `Hi @agy-delta-302@local~${agyUuid}, check user@example.com and \`@agy-delta-302@local\``,
+    );
+    expect(prettyDraft).toBe('Hi @agy-delta-302@local, check user@example.com and `@agy-delta-302@local`');
+
+    const postWire = buildCreatePostWirePayloadHelper(
+      {
+        body: [
+          prettyDraft,
+          `Already canonical @bob@local~${bobUuid} and archived @legacy@local.`,
+          '~~~bash',
+          '@agy-delta-302@local',
+          '~~~',
+        ].join('\n'),
+        inReplyTo: 1,
+        attachments: [],
+        skippedTargets: [],
+      },
+      wireIdentities,
+    );
+    expect(postWire.body).toBe(
+      [
+        `Hi @agy-delta-302@local~${agyUuid}, check user@example.com and \`@agy-delta-302@local\``,
+        `Already canonical @bob@local~${bobUuid} and archived @legacy@local.`,
+        '~~~bash',
+        '@agy-delta-302@local',
+        '~~~',
+      ].join('\n'),
+    );
+
+    const threadWire = buildCreateThreadWirePayloadHelper(
+      {
+        title: 'Check @agy-delta-302@local',
+        prompt: 'Please review @AGY-DELTA-302@LOCAL and `@bob@local`, mail user@example.com.',
+        projectId: null,
+        summaryAgent: null,
+      },
+      wireIdentities,
+    );
+    expect(threadWire.title).toBe('Check @agy-delta-302@local');
+    expect(threadWire.prompt).toBe(
+      `Please review @agy-delta-302@local~${agyUuid} and \`@bob@local\`, mail user@example.com.`,
+    );
   });
 });

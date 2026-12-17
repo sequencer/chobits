@@ -285,10 +285,6 @@ pub fn local_routes(engine: FederationEngine) -> Router {
             post(rename_thread_file),
         )
         .route(
-            "/fed/v1/threads/{thread_id}/files/rename",
-            post(rename_thread_file),
-        )
-        .route(
             "/fed/v1/threads/{thread_id}/git/status",
             get(get_thread_git_status),
         )
@@ -315,13 +311,6 @@ pub fn local_routes(engine: FederationEngine) -> Router {
         .route("/fed/v1/site", get(site_info))
         // Reverse-proxy user provisioning route (§2.1)
         .route("/fed/v1/users/map", post(map_human_user))
-        // Fenced per-attempt Streamable HTTP MCP server for sandboxed agents
-        .route(
-            "/fed/v1/mcp/{attempt_id}",
-            post(crate::federation::mcp::mcp_post)
-                .get(crate::federation::mcp::mcp_get_not_allowed)
-                .delete(crate::federation::mcp::mcp_delete_ok),
-        )
         .merge(authed_local)
         .merge(worker_routes)
         .with_state(engine)
@@ -650,8 +639,8 @@ fn effective_peer_info<'a>(
     }
 }
 
-fn require_site_admin(engine: &FederationEngine, actor: &Actor) -> FedResult<()> {
-    if !engine.is_site_admin(actor) {
+async fn require_site_admin(engine: &FederationEngine, actor: &Actor) -> FedResult<()> {
+    if !engine.is_site_admin_async(actor).await? {
         return Err(FedError::Forbidden(
             "Only site_admin may perform this operation".into(),
         ));
@@ -875,7 +864,7 @@ async fn peer_health(
     Extension(actor): Extension<Actor>,
     Path(site_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor)?;
+    require_site_admin(&engine, &actor).await?;
     let conn = engine.check_site_health(&site_id).await;
     Ok(Json(
         serde_json::to_value(conn).unwrap_or_else(|e| json!({ "error": e.to_string() })),
@@ -887,7 +876,7 @@ async fn publish_resource(
     Extension(actor): Extension<Actor>,
     Json(req): Json<PublishResourceRequest>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor)?;
+    require_site_admin(&engine, &actor).await?;
     let resource = engine
         .register_correspondent(
             &req.address,
@@ -907,7 +896,7 @@ async fn list_directory(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor)?;
+    require_site_admin(&engine, &actor).await?;
     let resources = engine.discover_for_actor(None, true).await?;
     Ok(Json(
         serde_json::to_value(resources).map_err(anyhow::Error::from)?,
@@ -919,7 +908,7 @@ async fn upsert_directory(
     Extension(actor): Extension<Actor>,
     Json(req): Json<UpsertDirectoryResource>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor)?;
+    require_site_admin(&engine, &actor).await?;
     let res = engine.upsert_directory_resource(&req).await?;
     Ok(Json(serde_json::to_value(res).map_err(anyhow::Error::from)?))
 }
@@ -935,7 +924,7 @@ async fn sync_directory(
     Extension(actor): Extension<Actor>,
     body: Option<Json<SyncDirBody>>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor)?;
+    require_site_admin(&engine, &actor).await?;
     let url = body.and_then(|b| b.0.url);
     let synced = engine.sync_shared_directory(url.as_deref()).await?;
     Ok(Json(json!({ "synced": synced })))
@@ -1504,7 +1493,7 @@ async fn list_local_workers(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
-    if !engine.is_any_worker_owner(&actor) {
+    if !engine.is_any_worker_owner(&actor).await? {
         return Err(FedError::Forbidden(
             "Only site_admin or a configured worker_owner may inspect local worker processes"
                 .into(),
@@ -1578,15 +1567,7 @@ async fn list_conversation_turns(
 // ============================================================================
 
 fn studio_workspaces_root(engine: &FederationEngine) -> std::path::PathBuf {
-    if let Some(ref dir) = engine.config.workspaces_dir {
-        return dir.clone();
-    }
-    if let Some(ref key_path) = engine.config.key_path
-        && let Some(parent) = key_path.parent()
-    {
-        return parent.join("workspaces");
-    }
-    std::env::temp_dir().join(format!("misakas-workspaces-{}", engine.site_id()))
+    engine.config.effective_workspaces_dir()
 }
 
 async fn studio_bootstrap(
@@ -1635,6 +1616,10 @@ async fn studio_events_sse(
                             if !engine.can_viewer_read_studio_event(&actor, &ev).await {
                                 continue;
                             }
+                            let ev = match engine.redact_studio_event_for_viewer(&actor, ev).await {
+                                Ok(redacted) => redacted,
+                                Err(_) => continue,
+                            };
                             let data = serde_json::to_string(&ev).unwrap_or_default();
                             let sse_ev = Event::default()
                                 .event(&ev.kind)
@@ -2450,7 +2435,7 @@ async fn list_peer_requests(
     Extension(actor): Extension<Actor>,
     Query(query): Query<ListPeerRequestsQuery>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor)?;
+    require_site_admin(&engine, &actor).await?;
     let list = engine
         .list_peer_requests(query.status.as_deref())
         .await?;
@@ -2469,7 +2454,7 @@ async fn initiate_peer_pairing_req(
     Extension(actor): Extension<Actor>,
     Json(body): Json<InitiatePairBody>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor)?;
+    require_site_admin(&engine, &actor).await?;
     let rec = engine
         .initiate_peer_pairing(&actor, &body.peer_endpoint)
         .await?;
@@ -2481,7 +2466,7 @@ async fn local_initiate_peer_pair(
     Extension(actor): Extension<Actor>,
     Json(body): Json<Value>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor)?;
+    require_site_admin(&engine, &actor).await?;
     let endpoint = body
         .get("peerEndpoint")
         .or_else(|| body.get("endpoint"))
@@ -2506,7 +2491,7 @@ async fn decide_peer_request(
     Path(request_id): Path<String>,
     Json(body): Json<DecidePeerBody>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor)?;
+    require_site_admin(&engine, &actor).await?;
     let approved = match (body.approved, body.action.as_deref()) {
         (Some(b), _) => b,
         (None, Some("approve")) => true,
@@ -2532,15 +2517,8 @@ async fn list_thread_files(
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine.require_thread_access(&actor, &thread_id, false).await?;
+    let _ = engine.require_thread_access(&actor, &thread_id, false).await?;
     let root = studio_workspaces_root(&engine);
-    workspace_fs::ensure_thread_workspace_dir(
-        &root,
-        &thread_id,
-        Some(&thread.starter),
-        Some(&thread.title),
-    )
-    .await?;
     let tree = workspace_fs::list_workspace_tree(&root, &thread_id).await?;
     Ok(Json(serde_json::to_value(tree).map_err(anyhow::Error::from)?))
 }
@@ -2666,15 +2644,8 @@ async fn get_thread_git_status(
     Extension(actor): Extension<Actor>,
     Path(thread_id): Path<String>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine.require_thread_access(&actor, &thread_id, false).await?;
+    let _ = engine.require_thread_access(&actor, &thread_id, false).await?;
     let root = studio_workspaces_root(&engine);
-    workspace_fs::ensure_thread_workspace_dir(
-        &root,
-        &thread_id,
-        Some(&thread.starter),
-        Some(&thread.title),
-    )
-    .await?;
     let git = workspace_fs::get_workspace_git_repo(&root, &thread_id).await?;
     Ok(Json(serde_json::to_value(git).map_err(anyhow::Error::from)?))
 }

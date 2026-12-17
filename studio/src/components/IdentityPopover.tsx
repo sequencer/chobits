@@ -109,7 +109,7 @@ export function IdentityPopover(): JSX.Element | null {
       }
     };
 
-    const handlePointerDown = (e: MouseEvent): void => {
+    const handlePointerDown = (e: PointerEvent): void => {
       const target = e.target;
       if (popoverRef.current && target instanceof Node && popoverRef.current.contains(target)) {
         return;
@@ -125,11 +125,11 @@ export function IdentityPopover(): JSX.Element | null {
     };
 
     document.addEventListener('keydown', handleKeyDown, true);
-    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('resize', handleResize);
     return () => {
       document.removeEventListener('keydown', handleKeyDown, true);
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('resize', handleResize);
     };
   }, [identityPopover, setIdentityPopover]);
@@ -275,7 +275,6 @@ export function IdentityPopover(): JSX.Element | null {
     setEditError(null);
     const res = await updateAgent(info.address, {
       name: cleanName,
-      workerAddress: editWorker || undefined,
       model: editModel.trim(),
       reasoningEffort: editEffort,
       sandboxMode: editSandboxMode,
@@ -571,6 +570,7 @@ export function IdentityPopover(): JSX.Element | null {
                     <SpawnAgentFields
                       workerAddress={editWorker}
                       onWorkerAddressChange={setEditWorker}
+                      workerReadOnly
                       name={editName}
                       onNameChange={setEditName}
                       model={editModel}

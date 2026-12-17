@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -667,6 +668,180 @@ while True:
         for p in (pids2["pid"], pids2["sub_pid"]):
             with self.assertRaises(ProcessLookupError):
                 os.kill(p, 0)
+
+    def test_seq0_failure_and_commit_drain_do_not_abort_sibling_attempt(self) -> None:
+        cfg = self._make_cfg()
+        fake_agy_sibling = _write_fake_agy(
+            self.root / "fake-agy-sibling",
+            """
+import json, sys, time
+_ = sys.stdin.read()
+print(json.dumps({"event": "init", "init": {"conversation_id": "conv-sib"}}), flush=True)
+time.sleep(0.25)
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "sibling-ok"}}), flush=True)
+""",
+        )
+        adapter = agy_mod.AgyWorkerAdapter(cfg, str(fake_agy_sibling))
+        sibling_results: list[dict[str, Any] | None] = []
+
+        def _run_sibling() -> None:
+            res = mw.execute_claimed_attempt(
+                cfg,
+                mw.WorkerClient(self.server.url),
+                _sample_claimed_turn(attempt_id="a-sib", conv_addr="agent-sib@site-a~22222222-2222-4222-8222-222222222222"),
+                adapter,
+                spawner=self.spawner,
+                tick_interval_secs=0.02,
+            )
+            sibling_results.append(res)
+
+        t_sib = threading.Thread(target=_run_sibling)
+        t_sib.start()
+        time.sleep(0.05)
+
+        class RejectSeq0Client(mw.WorkerClient):
+            def __init__(self) -> None:
+                super().__init__(cfg.server_url)
+
+            def checkpoint(self, attempt_id, req=None, *, raw_body=None):
+                raise mw.LeaseTerminated("409 conflict on seq=0")
+
+        res_bad = mw.execute_claimed_attempt(
+            cfg,
+            RejectSeq0Client(),
+            _sample_claimed_turn(attempt_id="a-bad", conv_addr="agent-bad@site-a~33333333-3333-4333-8333-333333333333"),
+            adapter,
+            spawner=self.spawner,
+            tick_interval_secs=0.02,
+        )
+        t_sib.join(timeout=3.0)
+        self.assertIsNone(res_bad)
+        self.assertEqual(len(sibling_results), 1)
+        assert sibling_results[0] is not None
+        self.assertEqual(sibling_results[0]["state"], "completed")
+        self.assertEqual(self.server.checkpoints[-1]["final_text"], "sibling-ok")
+
+    def test_auth_required_strict_fast_fail_even_with_ssh_and_dbus(self) -> None:
+        cfg = self._make_cfg()
+        invocations_file = self.root / "oauth-invocations.txt"
+        fake_agy_oauth = _write_fake_agy(
+            self.root / "fake-agy-oauth",
+            f"""
+import sys, time
+_ = sys.stdin.read()
+with open({str(invocations_file)!r}, "a", encoding="utf-8") as fh:
+    fh.write("call\\n")
+print("Authentication required. Please visit the URL to log in:", flush=True)
+print("https://accounts.google.com/o/oauth2/auth?example=1", flush=True)
+time.sleep(30)
+""",
+        )
+        adapter = agy_mod.AgyWorkerAdapter(cfg, str(fake_agy_oauth))
+        env_patch = {
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            "SSH_CONNECTION": "127.0.0.1 12345 127.0.0.1 22",
+            "SSH_CLIENT": "127.0.0.1 12345 22",
+            "SSH_TTY": "/dev/pts/3",
+        }
+        old_env = {k: os.environ.get(k) for k in env_patch}
+        os.environ.update(env_patch)
+        try:
+            t0 = time.monotonic()
+            res = mw.execute_claimed_attempt(
+                cfg,
+                mw.WorkerClient(self.server.url),
+                _sample_claimed_turn(attempt_id="a-auth-strict"),
+                adapter,
+                spawner=self.spawner,
+                tick_interval_secs=0.02,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        assert res is not None
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(res["state"], "failed")
+        summary = self.server.checkpoints[-1]["summary"]
+        self.assertIn("authentication required", summary.lower())
+        self.assertIn("SSH_CONNECTION", summary)
+        # Strict mode must not implicitly mutate env and retry
+        self.assertEqual(invocations_file.read_text(encoding="utf-8").splitlines(), ["call"])
+
+    def test_launch_preflight_checks_agy_login_status(self) -> None:
+        cfg = self._make_cfg()
+        fake_agy_preflight = _write_fake_agy(
+            self.root / "fake-agy-preflight",
+            """
+import os, sys
+if sys.argv[1:3] == ["login", "--status"]:
+    if any(os.environ.get(k) for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        print("Error: not signed in; run 'agy login' to sign in", file=sys.stderr, flush=True)
+        sys.exit(1)
+    print("Signed in as tester@example.com (Google OAuth).", flush=True)
+    sys.exit(0)
+sys.exit(2)
+""",
+        )
+        adapter = agy_mod.AgyWorkerAdapter(cfg, str(fake_agy_preflight))
+        ssh_keys = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+        old_env = {k: os.environ.get(k) for k in ssh_keys}
+        try:
+            for k in ssh_keys:
+                os.environ.pop(k, None)
+            adapter.check_launch_preflight()
+
+            os.environ["SSH_CONNECTION"] = "127.0.0.1 12345 127.0.0.1 22"
+            with self.assertRaises(mw.WorkerPreflightError) as cm:
+                adapter.check_launch_preflight()
+            self.assertIn("not signed in", str(cm.exception))
+            self.assertIn("SSH_CONNECTION", str(cm.exception))
+
+            err_buf = io.StringIO()
+            with unittest.mock.patch("sys.stderr", err_buf):
+                with self.assertRaises(SystemExit) as sys_exit:
+                    mw.run_launch_preflight(adapter, harness_name="agy")
+            self.assertEqual(sys_exit.exception.code, mw.EXIT_PREFLIGHT_FAILED)
+            self.assertIn("preflight failed (agy)", err_buf.getvalue())
+            self.assertIn("not signed in", err_buf.getvalue())
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_auth_required_fails_fast_when_unrecoverable(self) -> None:
+        cfg = self._make_cfg()
+        fake_agy_unauth = _write_fake_agy(
+            self.root / "fake-agy-unauth",
+            """
+import sys, time
+_ = sys.stdin.read()
+print("Authentication required. Please visit the URL to log in:", flush=True)
+time.sleep(30)
+""",
+        )
+        adapter = agy_mod.AgyWorkerAdapter(cfg, str(fake_agy_unauth))
+        t0 = time.monotonic()
+        res = mw.execute_claimed_attempt(
+            cfg,
+            mw.WorkerClient(self.server.url),
+            _sample_claimed_turn(attempt_id="a-auth-fail"),
+            adapter,
+            spawner=self.spawner,
+            tick_interval_secs=0.02,
+        )
+        elapsed = time.monotonic() - t0
+
+        assert res is not None
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(res["state"], "failed")
+        self.assertIn("authentication required", self.server.checkpoints[-1]["summary"].lower())
 
 
 if __name__ == "__main__":

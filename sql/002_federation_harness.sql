@@ -224,6 +224,8 @@ CREATE TABLE IF NOT EXISTS fed_mailbox_deliveries (
     retracted INTEGER NOT NULL DEFAULT 0,
     wake_attempted INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER,
+    effective_payload TEXT,
+    effective_attachments TEXT,
     received_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     UNIQUE (site_id, origin_site, message_id, local_recipient, delivery_role)
 );

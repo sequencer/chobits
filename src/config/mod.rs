@@ -16,7 +16,9 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 mod schema;
-pub use schema::{AutoPublishSpec, DeploymentMode, ManagedWorkerSpec, Settings};
+pub use schema::{
+    AutoPublishSpec, DefaultAgentPolicySpec, DeploymentMode, ManagedWorkerSpec, Settings,
+};
 
 use std::path::PathBuf;
 

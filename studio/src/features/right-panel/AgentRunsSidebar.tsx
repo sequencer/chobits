@@ -12,9 +12,11 @@ import {
 import { useStudio } from '../../api/studioContext';
 import { resolveSelectedRunHelper } from '../../api/studioStore';
 import { Avatar } from '../../components/Avatar';
-import { useSliceT } from '../../i18n/index';
+import { translateRunStatus } from '../../i18n/common';
+import { useI18n, useSliceT } from '../../i18n/index';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
+import { parseHarnessFrame } from '../../lib/dshDevtools';
 import {
   computeDshContextSnapshot,
   type DshContextCategoryKey,
@@ -86,14 +88,16 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
   const {
     identities,
     compactedContextByThread,
-    compactAgentContext,
     selectedRunIdByThread,
     selectThreadRun,
     steerAgentRun,
     cancelAgentRun,
+    reconcileAgentRun,
+    hydrateRunFrames,
     getThreadAccess,
     getIdentity,
   } = useStudio();
+  const { tc } = useI18n();
   const tp = useSliceT(PANEL_MESSAGES);
   const tt = useSliceT(THREAD_MESSAGES);
 
@@ -113,6 +117,12 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
   useEffect(() => {
     setDropdownOpen(false);
   }, [thread.id]);
+
+  useEffect(() => {
+    if (selectedRun?.turnId) {
+      hydrateRunFrames(thread.id, selectedRun.runId);
+    }
+  }, [hydrateRunFrames, selectedRun?.runId, selectedRun?.turnId, thread.id]);
 
   useEffect(() => {
     if (!dropdownOpen) return;
@@ -244,21 +254,12 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
             ) : (
               <span className="gl-badge blue">{tp('runsTotalBadge', { count: runs.length })}</span>
             )}
-            {access.canTalk && (
-              <button
-                type="button"
-                className="gl-gate-mini-btn mono"
-                title={tp('harnessCompactTitle', { address: visibleAgentAddress })}
-                onClick={() =>
-                  compactAgentContext(
-                    thread.id,
-                    selectedRun.agent,
-                    currentContext.usedTokens,
-                  )
-                }
-              >
-                {tp('harnessCompactBtn')}
-              </button>
+            {(selectedRun.status === 'session_lost' ||
+              selectedRun.status === 'uncertain' ||
+              selectedRun.status === 'expired') && (
+              <span className={`gl-badge ${selectedRun.status === 'uncertain' ? 'warn' : 'err'}`}>
+                {translateRunStatus(selectedRun.status, tc)}
+              </span>
             )}
           </div>
         </div>
@@ -678,9 +679,57 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
         </div>
       </section>
 
-      {/* 7. Live Steer & Cancel (only when running & canTalk) */}
+      {/* 7. Live Steer, Reconcile & Cancel (only when running & canTalk) */}
       {access.canTalk && selectedRun.status === 'running' && (
         <section className="dsh-card">
+          {selectedRun.deliveryStage === 'reconciling' && (
+            <div
+              className="gl-run-reconcile-box"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                marginBottom: 10,
+                paddingBottom: 10,
+                borderBottom: '1px solid var(--border-subtle)',
+              }}
+            >
+              <strong style={{ fontSize: 12 }}>{tt('reconcileTitle')}</strong>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {tt('reconcileHint')}
+              </span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn-sm btn-confirm"
+                  onClick={() => reconcileAgentRun(thread.id, selectedRun.runId, 'completed')}
+                >
+                  {tt('reconcileCompleted')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-sm btn-danger"
+                  onClick={() => reconcileAgentRun(thread.id, selectedRun.runId, 'failed')}
+                >
+                  {tt('reconcileFailed')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => reconcileAgentRun(thread.id, selectedRun.runId, 'cancelled')}
+                >
+                  {tt('reconcileCancelled')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => reconcileAgentRun(thread.id, selectedRun.runId, 'uncertain')}
+                >
+                  {tt('reconcileUncertain')}
+                </button>
+              </div>
+            </div>
+          )}
           <div className="gl-run-steer-box" style={{ border: 0, padding: 0, background: 'transparent' }}>
             <strong style={{ fontSize: 12 }}>{tt('steerTitle')}</strong>
             <input
@@ -714,15 +763,61 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
         </section>
       )}
 
-      {/* 8. Context & Tool Events */}
+      {/* 8. Context & Tool Events / Live Harness Frames */}
       <section className="dsh-card" data-dsh-card="events">
         <div className="dsh-card-head">
           <div className="dsh-card-title">
-            <span>{tt('eventsHeading', { count: selectedRun.events.length })}</span>
+            <span>
+              {tt('eventsHeading', {
+                count:
+                  selectedRun.events.length > 0
+                    ? selectedRun.events.length
+                    : (selectedRun.rawFrames?.length ?? 0),
+              })}
+            </span>
           </div>
+          {selectedRun.workerId && (
+            <span className="dsh-card-sub mono">
+              {selectedRun.workerId} · chk #{selectedRun.lastCheckpointSeq ?? 0}
+            </span>
+          )}
         </div>
         {selectedRun.events.length === 0 ? (
-          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{tt('eventsEmpty')}</div>
+          selectedRun.rawFrames && selectedRun.rawFrames.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+              {selectedRun.rawFrames.slice(-40).map((frame) => {
+                const parsed = parseHarnessFrame(frame);
+                return (
+                  <div key={`frame-${frame.frameSeq}`} className="tool-item">
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 6,
+                        flexWrap: 'wrap',
+                        minWidth: 0,
+                      }}
+                    >
+                      <strong className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                        #{frame.frameSeq} {parsed.type}
+                      </strong>
+                      {frame.createdAt && (
+                        <span className="gl-badge neutral mono" style={{ flexShrink: 0 }}>
+                          {formatLocalTime(frame.createdAt)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mono" style={{ color: 'var(--text-secondary)' }}>
+                      {parsed.summary}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{tt('eventsEmpty')}</div>
+          )
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
             {selectedRun.events.map((ev, idx) => (

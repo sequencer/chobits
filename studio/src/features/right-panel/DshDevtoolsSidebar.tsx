@@ -52,7 +52,7 @@ import { stripAddressUuids } from '../../lib/identityPrettifier';
 import { formatLocalDateTime, isIsoTimestampString } from '../../lib/localTime';
 import { formatCompactTokens } from '../../lib/harnessTelemetry';
 import { PANEL_SIZE_BOUNDS } from '../../lib/panelSizing';
-import type { Thread } from '../../types/models';
+import type { Thread, ThreadRunItem } from '../../types/models';
 
 export interface DshDevtoolsSidebarProps {
   thread: Thread;
@@ -192,9 +192,11 @@ export function DshDevtoolsSidebar({
     backendConnected,
     identities,
     mailHolds,
+    workerResources,
     compactedContextByThread,
     filesByThread,
     gitByThread,
+    hydrateRunFrames,
     openThread,
   } = useStudio();
 
@@ -239,6 +241,28 @@ export function DshDevtoolsSidebar({
     setTurnOpenMap({});
     setSelectedNetId(null);
   }, [thread.id]);
+
+  // Auto-hydrate backend harness frames for runs when DevTools is open
+  const threadRuns = useMemo(
+    () => thread.items.filter((it): it is ThreadRunItem => it.type === 'run'),
+    [thread.items],
+  );
+  const latestTraceRun =
+    threadRuns.find((r) => r.status === 'running') ??
+    threadRuns[threadRuns.length - 1] ??
+    null;
+
+  useEffect(() => {
+    if (!backendConnected) return;
+    for (const run of threadRuns) {
+      if (!run.turnId) continue;
+      const loaded = run.rawFrames?.length ?? 0;
+      const knownTotal = run.lastFrameSeq ?? 0;
+      if (loaded < knownTotal || (run.status === 'running' && loaded === 0)) {
+        hydrateRunFrames(thread.id, run.runId);
+      }
+    }
+  }, [backendConnected, hydrateRunFrames, thread.id, threadRuns]);
 
   // Close Type Filter popover on outside click / Escape
   useEffect(() => {
@@ -546,6 +570,28 @@ export function DshDevtoolsSidebar({
       pendingMailHolds: mailHolds.filter(
         (h) => h.threadId === thread.id && h.status === 'pending',
       ).length,
+      workers: workerResources,
+      runs: threadRuns.map((r) => ({
+        runId: r.runId,
+        turnId: r.turnId ?? null,
+        attemptId: r.attemptId ?? null,
+        agent: r.agent,
+        status: r.status,
+        deliveryStage: r.deliveryStage ?? null,
+        turnStatus: r.turnStatus ?? null,
+        attemptStatus: r.attemptStatus ?? null,
+        workerId: r.workerId ?? null,
+        harness: r.harness ?? null,
+        sessionId: r.sessionId ?? null,
+        lastCheckpointSeq: r.lastCheckpointSeq ?? null,
+        lastFrameSeq: r.lastFrameSeq ?? null,
+        loadedFrames: r.rawFrames?.length ?? 0,
+        startedAt: r.startedAt,
+        claimedAt: r.claimedAt ?? null,
+        finishedAt: r.finishedAt ?? null,
+        leaseExpiresAt: r.leaseExpiresAt ?? null,
+        cancelRequestedAt: r.cancelRequestedAt ?? null,
+      })),
       workspace: {
         filesCount: (filesByThread[thread.id] ?? []).length,
         branch: gitByThread[thread.id]?.branch ?? 'main',
@@ -561,6 +607,8 @@ export function DshDevtoolsSidebar({
       backendConnected,
       viewer,
       thread,
+      threadRuns,
+      workerResources,
       mailHolds,
       filesByThread,
       gitByThread,
@@ -736,6 +784,41 @@ export function DshDevtoolsSidebar({
           {(picking || pickNotice) && (
             <div className="dsh-dt-notice" role="status">
               {pickNotice ?? t('dtPickerHint')}
+            </div>
+          )}
+
+          {latestTraceRun && (
+            <div
+              className="dsh-dt-notice mono"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>
+                {latestTraceRun.runId} ·{' '}
+                {latestTraceRun.deliveryStage ??
+                  latestTraceRun.turnStatus ??
+                  latestTraceRun.status}{' '}
+                · worker={latestTraceRun.workerId ?? 'unclaimed'} · chk=#
+                {latestTraceRun.lastCheckpointSeq ?? 0} · frames=
+                {latestTraceRun.rawFrames?.length ?? 0}/
+                {latestTraceRun.lastFrameSeq ??
+                  latestTraceRun.rawFrames?.length ??
+                  0}
+              </span>
+              {backendConnected && latestTraceRun.turnId && (
+                <button
+                  type="button"
+                  className="dsh-dt-mini-btn"
+                  onClick={() => hydrateRunFrames(thread.id, latestTraceRun.runId)}
+                >
+                  Hydrate frames
+                </button>
+              )}
             </div>
           )}
 

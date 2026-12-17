@@ -42,6 +42,11 @@ export const DEFAULT_PANEL_SIZES: PanelSizesState = {
 };
 
 export const PANEL_SIZES_STORAGE_KEY = 'misakas.panelSizes.v1';
+export const MOBILE_BREAKPOINT_PX = 920;
+
+export function isMobileViewport(viewportWidth: number): boolean {
+  return Number.isFinite(viewportWidth) && viewportWidth <= MOBILE_BREAKPOINT_PX;
+}
 
 const RAIL_WIDTH_PX = 44;
 const MIN_CENTER_PX = 280;
@@ -132,7 +137,7 @@ export function computeEffectiveShellWidths(
       )
     : 0;
 
-  if (!Number.isFinite(viewportWidth) || viewportWidth <= 920) {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= MOBILE_BREAKPOINT_PX) {
     return { leftWidth, rightWidth };
   }
 

@@ -771,6 +771,60 @@ class TestCodexAdapter(unittest.TestCase):
                 pool.close()
                 server.stop()
 
+    def test_codex_launch_preflight_checks_login_status_and_api_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_codex = pathlib.Path(tmp) / "fake-codex"
+            fake_codex.write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env python3",
+                        "import os, sys",
+                        "if sys.argv[1:3] == ['login', 'status']:",
+                        "    if os.environ.get('FAKE_CODEX_LOGGED_IN') == '1':",
+                        "        print('Logged in using ChatGPT', flush=True)",
+                        "        sys.exit(0)",
+                        "    print('WARNING: helper warning', file=sys.stderr, flush=True)",
+                        "    print('Not logged in', flush=True)",
+                        "    sys.exit(1)",
+                        "sys.exit(2)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(fake_codex, 0o755)
+            cfg = mw.WorkerConfig(
+                harness_name="codex",
+                worker_id="w-codex",
+                server_url="http://127.0.0.1:8787",
+                workspaces_dir=f"{tmp}/ws",
+            )
+            adapter = codex_mod.CodexWorkerAdapter(cfg, str(fake_codex))
+
+            old_logged_in = os.environ.get("FAKE_CODEX_LOGGED_IN")
+            old_api_key = os.environ.get("OPENAI_API_KEY")
+            try:
+                os.environ.pop("OPENAI_API_KEY", None)
+                os.environ["FAKE_CODEX_LOGGED_IN"] = "1"
+                adapter.check_launch_preflight()
+
+                os.environ["FAKE_CODEX_LOGGED_IN"] = "0"
+                with self.assertRaises(mw.WorkerPreflightError) as cm:
+                    adapter.check_launch_preflight()
+                self.assertIn("Not logged in", str(cm.exception))
+                self.assertIn("codex login", str(cm.exception))
+
+                os.environ["OPENAI_API_KEY"] = "sk-test"
+                adapter.check_launch_preflight()
+            finally:
+                if old_logged_in is None:
+                    os.environ.pop("FAKE_CODEX_LOGGED_IN", None)
+                else:
+                    os.environ["FAKE_CODEX_LOGGED_IN"] = old_logged_in
+                if old_api_key is None:
+                    os.environ.pop("OPENAI_API_KEY", None)
+                else:
+                    os.environ["OPENAI_API_KEY"] = old_api_key
+
 
 class _FakeMekaDaemon:
     """Fake external Meka HTTP daemon (`/v1/sessions*`)."""

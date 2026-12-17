@@ -160,6 +160,8 @@ impl FedDb {
                 "INTEGER NOT NULL DEFAULT 0",
             ),
             ("fed_mailbox_deliveries", "expires_at", "INTEGER"),
+            ("fed_mailbox_deliveries", "effective_payload", "TEXT"),
+            ("fed_mailbox_deliveries", "effective_attachments", "TEXT"),
             (
                 "fed_pending_requests",
                 "original_from",

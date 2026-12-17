@@ -10,11 +10,12 @@ import {
   formatVisibleAddress,
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
-import type {
-  AgentTriggerPolicy,
-  Thread,
-  ThreadAccessInfo,
-  ThreadRunItem,
+import {
+  normalizeTriggerPolicy,
+  type AgentTriggerPolicy,
+  type Thread,
+  type ThreadAccessInfo,
+  type ThreadRunItem,
 } from '../../types/models';
 
 export interface ThreadInfoSidebarProps {
@@ -400,7 +401,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                           <span className="gl-badge">
                             {isArchived
                               ? t('archivedBadge')
-                              : policy === 'free'
+                              : normalizeTriggerPolicy(policy) === 'auto'
                                 ? t('wakeFree')
                                 : t('wakeMention')}
                           </span>
@@ -474,7 +475,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                               <select
                                 className="gl-policy-select"
                                 aria-label={t('wakePolicyAria', { address: visibleSubAddr })}
-                                value={policy}
+                                value={normalizeTriggerPolicy(policy)}
                                 onChange={(e) => {
                                   const nextVal = e.target.value as AgentTriggerPolicy | 'unsub';
                                   if (nextVal === 'unsub') {
@@ -484,14 +485,14 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                                 }}
                               >
                                 <option value="mention">{t('wakeMention')}</option>
-                                <option value="free">{t('wakeFree')}</option>
+                                <option value="auto">{t('wakeFree')}</option>
                                 <option value="unsub">{t('wakeUnsub')}</option>
                               </select>
                             ) : (
                               <span className="gl-badge">
                                 {isArchived
                                   ? t('archivedBadge')
-                                  : policy === 'free'
+                                  : normalizeTriggerPolicy(policy) === 'auto'
                                     ? t('wakeFree')
                                     : t('wakeMention')}
                               </span>

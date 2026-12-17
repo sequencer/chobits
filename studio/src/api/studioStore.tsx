@@ -29,6 +29,7 @@ import type {
   ThreadAccessInfo,
   ThreadEventItem,
   ThreadPostItem,
+  ThreadRunFrame,
   ThreadRunItem,
   ThreadTimelineItem,
   TimelineFilter,
@@ -40,6 +41,7 @@ import type {
   WorkspaceFile,
   WorkspaceGitRepo,
 } from '../types/models';
+import { normalizeTriggerPolicy } from '../types/models';
 import {
   INITIAL_APPROVAL_HISTORY,
   INITIAL_FILES_BY_THREAD,
@@ -64,8 +66,7 @@ import {
   apiArchiveStudioAgent,
   apiArchiveUserThread,
   apiAssignThreadDirectory,
-  apiCancelTurn,
-  apiCompactThreadAgent,
+  apiCancelStudioRun,
   apiCreatePost,
   apiCreateProject,
   apiCreateResourceShare,
@@ -81,6 +82,7 @@ import {
   apiDeleteVirtualDirectory,
   apiDeleteWikiPage,
   apiDeleteWorkspaceEntries,
+  apiGetTurnFrames,
   apiGetWorkspaceGitStatus,
   apiHandleAllMentions,
   apiListWorkspaceFiles,
@@ -91,6 +93,7 @@ import {
   apiPinThread,
   apiPinUserThread,
   apiPutWorkspaceFile,
+  apiReconcileStudioRun,
   apiRefreshThreadSummary,
   apiRemoveProjectMember,
   apiRemoveThreadParticipant,
@@ -101,7 +104,7 @@ import {
   apiSetResourceSharePolicy,
   apiSetThreadSummaryAgent,
   apiSpawnStudioAgent,
-  apiSteerTurn,
+  apiSteerStudioRun,
   apiUnarchiveUserThread,
   apiUnpinThread,
   apiUnpinUserThread,
@@ -118,11 +121,12 @@ import {
   fetchStudioBootstrap,
   openStudioEventStream,
   setHttpClientActor,
+  type AncestorHoldWarningDetails,
   type StudioBootstrapResponse,
 } from './httpClient';
 import { parseFileLink } from '../files/paths';
-import { formatCompactTokens } from '../lib/harnessTelemetry';
 import {
+  canonicalizeMentionsForWire,
   formatMentionHandle,
   prettifyComposerText,
   prettifyPlainTextMentions,
@@ -133,24 +137,201 @@ import {
   parseStudioLocation,
   resolveThreadFromRef,
 } from '../lib/studioRouter';
+import { isMobileViewport } from '../lib/panelSizing';
 import { StudioContext } from './studioContext';
-import type { StudioContextValue } from './studioContext';
+import type {
+  MailGateDecisionOptions,
+  MailGateDecisionResult,
+  StudioContextValue,
+} from './studioContext';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from './wakePlan';
 
 function nowTime(): string {
   return new Date().toISOString();
 }
 
+function defaultRightPanelOpen(): boolean {
+  return !(typeof window !== 'undefined' && isMobileViewport(window.innerWidth));
+}
+
 function sameIdentity(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return false;
+  if (a === b) return true;
   const pa = parseIdentityAddress(a);
   const pb = parseIdentityAddress(b);
-  if (pa.canonical === pb.canonical) return true;
-  if (pa.uuid && pb.uuid) return pa.canonical === pb.canonical;
+  if (pa.uuid && pb.uuid) {
+    return (
+      pa.site.toLowerCase() === pb.site.toLowerCase() &&
+      pa.uuid.toLowerCase() === pb.uuid.toLowerCase()
+    );
+  }
   return (
     pa.shortAtSite.toLowerCase() === pb.shortAtSite.toLowerCase() &&
     pa.shortAtSite.includes('@')
   );
+}
+
+function isAncestorHoldWarningDetails(
+  details: unknown,
+): details is AncestorHoldWarningDetails {
+  if (!details || typeof details !== 'object') return false;
+  const d = details as Partial<AncestorHoldWarningDetails>;
+  return (
+    (d.code === 'unapproved_ancestor_holds' ||
+      d.code === 'rejected_ancestor_holds') &&
+    Array.isArray(d.ancestor_holds)
+  );
+}
+
+function mergeRunFrames(
+  existing: ThreadRunFrame[] | undefined,
+  incoming: ThreadRunFrame[],
+  resetExisting = false,
+): { rawFrames: ThreadRunFrame[]; lastFrameSeq: number } {
+  const bySeq = new Map<number, { rawJson: string; createdAt?: string }>();
+  if (!resetExisting && existing) {
+    for (const f of existing) {
+      bySeq.set(f.frameSeq, { rawJson: f.rawJson, createdAt: f.createdAt });
+    }
+  }
+  for (const f of incoming) {
+    const prev = bySeq.get(f.frameSeq);
+    bySeq.set(f.frameSeq, {
+      rawJson: f.rawJson,
+      createdAt: f.createdAt ?? prev?.createdAt,
+    });
+  }
+  const rawFrames = Array.from(bySeq.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([frameSeq, entry]) => ({
+      frameSeq,
+      rawJson: entry.rawJson,
+      ...(entry.createdAt ? { createdAt: entry.createdAt } : {}),
+    }));
+  const lastFrameSeq = rawFrames[rawFrames.length - 1]?.frameSeq ?? 0;
+  return { rawFrames, lastFrameSeq };
+}
+
+const DELIVERY_STAGE_RANK: Record<
+  NonNullable<ThreadRunItem['deliveryStage']>,
+  number
+> = {
+  queued: 1,
+  claimed: 2,
+  running: 3,
+  reconciling: 4,
+};
+
+export function mergeThreadPreservingLiveRuns(
+  prevThread: Thread | undefined,
+  nextThread: Thread,
+): Thread {
+  if (!prevThread) return nextThread;
+  const prevRunsById = new Map<string, ThreadRunItem>();
+  for (const item of prevThread.items) {
+    if (item.type === 'run') {
+      prevRunsById.set(item.runId, item);
+    }
+  }
+  if (prevRunsById.size === 0) return nextThread;
+
+  let changed = false;
+  const mergedItems = nextThread.items.map((item) => {
+    if (item.type !== 'run') return item;
+    const prevRun = prevRunsById.get(item.runId);
+    if (!prevRun) return item;
+
+    const sameAttempt =
+      !item.attemptId || !prevRun.attemptId || item.attemptId === prevRun.attemptId;
+
+    const mergedRawFrames =
+      item.rawFrames && item.rawFrames.length > 0
+        ? item.rawFrames
+        : sameAttempt
+          ? prevRun.rawFrames
+          : undefined;
+    const mergedLastFrameSeq = Math.max(
+      item.lastFrameSeq ?? 0,
+      sameAttempt ? (prevRun.lastFrameSeq ?? 0) : 0,
+    );
+
+    let mergedStage = item.deliveryStage;
+    let preservedStaleMetadata = false;
+    if (item.status === 'running' && prevRun.status === 'running') {
+      const nextRank = item.deliveryStage
+        ? DELIVERY_STAGE_RANK[item.deliveryStage]
+        : 0;
+      const prevRank = prevRun.deliveryStage
+        ? DELIVERY_STAGE_RANK[prevRun.deliveryStage]
+        : 0;
+      if (
+        prevRun.deliveryStage &&
+        prevRank > nextRank &&
+        !(
+          prevRun.deliveryStage === 'reconciling' &&
+          item.deliveryStage === 'running'
+        )
+      ) {
+        mergedStage = prevRun.deliveryStage;
+        preservedStaleMetadata = true;
+      }
+      if (
+        mergedRawFrames &&
+        mergedRawFrames.length > 0 &&
+        (mergedStage === 'queued' || mergedStage === 'claimed' || !mergedStage)
+      ) {
+        mergedStage = 'running';
+      }
+    }
+
+    if (
+      mergedRawFrames === item.rawFrames &&
+      mergedLastFrameSeq === (item.lastFrameSeq ?? 0) &&
+      mergedStage === item.deliveryStage &&
+      !preservedStaleMetadata
+    ) {
+      return item;
+    }
+
+    changed = true;
+    const mergedCheckpoint = Math.max(
+      item.lastCheckpointSeq ?? 0,
+      sameAttempt ? (prevRun.lastCheckpointSeq ?? 0) : 0,
+    );
+    return {
+      ...item,
+      deliveryStage: mergedStage,
+      attemptId:
+        item.attemptId ?? (preservedStaleMetadata ? prevRun.attemptId : undefined),
+      turnStatus:
+        preservedStaleMetadata && prevRun.turnStatus
+          ? prevRun.turnStatus
+          : item.turnStatus,
+      attemptStatus:
+        preservedStaleMetadata && prevRun.attemptStatus
+          ? prevRun.attemptStatus
+          : item.attemptStatus,
+      workerId: item.workerId ?? prevRun.workerId,
+      harness: item.harness ?? prevRun.harness,
+      sessionId: item.sessionId ?? prevRun.sessionId,
+      lastCheckpointSeq:
+        mergedCheckpoint > 0 ? mergedCheckpoint : item.lastCheckpointSeq,
+      claimedAt: item.claimedAt ?? prevRun.claimedAt,
+      leaseExpiresAt:
+        preservedStaleMetadata && prevRun.leaseExpiresAt
+          ? prevRun.leaseExpiresAt
+          : item.leaseExpiresAt,
+      rawFrames: mergedRawFrames,
+      lastFrameSeq:
+        mergedLastFrameSeq > 0 ? mergedLastFrameSeq : item.lastFrameSeq,
+    };
+  });
+
+  if (!changed) return nextThread;
+  return {
+    ...nextThread,
+    items: mergedItems,
+  };
 }
 
 function computeExpiryIso(policy: ResourceSharePolicy): string | undefined {
@@ -197,8 +378,12 @@ function deriveThreadTitle(prompt: string): string {
       .find((l) => l.length > 0) ?? '';
   if (!firstLine) return '新建话题';
   const stripped =
-    firstLine.replace(/^(?:@[A-Za-z0-9._~-]+(?:@[A-Za-z0-9._-]+)?[\s,:;-]*)+/, '').trim() ||
-    firstLine;
+    firstLine
+      .replace(
+        /^(?:@[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)?(?:@[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)?)?[\s,:;-]*)+/,
+        '',
+      )
+      .trim() || firstLine;
   const capped = stripped.slice(0, 68).trim();
   if (!capped) return '新建话题';
   return capped.charAt(0).toUpperCase() + capped.slice(1);
@@ -260,23 +445,36 @@ export function getSameSiteShareTargetsHelper(
   });
 }
 
-export function canViewProjectHelper(project: Project, viewerAddr: string): boolean {
-  if (project.creator === viewerAddr) return true;
-  return project.members.some((m) => m.address === viewerAddr);
+export function canViewProjectHelper(
+  project: Project,
+  viewerAddr: string,
+  isSiteAdmin = false,
+): boolean {
+  if (isSiteAdmin) return true;
+  if (sameIdentity(project.creator, viewerAddr)) return true;
+  return project.members.some((m) => sameIdentity(m.address, viewerAddr));
 }
 
-export function canManageProjectHelper(project: Project, viewerAddr: string): boolean {
-  if (project.creator === viewerAddr) return true;
-  return project.members.some((m) => m.address === viewerAddr && m.permission === 'admin');
+export function canManageProjectHelper(
+  project: Project,
+  viewerAddr: string,
+  isSiteAdmin = false,
+): boolean {
+  if (isSiteAdmin) return true;
+  if (sameIdentity(project.creator, viewerAddr)) return true;
+  return project.members.some(
+    (m) => sameIdentity(m.address, viewerAddr) && m.permission === 'admin',
+  );
 }
 
 export function canPinProjectThreadHelper(
   thread: Thread,
   project: Project | null,
   viewerAddr: string,
+  isSiteAdmin = false,
 ): boolean {
   if (thread.projectId === null || !project) return false;
-  return canManageProjectHelper(project, viewerAddr);
+  return canManageProjectHelper(project, viewerAddr, isSiteAdmin);
 }
 
 export function isThreadUserPinnedHelper(
@@ -414,8 +612,18 @@ export function getThreadAccessHelper(
   thread: Thread,
   project: Project | null,
   viewerAddr: string,
+  isSiteAdmin = false,
 ): ThreadAccessInfo {
   if (thread.projectId !== null) {
+    if (isSiteAdmin) {
+      return {
+        canRead: true,
+        canTalk: true,
+        roleLabel: 'Admin',
+        isCreator: Boolean(project && sameIdentity(project.creator, viewerAddr)),
+        project,
+      };
+    }
     if (!project) {
       return {
         canRead: false,
@@ -425,7 +633,7 @@ export function getThreadAccessHelper(
         project: null,
       };
     }
-    if (project.creator === viewerAddr) {
+    if (sameIdentity(project.creator, viewerAddr)) {
       return {
         canRead: true,
         canTalk: true,
@@ -434,7 +642,7 @@ export function getThreadAccessHelper(
         project,
       };
     }
-    const member = project.members.find((m) => m.address === viewerAddr);
+    const member = project.members.find((m) => sameIdentity(m.address, viewerAddr));
     if (!member) {
       return {
         canRead: false,
@@ -471,19 +679,34 @@ export function getThreadAccessHelper(
     };
   }
 
-  const firstPost = thread.items.find((item): item is ThreadPostItem => item.type === 'post');
-  const isParticipant =
-    thread.starter === viewerAddr ||
-    (firstPost !== undefined && firstPost.author === viewerAddr) ||
-    thread.participants.some((p) => p.address === viewerAddr && p.subscribed) ||
-    thread.items.some((item) => item.type === 'post' && item.mentions.includes(viewerAddr));
-
-  if (isParticipant) {
+  if (isSiteAdmin) {
     return {
       canRead: true,
       canTalk: true,
-      roleLabel: 'Public · Talk',
-      isCreator: thread.starter === viewerAddr,
+      roleLabel: 'Admin',
+      isCreator: sameIdentity(thread.starter, viewerAddr),
+      project: null,
+    };
+  }
+
+  if (sameIdentity(thread.starter, viewerAddr)) {
+    return {
+      canRead: true,
+      canTalk: true,
+      roleLabel: 'Creator',
+      isCreator: true,
+      project: null,
+    };
+  }
+
+  const part = thread.participants.find((p) => sameIdentity(p.address, viewerAddr));
+  if (part) {
+    const canTalk = (part.triggerPolicy as string | undefined) !== 'read';
+    return {
+      canRead: true,
+      canTalk,
+      roleLabel: canTalk ? 'Member · Talk' : 'Member · Read-only',
+      isCreator: false,
       project: null,
     };
   }
@@ -499,6 +722,53 @@ export function getThreadAccessHelper(
 
 export function getThreadWorkspaceSlugHelper(thread: Thread): string {
   return thread.id.replace(/@/g, '_at_').replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
+export function buildCreateThreadWirePayloadHelper(
+  input: {
+    title: string;
+    prompt: string;
+    projectId: string | null;
+    summaryAgent: string | null;
+    spawnAgent?: SpawnAgentInput;
+  },
+  identities: readonly Identity[],
+): {
+  title: string;
+  prompt: string;
+  projectId: string | null;
+  summaryAgent: string | null;
+  spawnAgent?: SpawnAgentInput;
+} {
+  return {
+    title: input.title,
+    prompt: canonicalizeMentionsForWire(input.prompt, identities),
+    projectId: input.projectId,
+    summaryAgent: input.summaryAgent,
+    spawnAgent: input.spawnAgent,
+  };
+}
+
+export function buildCreatePostWirePayloadHelper(
+  input: {
+    body: string;
+    inReplyTo: number | null;
+    attachments: Attachment[];
+    skippedTargets: string[];
+  },
+  identities: readonly Identity[],
+): {
+  body: string;
+  inReplyTo: number | null;
+  attachments: Attachment[];
+  skippedTargets: string[];
+} {
+  return {
+    body: canonicalizeMentionsForWire(input.body, identities),
+    inReplyTo: input.inReplyTo,
+    attachments: input.attachments,
+    skippedTargets: input.skippedTargets,
+  };
 }
 
 export function resolveSelectedRunHelper(
@@ -608,7 +878,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [timelineFilter, setTimelineFilterState] = useState<TimelineFilter>('conversation');
 
   const [rightPanelOpen, setRightPanelOpen] = useState<boolean>(
-    initialRoute.rightPanelOpen ?? true,
+    initialRoute.rightPanelOpen ?? defaultRightPanelOpen(),
   );
   const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>(
     initialRoute.rightPanelMode ?? 'info',
@@ -720,6 +990,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     viewerRef.current = viewer;
   }, [viewer]);
 
+  const isSiteAdminRef = useRef<boolean>(isSiteAdmin);
+  useEffect(() => {
+    isSiteAdminRef.current = isSiteAdmin;
+  }, [isSiteAdmin]);
+
+  const lastBootIdRef = useRef<string | null>(null);
+  const lastEventSeqRef = useRef<number>(0);
+  const inFlightFrameFetchesRef = useRef<Set<string>>(new Set());
+
   const [identityPopover, setIdentityPopoverState] = useState<IdentityPopoverState>(null);
   const [directoryOpen, setDirectoryOpenState] = useState<boolean>(false);
   const [newThreadModalOpen, setNewThreadModalOpen] = useState<boolean>(false);
@@ -753,7 +1032,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     if (data.deploymentMode) {
       setDeploymentMode(data.deploymentMode);
     }
+    const nextAdmin =
+      typeof data.isSiteAdmin === 'boolean'
+        ? data.isSiteAdmin
+        : isSiteAdminRef.current;
     if (typeof data.isSiteAdmin === 'boolean') {
+      isSiteAdminRef.current = data.isSiteAdmin;
       setIsSiteAdmin(data.isSiteAdmin);
     }
     if (data.viewer) {
@@ -777,11 +1061,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         ...t,
         participants: t.participants.map((p) => ({
           ...p,
-          triggerPolicy:
-            (p.triggerPolicy as string | undefined) === 'auto' ? 'free' : p.triggerPolicy,
+          triggerPolicy: normalizeTriggerPolicy(p.triggerPolicy),
         })),
       }));
-      setThreads(normalizedThreads);
+      setThreads((prevThreads) => {
+        const prevById = new Map(prevThreads.map((pt) => [pt.id, pt]));
+        return normalizedThreads.map((nt) =>
+          mergeThreadPreservingLiveRuns(prevById.get(nt.id), nt),
+        );
+      });
       const nextProjects = Array.isArray(data.projects) ? data.projects : [];
       const nextViewer = data.viewer || 'alice@laptop';
       setActiveThreadId((prevId) => {
@@ -791,7 +1079,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }
         const firstReadable = normalizedThreads.find((t) => {
           const p = t.projectId ? nextProjects.find((pr) => pr.id === t.projectId) ?? null : null;
-          return getThreadAccessHelper(t, p, nextViewer).canRead;
+          return getThreadAccessHelper(t, p, nextViewer, nextAdmin).canRead;
         });
         return firstReadable ? firstReadable.id : normalizedThreads[0]?.id ?? '';
       });
@@ -922,6 +1210,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       authThreads: readonly Thread[],
       authProjects: readonly Project[],
       authViewer: string,
+      authAdmin = false,
     ) => {
       if (userNavigatedRef.current) {
         setBootstrapSettled(true);
@@ -933,7 +1222,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         const proj = matched?.projectId
           ? (authProjects.find((pr) => pr.id === matched.projectId) ?? null)
           : null;
-        if (matched && getThreadAccessHelper(matched, proj, authViewer).canRead) {
+        if (matched && getThreadAccessHelper(matched, proj, authViewer, authAdmin).canRead) {
           setActiveThreadId(matched.id);
           if (init.editorFile) {
             const targetFile = init.editorFile;
@@ -961,7 +1250,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         const proj = init.projectId
           ? authProjects.find((p) => p.id === init.projectId)
           : undefined;
-        if (!proj || !canViewProjectHelper(proj, authViewer)) {
+        if (!proj || !canViewProjectHelper(proj, authViewer, authAdmin)) {
           setCenterView('dashboard');
           setActiveProjectId(null);
         }
@@ -980,21 +1269,213 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           bootstrap.threads ?? [],
           bootstrap.projects ?? [],
           bootstrap.viewer || 'alice@laptop',
+          Boolean(bootstrap.isSiteAdmin),
         );
 
         closeSse = openStudioEventStream((evt) => {
           if (cancelled) return;
-          if (
-            evt.type === 'bootstrap' &&
-            evt.payload &&
-            typeof evt.payload === 'object' &&
-            'threads' in evt.payload
-          ) {
+          if (evt.type === 'hello' && evt.payload && typeof evt.payload === 'object') {
+            const hello = evt.payload as { bootId?: string; currentSeq?: number };
+            const prevBootId = lastBootIdRef.current;
+            const prevSeq = lastEventSeqRef.current;
+            if (hello.bootId) {
+              lastBootIdRef.current = hello.bootId;
+            }
+            if (typeof hello.currentSeq === 'number') {
+              if (
+                (prevBootId !== null && hello.bootId && hello.bootId !== prevBootId) ||
+                hello.currentSeq > prevSeq
+              ) {
+                scheduleRefresh();
+              }
+              lastEventSeqRef.current = Math.max(prevSeq, hello.currentSeq);
+            } else if (prevBootId !== null && hello.bootId && hello.bootId !== prevBootId) {
+              scheduleRefresh();
+            }
+            return;
+          }
+
+          if (evt.type === 'bootstrap' && evt.payload && typeof evt.payload === 'object' && 'threads' in evt.payload) {
             applyBootstrap(evt.payload as StudioBootstrapResponse);
             return;
           }
+
+          let innerPayload: unknown = evt.payload;
+          let eventThreadId: string | null = null;
+          let eventEmittedAt: string | undefined;
           if (evt.payload && typeof evt.payload === 'object') {
-            const p = evt.payload as {
+            const env = evt.payload as {
+              seq?: number;
+              kind?: string;
+              threadId?: string | null;
+              emittedAt?: string;
+              payload?: unknown;
+            };
+            if (typeof env.seq === 'number') {
+              lastEventSeqRef.current = Math.max(lastEventSeqRef.current, env.seq);
+            }
+            if (typeof env.threadId === 'string') {
+              eventThreadId = env.threadId;
+            }
+            if (typeof env.emittedAt === 'string') {
+              eventEmittedAt = env.emittedAt;
+            }
+            if ('payload' in env && env.payload !== undefined) {
+              innerPayload = env.payload;
+            }
+          }
+
+          if (evt.type === 'run_frames' && innerPayload && typeof innerPayload === 'object') {
+            const rf = innerPayload as {
+              runId?: string;
+              turnId?: string;
+              attemptId?: string;
+              firstFrameSeq?: number;
+              lastFrameSeq?: number;
+              rawFrames?: string[];
+            };
+            if (rf.runId && Array.isArray(rf.rawFrames) && rf.rawFrames.length > 0) {
+              const baseSeq =
+                typeof rf.firstFrameSeq === 'number' ? rf.firstFrameSeq : 1;
+              const incoming: ThreadRunFrame[] = rf.rawFrames.map((rawJson, idx) => ({
+                frameSeq: baseSeq + idx,
+                rawJson,
+                ...(eventEmittedAt ? { createdAt: eventEmittedAt } : {}),
+              }));
+              setThreads((prev) =>
+                prev.map((t) => {
+                  if (eventThreadId && t.id !== eventThreadId) return t;
+                  let touched = false;
+                  const nextItems = t.items.map((item) => {
+                    if (item.type !== 'run' || item.runId !== rf.runId) {
+                      return item;
+                    }
+                    touched = true;
+                    const resetExisting = Boolean(
+                      rf.attemptId && item.attemptId && rf.attemptId !== item.attemptId,
+                    );
+                    const merged = mergeRunFrames(item.rawFrames, incoming, resetExisting);
+                    const promotedStage =
+                      item.status === 'running' &&
+                      (item.deliveryStage === 'queued' ||
+                        item.deliveryStage === 'claimed' ||
+                        !item.deliveryStage)
+                        ? ('running' as const)
+                        : item.deliveryStage;
+                    return {
+                      ...item,
+                      turnId: rf.turnId ?? item.turnId,
+                      attemptId: rf.attemptId ?? item.attemptId,
+                      deliveryStage: promotedStage,
+                      lastFrameSeq: Math.max(
+                        merged.lastFrameSeq,
+                        typeof rf.lastFrameSeq === 'number' ? rf.lastFrameSeq : 0,
+                      ),
+                      rawFrames: merged.rawFrames,
+                    };
+                  });
+                  return touched ? { ...t, items: nextItems } : t;
+                }),
+              );
+            }
+            return;
+          }
+
+          if (evt.type === 'run_updated' && innerPayload && typeof innerPayload === 'object') {
+            const ru = innerPayload as {
+              threadId?: string;
+              runId?: string;
+              turnId?: string;
+              attemptId?: string;
+              status?: ThreadRunItem['status'];
+              deliveryStage?: ThreadRunItem['deliveryStage'];
+              turnStatus?: string;
+              attemptStatus?: string;
+              workerId?: string;
+              harness?: string;
+              sessionId?: string;
+              lastCheckpointSeq?: number;
+              lastFrameSeq?: number;
+              claimedAt?: string;
+              finishedAt?: string;
+              leaseExpiresAt?: string;
+              cancelRequestedAt?: string;
+              summary?: string;
+              streamPreview?: string;
+              producedPostSeq?: number;
+              hopBudgetPaused?: boolean;
+            };
+            const targetThreadId = ru.threadId ?? eventThreadId;
+            let matchedRun = false;
+            if (ru.runId) {
+              setThreads((prev) =>
+                prev.map((t) => {
+                  if (targetThreadId && t.id !== targetThreadId) return t;
+                  let touched = false;
+                  const nextItems = t.items.map((item) => {
+                    if (item.type !== 'run' || item.runId !== ru.runId) {
+                      return item;
+                    }
+                    touched = true;
+                    matchedRun = true;
+                    const resetFrames = Boolean(
+                      ru.attemptId && item.attemptId && ru.attemptId !== item.attemptId,
+                    );
+                    return {
+                      ...item,
+                      turnId: ru.turnId ?? item.turnId,
+                      attemptId: ru.attemptId ?? item.attemptId,
+                      status: ru.status ?? item.status,
+                      deliveryStage:
+                        ru.status && ru.status !== 'running'
+                          ? undefined
+                          : ru.deliveryStage !== undefined
+                            ? ru.deliveryStage
+                            : item.deliveryStage,
+                      turnStatus: ru.turnStatus ?? item.turnStatus,
+                      attemptStatus: ru.attemptStatus ?? item.attemptStatus,
+                      workerId: ru.workerId ?? item.workerId,
+                      harness: ru.harness ?? item.harness,
+                      sessionId: ru.sessionId ?? item.sessionId,
+                      lastCheckpointSeq:
+                        ru.lastCheckpointSeq !== undefined
+                          ? ru.lastCheckpointSeq
+                          : item.lastCheckpointSeq,
+                      claimedAt: ru.claimedAt ?? item.claimedAt,
+                      finishedAt: ru.finishedAt ?? item.finishedAt,
+                      leaseExpiresAt: ru.leaseExpiresAt ?? item.leaseExpiresAt,
+                      cancelRequestedAt:
+                        ru.cancelRequestedAt ?? item.cancelRequestedAt,
+                      summary: ru.summary !== undefined ? ru.summary : item.summary,
+                      streamPreview:
+                        ru.streamPreview !== undefined
+                          ? ru.streamPreview
+                          : item.streamPreview,
+                      producedPostSeq:
+                        ru.producedPostSeq !== undefined
+                          ? ru.producedPostSeq
+                          : item.producedPostSeq,
+                      rawFrames: resetFrames ? [] : item.rawFrames,
+                      lastFrameSeq: resetFrames
+                        ? 0
+                        : Math.max(item.lastFrameSeq ?? 0, ru.lastFrameSeq ?? 0) ||
+                          item.lastFrameSeq,
+                    };
+                  });
+                  return touched ? { ...t, items: nextItems } : t;
+                }),
+              );
+            }
+            const isTerminal =
+              ru.status !== undefined && ru.status !== 'running';
+            if (!matchedRun || isTerminal || ru.hopBudgetPaused) {
+              scheduleRefresh();
+            }
+            return;
+          }
+
+          if (innerPayload && typeof innerPayload === 'object') {
+            const p = innerPayload as {
               thread?: Thread;
               hold?: MailGateHold;
               peerRequest?: PeerPairingRequest;
@@ -1006,8 +1487,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             if (p.agent?.address) {
               const updatedAgent = p.agent;
               setIdentities((prev) =>
-                prev.some((id) => id.address === updatedAgent.address)
-                  ? prev.map((id) => (id.address === updatedAgent.address ? updatedAgent : id))
+                prev.some((id) => sameIdentity(id.address, updatedAgent.address))
+                  ? prev.map((id) =>
+                      sameIdentity(id.address, updatedAgent.address) ? updatedAgent : id,
+                    )
                   : [...prev, updatedAgent],
               );
             }
@@ -1097,16 +1580,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           setActiveThreadId(matched?.id ?? route.threadRef);
           setActiveProjectId(null);
           setCenterView('thread');
-          setRightPanelOpen(route.rightPanelOpen ?? true);
+          setRightPanelOpen(route.rightPanelOpen ?? defaultRightPanelOpen());
           setRightPanelMode(route.rightPanelMode ?? 'info');
           setFileBrowserOpenState(route.fileBrowserOpen ?? false);
           return;
         }
-        if (matched && getThreadAccessHelper(matched, proj, curViewer).canRead) {
+        if (matched && getThreadAccessHelper(matched, proj, curViewer, isSiteAdminRef.current).canRead) {
           setActiveThreadId(matched.id);
           setActiveProjectId(null);
           setCenterView('thread');
-          setRightPanelOpen(route.rightPanelOpen ?? true);
+          setRightPanelOpen(route.rightPanelOpen ?? defaultRightPanelOpen());
           setRightPanelMode(route.rightPanelMode ?? 'info');
           setFileBrowserOpenState(route.fileBrowserOpen ?? false);
           if (route.editorFile) {
@@ -1151,7 +1634,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         const proj = route.projectId
           ? projectsRef.current.find((p) => p.id === route.projectId)
           : undefined;
-        if (proj && canViewProjectHelper(proj, viewerRef.current)) {
+        if (proj && canViewProjectHelper(proj, viewerRef.current, isSiteAdminRef.current)) {
           setActiveProjectId(proj.id);
           if (route.wikiSlug) {
             setActiveWikiSlugByProject((prev) => ({ ...prev, [proj.id]: route.wikiSlug! }));
@@ -1289,9 +1772,23 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const exact = identities.find((i) => i.address === clean);
       if (exact) return exact;
       const parsed = parseIdentityAddress(clean);
-      if (!parsed.uuid && parsed.site) {
+      const parsedUuid = parsed.uuid;
+      if (parsedUuid && parsed.site) {
+        const byUid = identities.find((i) => {
+          const pi = parseIdentityAddress(i.address);
+          return (
+            Boolean(pi.uuid) &&
+            pi.site.toLowerCase() === parsed.site.toLowerCase() &&
+            pi.uuid!.toLowerCase() === parsedUuid.toLowerCase()
+          );
+        });
+        if (byUid) return byUid;
+      }
+      if (parsed.site) {
         return identities.find(
-          (i) => parseIdentityAddress(i.address).shortAtSite === parsed.shortAtSite,
+          (i) =>
+            parseIdentityAddress(i.address).shortAtSite.toLowerCase() ===
+            parsed.shortAtSite.toLowerCase(),
         );
       }
       return undefined;
@@ -1309,23 +1806,23 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const canViewProject = useCallback(
     (project: Project, viewerAddr?: string): boolean =>
-      canViewProjectHelper(project, viewerAddr ?? viewer),
-    [viewer],
+      canViewProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
+    [isSiteAdmin, viewer],
   );
 
   const canManageProject = useCallback(
     (project: Project, viewerAddr?: string): boolean =>
-      canManageProjectHelper(project, viewerAddr ?? viewer),
-    [viewer],
+      canManageProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
+    [isSiteAdmin, viewer],
   );
 
   const canPinThread = useCallback(
     (thread: Thread, viewerAddr?: string): boolean => {
       const target = viewerAddr ?? viewer;
       const proj = getProject(thread.projectId);
-      return canPinProjectThreadHelper(thread, proj, target);
+      return canPinProjectThreadHelper(thread, proj, target, isSiteAdmin);
     },
-    [getProject, viewer],
+    [getProject, isSiteAdmin, viewer],
   );
 
   const isThreadUserPinned = useCallback(
@@ -1362,38 +1859,41 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         const thread = threads.find((t) => t.id === hold.threadId);
         if (!thread) continue;
         const proj = getProject(thread.projectId);
-        if (getThreadAccessHelper(thread, proj, target).canRead) {
+        if (getThreadAccessHelper(thread, proj, target, isSiteAdmin).canRead) {
           out.push({ hold, thread });
         }
       }
       return out;
     },
-    [getProject, mailHolds, threads, viewer],
+    [getProject, isSiteAdmin, mailHolds, threads, viewer],
   );
 
   const getThreadAccess = useCallback(
     (thread: Thread, viewerAddr?: string): ThreadAccessInfo => {
       const proj = getProject(thread.projectId);
-      return getThreadAccessHelper(thread, proj, viewerAddr ?? viewer);
+      return getThreadAccessHelper(thread, proj, viewerAddr ?? viewer, isSiteAdmin);
     },
-    [getProject, viewer],
+    [getProject, isSiteAdmin, viewer],
   );
 
   const getVisibleProjects = useCallback(
-    (): Project[] => projects.filter((p) => canViewProjectHelper(p, viewer)),
-    [projects, viewer],
+    (): Project[] => projects.filter((p) => canViewProjectHelper(p, viewer, isSiteAdmin)),
+    [isSiteAdmin, projects, viewer],
   );
 
   const getVisibleThreads = useCallback(
-    (): Thread[] => threads.filter((t) => getThreadAccessHelper(t, getProject(t.projectId), viewer).canRead),
-    [getProject, threads, viewer],
+    (): Thread[] =>
+      threads.filter((t) =>
+        getThreadAccessHelper(t, getProject(t.projectId), viewer, isSiteAdmin).canRead,
+      ),
+    [getProject, isSiteAdmin, threads, viewer],
   );
 
   const getUnreadCountForThread = useCallback(
     (thread: Thread, viewerAddr?: string): number => {
       const targetViewer = viewerAddr ?? viewer;
       const proj = getProject(thread.projectId);
-      if (!getThreadAccessHelper(thread, proj, targetViewer).canRead) return 0;
+      if (!getThreadAccessHelper(thread, proj, targetViewer, isSiteAdmin).canRead) return 0;
       let count = 0;
       for (const item of thread.items) {
         if (
@@ -1406,7 +1906,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
       return count;
     },
-    [getProject, viewer],
+    [getProject, isSiteAdmin, viewer],
   );
 
   const getUnhandledMentionsForViewer = useCallback(
@@ -1415,7 +1915,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const results: { thread: Thread; post: ThreadPostItem }[] = [];
       for (const thread of threads) {
         const proj = getProject(thread.projectId);
-        if (!getThreadAccessHelper(thread, proj, targetViewer).canRead) continue;
+        if (!getThreadAccessHelper(thread, proj, targetViewer, isSiteAdmin).canRead) continue;
         for (const item of thread.items) {
           if (
             item.type === 'post' &&
@@ -1431,7 +1931,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       );
       return results;
     },
-    [getProject, threads, viewer],
+    [getProject, isSiteAdmin, threads, viewer],
   );
 
   const getSubscribedUpdatesForViewer = useCallback(
@@ -1440,7 +1940,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const results: { thread: Thread; unreadCount: number }[] = [];
       for (const thread of threads) {
         const proj = getProject(thread.projectId);
-        if (!getThreadAccessHelper(thread, proj, targetViewer).canRead) continue;
+        if (!getThreadAccessHelper(thread, proj, targetViewer, isSiteAdmin).canRead) continue;
         const isSub = thread.participants.some((p) => p.address === targetViewer && p.subscribed);
         if (!isSub) continue;
         const unreadCount = getUnreadCountForThread(thread, targetViewer);
@@ -1569,7 +2069,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               touched = true;
               return {
                 ...item,
-                deliveryStage: 'dispatched' as const,
+                deliveryStage: 'running' as const,
                 duration: '已运行 5s',
                 streamPreview: `正在执行 ${harnessLabel} 校验检查并生成回复...`,
                 events: [
@@ -1612,7 +2112,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         const senderSite = senderInfo?.site ?? 'laptop';
 
         const crossPeer = snapshot.participants
-          .filter((p) => p.subscribed && p.triggerPolicy === 'free' && p.address !== agentAddr)
+          .filter(
+            (p) =>
+              p.subscribed &&
+              normalizeTriggerPolicy(p.triggerPolicy) === 'auto' &&
+              p.address !== agentAddr,
+          )
           .map((p) => identities.find((id) => id.address === p.address))
           .find((recipInfo) => {
             if (!recipInfo || recipInfo.kind !== 'agent') return false;
@@ -1769,7 +2274,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setActiveProjectId((prevProjId) => {
         if (!prevProjId) return null;
         const proj = projects.find((p) => p.id === prevProjId);
-        if (!proj || !canViewProjectHelper(proj, address)) {
+        if (!proj || !canViewProjectHelper(proj, address, isSiteAdmin)) {
           setCenterView((cv) => (cv === 'project' || cv === 'project-wiki' ? 'dashboard' : cv));
           return null;
         }
@@ -1779,17 +2284,17 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setActiveThreadId((prevThreadId) => {
         const curThread = threads.find((t) => t.id === prevThreadId);
         const curProj = curThread ? projects.find((p) => p.id === curThread.projectId) ?? null : null;
-        if (curThread && getThreadAccessHelper(curThread, curProj, address).canRead) {
+        if (curThread && getThreadAccessHelper(curThread, curProj, address, isSiteAdmin).canRead) {
           return prevThreadId;
         }
         const firstReadable = threads.find((t) => {
           const p = t.projectId ? projects.find((pr) => pr.id === t.projectId) ?? null : null;
-          return getThreadAccessHelper(t, p, address).canRead;
+          return getThreadAccessHelper(t, p, address, isSiteAdmin).canRead;
         });
         return firstReadable ? firstReadable.id : '';
       });
     },
-    [projects, threads],
+    [isSiteAdmin, projects, threads],
   );
 
   const openDashboard = useCallback(() => {
@@ -1885,7 +2390,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           : undefined;
       const sandboxMode = input.sandboxMode?.trim() || undefined;
       const newAgent: Identity = {
-        address: `${shortName}~${shortHex(8)}@${worker.site}`,
+        address: `${shortName}@${worker.site}~${shortHex(8)}`,
         name: shortName,
         site: worker.site,
         kind: 'agent',
@@ -1991,13 +2496,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       if (!target) {
         return { error: `未找到智能体 ${address}` };
       }
-      const nextWorker =
-        input.workerAddress && input.workerAddress.trim()
-          ? workerResources.find((w) => w.address === input.workerAddress!.trim())
-          : workerResources.find((w) => w.address === target.workerAddress);
-      if (input.workerAddress && input.workerAddress.trim() && !nextWorker) {
-        return { error: '请选择一个可用的 Worker 资源' };
-      }
 
       const parsedOld = parseIdentityAddress(target.address);
       const rawName = input.name?.trim();
@@ -2057,9 +2555,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }
       };
 
+      const { workerAddress: _omitWorkerAddress, ...safeInput } = input as UpdateAgentInput & {
+        workerAddress?: string;
+      };
+
       if (backendConnectedRef.current) {
         try {
-          const updated = await apiUpdateStudioAgent(address, input);
+          const updated = await apiUpdateStudioAgent(address, safeInput);
           applyIdentityUpdate(updated);
           void refreshBootstrapFromBackend();
           return { identity: updated };
@@ -2079,24 +2581,27 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const nextAddr =
         nextShort === parsedOld.name
           ? target.address
-          : `${nextShort}~${nextUuid}@${target.site}`;
-      const nextHarness = nextWorker?.harness ?? target.harness ?? 'agent';
+          : `${nextShort}@${target.site}~${nextUuid}`;
+      const nextHarness = target.harness ?? 'agent';
       const nextModel =
-        input.model !== undefined
-          ? input.model.trim() || nextWorker?.defaultModel
-          : target.model;
-      const effRaw = input.reasoningEffort !== undefined ? input.reasoningEffort.trim() : target.reasoningEffort;
+        safeInput.model !== undefined ? safeInput.model.trim() || undefined : target.model;
+      const effRaw =
+        safeInput.reasoningEffort !== undefined
+          ? safeInput.reasoningEffort.trim()
+          : target.reasoningEffort;
       const nextEffort =
         effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
           ? effRaw
           : undefined;
       const nextSandboxMode =
-        input.sandboxMode !== undefined
-          ? input.sandboxMode.trim() || undefined
+        safeInput.sandboxMode !== undefined
+          ? safeInput.sandboxMode.trim() || undefined
           : target.sandboxMode;
       const nextDisplayName =
-        input.displayName?.trim() ||
-        (!target.displayName || target.displayName === parsedOld.name ? nextShort : target.displayName);
+        safeInput.displayName?.trim() ||
+        (!target.displayName || target.displayName === parsedOld.name
+          ? nextShort
+          : target.displayName);
 
       const updatedLocal: Identity = {
         ...target,
@@ -2107,13 +2612,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         model: nextModel,
         sandboxMode: nextSandboxMode,
         reasoningEffort: nextEffort,
-        workerAddress: nextWorker?.address ?? target.workerAddress,
         role: `${nextHarness} agent${nextModel ? ` · ${nextModel}` : ''}`,
       };
       applyIdentityUpdate(updatedLocal);
       return { identity: updatedLocal };
     },
-    [identities, refreshBootstrapFromBackend, workerResources],
+    [identities, refreshBootstrapFromBackend],
   );
 
   const archiveAgent = useCallback((address: string) => {
@@ -2140,19 +2644,19 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const openProjectDashboard = useCallback(
     (projectId: string) => {
       const proj = projects.find((p) => p.id === projectId);
-      if (!proj || !canViewProjectHelper(proj, viewer)) return;
+      if (!proj || !canViewProjectHelper(proj, viewer, isSiteAdmin)) return;
       userNavigatedRef.current = true;
       setActiveProjectId(projectId);
       setWikiDraftMode('view');
       setCenterView('project');
     },
-    [projects, viewer],
+    [isSiteAdmin, projects, viewer],
   );
 
   const openProjectWiki = useCallback(
     (projectId: string, slug?: string) => {
       const proj = projects.find((p) => p.id === projectId);
-      if (!proj || !canViewProjectHelper(proj, viewer)) return;
+      if (!proj || !canViewProjectHelper(proj, viewer, isSiteAdmin)) return;
       userNavigatedRef.current = true;
       setActiveProjectId(projectId);
       if (slug) {
@@ -2161,7 +2665,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setWikiDraftMode('view');
       setCenterView('project-wiki');
     },
-    [projects, viewer],
+    [isSiteAdmin, projects, viewer],
   );
 
   const openThread = useCallback(
@@ -2169,9 +2673,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const target = threads.find((t) => t.id === threadId);
       if (!target) return;
       const proj = getProject(target.projectId);
-      if (!getThreadAccessHelper(target, proj, viewer).canRead) return;
+      if (!getThreadAccessHelper(target, proj, viewer, isSiteAdmin).canRead) return;
 
-      userNavigatedRef.current = true;
       userNavigatedRef.current = true;
       setActiveThreadId(threadId);
       setCenterView('thread');
@@ -2191,13 +2694,22 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       );
 
       if (backendConnectedRef.current) {
-        void apiMarkThreadRead(threadId).catch(() => {});
+        const upToSeq = getMaxSeq(target.items);
+        void apiMarkThreadRead(threadId, upToSeq).catch(() => {});
         if (rightPanelOpen && rightPanelMode === 'editor') {
           void loadThreadWorkspace(threadId);
         }
       }
     },
-    [getProject, loadThreadWorkspace, rightPanelMode, rightPanelOpen, threads, viewer],
+    [
+      getProject,
+      isSiteAdmin,
+      loadThreadWorkspace,
+      rightPanelMode,
+      rightPanelOpen,
+      threads,
+      viewer,
+    ],
   );
 
   const setSidebarSearch = useCallback((query: string) => {
@@ -2353,10 +2865,17 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
 
   const markAllMentionsHandled = useCallback(() => {
+    const watermarks: Record<string, number> = {};
+    for (const t of threads) {
+      const proj = t.projectId ? projects.find((p) => p.id === t.projectId) ?? null : null;
+      if (getThreadAccessHelper(t, proj, viewer, isSiteAdmin).canRead) {
+        watermarks[t.id] = getMaxSeq(t.items);
+      }
+    }
     setThreads((prev) =>
       prev.map((t) => {
         const proj = t.projectId ? projects.find((p) => p.id === t.projectId) ?? null : null;
-        if (!getThreadAccessHelper(t, proj, viewer).canRead) return t;
+        if (!getThreadAccessHelper(t, proj, viewer, isSiteAdmin).canRead) return t;
         return {
           ...t,
           items: t.items.map((item) => {
@@ -2372,29 +2891,38 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }),
     );
     if (backendConnectedRef.current) {
-      void apiHandleAllMentions().catch(() => {});
+      void apiHandleAllMentions(watermarks).catch(() => {});
     }
-  }, [projects, viewer]);
+  }, [isSiteAdmin, projects, threads, viewer]);
 
   const markThreadRead = useCallback(
     (threadId: string) => {
+      const target = threads.find((t) => t.id === threadId);
+      const upToSeq = target ? getMaxSeq(target.items) : undefined;
       setThreads((prev) =>
         prev.map((t) =>
           t.id === threadId ? { ...t, items: markPostsReadForViewer(t.items, viewer) } : t,
         ),
       );
       if (backendConnectedRef.current) {
-        void apiMarkThreadRead(threadId).catch(() => {});
+        void apiMarkThreadRead(threadId, upToSeq).catch(() => {});
       }
     },
-    [viewer],
+    [threads, viewer],
   );
 
   const markAllThreadsRead = useCallback(() => {
+    const watermarks: Record<string, number> = {};
+    for (const t of threads) {
+      const proj = t.projectId ? projects.find((p) => p.id === t.projectId) ?? null : null;
+      if (getThreadAccessHelper(t, proj, viewer, isSiteAdmin).canRead) {
+        watermarks[t.id] = getMaxSeq(t.items);
+      }
+    }
     setThreads((prev) =>
       prev.map((t) => {
         const proj = t.projectId ? projects.find((p) => p.id === t.projectId) ?? null : null;
-        if (!getThreadAccessHelper(t, proj, viewer).canRead) return t;
+        if (!getThreadAccessHelper(t, proj, viewer, isSiteAdmin).canRead) return t;
         return {
           ...t,
           items: markPostsReadForViewer(t.items, viewer),
@@ -2402,9 +2930,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }),
     );
     if (backendConnectedRef.current) {
-      void apiMarkAllRead().catch(() => {});
+      void apiMarkAllRead(watermarks).catch(() => {});
     }
-  }, [projects, viewer]);
+  }, [isSiteAdmin, projects, threads, viewer]);
 
   // Projects & permissions
   const createProject = useCallback(
@@ -2497,7 +3025,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const addProjectMember = useCallback(
     (projectId: string, address: string, permission: ProjectPermission) => {
       const proj = projects.find((p) => p.id === projectId);
-      if (!proj || !canManageProjectHelper(proj, viewer)) return;
+      if (!proj || !canManageProjectHelper(proj, viewer, isSiteAdmin)) return;
       if (!address || address === proj.creator) return;
       if (!identities.some((i) => i.address === address)) return;
 
@@ -2545,13 +3073,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           .catch(() => {});
       }
     },
-    [identities, projects, viewer],
+    [identities, isSiteAdmin, projects, viewer],
   );
 
   const updateProjectMemberPermission = useCallback(
     (projectId: string, address: string, permission: ProjectPermission) => {
       const proj = projects.find((p) => p.id === projectId);
-      if (!proj || !canManageProjectHelper(proj, viewer)) return;
+      if (!proj || !canManageProjectHelper(proj, viewer, isSiteAdmin)) return;
       if (!proj.members.some((m) => m.address === address)) return;
 
       setProjects((prev) =>
@@ -2599,13 +3127,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           .catch(() => {});
       }
     },
-    [projects, viewer],
+    [isSiteAdmin, projects, viewer],
   );
 
   const removeProjectMember = useCallback(
     (projectId: string, address: string) => {
       const proj = projects.find((p) => p.id === projectId);
-      if (!proj || !canManageProjectHelper(proj, viewer)) return;
+      if (!proj || !canManageProjectHelper(proj, viewer, isSiteAdmin)) return;
       if (address === proj.creator || !proj.members.some((m) => m.address === address)) return;
 
       setProjects((prev) =>
@@ -2633,13 +3161,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         void apiRemoveProjectMember(projectId, address).catch(() => {});
       }
     },
-    [projects, viewer],
+    [isSiteAdmin, projects, viewer],
   );
 
   const updateProjectDescription = useCallback(
     (projectId: string, description: string) => {
       const proj = projects.find((p) => p.id === projectId);
-      if (!proj || !canManageProjectHelper(proj, viewer)) return;
+      if (!proj || !canManageProjectHelper(proj, viewer, isSiteAdmin)) return;
       const clean = description.trim();
       setProjects((prev) =>
         prev.map((p) => (p.id === projectId ? { ...p, description: clean } : p)),
@@ -2648,7 +3176,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         void apiUpdateProject(projectId, { description: clean }).catch(() => {});
       }
     },
-    [projects, viewer],
+    [isSiteAdmin, projects, viewer],
   );
 
   const selectProjectWikiPage = useCallback((projectId: string, slug: string) => {
@@ -2787,7 +3315,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const deleteProjectWikiPage = useCallback(
     (projectId: string, slug: string) => {
       const proj = projects.find((p) => p.id === projectId);
-      if (!proj || !canManageProjectHelper(proj, viewer)) return;
+      if (!proj || !canManageProjectHelper(proj, viewer, isSiteAdmin)) return;
       const list = wikiByProject[projectId] ?? [];
       if (list.length <= 1) return;
       const nextList = list.filter((p) => p.slug !== slug);
@@ -2800,7 +3328,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         void apiDeleteWikiPage(projectId, slug).catch(() => {});
       }
     },
-    [projects, viewer, wikiByProject],
+    [isSiteAdmin, projects, viewer, wikiByProject],
   );
 
   const moveThreadToProject = useCallback(
@@ -2808,15 +3336,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const thread = threads.find((t) => t.id === threadId);
       if (!thread) return;
       const curProj = getProject(thread.projectId);
-      if (!getThreadAccessHelper(thread, curProj, viewer).canTalk) return;
+      if (!getThreadAccessHelper(thread, curProj, viewer, isSiteAdmin).canTalk) return;
 
       const nextProj = getProject(projectId);
       if (projectId !== null) {
         if (!nextProj) return;
         const canTalkTarget =
-          nextProj.creator === viewer ||
+          isSiteAdmin ||
+          sameIdentity(nextProj.creator, viewer) ||
           nextProj.members.some(
-            (m) => m.address === viewer && (m.permission === 'talk' || m.permission === 'admin'),
+            (m) =>
+              sameIdentity(m.address, viewer) &&
+              (m.permission === 'talk' || m.permission === 'admin'),
           );
         if (!canTalkTarget) return;
       }
@@ -2854,7 +3385,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           .catch(() => {});
       }
     },
-    [getProject, threads, viewer],
+    [getProject, isSiteAdmin, threads, viewer],
   );
 
   // Threads & subscriptions
@@ -2912,7 +3443,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               ? effRaw
               : undefined;
           offlineSpawned = {
-            address: `${shortName}~${shortHex(8)}@${worker.site}`,
+            address: `${shortName}@${worker.site}~${shortHex(8)}`,
             name: shortName,
             site: worker.site,
             kind: 'agent',
@@ -2974,7 +3505,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
       for (const h of plan.humans) {
         if (h.skipped) continue;
-        if (targetProject && !canViewProjectHelper(targetProject, h.address)) continue;
+        if (targetProject && !canViewProjectHelper(targetProject, h.address, false)) continue;
         notifiedHumans.push(h.address);
         if (!participants.some((p) => p.address === h.address)) {
           participants.push({ address: h.address, subscribed: true });
@@ -3052,13 +3583,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setNewThreadModalOpen(false);
 
       if (backendConnectedRef.current) {
-        void apiCreateThread({
-          title,
-          prompt: body,
-          projectId: input.projectId,
-          summaryAgent: input.summaryAgent,
-          spawnAgent: input.spawnAgent,
-        })
+        void apiCreateThread(
+          buildCreateThreadWirePayloadHelper(
+            {
+              title,
+              prompt: body,
+              projectId: input.projectId,
+              summaryAgent: input.summaryAgent,
+              spawnAgent: input.spawnAgent,
+            },
+            effectiveIdentities,
+          ),
+        )
           .then((res) => {
             if (!res?.thread) return;
             const srvThread = res.thread;
@@ -3718,7 +4254,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       }
 
       for (const h of activeHumans) {
-        if (access.project && !canViewProjectHelper(access.project, h.address)) {
+        if (access.project && !canViewProjectHelper(access.project, h.address, false)) {
           if (h.reason === 'mention') {
             extraEvents.push(
               makeEventItem('system', `无法通知 ${formatMentionHandle(h.address)}（非项目成员）`),
@@ -3833,15 +4369,28 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: {} }));
 
       if (backendConnectedRef.current) {
-        void apiCreatePost(threadId, {
-          body: rawDraft,
-          inReplyTo: replyTarget ? replyTarget.seq : null,
-          attachments,
-          skippedTargets: skippedAll,
-        })
+        void apiCreatePost(
+          threadId,
+          buildCreatePostWirePayloadHelper(
+            {
+              body: rawDraft,
+              inReplyTo: replyTarget ? replyTarget.seq : null,
+              attachments,
+              skippedTargets: skippedAll,
+            },
+            identities,
+          ),
+        )
           .then((res) => {
             if (res?.thread?.id) {
-              setThreads((prev) => prev.map((t) => (t.id === threadId ? res.thread! : t)));
+              const serverThread = res.thread;
+              setThreads((prev) =>
+                prev.map((t) =>
+                  t.id === threadId
+                    ? mergeThreadPreservingLiveRuns(t, serverThread)
+                    : t,
+                ),
+              );
             }
             if (res?.holds && res.holds.length > 0) {
               setMailHolds((prev) => {
@@ -3965,7 +4514,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }),
       );
       if (backendConnectedRef.current) {
-        void apiSteerTurn(runId, trimmed).catch(() => {});
+        void apiSteerStudioRun(threadId, runId, trimmed).catch(() => {});
       }
     },
     [getThreadAccess, threads, viewer],
@@ -3988,6 +4537,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             return {
               ...item,
               status: 'cancelled' as const,
+              deliveryStage: undefined,
               duration: '已取消',
               streamPreview: undefined,
             };
@@ -4003,47 +4553,120 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }),
       );
       if (backendConnectedRef.current) {
-        void apiCancelTurn(runId).catch(() => {});
+        void apiCancelStudioRun(threadId, runId).catch(() => {});
       }
     },
     [getThreadAccess, threads, viewer],
   );
 
-  const compactAgentContext = useCallback(
-    (threadId: string, agentAddress: string, currentUsedTokens: number) => {
-      const targetThread = threads.find((t) => t.id === threadId);
-      if (!targetThread || !getThreadAccess(targetThread).canTalk) return;
+  const reconcileAgentRun = useCallback(
+    (
+      threadId: string,
+      runId: string,
+      outcome: 'completed' | 'failed' | 'cancelled' | 'uncertain',
+      summary?: string,
+    ) => {
+      const thread = threads.find((t) => t.id === threadId);
+      if (!thread || !getThreadAccess(thread).canTalk) return;
 
-      const compactedTokens = Math.max(4_200, Math.round(currentUsedTokens * 0.18));
-      setCompactedContextByThread((prev) => ({
-        ...prev,
-        [threadId]: {
-          ...(prev[threadId] ?? {}),
-          [agentAddress]: compactedTokens,
-        },
-      }));
-      setThreads((prev) =>
-        prev.map((t) =>
-          t.id === threadId
-            ? {
-                ...t,
-                items: [
-                  ...t.items,
-                  makeEventItem(
-                    viewer,
-                    `对 ${formatMentionHandle(agentAddress)} 执行 /compact 上下文压缩`,
-                    `${formatCompactTokens(currentUsedTokens)} → ${formatCompactTokens(compactedTokens)} tokens`,
-                  ),
-                ],
-              }
-            : t,
-        ),
-      );
       if (backendConnectedRef.current) {
-        void apiCompactThreadAgent(threadId, agentAddress, currentUsedTokens).catch(() => {});
+        void apiReconcileStudioRun(threadId, runId, outcome, summary)
+          .then(() => refreshBootstrapFromBackend())
+          .catch(() => {});
+        return;
       }
+
+      const targetStatus: ThreadRunItem['status'] =
+        outcome === 'completed'
+          ? 'completed'
+          : outcome === 'failed'
+            ? 'failed'
+            : outcome === 'cancelled'
+              ? 'cancelled'
+              : 'uncertain';
+      setThreads((prev) =>
+        prev.map((t) => {
+          if (t.id !== threadId) return t;
+          return {
+            ...t,
+            items: t.items.map((item) => {
+              if (item.type !== 'run' || item.runId !== runId) return item;
+              return {
+                ...item,
+                status: targetStatus,
+                deliveryStage: undefined,
+                summary: summary ?? item.summary,
+              };
+            }),
+          };
+        }),
+      );
     },
-    [getThreadAccess, threads, viewer],
+    [getThreadAccess, refreshBootstrapFromBackend, threads],
+  );
+
+  const hydrateRunFrames = useCallback(
+    (threadId: string, runId: string) => {
+      if (!backendConnectedRef.current) return;
+      const thread = threads.find((t) => t.id === threadId);
+      const run = thread?.items.find(
+        (item): item is ThreadRunItem => item.type === 'run' && item.runId === runId,
+      );
+      if (!run?.turnId) return;
+      const turnId = run.turnId;
+      const attemptId = run.attemptId;
+      const loadedMaxSeq =
+        run.rawFrames && run.rawFrames.length > 0
+          ? (run.rawFrames[run.rawFrames.length - 1]?.frameSeq ?? 0)
+          : 0;
+      const fetchKey = `${turnId}:${attemptId ?? ''}:${loadedMaxSeq}`;
+      if (inFlightFrameFetchesRef.current.has(fetchKey)) return;
+      inFlightFrameFetchesRef.current.add(fetchKey);
+
+      void apiGetTurnFrames(turnId, { attemptId, afterSeq: loadedMaxSeq })
+        .then((res) => {
+          if (!res || !Array.isArray(res.frames) || res.frames.length === 0) return;
+          const incoming: ThreadRunFrame[] = res.frames.map((f) => ({
+            frameSeq: f.frame_seq,
+            rawJson: f.raw_json,
+            ...(f.created_at ? { createdAt: f.created_at } : {}),
+          }));
+          setThreads((prev) =>
+            prev.map((t) => {
+              if (t.id !== threadId) return t;
+              return {
+                ...t,
+                items: t.items.map((item) => {
+                  if (item.type !== 'run' || item.runId !== runId) return item;
+                  const resetExisting = Boolean(
+                    res.attempt_id && item.attemptId && res.attempt_id !== item.attemptId,
+                  );
+                  const merged = mergeRunFrames(item.rawFrames, incoming, resetExisting);
+                  const promotedStage =
+                    item.status === 'running' &&
+                    (item.deliveryStage === 'queued' ||
+                      item.deliveryStage === 'claimed' ||
+                      !item.deliveryStage)
+                      ? ('running' as const)
+                      : item.deliveryStage;
+                  return {
+                    ...item,
+                    attemptId: res.attempt_id ?? item.attemptId,
+                    deliveryStage: promotedStage,
+                    lastFrameSeq: Math.max(merged.lastFrameSeq, res.last_frame_seq ?? 0),
+                    rawFrames: merged.rawFrames,
+                  };
+                }),
+              };
+            }),
+          );
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlightFrameFetchesRef.current.delete(fetchKey);
+        });
+    },
+    [threads],
   );
 
   const toggleConversationGroupCollapsed = useCallback(
@@ -4109,6 +4732,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const canDecideMailHold = useCallback(
     (hold: MailGateHold, viewerAddr = viewer): boolean => {
       if (hold.status !== 'pending') return false;
+      if (isSiteAdmin) return true;
       if (hold.approvers && hold.approvers.length > 0) {
         return hold.approvers.some((approver) => sameIdentity(approver, viewerAddr));
       }
@@ -4116,15 +4740,60 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       if (!thread) return false;
       return getThreadAccess(thread, viewerAddr).canTalk;
     },
-    [getThreadAccess, threads, viewer],
+    [getThreadAccess, isSiteAdmin, threads, viewer],
   );
 
   const decideMailGateHold = useCallback(
-    (holdId: string, action: 'release' | 'reject', grantPolicy?: ResourceSharePolicy) => {
+    async (
+      holdId: string,
+      action: 'release' | 'reject',
+      grantPolicy?: ResourceSharePolicy,
+      options?: MailGateDecisionOptions,
+    ): Promise<MailGateDecisionResult> => {
       const hold = mailHolds.find((h) => h.id === holdId);
-      if (!hold || !canDecideMailHold(hold, viewer)) return;
+      if (!hold || !canDecideMailHold(hold, viewer)) {
+        return { ok: false, error: 'Unauthorized or hold not found' };
+      }
       const thread = threads.find((t) => t.id === hold.threadId);
-      if (!thread) return;
+      if (!thread) {
+        return { ok: false, error: 'Thread not found' };
+      }
+
+      if (backendConnectedRef.current) {
+        try {
+          const res = await apiDecideStudioHold(holdId, {
+            action,
+            revision: hold.revision,
+            content_hash: hold.contentHash,
+            recipients_hash: hold.recipientsHash,
+            attachments_hash: hold.attachmentsHash,
+            grant_policy: grantPolicy ?? null,
+            confirm_ancestor_approval: options?.confirmAncestorApproval ?? false,
+            confirmed_ancestor_holds: options?.confirmedAncestorHolds ?? [],
+            confirm_rejected_ancestors: options?.confirmRejectedAncestors ?? false,
+          });
+          if (res?.hold?.id) {
+            setMailHolds((prev) => prev.map((h) => (h.id === holdId ? res.hold! : h)));
+          }
+          if (res?.thread?.id) {
+            setThreads((prev) =>
+              prev.map((t) => (t.id === res.thread!.id ? res.thread! : t)),
+            );
+          }
+          void refreshBootstrapFromBackend();
+          return { ok: true };
+        } catch (err) {
+          if (
+            err instanceof ApiError &&
+            err.status === 409 &&
+            isAncestorHoldWarningDetails(err.details)
+          ) {
+            return { ok: false, conflict: err.details };
+          }
+          const message = err instanceof Error ? err.message : 'Hold decision failed';
+          return { ok: false, error: message };
+        }
+      }
 
       const decidedAt = nowTime();
       const nextStatus = action === 'release' ? ('released' as const) : ('rejected' as const);
@@ -4163,83 +4832,68 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }),
       );
 
-      if (backendConnectedRef.current) {
-        void apiDecideStudioHold(holdId, action, grantPolicy)
-          .then((res) => {
-            if (res?.hold?.id) {
-              setMailHolds((prev) => prev.map((h) => (h.id === holdId ? res.hold! : h)));
-            }
-            if (res?.thread?.id) {
-              setThreads((prev) =>
-                prev.map((t) => (t.id === res.thread!.id ? res.thread! : t)),
-              );
-            }
-            void refreshBootstrapFromBackend();
-          })
-          .catch(() => {});
-      } else {
-        const appliedPolicy =
-          action === 'release' ? (grantPolicy ?? 'always_ask') : undefined;
-        const newRecord: ApprovalHistoryItem = {
-          id: `apr-${shortHex(6)}`,
-          holdId: hold.id,
-          threadId: hold.threadId,
-          threadIid: thread.iid,
-          threadTitle: thread.title,
-          resourceAddress: hold.recipient,
-          requesterAddress: hold.sender,
-          approverAddress: viewer,
-          decision: action === 'release' ? 'approved' : 'rejected',
-          policyApplied: appliedPolicy,
-          reason: hold.reason,
-          createdAt: decidedAt,
-        };
-        setApprovalHistory((prev) => [newRecord, ...prev]);
+      const appliedPolicy =
+        action === 'release' ? (grantPolicy ?? 'always_ask') : undefined;
+      const newRecord: ApprovalHistoryItem = {
+        id: `apr-${shortHex(6)}`,
+        holdId: hold.id,
+        threadId: hold.threadId,
+        threadIid: thread.iid,
+        threadTitle: thread.title,
+        resourceAddress: hold.recipient,
+        requesterAddress: hold.sender,
+        approverAddress: viewer,
+        decision: action === 'release' ? 'approved' : 'rejected',
+        policyApplied: appliedPolicy,
+        reason: hold.reason,
+        createdAt: decidedAt,
+      };
+      setApprovalHistory((prev) => [newRecord, ...prev]);
 
-        const effectivePolicy = appliedPolicy ?? 'always_ask';
-        setResourceShares((prev) => {
-          const idx = prev.findIndex(
-            (s) =>
-              sameIdentity(s.resourceAddress, hold.recipient) &&
-              sameIdentity(s.granteeAddress, hold.sender),
-          );
-          if (idx === -1) {
-            return [
-              ...prev,
-              {
-                id: `share-${shortHex(6)}`,
-                resourceAddress: hold.recipient,
-                grantorAddress: viewer,
-                granteeAddress: hold.sender,
+      const effectivePolicy = appliedPolicy ?? 'always_ask';
+      setResourceShares((prev) => {
+        const idx = prev.findIndex(
+          (s) =>
+            sameIdentity(s.resourceAddress, hold.recipient) &&
+            sameIdentity(s.granteeAddress, hold.sender),
+        );
+        if (idx === -1) {
+          return [
+            ...prev,
+            {
+              id: `share-${shortHex(6)}`,
+              resourceAddress: hold.recipient,
+              grantorAddress: viewer,
+              granteeAddress: hold.sender,
+              policy: effectivePolicy,
+              expiresAt: computeExpiryIso(effectivePolicy),
+              lastRequestedAt: hold.createdAt,
+              requestCount: 1,
+              active: effectivePolicy !== 'always_ask',
+              createdAt: decidedAt,
+              updatedAt: decidedAt,
+            },
+          ];
+        }
+        return prev.map((s, i) =>
+          i === idx
+            ? {
+                ...s,
                 policy: effectivePolicy,
                 expiresAt: computeExpiryIso(effectivePolicy),
-                lastRequestedAt: hold.createdAt,
-                requestCount: 1,
                 active: effectivePolicy !== 'always_ask',
-                createdAt: decidedAt,
+                requestCount: (s.requestCount ?? 0) + 1,
+                lastRequestedAt: hold.createdAt,
                 updatedAt: decidedAt,
-              },
-            ];
-          }
-          return prev.map((s, i) =>
-            i === idx
-              ? {
-                  ...s,
-                  policy: effectivePolicy,
-                  expiresAt: computeExpiryIso(effectivePolicy),
-                  active: effectivePolicy !== 'always_ask',
-                  requestCount: (s.requestCount ?? 0) + 1,
-                  lastRequestedAt: hold.createdAt,
-                  updatedAt: decidedAt,
-                }
-              : s,
-          );
-        });
+              }
+            : s,
+        );
+      });
 
-        if (action === 'release') {
-          scheduleSimulatedRun(hold.threadId, hold.recipient, hold.triggeredBySeq);
-        }
+      if (action === 'release') {
+        scheduleSimulatedRun(hold.threadId, hold.recipient, hold.triggeredBySeq);
       }
+      return { ok: true };
     },
     [
       canDecideMailHold,
@@ -5126,7 +5780,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       submitPost,
       steerAgentRun,
       cancelAgentRun,
-      compactAgentContext,
+      reconcileAgentRun,
+      hydrateRunFrames,
       toggleConversationGroupCollapsed,
       setAllPreviousGroupsCollapsed,
       toggleRedditCommentCollapsed,
@@ -5324,7 +5979,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       submitPost,
       steerAgentRun,
       cancelAgentRun,
-      compactAgentContext,
+      reconcileAgentRun,
+      hydrateRunFrames,
       toggleConversationGroupCollapsed,
       setAllPreviousGroupsCollapsed,
       toggleRedditCommentCollapsed,

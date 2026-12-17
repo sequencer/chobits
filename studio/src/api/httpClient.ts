@@ -35,11 +35,13 @@ import {
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly details?: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, details?: unknown) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -138,17 +140,23 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let details: unknown;
     try {
       const text = await res.text();
       if (text) {
-        const parsed = JSON.parse(text) as { error?: string; message?: string };
+        const parsed = JSON.parse(text) as {
+          error?: string;
+          message?: string;
+          details?: unknown;
+        };
         msg = parsed.error ?? parsed.message ?? text;
+        details = parsed.details;
       }
     } catch {
       // Keep status message
     }
     recordHttpFailure(captureId, res.status, msg);
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, details);
   }
 
   if (res.status === 204) {
@@ -203,20 +211,33 @@ export function openStudioEventStream(
   };
 
   const namedEvents = [
-    'bootstrap',
-    'refresh',
-    'project',
-    'wiki',
-    'thread',
-    'post',
-    'run',
-    'hold',
-    'gate',
-    'directory',
-    'share',
-    'peer',
-    'preferences',
-    'workspace',
+    'hello',
+    'run_updated',
+    'run_frames',
+    'post_created',
+    'hold_created',
+    'hold_decided',
+    'gate_policy_updated',
+    'thread_created',
+    'thread_updated',
+    'thread_pinned',
+    'thread_summary_updated',
+    'thread_read',
+    'participant_updated',
+    'project_created',
+    'project_updated',
+    'project_deleted',
+    'project_member_updated',
+    'wiki_updated',
+    'wiki_deleted',
+    'agent_spawned',
+    'agent_updated',
+    'agent_archived',
+    'agent_unarchived',
+    'agent_deleted',
+    'account_archived',
+    'account_unarchived',
+    'account_deleted',
   ];
   for (const eventName of namedEvents) {
     es.addEventListener(eventName, (e: Event) => {
@@ -469,9 +490,12 @@ export function apiSpawnStudioAgent(input: SpawnAgentInput): Promise<Identity> {
 }
 
 export function apiUpdateStudioAgent(addr: string, input: UpdateAgentInput): Promise<Identity> {
+  const { workerAddress: _workerAddress, ...rest } = input as UpdateAgentInput & {
+    workerAddress?: string;
+  };
   return requestJson<Identity>(`/fed/v1/studio/agents/${enc(addr)}`, {
     method: 'PATCH',
-    body: JSON.stringify(input),
+    body: JSON.stringify(rest),
   });
 }
 
@@ -489,30 +513,77 @@ export function apiListApprovalHistory(): Promise<ApprovalHistoryItem[]> {
 // Runs
 // ---------------------------------------------------------------------------
 
-export function apiSteerTurn(turnId: string, instruction: string): Promise<unknown> {
-  return requestJson<unknown>(`/fed/v1/turns/${enc(turnId)}/steer`, {
-    method: 'POST',
-    body: JSON.stringify({ instruction }),
-  });
+export interface TurnFrameEntry {
+  frame_seq: number;
+  raw_json: string;
+  created_at?: string;
 }
 
-export function apiCancelTurn(turnId: string, reason?: string): Promise<unknown> {
-  return requestJson<unknown>(`/fed/v1/turns/${enc(turnId)}/cancel`, {
-    method: 'POST',
-    body: JSON.stringify({ reason }),
-  });
+export interface TurnFramesResponse {
+  turn_id: string;
+  attempt_id: string | null;
+  last_frame_seq: number;
+  frames: TurnFrameEntry[];
 }
 
-export function apiCompactThreadAgent(
+export function apiGetTurnFrames(
+  turnId: string,
+  options?: { attemptId?: string; afterSeq?: number },
+): Promise<TurnFramesResponse> {
+  const params = new URLSearchParams();
+  if (options?.attemptId) {
+    params.set('attempt_id', options.attemptId);
+  }
+  if (typeof options?.afterSeq === 'number' && options.afterSeq > 0) {
+    params.set('after_seq', String(options.afterSeq));
+  }
+  const qs = params.toString();
+  return requestJson<TurnFramesResponse>(
+    `/fed/v1/turns/${enc(turnId)}/frames${qs ? `?${qs}` : ''}`,
+  );
+}
+
+export function apiSteerStudioRun(
   threadId: string,
-  addr: string,
-  currentUsedTokens?: number,
-): Promise<{ compactedTokens?: number }> {
-  return requestJson<{ compactedTokens?: number }>(
-    `/fed/v1/threads/${enc(threadId)}/agents/${enc(addr)}/compact`,
+  runId: string,
+  instruction: string,
+): Promise<unknown> {
+  return requestJson<unknown>(
+    `/fed/v1/threads/${enc(threadId)}/runs/${enc(runId)}/steer`,
     {
       method: 'POST',
-      body: JSON.stringify({ currentUsedTokens }),
+      body: JSON.stringify({ instruction }),
+    },
+  );
+}
+
+export function apiCancelStudioRun(
+  threadId: string,
+  runId: string,
+  reason?: string,
+): Promise<unknown> {
+  return requestJson<unknown>(
+    `/fed/v1/threads/${enc(threadId)}/runs/${enc(runId)}/cancel`,
+    {
+      method: 'POST',
+      body: JSON.stringify(reason !== undefined ? { reason } : {}),
+    },
+  );
+}
+
+export function apiReconcileStudioRun(
+  threadId: string,
+  runId: string,
+  outcome: 'completed' | 'failed' | 'cancelled' | 'uncertain',
+  summary?: string,
+): Promise<unknown> {
+  return requestJson<unknown>(
+    `/fed/v1/threads/${enc(threadId)}/runs/${enc(runId)}/reconcile`,
+    {
+      method: 'POST',
+      body: JSON.stringify(
+        summary !== undefined ? { outcome, summary } : { outcome },
+      ),
     },
   );
 }
@@ -521,15 +592,19 @@ export function apiCompactThreadAgent(
 // Inbox & Mentions
 // ---------------------------------------------------------------------------
 
-export function apiMarkThreadRead(threadId: string): Promise<void> {
+export function apiMarkThreadRead(threadId: string, upToSeq?: number): Promise<void> {
   return requestJson<void>(`/fed/v1/threads/${enc(threadId)}/read`, {
     method: 'POST',
+    body: JSON.stringify(
+      typeof upToSeq === 'number' ? { up_to_seq: upToSeq } : {},
+    ),
   });
 }
 
-export function apiMarkAllRead(): Promise<void> {
+export function apiMarkAllRead(watermarks?: Record<string, number>): Promise<void> {
   return requestJson<void>('/fed/v1/inbox/read-all', {
     method: 'POST',
+    body: JSON.stringify(watermarks ? { watermarks } : {}),
   });
 }
 
@@ -543,9 +618,10 @@ export function apiMarkMentionHandled(
   );
 }
 
-export function apiHandleAllMentions(): Promise<void> {
+export function apiHandleAllMentions(watermarks?: Record<string, number>): Promise<void> {
   return requestJson<void>('/fed/v1/inbox/mentions/handle-all', {
     method: 'POST',
+    body: JSON.stringify(watermarks ? { watermarks } : {}),
   });
 }
 
@@ -682,18 +758,75 @@ export function apiSetInboundGatePolicy(
   });
 }
 
+export interface HoldHashBinding {
+  hold_id: string;
+  revision: number;
+  content_hash: string;
+  recipients_hash: string;
+  attachments_hash: string;
+}
+
+export interface AncestorHoldSummary {
+  hold_id: string;
+  direction: string;
+  origin_site: string;
+  message_id: string;
+  thread_id?: string | null;
+  triggered_by_seq?: number | null;
+  sender: string;
+  revision: number;
+  content_hash: string;
+  recipients_hash: string;
+  attachments_hash: string;
+  reason: string;
+  payload_preview: string;
+}
+
+export interface AncestorHoldWarningDetails {
+  code: 'unapproved_ancestor_holds' | 'rejected_ancestor_holds';
+  requires_confirmation: boolean;
+  target_hold_id: string;
+  conversation_address: string;
+  ancestor_holds: AncestorHoldSummary[];
+}
+
+export interface HoldDecisionRequest {
+  action: 'release' | 'reject';
+  revision: number;
+  content_hash: string;
+  recipients_hash: string;
+  attachments_hash: string;
+  grant_policy?: ResourceSharePolicy | null;
+  confirm_ancestor_approval?: boolean;
+  confirmed_ancestor_holds?: HoldHashBinding[];
+  confirm_rejected_ancestors?: boolean;
+}
+
 export function apiDecideStudioHold(
   holdId: string,
-  action: 'release' | 'reject',
-  grantPolicy?: ResourceSharePolicy,
+  req: HoldDecisionRequest,
 ): Promise<{ hold?: MailGateHold; thread?: Thread }> {
   return requestJson<{ hold?: MailGateHold; thread?: Thread }>(
     `/fed/v1/studio/holds/${enc(holdId)}/decision`,
     {
       method: 'POST',
-      body: JSON.stringify(
-        grantPolicy ? { action, grantPolicy } : { action },
-      ),
+      body: JSON.stringify({
+        action: req.action,
+        revision: req.revision,
+        content_hash: req.content_hash,
+        recipients_hash: req.recipients_hash,
+        attachments_hash: req.attachments_hash,
+        ...(req.grant_policy !== undefined ? { grant_policy: req.grant_policy } : {}),
+        ...(req.confirm_ancestor_approval !== undefined
+          ? { confirm_ancestor_approval: req.confirm_ancestor_approval }
+          : {}),
+        ...(req.confirmed_ancestor_holds !== undefined
+          ? { confirmed_ancestor_holds: req.confirmed_ancestor_holds }
+          : {}),
+        ...(req.confirm_rejected_ancestors !== undefined
+          ? { confirm_rejected_ancestors: req.confirm_rejected_ancestors }
+          : {}),
+      }),
     },
   );
 }
@@ -795,7 +928,7 @@ export function apiRenameWorkspaceEntry(
   toPath: string,
 ): Promise<{ fromPath: string; toPath: string }> {
   return requestJson<{ fromPath: string; toPath: string }>(
-    `/fed/v1/threads/${enc(threadId)}/files/rename`,
+    `/fed/v1/threads/${enc(threadId)}/files-rename`,
     {
       method: 'POST',
       body: JSON.stringify({ fromPath, toPath }),

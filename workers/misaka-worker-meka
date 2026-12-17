@@ -51,6 +51,7 @@ class MekaWorkerAdapter:
         self.bearer_token = bearer_token
         self.profile = profile
         self.supports_steer = False
+        self.supports_per_attempt_abort = True
 
         self._active_mu = threading.Lock()
         self._active_aborts: dict[str, Callable[[], None]] = {}

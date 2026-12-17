@@ -2,7 +2,9 @@ import { Children, isValidElement, useContext, useMemo, type ReactNode } from 'r
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { StudioContext } from '../api/studioContext';
+import { isDeletedSentinelAddress } from '../api/wakePlan';
 import {
+  DELETED_ACCOUNT_LABEL,
   formatVisibleName,
   resolveUniqueBareMention,
   stripAddressUuids,
@@ -41,7 +43,7 @@ function prettifyStringSegment(
 ): ReactNode[] {
   const pattern = new RegExp(
     [
-      `(?<![A-Za-z0-9._~@-])@(?<mention>${GFM_MENTION_LOCAL}(?:~[A-Za-z0-9._-]+)?@${GFM_MENTION_SITE})`,
+      `(?<![A-Za-z0-9._~@-])@(?<mention>${GFM_MENTION_LOCAL}(?:~[A-Za-z0-9._-]+)?@${GFM_MENTION_SITE}(?:~[A-Za-z0-9._-]+)?)`,
       `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${GFM_MENTION_LOCAL}~${GFM_HEX_UUID})(?![A-Za-z0-9_~@-])`,
       `(?<![A-Za-z0-9._~@-])@(?<bareMention>${GFM_MENTION_LOCAL})(?![A-Za-z0-9_~@-])`,
     ].join('|'),
@@ -55,6 +57,12 @@ function prettifyStringSegment(
   const pushChip = (rawAddress: string, key: string) => {
     if (hasStudio) {
       nodes.push(<IdentityBadge key={key} asMentionChip address={rawAddress} />);
+    } else if (isDeletedSentinelAddress(rawAddress)) {
+      nodes.push(
+        <span key={key} className="gl-id gl-mention-chip is-deleted">
+          <span className="id-name">{DELETED_ACCOUNT_LABEL}</span>
+        </span>,
+      );
     } else {
       nodes.push(
         <span key={key} className="gl-id gl-mention-chip">

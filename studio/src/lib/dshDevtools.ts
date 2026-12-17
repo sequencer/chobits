@@ -5,6 +5,7 @@ import type {
   Thread,
   ThreadEventItem,
   ThreadPostItem,
+  ThreadRunFrame,
   ThreadRunItem,
 } from '../types/models';
 import { computeDshContextSnapshot } from './dshContextTelemetry';
@@ -105,6 +106,269 @@ function statusToken(status: string): string {
   }
 }
 
+export interface ParsedHarnessFrame {
+  type: string;
+  summary: string;
+  parsed: unknown;
+}
+
+function safeTimestampDeltaMs(
+  laterIso?: string,
+  earlierIso?: string,
+): number | null {
+  if (!laterIso || !earlierIso) return null;
+  const later = Date.parse(laterIso);
+  const earlier = Date.parse(earlierIso);
+  if (!Number.isFinite(later) || !Number.isFinite(earlier)) return null;
+  return Math.max(0, Math.round(later - earlier));
+}
+
+export function parseHarnessFrame(frame: ThreadRunFrame): ParsedHarnessFrame {
+  const trimmed = frame.rawJson.trim();
+  if (!trimmed) {
+    return { type: 'harness/frame', summary: '(empty frame)', parsed: null };
+  }
+  let obj: Record<string, unknown> | null = null;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      obj = null;
+    }
+  }
+  if (!obj) {
+    return {
+      type: 'harness/text',
+      summary: compactPreview(trimmed),
+      parsed: frame.rawJson,
+    };
+  }
+
+  const evName =
+    typeof obj.event === 'string' ? obj.event.trim().toLowerCase() : '';
+  if (evName === 'init') {
+    const initObj =
+      obj.init && typeof obj.init === 'object'
+        ? (obj.init as Record<string, unknown>)
+        : null;
+    const convId =
+      (typeof obj.conversation_id === 'string' && obj.conversation_id) ||
+      (initObj && typeof initObj.conversation_id === 'string'
+        ? initObj.conversation_id
+        : '');
+    const cwd =
+      initObj && typeof initObj.cwd === 'string' ? initObj.cwd : '';
+    return {
+      type: 'harness/init',
+      summary: compactPreview(
+        `session ${convId ? convId.slice(0, 8) : 'started'}${cwd ? ` · cwd ${cwd}` : ''}`,
+      ),
+      parsed: obj,
+    };
+  }
+
+  if (evName === 'step_update') {
+    const su =
+      obj.step_update && typeof obj.step_update === 'object'
+        ? (obj.step_update as Record<string, unknown>)
+        : {};
+    const stepType =
+      typeof su.step_type === 'string' ? su.step_type : 'step';
+    const state = typeof su.state === 'string' ? su.state : '';
+    const stepIndex =
+      typeof su.step_index === 'number' ? `#${su.step_index}` : '';
+    const durSec =
+      typeof su.duration_seconds === 'number'
+        ? ` · ${su.duration_seconds.toFixed(2)}s`
+        : '';
+
+    if (stepType === 'tool') {
+      const toolName =
+        (typeof su.tool_name === 'string' && su.tool_name) ||
+        (su.tool_info &&
+        typeof su.tool_info === 'object' &&
+        typeof (su.tool_info as Record<string, unknown>).name === 'string'
+          ? String((su.tool_info as Record<string, unknown>).name)
+          : 'tool');
+      return {
+        type: 'harness/tool',
+        summary: compactPreview(
+          `${toolName} [${state || 'active'}] ${stepIndex}${durSec}`,
+        ),
+        parsed: obj,
+      };
+    }
+
+    if (
+      stepType === 'thought' ||
+      stepType === 'thinking' ||
+      stepType === 'reasoning'
+    ) {
+      const text =
+        (typeof su.thought === 'string' && su.thought) ||
+        (typeof su.response === 'string' && su.response) ||
+        (typeof su.text === 'string' && su.text) ||
+        '';
+      return {
+        type: 'harness/thought',
+        summary: compactPreview(
+          `[${state || 'step'}] ${stepIndex}${durSec}${text ? ` · ${text}` : ''}`,
+        ),
+        parsed: obj,
+      };
+    }
+
+    if (stepType === 'agent_response' || stepType === 'assistant_message') {
+      const resp =
+        (typeof su.response === 'string' && su.response) ||
+        (typeof su.text === 'string' && su.text) ||
+        '';
+      const usageObj =
+        su.usage && typeof su.usage === 'object'
+          ? (su.usage as Record<string, unknown>)
+          : null;
+      const outTok =
+        usageObj && typeof usageObj.output_tokens === 'number'
+          ? ` (${usageObj.output_tokens} out)`
+          : '';
+      return {
+        type: 'harness/response',
+        summary: compactPreview(
+          `[${state || 'step'}] ${stepIndex}${outTok}${durSec}${resp ? ` · ${resp}` : ''}`,
+        ),
+        parsed: obj,
+      };
+    }
+
+    if (stepType === 'user_input') {
+      return {
+        type: 'harness/input',
+        summary: compactPreview(
+          `user_input [${state || 'done'}] ${stepIndex}${durSec}`,
+        ),
+        parsed: obj,
+      };
+    }
+
+    if (stepType === 'system_message') {
+      return {
+        type: 'harness/system',
+        summary: compactPreview(
+          `system_message [${state || 'done'}] ${stepIndex}${durSec}`,
+        ),
+        parsed: obj,
+      };
+    }
+
+    return {
+      type: `harness/${stepType}`,
+      summary: compactPreview(
+        `${stepType} [${state || 'step'}] ${stepIndex}${durSec}`,
+      ),
+      parsed: obj,
+    };
+  }
+
+  if (evName === 'result') {
+    const resObj =
+      obj.result && typeof obj.result === 'object'
+        ? (obj.result as Record<string, unknown>)
+        : {};
+    const status = typeof resObj.status === 'string' ? resObj.status : 'done';
+    const preview =
+      typeof resObj.response === 'string'
+        ? resObj.response
+        : typeof resObj.error === 'string'
+          ? resObj.error
+          : '';
+    return {
+      type: 'harness/result',
+      summary: compactPreview(`[${status}]${preview ? ` · ${preview}` : ''}`),
+      parsed: obj,
+    };
+  }
+
+  const methodOrType =
+    (typeof obj.method === 'string' && obj.method) ||
+    (typeof obj.type === 'string' && obj.type) ||
+    evName;
+  if (methodOrType) {
+    const lower = methodOrType.toLowerCase();
+    const params =
+      obj.params && typeof obj.params === 'object'
+        ? (obj.params as Record<string, unknown>)
+        : obj;
+    if (lower === 'turn/started' || lower === 'thread/started') {
+      return {
+        type: 'harness/init',
+        summary: compactPreview(`${methodOrType}`),
+        parsed: obj,
+      };
+    }
+    if (lower === 'turn/completed') {
+      return {
+        type: 'harness/result',
+        summary: compactPreview(`${methodOrType}`),
+        parsed: obj,
+      };
+    }
+    if (lower.endsWith('/delta') || lower.includes('delta')) {
+      const deltaText =
+        typeof params.delta === 'string'
+          ? params.delta
+          : typeof obj.delta === 'string'
+            ? obj.delta
+            : '';
+      return {
+        type: 'harness/delta',
+        summary: compactPreview(
+          `${methodOrType}${deltaText ? ` · ${deltaText}` : ''}`,
+        ),
+        parsed: obj,
+      };
+    }
+    if (lower.startsWith('item/')) {
+      const item =
+        params.item && typeof params.item === 'object'
+          ? (params.item as Record<string, unknown>)
+          : null;
+      const itemType =
+        item && typeof item.type === 'string' ? item.type : '';
+      const mapped =
+        itemType.includes('command') ||
+        itemType.includes('tool') ||
+        itemType.includes('mcp')
+          ? 'harness/tool'
+          : itemType.includes('reason')
+            ? 'harness/thought'
+            : itemType.includes('agent') || itemType.includes('message')
+              ? 'harness/response'
+              : `harness/${itemType || 'item'}`;
+      return {
+        type: mapped,
+        summary: compactPreview(
+          `${methodOrType}${itemType ? ` (${itemType})` : ''}`,
+        ),
+        parsed: obj,
+      };
+    }
+    return {
+      type: `harness/${methodOrType}`,
+      summary: compactPreview(`${methodOrType}`),
+      parsed: obj,
+    };
+  }
+
+  return {
+    type: 'harness/frame',
+    summary: compactPreview(trimmed),
+    parsed: obj,
+  };
+}
+
 /**
  * Builds the virtualized Raw Session Log row hierarchy modeled after
  * `@deepseek-ai/dsh-experimental-session-inspector`, omitting `id`, `type`,
@@ -198,7 +462,9 @@ export function buildSessionLogRows(
           type: 'step/orphan',
           location: `${turnLoc}/S1`,
           time: formatRowTime(item.startedAt),
-          summary: compactPreview(`${formatVisibleAddress(item.agent)} · ${statusToken(item.status)} · ${item.duration} · ${item.summary}`),
+          summary: compactPreview(
+            `${formatVisibleAddress(item.agent)} · ${statusToken(item.status)}${item.deliveryStage ? ` · stage:${item.deliveryStage}` : ''} · ${item.duration}${(item.lastFrameSeq ?? item.rawFrames?.length) ? ` · ${item.lastFrameSeq ?? item.rawFrames?.length} frames` : ''}`,
+          ),
           depth: 0,
           parentKey: null,
           defaultCollapsed: item.status !== 'running',
@@ -321,14 +587,26 @@ export function buildSessionLogRows(
       const stepKey = `log:step:${run.runId}`;
       const runHolds = holdsByRunId.get(run.runId) ?? [];
 
+      const stageBadge = run.deliveryStage ? ` · stage:${run.deliveryStage}` : '';
+      const workerTag =
+        run.workerId || run.harness
+          ? ` · ${[run.harness, run.workerId].filter(Boolean).join('@')}`
+          : '';
+      const framesTotal = run.lastFrameSeq ?? run.rawFrames?.length ?? 0;
+      const framesTag = framesTotal > 0 ? ` · ${framesTotal} frames` : '';
+
       pushRow({
         key: stepKey,
         indexLabel: nextIndex(),
         type: 'step/start',
         location: stepLoc,
         time: formatRowTime(run.startedAt),
-        summary: compactPreview(`${formatVisibleAddress(run.agent)} · ${statusToken(run.status)} · ${run.duration}`),
-        collapsedSummary: compactPreview(`${formatVisibleAddress(run.agent)} · ${run.duration} (${run.events.length} events)`),
+        summary: compactPreview(
+          `${formatVisibleAddress(run.agent)} · ${statusToken(run.status)}${stageBadge}${workerTag} · ${run.duration}${framesTag}`,
+        ),
+        collapsedSummary: compactPreview(
+          `${formatVisibleAddress(run.agent)} · ${run.duration} (${framesTotal || run.events.length} events)`,
+        ),
         depth: 1,
         parentKey: turnKey,
         defaultCollapsed: run.status !== 'running' && !isLatestTurn,
@@ -336,12 +614,106 @@ export function buildSessionLogRows(
         references: [],
         value: {
           runId: run.runId,
+          turnId: run.turnId ?? null,
+          attemptId: run.attemptId ?? null,
           agent: run.agent,
           status: run.status,
+          deliveryStage: run.deliveryStage ?? null,
+          turnStatus: run.turnStatus ?? null,
+          attemptStatus: run.attemptStatus ?? null,
+          workerId: run.workerId ?? null,
+          harness: run.harness ?? null,
+          sessionId: run.sessionId ?? null,
+          lastCheckpointSeq: run.lastCheckpointSeq ?? null,
+          lastFrameSeq: run.lastFrameSeq ?? null,
           triggeredBySeq: run.triggeredBySeq,
           startedAt: run.startedAt,
+          claimedAt: run.claimedAt ?? null,
+          finishedAt: run.finishedAt ?? null,
+          leaseExpiresAt: run.leaseExpiresAt ?? null,
+          cancelRequestedAt: run.cancelRequestedAt ?? null,
         },
       });
+
+      const claimLatencyMs = safeTimestampDeltaMs(run.claimedAt, run.startedAt);
+      const firstFrameLatencyMs = safeTimestampDeltaMs(
+        run.rawFrames?.[0]?.createdAt,
+        run.startedAt,
+      );
+      const totalDurationMs = safeTimestampDeltaMs(run.finishedAt, run.startedAt);
+      const traceParts = [
+        `[${run.deliveryStage ?? run.turnStatus ?? run.status}]`,
+        `worker=${run.workerId ?? 'unclaimed'}`,
+        claimLatencyMs !== null ? `claim=+${claimLatencyMs}ms` : null,
+        firstFrameLatencyMs !== null ? `firstFrame=+${firstFrameLatencyMs}ms` : null,
+        typeof run.lastCheckpointSeq === 'number' ? `chk=${run.lastCheckpointSeq}` : null,
+        `frames=${run.rawFrames?.length ?? 0}/${framesTotal}`,
+      ].filter(Boolean);
+
+      pushRow({
+        key: `log:trace:${run.runId}`,
+        indexLabel: nextIndex(),
+        type: 'trace/lifecycle',
+        location: stepLoc,
+        time: formatRowTime(run.claimedAt ?? run.startedAt),
+        summary: compactPreview(traceParts.join(' · ')),
+        depth: 2,
+        parentKey: stepKey,
+        defaultCollapsed: false,
+        chatTarget: { runId: run.runId, postSeq: run.triggeredBySeq },
+        references: [],
+        value: {
+          runId: run.runId,
+          turnId: run.turnId ?? null,
+          attemptId: run.attemptId ?? null,
+          status: run.status,
+          deliveryStage: run.deliveryStage ?? null,
+          turnStatus: run.turnStatus ?? null,
+          attemptStatus: run.attemptStatus ?? null,
+          workerId: run.workerId ?? null,
+          harness: run.harness ?? null,
+          sessionId: run.sessionId ?? null,
+          lastCheckpointSeq: run.lastCheckpointSeq ?? null,
+          lastFrameSeq: run.lastFrameSeq ?? null,
+          loadedFramesCount: run.rawFrames?.length ?? 0,
+          startedAt: run.startedAt,
+          claimedAt: run.claimedAt ?? null,
+          finishedAt: run.finishedAt ?? null,
+          leaseExpiresAt: run.leaseExpiresAt ?? null,
+          cancelRequestedAt: run.cancelRequestedAt ?? null,
+          claimLatencyMs,
+          firstFrameLatencyMs,
+          totalDurationMs,
+        },
+      });
+
+      if (run.rawFrames && run.rawFrames.length > 0) {
+        for (const frame of run.rawFrames) {
+          const parsedFrame = parseHarnessFrame(frame);
+          pushRow({
+            key: `log:frame:${run.runId}:${frame.frameSeq}`,
+            indexLabel: nextIndex(),
+            type: parsedFrame.type,
+            location: `${stepLoc}#F${frame.frameSeq}`,
+            time: formatRowTime(frame.createdAt ?? run.startedAt),
+            summary: compactPreview(`#${frame.frameSeq} ${parsedFrame.summary}`),
+            depth: 2,
+            parentKey: stepKey,
+            defaultCollapsed: true,
+            chatTarget: { runId: run.runId, postSeq: run.triggeredBySeq },
+            references: [],
+            value: {
+              runId: run.runId,
+              turnId: run.turnId ?? null,
+              attemptId: run.attemptId ?? null,
+              frameSeq: frame.frameSeq,
+              createdAt: frame.createdAt ?? null,
+              parsed: parsedFrame.parsed,
+              rawJson: frame.rawJson,
+            },
+          });
+        }
+      }
 
       run.events.forEach((ev, eIdx) => {
         const isThought = ev.kind === 'thought';
@@ -429,8 +801,15 @@ export function buildSessionLogRows(
         references: [],
         value: {
           runId: run.runId,
+          turnId: run.turnId ?? null,
+          attemptId: run.attemptId ?? null,
+          workerId: run.workerId ?? null,
+          harness: run.harness ?? null,
+          lastCheckpointSeq: run.lastCheckpointSeq ?? null,
+          lastFrameSeq: run.lastFrameSeq ?? null,
           status: run.status,
           duration: run.duration,
+          finishedAt: run.finishedAt ?? null,
           summary: run.summary,
           usage: run.usage ?? null,
           producedPostSeq: run.producedPostSeq ?? null,
@@ -596,7 +975,9 @@ export function buildChatNodeRows(
         type: 'chat/run',
         location: `#${post.seq}`,
         time: formatRowTime(run.startedAt),
-        summary: compactPreview(`${formatVisibleAddress(run.agent)} · ${statusToken(run.status)} · ${run.duration}`),
+        summary: compactPreview(
+          `${formatVisibleAddress(run.agent)} · ${statusToken(run.status)}${run.deliveryStage ? ` · stage:${run.deliveryStage}` : ''} · ${run.duration}${(run.lastFrameSeq ?? run.rawFrames?.length) ? ` · ${run.lastFrameSeq ?? run.rawFrames?.length} frames` : ''}`,
+        ),
         depth: depth + 1,
         parentKey: key,
         defaultCollapsed: false,

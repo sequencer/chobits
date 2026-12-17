@@ -62,12 +62,13 @@ describe('MarkdownBody GFM rendering', () => {
     expect(html).toContain('data-lang="systemverilog"');
   });
 
-  it('prettifies @name~uuid@site, @name@site, and unique bare @name mentions without exposing UUIDs', () => {
+  it('prettifies v2 @name@site~uuid, deleted sentinels, @name@site, and unique bare @name mentions without exposing UUIDs', () => {
     const uuid = 'af17423b-5499-86f2-b35c-80ee61dd2617';
     const md = [
-      `Hi @alice~${uuid}@laptop, check @codex-5.3@laptop and unique @bob.`,
-      `Keep email test@example.com plain, keep ~~@alice~${uuid}@laptop~~ strikethrough handled,`,
-      `and strip UUID in \`alice~${uuid}@laptop\`.`,
+      `Hi @alice@laptop~${uuid}, check @codex-5.3@laptop and unique @bob.`,
+      `Keep email test@example.com plain, keep ~~@alice@laptop~${uuid}~~ strikethrough handled,`,
+      `render @deleted@laptop~${uuid} as deleted account,`,
+      `and strip UUID in \`alice@laptop~${uuid}\`.`,
     ].join('\n');
 
     const html = renderBody(md);
@@ -78,6 +79,7 @@ describe('MarkdownBody GFM rendering', () => {
     expect(html).toContain('<span class="id-site">@laptop</span>');
     expect(html).toContain('<span class="id-name">codex-5.3</span>');
     expect(html).toContain('<span class="id-name">bob</span>');
+    expect(html).toContain('Deleted Account');
     expect(html).toContain('<del>');
     expect(html).toContain('test@example.com');
     expect(html).toContain('<code class="md-inline-code">alice@laptop</code>');

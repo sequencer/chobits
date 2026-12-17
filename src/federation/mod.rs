@@ -11,7 +11,6 @@ pub mod directory;
 pub mod gate;
 pub mod http;
 pub mod mail;
-pub mod mcp;
 pub mod outbox;
 pub mod peering;
 pub mod studio_store;
@@ -310,7 +309,7 @@ pub struct FederationEngine {
     pub(crate) directory_sync_state: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
     peer_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     outbox_notify: Arc<Notify>,
-    turn_notify: Arc<Notify>,
+    turn_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     deadline_notify: Arc<Notify>,
     studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
     studio_event_seq: Arc<std::sync::atomic::AtomicI64>,
@@ -402,7 +401,7 @@ impl FederationEngine {
             directory_sync_state: Arc::new(tokio::sync::Mutex::new(None)),
             peer_clients: Arc::new(Mutex::new(HashMap::new())),
             outbox_notify: Arc::new(Notify::new()),
-            turn_notify: Arc::new(Notify::new()),
+            turn_notifiers: Arc::new(Mutex::new(HashMap::new())),
             deadline_notify: Arc::new(Notify::new()),
             studio_events,
             studio_event_seq: Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -429,14 +428,13 @@ impl FederationEngine {
         // Seed our own site entry in local directory cache and register configured worker resources.
         let local_entry = engine.local_site_entry();
         engine.upsert_directory_site(&local_entry).await?;
+        if engine.config.agents.len() > engine.config.auto_publish.len() {
+            tracing::warn!(
+                "Ignoring static [[agents]] / [[site.agents]] entries on startup (§1.5.3: fresh sites initialize with 0 Agent Accounts)"
+            );
+        }
         let mut seen_addrs = std::collections::HashSet::new();
-        for (from_agents, spec) in engine
-            .config
-            .auto_publish
-            .iter()
-            .map(|s| (false, s))
-            .chain(engine.config.agents.iter().map(|s| (true, s)))
-        {
+        for spec in &engine.config.auto_publish {
             let raw_addr = if !spec.address.trim().is_empty() {
                 spec.address.trim().to_owned()
             } else if let Some(name) = spec.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -450,8 +448,7 @@ impl FederationEngine {
                 Address::new(&raw_addr, engine.site_id())?
             };
             let canonical = addr.as_canonical();
-            let has_explicit_policy = from_agents
-                || !spec.allow.is_empty()
+            let has_explicit_policy = !spec.allow.is_empty()
                 || !spec.hold.is_empty()
                 || !spec.approvers.is_empty()
                 || spec.sharable.is_some()
@@ -503,6 +500,9 @@ impl FederationEngine {
                 engine.upsert_agent_policy(&rule).await?;
             }
         }
+        if engine.is_local_mode() {
+            engine.resolve_or_seed_local_owner().await?;
+        }
         if engine.config.shared_directory_url.is_some() {
             let _ = engine.publish_site_profile_to_shared_directory().await;
         }
@@ -533,8 +533,89 @@ impl FederationEngine {
         self.outbox_notify.notify_one();
     }
 
+    pub(crate) fn turn_notify_for_harness(&self, harness: &str) -> Arc<Notify> {
+        let key = harness.trim().to_ascii_lowercase();
+        let mut map = self.turn_notifiers.lock().unwrap();
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    pub fn notify_turn_queued_for_harness(&self, harness: &str) {
+        let key = harness.trim().to_ascii_lowercase();
+        let notifier = {
+            let map = self.turn_notifiers.lock().unwrap();
+            map.get(&key).cloned()
+        };
+        if let Some(n) = notifier {
+            n.notify_waiters();
+        }
+    }
+
     pub fn notify_turn_queued(&self) {
-        self.turn_notify.notify_waiters();
+        let notifiers: Vec<Arc<Notify>> = {
+            let map = self.turn_notifiers.lock().unwrap();
+            map.values().cloned().collect()
+        };
+        for n in notifiers {
+            n.notify_waiters();
+        }
+    }
+
+    pub(crate) async fn notify_turn_queued_for_agent(&self, addr: &Address) {
+        let harness = if let Some(id) = addr.discriminator_id() {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT harness FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+        } else {
+            None
+        };
+        let harness = match harness {
+            Some(h) if !h.trim().is_empty() => Some(h),
+            _ => sqlx::query_scalar::<_, Option<String>>(
+                "SELECT last_harness FROM fed_correspondents WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(addr.as_canonical())
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten()
+            .flatten(),
+        };
+        if let Some(h) = harness.filter(|s| !s.trim().is_empty()) {
+            self.notify_turn_queued_for_harness(&h);
+        } else {
+            self.notify_turn_queued();
+        }
+    }
+
+    pub(crate) async fn notify_turn_queued_for_request(&self, request_id: Uuid) {
+        let conv_raw: Option<String> = sqlx::query_scalar(
+            "SELECT COALESCE(conversation_address, target_address)
+             FROM fed_pending_requests
+             WHERE site_id = $1 AND id = $2",
+        )
+        .bind(self.site_id())
+        .bind(request_id.hyphenated().to_string())
+        .fetch_optional(self.db.pool())
+        .await
+        .ok()
+        .flatten();
+        if let Some(raw) = conv_raw
+            && let Ok(addr) = Address::from_str(&raw)
+        {
+            self.notify_turn_queued_for_agent(&addr).await;
+        } else {
+            self.notify_turn_queued();
+        }
     }
 
     pub fn refresh_deadline_timer(&self) {

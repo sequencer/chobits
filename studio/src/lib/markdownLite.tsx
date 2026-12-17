@@ -1,9 +1,11 @@
 import { Fragment, useContext, type ReactNode } from 'react';
 import { StudioContext } from '../api/studioContext';
+import { isDeletedSentinelAddress } from '../api/wakePlan';
 import { IdentityBadge } from '../components/IdentityBadge';
 import { ShikiCodeBlock } from '../components/ShikiCodeBlock';
 import type { Identity } from '../types/models';
 import {
+  DELETED_ACCOUNT_LABEL,
   formatVisibleName,
   resolveUniqueBareMention,
   stripAddressUuids,
@@ -46,7 +48,7 @@ function buildInlinePattern(flags: InlineFlags): RegExp {
   parts.push(
     '\\[(?<linkText>[^\\]]+)\\]\\((?<linkUrl>(?:https?:\\/\\/|mailto:)[^\\s)]+)\\)',
     'misaka-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
-    `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART})`,
+    `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART}(?:~[A-Za-z0-9._-]+)?)`,
     `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${MENTION_LOCAL_PART}~${HEX_UUID_PART})(?![A-Za-z0-9_~@-])`,
     `(?<![A-Za-z0-9._~@-])@(?<bareMention>${MENTION_LOCAL_PART})(?![A-Za-z0-9_~@-])`,
     '(?<seqPrefix>^|[\\s(])#(?<seqNum>\\d+)\\b',
@@ -61,6 +63,13 @@ function renderMentionNode(
 ): ReactNode {
   if (hasStudio) {
     return <IdentityBadge key={key} asMentionChip address={rawAddress} />;
+  }
+  if (isDeletedSentinelAddress(rawAddress)) {
+    return (
+      <span key={key} className="gl-id gl-mention-chip is-deleted">
+        <span className="id-name">{DELETED_ACCOUNT_LABEL}</span>
+      </span>
+    );
   }
   return (
     <span key={key} className="gl-id gl-mention-chip">
@@ -448,7 +457,7 @@ export function InlineMentionText({ text }: { text: string }) {
   const pattern = new RegExp(
     [
       '`(?<inlineCode>[^`]+)`',
-      `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART})`,
+      `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART}(?:~[A-Za-z0-9._-]+)?)`,
       `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${MENTION_LOCAL_PART}~${HEX_UUID_PART})(?![A-Za-z0-9_~@-])`,
       `(?<![A-Za-z0-9._~@-])@(?<bareMention>${MENTION_LOCAL_PART})(?![A-Za-z0-9_~@-])`,
     ].join('|'),

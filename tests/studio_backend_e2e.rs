@@ -779,6 +779,17 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
         .await
         .unwrap();
     let thread_id = th["thread"]["id"].as_str().unwrap().to_owned();
+    let initial_run = th["thread"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "run")
+        .expect("initial queued run");
+    assert_eq!(initial_run["deliveryStage"], "queued");
+    assert!(
+        initial_run.get("streamPreview").is_none() || initial_run["streamPreview"].is_null(),
+        "non-held queued run must omit stale streamPreview: {initial_run}"
+    );
 
     let worker_client = WorkerClient::new(&url, Some("worker-secret".into())).unwrap();
     let inst = Uuid::new_v4();
@@ -1435,6 +1446,17 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
         .await
         .unwrap();
     let thread_id = th["thread"]["id"].as_str().unwrap().to_owned();
+    let initial_run = th["thread"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "run")
+        .expect("initial queued run");
+    assert_eq!(initial_run["deliveryStage"], "queued");
+    assert!(
+        initial_run.get("streamPreview").is_none() || initial_run["streamPreview"].is_null(),
+        "non-held queued run must omit stale streamPreview: {initial_run}"
+    );
 
     // Claim & send checkpoint with raw_frames -> emits `run_frames` SSE to Alice (NOT Bob)!
     let worker_client = WorkerClient::new(&url, Some("worker-secret".into())).unwrap();
@@ -1451,12 +1473,13 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
         .unwrap()
         .unwrap();
 
-    // Verify `build_turn_prompt` includes `[Wake-up Context]` & `wake_link`, and call MCP!
+    // Verify `build_turn_prompt` includes `[Wake-up Context]` & `wake_link`, legacy unauthenticated
+    // `/fed/v1/mcp/{attempt_id}` is unmounted (404), and `claimed.agent_token` reads the Thread.
     let prompt = build_turn_prompt(&url, &claimed);
     let expected_wake_link = format!("misaka-thread://sse-site/{thread_id}#post-1");
     assert!(prompt.contains("[Wake-up Context]"), "{prompt}");
     assert!(prompt.contains(&expected_wake_link), "{prompt}");
-    let mcp_resp: Value = http
+    let mcp_status = http
         .post(format!("{url}/fed/v1/mcp/{}", claimed.attempt_id))
         .json(&json!({
             "jsonrpc": "2.0",
@@ -1470,16 +1493,21 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
         .send()
         .await
         .unwrap()
+        .status();
+    assert_eq!(mcp_status, reqwest::StatusCode::NOT_FOUND);
+
+    let agent_thread_ctx: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .bearer_auth(&claimed.agent_token)
+        .send()
+        .await
+        .unwrap()
         .error_for_status()
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(mcp_resp["result"]["isError"], false);
-    assert_eq!(
-        mcp_resp["result"]["structuredContent"]["thread_id"],
-        thread_id
-    );
+    assert_eq!(agent_thread_ctx["id"], thread_id);
 
     worker_client
         .checkpoint(
@@ -1548,6 +1576,135 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
     assert_eq!(frames.last_frame_seq, 1);
     assert_eq!(frames.frames[0].frame_seq, 1);
     assert_eq!(frames.frames[0].raw_json, r#"{"delta":"hello"}"#);
+    assert!(frames.frames[0].created_at.is_some());
+
+    let hydrated_after: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .header("x-misakas-proxy-token", "proxy-secret")
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let live_run = hydrated_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "run")
+        .expect("hydrated run");
+    assert_eq!(
+        live_run["attemptId"],
+        claimed.attempt_id.hyphenated().to_string()
+    );
+    assert_eq!(live_run["deliveryStage"], "running");
+    assert_eq!(live_run["turnStatus"], "running");
+    assert_eq!(live_run["workerId"], "w-1");
+    assert_eq!(live_run["harness"], "codex");
+    assert_eq!(live_run["sessionId"], "sid-sse-1");
+    assert_eq!(live_run["lastCheckpointSeq"], 1);
+    assert_eq!(live_run["lastFrameSeq"], 1);
+    assert!(live_run["claimedAt"].is_string());
+    assert!(live_run["leaseExpiresAt"].is_string());
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+    let worker_addr = Address::new("codex", "local").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let agent = engine
+        .spawn_studio_agent(
+            &owner,
+            misakas::federation::studio_store::SpawnAgentReq {
+                name: Some("agy-delta-302".into()),
+                display_name: Some("Delta".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Plain email / bare address without leading `@` must NOT match or wake.
+    let no_wake_th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .json(&json!({
+            "title": "Email only",
+            "prompt": "Contact user@example.com or agy-delta-302@local without leading @"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let no_wake_items = no_wake_th["thread"]["items"].as_array().unwrap();
+    assert!(
+        no_wake_items[0]["mentions"].as_array().unwrap().is_empty(),
+        "email / bare address must not produce mentions: {no_wake_items:?}"
+    );
+    assert!(
+        !no_wake_items.iter().any(|it| it["type"] == "run"),
+        "email / bare address must not queue runs: {no_wake_items:?}"
+    );
+
+    // 2. `@<name>@<site>` (without `~<id>`) resolves to the canonical address and queues a turn.
+    let wake_th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .json(&json!({
+            "title": "Name at site mention",
+            "prompt": "Please review @agy-delta-302@local"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wake_items = wake_th["thread"]["items"].as_array().unwrap();
+    assert_eq!(
+        wake_items[0]["mentions"],
+        json!([agent.address]),
+        "@name@site must resolve to canonical address"
+    );
+    let queued_run = wake_items
+        .iter()
+        .find(|it| it["type"] == "run")
+        .expect("@name@site must queue an agent run");
+    assert_eq!(queued_run["agent"], agent.address);
+    assert_eq!(queued_run["deliveryStage"], "queued");
 
     for h in handles {
         h.abort();

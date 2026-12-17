@@ -8,6 +8,7 @@ import type { SpawnAgentInput } from '../../types/models';
 export interface SpawnAgentFieldsProps {
   workerAddress: string;
   onWorkerAddressChange: (addr: string) => void;
+  workerReadOnly?: boolean;
   name: string;
   onNameChange: (name: string) => void;
   model: string;
@@ -22,6 +23,7 @@ export interface SpawnAgentFieldsProps {
 export function SpawnAgentFields({
   workerAddress,
   onWorkerAddressChange,
+  workerReadOnly = false,
   name,
   onNameChange,
   model,
@@ -50,6 +52,7 @@ export function SpawnAgentFields({
         <span className="gl-field-label">{t('spawnAgentWorkerLabel')}</span>
         <select
           value={workerAddress}
+          disabled={workerReadOnly}
           onChange={(e) => {
             const nextAddr = e.target.value;
             onWorkerAddressChange(nextAddr);

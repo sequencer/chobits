@@ -12,25 +12,63 @@ export interface ParsedIdentityAddress {
 }
 
 /**
- * Parse a canonical `<name>~<uuid>@<site>` or `<name>@<site>` identity address.
+ * Parse a canonical v2 `<name>@<site>~<id>` (or legacy `<name>~<id>@<site>` / `<name>@<site>`) identity address.
  */
 export function parseIdentityAddress(raw: string): ParsedIdentityAddress {
   const canonical = raw.trim().replace(/^@+/, '');
   const atIdx = canonical.indexOf('@');
-  const local = atIdx === -1 ? canonical : canonical.slice(0, atIdx);
-  const site = atIdx === -1 ? '' : canonical.slice(atIdx + 1);
-  const tildeIdx = local.indexOf('~');
-  const name = tildeIdx === -1 ? local : local.slice(0, tildeIdx);
-  const maybeUuid = tildeIdx === -1 ? '' : local.slice(tildeIdx + 1);
+  if (atIdx === -1) {
+    const tildeIdx = canonical.indexOf('~');
+    const name = tildeIdx === -1 ? canonical : canonical.slice(0, tildeIdx);
+    const maybeUuid = tildeIdx === -1 ? '' : canonical.slice(tildeIdx + 1);
+    return {
+      canonical,
+      name,
+      uuid: maybeUuid.length > 0 ? maybeUuid : null,
+      site: '',
+      shortAtSite: name,
+    };
+  }
+  const local = canonical.slice(0, atIdx);
+  const rest = canonical.slice(atIdx + 1);
+  const restTildeIdx = rest.indexOf('~');
+  if (restTildeIdx !== -1) {
+    const site = rest.slice(0, restTildeIdx);
+    const maybeUuid = rest.slice(restTildeIdx + 1);
+    const uuid = maybeUuid.length > 0 ? maybeUuid : null;
+    const shortAtSite = site ? `${local}@${site}` : local;
+    return {
+      canonical,
+      name: local,
+      uuid,
+      site,
+      shortAtSite,
+    };
+  }
+  const localTildeIdx = local.indexOf('~');
+  const name = localTildeIdx === -1 ? local : local.slice(0, localTildeIdx);
+  const maybeUuid = localTildeIdx === -1 ? '' : local.slice(localTildeIdx + 1);
   const uuid = maybeUuid.length > 0 ? maybeUuid : null;
-  const shortAtSite = site ? `${name}@${site}` : name;
+  const shortAtSite = rest ? `${name}@${rest}` : name;
   return {
     canonical,
     name,
     uuid,
-    site,
+    site: rest,
     shortAtSite,
   };
+}
+
+/**
+ * Returns true if `raw` is a v2 deleted-account sentinel (`deleted@<site>~<deleted_uuid>`).
+ */
+export function isDeletedSentinelAddress(raw: string): boolean {
+  const parsed = parseIdentityAddress(raw);
+  return (
+    parsed.name.toLowerCase() === 'deleted' &&
+    parsed.site.length > 0 &&
+    parsed.uuid !== null
+  );
 }
 
 function isValidAfterToken(rest: string, len: number): boolean {
@@ -229,7 +267,8 @@ export function computeWakePlan(
     const skipped = Boolean(skippedMap?.[participant.address]);
 
     if (id.kind === 'agent') {
-      if (participant.triggerPolicy === 'free' && !seenAgents.has(participant.address)) {
+      const policy = participant.triggerPolicy as string | undefined;
+      if ((policy === 'auto' || policy === 'free') && !seenAgents.has(participant.address)) {
         seenAgents.add(participant.address);
         agents.push({ address: participant.address, reason: 'auto-subscribe', skipped });
       }

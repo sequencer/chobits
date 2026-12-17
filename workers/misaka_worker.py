@@ -48,6 +48,7 @@ MISAKA_BLOB_URI_RE = re.compile(
 _SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _PR_SET_PDEATHSIG = 1
+EXIT_PREFLIGHT_FAILED = 78  # EX_CONFIG: non-retryable worker launch preflight failure
 _LIBC_LOCK = threading.Lock()
 _LIBC_LOADED = False
 _LIBC_HANDLE: ctypes.CDLL | None = None
@@ -55,6 +56,10 @@ _LIBC_HANDLE: ctypes.CDLL | None = None
 
 class AuthFatal(Exception):
     """Raised when the Site Server returns 401 Unauthorized or 403 Forbidden."""
+
+
+class WorkerPreflightError(RuntimeError):
+    """Raised when a harness worker fails startup/login preflight checks."""
 
 
 class ClaimConflict(Exception):
@@ -456,7 +461,7 @@ def load_worker_config(
         expand_user=True,
     )
 
-    return WorkerConfig(
+    config = WorkerConfig(
         harness_name=harness_name,
         worker_id=worker_id,
         server_url=server_url,
@@ -476,6 +481,63 @@ def load_worker_config(
         harness_state_dirs=harness_state_dirs,
         file_cfg=file_cfg,
     )
+    validate_worker_paths(config)
+    return config
+
+
+def _validate_dir_or_creatable(path_val: str | os.PathLike[str], label: str) -> None:
+    path_str = os.fspath(path_val)
+    if "\x00" in path_str:
+        raise ValueError(f"Invalid {label}: contains NUL byte")
+    expanded = os.path.expanduser(path_str)
+    if os.path.lexists(expanded):
+        if not os.path.isdir(expanded):
+            raise ValueError(f"Invalid {label}: '{expanded}' exists and is not a directory")
+        return
+    cur = os.path.abspath(expanded)
+    while cur and not os.path.lexists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    if cur and os.path.lexists(cur) and not os.path.isdir(cur):
+        raise ValueError(f"Invalid {label}: parent '{cur}' is not a directory")
+
+
+def validate_worker_paths(config: WorkerConfig) -> None:
+    """Validate configured worker and sandbox paths at startup (`worker-spec.md` §2.1)."""
+    if config.bwrap_bin is not None:
+        bwrap = config.bwrap_bin.strip()
+        if "\x00" in bwrap:
+            raise ValueError("Invalid bwrap_bin: contains NUL byte")
+        if bwrap:
+            if os.sep in bwrap or (os.altsep and os.altsep in bwrap):
+                if not (os.path.isfile(bwrap) and os.access(bwrap, os.X_OK)):
+                    raise ValueError(
+                        f"Invalid bwrap_bin '{bwrap}': does not exist or is not executable"
+                    )
+            else:
+                if shutil.which(bwrap) is None:
+                    raise ValueError(f"Invalid bwrap_bin '{bwrap}': not found on PATH")
+
+    if config.state_dir is not None and config.state_dir.strip():
+        _validate_dir_or_creatable(config.state_dir.strip(), "state_dir")
+    if config.workspaces_dir is not None and config.workspaces_dir.strip():
+        _validate_dir_or_creatable(config.workspaces_dir.strip(), "workspaces_dir")
+    ws_root = resolve_workspaces_root(config)
+    _validate_dir_or_creatable(ws_root, "workspaces_root")
+
+    for mp in config.sandbox_mask_paths:
+        if "\x00" in mp:
+            raise ValueError("Invalid sandbox_mask_paths entry: contains NUL byte")
+    for hdir in config.harness_state_dirs:
+        if "\x00" in hdir:
+            raise ValueError("Invalid harness_state_dirs entry: contains NUL byte")
+        expanded = os.path.expanduser(hdir)
+        if os.path.lexists(expanded) and not os.path.isdir(expanded):
+            raise ValueError(
+                f"Invalid harness_state_dirs entry '{expanded}': exists and is not a directory"
+            )
 
 
 def resolve_workspaces_root(config: WorkerConfig) -> pathlib.Path:
@@ -671,7 +733,7 @@ def build_sandboxed_command(
 
 
 class ProcessSpawner:
-    """Dedicated process-lifetime spawner OS thread with PR_SET_PDEATHSIG & setpgid(0, 0)."""
+    """Dedicated process-lifetime spawner OS thread with PR_SET_PDEATHSIG & setsid()."""
 
     def __init__(self) -> None:
         self._libc = _get_libc()
@@ -708,12 +770,15 @@ class ProcessSpawner:
         stdout: Any = subprocess.PIPE,
         stderr: Any = subprocess.PIPE,
     ) -> subprocess.Popen[bytes]:
-        """Spawn `cmd` on the dedicated spawner OS thread with Linux PDEATHSIG & new pgid."""
+        """Spawn `cmd` on the dedicated spawner OS thread with Linux PDEATHSIG & new session."""
         libc = self._libc
         expected_ppid = os.getpid()
 
         def _preexec() -> None:
-            os.setpgid(0, 0)
+            try:
+                os.setsid()
+            except PermissionError:
+                os.setpgid(0, 0)
             if libc is not None:
                 rc = libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
                 if rc != 0:
@@ -1297,6 +1362,7 @@ class ControlEvent:
 class HarnessAdapter(Protocol):
     harness_name: str
     supports_steer: bool
+    supports_per_attempt_abort: bool
 
     def execute_turn(self, ctx: "TurnContext") -> TurnResult:
         ...
@@ -1394,7 +1460,7 @@ class AttemptCheckpointer:
                     file=sys.stderr,
                     flush=True,
                 )
-        else:
+        elif not getattr(self.adapter, "supports_per_attempt_abort", False):
             _call_adapter_abort(self.adapter)
 
     def _abort_fatal(self, message: str) -> NoReturn:
@@ -2182,8 +2248,6 @@ class TurnContext:
                 ev = self.checkpointer.controls.get(timeout=timeout)
         except queue.Empty:
             return None
-        if ev.kind == "steer" and ev.steer_seq > 0:
-            self.checkpointer.ack_steer(ev.steer_seq)
         return ev
 
     def ack_steer(self, steer_seq: int) -> None:
@@ -2471,11 +2535,15 @@ def execute_claimed_attempt(
     spawner: ProcessSpawner | None = None,
     warm_pool: WarmSessionPool | None = None,
     handle: _AttemptHandle | None = None,
+    stop_ev: threading.Event | None = None,
+    active_mu: threading.Lock | None = None,
     on_fatal: Callable[[str], None] | None = None,
     tick_interval_secs: float = 0.1,
     checkpointer_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Execute one ClaimedTurn with AttemptCheckpointer, background ticks, and terminal commit."""
+    if stop_ev is not None and stop_ev.is_set():
+        return None
     effective_perm = resolve_effective_permission(config, claimed)
     working_dir = resolve_turn_workspace(config, claimed)
     wake_event = threading.Event()
@@ -2492,7 +2560,15 @@ def execute_claimed_attempt(
         **cp_kwargs,
     )
     if handle is not None:
-        handle.checkpointer = checkpointer
+        if active_mu is not None:
+            with active_mu:
+                if stop_ev is not None and stop_ev.is_set():
+                    return None
+                handle.checkpointer = checkpointer
+        else:
+            if stop_ev is not None and stop_ev.is_set():
+                return None
+            handle.checkpointer = checkpointer
 
     ctx = TurnContext(
         config=config,
@@ -2784,6 +2860,8 @@ def worker_claim_loop(
                         spawner=spawner_inst,
                         warm_pool=pool,
                         handle=h,
+                        stop_ev=stop_ev,
+                        active_mu=active_mu,
                         on_fatal=_on_fatal,
                     )
                 except AuthFatal as err:
@@ -2832,9 +2910,6 @@ def worker_claim_loop(
                     )
                     at.start()
                     abort_threads.append(at)
-                else:
-                    # Attempt thread just created before checkpointer attached
-                    _call_adapter_abort(adapter)
             for at in abort_threads:
                 at.join(timeout=SHUTDOWN_TERMINAL_TIMEOUT_SECS + 1.0)
 
@@ -2859,6 +2934,23 @@ def worker_claim_loop(
                 raise SystemExit(1)
             raise AuthFatal(fatal_reason[0])
     return worker_instance_id
+
+
+def run_launch_preflight(adapter: Any, *, harness_name: str = "") -> None:
+    """Run `adapter.check_launch_preflight()` before starting the claim loop, exiting 78 on failure."""
+    fn = getattr(adapter, "check_launch_preflight", None)
+    if not callable(fn):
+        return
+    try:
+        fn()
+    except WorkerPreflightError as err:
+        label = harness_name or getattr(adapter, "harness_name", "worker")
+        print(
+            f"[misaka-worker] preflight failed ({label}): {err}",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(EXIT_PREFLIGHT_FAILED) from err
 
 
 # Backward-compatible runner aliases
@@ -2907,6 +2999,7 @@ __all__ = [
     "DEFAULT_POLL_INTERVAL_MS",
     "DEFAULT_SESSION_IDLE_TTL_SECS",
     "DEFAULT_WAIT_MS",
+    "EXIT_PREFLIGHT_FAILED",
     "HTTP_TIMEOUT_SECS",
     "HarnessAdapter",
     "HarnessBinding",
@@ -2928,6 +3021,7 @@ __all__ = [
     "WarmSessionPool",
     "WorkerClient",
     "WorkerConfig",
+    "WorkerPreflightError",
     "agy_flags_for_permission",
     "build_sandboxed_command",
     "build_turn_prompt",
@@ -2952,6 +3046,7 @@ __all__ = [
     "resolve_workspaces_root",
     "rewrite_blobs_to_http",
     "run_forever",
+    "run_launch_preflight",
     "run_once",
     "scrub_child_environment",
     "scrub_sensitive_env",

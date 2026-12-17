@@ -5,7 +5,12 @@ export type RightPanelMode = 'info' | 'runs' | 'editor' | 'devtools';
 export type SidebarThreadFilter = 'all' | 'subscribed' | 'mentions';
 export type TimelineFilter = 'conversation' | 'all';
 export type ProjectPermission = 'read' | 'talk' | 'admin';
-export type AgentTriggerPolicy = 'mention' | 'free';
+export type AgentTriggerPolicy = 'mention' | 'auto';
+
+export function normalizeTriggerPolicy(raw?: string | null): AgentTriggerPolicy {
+  const norm = raw?.trim().toLowerCase();
+  return norm === 'auto' || norm === 'free' ? 'auto' : 'mention';
+}
 export type SettingsSection = 'general' | 'resources' | 'resources-history';
 export type ResourceSharePolicy =
   | 'always_ask'
@@ -45,6 +50,8 @@ export interface Identity {
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
   status: 'online' | 'idle' | 'busy' | 'archived';
   workerAddress?: string;
+  workspaceId?: string;
+  permissionPolicyVersion?: number;
   creator?: string;
   archived?: boolean;
   archivedAt?: string;
@@ -61,6 +68,7 @@ export interface WorkerResource {
   site: string;
   harness: string;
   defaultModel?: string;
+  permission?: string;
   status: 'online' | 'idle';
   description: string;
   owners: string[];
@@ -168,20 +176,49 @@ export interface RunUsageMetrics {
   tokensPerSec?: number;
 }
 
+export interface ThreadRunFrame {
+  frameSeq: number;
+  rawJson: string;
+  createdAt?: string;
+}
+
 export interface ThreadRunItem {
   type: 'run';
   id: string;
   runId: string;
+  turnId?: string;
+  attemptId?: string;
+  kind?: string;
+  hopDepth?: number;
   agent: string;
   triggeredBySeq: number;
-  status: 'running' | 'completed' | 'failed' | 'cancelled';
-  deliveryStage?: 'queued' | 'claimed' | 'dispatched';
+  status:
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+    | 'session_lost'
+    | 'uncertain'
+    | 'expired';
+  deliveryStage?: 'queued' | 'claimed' | 'running' | 'reconciling';
+  turnStatus?: string;
+  attemptStatus?: string;
+  workerId?: string;
+  harness?: string;
+  sessionId?: string;
+  lastCheckpointSeq?: number;
   startedAt: string;
+  claimedAt?: string;
+  finishedAt?: string;
+  leaseExpiresAt?: string;
+  cancelRequestedAt?: string;
   duration: string;
   summary: string;
   streamPreview?: string;
   events: RunToolEvent[];
   producedPostSeq?: number;
+  lastFrameSeq?: number;
+  rawFrames?: ThreadRunFrame[];
   usage?: RunUsageMetrics;
 }
 
@@ -255,6 +292,8 @@ export interface MailGateHold {
 }
 
 export interface MailGatePolicy {
+  gateCrossHarness?: boolean;
+  gateCrossSite?: boolean;
   pausedSenders: Record<string, { paused: boolean; reason: string }>;
   inboundHoldTargets: Record<string, boolean>;
 }

@@ -1099,7 +1099,7 @@ impl FederationEngine {
         let att_hash = attachments_hash(&signed.envelope.attachments)?;
 
         let mut enqueued_remote = false;
-        let mut admitted_local = false;
+        let mut admitted_local_recipients: Vec<Address> = Vec::new();
 
         for (recipient, role) in recipients {
             let delivery_id = Uuid::new_v4().to_string();
@@ -1196,7 +1196,7 @@ impl FederationEngine {
                 {
                     Ok(receipt) => {
                         if receipt.admitted_turn_id.is_some() {
-                            admitted_local = true;
+                            admitted_local_recipients.push(recipient.clone());
                         }
                         self.apply_receipt_to_origin_delivery_tx(
                             &mut *tx,
@@ -1281,8 +1281,8 @@ impl FederationEngine {
         if enqueued_remote {
             self.notify_outbox();
         }
-        if admitted_local {
-            self.notify_turn_queued();
+        for recip in &admitted_local_recipients {
+            self.notify_turn_queued_for_agent(recip).await;
         }
         self.refresh_deadline_timer();
         Ok(resp)
@@ -1475,7 +1475,7 @@ impl FederationEngine {
             .await?;
         tx.commit().await?;
         if res.admitted_turn_id.is_some() {
-            self.notify_turn_queued();
+            self.notify_turn_queued_for_agent(target_conv).await;
         }
         self.refresh_deadline_timer();
         Ok(res)
@@ -1803,7 +1803,7 @@ impl FederationEngine {
         };
         tx.commit().await?;
         if receipt.admitted_turn_id.is_some() {
-            self.notify_turn_queued();
+            self.notify_turn_queued_for_agent(&receipt.local_recipient).await;
         }
         self.refresh_deadline_timer();
         Ok(receipt)
@@ -2717,28 +2717,25 @@ impl FederationEngine {
         message_id: &str,
         authorized_payload: &Payload,
         new_attachments: &[AttachmentManifest],
-    ) -> FedResult<()> {
-        let Some(raw_env) = sqlx::query_scalar::<_, String>(
-            "SELECT envelope_json FROM fed_envelopes
-             WHERE site_id = $1 AND origin_site = $2 AND message_id = $3",
+    ) -> FedResult<u64> {
+        let payload_json = to_json(authorized_payload)?;
+        let atts_json =
+            serde_json::to_string(new_attachments).map_err(|e| FedError::Internal(e.into()))?;
+        let count = sqlx::query(
+            "UPDATE fed_mailbox_deliveries
+             SET effective_payload = $4, effective_attachments = $5
+             WHERE site_id = $1 AND origin_site = $2 AND message_id = $3
+               AND delivery_role = 'cc' AND included_in_turn_id IS NULL AND retracted = 0",
         )
         .bind(self.site_id())
         .bind(origin_site)
         .bind(message_id)
-        .fetch_optional(&mut *tx)
+        .bind(&payload_json)
+        .bind(&atts_json)
+        .execute(&mut *tx)
         .await?
-        else {
-            return Ok(());
-        };
-        if let Ok(mut env) = serde_json::from_str::<Envelope>(&raw_env) {
-            env.payload = authorized_payload.clone();
-            env.attachments = new_attachments.to_vec();
-            // Note: verbatim signed envelope stays intact in `fed_envelopes`?
-            // Wait: §2.2/§4.2 never overwrite original signed envelope bytes! Unconsumed CC deliveries
-            // read latest revision when present, or `fed_request_revisions` / `effective_payload`!
-            let _ = env;
-        }
-        Ok(())
+        .rows_affected();
+        Ok(count)
     }
 
     /// Synchronize local `OriginDelivery` or enqueue a monotonic `SignedReceipt` in `fed_outbox` (§4.1, §4.2).
@@ -2986,7 +2983,7 @@ impl FederationEngine {
             .await?;
         tx.commit().await?;
         self.notify_outbox();
-        self.notify_turn_queued();
+        self.notify_turn_queued_for_request(request_id).await;
         self.refresh_deadline_timer();
         Ok(resp)
     }
@@ -3041,7 +3038,7 @@ impl FederationEngine {
         let row = sqlx::query(
             "SELECT status, current_revision, admitted_turn_id, origin_site, message_id,
                     delivery_seq, target_address, conversation_address, invoked_by, sponsored_by,
-                    local_studio_ctx, recipients_hash
+                    local_studio_ctx, recipients_hash, expires_at
              FROM fed_pending_requests WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
@@ -3158,6 +3155,7 @@ impl FederationEngine {
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
         let recip_hash: String = row.get(11);
+        let expires_at_ms: Option<i64> = row.get(12);
 
         let effective_caller = invoked_by.as_ref().unwrap_or(&orig_from);
         if source == AuthMetadataSource::LocalEdit
@@ -3331,8 +3329,8 @@ impl FederationEngine {
                     (id, site_id, direction, origin_site, message_id, delivery_seq,
                      pending_request_id, target_address, revision, authorized_content_hash,
                      recipients_hash, attachments_hash, manual_hold, thread_id, thread_post_seq,
-                     reason, status, created_at)
-                 VALUES ($1, $2, 'inbound', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16)",
+                     reason, status, expires_at, created_at)
+                 VALUES ($1, $2, 'inbound', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending', $16, $17)",
             )
             .bind(&new_hold_id)
             .bind(self.site_id())
@@ -3349,6 +3347,7 @@ impl FederationEngine {
             .bind(tid_opt)
             .bind(tseq_opt)
             .bind(reason)
+            .bind(expires_at_ms)
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
@@ -3884,26 +3883,121 @@ impl FederationEngine {
 
         let result = match ctrl.action {
             PeerControlActionKind::Edit => {
-                let req_id = matched_pr_id
-                    .ok_or_else(|| FedError::NotFound("Pending request not found".into()))?;
                 let payload = ctrl.payload.as_ref().ok_or_else(|| {
                     FedError::BadRequest("PeerControl edit missing payload".into())
                 })?;
-                let resp = self
-                    .edit_pending_request_tx(
+                if let Some(req_id) = matched_pr_id {
+                    let resp = self
+                        .edit_pending_request_tx(
+                            &mut *tx,
+                            AuthMetadataSource::PeerControlEdit,
+                            &ctrl.actor,
+                            false,
+                            req_id,
+                            ctrl.expected_revision,
+                            Some(ctrl.action_id),
+                            payload,
+                            &ctrl.attachments,
+                            now,
+                        )
+                        .await?;
+                    serde_json::to_value(resp).map_err(anyhow::Error::from)?
+                } else {
+                    // Remote CC-only edit: update matching unconsumed CC deliveries if present (§4.2).
+                    let cc_rows = sqlx::query(
+                        "SELECT seq, from_address, included_in_turn_id, retracted,
+                                COALESCE(bound_child_address, local_recipient) AS eff_addr
+                         FROM fed_mailbox_deliveries
+                         WHERE site_id = $1 AND origin_site = $2 AND message_id = $3
+                           AND delivery_role = 'cc'",
+                    )
+                    .bind(self.site_id())
+                    .bind(&ctrl.origin_site)
+                    .bind(&ctrl.message_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let matching: Vec<_> = cc_rows
+                        .into_iter()
+                        .filter(|r| {
+                            Address::from_str(r.get::<&str, _>(4))
+                                .is_ok_and(|a| same_account_id(&a, &ctrl.target_address))
+                        })
+                        .collect();
+                    if matching.is_empty() {
+                        return Err(FedError::NotFound("Pending request not found".into()));
+                    }
+                    let mut authorized_sender = false;
+                    let mut has_unconsumed = false;
+                    let mut has_consumed = false;
+                    for r in &matching {
+                        if let Ok(from_addr) = Address::from_str(r.get::<&str, _>(1))
+                            && same_account_id(&from_addr, &ctrl.actor)
+                        {
+                            authorized_sender = true;
+                        }
+                        if r.get::<Option<String>, _>(2).is_some() {
+                            has_consumed = true;
+                        } else if r.get::<i64, _>(3) == 0 {
+                            has_unconsumed = true;
+                        }
+                    }
+                    if !authorized_sender {
+                        return Err(FedError::Forbidden(
+                            "Only the original sender may edit a delivery".into(),
+                        ));
+                    }
+                    if !has_unconsumed {
+                        return Err(FedError::conflict(if has_consumed {
+                            "CC delivery already admitted into a turn"
+                        } else {
+                            "CC delivery was already retracted"
+                        }));
+                    }
+                    for att in &ctrl.attachments {
+                        let stored = sqlx::query_scalar::<_, i64>(
+                            "SELECT size_bytes FROM fed_attachments WHERE site_id = $1 AND sha256 = $2",
+                        )
+                        .bind(self.site_id())
+                        .bind(&att.sha256)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .ok_or_else(|| {
+                            FedError::BadRequest(format!(
+                                "Attachment {} ({}) not found in CommittedBlobs",
+                                att.name, att.sha256
+                            ))
+                        })?;
+                        if (stored as u64) != att.size_bytes
+                            || att.size_bytes > self.config.max_blob_bytes
+                        {
+                            return Err(FedError::BadRequest(format!(
+                                "Attachment {} size invalid or exceeds site limit",
+                                att.name
+                            )));
+                        }
+                    }
+                    let next_rev = ctrl.expected_revision.unwrap_or(1) + 1;
+                    let new_wire_hash =
+                        wire_content_hash_edited(&ctrl.attachments, payload, next_rev)
+                            .map_err(FedError::Internal)?;
+                    self.update_unconsumed_cc_deliveries_tx(
                         &mut *tx,
-                        AuthMetadataSource::PeerControlEdit,
-                        &ctrl.actor,
-                        false,
-                        req_id,
-                        ctrl.expected_revision,
-                        Some(ctrl.action_id),
+                        &ctrl.origin_site,
+                        &ctrl.message_id,
                         payload,
                         &ctrl.attachments,
-                        now,
                     )
                     .await?;
-                serde_json::to_value(resp).map_err(anyhow::Error::from)?
+                    serde_json::to_value(EditPendingResponse {
+                        confirmed: true,
+                        status: "confirmed".into(),
+                        request_id: None,
+                        revision: Some(next_rev),
+                        content_hash: Some(new_wire_hash),
+                        invalidated_holds: Some(0),
+                    })
+                    .map_err(anyhow::Error::from)?
+                }
             }
             PeerControlActionKind::Withdraw => {
                 let _ = self
@@ -3946,7 +4040,7 @@ impl FederationEngine {
 
         tx.commit().await?;
         self.notify_outbox();
-        self.notify_turn_queued();
+        self.notify_turn_queued_for_agent(&ctrl.target_address).await;
         self.refresh_deadline_timer();
         Ok(result)
     }
@@ -4397,6 +4491,8 @@ impl FederationEngine {
                     let has_thread_access: Option<i64> = sqlx::query_scalar(
                         "SELECT 1
                          FROM studio_threads t
+                         LEFT JOIN studio_projects sp
+                           ON sp.site_id = t.site_id AND sp.id = t.project_id
                          LEFT JOIN studio_project_members pm
                            ON pm.project_id = t.project_id AND pm.address = $3
                          LEFT JOIN studio_thread_participants tp
@@ -4404,9 +4500,11 @@ impl FederationEngine {
                          WHERE t.id = $1 AND t.site_id = $2
                            AND (
                                t.starter = $3
-                               OR t.project_id IS NULL
-                               OR pm.permission IN ('read', 'talk', 'admin')
-                               OR tp.address IS NOT NULL
+                               OR (t.project_id IS NOT NULL AND (
+                                   sp.creator = $3
+                                   OR pm.permission IN ('read', 'talk', 'admin')
+                               ))
+                               OR (t.project_id IS NULL AND tp.address IS NOT NULL)
                            )
                          LIMIT 1",
                     )
@@ -4462,11 +4560,18 @@ impl FederationEngine {
         }
 
         let limit = limit.clamp(1, 500);
+        let conv_str = local_recipient.as_canonical();
+        let suffix_like = local_recipient
+            .id
+            .as_deref()
+            .map(|id| format!("%@{}~{}", local_recipient.site, id));
         let rows = sqlx::query(
             "SELECT md.seq, md.receipt_id, md.origin_site, md.message_id, md.from_address,
                     md.delivery_role, md.kind, md.in_reply_to, md.bound_child_address,
                     e.envelope_json, md.received_at, md.hold_id, md.retracted, md.expires_at,
-                    pr.effective_payload, pr.effective_attachments
+                    COALESCE(pr.effective_payload, md.effective_payload) AS eff_payload,
+                    COALESCE(pr.effective_attachments, md.effective_attachments) AS eff_attachments,
+                    COALESCE(md.bound_child_address, md.local_recipient) AS eff_addr
              FROM fed_mailbox_deliveries md
              JOIN fed_envelopes e
                ON e.site_id = md.site_id
@@ -4476,14 +4581,16 @@ impl FederationEngine {
                ON pr.id = md.pending_request_id
               AND pr.site_id = md.site_id
              WHERE md.site_id = $1
-               AND (md.bound_child_address = $2 OR (md.bound_child_address IS NULL AND md.local_recipient = $2))
-               AND md.seq > $3
+               AND (COALESCE(md.bound_child_address, md.local_recipient) = $2
+                    OR ($3 IS NOT NULL AND LOWER(COALESCE(md.bound_child_address, md.local_recipient)) LIKE LOWER($3)))
+               AND md.seq > $4
                AND md.retracted = 0
              ORDER BY md.seq ASC
-             LIMIT $4",
+             LIMIT $5",
         )
         .bind(self.site_id())
-        .bind(local_recipient.as_canonical())
+        .bind(&conv_str)
+        .bind(suffix_like.as_deref())
         .bind(after_cursor)
         .bind(limit)
         .fetch_all(&mut *conn)
@@ -4492,6 +4599,13 @@ impl FederationEngine {
         let now_ms = dt_to_ms(Utc::now());
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            let eff_addr_str: String = row.get(16);
+            if Address::from_str(&eff_addr_str)
+                .ok()
+                .is_none_or(|a| !a.same_account_id(local_recipient))
+            {
+                continue;
+            }
             let expires_at: Option<i64> = row.get(13);
             if expires_at.is_some_and(|e| e <= now_ms) {
                 continue;

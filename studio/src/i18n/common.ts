@@ -55,6 +55,9 @@ export const COMMON_MESSAGES = defineSliceCatalog(
     runCompleted: '已完成',
     runFailed: '失败',
     runCancelled: '已取消',
+    runSessionLost: '会话丢失',
+    runUncertain: '状态不确定',
+    runExpired: '已过期',
     kindHuman: '用户',
     kindAgent: '智能体',
     permAdmin: '管理员',
@@ -86,6 +89,9 @@ export const COMMON_MESSAGES = defineSliceCatalog(
     runCompleted: 'completed',
     runFailed: 'failed',
     runCancelled: 'cancelled',
+    runSessionLost: 'session lost',
+    runUncertain: 'uncertain',
+    runExpired: 'expired',
     kindHuman: 'Human',
     kindAgent: 'Agent',
     permAdmin: 'Admin',
@@ -134,6 +140,12 @@ export function translateRunStatus(
       return tc('runFailed');
     case 'cancelled':
       return tc('runCancelled');
+    case 'session_lost':
+      return tc('runSessionLost');
+    case 'uncertain':
+      return tc('runUncertain');
+    case 'expired':
+      return tc('runExpired');
   }
 }
 

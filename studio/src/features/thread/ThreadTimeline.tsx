@@ -78,7 +78,7 @@ function eventIconForAction(action: string): string {
 
 function runStatusBadgeClass(status: ThreadRunItem['status']): string {
   if (status === 'completed') return 'ok';
-  if (status === 'running') return 'warn';
+  if (status === 'running' || status === 'uncertain') return 'warn';
   return 'err';
 }
 
@@ -546,9 +546,15 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
             ? t('silentStageQueued')
             : run.deliveryStage === 'claimed'
               ? t('silentStageClaimed')
-              : run.streamPreview
-                ? prettifyPlainTextMentions(run.streamPreview, { mode: 'name-only' })
-                : t('silentStageDispatched');
+              : run.deliveryStage === 'reconciling'
+                ? t('silentStageReconciling')
+                : run.deliveryStage === 'running'
+                  ? run.streamPreview
+                    ? prettifyPlainTextMentions(run.streamPreview, { mode: 'name-only' })
+                    : t('silentStageRunning')
+                  : run.streamPreview
+                    ? prettifyPlainTextMentions(run.streamPreview, { mode: 'name-only' })
+                    : t('silentStageDispatched');
         return {
           key: `silent:${run.runId}`,
           element: (

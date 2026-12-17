@@ -906,16 +906,17 @@ button.gl-project-pill.is-subtle:hover {
   }
 }
 @media (max-width: 920px) {
-  body, #root { overflow: auto; }
   .gl-shell,
   .gl-shell.has-right-pane,
+  .gl-shell.has-right-pane:not(.has-session-rail),
   .gl-shell.has-session-rail,
+  .gl-shell.has-session-rail:not(.has-right-pane),
   .gl-shell.has-session-rail.has-right-pane,
   .gl-shell.has-session-rail.has-right-pane.has-right-wide,
   .gl-shell.has-session-rail.has-right-pane.has-right-editor,
   .gl-shell.has-session-rail.has-right-pane.has-right-devtools,
   .gl-shell.has-session-rail.has-right-pane.has-right-editor.has-editor-files {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 }
 
@@ -1700,6 +1701,13 @@ main.gl-center {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
+}
+.gl-issue-title-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 .gl-issue-title-row h1 {
   margin: 0;
@@ -7684,4 +7692,573 @@ button.gl-id-edit-toggle:hover:not(:disabled) {
   flex-shrink: 0;
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+/* ============================================================================
+   Mobile & Narrow Viewport Responsiveness
+   ============================================================================ */
+
+/* Desktop defaults: keep mobile navigation triggers & sheet headers hidden */
+button.gl-mobile-nav-btn,
+button.gl-mobile-right-btn,
+.gl-mobile-backdrop,
+.gl-mobile-sheet-bar {
+  display: none;
+}
+
+@media (max-width: 920px) {
+  html,
+  body,
+  #root {
+    height: 100dvh;
+    max-width: 100vw;
+    overflow: hidden;
+  }
+
+  #root {
+    grid-template-rows: 48px minmax(0, 1fr);
+  }
+
+  .gl-shell {
+    position: relative;
+    min-height: 0;
+    height: 100%;
+    max-width: 100vw;
+    overflow: hidden;
+  }
+
+  .gl-shell.has-session-rail {
+    padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .gl-shell > main.gl-center,
+  .gl-shell > main.gl-dashboard {
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .gl-scroll,
+  main.gl-dashboard,
+  .gl-right-scroll,
+  .gl-tree-scroll {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+  }
+
+  /* Compact topbar & mobile toggles */
+  .gl-topbar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .gl-top-left {
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .gl-top-divider {
+    display: none;
+  }
+  .gl-top-nav {
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 2px;
+  }
+  .gl-top-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .gl-top-actions {
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  button.gl-mobile-nav-btn,
+  button.gl-mobile-right-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    min-width: 34px;
+    min-height: 32px;
+    padding: 0 7px;
+  }
+  .viewer-menu {
+    max-width: calc(100vw - 16px);
+    right: 0;
+  }
+
+  /* Hide desktop drag-resize gutters on touch viewports */
+  .gl-resize-handle,
+  .gl-wiki-split-handle {
+    display: none;
+  }
+
+  /* Backdrop shared by mobile left drawer and right bottom sheet */
+  .gl-mobile-backdrop {
+    display: block;
+    position: fixed;
+    inset: 48px 0 0 0;
+    z-index: 50;
+    background: rgba(15, 23, 42, 0.45);
+    backdrop-filter: blur(1px);
+  }
+
+  /* Slide-over navigation drawer (aside.gl-left) */
+  .gl-shell > aside.gl-left {
+    position: fixed;
+    top: 48px;
+    left: 0;
+    bottom: 0;
+    width: min(320px, 86vw);
+    max-width: 100vw;
+    z-index: 55;
+    border-right: 1px solid var(--border);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+    transform: translateX(-105%);
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform 0.2s ease, visibility 0.2s ease;
+  }
+  .gl-shell.mobile-nav-open > aside.gl-left {
+    transform: translateX(0);
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  /* Auxiliary panel / inspector / editor / devtools bottom sheet (aside.gl-right) */
+  .gl-shell > aside.gl-right {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    height: min(82dvh, calc(100dvh - 56px));
+    max-height: calc(100dvh - 56px);
+    z-index: 55;
+    display: flex;
+    flex-direction: column;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+    border-radius: 14px 14px 0 0;
+    background: var(--bg);
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.22);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    overflow: hidden;
+  }
+  .gl-shell.has-session-rail > aside.gl-right {
+    bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+    height: min(76dvh, calc(100dvh - 108px - env(safe-area-inset-bottom, 0px)));
+    max-height: calc(100dvh - 108px - env(safe-area-inset-bottom, 0px));
+    padding-bottom: 0;
+  }
+
+  .gl-mobile-sheet-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-subtle);
+  }
+  .gl-mobile-sheet-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .gl-shell > aside.gl-right > .gl-right-scroll,
+  .gl-shell > aside.gl-right > .code-pane,
+  .gl-shell > aside.gl-right > .dsh-dt-wrap {
+    flex: 1;
+    min-height: 0;
+  }
+  .gl-shell > aside.gl-right .dsh-dt-head .dsh-dt-brand {
+    display: none;
+  }
+
+  /* Fixed bottom navigation bar for thread right-panel tabs (.session-rail) */
+  .gl-shell > aside.session-rail {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 58;
+    height: calc(52px + env(safe-area-inset-bottom, 0px));
+    padding: 6px 12px calc(6px + env(safe-area-inset-bottom, 0px));
+    flex-direction: row;
+    justify-content: space-around;
+    align-items: center;
+    gap: 6px;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+    background: var(--bg-subtle);
+  }
+  .gl-shell > aside.session-rail .session-rail-bottom {
+    display: contents;
+  }
+  .gl-shell > aside.session-rail button.session-rail-btn {
+    width: 44px;
+    height: 38px;
+  }
+  .gl-shell > aside.session-rail button.session-rail-btn[aria-pressed='true']::before {
+    left: 8px;
+    right: 8px;
+    top: -4px;
+    bottom: auto;
+    width: auto;
+    height: 2px;
+  }
+  .gl-shell > aside.session-rail .session-rail-divider {
+    width: 1px;
+    height: 22px;
+    margin: 0 2px;
+  }
+
+  /* Collapse 2-column project wiki editor split vertically */
+  .gl-wiki-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 768px) {
+  /* Prevent automatic iOS Safari viewport zoom when focusing inputs */
+  input:not([type='checkbox']):not([type='radio']):not(.dsh-dt-search),
+  textarea,
+  select:not(.dsh-dt-select) {
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 720px) {
+  /* Comfortable inner padding on thread, dashboard, and wiki views */
+  .gl-scroll {
+    padding: 14px 12px 24px;
+  }
+  main.gl-dashboard {
+    padding: 16px 14px 28px;
+  }
+  .gl-container {
+    gap: 12px;
+  }
+  .gl-issue-header {
+    padding-bottom: 12px;
+  }
+  .gl-issue-title-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .gl-issue-title-row h1 {
+    font-size: 18px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  .gl-issue-title-actions {
+    width: 100%;
+  }
+  .gl-description-box.is-unconfigured {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  /* Tighter timeline gutter & reply tree indentation so deep comments remain legible */
+  .gl-timeline {
+    padding-left: min(var(--graph-gutter, 0px), 16px);
+  }
+  .gl-note-row,
+  .gl-sys-row,
+  .gl-run-row,
+  .gl-composer-row {
+    grid-template-columns: 26px minmax(0, 1fr);
+    gap: 8px;
+  }
+  .gl-note-row.has-line-down:not(.has-clickable-spine)::after,
+  .gl-sys-row.has-line-down:not(.has-clickable-spine)::after,
+  .gl-run-row.has-line-down:not(.has-clickable-spine)::after {
+    left: 12px;
+  }
+  .gl-note-head {
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .gl-note-actions {
+    margin-left: auto;
+  }
+  .gl-note-body {
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+  .gl-note-attachments {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .gl-att-chip {
+    max-width: 100%;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .gl-att-chip > span,
+  .gl-att-chip > code,
+  .gl-att-uri {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .gl-editor-toolbar {
+    height: auto;
+    min-height: 38px;
+    flex-wrap: wrap;
+    padding: 4px 8px;
+    gap: 4px;
+  }
+  .gl-editor-tabs {
+    height: 30px;
+  }
+  .rd-children {
+    margin-left: 14px;
+  }
+  button.rd-sibling-trunk {
+    left: -12px;
+    width: 10px;
+  }
+
+  /* Contain wide markdown tables, code blocks, and media within note body */
+  .gl-note-body pre,
+  .gl-wiki-md pre {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .gl-note-body table,
+  .gl-wiki-md table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .gl-note-body img,
+  .gl-wiki-md img {
+    max-width: 100%;
+    height: auto;
+  }
+
+  /* Studio Editor file tree becomes an overlay drawer inside the bottom sheet */
+  .gl-studio-body {
+    position: relative;
+  }
+  .gl-studio-body > .code-browser-col {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(260px, 82vw) !important;
+    max-width: 100%;
+    z-index: 20;
+    border-right: 1px solid var(--border);
+    background: var(--bg-subtle);
+    box-shadow: 6px 0 20px rgba(0, 0, 0, 0.22);
+  }
+}
+
+@media (max-width: 640px) {
+  /* Compact topbar so navigation tabs remain unclipped on 375px+ screens */
+  .gl-topbar {
+    padding: 0 6px;
+    gap: 4px;
+  }
+  .gl-top-left {
+    gap: 4px;
+  }
+  .gl-brand-btn {
+    padding: 2px !important;
+    gap: 4px;
+  }
+  .gl-tanuki {
+    width: 22px;
+    height: 22px;
+    font-size: 12px;
+  }
+  .gl-nav-tab {
+    padding: 0 7px;
+    font-size: 12.5px;
+    gap: 4px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .gl-nav-tab .gl-count-pill,
+  .gl-nav-tab .gl-badge {
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+  .gl-top-actions {
+    gap: 4px;
+  }
+  .viewer-btn {
+    padding: 2px 5px 2px 3px;
+    gap: 2px;
+  }
+  button.gl-mobile-nav-btn,
+  button.gl-mobile-right-btn,
+  .gl-top-actions > button.btn-sm {
+    min-width: 30px;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  /* Hide verbose labels in topbar while preserving icon/avatar buttons */
+  .gl-viewer-label,
+  .gl-settings-label {
+    display: none;
+  }
+
+  /* Stack dashboard, gate hold, run widget, and resource rows to prevent horizontal squeezing */
+  .gl-dash-row,
+  .gl-gate-silent-row,
+  .gl-run-widget {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .gl-dash-actions,
+  .gl-run-widget-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .gl-res-policy-select {
+    width: 100%;
+    max-width: 100%;
+  }
+  .gl-gate-silent-title,
+  .gl-gate-silent-what {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  /* Constrain IdentityPopover inside viewport bounds on narrow screens */
+  .gl-id-popover {
+    left: 8px !important;
+    right: 8px !important;
+    width: auto !important;
+    min-width: 0;
+    max-width: calc(100vw - 16px);
+    max-height: 78dvh;
+    overflow-y: auto;
+  }
+  .gl-id-popover-layout {
+    flex-direction: column;
+  }
+  .gl-id-popover-3d-stage {
+    margin: 0 auto;
+    width: 132px;
+    height: 132px;
+  }
+
+  /* Full-width usable modals with vertical scroll */
+  .overlay {
+    padding: 10px;
+  }
+  .modal,
+  .modal.modal-wide {
+    width: 100%;
+    max-width: 100%;
+    max-height: 90dvh;
+    border-radius: 12px;
+  }
+  .modal-head,
+  .modal-body {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  /* Collapse multi-column cards and form grids to avoid cramping */
+  .gl-spawn-two-col,
+  .gl-harness-kpis,
+  .gl-run-kv-grid,
+  .gl-wiki-prev-next,
+  .dsh-legend-grid,
+  .gl-settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dsh-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  /* Wrap DevTools headers/toolbars cleanly & keep trace table horizontally scrollable */
+  .dsh-dt-head,
+  .dsh-dt-toolbar,
+  .dsh-dt-detail-head {
+    padding: 6px 8px;
+  }
+  .dsh-dt-tabs,
+  .dsh-dt-toolbar-left,
+  .dsh-dt-toolbar-right,
+  .dsh-dt-filter-pills,
+  .dsh-dt-detail-actions {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .dsh-dt-search {
+    flex: 1;
+    min-width: 110px;
+    width: auto;
+  }
+  .dsh-dt-table-scroll {
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .dsh-dt-table {
+    min-width: 420px;
+  }
+
+  /* Horizontally scrollable settings tabs */
+  .gl-settings-tabs {
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex-wrap: nowrap;
+  }
+  .gl-settings-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .gl-settings-tab {
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  /* Keep Misakas M emblem cleanly visible without clipping navigation tabs */
+  .gl-brand-label {
+    display: none;
+  }
+}
+
+@media (max-width: 400px) {
+  /* Extra-narrow screens (e.g. 375px iPhone SE) when both mobile toggles are visible */
+  .gl-nav-tab {
+    padding: 0 5px;
+    font-size: 12px;
+    gap: 3px;
+  }
+  .gl-nav-tab .gl-count-pill,
+  .gl-nav-tab .gl-badge {
+    padding: 0 4px;
+    font-size: 10px;
+  }
+}
+
+@media (hover: none) {
+  /* Surface hover-only action buttons on touch devices */
+  .gl-user-pin-btn,
+  .gl-issue-row.is-closed:not(:hover):not(:focus-within) .gl-user-pin-btn:not(.is-pinned) {
+    display: inline-flex;
+    opacity: 0.9;
+  }
 }

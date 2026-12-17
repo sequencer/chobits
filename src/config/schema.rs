@@ -243,6 +243,30 @@ pub(super) struct SiteWorkersOptions {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
+pub struct DefaultAgentPolicySpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "string_list_vec")]
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "string_list_vec")]
+    pub hold: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "string_list_vec")]
+    pub approvers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmatched_action: Option<String>,
+}
+
+fn string_list_vec<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(string_list(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
 pub struct ManagedWorkerSpec {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,6 +279,8 @@ pub struct ManagedWorkerSpec {
     pub meka_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_agent_policy: Option<DefaultAgentPolicySpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

@@ -85,6 +85,8 @@ pub struct ReconcileTurnResponse {
 pub struct TurnFrameDto {
     pub frame_seq: u64,
     pub raw_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,12 +100,20 @@ pub struct TurnFramesResponse {
 #[derive(Default)]
 struct PostCommitEffects {
     notify_outbox: bool,
-    notify_turns: bool,
+    notify_turns_all: bool,
+    notify_harnesses: Vec<String>,
     refresh_deadline: bool,
     studio_events: Vec<(String, Option<String>, Option<String>, Value)>,
 }
 
 impl PostCommitEffects {
+    fn notify_harness(&mut self, harness: &str) {
+        let h = harness.trim();
+        if !h.is_empty() && !self.notify_harnesses.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+            self.notify_harnesses.push(h.to_owned());
+        }
+    }
+
     fn push_run_update(&mut self, upd: StudioRunUpdate) {
         self.studio_events.push((
             "run_updated".to_owned(),
@@ -120,8 +130,12 @@ impl PostCommitEffects {
         if self.notify_outbox {
             engine.notify_outbox();
         }
-        if self.notify_turns {
+        if self.notify_turns_all {
             engine.notify_turn_queued();
+        } else {
+            for harness in &self.notify_harnesses {
+                engine.notify_turn_queued_for_harness(harness);
+            }
         }
         if self.refresh_deadline {
             engine.refresh_deadline_timer();
@@ -144,7 +158,6 @@ struct AgentRecord {
     permission_updated_at: i64,
     creator_address: String,
     origin_thread_id: Option<String>,
-    #[allow(dead_code)]
     hold_inbound: bool,
     mailbox_cursor: i64,
     harness_binding: HarnessBinding,
@@ -445,7 +458,7 @@ impl FederationEngine {
                     .await?
                     .is_some()
             {
-                effects.notify_turns = true;
+                effects.notify_turns_all = true;
                 effects.notify_outbox = true;
                 effects.refresh_deadline = true;
             }
@@ -590,6 +603,7 @@ impl FederationEngine {
         conv_addr: &Address,
         post_seq: i64,
         post_author: &Address,
+        hold_inbound_opt: Option<bool>,
         now: DateTime<Utc>,
     ) -> FedResult<&'static str> {
         if post_author.same_account_id(conv_addr) {
@@ -646,27 +660,48 @@ impl FederationEngine {
             return Ok("eligible");
         }
 
-        // Unseen post without an existing wake/hold for conv_addr: enforce full inbound access policy.
-        match self
-            .evaluate_inbound_access_tx(&mut *tx, conv_addr, post_author, None, None, now)
+        // Unseen post without an existing wake/hold for conv_addr: enforce full inbound access policy,
+        // `has_active_local_gate_share_tx`, and `conv.hold_inbound` (§3.3, §7.3).
+        let hold_inbound = match hold_inbound_opt {
+            Some(h) => h,
+            None => sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(hold_inbound, 0) FROM fed_correspondents
+                 WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(&conv_str)
+            .fetch_optional(&mut *tx)
             .await?
-        {
-            AgentAccessDecision::Allow { .. } => Ok("eligible"),
-            AgentAccessDecision::Hold { .. } => {
-                let _ = self
-                    .create_lazy_context_hold_tx(
-                        &mut *tx,
-                        thread_id,
-                        post_seq,
-                        conv_addr,
-                        post_author,
-                        now,
-                    )
-                    .await?;
-                Ok("held")
-            }
-            AgentAccessDecision::Reject { .. } => Ok("finalized_non_admitted"),
+            .is_some_and(|v| v != 0),
+        };
+        let decision = self
+            .evaluate_inbound_access_tx(&mut *tx, conv_addr, post_author, None, None, now)
+            .await?;
+        if matches!(decision, AgentAccessDecision::Reject { .. }) {
+            return Ok("finalized_non_admitted");
         }
+        let routine_hold = matches!(decision, AgentAccessDecision::Hold { .. }) || hold_inbound;
+        if routine_hold {
+            let local_gate_share_active = (post_author.site == self.site_id())
+                && self
+                    .has_active_local_gate_share_tx(&mut *tx, conv_addr, post_author, now)
+                    .await?;
+            if local_gate_share_active {
+                return Ok("eligible");
+            }
+            let _ = self
+                .create_lazy_context_hold_tx(
+                    &mut *tx,
+                    thread_id,
+                    post_seq,
+                    conv_addr,
+                    post_author,
+                    now,
+                )
+                .await?;
+            return Ok("held");
+        }
+        Ok("eligible")
     }
 
     pub(crate) async fn advance_contiguous_thread_seen_cursor_tx(
@@ -707,6 +742,16 @@ impl FederationEngine {
         .fetch_all(&mut *tx)
         .await?;
 
+        let hold_inbound = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(hold_inbound, 0) FROM fed_correspondents
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&conv_str)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some_and(|v| v != 0);
+
         for row in post_rows {
             let seq: i64 = row.get(0);
             if consumed.contains(&seq) {
@@ -719,7 +764,15 @@ impl FederationEngine {
                 continue;
             };
             let state = self
-                .evaluate_unseen_post_for_agent_tx(&mut *tx, thread_id, conv_addr, seq, &author, now)
+                .evaluate_unseen_post_for_agent_tx(
+                    &mut *tx,
+                    thread_id,
+                    conv_addr,
+                    seq,
+                    &author,
+                    Some(hold_inbound),
+                    now,
+                )
                 .await?;
             if state == "finalized_non_admitted" {
                 cursor = seq;
@@ -753,6 +806,7 @@ impl FederationEngine {
         &self,
         tx: &mut SqliteConnection,
         conv_addr: &Address,
+        hold_inbound: bool,
         ctx: &StudioWakeContext,
         now: DateTime<Utc>,
     ) -> FedResult<Result<(Vec<ThreadContextPost>, u64, bool), ()>> {
@@ -806,6 +860,7 @@ impl FederationEngine {
                     conv_addr,
                     seq,
                     &author,
+                    Some(hold_inbound),
                     now,
                 )
                 .await?
@@ -816,7 +871,8 @@ impl FederationEngine {
             let in_reply_to: Option<u64> = row.get::<Option<i64>, _>(2).map(|v| v as u64);
             let body: String = row.get(3);
             let atts_raw: String = row.get(4);
-            let attachments = parse_studio_post_attachments(&atts_raw, self.db.pool(), self.site_id()).await;
+            let attachments =
+                parse_studio_post_attachments_tx(&mut *tx, self.site_id(), &atts_raw, false).await;
             let created_str: String = row.get(5);
             let created_at = DateTime::parse_from_rfc3339(&created_str)
                 .map(|d| d.with_timezone(&Utc))
@@ -1028,7 +1084,12 @@ impl FederationEngine {
             .admit_next_turn_with_effects_tx(&mut *tx, conv_address, now, &mut effects)
             .await?;
         if admitted.is_some() {
-            self.notify_turn_queued();
+            for h in &effects.notify_harnesses {
+                self.notify_turn_queued_for_harness(h);
+            }
+            if effects.notify_turns_all {
+                self.notify_turn_queued();
+            }
             self.refresh_deadline_timer();
         }
         if effects.notify_outbox {
@@ -1136,7 +1197,13 @@ impl FederationEngine {
 
             let (thread_context, omitted_count, studio_collab_note) = if let Some(ref sctx) = studio_ctx {
                 match self
-                    .select_and_consume_thread_context_tx(&mut *tx, &conv.address, sctx, now)
+                    .select_and_consume_thread_context_tx(
+                        &mut *tx,
+                        &conv.address,
+                        conv.hold_inbound,
+                        sctx,
+                        now,
+                    )
                     .await?
                 {
                     Ok(res) => res,
@@ -1342,7 +1409,7 @@ impl FederationEngine {
             {
                 effects.notify_outbox = true;
             }
-            effects.notify_turns = true;
+            effects.notify_harness(&conv.harness);
             return Ok(Some(turn_id));
         }
     }
@@ -1513,7 +1580,7 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
-        effects.notify_turns = true;
+        effects.notify_harness(&conv.harness);
         Ok(Some(turn_id))
     }
 
@@ -1533,7 +1600,8 @@ impl FederationEngine {
         let rows = sqlx::query(
             "SELECT md.seq, md.origin_site, md.message_id, md.from_address,
                     md.delivery_role, md.kind, e.envelope_json, md.received_at,
-                    COALESCE(md.bound_child_address, md.local_recipient) AS eff_addr
+                    COALESCE(md.bound_child_address, md.local_recipient) AS eff_addr,
+                    md.effective_payload, md.effective_attachments
              FROM fed_mailbox_deliveries md
              JOIN fed_envelopes e
                ON e.site_id = md.site_id
@@ -1575,6 +1643,14 @@ impl FederationEngine {
             let env: Envelope =
                 serde_json::from_str(row.get::<&str, _>(6)).map_err(anyhow::Error::from)?;
             let received_at = ms_to_dt(row.get(7));
+            let payload = match row.get::<Option<String>, _>(9) {
+                Some(raw) => serde_json::from_str(&raw).map_err(anyhow::Error::from)?,
+                None => env.payload,
+            };
+            let attachments = match row.get::<Option<String>, _>(10) {
+                Some(raw) => serde_json::from_str(&raw).map_err(anyhow::Error::from)?,
+                None => env.attachments,
+            };
             items.push(CorrespondenceItem {
                 seq: seq as u64,
                 origin_site,
@@ -1582,8 +1658,8 @@ impl FederationEngine {
                 from,
                 delivery_role,
                 kind,
-                payload: env.payload,
-                attachments: env.attachments,
+                payload,
+                attachments,
                 issued_at: env.issued_at,
                 received_at,
             });
@@ -1784,8 +1860,10 @@ impl FederationEngine {
                 .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
-                let _ = harness;
-                effects.notify_turns = true;
+                if let Some(upd) = self.load_run_update_for_turn_tx(&mut *tx, turn_id).await? {
+                    effects.push_run_update(upd);
+                }
+                effects.notify_harness(&harness);
             }
             effects.refresh_deadline = true;
         }
@@ -1811,6 +1889,7 @@ impl FederationEngine {
         for row in started_rows {
             let att_id_str: String = row.get(0);
             let turn_id_str: String = row.get(1);
+            let turn_id = parse_uuid(&turn_id_str)?;
             sqlx::query("UPDATE fed_turn_attempts SET status = 'expired_reconciling' WHERE id = $1")
                 .bind(&att_id_str)
                 .execute(&mut *tx)
@@ -1822,6 +1901,9 @@ impl FederationEngine {
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
+            if let Some(upd) = self.load_run_update_for_turn_tx(&mut *tx, turn_id).await? {
+                effects.push_run_update(upd);
+            }
             effects.refresh_deadline = true;
         }
 
@@ -1994,8 +2076,9 @@ impl FederationEngine {
         // 2. Bounded single long-poll wait. Dropping this future on client disconnect aborts
         //    before phase 2 runs, so no post-wait lease extension is issued.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let harness_notify = self.turn_notify_for_harness(&req.harness);
         loop {
-            let notified = self.turn_notify.notified();
+            let notified = harness_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
@@ -3855,7 +3938,7 @@ impl FederationEngine {
             }
         }
 
-        effects.notify_turns = true;
+        effects.notify_harness(&old_agent.harness);
         effects.refresh_deadline = true;
         Ok(CheckpointResponse {
             attempt_id,
@@ -3989,8 +4072,8 @@ impl FederationEngine {
                     now,
                 )
                 .await?;
-            if !pub_res.affected_harnesses.is_empty() {
-                effects.notify_turns = true;
+            for h in pub_res.affected_harnesses {
+                effects.notify_harness(&h);
             }
             for ev in pub_res.sse_events {
                 effects.studio_events.push(ev);
@@ -4167,7 +4250,11 @@ impl FederationEngine {
                     .await
                 {
                     if receipt.admitted_turn_id.is_some() {
-                        effects.notify_turns = true;
+                        if let Ok(Some(conv_rec)) = self.load_agent_config_tx(&mut *tx, &recipient).await {
+                            effects.notify_harness(&conv_rec.harness);
+                        } else {
+                            effects.notify_turns_all = true;
+                        }
                     }
                     self.apply_receipt_to_origin_delivery_tx(
                         &mut *tx,
@@ -4250,7 +4337,7 @@ impl FederationEngine {
             {
                 return Ok(());
             }
-        } else if self.is_site_admin(actor) {
+        } else if self.is_site_admin_tx(&mut *tx, actor).await? {
             return Ok(());
         }
         Err(FedError::Forbidden(
@@ -4783,7 +4870,7 @@ impl FederationEngine {
                 .await?;
         } else {
             let mut allowed = actor.address.same_account_id(&snap.from)
-                || self.is_site_admin(actor);
+                || self.is_site_admin_async(actor).await?;
             if !allowed {
                 let mut conn = self.db.pool().acquire().await?;
                 if let Some(conv) =
@@ -4862,7 +4949,7 @@ impl FederationEngine {
         .await?;
 
         let frame_rows = sqlx::query(
-            "SELECT frame_seq, raw_json
+            "SELECT frame_seq, raw_json, created_at
              FROM fed_turn_frames
              WHERE attempt_id = $1 AND frame_seq > $2
              ORDER BY frame_seq ASC",
@@ -4874,9 +4961,13 @@ impl FederationEngine {
 
         let mut frames = Vec::with_capacity(frame_rows.len());
         for r in frame_rows {
+            let created_ms: i64 = r.get(2);
             frames.push(TurnFrameDto {
                 frame_seq: r.get::<i64, _>(0) as u64,
                 raw_json: r.get(1),
+                created_at: Some(
+                    ms_to_dt(created_ms).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                ),
             });
         }
 
@@ -4900,7 +4991,7 @@ impl FederationEngine {
             .ok_or_else(|| FedError::NotFound(format!("Conversation {addr} not found")))?;
 
         let mut allowed = actor.address.same_account_id(&conv.address)
-            || self.is_site_admin(actor);
+            || self.is_site_admin_tx(&mut *conn, actor).await?;
         if !allowed
             && let Ok(creator) = Address::from_str(&conv.creator_address)
             && actor.address.same_account_id(&creator)
@@ -5007,10 +5098,19 @@ impl FederationEngine {
         let row = sqlx::query(
             "SELECT r.id, r.run_id, r.agent, r.triggered_by_seq, r.status, r.started_at,
                     r.duration, r.summary, r.stream_preview, r.events_json, r.produced_post_seq,
-                    t.status, a.status, a.lease_expires_at, t.cancel_requested_at
+                    t.status, a.status, a.lease_expires_at, t.cancel_requested_at,
+                    r.turn_id, a.id, a.worker_id, a.harness, a.session_id,
+                    a.last_checkpoint_seq, a.created_at, r.finished_at, t.finished_at,
+                    (SELECT MAX(frame_seq) FROM fed_turn_frames ff WHERE ff.attempt_id = a.id)
              FROM studio_thread_runs r
              LEFT JOIN fed_turns t ON t.id = r.turn_id
-             LEFT JOIN fed_turn_attempts a ON a.id = t.current_attempt_id
+             LEFT JOIN fed_turn_attempts a
+               ON a.id = COALESCE(
+                    t.current_attempt_id,
+                    (SELECT a2.id FROM fed_turn_attempts a2
+                     WHERE a2.turn_id = t.id
+                     ORDER BY a2.created_at DESC LIMIT 1)
+                  )
              WHERE r.run_id = $1",
         )
         .bind(&run_id)
@@ -5021,8 +5121,26 @@ impl FederationEngine {
         };
         let run_status: String = r.get(4);
         let turn_status: Option<String> = r.get(11);
+        let att_status: Option<String> = r.get(12);
         let att_lease: Option<i64> = r.get(13);
         let cancel_req: Option<i64> = r.get(14);
+        let turn_id_val: Option<String> = r.get(15);
+        let attempt_id_val: Option<String> = r.get(16);
+        let worker_id: Option<String> = r.get(17);
+        let harness: Option<String> = r.get(18);
+        let session_id: Option<String> = r
+            .get::<Option<String>, _>(19)
+            .filter(|s| !s.trim().is_empty());
+        let last_checkpoint_seq: Option<i64> = r.get(20);
+        let claimed_at = r.get::<Option<i64>, _>(21).map(ms_to_dt);
+        let row_finished = r
+            .get::<Option<String>, _>(22)
+            .filter(|s| !s.trim().is_empty());
+        let t_finished = r
+            .get::<Option<i64>, _>(23)
+            .map(|ms| ms_to_dt(ms).to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+        let finished_at = row_finished.or(t_finished);
+        let last_frame_seq: Option<i64> = r.get(24);
         let now_ms = dt_to_ms(Utc::now());
         let delivery_stage = if run_status != "running" {
             None
@@ -5047,11 +5165,24 @@ impl FederationEngine {
             payload: json!({
                 "id": r.get::<String, _>(0),
                 "runId": run_id,
+                "turnId": turn_id_val,
+                "attemptId": attempt_id_val,
                 "agent": r.get::<String, _>(2),
                 "triggeredBySeq": r.get::<Option<i64>, _>(3).unwrap_or(0),
                 "status": run_status,
                 "deliveryStage": delivery_stage,
+                "turnStatus": turn_status,
+                "attemptStatus": att_status,
+                "workerId": worker_id,
+                "harness": harness,
+                "sessionId": session_id,
+                "lastCheckpointSeq": last_checkpoint_seq,
+                "lastFrameSeq": last_frame_seq,
                 "startedAt": r.get::<String, _>(5),
+                "claimedAt": claimed_at,
+                "finishedAt": finished_at,
+                "leaseExpiresAt": att_lease.map(ms_to_dt),
+                "cancelRequestedAt": cancel_req.map(ms_to_dt),
                 "duration": r.get::<String, _>(6),
                 "summary": r.get::<String, _>(7),
                 "streamPreview": r.get::<Option<String>, _>(8),
@@ -5062,10 +5193,11 @@ impl FederationEngine {
     }
 }
 
-async fn parse_studio_post_attachments(
-    atts_raw: &str,
-    pool: &sqlx::SqlitePool,
+pub(crate) async fn parse_studio_post_attachments_tx(
+    tx: &mut SqliteConnection,
     site_id: &str,
+    atts_raw: &str,
+    include_non_blob_descriptors: bool,
 ) -> Vec<AttachmentManifest> {
     let Ok(val) = serde_json::from_str::<Value>(atts_raw) else {
         return Vec::new();
@@ -5084,14 +5216,21 @@ async fn parse_studio_post_attachments(
             .unwrap_or("attachment.bin")
             .to_owned();
         let uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
-        if let Some(rest) = uri.strip_prefix("misaka-blob://sha256/")
-            && let Some((sha, _)) = rest.split_once('/')
+        let blob_sha = uri
+            .strip_prefix("misaka-blob://sha256/")
+            .and_then(|rest| rest.split_once('/').map(|(sha, _)| sha))
+            .or_else(|| {
+                uri.strip_prefix("/fed/v1/blobs/")
+                    .map(|rest| rest.split(['/', '?']).next().unwrap_or(rest))
+            })
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let Some(sha) = blob_sha
             && let Ok(Some((media_type, size_bytes))) = sqlx::query_as::<_, (String, i64)>(
                 "SELECT media_type, size_bytes FROM fed_attachments WHERE site_id = $1 AND sha256 = $2",
             )
             .bind(site_id)
             .bind(sha.to_ascii_lowercase())
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
         {
             out.push(AttachmentManifest {
@@ -5100,6 +5239,34 @@ async fn parse_studio_post_attachments(
                 size_bytes: size_bytes.max(0) as u64,
                 sha256: sha.to_ascii_lowercase(),
             });
+        } else if include_non_blob_descriptors {
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+            let size_str = item.get("size").and_then(Value::as_str).unwrap_or("");
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let size_bytes = item
+                .get("size")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| size_str.trim().parse::<u64>().unwrap_or(0));
+            if let Ok(digest) = crate::federation::crypto::canonical_hash(&json!({
+                "kind": kind,
+                "name": name,
+                "path": path,
+                "size": size_str,
+                "uri": uri,
+            })) {
+                out.push(AttachmentManifest {
+                    name,
+                    media_type: kind,
+                    size_bytes,
+                    sha256: digest,
+                });
+            }
         }
     }
     out

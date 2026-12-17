@@ -76,6 +76,10 @@ def _sample_claimed_turn(
 class TestConfigAndWorkspaces(unittest.TestCase):
     def test_config_precedence_and_fail_fast_permission(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            fake_bwrap = pathlib.Path(tmp) / "fake-bwrap"
+            fake_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bwrap, 0o755)
+
             cfg_path = pathlib.Path(tmp) / "misakas.json"
             cfg_path.write_text(
                 json.dumps(
@@ -95,7 +99,7 @@ class TestConfigAndWorkspaces(unittest.TestCase):
                             "session_idle_ttl_secs": 90,
                         },
                         "sandbox": {
-                            "bwrap_bin": "/usr/bin/bwrap",
+                            "bwrap_bin": str(fake_bwrap),
                             "mask_paths": ["/opt/secret", "/run/spire"],
                             "harness_state_dirs": ["~/.gemini/antigravity-cli"],
                         },
@@ -123,7 +127,7 @@ class TestConfigAndWorkspaces(unittest.TestCase):
                 self.assertEqual(cfg.max_concurrency, 6)
                 self.assertEqual(cfg.max_warm_sessions, 3)
                 self.assertEqual(cfg.session_idle_ttl_secs, 90)
-                self.assertEqual(cfg.bwrap_bin, "/usr/bin/bwrap")
+                self.assertEqual(cfg.bwrap_bin, str(fake_bwrap))
                 self.assertEqual(cfg.sandbox_mask_paths, ["/opt/secret", "/run/spire"])
                 self.assertEqual(
                     cfg.harness_state_dirs,
@@ -191,6 +195,35 @@ class TestConfigAndWorkspaces(unittest.TestCase):
             )
             with unittest.mock.patch.dict(
                 os.environ, {"MISAKAS_CONFIG_FILE": str(bad_cfg)}, clear=True
+            ):
+                with self.assertRaises(ValueError):
+                    mw.load_worker_config("codex")
+
+            # 6. Fail-fast on missing or non-executable bwrap_bin and file-as-directory paths
+            with unittest.mock.patch.dict(
+                os.environ, {"MISAKAS_BWRAP_BIN": f"{tmp}/missing-bwrap"}, clear=True
+            ):
+                with self.assertRaises(ValueError):
+                    mw.load_worker_config("codex")
+
+            nonexec_bwrap = pathlib.Path(tmp) / "nonexec-bwrap"
+            nonexec_bwrap.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(nonexec_bwrap, 0o644)
+            with unittest.mock.patch.dict(
+                os.environ, {"MISAKAS_BWRAP_BIN": str(nonexec_bwrap)}, clear=True
+            ):
+                with self.assertRaises(ValueError):
+                    mw.load_worker_config("codex")
+
+            bad_ws_file = pathlib.Path(tmp) / "not-a-dir"
+            bad_ws_file.write_text("file", encoding="utf-8")
+            with unittest.mock.patch.dict(
+                os.environ, {"MISAKAS_WORKSPACES_DIR": str(bad_ws_file)}, clear=True
+            ):
+                with self.assertRaises(ValueError):
+                    mw.load_worker_config("codex")
+            with unittest.mock.patch.dict(
+                os.environ, {"MISAKAS_STATE_DIR": str(bad_ws_file)}, clear=True
             ):
                 with self.assertRaises(ValueError):
                     mw.load_worker_config("codex")
@@ -476,6 +509,8 @@ class TestSandboxAndProcessSpawner(unittest.TestCase):
         time.sleep(0.15)
         self.assertIsNone(proc.poll())
         self.assertEqual(os.getpgid(proc.pid), proc.pid)
+        self.assertEqual(os.getsid(proc.pid), proc.pid)
+        self.assertNotEqual(os.getsid(proc.pid), os.getsid(os.getpid()))
 
         out_lines: list[str] = []
         err_lines: list[str] = []
@@ -770,7 +805,8 @@ class TestAttemptCheckpointer(unittest.TestCase):
             self.assertEqual(recorded[-1][1]["checkpoint_seq"], 3)
             self.assertEqual(recorded[-1][1]["raw_frames"], ["frame-3"])
 
-            # Steer deduplication: steer_seq=1 was only enqueued ONCE despite seq=0 and seq=1 responses
+            # Steer deduplication: steer_seq=1 was only enqueued ONCE despite seq=0 and seq=1 responses;
+            # polling does NOT advance acked_steer_seq until adapter explicitly acks dispatch.
             ctx = mw.TurnContext(cfg, claimed, client, cp, tmp, "full-access")
             ev1 = ctx.poll_control()
             ev2 = ctx.poll_control()
@@ -778,6 +814,9 @@ class TestAttemptCheckpointer(unittest.TestCase):
             self.assertEqual(ev1.steer_seq, 1)
             self.assertEqual(ev2.steer_seq, 2)
             self.assertIsNone(ev3)
+            self.assertEqual(cp.acked_steer_seq, 0)
+            ctx.ack_steer(ev1.steer_seq)
+            ctx.ack_steer(ev2.steer_seq)
             self.assertEqual(cp.acked_steer_seq, 2)
             self.assertEqual(max_inflight, 1)
 
@@ -1591,6 +1630,64 @@ class TestWorkerClaimLoopIntegration(unittest.TestCase):
             self.assertEqual(len(sent), 1)
             self.assertEqual(sent[0]["state"], "failed")
             self.assertEqual(sent[0]["raw_frames"], [])
+
+    def test_per_attempt_abort_does_not_fallback_to_global_abort_and_shutdown_race_skips_enter_running(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = mw.WorkerConfig(
+                harness_name="codex",
+                worker_id="w-iso",
+                server_url="http://127.0.0.1:0",
+                workspaces_dir=tmp,
+            )
+            claimed = _sample_claimed_turn(attempt_id="att-iso", session_id="s-iso")
+
+            class PerAttemptAdapter:
+                harness_name = "codex"
+                supports_steer = False
+                supports_per_attempt_abort = True
+                global_abort_calls = 0
+
+                def execute_turn(self, ctx: mw.TurnContext) -> mw.TurnResult:
+                    raise AssertionError("execute_turn should not run when stop_ev is set")
+
+                def abort_execution(self) -> None:
+                    self.global_abort_calls += 1
+
+            class LeaseTermClient(mw.WorkerClient):
+                def __init__(self) -> None:
+                    super().__init__("http://127.0.0.1:0")
+
+                def checkpoint(self, attempt_id, req=None, *, raw_body=None):
+                    raise mw.LeaseTerminated("409 conflict")
+
+            adapter = PerAttemptAdapter()
+            cp = mw.AttemptCheckpointer(
+                config=cfg,
+                client=LeaseTermClient(),
+                claimed_turn=claimed,
+                adapter=adapter,
+                effective_permission="full-access",
+            )
+            # With _abort_handler unset (pre-spawn or post-finally), _invoke_abort must NOT call global abort_execution()
+            self.assertFalse(cp.enter_running())
+            self.assertEqual(adapter.global_abort_calls, 0)
+
+            # Startup race: if stop_ev is set before checkpointer attaches, execute_claimed_attempt exits without enter_running
+            stop_ev = threading.Event()
+            active_mu = threading.Lock()
+            handle = mw._AttemptHandle(attempt_id="att-iso", identity=("site-a", "1"))
+            stop_ev.set()
+            res = mw.execute_claimed_attempt(
+                cfg,
+                LeaseTermClient(),
+                claimed,
+                adapter,
+                handle=handle,
+                stop_ev=stop_ev,
+                active_mu=active_mu,
+            )
+            self.assertIsNone(res)
+            self.assertIsNone(handle.checkpointer)
 
 
 if __name__ == "__main__":

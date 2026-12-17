@@ -22,7 +22,7 @@ function deriveThreadTitleFromPrompt(prompt: string, defaultTitle: string): stri
   const stripped =
     firstLine
       .replace(
-        /^(?:@[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)?(?:@[A-Za-z0-9._-]+)?[\s,:;-]*)+/,
+        /^(?:@[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)?(?:@[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)?)?[\s,:;-]*)+/,
         '',
       )
       .trim() || firstLine;

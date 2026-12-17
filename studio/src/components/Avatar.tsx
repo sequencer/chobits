@@ -1,5 +1,6 @@
 import type { JSX, KeyboardEvent, MouseEvent } from 'react';
 import { useStudio } from '../api/studioContext';
+import { isDeletedSentinelAddress } from '../api/wakePlan';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { getAvatarDataUri } from '../lib/superformulaAvatar';
 
@@ -34,7 +35,8 @@ export function Avatar({
 }: AvatarProps): JSX.Element {
   const { getIdentity, identityPopover, setIdentityPopover } = useStudio();
   const cleanAddr = address.replace(/^@/, '');
-  const identity = getIdentity(cleanAddr) ?? getIdentity(address);
+  const isDeleted = isDeletedSentinelAddress(cleanAddr);
+  const identity = isDeleted ? undefined : (getIdentity(cleanAddr) ?? getIdentity(address));
   const kindClass = identity?.kind === 'agent' ? 'agent' : 'human';
   const px = SIZE_PX[size];
   const src = getAvatarDataUri(identity?.address || cleanAddr || address);
@@ -43,6 +45,7 @@ export function Avatar({
   const canOpenPopover =
     !hasCustomClick &&
     !disablePopover &&
+    !isDeleted &&
     !cleanAddr.startsWith('thread.') &&
     !address.startsWith('thread.') &&
     !cleanAddr.startsWith('project:') &&

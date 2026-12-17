@@ -1,5 +1,9 @@
 import { createContext, useContext } from 'react';
 import type {
+  AncestorHoldWarningDetails,
+  HoldHashBinding,
+} from './httpClient';
+import type {
   AgentTriggerPolicy,
   ApprovalHistoryItem,
   Attachment,
@@ -35,6 +39,17 @@ import type {
   WorkspaceFile,
   WorkspaceGitRepo,
 } from '../types/models';
+
+export interface MailGateDecisionOptions {
+  confirmAncestorApproval?: boolean;
+  confirmedAncestorHolds?: HoldHashBinding[];
+  confirmRejectedAncestors?: boolean;
+}
+
+export type MailGateDecisionResult =
+  | { ok: true }
+  | { ok: false; conflict: AncestorHoldWarningDetails }
+  | { ok: false; error: string };
 
 export interface StudioApi {
   // Navigation & UI state actions
@@ -154,7 +169,13 @@ export interface StudioApi {
   submitPost(threadId: string): boolean;
   steerAgentRun(threadId: string, runId: string, instruction: string): void;
   cancelAgentRun(threadId: string, runId: string): void;
-  compactAgentContext(threadId: string, agentAddress: string, currentUsedTokens: number): void;
+  reconcileAgentRun(
+    threadId: string,
+    runId: string,
+    outcome: 'completed' | 'failed' | 'cancelled' | 'uncertain',
+    summary?: string,
+  ): void;
+  hydrateRunFrames(threadId: string, runId: string): void;
   toggleConversationGroupCollapsed(threadId: string, groupKey: string, defaultCollapsed: boolean): void;
   setAllPreviousGroupsCollapsed(threadId: string, allKeys: string[], lastKey: string | null, collapsed: boolean): void;
   toggleRedditCommentCollapsed(threadId: string, postSeq: number, defaultCollapsed: boolean): void;
@@ -165,7 +186,8 @@ export interface StudioApi {
     holdId: string,
     action: 'release' | 'reject',
     grantPolicy?: ResourceSharePolicy,
-  ): void;
+    options?: MailGateDecisionOptions,
+  ): Promise<MailGateDecisionResult>;
   canDecideMailHold(hold: MailGateHold, viewerAddr?: string): boolean;
   setSenderPaused(agentAddress: string, paused: boolean, reason?: string): void;
   setTargetInboundHold(agentAddress: string, holdInbound: boolean): void;
