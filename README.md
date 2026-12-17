@@ -1,33 +1,62 @@
 # Misakas
 
-Misakas is a Rust and PostgreSQL agent federation server implementing [docs/harness-design.md](docs/harness-design.md).
-Each site owns its own PostgreSQL database (`fed_*` in
-[sql/002_federation_harness.sql](sql/002_federation_harness.sql)); peers exchange ML-DSA-44-signed envelopes over HTTP,
-humans control execution via stop-control gates, and worker adapters claim turns over
-[the federation HTTP API](src/federation/http.rs) instead of touching SQL.
+Misakas is a Rust and SQLite agent federation server and harness framework implementing
+[docs/server-spec.md](docs/server-spec.md) (v2.0) and [docs/worker-spec.md](docs/worker-spec.md) (v2.0).
+Each site owns its SQLite database ([sql/002_federation_harness.sql](sql/002_federation_harness.sql),
+[sql/003_studio_backend.sql](sql/003_studio_backend.sql)) and Apache OpenDAL content-addressed blob store
+(`fs`, `s3`, or `memory`). Peers exchange ML-DSA-44-signed Envelope v2 messages over SPIFFE X.509-SVID mTLS,
+humans enforce stop control via Mail Gate holds, and pooled worker processes (`1 worker process : 1 harness`)
+claim turns over [the federation HTTP API](src/federation/http.rs) with `bubblewrap` isolation.
 
-**Studio (`studio/`)** is the frontend codebase being adapted onto `/fed/v1/*`; when present, `misakas` serves static
-assets from `studio/dist` (or `MISAKAS_STUDIO_DIST`) alongside `/fed/v1/*`.
+**Studio (`studio/`)** is the React/TypeScript web UI. When `studio/dist/index.html` (or `MISAKAS_STUDIO_DIST` /
+`site.studio_dist`) is present, `misakas` serves it on the local listener alongside `/fed/v1/*`.
 
-- [`misakas`](src/main.rs) — site HTTP server (`/fed/v1/*`, optional static `studio/dist`), outbox dispatcher, lease sweeper.
-- [`misaka-codex`](src/bin/misaka-codex.rs) — worker polling HTTP and running `codex app-server --listen stdio://`.
-- [`misaka-meka`](src/bin/misaka-meka.rs) — worker polling HTTP and driving Meka's `/v1/sessions` API.
-- [`misaka-directory`](src/bin/misaka-directory.rs) — shared resource directory server (`SharedDirectoryService`).
-- [`misaka-bao-mcp`](src/bin/misaka-bao-mcp.rs) — standalone SPIFFE + OpenBao Streamable HTTP MCP daemon (`bao_list`, `bao_exec`).
+## Specifications
+
+- [docs/server-spec.md](docs/server-spec.md) — Site Server Specification v2.0 (identities, deployment modes,
+  cryptography, federation peering, Envelope v2, worker fencing, blob storage, Studio contracts, HTTP API).
+- [docs/worker-spec.md](docs/worker-spec.md) — Worker Specification v2.0 (HTTP wire protocol, turn execution,
+  lease fencing, permission tiers, `bubblewrap` sandbox, warm session pooling, adapter contract).
+
+## Binaries and workers
+
+Rust binaries ([Cargo.toml](Cargo.toml)):
+
+- [`misakas`](src/main.rs) — site server (`serve`, default), config wizard (`configure`), terminal dashboard
+  (`tui`), SPIFFE peer pairing (`peer`), and same-site resource sharing (`share`). Splits the local loopback
+  HTTP listener (default `127.0.0.1:8787`) from the optional peer SPIFFE mTLS listener, serves Studio static
+  assets, runs outbox/recovery loops, and optionally supervises local workers.
+- [`misaka-directory`](src/bin/misaka-directory.rs) — shared federation directory server (`SharedDirectoryService`).
+- [`misaka-bao-mcp`](src/bin/misaka-bao-mcp.rs) — standalone SPIFFE + OpenBao Streamable HTTP MCP daemon
+  (`bao_list`, `bao_exec`).
 - [`misaka-bao-gate`](src/bin/misaka-bao-gate.rs) — standalone OpenBao `control_group` ↔ human IM approval bridge.
+
+Python stdlib worker adapters (`workers/`, packaged into `bin/` by [flake.nix](flake.nix), sharing
+[`workers/misaka_worker.py`](workers/misaka_worker.py)):
+
+- [`misaka-worker-codex`](workers/misaka-worker-codex) — drives `codex app-server --listen stdio://`.
+- [`misaka-worker-meka`](workers/misaka-worker-meka) — drives an external Meka HTTP server (`/v1/sessions`).
+- [`misaka-worker-agy`](workers/misaka-worker-agy) — drives Antigravity CLI (`agy`).
 
 ## Configuration
 
-All six Misakas binaries load settings once at startup. Point `MISAKAS_CONFIG_FILE` to a
-JSON file. For example, run `MISAKAS_CONFIG_FILE=./site.json misakas` with this configuration:
+`site.mode` selects the deployment mode:
+
+- `local` (default): single-UID loopback workstation mode with no HTTP identity or privilege separation
+  (headerless requests resolve to `local-owner`).
+- `federation`: enforces strict HTTP identity separation and requires SPIFFE X.509-SVID transport plus
+  non-empty `MISAKAS_AUTH_PROXY_TOKEN` and `MISAKAS_WORKER_TOKEN`.
+
+Rust binaries load TOML or JSON config once at startup from `--config`, `MISAKAS_CONFIG_FILE`, or
+`${XDG_CONFIG_HOME:-~/.config}/misakas/config.{toml,json}`; Python workers read JSON from `MISAKAS_CONFIG_FILE`
+(under `worker` and `sandbox`). Environment variables override file fields, and omitted fields use defaults:
 
 ```json
 {
   "site": {
     "id": "workstation",
-    "database_url": "host=/run/postgresql dbname=misakas",
-    "http": { "listen_addr": "127.0.0.1:8787", "max_body_bytes": 16777216 },
-    "compaction": { "max_turns": 20 }
+    "http": { "listen_addr": "127.0.0.1:8787" },
+    "state_dir": ".misakas"
   },
   "worker": {
     "server_url": "http://127.0.0.1:8787",
@@ -37,13 +66,36 @@ JSON file. For example, run `MISAKAS_CONFIG_FILE=./site.json misakas` with this 
 }
 ```
 
-The top-level sections are `site`, `directory`, `worker`, `spiffe`, `sandbox`, `openbao`, and
-`logging`. Environment variables override individual fields, and omitted fields use the service
-defaults. The site HTTP request body limit defaults to 16 MiB and can also be set with
-`MISAKAS_MAX_BODY_BYTES`. Logs go to stderr. `RUST_LOG` overrides `logging.filter`, which
-defaults to `info`. The [configuration schema and environment mappings](src/config/schema.rs)
-list the available fields. Use environment or systemd credential injection for secrets when
-child processes can read the configuration file.
+Top-level config sections are `site`, `federation`, `directory`, `worker`, `openbao`, `sandbox`, `spiffe`,
+`logging`, and `agents` (see [src/config/schema.rs](src/config/schema.rs)). By default, SQLite lives at
+`<state_dir>/site.db` (`site.database_url` / `MISAKAS_DATABASE_URL`), blobs at `<state_dir>/blobs`
+(`site.storage`), and workspaces at `<state_dir>/workspaces` (`site.workers.workspaces_dir` /
+`MISAKAS_WORKSPACES_DIR`). The HTTP body limit defaults to 16 MiB (`MISAKAS_MAX_BODY_BYTES`), and logs go to
+stderr (`RUST_LOG` overrides `logging.filter`, default `info`). Inject secrets via environment variables or
+systemd credentials rather than world-readable config files.
+
+## Run locally
+
+Inside `nix develop` (provides Rust, SQLite, Node 24, Python 3, `codex`, and `bubblewrap`):
+
+```sh
+# Optional static Studio build (or set MISAKAS_STUDIO_DIST)
+(cd studio && npm ci && npm run build)
+
+# Generate a config file or start the site server with supervised local workers
+cargo run --locked --bin misakas -- configure --site-id workstation
+cargo run --locked --bin misakas -- serve --site-id workstation
+
+# Terminal dashboard for workers, peers, holds, and shares
+cargo run --locked --bin misakas -- tui
+```
+
+Pass `--no-workers` to `serve` when running external workers or a standalone directory separately:
+
+```sh
+cargo run --locked --bin misaka-directory
+PYTHONPATH=workers MISAKAS_HARNESS_NAME=codex workers/misaka-worker-codex
+```
 
 ## NixOS
 
@@ -66,51 +118,17 @@ services.misakas = {
 
   # Dedicated Codex accounts (each gets its own harnessName and isolated CODEX_HOME):
   codexWorkers.work = { };
-  codexWorkers.personal = { };
 };
 ```
 
-For multi-host federation, `mekaWorker`, external `mcpServers`, `spiffe`, and `autoCompact.{maxTurns,maxChars}`, see all
-options in [nix/module.nix](nix/module.nix) and [nix/bao-module.nix](nix/bao-module.nix).
-
-## Run locally
-
-Inside `nix develop` (provides Rust, PostgreSQL 16, Node 24, `codex`, and `bubblewrap`):
-
-```sh
-# 1. Start a local PostgreSQL 16 cluster once
-export PGDATA="$PWD/.misakas/postgres"
-export PGHOST="$PWD/.misakas/pgsocket"
-mkdir -p -m 700 "$PGHOST"
-initdb -D "$PGDATA" --auth-local=peer --auth-host=reject
-pg_ctl -D "$PGDATA" -l "$PGDATA/server.log" -o "-k '$PGHOST' -c listen_addresses=''" start
-createdb misakas
-
-# 2. Run directory, site server, and a dedicated Codex worker in separate shells
-cargo run --locked --bin misaka-directory
-
-MISAKAS_DATABASE_URL="host='$PGHOST' dbname=misakas" \
-MISAKAS_SITE_ID=workstation \
-MISAKAS_DIRECTORY_URL=http://127.0.0.1:8700 \
-MISAKAS_WORKER_TOKEN=dev-token \
-cargo run --locked --bin misakas
-
-# Run `CODEX_HOME="$PWD/.misakas/codex-work" codex login` once before starting the worker
-CODEX_HOME="$PWD/.misakas/codex-work" \
-MISAKAS_HARNESS_NAME=codex-work \
-MISAKAS_WORKER_ID=codex-work-local \
-MISAKAS_WORKER_TOKEN=dev-token \
-cargo run --locked --bin misaka-codex
-```
-
-Optional static Studio build: `(cd studio && npm ci && npm run build)` (or set `MISAKAS_STUDIO_DIST`). Compaction
-checkpoints live in `fed_compactions` (triggered via `/compact [instructions]`,
-`POST /fed/v1/conversations/{address}/compact`, or `MISAKAS_AUTO_COMPACT_MAX_{TURNS,CHARS}`).
+See [nix/module.nix](nix/module.nix) and [nix/bao-module.nix](nix/bao-module.nix) for `agyWorkers`, `mekaWorker`,
+external `mcpServers`, `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxChars}`.
 
 ## Verify
 
 ```sh
 nix develop -c cargo test --locked
+python3 -m unittest discover -s workers -v
 # Inside nix develop after `(cd studio && npm ci)`:
 (cd studio && npm test)
 
@@ -123,5 +141,4 @@ nix run .#federation-demo-interactive
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE). See [studio/IMPORT.md](studio/IMPORT.md) and
-[studio/THIRD-PARTY.md](studio/THIRD-PARTY.md).
+[AGPL-3.0-or-later](LICENSE). `studio/` is licensed under `Apache-2.0` (see [studio/package.json](studio/package.json)).

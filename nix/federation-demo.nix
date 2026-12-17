@@ -1,5 +1,5 @@
 # Multi-VM NixOS demonstration and integration test for the Misakas Federation Agent Framework
-# (`docs/harness-design.md`).
+# (`docs/server-spec.md`).
 #
 # Spins up four isolated NixOS VMs:
 #   - `directory`: Shared federation directory (`misaka-directory` on :8700)
