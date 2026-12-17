@@ -1,8 +1,8 @@
-//! Misakas Federation Agent Framework (`docs/harness-design.md`).
+//! Misakas v2 Site Server Federation Engine (`docs/server-spec.md`).
 //!
-//! One message model, one execution queue per site, SQLite-backed durable state,
-//! signed JSON envelopes over HTTP/HTTPS, human stop-control gates, fenced worker leases,
-//! and portable canonical history for cross-harness handoff (`misaka-codex` <-> `misaka-meka`).
+//! One message model, one execution queue per conversation, SQLite-backed durable state,
+//! signed ML-DSA-44 v2 JSON envelopes over HTTP/SPIFFE mTLS, Mail Gate controls, fenced
+//! worker leases, and event-driven deadline materialization.
 
 pub mod blobs;
 pub mod crypto;
@@ -19,18 +19,17 @@ pub mod types;
 pub mod worker_api;
 pub mod workspace_fs;
 
-use crate::config::{AutoPublishSpec, SiteSettings};
+use crate::config::{AutoPublishSpec, DeploymentMode, ManagedWorkerSpec, SiteSettings};
 use crate::federation::blobs::{BlobStorageConfig, BlobStore};
 use crate::federation::db::{dt_to_ms, ms_to_dt, open_sqlite_pool, parse_json, to_json};
 use crate::spiffe::SpiffeTransport;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use crypto::SiteIdentity;
 use db::FedDb;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -61,10 +60,13 @@ pub struct SiteConfig {
     /// SQLite database path or connection string owned exclusively by this site server.
     #[builder(setter(into))]
     pub database_url: String,
+    /// Site state directory (default `.misakas`).
+    #[builder(default, setter(into))]
+    pub state_dir: Option<PathBuf>,
     /// Optional OpenDAL blob storage configuration (defaults to Fs under state/db dir, or Memory for `:memory:`).
     #[builder(default, setter(into))]
     pub storage: Option<BlobStorageConfig>,
-    /// Root directory containing per-conversation worker workspaces (`<workspaces_dir>/<slug>`).
+    /// Root directory containing per-Thread and per-Conversation worker workspaces (`<workspaces_dir>/<slug>`).
     #[builder(default, setter(into))]
     pub workspaces_dir: Option<PathBuf>,
     /// Maximum single-blob size allowed on streaming uploads, imports, and remote fetches.
@@ -88,19 +90,22 @@ pub struct SiteConfig {
     /// Optional base64 ML-DSA-44 seed (useful for deterministic configs or restarts in tests).
     #[builder(default, setter(into))]
     pub signing_seed_b64: Option<String>,
-    /// Bearer token required on `/fed/v1/worker/*` endpoints (if None, loopback dev mode allows local workers).
+    /// Bearer token required on `/fed/v1/worker/*` endpoints (mandatory in `federation` mode).
     #[builder(default, setter(into))]
     pub worker_token: Option<String>,
-    /// Outbox polling interval.
-    #[builder(default = Duration::from_millis(250))]
+    /// Shared secret required from the reverse auth proxy on `federation` mode human requests.
+    #[builder(default, setter(into))]
+    pub auth_proxy_token: Option<String>,
+    /// Outbox polling interval (minimum backoff).
+    #[builder(default = Duration::from_millis(200))]
     pub outbox_poll_interval: Duration,
-    /// Lease sweeper interval.
+    /// Legacy field kept only for config test compatibility (unused in v2).
     #[builder(default = Duration::from_secs(2))]
     pub lease_sweep_interval: Duration,
-    /// Optional automatic compaction trigger: max uncompacted completed turns before queuing `/compact`.
+    /// Legacy field kept only for `config/mod.rs` test compatibility (unused in v2).
     #[builder(default, setter(into))]
     pub auto_compact_max_turns: Option<usize>,
-    /// Optional automatic compaction trigger: max uncompacted canonical characters before queuing `/compact`.
+    /// Legacy field kept only for `config/mod.rs` test compatibility (unused in v2).
     #[builder(default, setter(into))]
     pub auto_compact_max_chars: Option<usize>,
     /// Optional hot-reloading SPIFFE X.509-SVID source for mTLS peering and directory auth.
@@ -117,26 +122,37 @@ pub struct SiteConfig {
     pub directory_spiffe_path: String,
     /// Deployment mode (`local` for single-UID workstation, `federation` for multi-site SPIFFE team).
     #[builder(default)]
-    pub mode: crate::config::DeploymentMode,
+    pub mode: DeploymentMode,
     /// Site administrator identity patterns (enforced in `federation` mode).
     #[builder(default)]
     pub admins: Vec<String>,
+    /// Site outbound Mail Gate approver patterns (enforced in `federation` mode).
+    #[builder(default)]
+    pub outbound_approvers: Vec<String>,
+    /// Configured per-worker-resource local owners (`worker_address_or_name -> [patterns]`).
+    #[builder(default)]
+    pub worker_local_owners: BTreeMap<String, Vec<String>>,
+    /// Allow loopback peer endpoints during pairing/outbox (for local multi-site testing).
+    #[builder(default)]
+    pub allow_loopback_peers: bool,
+    /// Causal autonomous agent hop budget (`1..=256`, default `16`).
+    #[builder(default = 16)]
+    pub max_agent_hop_depth: u32,
+    /// Default fallback worker permission tier (`read-only`, `workspace-write`, `full-access`).
+    #[builder(default, setter(into))]
+    pub default_worker_permission: Option<String>,
+    /// Configured managed worker entries (`1 worker : 1 harness`).
+    #[builder(default)]
+    pub worker_entries: Vec<ManagedWorkerSpec>,
+    /// Whether worker processes are managed by the local supervisor (`site.workers.managed`).
+    #[builder(default = true)]
+    pub managed_workers: bool,
     /// SPIFFE ID or site patterns automatically accepted for inbound peer pairing.
     #[builder(default)]
     pub auto_accept_peers: Vec<String>,
     /// Fleet agent specs configured via `[[agents]]` with optional ACL/sharing rules.
     #[builder(default)]
     pub agents: Vec<AutoPublishSpec>,
-}
-
-/// Live event broadcast on a conversation's SSE channel (ephemeral; durable state lives in SQLite).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LiveEvent {
-    pub seq: i64,
-    pub turn_id: Uuid,
-    pub kind: String,
-    pub payload: Value,
-    pub emitted_at: DateTime<Utc>,
 }
 
 impl SiteConfig {
@@ -159,6 +175,7 @@ impl SiteConfig {
                     .unwrap_or_else(|| format!("{scheme}://{local}")),
             )
             .database_url(&settings.database_url)
+            .state_dir(Some(settings.state_dir.clone()))
             .storage(Some(settings.storage.clone()))
             .workspaces_dir(Some(settings.workspaces_dir.clone()))
             .max_blob_bytes(settings.max_blob_bytes)
@@ -167,22 +184,85 @@ impl SiteConfig {
             .auto_publish(settings.publish.clone())
             .auto_wake_on_result(settings.auto_wake_on_result)
             .worker_token(settings.worker_token.clone())
+            .auth_proxy_token(settings.auth_proxy_token.clone())
             .auto_compact_max_turns(settings.compact_turns)
             .auto_compact_max_chars(settings.compact_chars)
             .spiffe_svid(transport.svid.clone())
             .spiffe_trust_domains(transport.domains.clone())
             .require_spiffe_peers(
-                tls && (settings.require_peers
-                    || settings.mode == crate::config::DeploymentMode::Federation),
+                tls && (settings.require_peers || settings.mode == DeploymentMode::Federation),
             )
             .mode(settings.mode)
             .admins(settings.admins.clone())
+            .outbound_approvers(settings.outbound_approvers.clone())
+            .worker_local_owners(settings.worker_local_owners.clone())
+            .allow_loopback_peers(settings.allow_loopback_peers)
+            .max_agent_hop_depth(settings.max_agent_hop_depth)
+            .default_worker_permission(settings.default_worker_permission.clone())
+            .worker_entries(settings.worker_entries.clone())
+            .managed_workers(settings.managed_workers)
             .auto_accept_peers(settings.auto_accept_peers.clone())
             .agents(settings.agents.clone());
         match settings.directory_path.as_deref() {
             Some(path) if tls => builder.directory_spiffe_path(path).build(),
             _ => builder.build(),
         }
+    }
+
+    pub fn effective_state_dir(&self) -> PathBuf {
+        if let Some(ref dir) = self.state_dir {
+            return dir.clone();
+        }
+        if let Some(ref kp) = self.key_path
+            && let Some(parent) = kp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            return parent.to_path_buf();
+        }
+        let trimmed = self.database_url.trim();
+        if trimmed != ":memory:" && trimmed != "sqlite::memory:" {
+            let raw_db = trimmed
+                .strip_prefix("sqlite://")
+                .or_else(|| trimmed.strip_prefix("sqlite:"))
+                .unwrap_or(trimmed);
+            let db_path = std::path::Path::new(raw_db);
+            if let Some(parent) = db_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                return parent.to_path_buf();
+            }
+        }
+        PathBuf::from(".misakas")
+    }
+
+    pub fn effective_workspaces_dir(&self) -> PathBuf {
+        self.workspaces_dir
+            .clone()
+            .unwrap_or_else(|| self.effective_state_dir().join("workspaces"))
+    }
+
+    pub fn validate_federation_tokens(&self) -> Result<()> {
+        if self.mode == DeploymentMode::Federation {
+            let has_proxy = self
+                .auth_proxy_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            anyhow::ensure!(
+                has_proxy,
+                "site.mode = 'federation' requires non-empty auth_proxy_token (MISAKAS_AUTH_PROXY_TOKEN)"
+            );
+            let has_worker = self
+                .worker_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            anyhow::ensure!(
+                has_worker,
+                "site.mode = 'federation' requires non-empty worker_token (MISAKAS_WORKER_TOKEN)"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -218,7 +298,7 @@ fn resolve_default_storage_config(config: &SiteConfig) -> BlobStorageConfig {
 }
 
 /// Site-scoped federation engine: owns this site's SQLite access, ML-DSA-44 identity,
-/// durable outbox notifications, long-poll turn wakeups, and ephemeral live event channels.
+/// durable outbox notifications, long-poll turn wakeups, deadline timer, and Studio SSE events.
 #[derive(Clone)]
 pub struct FederationEngine {
     pub config: Arc<SiteConfig>,
@@ -226,25 +306,34 @@ pub struct FederationEngine {
     pub db: FedDb,
     pub blobs: BlobStore,
     pub http_client: reqwest::Client,
+    pub boot_id: Uuid,
+    pub(crate) directory_sync_state: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
     peer_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     outbox_notify: Arc<Notify>,
     turn_notify: Arc<Notify>,
-    live_channels: Arc<Mutex<HashMap<String, broadcast::Sender<LiveEvent>>>>,
+    deadline_notify: Arc<Notify>,
     studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
     studio_event_seq: Arc<std::sync::atomic::AtomicI64>,
     workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
 }
 
 impl FederationEngine {
-    /// Open the site's SQLite schema, initialize ML-DSA-44 identity, record site metadata,
-    /// and run startup recovery (sweeping expired leases and admitting waiting requests).
+    /// Open the site's SQLite schema, validate configuration, initialize ML-DSA-44 identity,
+    /// record site metadata, and run v2 startup recovery (§8).
     pub async fn open(mut config: SiteConfig) -> Result<Self> {
-        if config.mode == crate::config::DeploymentMode::Federation {
+        if config.mode == DeploymentMode::Federation {
             anyhow::ensure!(
                 config.spiffe_svid.is_some(),
                 "site.mode = 'federation' requires SPIFFE X.509-SVID configuration"
             );
+            config.validate_federation_tokens()?;
         }
+        anyhow::ensure!(
+            (1..=256).contains(&config.max_agent_hop_depth),
+            "max_agent_hop_depth must be within 1..=256 (got {})",
+            config.max_agent_hop_depth
+        );
+        crate::supervisor::validate_worker_entries(&config.worker_entries)?;
         if config.require_spiffe_peers {
             anyhow::ensure!(
                 config.spiffe_svid.is_some(),
@@ -269,6 +358,23 @@ impl FederationEngine {
             }
         }
 
+        let is_in_memory = matches!(config.database_url.trim(), ":memory:" | "sqlite::memory:");
+        if config.workspaces_dir.is_some() || !is_in_memory {
+            let ws_root = config.effective_workspaces_dir();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&ws_root)
+                    .with_context(|| format!("Creating workspaces root {}", ws_root.display()))?;
+            }
+            #[cfg(not(unix))]
+            std::fs::create_dir_all(&ws_root)
+                .with_context(|| format!("Creating workspaces root {}", ws_root.display()))?;
+        }
+
         let identity = if let Some(seed) = &config.signing_seed_b64 {
             SiteIdentity::from_seed_b64(&config.site_id, seed)?
         } else if let Some(path) = &config.key_path {
@@ -284,6 +390,7 @@ impl FederationEngine {
             .timeout(Duration::from_secs(15))
             .build()?;
         let (studio_events, _) = broadcast::channel(256);
+        let boot_id = Uuid::new_v4();
 
         let engine = Self {
             config: Arc::new(config),
@@ -291,31 +398,35 @@ impl FederationEngine {
             db,
             blobs,
             http_client,
+            boot_id,
+            directory_sync_state: Arc::new(tokio::sync::Mutex::new(None)),
             peer_clients: Arc::new(Mutex::new(HashMap::new())),
             outbox_notify: Arc::new(Notify::new()),
             turn_notify: Arc::new(Notify::new()),
-            live_channels: Arc::new(Mutex::new(HashMap::new())),
+            deadline_notify: Arc::new(Notify::new()),
             studio_events,
             studio_event_seq: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             workers: Arc::new(Mutex::new(None)),
         };
 
-        // Persist site config row.
+        let site_uuid = engine.identity.site_uuid().hyphenated().to_string();
         sqlx::query(
-            "INSERT INTO fed_site_config (site_id, public_key_b64, endpoint)
-             VALUES ($1, $2, $3)
+            "INSERT INTO fed_site_config (site_id, site_uuid, public_key_b64, endpoint)
+             VALUES ($1, $2, $3, $4)
              ON CONFLICT (site_id) DO UPDATE SET
+                site_uuid = excluded.site_uuid,
                 public_key_b64 = excluded.public_key_b64,
                 endpoint = excluded.endpoint,
                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)",
         )
         .bind(engine.site_id())
+        .bind(&site_uuid)
         .bind(engine.identity.public_key_b64())
         .bind(&engine.config.endpoint)
         .execute(engine.db.pool())
         .await?;
 
-        // Seed our own site entry in local directory cache and register configured resources.
+        // Seed our own site entry in local directory cache and register configured worker resources.
         let local_entry = engine.local_site_entry();
         engine.upsert_directory_site(&local_entry).await?;
         let mut seen_addrs = std::collections::HashSet::new();
@@ -360,6 +471,12 @@ impl FederationEngine {
                     if let Some(ref m) = spec.model {
                         map.entry("model").or_insert_with(|| json!(m));
                     }
+                    if let Some(ref p) = spec.permission {
+                        map.entry("permission").or_insert_with(|| json!(p));
+                    }
+                    if !spec.local_owners.is_empty() {
+                        map.entry("owners").or_insert_with(|| json!(spec.local_owners));
+                    }
                 }
                 let default_hold_inbound = spec.hold_inbound
                     || spec
@@ -378,7 +495,7 @@ impl FederationEngine {
                     .await?;
             }
             if has_explicit_policy {
-                let rule = peering::AgentPolicyRule::from_auto_publish_spec(
+                let rule = types::AgentPolicyRule::from_auto_publish_spec(
                     spec,
                     engine.site_id(),
                     engine.config.mode,
@@ -390,14 +507,22 @@ impl FederationEngine {
             let _ = engine.publish_site_profile_to_shared_directory().await;
         }
 
-        // Run startup recovery: sweep expired leases & admit waiting requests.
-        // Never touches legacy `misakas_prompt_submissions`.
+        // Run v2 startup recovery (§8).
         engine.recover_on_startup().await?;
         Ok(engine)
     }
 
     pub fn site_id(&self) -> &str {
         &self.config.site_id
+    }
+
+    pub fn boot_id(&self) -> Uuid {
+        self.boot_id
+    }
+
+    pub fn current_studio_event_seq(&self) -> i64 {
+        self.studio_event_seq
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn public_key_b64(&self) -> String {
@@ -410,6 +535,14 @@ impl FederationEngine {
 
     pub fn notify_turn_queued(&self) {
         self.turn_notify.notify_waiters();
+    }
+
+    pub fn refresh_deadline_timer(&self) {
+        self.deadline_notify.notify_one();
+    }
+
+    pub fn arm_deadline_timer(&self) {
+        self.refresh_deadline_timer();
     }
 
     /// Return an HTTP client configured with SPIFFE mTLS pinning `expected_path` when SPIFFE
@@ -433,34 +566,91 @@ impl FederationEngine {
         Ok(client)
     }
 
-    /// Spawn background outbox dispatcher and database-time lease sweeper loops.
+    /// Spawn background outbox delivery loop (exponential backoff 200ms..30s) and
+    /// event-driven idle-zero-query deadline timer (§5.3, §8).
     pub fn spawn_background_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
         let outbox_engine = self.clone();
         let outbox_handle = tokio::spawn(async move {
-            let interval = outbox_engine.config.outbox_poll_interval;
+            let min_backoff = outbox_engine
+                .config
+                .outbox_poll_interval
+                .max(Duration::from_millis(200));
+            let max_backoff = Duration::from_secs(30);
+            let mut backoff = min_backoff;
             loop {
-                if let Err(err) = outbox_engine.flush_outbox_once().await {
-                    tracing::warn!(site = outbox_engine.site_id(), error = %err, "Outbox flush failed");
+                match outbox_engine.flush_outbox_once().await {
+                    Ok((sent, failed, _remaining)) if sent > 0 && failed == 0 => {
+                        backoff = min_backoff;
+                    }
+                    Ok((_sent, failed, remaining)) if failed == 0 && remaining == 0 => {
+                        backoff = min_backoff;
+                    }
+                    Ok(_) => {
+                        backoff = (backoff * 2).min(max_backoff);
+                    }
+                    Err(err) => {
+                        tracing::warn!(site = outbox_engine.site_id(), error = %err, "Outbox flush failed");
+                        backoff = (backoff * 2).min(max_backoff);
+                    }
                 }
                 tokio::select! {
-                    _ = outbox_engine.outbox_notify.notified() => {}
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = outbox_engine.outbox_notify.notified() => {
+                        backoff = min_backoff;
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
                 }
             }
         });
 
-        let lease_engine = self.clone();
-        let lease_handle = tokio::spawn(async move {
-            let interval = lease_engine.config.lease_sweep_interval;
+        let deadline_engine = self.clone();
+        let deadline_handle = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(interval).await;
-                if let Err(err) = lease_engine.sweep_expired_leases().await {
-                    tracing::warn!(site = lease_engine.site_id(), error = %err, "Lease sweep failed");
+                let notified = deadline_engine.deadline_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                match deadline_engine.next_expiry_deadline_ms().await {
+                    Ok(Some(next_ms)) => {
+                        let now_ms = dt_to_ms(Utc::now());
+                        if next_ms <= now_ms {
+                            if let Err(err) = deadline_engine
+                                .materialize_expired_state(worker_api::ExpiryScope::All, Utc::now())
+                                .await
+                            {
+                                tracing::warn!(site = deadline_engine.site_id(), error = %err, "Deadline expiry materialization failed");
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            continue;
+                        }
+                        let wait_ms = (next_ms - now_ms) as u64;
+                        tokio::select! {
+                            _ = &mut notified => continue,
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
+                                if let Err(err) = deadline_engine
+                                    .materialize_expired_state(worker_api::ExpiryScope::All, Utc::now())
+                                    .await
+                                {
+                                    tracing::warn!(site = deadline_engine.site_id(), error = %err, "Deadline expiry materialization failed");
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        // Zero upcoming deadlines: perform zero periodic storage queries until woken.
+                        notified.await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(site = deadline_engine.site_id(), error = %err, "Failed querying next deadline");
+                        tokio::select! {
+                            _ = &mut notified => {}
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                    }
                 }
             }
         });
 
-        let mut handles = vec![outbox_handle, lease_handle];
+        let mut handles = vec![outbox_handle, deadline_handle];
         if self.config.shared_directory_url.is_some() {
             let dir_engine = self.clone();
             let dir_handle = tokio::spawn(async move {
@@ -482,8 +672,34 @@ impl FederationEngine {
         handles
     }
 
+    async fn next_expiry_deadline_ms(&self) -> FedResult<Option<i64>> {
+        let min_dl: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(dl) FROM (
+                SELECT MIN(a.lease_expires_at) AS dl
+                FROM fed_turn_attempts a
+                JOIN fed_turns t ON t.id = a.turn_id
+                WHERE a.site_id = $1 AND t.current_attempt_id = a.id
+                  AND a.status IN ('claimed', 'running')
+                UNION ALL
+                SELECT MIN(expires_at) AS dl
+                FROM fed_pending_requests
+                WHERE site_id = $1 AND status IN ('held', 'waiting')
+                  AND expires_at IS NOT NULL
+                UNION ALL
+                SELECT MIN(expires_at) AS dl
+                FROM fed_holds
+                WHERE site_id = $1 AND status = 'pending'
+                  AND pending_request_id IS NULL AND expires_at IS NOT NULL
+            )",
+        )
+        .bind(self.site_id())
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(min_dl)
+    }
+
     /// Enforce case-insensitive `<name>` (`Address::short_name()`) uniqueness within `self.site_id()`
-    /// across `fed_users`, `fed_correspondents`, and `studio_agents` (archived agents remain reserved).
+    /// across `fed_users`, `fed_correspondents`, and `studio_agents`, and permanently reserve `"deleted"` (§1.3).
     pub(crate) async fn ensure_local_name_unique_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -494,6 +710,13 @@ impl FederationEngine {
         if target.is_empty() {
             return Err(FedError::BadRequest("Username cannot be empty".into()));
         }
+        if target == "deleted" {
+            return Err(FedError::conflict(format!(
+                "Username '{}' is reserved on site '{}'",
+                candidate_short_name,
+                self.site_id()
+            )));
+        }
 
         let user_rows = sqlx::query_scalar::<_, String>(
             "SELECT address FROM fed_users WHERE site_id = $1",
@@ -502,38 +725,39 @@ impl FederationEngine {
         .fetch_all(&mut **tx)
         .await?;
         for addr_str in user_rows {
-            if exclude_address.is_some_and(|ex| ex == addr_str) {
+            if exclude_address.is_some_and(|ex| ex.eq_ignore_ascii_case(&addr_str)) {
                 continue;
             }
-            if let Ok(parsed) = Address::from_str(&addr_str) {
-                if parsed.short_name().eq_ignore_ascii_case(&target) {
-                    return Err(FedError::conflict(format!(
-                        "Username '{}' is already taken on site '{}'",
-                        candidate_short_name,
-                        self.site_id()
-                    )));
-                }
+            if let Ok(parsed) = Address::from_str(&addr_str)
+                && parsed.short_name().eq_ignore_ascii_case(&target)
+            {
+                return Err(FedError::conflict(format!(
+                    "Username '{}' is already taken on site '{}'",
+                    candidate_short_name,
+                    self.site_id()
+                )));
             }
         }
 
         let corr_rows = sqlx::query_scalar::<_, String>(
-            "SELECT address FROM fed_correspondents WHERE site_id = $1",
+            "SELECT address FROM fed_correspondents
+             WHERE site_id = $1 AND kind IN ('human', 'conversation')",
         )
         .bind(self.site_id())
         .fetch_all(&mut **tx)
         .await?;
         for addr_str in corr_rows {
-            if exclude_address.is_some_and(|ex| ex == addr_str) {
+            if exclude_address.is_some_and(|ex| ex.eq_ignore_ascii_case(&addr_str)) {
                 continue;
             }
-            if let Ok(parsed) = Address::from_str(&addr_str) {
-                if parsed.short_name().eq_ignore_ascii_case(&target) {
-                    return Err(FedError::conflict(format!(
-                        "Username '{}' is already taken on site '{}'",
-                        candidate_short_name,
-                        self.site_id()
-                    )));
-                }
+            if let Ok(parsed) = Address::from_str(&addr_str)
+                && parsed.short_name().eq_ignore_ascii_case(&target)
+            {
+                return Err(FedError::conflict(format!(
+                    "Username '{}' is already taken on site '{}'",
+                    candidate_short_name,
+                    self.site_id()
+                )));
             }
         }
 
@@ -544,7 +768,7 @@ impl FederationEngine {
         .fetch_all(&mut **tx)
         .await?;
         for (addr_str, name) in agent_rows {
-            if exclude_address.is_some_and(|ex| ex == addr_str) {
+            if exclude_address.is_some_and(|ex| ex.eq_ignore_ascii_case(&addr_str)) {
                 continue;
             }
             let short = Address::from_str(&addr_str)
@@ -561,8 +785,8 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Map an external verified `(issuer, subject)` human identity to a local user ID & address
-    /// (`docs/harness-design.md` Section 7).
+    /// Map an external verified `(issuer, subject)` human identity to `<name>@<site>~<uuidv4>` (§1.5.3).
+    /// Idempotently updates `display_name` on existing active/archived mappings; allocates a fresh UUIDv4 on initial creation.
     pub async fn ensure_human_user(
         &self,
         issuer: &str,
@@ -570,9 +794,6 @@ impl FederationEngine {
         local_name: &str,
         display_name: &str,
     ) -> FedResult<Actor> {
-        let address = Address::new(local_name, self.site_id())
-            .map_err(|e| FedError::BadRequest(e.to_string()))?;
-        let canonical = address.as_canonical();
         let mut tx = self.db.begin_write().await?;
         let existing = sqlx::query(
             "SELECT id, address FROM fed_users
@@ -583,61 +804,80 @@ impl FederationEngine {
         .bind(subject)
         .fetch_optional(&mut *tx)
         .await?;
-        if existing.is_none() {
-            self.ensure_local_name_unique_tx(&mut tx, address.short_name(), Some(&canonical))
-                .await?;
+
+        if let Some(row) = existing {
+            let resolved_id_str: String = row.get(0);
+            let resolved_id = db::parse_uuid(&resolved_id_str)?;
+            let resolved_addr_str: String = row.get(1);
+            let resolved_addr = Address::from_str(&resolved_addr_str)?;
+            sqlx::query(
+                "UPDATE fed_users SET display_name = $4
+                 WHERE site_id = $1 AND issuer = $2 AND subject = $3",
+            )
+            .bind(self.site_id())
+            .bind(issuer)
+            .bind(subject)
+            .bind(display_name)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(Actor {
+                address: resolved_addr,
+                is_human: true,
+                user_id: Some(resolved_id),
+            });
         }
-        let user_id = Uuid::new_v4().to_string();
-        let row = sqlx::query(
+
+        let user_id = types::new_uuid_v4();
+        let address = Address::with_id(local_name, &user_id, self.site_id())
+            .map_err(|e| FedError::BadRequest(e.to_string()))?;
+        let canonical = address.as_canonical();
+        self.ensure_local_name_unique_tx(&mut tx, address.short_name(), None)
+            .await?;
+
+        let user_id_str = user_id.hyphenated().to_string();
+        sqlx::query(
             "INSERT INTO fed_users (id, site_id, issuer, subject, address, display_name)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (site_id, issuer, subject) DO UPDATE SET
-                display_name = excluded.display_name
-             RETURNING id, address",
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
-        .bind(&user_id)
+        .bind(&user_id_str)
         .bind(self.site_id())
         .bind(issuer)
         .bind(subject)
         .bind(&canonical)
         .bind(display_name)
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await?;
-        let resolved_id_str: String = row.get(0);
-        let resolved_id = db::parse_uuid(&resolved_id_str)?;
-        let resolved_addr_str: String = row.get(1);
-        let resolved_addr = Address::from_str(&resolved_addr_str)?;
 
-        let corr_id = Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO fed_correspondents
                 (id, site_id, address, kind, description, published)
              VALUES ($1, $2, $3, 'human', $4, 0)
              ON CONFLICT (site_id, address) DO NOTHING",
         )
-        .bind(&corr_id)
+        .bind(&user_id_str)
         .bind(self.site_id())
-        .bind(&resolved_addr_str)
+        .bind(&canonical)
         .bind(display_name)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
 
         Ok(Actor {
-            address: resolved_addr,
+            address,
             is_human: true,
-            user_id: Some(resolved_id),
+            user_id: Some(user_id),
         })
     }
 
-    /// Resolve an external `(issuer, subject)` pair to a local human actor.
+    /// Resolve an external `(issuer, subject)` pair to an Active local human actor (`403` if archived, §2.1).
     pub async fn resolve_human_identity(
         &self,
         issuer: &str,
         subject: &str,
     ) -> FedResult<Option<Actor>> {
         let row = sqlx::query(
-            "SELECT id, address FROM fed_users
+            "SELECT id, address, archived FROM fed_users
              WHERE site_id = $1 AND issuer = $2 AND subject = $3",
         )
         .bind(self.site_id())
@@ -646,16 +886,23 @@ impl FederationEngine {
         .fetch_optional(self.db.pool())
         .await?;
         match row {
-            Some(r) => Ok(Some(Actor {
-                user_id: Some(db::parse_uuid(r.get::<&str, _>(0))?),
-                address: Address::from_str(r.get::<&str, _>(1))?,
-                is_human: true,
-            })),
+            Some(r) => {
+                if r.get::<i64, _>(2) != 0 {
+                    return Err(FedError::Forbidden(
+                        "Human account is archived".into(),
+                    ));
+                }
+                Ok(Some(Actor {
+                    user_id: Some(db::parse_uuid(r.get::<&str, _>(0))?),
+                    address: Address::from_str(r.get::<&str, _>(1))?,
+                    is_human: true,
+                }))
+            }
             None => Ok(None),
         }
     }
 
-    /// Resolve any local correspondent address as an actor.
+    /// Resolve any Active local correspondent address as an actor (`403` if archived or deleted sentinel, §2.1).
     pub async fn resolve_local_actor(&self, address: &Address) -> FedResult<Actor> {
         if address.site != self.site_id() {
             return Err(FedError::Forbidden(format!(
@@ -664,70 +911,79 @@ impl FederationEngine {
                 self.site_id()
             )));
         }
+        if let Ok(sentinel) = types::deleted_sentinel_address(self.site_id(), &self.public_key_b64())
+            && address.same_account_id(&sentinel)
+        {
+            return Err(FedError::Forbidden(
+                "Deleted account sentinel cannot authenticate".into(),
+            ));
+        }
+
         let canonical = address.as_canonical();
-        let row = sqlx::query(
-            "SELECT kind FROM fed_correspondents WHERE site_id = $1 AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&canonical)
-        .fetch_optional(self.db.pool())
-        .await?
-        .ok_or_else(|| FedError::Unauthorized(format!("Unknown local actor: {address}")))?;
-        let kind = CorrespondentKind::from_str(row.get::<&str, _>(0))?;
-        let user_id = if kind == CorrespondentKind::Human {
-            sqlx::query_scalar::<_, String>(
-                "SELECT id FROM fed_users WHERE site_id = $1 AND address = $2",
+        let row = if let Some(id) = address.discriminator_id() {
+            sqlx::query(
+                "SELECT address, kind, archived FROM fed_correspondents
+                 WHERE site_id = $1 AND (address = $2 OR id = $3)",
+            )
+            .bind(self.site_id())
+            .bind(&canonical)
+            .bind(id)
+            .fetch_optional(self.db.pool())
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT address, kind, archived FROM fed_correspondents
+                 WHERE site_id = $1 AND address = $2",
             )
             .bind(self.site_id())
             .bind(&canonical)
             .fetch_optional(self.db.pool())
             .await?
-            .as_deref()
-            .map(db::parse_uuid)
-            .transpose()?
+        };
+
+        let row = row.ok_or_else(|| FedError::Unauthorized(format!("Unknown local actor: {address}")))?;
+        let resolved_addr = Address::from_str(row.get::<&str, _>(0))?;
+        let kind = CorrespondentKind::from_str(row.get::<&str, _>(1))?;
+        let archived: bool = row.get::<i64, _>(2) != 0;
+        if archived {
+            return Err(FedError::Forbidden(format!(
+                "Account '{}' is archived",
+                resolved_addr
+            )));
+        }
+
+        let user_id = if kind == CorrespondentKind::Human {
+            let urow = sqlx::query(
+                "SELECT id, archived FROM fed_users WHERE site_id = $1 AND address = $2",
+            )
+            .bind(self.site_id())
+            .bind(resolved_addr.as_canonical())
+            .fetch_optional(self.db.pool())
+            .await?;
+            match urow {
+                Some(ur) => {
+                    if ur.get::<i64, _>(1) != 0 {
+                        return Err(FedError::Forbidden(format!(
+                            "Human account '{}' is archived",
+                            resolved_addr
+                        )));
+                    }
+                    Some(db::parse_uuid(ur.get::<&str, _>(0))?)
+                }
+                None => None,
+            }
         } else {
             None
         };
         Ok(Actor {
-            address: address.clone(),
+            address: resolved_addr,
             is_human: kind == CorrespondentKind::Human,
             user_id,
         })
     }
 
-    /// Subscribe to live ephemeral events for a conversation.
-    pub fn subscribe_live(&self, conversation_address: &str) -> broadcast::Receiver<LiveEvent> {
-        let mut map = self.live_channels.lock().unwrap();
-        map.retain(|k, tx| k == conversation_address || tx.receiver_count() > 0);
-        let tx = map
-            .entry(conversation_address.to_owned())
-            .or_insert_with(|| broadcast::channel(256).0);
-        tx.subscribe()
-    }
-
-    /// Broadcast a durable/ephemeral live event to connected SSE subscribers.
-    pub fn publish_live_event(
-        &self,
-        conversation_address: &str,
-        seq: i64,
-        turn_id: Uuid,
-        kind: &str,
-        payload: &Value,
-    ) {
-        let mut map = self.live_channels.lock().unwrap();
-        map.retain(|_, tx| tx.receiver_count() > 0);
-        if let Some(tx) = map.get(conversation_address) {
-            let _ = tx.send(LiveEvent {
-                seq,
-                turn_id,
-                kind: kind.to_owned(),
-                payload: payload.clone(),
-                emitted_at: Utc::now(),
-            });
-        }
-    }
-
-    /// Attach the running local worker supervisor so Studio bootstrap & identities report live status.
+    /// Attach the running local worker supervisor so Studio bootstrap, worker status,
+    /// and dead-claim tracking report live state.
     pub fn attach_worker_supervisor(&self, view: crate::supervisor::WorkerSupervisorView) {
         *self.workers.lock().unwrap() = Some(view);
     }

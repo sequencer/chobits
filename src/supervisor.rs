@@ -1,11 +1,13 @@
 //! Local worker discovery (`PATH` / explicit entries) and child process supervision.
 
-use crate::config::SiteSettings;
+use crate::config::{ManagedWorkerSpec, SiteSettings};
+use crate::federation::FederationEngine;
 use anyhow::{Context, Result};
+use chrono::Utc;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,6 +73,59 @@ pub struct WorkerSupervisor {
     tasks: Vec<JoinHandle<()>>,
 }
 
+fn resolve_absolute_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&joined) {
+        return canon;
+    }
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    normalized.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None
+                ) {
+                    normalized.pop();
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Validate that `entries` has no duplicate `harness` values (case-insensitive) to enforce
+/// `1 Worker Process : 1 harness` isolation (`docs/server-spec.md` §2.4, §8).
+pub fn validate_worker_entries(entries: &[ManagedWorkerSpec]) -> Result<()> {
+    let mut seen_harnesses = HashSet::new();
+    for entry in entries {
+        let eff_harness = entry
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry.name.trim())
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            !eff_harness.is_empty(),
+            "site.workers.entries[] requires a non-empty 'harness' or 'name'"
+        );
+        anyhow::ensure!(
+            seen_harnesses.insert(eff_harness.clone()),
+            "Duplicate harness '{eff_harness}' in site.workers.entries[] (1 worker : 1 harness required)"
+        );
+    }
+    Ok(())
+}
+
 impl WorkerSupervisor {
     pub fn view(&self) -> WorkerSupervisorView {
         self.view.clone()
@@ -85,12 +140,25 @@ impl WorkerSupervisor {
         server_url: &str,
         extra_wrapper_dirs: &[PathBuf],
     ) -> Result<Self> {
+        Self::spawn_with_engine(site, server_url, extra_wrapper_dirs, None).await
+    }
+
+    pub async fn spawn_with_engine(
+        site: &SiteSettings,
+        server_url: &str,
+        extra_wrapper_dirs: &[PathBuf],
+        engine: Option<FederationEngine>,
+    ) -> Result<Self> {
+        site.validate_federation_tokens()?;
+        validate_worker_entries(&site.worker_entries)?;
+
+        let abs_workspaces_dir = resolve_absolute_path(&site.workspaces_dir);
         let workers = discover_workers(site, server_url, extra_wrapper_dirs);
         if !workers.is_empty() {
-            std::fs::create_dir_all(&site.workspaces_dir).with_context(|| {
+            std::fs::create_dir_all(&abs_workspaces_dir).with_context(|| {
                 format!(
                     "Creating workspaces directory {}",
-                    site.workspaces_dir.display()
+                    abs_workspaces_dir.display()
                 )
             })?;
         }
@@ -115,15 +183,16 @@ impl WorkerSupervisor {
         for (idx, worker) in workers.into_iter().enumerate() {
             let rx = shutdown_rx.clone();
             let statuses_ref = Arc::clone(&statuses);
+            let eng_ref = engine.clone();
             tasks.push(tokio::spawn(async move {
-                supervise_worker(idx, worker, statuses_ref, rx).await;
+                supervise_worker(idx, worker, statuses_ref, rx, eng_ref).await;
             }));
         }
 
         Ok(Self {
             view: WorkerSupervisorView {
                 managed: site.managed_workers,
-                workspaces_dir: site.workspaces_dir.to_string_lossy().into_owned(),
+                workspaces_dir: abs_workspaces_dir.to_string_lossy().into_owned(),
                 statuses,
             },
             shutdown_tx,
@@ -144,6 +213,7 @@ async fn supervise_worker(
     worker: ResolvedWorker,
     statuses: Arc<RwLock<Vec<WorkerStatus>>>,
     mut shutdown_rx: watch::Receiver<bool>,
+    engine: Option<FederationEngine>,
 ) {
     let mut backoff_secs = 1u64;
     let mut restarts = 0u64;
@@ -195,10 +265,28 @@ async fn supervise_worker(
                         return;
                     }
                     res = child.wait() => {
-                        match res {
+                        let reason = match res {
                             Ok(status) => format!("exited with status {status}"),
                             Err(err) => format!("wait failed: {err}"),
+                        };
+                        update_status(&statuses, idx, |st| {
+                            st.state = "restarting".into();
+                            st.pid = None;
+                        })
+                        .await;
+                        if let Some(ref eng) = engine
+                            && let Err(err) = eng
+                                .clear_dead_managed_worker_claims(Some(&worker.harness), Utc::now())
+                                .await
+                        {
+                            tracing::warn!(
+                                worker = %worker.name,
+                                harness = %worker.harness,
+                                error = %err,
+                                "Failed clearing dead managed worker claims on exit"
+                            );
                         }
+                        reason
                     }
                 };
 
@@ -350,6 +438,24 @@ pub fn discover_workers(
     )
 }
 
+fn append_mask_path(existing: Option<&str>, state_dir: &str) -> String {
+    let mut parts: Vec<String> = existing
+        .unwrap_or("/run/spire:/run/openbao")
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if parts.is_empty() {
+        parts.push("/run/spire".into());
+        parts.push("/run/openbao".into());
+    }
+    if !parts.iter().any(|p| p == state_dir) {
+        parts.push(state_dir.to_owned());
+    }
+    parts.join(":")
+}
+
 fn build_worker_env(
     site: &SiteSettings,
     server_url: &str,
@@ -361,20 +467,31 @@ fn build_worker_env(
     permission: Option<&str>,
     extra_env: &BTreeMap<String, String>,
     current_pythonpath: Option<&str>,
+    current_mask_paths: Option<&str>,
 ) -> BTreeMap<String, String> {
+    let abs_workspaces_dir = resolve_absolute_path(&site.workspaces_dir);
+    let abs_state_dir = resolve_absolute_path(&site.state_dir);
+    let state_dir_str = abs_state_dir.to_string_lossy().into_owned();
+
     let mut env = BTreeMap::new();
     env.insert("MISAKAS_SERVER_URL".into(), server_url.to_owned());
     env.insert("MISAKAS_WORKER_ID".into(), format!("local-{name}"));
     env.insert("MISAKAS_HARNESS_NAME".into(), harness.to_owned());
+    env.insert("MISAKAS_STATE_DIR".into(), state_dir_str.clone());
     env.insert(
         "MISAKAS_WORKSPACES_DIR".into(),
-        site.workspaces_dir.to_string_lossy().into_owned(),
+        abs_workspaces_dir.to_string_lossy().into_owned(),
     );
     if let Some(tok) = &site.worker_token {
         env.insert("MISAKAS_WORKER_TOKEN".into(), tok.clone());
     }
     if let Some(bin) = harness_bin {
-        env.insert("MISAKAS_CODEX_BIN".into(), bin.to_owned());
+        let lower_h = harness.to_ascii_lowercase();
+        if lower_h == "agy" || lower_h.starts_with("agy-") {
+            env.insert("MISAKAS_AGY_BIN".into(), bin.to_owned());
+        } else {
+            env.insert("MISAKAS_CODEX_BIN".into(), bin.to_owned());
+        }
     }
     if let Some(url) = meka_url {
         env.insert("MISAKAS_MEKA_URL".into(), url.to_owned());
@@ -409,6 +526,13 @@ fn build_worker_env(
     for (k, v) in extra_env {
         env.insert(k.clone(), v.clone());
     }
+    let merged_masks = append_mask_path(
+        env.get("MISAKAS_SANDBOX_MASK_PATHS")
+            .map(String::as_str)
+            .or(current_mask_paths),
+        &state_dir_str,
+    );
+    env.insert("MISAKAS_SANDBOX_MASK_PATHS".into(), merged_masks);
     env
 }
 
@@ -423,7 +547,15 @@ pub fn discover_workers_with_env(
         return Vec::new();
     }
 
+    if let Err(err) = validate_worker_entries(&site.worker_entries) {
+        tracing::error!(error = %err, "Invalid worker configuration");
+        return Vec::new();
+    }
+
+    let current_mask_paths = std::env::var("MISAKAS_SANDBOX_MASK_PATHS").ok();
     let mut resolved = Vec::new();
+    let mut seen_harnesses = HashSet::new();
+
     for entry in &site.worker_entries {
         if entry.enabled == Some(false) {
             continue;
@@ -432,6 +564,7 @@ pub fn discover_workers_with_env(
             .harness
             .clone()
             .unwrap_or_else(|| entry.name.clone());
+        let harness_lower = harness.trim().to_ascii_lowercase();
         let default_wrapper = format!("misaka-worker-{}", entry.name);
         let wrapper_name = entry.wrapper.as_deref().unwrap_or(&default_wrapper);
         let Some(wrapper_path) =
@@ -469,7 +602,9 @@ pub fn discover_workers_with_env(
             entry.permission.as_deref(),
             &entry.env,
             current_pythonpath,
+            current_mask_paths.as_deref(),
         );
+        seen_harnesses.insert(harness_lower);
         resolved.push(ResolvedWorker {
             name: entry.name.clone(),
             harness,
@@ -479,10 +614,11 @@ pub fn discover_workers_with_env(
     }
 
     if site.auto_discover_workers {
-        let has_codex = site
-            .worker_entries
-            .iter()
-            .any(|e| e.name == "codex" || e.harness.as_deref() == Some("codex"));
+        let has_codex = seen_harnesses.contains("codex")
+            || site
+                .worker_entries
+                .iter()
+                .any(|e| e.name == "codex" || e.harness.as_deref() == Some("codex"));
         if !has_codex
             && let Some(wrapper_path) =
                 find_executable_with_path("misaka-worker-codex", path_var, extra_wrapper_dirs)
@@ -501,7 +637,9 @@ pub fn discover_workers_with_env(
                     None,
                     &BTreeMap::new(),
                     current_pythonpath,
+                    current_mask_paths.as_deref(),
                 );
+                seen_harnesses.insert("codex".into());
                 resolved.push(ResolvedWorker {
                     name: "codex".into(),
                     harness: "codex".into(),
@@ -516,10 +654,11 @@ pub fn discover_workers_with_env(
             }
         }
 
-        let has_meka = site
-            .worker_entries
-            .iter()
-            .any(|e| e.name == "meka" || e.harness.as_deref() == Some("meka"));
+        let has_meka = seen_harnesses.contains("meka")
+            || site
+                .worker_entries
+                .iter()
+                .any(|e| e.name == "meka" || e.harness.as_deref() == Some("meka"));
         if !has_meka
             && let Some(meka_url) = site.default_meka_url.as_deref()
             && let Some(wrapper_path) =
@@ -536,13 +675,52 @@ pub fn discover_workers_with_env(
                 None,
                 &BTreeMap::new(),
                 current_pythonpath,
+                current_mask_paths.as_deref(),
             );
+            seen_harnesses.insert("meka".into());
             resolved.push(ResolvedWorker {
                 name: "meka".into(),
                 harness: "meka".into(),
                 wrapper_path,
                 env,
             });
+        }
+
+        let has_agy = seen_harnesses.contains("agy")
+            || site
+                .worker_entries
+                .iter()
+                .any(|e| e.name == "agy" || e.harness.as_deref() == Some("agy"));
+        if !has_agy
+            && let Some(wrapper_path) =
+                find_executable_with_path("misaka-worker-agy", path_var, extra_wrapper_dirs)
+        {
+            if let Some(agy_bin) = find_executable_with_path("agy", path_var, &[]) {
+                let agy_bin_str = agy_bin.to_string_lossy().into_owned();
+                let env = build_worker_env(
+                    site,
+                    server_url,
+                    "agy",
+                    "agy",
+                    &wrapper_path,
+                    Some(&agy_bin_str),
+                    None,
+                    None,
+                    &BTreeMap::new(),
+                    current_pythonpath,
+                    current_mask_paths.as_deref(),
+                );
+                resolved.push(ResolvedWorker {
+                    name: "agy".into(),
+                    harness: "agy".into(),
+                    wrapper_path,
+                    env,
+                });
+            } else {
+                tracing::info!(
+                    "Found misaka-worker-agy wrapper, but `agy` binary was not found; skipping auto-start"
+                );
+            }
         }
     }
 
@@ -752,5 +930,73 @@ mod tests {
         let snap_after = view.snapshot().await;
         assert_eq!(snap_after.workers[0].state, "stopped");
         assert_eq!(snap_after.workers[0].pid, None);
+    }
+
+    #[tokio::test]
+    async fn supervisor_discovers_agy_exports_abs_paths_and_enforces_duplicate_and_federation_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let workers_dir = dir.path().join("workers");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&workers_dir).unwrap();
+
+        let wrapper_agy = workers_dir.join("misaka-worker-agy");
+        make_exec(&wrapper_agy, "#!/bin/sh\nexit 0\n");
+        let agy_bin = bin_dir.join("agy");
+        make_exec(&agy_bin, "#!/bin/sh\nexit 0\n");
+        std::fs::write(workers_dir.join("misaka_worker.py"), "# lib\n").unwrap();
+
+        let rel_state = PathBuf::from(".tmp-supervisor-test-state");
+        let settings: Settings = serde_json::from_value(json!({
+            "site": { "state_dir": &rel_state }
+        }))
+        .unwrap();
+        let site = settings.site().unwrap();
+        let found = discover_workers_with_env(
+            &site,
+            "http://127.0.0.1:8787",
+            std::slice::from_ref(&workers_dir),
+            Some(bin_dir.as_os_str()),
+            None,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "agy");
+        assert_eq!(found[0].harness, "agy");
+        assert_eq!(
+            found[0].env.get("MISAKAS_AGY_BIN").map(String::as_str),
+            Some(agy_bin.to_str().unwrap())
+        );
+        let ws_env = found[0].env.get("MISAKAS_WORKSPACES_DIR").unwrap();
+        assert!(Path::new(ws_env).is_absolute(), "expected absolute workspaces_dir: {ws_env}");
+        let state_env = found[0].env.get("MISAKAS_STATE_DIR").unwrap();
+        assert!(Path::new(state_env).is_absolute());
+        let mask_env = found[0].env.get("MISAKAS_SANDBOX_MASK_PATHS").unwrap();
+        assert!(mask_env.split(':').any(|p| p == state_env));
+
+        // Duplicate harness in worker_entries fails spawn
+        let mut dup_site = settings.site().unwrap();
+        dup_site.worker_entries = vec![
+            ManagedWorkerSpec {
+                name: "w1".into(),
+                harness: Some("agy".into()),
+                ..Default::default()
+            },
+            ManagedWorkerSpec {
+                name: "w2".into(),
+                harness: Some("AGY".into()),
+                ..Default::default()
+            },
+        ];
+        assert!(WorkerSupervisor::spawn(&dup_site, "http://127.0.0.1:8787", &[]).await.is_err());
+
+        // Federation mode without auth_proxy_token / worker_token fails spawn
+        let mut fed_site = settings.site().unwrap();
+        fed_site.mode = crate::config::DeploymentMode::Federation;
+        assert!(WorkerSupervisor::spawn(&fed_site, "http://127.0.0.1:8787", &[]).await.is_err());
+        fed_site.auth_proxy_token = Some("proxy-secret".into());
+        assert!(WorkerSupervisor::spawn(&fed_site, "http://127.0.0.1:8787", &[]).await.is_err());
+        fed_site.worker_token = Some("worker-secret".into());
+        fed_site.managed_workers = false;
+        assert!(WorkerSupervisor::spawn(&fed_site, "http://127.0.0.1:8787", &[]).await.is_ok());
     }
 }

@@ -1,45 +1,89 @@
-//! Misakas HTTP worker contract and harness adapter framework (`docs/harness-design.md` Section 5).
+//! Misakas v2 HTTP worker contract and harness adapter framework (`docs/worker-spec.md`).
 //!
-//! Adapters (`misaka-worker-codex`, `misaka-worker-meka`, or test harnesses) communicate with their
-//! site's Misakas server EXCLUSIVELY over HTTP — never SQL.
+//! Adapters (`misaka-worker-codex`, `misaka-worker-meka`, `misaka-worker-agy`, or test harnesses)
+//! communicate with their site's Misakas server exclusively over HTTP — never SQL.
 
 pub mod mock_adapter;
 
-use crate::federation::mail::MailboxEntry;
-use crate::federation::types::{Address, AttachmentUpload, TurnOutcome};
-use crate::federation::worker_api::{
-    CanonicalMessage, CheckpointRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn,
-    DispatchAck, FinishTurnRequest, FinishTurnResponse, RenewLeaseRequest, RenewLeaseResponse,
-    TurnSteerDirective,
+use crate::federation::types::{
+    AttachmentManifest, CheckpointRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn,
+    CorrespondenceItem, HarnessBinding, InputSnapshot, TurnOutcome, TurnSteerDirective,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
-/// Pure HTTP client speaking the Misakas worker contract to a single site server.
+/// Hard 4 MiB serialized UTF-8 JSON body cap for `POST /checkpoint` (`worker-spec.md` §3.2).
+pub const MAX_CHECKPOINT_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum UTF-8 bytes per single `raw_frames` line (`worker-spec.md` §3.2).
+pub const MAX_FRAME_LINE_BYTES: usize = 256 * 1024;
+/// Backpressure ceiling on buffered stdout/stderr frames (`worker-spec.md` §3.2).
+pub const MAX_PENDING_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum UTF-8 bytes for checkpoint diagnostic summaries (`worker-spec.md` §3.2).
+pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
+/// Maximum raw frame lines flushed per intermediate checkpoint batch.
+pub const MAX_FRAME_BATCH_LINES: usize = 64;
+/// Default idle heartbeat interval (`MISAKAS_HEARTBEAT_INTERVAL_MS`).
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// Default worker lease duration requested on `/claim` and `/checkpoint`.
+pub const DEFAULT_LEASE_SECONDS: i64 = 30;
+/// Maximum bounded retries for transient `/checkpoint` failures before declaring failure.
+const MAX_CHECKPOINT_TRANSIENT_RETRIES: u32 = 6;
+
+/// External Streamable HTTP MCP server entry attached to a worker harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerMcpServer {
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_timeout_secs: Option<u64>,
+}
+
+/// Typed HTTP contract errors for Misakas worker operations (`worker-spec.md` §3.1 & §3.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerClientError {
+    /// `401 Unauthorized` or `403 Forbidden`: worker credential failure; caller must exit fatally.
+    AuthFatal(String),
+    /// `404 Not Found` or `409 Conflict` on `/checkpoint`: lease expired, superseded, or evicted.
+    LeaseTerminated(String),
+    /// `409 Conflict` on `/claim`: competing worker process holds the `1:1` harness lease.
+    ClaimConflict(String),
+    /// `400 Bad Request`, `413 Payload Too Large`, or `422 Unprocessable Entity`: non-retryable.
+    ProtocolError(String),
+    /// Network failure, timeout, or `5xx` server error: retryable with exact sealed payload.
+    TransientError(String),
+}
+
+impl fmt::Display for WorkerClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AuthFatal(msg) => write!(f, "worker auth failed: {msg}"),
+            Self::LeaseTerminated(msg) => write!(f, "lease terminated: {msg}"),
+            Self::ClaimConflict(msg) => write!(f, "claim conflict: {msg}"),
+            Self::ProtocolError(msg) => write!(f, "protocol error: {msg}"),
+            Self::TransientError(msg) => write!(f, "transient error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for WorkerClientError {}
+
+/// Pure HTTP client speaking the Misakas v2 worker contract to a single site server.
 #[derive(Clone)]
 pub struct WorkerClient {
     base_url: String,
     token: Option<String>,
     http: reqwest::Client,
 }
-
-#[derive(Debug)]
-struct LeaseTerminated(String);
-
-impl std::fmt::Display for LeaseTerminated {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for LeaseTerminated {}
 
 impl WorkerClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self> {
@@ -56,7 +100,9 @@ impl WorkerClient {
     ) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
-            token,
+            token: token
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty()),
             http,
         }
     }
@@ -73,648 +119,1522 @@ impl WorkerClient {
         }
     }
 
-    pub async fn claim(&self, req: &ClaimTurnRequest) -> Result<Option<ClaimedTurn>> {
+    /// `POST /fed/v1/worker/claim` (`worker-spec.md` §3.1).
+    pub async fn claim(
+        &self,
+        req: &ClaimTurnRequest,
+    ) -> std::result::Result<Option<ClaimedTurn>, WorkerClientError> {
         let url = format!("{}/fed/v1/worker/claim", self.base_url);
         let resp = self
             .apply_auth(self.http.post(&url))
             .json(req)
             .send()
             .await
-            .context("POST /fed/v1/worker/claim")?;
-        if resp.status() == StatusCode::NO_CONTENT {
+            .map_err(|e| WorkerClientError::TransientError(format!("POST {url}: {e}")))?;
+        let status = resp.status();
+        if status == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        if !resp.status().is_success() {
-            let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             let text = resp.text().await.unwrap_or_default();
-            bail!("claim failed ({status}): {text}");
+            return Err(WorkerClientError::AuthFatal(format!("({status}) {text}")));
         }
-        Ok(Some(resp.json().await?))
-    }
-
-    /// MUST be called BEFORE invoking the native harness!
-    pub async fn mark_dispatched(&self, attempt_id: Uuid) -> Result<DispatchAck> {
-        let url = format!(
-            "{}/fed/v1/worker/attempts/{attempt_id}/dispatch",
-            self.base_url
-        );
-        let resp = self
-            .apply_auth(self.http.post(&url))
-            .send()
+        if status == StatusCode::CONFLICT {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerClientError::ClaimConflict(format!(
+                "({status}) {text}"
+            )));
+        }
+        if status == StatusCode::BAD_REQUEST
+            || status == StatusCode::PAYLOAD_TOO_LARGE
+            || status == StatusCode::UNPROCESSABLE_ENTITY
+        {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerClientError::ProtocolError(format!(
+                "({status}) {text}"
+            )));
+        }
+        if status.is_server_error() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerClientError::TransientError(format!(
+                "({status}) {text}"
+            )));
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerClientError::ProtocolError(format!(
+                "({status}) {text}"
+            )));
+        }
+        resp.json::<ClaimedTurn>()
             .await
-            .context("POST /fed/v1/worker/attempts/{id}/dispatch")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            bail!("mark_dispatched failed ({status}): {text}");
-        }
-        Ok(resp.json().await?)
+            .map(Some)
+            .map_err(|e| WorkerClientError::ProtocolError(format!("invalid ClaimedTurn JSON: {e}")))
     }
 
-    pub async fn renew(
-        &self,
-        attempt_id: Uuid,
-        lease_seconds: i64,
-    ) -> Result<RenewLeaseResponse> {
-        let url = format!("{}/fed/v1/worker/attempts/{attempt_id}/renew", self.base_url);
-        let resp = self
-            .apply_auth(self.http.post(&url))
-            .json(&RenewLeaseRequest { lease_seconds })
-            .send()
-            .await
-            .context("POST /fed/v1/worker/attempts/{id}/renew")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            if matches!(status, StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
-                return Err(anyhow::Error::new(LeaseTerminated(format!(
-                    "renew terminated ({status}): {text}"
-                ))));
-            }
-            bail!("renew failed ({status}): {text}");
-        }
-        Ok(resp.json().await?)
-    }
-
+    /// `POST /fed/v1/worker/attempts/{attempt_id}/checkpoint` (`worker-spec.md` §3.2).
     pub async fn checkpoint(
         &self,
         attempt_id: Uuid,
         req: &CheckpointRequest,
-    ) -> Result<CheckpointResponse> {
+    ) -> std::result::Result<CheckpointResponse, WorkerClientError> {
+        let body = serde_json::to_vec(req).map_err(|e| {
+            WorkerClientError::ProtocolError(format!("failed to serialize CheckpointRequest: {e}"))
+        })?;
+        if body.len() > MAX_CHECKPOINT_BODY_BYTES {
+            return Err(WorkerClientError::ProtocolError(format!(
+                "checkpoint body {} bytes exceeds {} byte wire limit",
+                body.len(),
+                MAX_CHECKPOINT_BODY_BYTES
+            )));
+        }
+
         let url = format!(
             "{}/fed/v1/worker/attempts/{attempt_id}/checkpoint",
             self.base_url
         );
         let resp = self
             .apply_auth(self.http.post(&url))
-            .json(req)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
             .send()
             .await
-            .context("POST /fed/v1/worker/attempts/{id}/checkpoint")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
+            .map_err(|e| WorkerClientError::TransientError(format!("POST {url}: {e}")))?;
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             let text = resp.text().await.unwrap_or_default();
-            bail!("checkpoint failed ({status}): {text}");
+            return Err(WorkerClientError::AuthFatal(format!("({status}) {text}")));
         }
-        Ok(resp.json().await?)
-    }
-
-    pub async fn finish(
-        &self,
-        attempt_id: Uuid,
-        req: &FinishTurnRequest,
-    ) -> Result<FinishTurnResponse> {
-        let url = format!(
-            "{}/fed/v1/worker/attempts/{attempt_id}/finish",
-            self.base_url
-        );
-        let resp = self
-            .apply_auth(self.http.post(&url))
-            .json(req)
-            .send()
-            .await
-            .context("POST /fed/v1/worker/attempts/{id}/finish")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
+        if status == StatusCode::NOT_FOUND || status == StatusCode::CONFLICT {
             let text = resp.text().await.unwrap_or_default();
-            bail!("finish failed ({status}): {text}");
+            return Err(WorkerClientError::LeaseTerminated(format!(
+                "({status}) {text}"
+            )));
         }
-        Ok(resp.json().await?)
-    }
-
-    pub async fn fetch_mailbox(
-        &self,
-        conversation_address: &Address,
-        after_cursor: i64,
-    ) -> Result<Vec<MailboxEntry>> {
-        let url = format!(
-            "{}/fed/v1/conversations/{}/mailbox?after_cursor={after_cursor}",
-            self.base_url,
-            conversation_address.as_canonical()
-        );
-        let resp = self.apply_auth(self.http.get(&url)).send().await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
+        if status == StatusCode::BAD_REQUEST
+            || status == StatusCode::PAYLOAD_TOO_LARGE
+            || status == StatusCode::UNPROCESSABLE_ENTITY
+        {
             let text = resp.text().await.unwrap_or_default();
-            bail!("fetch_mailbox failed ({status}): {text}");
+            return Err(WorkerClientError::ProtocolError(format!(
+                "({status}) {text}"
+            )));
         }
-        let body: Value = resp.json().await?;
-        Ok(serde_json::from_value(body["entries"].clone()).unwrap_or_default())
+        if status.is_server_error() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerClientError::TransientError(format!(
+                "({status}) {text}"
+            )));
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(WorkerClientError::ProtocolError(format!(
+                "({status}) {text}"
+            )));
+        }
+        resp.json::<CheckpointResponse>().await.map_err(|e| {
+            WorkerClientError::ProtocolError(format!("invalid CheckpointResponse JSON: {e}"))
+        })
     }
 }
 
-/// Output produced by a harness adapter for one turn.
-#[derive(Debug, Clone)]
-pub struct TurnExecutionOutput {
-    pub outcome: TurnOutcome,
-    pub final_text: String,
-    pub summary: Option<String>,
-    pub harness_binding: Option<Value>,
-    pub native_compacted: bool,
-    pub declared_artifacts: Vec<AttachmentUpload>,
-}
-
-/// Control signals forwarded to a running harness execution from lease renewal.
+/// Control directives delivered from server `/checkpoint` responses to an active adapter.
 #[derive(Debug, Clone)]
 pub enum ExecutionControl {
     Steer(TurnSteerDirective),
     Cancel(Option<String>),
 }
 
-/// Context passed into a harness adapter when executing a claimed & dispatched turn.
+/// Terminal or lost-session execution result returned by a `HarnessAdapter`.
+#[derive(Debug, Clone)]
+pub enum TurnExecutionOutput {
+    Completed {
+        harness_binding: HarnessBinding,
+        final_text: String,
+        summary: String,
+    },
+    Failed {
+        harness_binding: HarnessBinding,
+        final_text: String,
+        summary: String,
+    },
+    Cancelled {
+        harness_binding: HarnessBinding,
+        final_text: String,
+        summary: String,
+    },
+    SessionLost {
+        lost_session_id: String,
+        summary: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckpointerPhase {
+    Claimed,
+    Starting,
+    Running,
+    Committing,
+    Terminated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TickOutcome {
+    Ok,
+    Cancelled,
+    Transient,
+    Aborted,
+}
+
+struct CheckpointerState {
+    phase: CheckpointerPhase,
+    acked_seq: u64,
+    acked_steer_seq: u64,
+    max_enqueued_steer_seq: u64,
+    session_id: String,
+    pending_session_id: Option<String>,
+    pending_frames: VecDeque<String>,
+    pending_frame_bytes: usize,
+    last_ack_at: Instant,
+    last_cancel_reason: Option<String>,
+    sealed_inflight: Option<CheckpointRequest>,
+    cancel_enqueued: bool,
+}
+
+/// Dual-mutex serialized checkpointer implementing `AttemptCheckpointer` (`worker-spec.md` §3.2).
+pub struct AttemptCheckpointer {
+    worker_id: String,
+    client: WorkerClient,
+    claimed: ClaimedTurn,
+    lease_seconds: i64,
+    state_mu: StdMutex<CheckpointerState>,
+    http_inflight_mu: AsyncMutex<()>,
+    backpressure_notify: Notify,
+    ctrl_tx: mpsc::Sender<ExecutionControl>,
+    abort_tx: watch::Sender<bool>,
+}
+
+impl AttemptCheckpointer {
+    pub fn new(
+        worker_id: impl Into<String>,
+        client: WorkerClient,
+        claimed: ClaimedTurn,
+        lease_seconds: i64,
+        ctrl_tx: mpsc::Sender<ExecutionControl>,
+        abort_tx: watch::Sender<bool>,
+    ) -> Self {
+        let initial_sid = claimed.harness_binding.session_id.clone();
+        Self {
+            worker_id: worker_id.into(),
+            client,
+            claimed,
+            lease_seconds: lease_seconds.clamp(1, 3600),
+            state_mu: StdMutex::new(CheckpointerState {
+                phase: CheckpointerPhase::Claimed,
+                acked_seq: 0,
+                acked_steer_seq: 0,
+                max_enqueued_steer_seq: 0,
+                session_id: initial_sid,
+                pending_session_id: None,
+                pending_frames: VecDeque::new(),
+                pending_frame_bytes: 0,
+                last_ack_at: Instant::now(),
+                last_cancel_reason: None,
+                sealed_inflight: None,
+                cancel_enqueued: false,
+            }),
+            http_inflight_mu: AsyncMutex::new(()),
+            backpressure_notify: Notify::new(),
+            ctrl_tx,
+            abort_tx,
+        }
+    }
+
+    pub fn effective_permission(&self) -> &str {
+        let auth_perm = self
+            .claimed
+            .input_snapshot
+            .permission_auth
+            .authorized_perm
+            .trim();
+        if !auth_perm.is_empty() {
+            auth_perm
+        } else {
+            self.claimed.harness_binding.permission.trim()
+        }
+    }
+
+    pub fn current_binding(&self) -> HarnessBinding {
+        let st = self.state_mu.lock().unwrap();
+        HarnessBinding {
+            session_id: st.session_id.clone(),
+            harness: self.claimed.harness_binding.harness.clone(),
+            worker_id: self.worker_id.clone(),
+            permission: self.effective_permission().to_owned(),
+        }
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        let st = self.state_mu.lock().unwrap();
+        st.phase == CheckpointerPhase::Terminated
+    }
+
+    /// Buffer a newly observed native session ID to be persisted on the next checkpoint.
+    pub fn bind_session(&self, new_sid: &str) {
+        let s = new_sid.trim();
+        if s.is_empty() {
+            return;
+        }
+        let mut st = self.state_mu.lock().unwrap();
+        if st.phase == CheckpointerPhase::Terminated {
+            return;
+        }
+        if st.session_id == s || st.pending_session_id.as_deref() == Some(s) {
+            return;
+        }
+        st.pending_session_id = Some(s.to_owned());
+    }
+
+    /// Record cumulative execution acknowledgement of delivered steer directives.
+    pub fn ack_steer(&self, steer_seq: u64) {
+        let mut st = self.state_mu.lock().unwrap();
+        if steer_seq > st.acked_steer_seq {
+            st.acked_steer_seq = steer_seq;
+        }
+    }
+
+    /// Queue UTF-8 CLI frame lines with a 16 MiB bounded backpressure buffer (`worker-spec.md` §3.2).
+    pub async fn emit_frames<I>(&self, lines: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        for raw in lines {
+            let line = truncate_valid_utf8(&raw, MAX_FRAME_LINE_BYTES);
+            let line_bytes = line.len();
+            loop {
+                let notified = self.backpressure_notify.notified();
+                let ready = {
+                    let mut st = self.state_mu.lock().unwrap();
+                    if st.phase == CheckpointerPhase::Terminated {
+                        return;
+                    }
+                    let bypassing = st.phase == CheckpointerPhase::Committing;
+                    if bypassing || st.pending_frame_bytes + line_bytes <= MAX_PENDING_FRAME_BYTES {
+                        st.pending_frame_bytes += line_bytes;
+                        st.pending_frames.push_back(line.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if ready {
+                    break;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    /// Synchronous convenience helper for emitting bounded frame lines without waiting on backpressure
+    /// if the queue already fits. Prefer `emit_frames().await` for streaming tasks.
+    pub fn emit_frame_now(&self, raw: &str) {
+        let line = truncate_valid_utf8(raw, MAX_FRAME_LINE_BYTES);
+        let line_bytes = line.len();
+        let mut st = self.state_mu.lock().unwrap();
+        if st.phase == CheckpointerPhase::Terminated {
+            return;
+        }
+        if st.pending_frame_bytes + line_bytes <= MAX_PENDING_FRAME_BYTES {
+            st.pending_frame_bytes += line_bytes;
+            st.pending_frames.push_back(line);
+        }
+    }
+
+    fn clear_pending_frames_locked(st: &mut CheckpointerState) {
+        st.pending_frames.clear();
+        st.pending_frame_bytes = 0;
+    }
+
+    fn has_pending_data(&self) -> bool {
+        let st = self.state_mu.lock().unwrap();
+        st.pending_session_id.is_some()
+            || !st.pending_frames.is_empty()
+            || st.sealed_inflight.is_some()
+    }
+
+    fn apply_ack_steers_locked(&self, st: &mut CheckpointerState, resp: &CheckpointResponse) {
+        for steer in &resp.steers {
+            if steer.steer_seq > st.max_enqueued_steer_seq {
+                st.max_enqueued_steer_seq = steer.steer_seq;
+                let _ = self.ctrl_tx.try_send(ExecutionControl::Steer(steer.clone()));
+            }
+        }
+    }
+
+    fn maybe_enqueue_cancel(&self, reason: Option<String>) {
+        let should_send = {
+            let mut st = self.state_mu.lock().unwrap();
+            if st.cancel_enqueued {
+                false
+            } else {
+                st.cancel_enqueued = true;
+                true
+            }
+        };
+        if should_send {
+            let _ = self.ctrl_tx.try_send(ExecutionControl::Cancel(reason));
+        }
+    }
+
+    fn mark_terminated_and_abort(&self) {
+        {
+            let mut st = self.state_mu.lock().unwrap();
+            st.phase = CheckpointerPhase::Terminated;
+            st.pending_session_id = None;
+            st.sealed_inflight = None;
+            Self::clear_pending_frames_locked(&mut st);
+        }
+        self.backpressure_notify.notify_waiters();
+        let _ = self.abort_tx.send(true);
+    }
+
+    async fn post_checkpoint_once(
+        &self,
+        req: &CheckpointRequest,
+    ) -> std::result::Result<CheckpointResponse, WorkerClientError> {
+        let _guard = self.http_inflight_mu.lock().await;
+        self.client.checkpoint(self.claimed.attempt_id, req).await
+    }
+
+    async fn post_checkpoint_with_bounded_retry(
+        &self,
+        req: &CheckpointRequest,
+    ) -> std::result::Result<CheckpointResponse, WorkerClientError> {
+        let mut backoff = Duration::from_millis(200);
+        for attempt in 0..=MAX_CHECKPOINT_TRANSIENT_RETRIES {
+            match self.post_checkpoint_once(req).await {
+                Ok(resp) => return Ok(resp),
+                Err(WorkerClientError::TransientError(msg)) => {
+                    if attempt == MAX_CHECKPOINT_TRANSIENT_RETRIES {
+                        return Err(WorkerClientError::TransientError(msg));
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(4));
+                }
+                Err(non_transient) => return Err(non_transient),
+            }
+        }
+        Err(WorkerClientError::TransientError(
+            "checkpoint retries exhausted".into(),
+        ))
+    }
+
+    /// Mandatory `seq = 0` barrier before any prompt delivery (`worker-spec.md` §3.2).
+    pub async fn enter_running(&self) -> std::result::Result<bool, WorkerClientError> {
+        let req = {
+            let mut st = self.state_mu.lock().unwrap();
+            if st.phase != CheckpointerPhase::Claimed {
+                return Ok(st.phase == CheckpointerPhase::Running);
+            }
+            st.phase = CheckpointerPhase::Starting;
+            CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: self.lease_seconds,
+                acked_steer_seq: st.acked_steer_seq,
+                session_id: self.claimed.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+            }
+        };
+
+        let resp = match self.post_checkpoint_with_bounded_retry(&req).await {
+            Ok(r) => r,
+            Err(WorkerClientError::AuthFatal(msg)) => {
+                self.mark_terminated_and_abort();
+                return Err(WorkerClientError::AuthFatal(msg));
+            }
+            Err(
+                WorkerClientError::LeaseTerminated(_)
+                | WorkerClientError::ProtocolError(_)
+                | WorkerClientError::TransientError(_)
+                | WorkerClientError::ClaimConflict(_),
+            ) => {
+                self.mark_terminated_and_abort();
+                return Ok(false);
+            }
+        };
+
+        let cancel_requested = {
+            let mut st = self.state_mu.lock().unwrap();
+            st.last_ack_at = Instant::now();
+            st.acked_seq = resp.last_checkpoint_seq;
+            self.apply_ack_steers_locked(&mut st, &resp);
+            if resp.cancel_requested {
+                st.last_cancel_reason = resp.cancel_reason.clone();
+                st.pending_session_id = None;
+                Self::clear_pending_frames_locked(&mut st);
+                st.phase = CheckpointerPhase::Running;
+                true
+            } else {
+                st.phase = CheckpointerPhase::Running;
+                false
+            }
+        };
+
+        if cancel_requested {
+            let reason = self
+                .state_mu
+                .lock()
+                .unwrap()
+                .last_cancel_reason
+                .clone()
+                .unwrap_or_else(|| "Cancelled before execution".into());
+            let _ = self
+                .commit_terminal(
+                    TurnOutcome::Cancelled,
+                    self.claimed.harness_binding.clone(),
+                    String::new(),
+                    reason,
+                )
+                .await;
+            return Ok(false);
+        }
+
+        while self.has_pending_data() {
+            match self.flush_sealed_data_checkpoint(true).await? {
+                TickOutcome::Ok => {}
+                TickOutcome::Aborted | TickOutcome::Transient => {
+                    self.mark_terminated_and_abort();
+                    return Ok(false);
+                }
+                TickOutcome::Cancelled => {
+                    let (cur_binding, reason) = {
+                        let mut st = self.state_mu.lock().unwrap();
+                        Self::clear_pending_frames_locked(&mut st);
+                        let binding = HarnessBinding {
+                            session_id: st.session_id.clone(),
+                            harness: self.claimed.harness_binding.harness.clone(),
+                            worker_id: self.worker_id.clone(),
+                            permission: self.effective_permission().to_owned(),
+                        };
+                        let reason = st
+                            .last_cancel_reason
+                            .clone()
+                            .unwrap_or_else(|| "Cancelled during startup".into());
+                        (binding, reason)
+                    };
+                    let _ = self
+                        .commit_terminal(TurnOutcome::Cancelled, cur_binding, String::new(), reason)
+                        .await;
+                    return Ok(false);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
+    pub(crate) async fn checkpoint_loop_tick(
+        &self,
+        heartbeat_interval: Duration,
+    ) -> std::result::Result<TickOutcome, WorkerClientError> {
+        let (has_sealed, has_data, idle_due) = {
+            let st = self.state_mu.lock().unwrap();
+            if st.phase != CheckpointerPhase::Running {
+                return Ok(TickOutcome::Ok);
+            }
+            (
+                st.sealed_inflight.is_some(),
+                st.pending_session_id.is_some() || !st.pending_frames.is_empty(),
+                st.last_ack_at.elapsed() >= heartbeat_interval,
+            )
+        };
+
+        let outcome = if has_sealed {
+            self.attempt_sealed_once().await?
+        } else if has_data {
+            self.flush_sealed_data_checkpoint(false).await?
+        } else if idle_due {
+            self.send_idle_heartbeat().await?
+        } else {
+            TickOutcome::Ok
+        };
+
+        match outcome {
+            TickOutcome::Aborted => {
+                self.mark_terminated_and_abort();
+            }
+            TickOutcome::Cancelled => {
+                let reason = self.state_mu.lock().unwrap().last_cancel_reason.clone();
+                self.maybe_enqueue_cancel(reason);
+            }
+            TickOutcome::Ok | TickOutcome::Transient => {}
+        }
+        Ok(outcome)
+    }
+
+    async fn send_idle_heartbeat(&self) -> std::result::Result<TickOutcome, WorkerClientError> {
+        let req = {
+            let st = self.state_mu.lock().unwrap();
+            if st.phase != CheckpointerPhase::Running || st.sealed_inflight.is_some() {
+                return Ok(TickOutcome::Ok);
+            }
+            CheckpointRequest::Running {
+                checkpoint_seq: st.acked_seq,
+                lease_seconds: self.lease_seconds,
+                acked_steer_seq: st.acked_steer_seq,
+                session_id: st.session_id.clone(),
+                raw_frames: vec![],
+            }
+        };
+        let resp = self.post_checkpoint_once(&req).await;
+        self.process_running_response(&req, resp, false)
+    }
+
+    async fn flush_sealed_data_checkpoint(
+        &self,
+        retry_barrier: bool,
+    ) -> std::result::Result<TickOutcome, WorkerClientError> {
+        let already_sealed = {
+            let mut guard = self.state_mu.lock().unwrap();
+            let st = &mut *guard;
+            if st.sealed_inflight.is_some() {
+                true
+            } else {
+                let next_sid = st
+                    .pending_session_id
+                    .take()
+                    .unwrap_or_else(|| st.session_id.clone());
+                let next_seq = st.acked_seq + 1;
+                let acked_steer_seq = st.acked_steer_seq;
+                let batch = Self::take_fitting_frame_batch(
+                    &mut st.pending_frames,
+                    &mut st.pending_frame_bytes,
+                    &next_sid,
+                    next_seq,
+                    self.lease_seconds,
+                    acked_steer_seq,
+                );
+                st.sealed_inflight = Some(CheckpointRequest::Running {
+                    checkpoint_seq: next_seq,
+                    lease_seconds: self.lease_seconds,
+                    acked_steer_seq,
+                    session_id: next_sid,
+                    raw_frames: batch,
+                });
+                false
+            }
+        };
+        if !already_sealed {
+            self.backpressure_notify.notify_waiters();
+        }
+        if retry_barrier {
+            self.attempt_sealed_with_retry().await
+        } else {
+            self.attempt_sealed_once().await
+        }
+    }
+
+    fn take_fitting_frame_batch(
+        queue: &mut VecDeque<String>,
+        pending_bytes: &mut usize,
+        session_id: &str,
+        checkpoint_seq: u64,
+        lease_seconds: i64,
+        acked_steer_seq: u64,
+    ) -> Vec<String> {
+        let mut batch = Vec::new();
+        while batch.len() < MAX_FRAME_BATCH_LINES {
+            let Some(next_line) = queue.front() else {
+                break;
+            };
+            batch.push(next_line.clone());
+            let probe = CheckpointRequest::Running {
+                checkpoint_seq,
+                lease_seconds,
+                acked_steer_seq,
+                session_id: session_id.to_owned(),
+                raw_frames: batch.clone(),
+            };
+            let within_cap = serde_json::to_vec(&probe)
+                .map(|b| b.len() <= MAX_CHECKPOINT_BODY_BYTES)
+                .unwrap_or(false);
+            if !within_cap {
+                batch.pop();
+                if batch.is_empty() {
+                    // Single line still exceeded serialized limit even after MAX_FRAME_LINE_BYTES truncation.
+                    // Drop the oversized frame rather than wedging the batch loop forever.
+                    if let Some(dropped) = queue.pop_front() {
+                        *pending_bytes = pending_bytes.saturating_sub(dropped.len());
+                    }
+                }
+                break;
+            }
+            if let Some(popped) = queue.pop_front() {
+                *pending_bytes = pending_bytes.saturating_sub(popped.len());
+            }
+        }
+        batch
+    }
+
+    async fn attempt_sealed_once(&self) -> std::result::Result<TickOutcome, WorkerClientError> {
+        let req = {
+            let st = self.state_mu.lock().unwrap();
+            match &st.sealed_inflight {
+                Some(r) => r.clone(),
+                None => return Ok(TickOutcome::Ok),
+            }
+        };
+        let resp = self.post_checkpoint_once(&req).await;
+        self.process_running_response(&req, resp, true)
+    }
+
+    async fn attempt_sealed_with_retry(
+        &self,
+    ) -> std::result::Result<TickOutcome, WorkerClientError> {
+        let req = {
+            let st = self.state_mu.lock().unwrap();
+            match &st.sealed_inflight {
+                Some(r) => r.clone(),
+                None => return Ok(TickOutcome::Ok),
+            }
+        };
+        let resp = self.post_checkpoint_with_bounded_retry(&req).await;
+        self.process_running_response(&req, resp, true)
+    }
+
+    fn process_running_response(
+        &self,
+        req: &CheckpointRequest,
+        resp: std::result::Result<CheckpointResponse, WorkerClientError>,
+        is_sealed: bool,
+    ) -> std::result::Result<TickOutcome, WorkerClientError> {
+        match resp {
+            Err(WorkerClientError::AuthFatal(msg)) => {
+                self.mark_terminated_and_abort();
+                Err(WorkerClientError::AuthFatal(msg))
+            }
+            Err(WorkerClientError::TransientError(_)) => Ok(TickOutcome::Transient),
+            Err(
+                WorkerClientError::LeaseTerminated(_)
+                | WorkerClientError::ProtocolError(_)
+                | WorkerClientError::ClaimConflict(_),
+            ) => {
+                self.mark_terminated_and_abort();
+                Ok(TickOutcome::Aborted)
+            }
+            Ok(resp) => {
+                let mut st = self.state_mu.lock().unwrap();
+                st.last_ack_at = Instant::now();
+                st.acked_seq = resp.last_checkpoint_seq;
+                if is_sealed {
+                    if let CheckpointRequest::Running { session_id, .. } = req {
+                        st.session_id = session_id.clone();
+                    }
+                    st.sealed_inflight = None;
+                }
+                self.apply_ack_steers_locked(&mut st, &resp);
+                if resp.cancel_requested {
+                    st.last_cancel_reason = resp.cancel_reason;
+                    Ok(TickOutcome::Cancelled)
+                } else {
+                    Ok(TickOutcome::Ok)
+                }
+            }
+        }
+    }
+
+    /// Report lost native session (`worker-spec.md` §3.2 & §4.2).
+    /// Valid strictly when `claimed.harness_binding.session_id != ""` and `acked_seq == 0`.
+    pub async fn commit_session_lost(
+        &self,
+        lost_session_id: &str,
+        summary: &str,
+    ) -> std::result::Result<Option<CheckpointResponse>, WorkerClientError> {
+        let req = {
+            let mut st = self.state_mu.lock().unwrap();
+            if matches!(
+                st.phase,
+                CheckpointerPhase::Committing | CheckpointerPhase::Terminated
+            ) || st.acked_seq != 0
+                || self.claimed.harness_binding.session_id.trim().is_empty()
+            {
+                return Ok(None);
+            }
+            st.phase = CheckpointerPhase::Committing;
+            let req = CheckpointRequest::SessionLost {
+                checkpoint_seq: 1,
+                acked_steer_seq: st.acked_steer_seq,
+                lost_session_id: lost_session_id.trim().to_owned(),
+                summary: truncate_valid_utf8(summary, MAX_SUMMARY_BYTES),
+            };
+            st.sealed_inflight = Some(req.clone());
+            req
+        };
+        self.backpressure_notify.notify_waiters();
+
+        let res = self.post_checkpoint_with_bounded_retry(&req).await;
+        {
+            let mut st = self.state_mu.lock().unwrap();
+            st.sealed_inflight = None;
+            st.phase = CheckpointerPhase::Terminated;
+            Self::clear_pending_frames_locked(&mut st);
+        }
+        self.backpressure_notify.notify_waiters();
+        res.map(Some)
+    }
+
+    /// Commit terminal outcome (`completed`, `failed`, or `cancelled`) draining excess frames
+    /// without violating the 4 MiB wire cap (`worker-spec.md` §3.2).
+    pub async fn commit_terminal(
+        &self,
+        mut outcome: TurnOutcome,
+        binding: HarnessBinding,
+        mut final_text: String,
+        mut summary: String,
+    ) -> std::result::Result<Option<CheckpointResponse>, WorkerClientError> {
+        if outcome == TurnOutcome::Uncertain {
+            outcome = TurnOutcome::Failed;
+        }
+        let (was_running, has_sealed) = {
+            let mut st = self.state_mu.lock().unwrap();
+            if matches!(
+                st.phase,
+                CheckpointerPhase::Committing | CheckpointerPhase::Terminated
+            ) {
+                return Ok(None);
+            }
+            let was_running = st.phase == CheckpointerPhase::Running;
+            // Never send `completed` directly from `claimed` (only `failed` or `cancelled`).
+            if !was_running && outcome == TurnOutcome::Completed {
+                outcome = TurnOutcome::Failed;
+                if summary.trim().is_empty() {
+                    summary = "Adapter attempted completion before enter_running() barrier".into();
+                }
+            }
+            st.phase = CheckpointerPhase::Committing;
+            (was_running, st.sealed_inflight.is_some())
+        };
+        self.backpressure_notify.notify_waiters();
+
+        if has_sealed {
+            match self.attempt_sealed_with_retry().await? {
+                TickOutcome::Aborted | TickOutcome::Transient => {
+                    self.mark_terminated_and_abort();
+                    return Ok(None);
+                }
+                TickOutcome::Cancelled if outcome != TurnOutcome::Cancelled => {
+                    outcome = TurnOutcome::Cancelled;
+                    final_text.clear();
+                    summary = self
+                        .state_mu
+                        .lock()
+                        .unwrap()
+                        .last_cancel_reason
+                        .clone()
+                        .unwrap_or_else(|| "Cancelled".into());
+                    let mut st = self.state_mu.lock().unwrap();
+                    Self::clear_pending_frames_locked(&mut st);
+                }
+                _ => {}
+            }
+        }
+
+        // Drain pending session_id or excess frames via intermediate Running checkpoints so zero frames truncate.
+        while was_running && outcome != TurnOutcome::Cancelled {
+            let needs_drain = {
+                let st = self.state_mu.lock().unwrap();
+                let frames_vec: Vec<String> = st.pending_frames.iter().cloned().collect();
+                let body_over_cap = !frames_vec.is_empty()
+                    && serialized_terminal_bytes(
+                        outcome,
+                        st.acked_seq + 1,
+                        st.acked_steer_seq,
+                        &binding,
+                        &frames_vec,
+                        &final_text,
+                        &truncate_valid_utf8(&summary, MAX_SUMMARY_BYTES),
+                    ) > MAX_CHECKPOINT_BODY_BYTES;
+                st.pending_session_id.is_some()
+                    || st.pending_frames.len() > MAX_FRAME_BATCH_LINES
+                    || body_over_cap
+            };
+            if !needs_drain {
+                break;
+            }
+            match self.flush_sealed_data_checkpoint(true).await? {
+                TickOutcome::Ok => {}
+                TickOutcome::Aborted | TickOutcome::Transient => {
+                    self.mark_terminated_and_abort();
+                    return Ok(None);
+                }
+                TickOutcome::Cancelled => {
+                    outcome = TurnOutcome::Cancelled;
+                    final_text.clear();
+                    let mut st = self.state_mu.lock().unwrap();
+                    summary = st
+                        .last_cancel_reason
+                        .clone()
+                        .unwrap_or_else(|| "Cancelled".into());
+                    Self::clear_pending_frames_locked(&mut st);
+                    break;
+                }
+            }
+        }
+
+        let req = {
+            let mut st = self.state_mu.lock().unwrap();
+            let safe_summary = truncate_valid_utf8(&summary, MAX_SUMMARY_BYTES);
+            let next_seq = st.acked_seq + 1;
+            if (!was_running || outcome == TurnOutcome::Cancelled) && !st.pending_frames.is_empty()
+            {
+                let frames_vec: Vec<String> = st.pending_frames.iter().cloned().collect();
+                if serialized_terminal_bytes(
+                    outcome,
+                    next_seq,
+                    st.acked_steer_seq,
+                    &binding,
+                    &frames_vec,
+                    &final_text,
+                    &safe_summary,
+                ) > MAX_CHECKPOINT_BODY_BYTES
+                {
+                    Self::clear_pending_frames_locked(&mut st);
+                }
+            }
+            let trailing: Vec<String> = st.pending_frames.drain(..).collect();
+            st.pending_frame_bytes = 0;
+
+            let mut candidate = make_terminal_request(
+                outcome,
+                next_seq,
+                st.acked_steer_seq,
+                binding.clone(),
+                trailing,
+                final_text,
+                safe_summary,
+            );
+            let too_large = serde_json::to_vec(&candidate)
+                .map(|b| b.len() > MAX_CHECKPOINT_BODY_BYTES)
+                .unwrap_or(true);
+            if too_large {
+                let fallback_outcome = if outcome == TurnOutcome::Cancelled {
+                    TurnOutcome::Cancelled
+                } else {
+                    TurnOutcome::Failed
+                };
+                candidate = make_terminal_request(
+                    fallback_outcome,
+                    next_seq,
+                    st.acked_steer_seq,
+                    binding,
+                    vec![],
+                    String::new(),
+                    "Turn final_text exceeded 4 MiB wire limit; write large outputs to workspace files and reference misaka-file://<rel_path>".into(),
+                );
+            }
+            st.sealed_inflight = Some(candidate.clone());
+            candidate
+        };
+
+        let res = self.post_checkpoint_with_bounded_retry(&req).await;
+        {
+            let mut st = self.state_mu.lock().unwrap();
+            st.sealed_inflight = None;
+            st.phase = CheckpointerPhase::Terminated;
+        }
+        self.backpressure_notify.notify_waiters();
+        res.map(Some)
+    }
+}
+
+fn make_terminal_request(
+    outcome: TurnOutcome,
+    checkpoint_seq: u64,
+    acked_steer_seq: u64,
+    harness_binding: HarnessBinding,
+    raw_frames: Vec<String>,
+    final_text: String,
+    summary: String,
+) -> CheckpointRequest {
+    match outcome {
+        TurnOutcome::Completed => CheckpointRequest::Completed {
+            checkpoint_seq,
+            acked_steer_seq,
+            harness_binding,
+            raw_frames,
+            final_text,
+            summary,
+        },
+        TurnOutcome::Cancelled => CheckpointRequest::Cancelled {
+            checkpoint_seq,
+            acked_steer_seq,
+            harness_binding,
+            raw_frames,
+            final_text,
+            summary,
+        },
+        TurnOutcome::Failed | TurnOutcome::Uncertain => CheckpointRequest::Failed {
+            checkpoint_seq,
+            acked_steer_seq,
+            harness_binding,
+            raw_frames,
+            final_text,
+            summary,
+        },
+    }
+}
+
+fn serialized_terminal_bytes(
+    outcome: TurnOutcome,
+    checkpoint_seq: u64,
+    acked_steer_seq: u64,
+    harness_binding: &HarnessBinding,
+    raw_frames: &[String],
+    final_text: &str,
+    summary: &str,
+) -> usize {
+    let req = make_terminal_request(
+        outcome,
+        checkpoint_seq,
+        acked_steer_seq,
+        harness_binding.clone(),
+        raw_frames.to_vec(),
+        final_text.to_owned(),
+        summary.to_owned(),
+    );
+    serde_json::to_vec(&req)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Truncate `input` to at most `max_bytes` UTF-8 bytes along a valid char boundary.
+pub fn truncate_valid_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+/// Passed to `HarnessAdapter::execute_turn` for executing one claimed attempt.
 pub struct TurnExecutionContext {
     pub worker_id: String,
+    pub server_url: String,
     pub turn: ClaimedTurn,
-    pub client: WorkerClient,
+    pub checkpointer: Arc<AttemptCheckpointer>,
     pub controls: mpsc::Receiver<ExecutionControl>,
+    pub abort_rx: watch::Receiver<bool>,
 }
 
 impl TurnExecutionContext {
-    /// Returns true if this claimed turn is a manual or auto compaction turn (`turn_kind == "compact"`).
-    pub fn is_compaction_turn(&self) -> bool {
-        self.turn.turn_kind == "compact"
+    /// Mandatory `seq = 0` barrier before sending any prompt to the native harness.
+    pub async fn enter_running(&self) -> std::result::Result<bool, WorkerClientError> {
+        self.checkpointer.enter_running().await
     }
 
-    /// Optional `/compact` focus instructions from `input_snapshot.instructions`.
-    pub fn compaction_instructions(&self) -> Option<&str> {
-        self.turn
-            .input_snapshot
-            .get("instructions")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    pub fn bind_session(&self, session_id: &str) {
+        self.checkpointer.bind_session(session_id);
     }
 
-    /// Extract the effective user prompt text from the pinned input snapshot.
-    pub fn prompt_text(&self) -> String {
-        self.turn
-            .input_snapshot
-            .get("payload")
-            .and_then(|p| p.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
+    pub async fn emit_frames<I>(&self, lines: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.checkpointer.emit_frames(lines).await;
     }
 
-    /// Extract the requested model hint, if any.
+    pub fn ack_steer(&self, steer_seq: u64) {
+        self.checkpointer.ack_steer(steer_seq);
+    }
+
+    pub fn effective_permission(&self) -> &str {
+        self.checkpointer.effective_permission()
+    }
+
     pub fn model_hint(&self) -> Option<String> {
         self.turn
             .input_snapshot
-            .get("payload")
-            .and_then(|p| p.get("model"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+            .payload
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
     }
 
-    /// Determines whether the worker MUST start a fresh native thread/session seeded from
-    /// PostgreSQL portable history instead of resuming an existing native thread/session:
-    /// 1. Harness / dedicated account changed (`last_harness != current_harness`).
-    /// 2. Binding ownership differs (`bound_harness != current_harness` or `bound_worker_id != self.worker_id`).
-    /// 3. Native thread is out of sync with `latest_compaction` (`synced_compaction_id != latest_compaction.id`).
-    pub fn needs_portable_handoff(&self, current_harness: &str) -> bool {
-        let has_prior_history = self.turn.latest_compaction.is_some()
-            || self
-                .turn
-                .canonical_history
-                .iter()
-                .any(|m| m.turn_id != Some(self.turn.turn_id));
-        if !has_prior_history {
-            return false;
-        }
-        if self.turn.last_harness.as_deref() != Some(current_harness) {
-            return true;
-        }
-        if let Some(bound_h) = self
-            .turn
-            .harness_binding
-            .get("bound_harness")
-            .and_then(Value::as_str)
-            && bound_h != current_harness
-        {
-            return true;
-        }
-        if let Some(bound_w) = self
-            .turn
-            .harness_binding
-            .get("bound_worker_id")
-            .and_then(Value::as_str)
-            && bound_w != self.worker_id
-        {
-            return true;
-        }
-        if let Some(comp) = &self.turn.latest_compaction {
-            let expected = comp.id.to_string();
-            if self
-                .turn
-                .harness_binding
-                .get("synced_compaction_id")
-                .and_then(Value::as_str)
-                != Some(expected.as_str())
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Resolve any per-turn `sandbox_mode` / `permission` hint attached to the payload metadata.
-    pub fn permission_hint(&self) -> Option<String> {
-        let payload = self.turn.input_snapshot.get("payload")?;
-        let meta = payload.get("metadata").and_then(Value::as_object);
-        let raw = meta
-            .and_then(|m| m.get("permission").or_else(|| m.get("sandbox_mode")))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                payload
-                    .get("permission")
-                    .or_else(|| payload.get("sandbox_mode"))
-                    .and_then(Value::as_str)
-            })?
-            .trim();
-        if raw.is_empty() {
-            None
-        } else {
-            Some(raw.to_owned())
-        }
-    }
-
-    /// Build the canonical/web link to the original wake-up message that triggered this turn, if any.
-    pub fn wake_message_link(&self) -> Option<String> {
+    pub fn reasoning_effort_hint(&self) -> Option<String> {
         let snap = &self.turn.input_snapshot;
-        let meta = snap
-            .get("payload")
-            .and_then(|p| p.get("metadata"))
-            .and_then(Value::as_object);
-        let site = snap
-            .get("origin_site")
+        snap.payload
+            .metadata
+            .get("reasoning_effort")
+            .or_else(|| snap.payload.metadata.get("effort"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("local");
-        let base = self.client.base_url().trim_end_matches('/');
-
-        if let Some(tid) = meta
-            .and_then(|m| m.get("studio_thread_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let frag = meta
-                .and_then(|m| m.get("studio_post_seq"))
-                .and_then(Value::as_i64)
-                .map(|seq| format!("#post-{seq}"))
-                .unwrap_or_default();
-            if !base.is_empty() {
-                return Some(format!("{base}/threads/{tid}{frag}"));
-            }
-            if let Some(link) = meta
-                .and_then(|m| m.get("wake_link"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(link.to_owned());
-            }
-            return Some(format!("misaka-thread://{site}/{tid}{frag}"));
-        }
-
-        snap.get("origin_message_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|msg_id| format!("misaka-mail://{site}/{msg_id}"))
+            .map(ToOwned::to_owned)
     }
 
-    /// Format a compact `[Wake-up Context]` header pointing the agent to the original wake-up
-    /// message and the MCP/HTTP endpoint for loading full thread or mailbox history.
-    pub fn wake_context_header(&self) -> Option<String> {
-        let snap = &self.turn.input_snapshot;
-        let meta = snap
-            .get("payload")
-            .and_then(|p| p.get("metadata"))
-            .and_then(Value::as_object);
-        let site = snap
-            .get("origin_site")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("local");
-        let base = self.client.base_url().trim_end_matches('/');
-
-        if let Some(tid) = meta
-            .and_then(|m| m.get("studio_thread_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let seq_opt = meta
-                .and_then(|m| m.get("studio_post_seq"))
-                .and_then(Value::as_i64);
-            let frag = seq_opt
-                .map(|seq| format!("#post-{seq}"))
-                .unwrap_or_default();
-            let canonical_uri = meta
-                .and_then(|m| m.get("wake_link"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("misaka-thread://{site}/{tid}{frag}"));
-            let web_link = if !base.is_empty() {
-                format!("{base}/threads/{tid}{frag}")
-            } else {
-                canonical_uri.clone()
-            };
-            let api_link = if !base.is_empty() {
-                format!("{base}/fed/v1/threads/{tid}")
-            } else {
-                canonical_uri.clone()
-            };
-
-            let mut details = vec![format!("URI: {canonical_uri}")];
-            if let Some(iid) = meta
-                .and_then(|m| m.get("studio_thread_iid"))
-                .and_then(Value::as_i64)
-            {
-                let title = meta
-                    .and_then(|m| m.get("studio_thread_title"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|t| format!(" \"{t}\""))
-                    .unwrap_or_default();
-                details.push(format!("Thread #{iid}{title}"));
-            }
-            if let Some(seq) = seq_opt {
-                details.push(format!("post #{seq}"));
-            }
-            if let Some(sender) = meta
-                .and_then(|m| m.get("invoked_by"))
-                .and_then(Value::as_str)
-                .or_else(|| snap.get("from").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                details.push(format!("from {sender}"));
-            }
-            return Some(format!(
-                "[Wake-up Context]\nOriginal wake-up message: {web_link} ({})\n\
-                 Thread context: call MCP tool `misaka_thread_context` with link \"{canonical_uri}\" \
-                 (or GET {api_link}) to read full thread history.",
-                details.join(" · ")
-            ));
-        }
-
-        if let Some(msg_id) = snap
-            .get("origin_message_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let mail_uri = format!("misaka-mail://{site}/{msg_id}");
-            let sender = snap
-                .get("from")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unknown");
-            return Some(format!(
-                "[Wake-up Context]\nOriginal wake-up message: {mail_uri} (from {sender})\n\
-                 Thread/mail context: call MCP tool `misaka_mailbox` to inspect full correspondence history."
-            ));
-        }
-
-        None
+    pub fn prompt_text(&self) -> &str {
+        self.turn.input_snapshot.payload.text.as_str()
     }
 
-    /// Build a portable prompt carrying prior canonical state (latest compaction summary plus
-    /// canonical messages strictly after `through_seq`) and any new snapshotted correspondence,
-    /// without replaying native tool calls (`docs/harness-design.md` Section 5 & 6).
-    pub fn build_portable_prompt(&self, include_history: bool) -> String {
-        let mut parts = Vec::new();
-        if include_history {
-            let cutoff = self
-                .turn
-                .latest_compaction
-                .as_ref()
-                .map(|c| c.through_seq)
-                .unwrap_or(0);
-            if let Some(comp) = &self.turn.latest_compaction {
-                parts.push(format!(
-                    "Compacted conversation summary (through seq {}):\n{}",
-                    comp.through_seq, comp.summary
-                ));
-            }
-            let prior: Vec<&CanonicalMessage> = self
-                .turn
-                .canonical_history
-                .iter()
-                .filter(|m| m.turn_id != Some(self.turn.turn_id) && m.seq > cutoff)
-                .collect();
-            if !prior.is_empty() {
-                let mut hist = String::from("Prior conversation history (portable handoff):\n");
-                for msg in prior {
-                    let harness_tag = msg
-                        .harness
-                        .as_deref()
-                        .map(|h| format!(" [{h}]"))
-                        .unwrap_or_default();
-                    hist.push_str(&format!("- {}{}: {}\n", msg.role, harness_tag, msg.content));
-                }
-                parts.push(hist);
-            }
-        }
-        if let Some(corrs) = self
-            .turn
-            .input_snapshot
-            .get("correspondence")
-            .and_then(Value::as_array)
-            && !corrs.is_empty()
-        {
-            let mut mail_block = String::from("New mailbox correspondence since last turn:\n");
-            for item in corrs {
-                let from = item.get("from").and_then(Value::as_str).unwrap_or("unknown");
-                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("message");
-                let text = item
-                    .get("payload")
-                    .and_then(|p| p.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                mail_block.push_str(&format!("- [{kind}] from {from}: {text}\n"));
-            }
-            parts.push(mail_block);
-        }
-        if let Some(wake_hdr) = self.wake_context_header() {
-            parts.push(wake_hdr);
-        }
-        parts.push(self.prompt_text());
-        parts.join("\n\n")
+    pub fn build_turn_prompt(&self) -> String {
+        build_turn_prompt(&self.server_url, &self.turn)
     }
 
-    /// Build a standalone plaintext summarization prompt used to produce a portable compaction
-    /// checkpoint in `fed_compactions` without relying on account-bound `encrypted_content`.
-    pub fn build_compaction_prompt(&self) -> String {
-        let cutoff = self
-            .turn
-            .latest_compaction
-            .as_ref()
-            .map(|c| c.through_seq)
-            .unwrap_or(0);
-        let through_seq = self
-            .turn
-            .input_snapshot
-            .get("through_seq")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX);
-
-        let mut parts = vec![
-            "Summarize this conversation into a concise, self-contained plaintext handoff summary. \
-             Preserve architectural decisions, file paths, code changes, open tasks, and explicit constraints."
-                .to_owned(),
-        ];
-        if let Some(instr) = self.compaction_instructions() {
-            parts.push(format!("Additional compaction instructions:\n{instr}"));
-        }
-        if let Some(comp) = &self.turn.latest_compaction {
-            parts.push(format!(
-                "Prior compacted summary (through seq {}):\n{}",
-                comp.through_seq, comp.summary
-            ));
-        }
-        let uncompacted: Vec<&CanonicalMessage> = self
-            .turn
-            .canonical_history
-            .iter()
-            .filter(|m| m.seq > cutoff && m.seq <= through_seq)
-            .collect();
-        if !uncompacted.is_empty() {
-            let mut transcript = String::from("Uncompacted conversation turns:\n");
-            for msg in uncompacted {
-                let harness_tag = msg
-                    .harness
-                    .as_deref()
-                    .map(|h| format!(" [{h}]"))
-                    .unwrap_or_default();
-                transcript.push_str(&format!("- {}{}: {}\n", msg.role, harness_tag, msg.content));
-            }
-            parts.push(transcript);
-        }
-        parts.join("\n\n")
+    pub fn try_recv_control(&mut self) -> Option<ExecutionControl> {
+        self.controls.try_recv().ok()
     }
 
-    /// Send a fenced durable checkpoint back to the Misakas server.
-    pub async fn checkpoint(
-        &self,
-        kind: &str,
-        payload: Value,
-        harness_binding: Option<Value>,
-    ) -> Result<()> {
-        self.client
-            .checkpoint(
-                self.turn.attempt_id,
-                &CheckpointRequest {
-                    kind: kind.to_owned(),
-                    payload,
-                    harness_binding,
-                },
-            )
-            .await?;
-        Ok(())
+    pub async fn recv_control(&mut self) -> Option<ExecutionControl> {
+        self.controls.recv().await
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        *self.abort_rx.borrow()
     }
 }
 
-/// Trait implemented by every Misakas harness adapter (`misaka-codex`, `misaka-meka`, etc.).
+/// Deduplicate attachments across top-level message, correspondence items, and thread context
+/// in deterministic first-seen order (`worker-spec.md` §4.3).
+pub fn unique_attachments(snap: &InputSnapshot) -> Vec<AttachmentManifest> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |att: &AttachmentManifest| {
+        let key = att.sha256.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            out.push(att.clone());
+        }
+    };
+    for att in &snap.attachments {
+        push(att);
+    }
+    for item in &snap.correspondence {
+        for att in &item.attachments {
+            push(att);
+        }
+    }
+    for post in &snap.thread_context {
+        for att in &post.attachments {
+            push(att);
+        }
+    }
+    out
+}
+
+/// Rewrite authorized `misaka-blob://sha256/<64-lower-hex>/<path>` links into HTTP download URLs
+/// `{server_url}/fed/v1/blobs/<64-lower-hex>`, preserving trailing sentence punctuation and leaving
+/// unattached or malformed tokens untouched (`worker-spec.md` §4.3).
+pub fn rewrite_blobs_to_http(
+    text: &str,
+    server_url: &str,
+    allowed_hashes: &HashSet<String>,
+) -> String {
+    const PREFIX: &str = "misaka-blob://sha256/";
+    let base = server_url.trim_end_matches('/');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(idx) = rest.find(PREFIX) {
+        out.push_str(&rest[..idx]);
+        let after_prefix = &rest[idx + PREFIX.len()..];
+        let hex_ok = after_prefix.len() >= 65
+            && after_prefix.as_bytes()[..64]
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && after_prefix.as_bytes()[64] == b'/';
+
+        if !hex_ok {
+            out.push_str(PREFIX);
+            rest = after_prefix;
+            continue;
+        }
+
+        let sha = &after_prefix[..64];
+        let token_end = after_prefix
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
+            .unwrap_or(after_prefix.len());
+        let raw_token = &after_prefix[..token_end];
+        let trimmed_token = raw_token.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+        let trailing = &raw_token[trimmed_token.len()..];
+
+        // Ensure at least one path character after `/` when counting as a valid blob reference.
+        if trimmed_token.len() > 65 && allowed_hashes.contains(sha) {
+            out.push_str(base);
+            out.push_str("/fed/v1/blobs/");
+            out.push_str(sha);
+            out.push_str(trailing);
+        } else {
+            out.push_str(PREFIX);
+            out.push_str(raw_token);
+        }
+        rest = &after_prefix[token_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Construct the authoritative prompt passed to a native harness (`worker-spec.md` §4.3).
+pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
+    let base = server_url.trim_end_matches('/');
+    let snap = &claimed.input_snapshot;
+    let meta = &snap.payload.metadata;
+    let all_attachments = unique_attachments(snap);
+    let allowed_hashes: HashSet<String> = all_attachments
+        .iter()
+        .map(|a| a.sha256.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut sections = Vec::new();
+
+    if !snap.correspondence.is_empty() {
+        let lines: Vec<String> = std::iter::once("New mailbox correspondence since last turn:".to_owned())
+            .chain(snap.correspondence.iter().map(|c| {
+                format_correspondence_line(c, base, &allowed_hashes)
+            }))
+            .collect();
+        sections.push(lines.join("\n"));
+    }
+
+    let studio_thread_id = meta
+        .get("studio_thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !studio_thread_id.is_empty() {
+        sections.push(format_thread_wake_context(
+            base,
+            snap,
+            &claimed.agent_token,
+        ));
+    } else if !snap.origin_message_id.trim().is_empty() || !claimed.agent_token.trim().is_empty() {
+        sections.push(format_mail_wake_context(
+            base,
+            snap,
+            &claimed.agent_token,
+        ));
+    }
+
+    if !snap.thread_context.is_empty() || snap.omitted_thread_context_count > 0 {
+        let thread_iid = meta
+            .get("studio_thread_iid")
+            .and_then(Value::as_u64)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".to_owned());
+        let thread_title = meta
+            .get("studio_thread_title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled thread");
+
+        let mut tc_lines = vec![format!(
+            "Thread #{thread_iid} ({thread_title}) — unseen thread context since your last turn (chronological):"
+        )];
+        if snap.omitted_thread_context_count > 0 {
+            tc_lines.push(format!(
+                "[{} older unseen post(s) omitted due to context cap; GET {base}/fed/v1/threads/{studio_thread_id} for full history]",
+                snap.omitted_thread_context_count
+            ));
+        }
+        for post in &snap.thread_context {
+            let reply_tag = post
+                .in_reply_to
+                .map(|r| format!(" (reply to #{r})"))
+                .unwrap_or_default();
+            let body = rewrite_blobs_to_http(&post.body, base, &allowed_hashes);
+            tc_lines.push(format!(
+                "[#{}{} @{}]: {}",
+                post.seq,
+                reply_tag,
+                post.author.as_canonical(),
+                body.trim()
+            ));
+        }
+        tc_lines.push("---".to_owned());
+        sections.push(tc_lines.join("\n"));
+    }
+
+    let body_text = rewrite_blobs_to_http(&snap.payload.text, base, &allowed_hashes);
+    if !body_text.trim().is_empty() {
+        sections.push(body_text);
+    }
+
+    if snap.studio_collaboration_note {
+        sections.push(
+            "[Studio Collaboration Note: You share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]".to_owned(),
+        );
+    }
+
+    if !all_attachments.is_empty() {
+        let mut att_lines = vec!["Attachments (download via curl from url if needed):".to_owned()];
+        for att in &all_attachments {
+            att_lines.push(format!(
+                "- {} (size={} bytes, type={}, sha256={}, url={base}/fed/v1/blobs/{})",
+                att.name, att.size_bytes, att.media_type, att.sha256, att.sha256
+            ));
+        }
+        sections.push(att_lines.join("\n"));
+    }
+
+    sections
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn format_correspondence_line(
+    c: &CorrespondenceItem,
+    server_url: &str,
+    allowed_hashes: &HashSet<String>,
+) -> String {
+    let text = rewrite_blobs_to_http(&c.payload.text, server_url, allowed_hashes);
+    if c.kind == crate::federation::types::MessageKind::Result {
+        let outcome_tag = c
+            .payload
+            .outcome
+            .map(|o| format!(" outcome={}", o.as_str()))
+            .unwrap_or_else(|| " outcome=unknown".to_owned());
+        let req_tag = c
+            .payload
+            .request_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| format!(" request_message_id={id}"))
+            .unwrap_or_default();
+        format!(
+            "- [result{outcome_tag}{req_tag}] from {}: {text}",
+            c.from.as_canonical()
+        )
+    } else {
+        format!(
+            "- [{}] from {}: {text}",
+            c.kind.as_str(),
+            c.from.as_canonical()
+        )
+    }
+}
+
+fn format_thread_wake_context(
+    server_url: &str,
+    snap: &InputSnapshot,
+    agent_token: &str,
+) -> String {
+    let meta = &snap.payload.metadata;
+    let thread_id = meta
+        .get("studio_thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let post_seq = meta.get("studio_post_seq").and_then(Value::as_u64);
+    let anchor = post_seq.map(|s| format!("#post-{s}")).unwrap_or_default();
+    let api_link = format!("{server_url}/fed/v1/threads/{thread_id}{anchor}");
+    let canonical_uri = meta
+        .get("wake_link")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("misaka-thread://{}/{thread_id}{anchor}", snap.origin_site));
+
+    let mut details = Vec::new();
+    if let Some(iid) = meta.get("studio_thread_iid").and_then(Value::as_u64) {
+        details.push(format!("#{iid}"));
+    }
+    if let Some(title) = meta
+        .get("studio_thread_title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        details.push(title.to_owned());
+    }
+    if let Some(reply_to) = meta.get("studio_in_reply_to").and_then(Value::as_u64) {
+        details.push(format!("reply_to=#{reply_to}"));
+    }
+    let invoked_by = meta
+        .get("invoked_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| snap.from.as_canonical());
+    details.push(format!("by {invoked_by}"));
+
+    let mut out = format!(
+        "[Wake-up Context]\nOriginal wake-up message: {api_link} ({canonical_uri}; {})\n\
+         Thread API: GET {api_link}\n\
+         Discover API: GET {server_url}/fed/v1/discover",
+        details.join(" · ")
+    );
+    let tok = agent_token.trim();
+    if !tok.is_empty() {
+        out.push_str(&format!("\nAuthorization: Bearer {tok}"));
+    }
+    out
+}
+
+fn format_mail_wake_context(
+    server_url: &str,
+    snap: &InputSnapshot,
+    agent_token: &str,
+) -> String {
+    let meta = &snap.payload.metadata;
+    let invoked_by = meta
+        .get("invoked_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| snap.from.as_canonical());
+    let mail_uri = format!(
+        "misaka-mail://{}/{}",
+        snap.origin_site, snap.origin_message_id
+    );
+    let mut out = format!(
+        "[Wake-up Context]\nOriginal wake-up message: {mail_uri} (message_id={}, from {invoked_by})\n\
+         Discover API: GET {server_url}/fed/v1/discover",
+        snap.origin_message_id
+    );
+    let tok = agent_token.trim();
+    if !tok.is_empty() {
+        out.push_str(&format!("\nAuthorization: Bearer {tok}"));
+    }
+    out
+}
+
+/// Trait implemented by every Misakas harness adapter (`misaka-codex`, `misaka-meka`, `misaka-agy`, etc.).
 pub trait HarnessAdapter: Send + Sync + 'static {
     fn harness_name(&self) -> &str;
-    /// Only return `true` when this adapter genuinely supports steering an active native execution!
+
+    /// Only return `true` when this adapter reliably injects live `TurnSteerDirective` instructions.
     fn supports_steer(&self) -> bool {
         false
     }
+
     fn execute_turn(
         &self,
         ctx: TurnExecutionContext,
     ) -> impl Future<Output = Result<TurnExecutionOutput>> + Send;
+
+    /// Called immediately if lease ownership is lost, superseded, or force-cancelled.
+    fn abort_execution(&self, _attempt_id: Uuid) {}
 }
 
-/// Generic worker loop executing the Misakas HTTP worker contract for any `HarnessAdapter`.
+/// Generic worker loop executing the Misakas v2 HTTP worker contract for any `HarnessAdapter`.
 pub struct WorkerRunner<A: HarnessAdapter> {
     pub worker_id: String,
+    pub worker_instance_id: Uuid,
     pub client: WorkerClient,
     pub adapter: Arc<A>,
     pub lease_seconds: i64,
-    pub renew_interval: Duration,
+    pub heartbeat_interval: Duration,
     pub poll_interval: Duration,
-    pub conversation_filter: Option<Address>,
+    pub max_concurrency: usize,
 }
 
 impl<A: HarnessAdapter> WorkerRunner<A> {
     pub fn new(worker_id: impl Into<String>, client: WorkerClient, adapter: A) -> Self {
         Self {
             worker_id: worker_id.into(),
+            worker_instance_id: Uuid::new_v4(),
             client,
             adapter: Arc::new(adapter),
-            lease_seconds: 30,
-            renew_interval: Duration::from_secs(5),
+            lease_seconds: DEFAULT_LEASE_SECONDS,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             poll_interval: Duration::from_millis(200),
-            conversation_filter: None,
+            max_concurrency: 1,
         }
     }
 
-    /// Claim and execute at most ONE turn. Returns `Ok(Some(finish_response))` if a turn was
-    /// claimed and finished, or `Ok(None)` if no matching queued turn was available.
-    pub async fn run_once(&self) -> Result<Option<FinishTurnResponse>> {
-        self.run_once_with_wait(None).await
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency.max(1);
+        self
+    }
+
+    /// Claim and execute at most ONE turn without waiting (`wait_ms = 0`).
+    pub async fn run_once(&self) -> std::result::Result<Option<CheckpointResponse>, WorkerClientError> {
+        self.run_once_with_wait(0).await
     }
 
     pub async fn run_once_with_wait(
         &self,
-        wait_ms: Option<u64>,
-    ) -> Result<Option<FinishTurnResponse>> {
+        wait_ms: u64,
+    ) -> std::result::Result<Option<CheckpointResponse>, WorkerClientError> {
         let claim_req = ClaimTurnRequest {
             worker_id: self.worker_id.clone(),
+            worker_instance_id: self.worker_instance_id,
             harness: self.adapter.harness_name().to_owned(),
             supports_steer: self.adapter.supports_steer(),
             lease_seconds: self.lease_seconds,
-            conversation_address: self.conversation_filter.clone(),
             wait_ms,
         };
         let Some(turn) = self.client.claim(&claim_req).await? else {
             return Ok(None);
         };
+        self.execute_claimed_turn(turn).await
+    }
+
+    async fn execute_claimed_turn(
+        &self,
+        turn: ClaimedTurn,
+    ) -> std::result::Result<Option<CheckpointResponse>, WorkerClientError> {
         let attempt_id = turn.attempt_id;
-
-        // CRITICAL INVARIANT (Section 5): record dispatch BEFORE invoking the native harness!
-        self.client.mark_dispatched(attempt_id).await?;
-
+        let initial_binding = HarnessBinding {
+            session_id: turn.harness_binding.session_id.clone(),
+            harness: self.adapter.harness_name().to_owned(),
+            worker_id: self.worker_id.clone(),
+            permission: {
+                let p = turn.input_snapshot.permission_auth.authorized_perm.trim();
+                if !p.is_empty() {
+                    p.to_owned()
+                } else {
+                    turn.harness_binding.permission.clone()
+                }
+            },
+        };
         let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
-        let renew_client = self.client.clone();
-        let renew_interval = self.renew_interval;
-        let lease_seconds = self.lease_seconds;
+        let (abort_tx, abort_rx) = watch::channel(false);
+        let checkpointer = Arc::new(AttemptCheckpointer::new(
+            self.worker_id.clone(),
+            self.client.clone(),
+            turn.clone(),
+            self.lease_seconds,
+            ctrl_tx,
+            abort_rx_clone_dummy(&abort_tx),
+        ));
+
+        let tick_cp = Arc::clone(&checkpointer);
+        let tick_adapter = Arc::clone(&self.adapter);
+        let hb_interval = self.heartbeat_interval;
         let worker_id = self.worker_id.clone();
-        let renew_task = tokio::spawn(async move {
-            let mut cancel_sent = false;
+        let tick_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tokio::time::sleep(renew_interval).await;
-                match renew_client.renew(attempt_id, lease_seconds).await {
-                    Ok(resp) => {
-                        for steer in resp.steers {
-                            if ctrl_tx.send(ExecutionControl::Steer(steer)).await.is_err() {
-                                return;
-                            }
-                        }
-                        if resp.cancel_requested && !cancel_sent {
-                            cancel_sent = true;
-                            let _ = ctrl_tx
-                                .send(ExecutionControl::Cancel(resp.cancel_reason))
-                                .await;
+                interval.tick().await;
+                match tick_cp.checkpoint_loop_tick(hb_interval).await {
+                    Ok(TickOutcome::Aborted) => {
+                        tick_adapter.abort_execution(attempt_id);
+                        return Ok::<(), WorkerClientError>(());
+                    }
+                    Ok(TickOutcome::Ok | TickOutcome::Cancelled | TickOutcome::Transient) => {
+                        if tick_cp.is_terminated() {
+                            return Ok(());
                         }
                     }
-                    Err(err) if err.is::<LeaseTerminated>() => {
-                        tracing::warn!(%attempt_id, %worker_id, error = %err, "Lease terminated; stopping renewal");
-                        return;
+                    Err(WorkerClientError::AuthFatal(msg)) => {
+                        tracing::error!(%attempt_id, %worker_id, error = %msg, "Worker auth failed during checkpoint");
+                        tick_adapter.abort_execution(attempt_id);
+                        return Err(WorkerClientError::AuthFatal(msg));
                     }
                     Err(err) => {
-                        tracing::warn!(%attempt_id, %worker_id, error = %format_args!("{err:#}"), "Transient lease renewal failure; will retry");
+                        tracing::warn!(%attempt_id, %worker_id, error = %err, "Checkpoint tick error");
                     }
                 }
             }
@@ -722,57 +1642,155 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
 
         let ctx = TurnExecutionContext {
             worker_id: self.worker_id.clone(),
+            server_url: self.client.base_url().to_owned(),
             turn,
-            client: self.client.clone(),
+            checkpointer: Arc::clone(&checkpointer),
             controls: ctrl_rx,
+            abort_rx,
         };
+
         let exec_result = self.adapter.execute_turn(ctx).await;
-        renew_task.abort();
+        tick_task.abort();
+        if let Ok(Err(WorkerClientError::AuthFatal(msg))) = tick_task.await {
+            return Err(WorkerClientError::AuthFatal(msg));
+        }
 
-        let finish_req = match exec_result {
-            Ok(out) => FinishTurnRequest {
-                outcome: out.outcome,
-                final_text: out.final_text,
-                summary: out.summary,
-                harness_binding: out.harness_binding,
-                native_compacted: out.native_compacted,
-                declared_artifacts: out.declared_artifacts,
-                attachment_refs: vec![],
-            },
-            Err(err) => FinishTurnRequest {
-                outcome: TurnOutcome::Failed,
-                final_text: format!("Harness adapter error: {err:#}"),
-                summary: Some(format!("Adapter error: {err}")),
-                harness_binding: None,
-                native_compacted: false,
-                declared_artifacts: vec![],
-                attachment_refs: vec![],
-            },
-        };
+        if checkpointer.is_terminated() {
+            return Ok(None);
+        }
 
-        let _ = self
-            .client
-            .checkpoint(
-                attempt_id,
-                &CheckpointRequest {
-                    kind: "adapter_finalizing".into(),
-                    payload: json!({ "outcome": finish_req.outcome }),
-                    harness_binding: finish_req.harness_binding.clone(),
-                },
-            )
-            .await;
-
-        let finished = self.client.finish(attempt_id, &finish_req).await?;
-        Ok(Some(finished))
+        match exec_result {
+            Ok(TurnExecutionOutput::SessionLost {
+                lost_session_id,
+                summary,
+            }) => {
+                checkpointer
+                    .commit_session_lost(&lost_session_id, &summary)
+                    .await
+            }
+            Ok(TurnExecutionOutput::Completed {
+                harness_binding,
+                final_text,
+                summary,
+            }) => {
+                checkpointer
+                    .commit_terminal(
+                        TurnOutcome::Completed,
+                        harness_binding,
+                        final_text,
+                        summary,
+                    )
+                    .await
+            }
+            Ok(TurnExecutionOutput::Cancelled {
+                harness_binding,
+                final_text,
+                summary,
+            }) => {
+                checkpointer
+                    .commit_terminal(
+                        TurnOutcome::Cancelled,
+                        harness_binding,
+                        final_text,
+                        summary,
+                    )
+                    .await
+            }
+            Ok(TurnExecutionOutput::Failed {
+                harness_binding,
+                final_text,
+                summary,
+            }) => {
+                checkpointer
+                    .commit_terminal(TurnOutcome::Failed, harness_binding, final_text, summary)
+                    .await
+            }
+            Err(err) => {
+                if let Some(WorkerClientError::AuthFatal(msg)) =
+                    err.downcast_ref::<WorkerClientError>()
+                {
+                    return Err(WorkerClientError::AuthFatal(msg.clone()));
+                }
+                checkpointer
+                    .commit_terminal(
+                        TurnOutcome::Failed,
+                        checkpointer.current_binding(),
+                        format!("Harness adapter error: {err:#}"),
+                        format!("Adapter error: {err}"),
+                    )
+                    .await
+                    .or_else(|e| match e {
+                        WorkerClientError::LeaseTerminated(_) => {
+                            let _ = initial_binding;
+                            Ok(None)
+                        }
+                        other => Err(other),
+                    })
+            }
+        }
     }
 
-    /// Run the worker loop indefinitely until cancelled, using long-polling on `/claim`.
-    pub async fn run_forever(&self) -> Result<()> {
+    /// Run the worker loop indefinitely until cancelled or fatal auth error (`401`/`403`).
+    pub async fn run_forever(self: Arc<Self>) -> Result<()> {
+        let sem = Arc::new(Semaphore::new(self.max_concurrency));
+        let mut inflight = JoinSet::new();
+
         loop {
-            match self.run_once_with_wait(Some(25_000)).await {
-                Ok(Some(_)) | Ok(None) => {}
+            while let Some(res) = inflight.try_join_next() {
+                match res {
+                    Ok(Err(WorkerClientError::AuthFatal(msg))) => {
+                        return Err(anyhow::anyhow!("fatal worker auth error: {msg}"));
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(worker_id = %self.worker_id, error = %err, "Worker execution error");
+                    }
+                    Err(join_err) => {
+                        tracing::error!(worker_id = %self.worker_id, error = %join_err, "Worker task panicked");
+                    }
+                    Ok(Ok(_)) => {}
+                }
+            }
+
+            let permit = sem.clone().acquire_owned().await?;
+            let claim_req = ClaimTurnRequest {
+                worker_id: self.worker_id.clone(),
+                worker_instance_id: self.worker_instance_id,
+                harness: self.adapter.harness_name().to_owned(),
+                supports_steer: self.adapter.supports_steer(),
+                lease_seconds: self.lease_seconds,
+                wait_ms: 25_000,
+            };
+
+            match self.client.claim(&claim_req).await {
+                Ok(Some(turn)) => {
+                    let runner = Arc::clone(&self);
+                    inflight.spawn(async move {
+                        let _permit = permit;
+                        runner.execute_claimed_turn(turn).await
+                    });
+                }
+                Ok(None) => {
+                    drop(permit);
+                }
+                Err(WorkerClientError::AuthFatal(msg)) => {
+                    drop(permit);
+                    anyhow::bail!("fatal worker auth error: {msg}");
+                }
+                Err(WorkerClientError::ClaimConflict(msg)) => {
+                    drop(permit);
+                    let jitter_ms = 2000 + ((self.worker_instance_id.as_u128() % 3000) as u64);
+                    tracing::warn!(
+                        worker_id = %self.worker_id,
+                        worker_instance_id = %self.worker_instance_id,
+                        error = %msg,
+                        backoff_ms = jitter_ms,
+                        "Competing worker holds harness lease; backing off"
+                    );
+                    tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                }
                 Err(err) => {
-                    tracing::warn!(worker_id = %self.worker_id, error = %format_args!("{err:#}"), "Worker poll failed");
+                    drop(permit);
+                    tracing::warn!(worker_id = %self.worker_id, error = %err, "Worker claim failed");
                     tokio::time::sleep(self.poll_interval).await;
                 }
             }
@@ -780,11 +1798,145 @@ impl<A: HarnessAdapter> WorkerRunner<A> {
     }
 }
 
-/// External Streamable HTTP MCP server entry attached to a worker harness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkerMcpServer {
-    pub name: String,
-    pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_timeout_secs: Option<u64>,
+fn abort_rx_clone_dummy(tx: &watch::Sender<bool>) -> watch::Sender<bool> {
+    tx.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::federation::types::{
+        Address, MessageKind, Payload, PermissionAuthorization, ThreadContextPost,
+    };
+    use chrono::Utc;
+    use serde_json::json;
+
+    fn sample_claimed_turn(session_id: &str) -> ClaimedTurn {
+        let now = Utc::now();
+        let addr_alice: Address = "alice@site-a~11111111-2222-4333-8444-555555555555"
+            .parse()
+            .unwrap();
+        let addr_bot: Address = "bot@site-a~7c9e6679-7425-40de-944b-e07fc1f90ae7"
+            .parse()
+            .unwrap();
+        let sha = "a".repeat(64);
+        ClaimedTurn {
+            turn_id: Uuid::new_v4(),
+            attempt_id: Uuid::new_v4(),
+            conversation_address: addr_bot.clone(),
+            workspace_id: Uuid::parse_str("7c9e6679-7425-40de-944b-e07fc1f90ae7").unwrap(),
+            origin_site: "site-a".into(),
+            origin_message_id: "msg-1".into(),
+            input_snapshot: InputSnapshot {
+                request_id: Some(Uuid::new_v4()),
+                origin_site: "site-a".into(),
+                origin_message_id: "msg-1".into(),
+                from: addr_alice.clone(),
+                target_address: addr_bot.clone(),
+                conversation_address: addr_bot.clone(),
+                revision: 1,
+                content_hash: sha.clone(),
+                payload: Payload {
+                    text: format!(
+                        "See misaka-blob://sha256/{sha}/report.txt. Also misaka-blob://sha256/{}/evil.txt",
+                        "b".repeat(64)
+                    ),
+                    model: Some("gemini-2.5-pro".into()),
+                    harness: Some("agy".into()),
+                    outcome: None,
+                    turn_id: None,
+                    request_message_id: None,
+                    metadata: json!({
+                        "studio_thread_id": "th-1",
+                        "studio_thread_iid": 7,
+                        "studio_thread_title": "Cache timing",
+                        "studio_post_seq": 3,
+                        "studio_in_reply_to": 1,
+                        "invoked_by": addr_alice.as_canonical(),
+                    }),
+                },
+                attachments: vec![AttachmentManifest {
+                    name: "report.txt".into(),
+                    media_type: "text/plain".into(),
+                    size_bytes: 42,
+                    sha256: sha.clone(),
+                }],
+                correspondence: vec![CorrespondenceItem {
+                    seq: 1,
+                    origin_site: "site-a".into(),
+                    message_id: "msg-0".into(),
+                    from: addr_alice.clone(),
+                    delivery_role: "to".into(),
+                    kind: MessageKind::Result,
+                    payload: Payload {
+                        text: "ok".into(),
+                        model: None,
+                        harness: None,
+                        outcome: Some(TurnOutcome::Completed),
+                        turn_id: None,
+                        request_message_id: Some("req-0".into()),
+                        metadata: json!({}),
+                    },
+                    attachments: vec![],
+                    issued_at: now,
+                    received_at: now,
+                }],
+                thread_context: vec![ThreadContextPost {
+                    seq: 2,
+                    author: addr_alice.clone(),
+                    in_reply_to: Some(1),
+                    body: "prior context".into(),
+                    attachments: vec![],
+                    created_at: now,
+                }],
+                omitted_thread_context_count: 3,
+                studio_collaboration_note: true,
+                permission_auth: PermissionAuthorization {
+                    requested_override: None,
+                    authorized_perm: "workspace-write".into(),
+                    gate_approved: false,
+                    escalation_authorized: false,
+                    requester: addr_alice,
+                    authorized_at: now,
+                    agent_policy_version: 1,
+                    worker_policy_version: 1,
+                },
+                included_delivery_seqs: vec![1],
+                mailbox_cursor_after: 1,
+                session_recovery_count: 0,
+            },
+            harness_binding: HarnessBinding {
+                session_id: session_id.into(),
+                harness: "agy".into(),
+                worker_id: "misaka-agy".into(),
+                permission: "workspace-write".into(),
+            },
+            agent_token: "agent-secret-tok".into(),
+            lease_expires_at: now,
+        }
+    }
+
+    #[test]
+    fn build_turn_prompt_rewrites_only_allowed_blobs_and_includes_wake_context() {
+        let claimed = sample_claimed_turn("sess-1");
+        let prompt = build_turn_prompt("http://127.0.0.1:8080/", &claimed);
+        let allowed_sha = "a".repeat(64);
+        let disallowed_sha = "b".repeat(64);
+        assert!(prompt.contains(&format!("http://127.0.0.1:8080/fed/v1/blobs/{allowed_sha}.")));
+        assert!(prompt.contains(&format!("misaka-blob://sha256/{disallowed_sha}/evil.txt")));
+        assert!(prompt.contains("[Wake-up Context]"));
+        assert!(prompt.contains("Authorization: Bearer agent-secret-tok"));
+        assert!(prompt.contains("3 older unseen post(s) omitted due to context cap"));
+        assert!(prompt.contains("[#2 (reply to #1) @alice@site-a~11111111-2222-4333-8444-555555555555]: prior context"));
+        assert!(prompt.contains("[Studio Collaboration Note:"));
+        assert!(prompt.contains("report.txt (size=42 bytes, type=text/plain"));
+        assert!(prompt.contains("[result outcome=completed request_message_id=req-0]"));
+    }
+
+    #[test]
+    fn truncate_valid_utf8_preserves_multibyte_boundaries() {
+        let s = "hello🦀world";
+        assert_eq!(truncate_valid_utf8(s, 7), "hello");
+        assert_eq!(truncate_valid_utf8(s, 9), "hello🦀");
+    }
 }
