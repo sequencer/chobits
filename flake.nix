@@ -29,7 +29,7 @@
             postInstall = ''
               mkdir -p "$out/lib/misakas"
               cp workers/misaka_worker.py "$out/lib/misakas/misaka_worker.py"
-              for script in misaka-worker-codex misaka-worker-meka; do
+              for script in misaka-worker-codex misaka-worker-meka misaka-worker-agy; do
                 install -m 0755 "workers/$script" "$out/bin/$script"
                 substituteInPlace "$out/bin/$script" \
                   --replace-fail "#!/usr/bin/env python3" "#!${pkgs.python3}/bin/python3"
