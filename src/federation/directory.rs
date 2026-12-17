@@ -1,8 +1,5 @@
-//! Resource discovery, publishing, and shared directory / fleet manifest synchronization.
-//!
-//! Publishing a 101st site to the shared directory requires no permission or config changes
-//! on the first 100 sites: any site can discover and verify the new site's public key and
-//! endpoint dynamically unless explicitly blocked.
+//! Resource discovery, publishing, and shared directory / fleet manifest synchronization
+//! (`docs/server-spec.md` §3.2).
 
 use crate::federation::FederationEngine;
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_json, to_json};
@@ -13,9 +10,12 @@ use crate::federation::types::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
+
+/// Single-flight remote directory sync cooldown on cache misses (§3.2).
+pub const DIRECTORY_SYNC_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishResourceRequest {
@@ -69,20 +69,102 @@ impl FederationEngine {
     }
 
     /// Upsert a site profile entry into `fed_directory_sites`.
+    /// Rejects unsigned overwrites of pinned peers (`fed_site_pins`) or conflicting directory keys (§3.2).
     pub async fn upsert_directory_site(
         &self,
         entry: &SiteDirectoryEntry,
     ) -> FedResult<SiteDirectoryEntry> {
+        let mut tx = self.db.begin_write().await?;
+        let out = self.upsert_directory_site_tx(&mut *tx, entry).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    pub(crate) async fn upsert_directory_site_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        entry: &SiteDirectoryEntry,
+    ) -> FedResult<SiteDirectoryEntry> {
+        if let Some(pin) = self.resolve_pinned_peer_tx(tx, &entry.site_id).await? {
+            if pin.public_key_b64 != entry.public_key_b64 {
+                return Err(FedError::conflict(format!(
+                    "Cannot overwrite pinned peer '{}' public key via unsigned directory entry",
+                    entry.site_id
+                )));
+            }
+            // Pinned peer: NEVER overwrite endpoint, trust_domain, site_uuid, or public_key_b64.
+            // Only refresh descriptive fields (description, features, refreshed_at).
+            let features_str = to_json(&entry.features)?;
+            let refreshed_ms = dt_to_ms(entry.refreshed_at);
+            let stored_ms: i64 = sqlx::query_scalar(
+                "INSERT INTO fed_directory_sites
+                    (site_id, remote_site_id, endpoint, public_key_b64, site_uuid, trust_domain,
+                     description, features, refreshed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (site_id, remote_site_id) DO UPDATE SET
+                    description = excluded.description,
+                    features = excluded.features,
+                    refreshed_at = excluded.refreshed_at
+                 RETURNING refreshed_at",
+            )
+            .bind(self.site_id())
+            .bind(&entry.site_id)
+            .bind(if pin.endpoint.is_empty() {
+                &entry.endpoint
+            } else {
+                &pin.endpoint
+            })
+            .bind(&pin.public_key_b64)
+            .bind(pin.site_uuid.map(|u| u.to_string()))
+            .bind(pin.trust_domain.as_deref())
+            .bind(&entry.description)
+            .bind(&features_str)
+            .bind(refreshed_ms)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let mut out = entry.clone();
+            if !pin.endpoint.is_empty() {
+                out.endpoint = pin.endpoint;
+            }
+            out.public_key_b64 = pin.public_key_b64;
+            out.site_uuid = pin.site_uuid;
+            out.trust_domain = pin.trust_domain;
+            out.refreshed_at = ms_to_dt(stored_ms);
+            return Ok(out);
+        }
+
+        // Unpinned site: prevent silent key substitution if already cached (except self-site refresh).
+        if entry.site_id != self.site_id()
+            && let Some(existing_pk) = sqlx::query_scalar::<_, String>(
+                "SELECT public_key_b64 FROM fed_directory_sites
+                 WHERE site_id = $1 AND remote_site_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(&entry.site_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            && existing_pk != entry.public_key_b64
+        {
+            return Err(FedError::conflict(format!(
+                "Directory public key mismatch for site '{}' (unsigned key overwrite rejected)",
+                entry.site_id
+            )));
+        }
+
         let features_str = to_json(&entry.features)?;
         let refreshed_ms = dt_to_ms(entry.refreshed_at);
+        let uuid_str = entry.site_uuid.map(|u| u.to_string());
         let stored_ms: i64 = sqlx::query_scalar(
             "INSERT INTO fed_directory_sites
-                (site_id, remote_site_id, endpoint, public_key_b64,
+                (site_id, remote_site_id, endpoint, public_key_b64, site_uuid, trust_domain,
                  description, features, refreshed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (site_id, remote_site_id) DO UPDATE SET
                 endpoint = excluded.endpoint,
                 public_key_b64 = excluded.public_key_b64,
+                site_uuid = COALESCE(excluded.site_uuid, fed_directory_sites.site_uuid),
+                trust_domain = COALESCE(excluded.trust_domain, fed_directory_sites.trust_domain),
                 description = excluded.description,
                 features = excluded.features,
                 refreshed_at = excluded.refreshed_at
@@ -92,10 +174,12 @@ impl FederationEngine {
         .bind(&entry.site_id)
         .bind(&entry.endpoint)
         .bind(&entry.public_key_b64)
+        .bind(uuid_str.as_deref())
+        .bind(entry.trust_domain.as_deref())
         .bind(&entry.description)
         .bind(&features_str)
         .bind(refreshed_ms)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await?;
         let mut out = entry.clone();
         out.refreshed_at = ms_to_dt(stored_ms);
@@ -124,26 +208,50 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Publish this site's profile and all locally published correspondents to the shared directory.
+    /// Publish this site's profile and non-archived, non-local-only published resources
+    /// to the shared directory (§3.2).
     pub async fn publish_all_to_shared_directory(&self) -> FedResult<()> {
         let Some(dir_url) = &self.config.shared_directory_url else {
             return Ok(());
         };
         self.publish_site_profile_to_shared_directory().await?;
         let rows = sqlx::query(
-            "SELECT address, kind, description, capabilities, updated_at
-             FROM fed_correspondents
-             WHERE site_id = $1 AND published = 1
-             ORDER BY address ASC",
+            "SELECT c.address, c.kind, c.description, c.capabilities, c.updated_at
+             FROM fed_correspondents c
+             WHERE c.site_id = $1 AND c.published = 1 AND c.archived = 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM fed_agent_policies p
+                   WHERE p.site_id = c.site_id
+                     AND p.agent_address = c.address
+                     AND p.access_mode = 'local'
+               )
+             ORDER BY c.address ASC",
         )
         .bind(self.site_id())
         .fetch_all(self.db.pool())
         .await?;
         let client = self.http_client_for_spiffe_path(&self.config.directory_spiffe_path)?;
-        let url = format!("{}/fed/v1/directory/resources", dir_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/fed/v1/directory/resources",
+            dir_url.trim_end_matches('/')
+        );
         for row in rows {
+            let addr = Address::from_str(row.get::<&str, _>(0))?;
+            // Double check Studio agent archival/policy if an Agent Account.
+            if let Some(id) = addr.discriminator_id()
+                && let Some(arch) = sqlx::query_scalar::<_, i64>(
+                    "SELECT archived FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+                )
+                .bind(self.site_id())
+                .bind(id)
+                .fetch_optional(self.db.pool())
+                .await?
+                && arch != 0
+            {
+                continue;
+            }
             let resource = DirectoryResource {
-                address: Address::from_str(row.get::<&str, _>(0))?,
+                address: addr,
                 site_id: self.site_id().to_owned(),
                 kind: CorrespondentKind::from_str(row.get::<&str, _>(1))?,
                 description: row.get(2),
@@ -159,9 +267,49 @@ impl FederationEngine {
         Ok(())
     }
 
+    /// Unpublish an account/resource from local directory storage inside a write transaction (§1.5.5).
+    pub(crate) async fn unpublish_directory_resources_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        address: &str,
+    ) -> FedResult<()> {
+        sqlx::query(
+            "DELETE FROM fed_directory_resources WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(address)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE fed_correspondents
+             SET published = 0,
+                 updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(address)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Best-effort remote shared directory deletion after account deletion (§1.5.5).
+    pub async fn sync_directory_unpublication(&self, address: &Address) -> FedResult<()> {
+        let Some(dir_url) = &self.config.shared_directory_url else {
+            return Ok(());
+        };
+        let client = self.http_client_for_spiffe_path(&self.config.directory_spiffe_path)?;
+        let url = format!(
+            "{}/fed/v1/directory/resources/{}",
+            dir_url.trim_end_matches('/'),
+            address.as_canonical()
+        );
+        let _ = client.delete(&url).send().await;
+        Ok(())
+    }
+
     /// Register a local correspondent (human, conversation, or service) on this site.
-    /// If `published == true`, also publishes it into the local directory cache and, when
-    /// configured, pushes it to the shared federation directory.
+    /// Excludes `Archived` accounts and `access_mode == "local"` resources from directory publication (§3.2).
     pub async fn register_correspondent(
         &self,
         address: &Address,
@@ -189,6 +337,22 @@ impl FederationEngine {
         let mut tx = self.db.begin_write().await?;
         self.ensure_local_name_unique_tx(&mut tx, address.short_name(), Some(&canonical))
             .await?;
+
+        let is_local_only = self
+            .load_agent_policy_tx(&mut tx, address)
+            .await?
+            .is_some_and(|p| p.access_mode == "local");
+        let is_archived = sqlx::query_scalar::<_, i64>(
+            "SELECT archived FROM fed_correspondents WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(0)
+            != 0;
+        let effective_published = published && !is_local_only && !is_archived;
+
         let updated_ms: i64 = sqlx::query_scalar(
             "INSERT INTO fed_correspondents
                 (id, site_id, address, kind, description, capabilities, published, hold_inbound)
@@ -208,11 +372,12 @@ impl FederationEngine {
         .bind(kind.as_str())
         .bind(description)
         .bind(&caps_str)
-        .bind(published)
+        .bind(effective_published)
         .bind(hold_inbound)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
+
         let refreshed_at = ms_to_dt(updated_ms);
         let resource = DirectoryResource {
             address: address.clone(),
@@ -226,7 +391,7 @@ impl FederationEngine {
             site_features: Some(self.config.features.clone()),
             refreshed_at,
         };
-        if published {
+        if effective_published {
             self.upsert_directory_resource(&UpsertDirectoryResource {
                 address: resource.address.clone(),
                 site_id: resource.site_id.clone(),
@@ -238,11 +403,15 @@ impl FederationEngine {
                 refreshed_at: Some(resource.refreshed_at),
             })
             .await?;
-            // Best-effort publish to shared directory if configured.
             if let Some(dir_url) = &self.config.shared_directory_url {
                 let _ = self.publish_site_profile_to_shared_directory().await;
-                let url = format!("{}/fed/v1/directory/resources", dir_url.trim_end_matches('/'));
-                if let Ok(client) = self.http_client_for_spiffe_path(&self.config.directory_spiffe_path) {
+                let url = format!(
+                    "{}/fed/v1/directory/resources",
+                    dir_url.trim_end_matches('/')
+                );
+                if let Ok(client) =
+                    self.http_client_for_spiffe_path(&self.config.directory_spiffe_path)
+                {
                     let _ = client.post(&url).json(&resource).send().await;
                 }
             }
@@ -251,8 +420,20 @@ impl FederationEngine {
     }
 
     /// Upsert a resource entry into this site's directory cache.
+    /// Rejects unsigned overwrites of pinned peer keys/endpoints (§3.2).
     pub async fn upsert_directory_resource(
         &self,
+        entry: &UpsertDirectoryResource,
+    ) -> FedResult<DirectoryResource> {
+        let mut tx = self.db.begin_write().await?;
+        let res = self.upsert_directory_resource_tx(&mut *tx, entry).await?;
+        tx.commit().await?;
+        Ok(res)
+    }
+
+    pub(crate) async fn upsert_directory_resource_tx(
+        &self,
+        tx: &mut SqliteConnection,
         entry: &UpsertDirectoryResource,
     ) -> FedResult<DirectoryResource> {
         if entry.address.site != entry.site_id {
@@ -261,6 +442,38 @@ impl FederationEngine {
                 entry.site_id, entry.address
             )));
         }
+
+        let mut effective_endpoint = entry.site_endpoint.clone();
+        let mut effective_pubkey = entry.site_public_key.clone();
+
+        if let Some(pin) = self.resolve_pinned_peer_tx(tx, &entry.site_id).await? {
+            if pin.public_key_b64 != entry.site_public_key {
+                return Err(FedError::conflict(format!(
+                    "Cannot overwrite pinned peer '{}' key via unsigned directory resource",
+                    entry.site_id
+                )));
+            }
+            if !pin.endpoint.is_empty() {
+                effective_endpoint = pin.endpoint;
+            }
+            effective_pubkey = pin.public_key_b64;
+        } else if entry.site_id != self.site_id()
+            && let Some(existing_pk) = sqlx::query_scalar::<_, String>(
+                "SELECT public_key_b64 FROM fed_directory_sites
+                 WHERE site_id = $1 AND remote_site_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(&entry.site_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            && existing_pk != entry.site_public_key
+        {
+            return Err(FedError::conflict(format!(
+                "Directory resource public key mismatch for site '{}'",
+                entry.site_id
+            )));
+        }
+
         let canonical = entry.address.as_canonical();
         let caps = if entry.capabilities.is_null() {
             serde_json::json!({})
@@ -290,19 +503,20 @@ impl FederationEngine {
         .bind(entry.kind.as_str())
         .bind(&entry.description)
         .bind(&caps_str)
-        .bind(&entry.site_endpoint)
-        .bind(&entry.site_public_key)
+        .bind(&effective_endpoint)
+        .bind(&effective_pubkey)
         .bind(dt_to_ms(refreshed))
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+
         Ok(DirectoryResource {
             address: entry.address.clone(),
             site_id: entry.site_id.clone(),
             kind: entry.kind,
             description: entry.description.clone(),
             capabilities: caps,
-            site_endpoint: entry.site_endpoint.clone(),
-            site_public_key: entry.site_public_key.clone(),
+            site_endpoint: effective_endpoint,
+            site_public_key: effective_pubkey,
             site_description: String::new(),
             site_features: None,
             refreshed_at: ms_to_dt(refreshed_ms),
@@ -310,7 +524,7 @@ impl FederationEngine {
     }
 
     /// Sync site profiles and resources from the configured shared directory URL (or explicit manifest URL).
-    /// Enables discovering a newly published 101st site with zero config edits on existing sites.
+    /// Never overwrites pinned peer `endpoint`, `trust_domain`, `site_uuid`, or `public_key_b64` (§3.2).
     pub async fn sync_shared_directory(&self, override_url: Option<&str>) -> FedResult<usize> {
         let Some(base) = override_url.or(self.config.shared_directory_url.as_deref()) else {
             return Ok(0);
@@ -325,7 +539,13 @@ impl FederationEngine {
             && let Ok(sites) = resp.json::<Vec<SiteDirectoryEntry>>().await
         {
             for site_entry in sites {
-                self.upsert_directory_site(&site_entry).await?;
+                if let Err(err) = self.upsert_directory_site(&site_entry).await {
+                    tracing::warn!(
+                        site = %site_entry.site_id,
+                        error = %err,
+                        "Ignored conflicting/unsigned directory site entry"
+                    );
+                }
             }
         }
 
@@ -348,20 +568,44 @@ impl FederationEngine {
             .map_err(|e| FedError::Unavailable(format!("Invalid shared directory payload: {e}")))?;
         let mut count = 0;
         for item in entries {
-            self.upsert_directory_resource(&UpsertDirectoryResource {
-                address: item.address,
-                site_id: item.site_id,
-                kind: item.kind,
-                description: item.description,
-                capabilities: item.capabilities,
-                site_endpoint: item.site_endpoint,
-                site_public_key: item.site_public_key,
-                refreshed_at: Some(item.refreshed_at),
-            })
-            .await?;
-            count += 1;
+            match self
+                .upsert_directory_resource(&UpsertDirectoryResource {
+                    address: item.address.clone(),
+                    site_id: item.site_id.clone(),
+                    kind: item.kind,
+                    description: item.description,
+                    capabilities: item.capabilities,
+                    site_endpoint: item.site_endpoint,
+                    site_public_key: item.site_public_key,
+                    refreshed_at: Some(item.refreshed_at),
+                })
+                .await
+            {
+                Ok(_) => count += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        address = %item.address,
+                        error = %err,
+                        "Ignored conflicting/unsigned directory resource entry"
+                    );
+                }
+            }
         }
         Ok(count)
+    }
+
+    async fn sync_shared_directory_if_cooldown_elapsed(&self) {
+        if self.config.shared_directory_url.is_none() {
+            return;
+        }
+        let mut guard = self.directory_sync_state.lock().await;
+        if let Some(last) = *guard
+            && last.elapsed() < DIRECTORY_SYNC_COOLDOWN
+        {
+            return;
+        }
+        *guard = Some(Instant::now());
+        let _ = self.sync_shared_directory(None).await;
     }
 
     async fn query_cached_resources(&self, query: Option<&str>) -> FedResult<Vec<DirectoryResource>> {
@@ -398,8 +642,10 @@ impl FederationEngine {
 
             if !words.is_empty() {
                 let haystack = format!(
-                    "{} {} {} {} {}",
+                    "{} {} {} {} {} {} {}",
                     addr_str.to_lowercase(),
+                    resource_site.to_lowercase(),
+                    site_endpoint.to_lowercase(),
                     description.to_lowercase(),
                     capabilities.to_string().to_lowercase(),
                     site_description.to_lowercase(),
@@ -429,7 +675,8 @@ impl FederationEngine {
     async fn query_cached_sites(&self, query: Option<&str>) -> FedResult<Vec<SiteDirectoryEntry>> {
         let q = query.unwrap_or("").trim().to_lowercase();
         let rows = sqlx::query(
-            "SELECT remote_site_id, endpoint, public_key_b64, description, features, refreshed_at
+            "SELECT remote_site_id, endpoint, public_key_b64, site_uuid, trust_domain,
+                    description, features, refreshed_at
              FROM fed_directory_sites
              WHERE site_id = $1 AND blocked = 0
              ORDER BY remote_site_id ASC",
@@ -443,15 +690,21 @@ impl FederationEngine {
             let remote_site_id: String = row.get(0);
             let endpoint: String = row.get(1);
             let public_key_b64: String = row.get(2);
-            let description: String = row.get(3);
-            let features_raw: String = row.get(4);
-            let refreshed_at = ms_to_dt(row.get(5));
+            let site_uuid = row
+                .get::<Option<String>, _>(3)
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok());
+            let trust_domain: Option<String> = row.get(4);
+            let description: String = row.get(5);
+            let features_raw: String = row.get(6);
+            let refreshed_at = ms_to_dt(row.get(7));
             let features: SiteFeatures = serde_json::from_str(&features_raw).unwrap_or_default();
 
             if !words.is_empty() {
                 let haystack = format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
                     remote_site_id.to_lowercase(),
+                    endpoint.to_lowercase(),
                     description.to_lowercase(),
                     features_raw.to_lowercase()
                 );
@@ -462,8 +715,8 @@ impl FederationEngine {
 
             results.push(SiteDirectoryEntry {
                 site_id: remote_site_id,
-                site_uuid: None,
-                trust_domain: None,
+                site_uuid,
+                trust_domain,
                 endpoint,
                 public_key_b64,
                 description,
@@ -474,33 +727,93 @@ impl FederationEngine {
         Ok(results)
     }
 
+    /// `discover` respecting `allow_remote_sync` (disabled for `agent_token` callers, 30s single-flight cooldown on cache miss).
+    pub async fn discover_for_actor(
+        &self,
+        query: Option<&str>,
+        allow_remote_sync: bool,
+    ) -> FedResult<Vec<DirectoryResource>> {
+        let cached = self.query_cached_resources(query).await?;
+        let cache_miss = if query.is_some_and(|q| !q.trim().is_empty()) {
+            cached.is_empty()
+        } else {
+            cached.iter().all(|r| r.site_id == self.site_id())
+        };
+        if allow_remote_sync && cache_miss && self.config.shared_directory_url.is_some() {
+            self.sync_shared_directory_if_cooldown_elapsed().await;
+            return self.query_cached_resources(query).await;
+        }
+        Ok(cached)
+    }
+
+    /// `discover_sites` respecting `allow_remote_sync`.
+    pub async fn discover_sites_for_actor(
+        &self,
+        query: Option<&str>,
+        allow_remote_sync: bool,
+    ) -> FedResult<Vec<SiteDirectoryEntry>> {
+        let cached = self.query_cached_sites(query).await?;
+        let cache_miss = if query.is_some_and(|q| !q.trim().is_empty()) {
+            cached.is_empty()
+        } else {
+            cached.iter().all(|s| s.site_id == self.site_id())
+        };
+        if allow_remote_sync && cache_miss && self.config.shared_directory_url.is_some() {
+            self.sync_shared_directory_if_cooldown_elapsed().await;
+            return self.query_cached_sites(query).await;
+        }
+        Ok(cached)
+    }
+
+    /// Discover sites and resources, syncing from shared directory on cache miss (30s single-flight cooldown)
+    /// strictly when `allow_remote_sync == true` (§3.2).
+    pub async fn discover_all_for_actor(
+        &self,
+        query: Option<&str>,
+        allow_remote_sync: bool,
+    ) -> FedResult<(Vec<SiteDirectoryEntry>, Vec<DirectoryResource>)> {
+        let sites = self.query_cached_sites(query).await?;
+        let resources = self.query_cached_resources(query).await?;
+        let cache_miss = if query.is_some_and(|q| !q.trim().is_empty()) {
+            sites.is_empty() && resources.is_empty()
+        } else {
+            sites.iter().all(|s| s.site_id == self.site_id())
+                && resources.iter().all(|r| r.site_id == self.site_id())
+        };
+        if allow_remote_sync && cache_miss && self.config.shared_directory_url.is_some() {
+            self.sync_shared_directory_if_cooldown_elapsed().await;
+            return Ok((
+                self.query_cached_sites(query).await?,
+                self.query_cached_resources(query).await?,
+            ));
+        }
+        Ok((sites, resources))
+    }
+
+    /// Local-cache-only discovery for `agent_token` and agent MCP callers (never triggers remote sync, §3.2).
+    pub async fn discover_all_cached(
+        &self,
+        query: Option<&str>,
+    ) -> FedResult<(Vec<SiteDirectoryEntry>, Vec<DirectoryResource>)> {
+        self.discover_all_for_actor(query, false).await
+    }
+
     /// `discover(query)`: returns published addresses, descriptions, and site metadata.
     pub async fn discover(&self, query: Option<&str>) -> FedResult<Vec<DirectoryResource>> {
-        if self.config.shared_directory_url.is_some() {
-            let _ = self.sync_shared_directory(None).await;
-        }
-        self.query_cached_resources(query).await
+        self.discover_for_actor(query, true).await
     }
 
     /// Return known sites (including static features and human description) matching `query`.
     pub async fn discover_sites(&self, query: Option<&str>) -> FedResult<Vec<SiteDirectoryEntry>> {
-        if self.config.shared_directory_url.is_some() {
-            let _ = self.sync_shared_directory(None).await;
-        }
-        self.query_cached_sites(query).await
+        self.discover_sites_for_actor(query, true).await
     }
 
-    /// Sync once from shared directory and return matching `(sites, resources)`.
+    /// Sync on cache miss (bounded by 30s single-flight cooldown) and return matching `(sites, resources)`.
     pub async fn discover_all(
         &self,
         query: Option<&str>,
     ) -> FedResult<(Vec<SiteDirectoryEntry>, Vec<DirectoryResource>)> {
-        if self.config.shared_directory_url.is_some() {
-            let _ = self.sync_shared_directory(None).await;
-        }
-        let sites = self.query_cached_sites(query).await?;
-        let resources = self.query_cached_resources(query).await?;
-        Ok((sites, resources))
+        self.discover_all_for_actor(query, true).await
     }
 
     /// Block or unblock a site or address in the local directory.
@@ -517,8 +830,34 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Resolve a peer site's endpoint and ML-DSA-44 public key (trying local cache first,
-    /// then syncing from shared directory if unknown so newly published sites work seamlessly).
+    /// Resolve a paired/pinned peer site (rejecting unpaired sites with `403 Forbidden`, §3.2).
+    pub async fn require_pinned_peer(&self, target_site: &str) -> FedResult<PeerSiteInfo> {
+        if target_site == self.site_id() {
+            return Ok(PeerSiteInfo {
+                site_id: self.site_id().to_owned(),
+                endpoint: self.config.endpoint.clone(),
+                public_key_b64: self.identity.public_key_b64(),
+                blocked: false,
+            });
+        }
+        let pin = self
+            .resolve_pinned_peer(target_site)
+            .await?
+            .ok_or_else(|| {
+                FedError::Forbidden(format!(
+                    "Remote site '{target_site}' is not paired and pinned"
+                ))
+            })?;
+        Ok(PeerSiteInfo {
+            site_id: pin.site_id,
+            endpoint: pin.endpoint,
+            public_key_b64: pin.public_key_b64,
+            blocked: pin.blocked,
+        })
+    }
+
+    /// Resolve a peer site's endpoint and ML-DSA-44 public key (preferring pinned `fed_site_pins`,
+    /// falling back to local directory cache for health probes).
     pub async fn resolve_peer_site(&self, target_site: &str) -> FedResult<PeerSiteInfo> {
         if target_site == self.site_id() {
             return Ok(PeerSiteInfo {
@@ -528,11 +867,19 @@ impl FederationEngine {
                 blocked: false,
             });
         }
+        if let Some(pin) = self.resolve_pinned_peer(target_site).await? {
+            return Ok(PeerSiteInfo {
+                site_id: pin.site_id,
+                endpoint: pin.endpoint,
+                public_key_b64: pin.public_key_b64,
+                blocked: pin.blocked,
+            });
+        }
         if let Some(peer) = self.lookup_peer_site_cached(target_site).await? {
             return Ok(peer);
         }
         if self.config.shared_directory_url.is_some() {
-            let _ = self.sync_shared_directory(None).await;
+            self.sync_shared_directory_if_cooldown_elapsed().await;
             if let Some(peer) = self.lookup_peer_site_cached(target_site).await? {
                 return Ok(peer);
             }
@@ -578,8 +925,7 @@ impl FederationEngine {
             };
         }
         let health_url = format!("{}/fed/v1/health", peer.endpoint.trim_end_matches('/'));
-        let spiffe_path = format!("/site/{target_site}");
-        let client = match self.http_client_for_spiffe_path(&spiffe_path) {
+        let client = match self.http_client_for_pinned_peer(target_site).await {
             Ok(c) => c,
             Err(err) => {
                 return SiteConnectivity {
@@ -629,6 +975,24 @@ impl FederationEngine {
 
     async fn lookup_peer_site_cached(&self, target_site: &str) -> FedResult<Option<PeerSiteInfo>> {
         if let Some(row) = sqlx::query(
+            "SELECT endpoint, public_key_b64, blocked
+             FROM fed_directory_sites
+             WHERE site_id = $1 AND remote_site_id = $2
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(target_site)
+        .fetch_optional(self.db.pool())
+        .await?
+        {
+            return Ok(Some(PeerSiteInfo {
+                site_id: target_site.to_owned(),
+                endpoint: row.get(0),
+                public_key_b64: row.get(1),
+                blocked: row.get::<i64, _>(2) != 0,
+            }));
+        }
+        if let Some(row) = sqlx::query(
             "SELECT site_endpoint, site_public_key, MIN(blocked) != 0
              FROM fed_directory_resources
              WHERE site_id = $1 AND resource_site = $2
@@ -648,21 +1012,6 @@ impl FederationEngine {
                 blocked: row.get::<i64, _>(2) != 0,
             }));
         }
-        let row = sqlx::query(
-            "SELECT endpoint, public_key_b64, blocked
-             FROM fed_directory_sites
-             WHERE site_id = $1 AND remote_site_id = $2
-             LIMIT 1",
-        )
-        .bind(self.site_id())
-        .bind(target_site)
-        .fetch_optional(self.db.pool())
-        .await?;
-        Ok(row.map(|r| PeerSiteInfo {
-            site_id: target_site.to_owned(),
-            endpoint: r.get(0),
-            public_key_b64: r.get(1),
-            blocked: r.get::<i64, _>(2) != 0,
-        }))
+        Ok(None)
     }
 }
