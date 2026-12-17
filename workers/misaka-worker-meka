@@ -1,278 +1,418 @@
 #!/usr/bin/env python3
-"""Pure Python stdlib Misakas worker adapter for Meka (`/v1/sessions` HTTP API)."""
+"""Pure Python stdlib Misakas worker adapter for Meka (`/v1/sessions` external HTTP daemon)."""
 
 from __future__ import annotations
 
 import json
 import os
 import queue
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 from misaka_worker import (
+    HarnessAdapter,
+    HarnessBinding,
     TurnContext,
+    TurnResult,
     WorkerClient,
     WorkerConfig,
     load_worker_config,
-    run_forever,
     meka_permission_for_permission,
-    normalize_agent_permission,
+    normalize_permission,
+    worker_claim_loop,
 )
 
 
 MEKA_TIMEOUT_SECS = 300.0
+PREFLIGHT_TIMEOUT_SECS = 15.0
+CANCEL_HTTP_TIMEOUT_SECS = 10.0
+CANCEL_GRACE_SECS = 5.0
+ABORT_GRACE_SECS = 0.5
 
 
 class MekaWorkerAdapter:
+    """v2 HarnessAdapter for an external Meka HTTP daemon (`0` child OS processes)."""
+
     def __init__(
         self,
         cfg: WorkerConfig,
         *,
         meka_url: str,
-        bearer_token: str | None,
-        profile: str | None,
-        permission: str,
-    ):
+        bearer_token: str | None = None,
+        profile: str | None = None,
+    ) -> None:
         self.cfg = cfg
         self.harness_name = cfg.harness_name
         self.meka_url = meka_url.rstrip("/")
         self.bearer_token = bearer_token
         self.profile = profile
-        self.permission = permission
         self.supports_steer = False
+
+        self._active_mu = threading.Lock()
+        self._active_aborts: dict[str, Callable[[], None]] = {}
+
+    def _register_abort(self, key: str, fn: Callable[[], None]) -> None:
+        with self._active_mu:
+            self._active_aborts[key] = fn
+
+    def _unregister_abort(self, key: str) -> None:
+        with self._active_mu:
+            self._active_aborts.pop(key, None)
+
+    def abort_execution(self) -> None:
+        """Cancel all active Meka sessions via `POST /v1/sessions/{id}/cancel`."""
+        with self._active_mu:
+            callbacks = list(self._active_aborts.values())
+        for fn in callbacks:
+            try:
+                fn()
+            except Exception as err:  # noqa: BLE001
+                print(
+                    f"[misaka-worker-meka] abort callback error: {err}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     def _request_json(
         self,
         path: str,
         payload: dict[str, Any] | None = None,
         *,
+        method: str = "POST",
         timeout: float = MEKA_TIMEOUT_SECS,
-    ) -> tuple[int, Any, str]:
+    ) -> tuple[int, dict[str, Any], str]:
         url = f"{self.meka_url}{path}"
         headers: dict[str, str] = {}
         data: bytes | None = None
         if payload is not None:
-            data = json.dumps(payload).encode("utf-8")
+            data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         if self.bearer_token is not None:
             headers["Authorization"] = f"Bearer {self.bearer_token}"
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                return resp.status, (json.loads(raw) if raw.strip() else {}), raw
+                raw = resp.read().decode("utf-8", errors="replace")
+                parsed: Any = {}
+                if raw.strip():
+                    try:
+                        parsed = json.loads(raw)
+                    except json.JSONDecodeError:
+                        parsed = {}
+                return int(resp.status), parsed if isinstance(parsed, dict) else {}, raw
         except urllib.error.HTTPError as err:
             raw = err.read().decode("utf-8", errors="replace")
+            code = int(err.code)
             err.close()
-            return err.code, {}, raw
+            parsed_err: Any = {}
+            if raw.strip():
+                try:
+                    parsed_err = json.loads(raw)
+                except json.JSONDecodeError:
+                    parsed_err = {}
+            return code, parsed_err if isinstance(parsed_err, dict) else {}, raw
 
-    def _permission_for_ctx(self, ctx: TurnContext) -> str:
-        perm = ctx.permission_hint()
-        if perm is not None:
-            return meka_permission_for_permission(perm)
-        return self.permission
-
-    def _create_session(self, working_directory: str, permission: str | None = None) -> str:
-        body: dict[str, Any] = {
-            "permission": permission or self.permission,
-            "approvals": False,
-        }
-        if self.profile:
-            body["profile"] = self.profile
-        if working_directory:
-            body["working_directory"] = working_directory
-        status, parsed, raw = self._request_json("/v1/sessions", body)
-        if not (200 <= status < 300):
-            raise RuntimeError(f"Meka session creation failed ({status}): {raw}")
-        sid = parsed.get("id")
-        if not isinstance(sid, str):
-            raise RuntimeError("Meka session creation response missing `id`")
-        return sid
+    def _cancel_session(self, session_id: str, timeout: float = CANCEL_HTTP_TIMEOUT_SECS) -> None:
+        if not session_id:
+            return
+        try:
+            self._request_json(f"/v1/sessions/{session_id}/cancel", {}, method="POST", timeout=timeout)
+        except Exception:  # noqa: BLE001
+            pass
 
     @staticmethod
     def _extract_assistant_text(body: dict[str, Any]) -> str:
         parts: list[str] = []
         for msg in body.get("messages") or []:
-            if msg.get("role") == "assistant" and isinstance(msg.get("content"), list):
-                for block in msg["content"]:
-                    if block.get("type") == "text" and isinstance(block.get("text"), str):
-                        parts.append(block["text"])
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if (
+                            isinstance(block, dict)
+                            and block.get("type") == "text"
+                            and isinstance(block.get("text"), str)
+                        ):
+                            parts.append(block["text"])
+                elif isinstance(content, str):
+                    parts.append(content)
         if parts:
             return "\n".join(parts)
-        if isinstance(body.get("refusal_text"), str):
-            return body["refusal_text"]
-        err_msg = (body.get("error") or {}).get("message")
-        if isinstance(err_msg, str):
-            return err_msg
+        for key in ("final_text", "text", "refusal_text"):
+            val = body.get(key)
+            if isinstance(val, str):
+                return val
+        err = body.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            return err["message"]
         return ""
 
-    def _execute_compaction_turn(self, ctx: TurnContext) -> dict[str, Any]:
-        if not ctx.needs_portable_handoff(self.harness_name):
-            sid = (ctx.turn.get("harness_binding") or {}).get("meka_session_id")
-            if isinstance(sid, str):
-                status, parsed, _ = self._request_json(
-                    f"/v1/sessions/{sid}/compact",
-                    {"instructions": ctx.compaction_instructions(), "keep_recent": False},
+    @staticmethod
+    def _extract_error_summary(status: int, parsed: dict[str, Any], raw: str) -> str:
+        err = parsed.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
+            return f"Meka HTTP {status}: {err['message'].strip()}"
+        if isinstance(parsed.get("message"), str) and parsed["message"].strip():
+            return f"Meka HTTP {status}: {parsed['message'].strip()}"
+        if raw.strip():
+            return f"Meka HTTP {status}: {raw.strip()}"
+        return f"Meka HTTP {status}"
+
+    def execute_turn(self, ctx: TurnContext) -> TurnResult:
+        bound_sid = ctx.bound_session_id()
+        effective_perm = ctx.effective_permission
+        meka_perm = meka_permission_for_permission(effective_perm)
+        working_dir = os.fspath(ctx.working_dir) if ctx.working_dir else ""
+        model_hint = ctx.model_hint()
+        effort_hint = ctx.reasoning_effort_hint()
+
+        session_id = bound_sid
+        abort_key = ctx.attempt_id or f"attempt-{threading.get_ident()}"
+        aborted_event = threading.Event()
+
+        # ---------------------------------------------------------------------
+        # Pre-flight (strictly BEFORE enter_running() and prompt delivery)
+        # ---------------------------------------------------------------------
+        if bound_sid:
+            try:
+                status, parsed, raw = self._request_json(
+                    f"/v1/sessions/{bound_sid}",
+                    method="GET",
+                    timeout=PREFLIGHT_TIMEOUT_SECS,
                 )
-                if 200 <= status < 300:
-                    summary_raw = (
-                        parsed.get("summary")
-                        or (parsed.get("item") or {}).get("summary")
-                        or (parsed.get("compaction") or {}).get("summary")
-                    )
-                    if isinstance(summary_raw, str) and summary_raw.strip():
-                        return {
-                            "outcome": "completed",
-                            "final_text": summary_raw.strip(),
-                            "summary": None,
-                            "harness_binding": {
-                                "meka_session_id": sid,
-                                "bound_harness": self.harness_name,
-                                "bound_worker_id": ctx.worker_id,
-                            },
-                            "native_compacted": True,
-                            "declared_artifacts": [],
-                        }
-
-        tmp_sid = self._create_session(ctx.working_dir)
-        status, parsed, raw = self._request_json(
-            f"/v1/sessions/{tmp_sid}/turns",
-            {"message": ctx.build_compaction_prompt(), "stream": False, "detach": False},
-        )
-        if not (200 <= status < 300):
-            return {
-                "outcome": "failed",
-                "final_text": f"Meka compaction failed ({status}): {raw}",
-                "summary": f"Meka HTTP {status}",
-                "harness_binding": None,
-                "native_compacted": False,
-                "declared_artifacts": [],
-            }
-        turn_status = parsed.get("status") or "completed"
-        if turn_status in ("completed", "finished", "ok"):
-            outcome = "completed"
-        elif turn_status in ("canceled", "cancelled"):
-            outcome = "cancelled"
-        else:
-            outcome = "failed"
-        return {
-            "outcome": outcome,
-            "final_text": self._extract_assistant_text(parsed),
-            "summary": None,
-            "harness_binding": None,
-            "native_compacted": False,
-            "declared_artifacts": [],
-        }
-
-    def execute_turn(self, ctx: TurnContext) -> dict[str, Any]:
-        if ctx.is_compaction_turn():
-            return self._execute_compaction_turn(ctx)
-
-        effective_permission = self._permission_for_ctx(ctx)
-        handoff = ctx.needs_portable_handoff(self.harness_name)
-        session_id = None
-        if not handoff:
-            binding_raw = ctx.turn.get("harness_binding") or {}
-            sid = binding_raw.get("meka_session_id")
-            bound_perm = binding_raw.get("bound_permission")
-            if isinstance(sid, str) and (not bound_perm or bound_perm == effective_permission):
-                session_id = sid
-        if session_id is None:
-            session_id = self._create_session(ctx.working_dir, permission=effective_permission)
-
-        binding: dict[str, Any] = {
-            "meka_session_id": session_id,
-            "bound_harness": self.harness_name,
-            "bound_worker_id": ctx.worker_id,
-            "bound_permission": effective_permission,
-        }
-        latest_comp = ctx.turn.get("latest_compaction")
-        if latest_comp is not None:
-            binding["synced_compaction_id"] = latest_comp["id"]
-
-        ctx.checkpoint(
-            "harness_bound",
-            {
-                "harness": self.harness_name,
-                "worker_id": ctx.worker_id,
-                "session_id": session_id,
-                "portable_handoff": handoff,
-            },
-            binding,
-        )
-
-        turn_body: dict[str, Any] = {
-            "message": ctx.build_portable_prompt(handoff),
-            "stream": False,
-            "detach": False,
-        }
-        mcp_servers = ctx.mcp_servers()
-        if mcp_servers:
-            turn_body["mcp_servers"] = [
-                {"name": m["name"], "url": m["url"]} for m in mcp_servers
-            ]
-
-        result_box: "queue.Queue[tuple[int, Any, str] | Exception]" = queue.Queue()
-
-        def _post_turn() -> None:
-            try:
-                result_box.put(self._request_json(f"/v1/sessions/{session_id}/turns", turn_body))
             except Exception as err:  # noqa: BLE001
-                result_box.put(err)
-
-        req_thread = threading.Thread(target=_post_turn, daemon=True)
-        req_thread.start()
-
-        cancelled = False
-        while True:
-            while not ctx.controls.empty():
-                ctrl = ctx.controls.get_nowait()
-                if ctrl.kind == "cancel":
-                    cancelled = True
-                    self._request_json(f"/v1/sessions/{session_id}/cancel", timeout=10.0)
-                    try:
-                        ctx.checkpoint("cancel_forwarded", {"reason": ctrl.data})
-                    except Exception:  # noqa: BLE001
-                        pass
-            try:
-                res = result_box.get(timeout=0.05)
-                break
-            except queue.Empty:
-                continue
-
-        if isinstance(res, Exception):
-            raise res
-        status, parsed, raw = res
-        if not (200 <= status < 300):
-            return {
-                "outcome": "cancelled" if cancelled else "failed",
-                "final_text": f"Meka turn failed ({status}): {raw}",
-                "summary": f"Meka HTTP {status}",
-                "harness_binding": binding,
-                "native_compacted": False,
-                "declared_artifacts": [],
-            }
-
-        turn_status = parsed.get("status") or "completed"
-        if turn_status in ("completed", "finished", "ok"):
-            outcome = "completed"
-        elif turn_status in ("canceled", "cancelled") or cancelled:
-            outcome = "cancelled"
-        elif turn_status in ("failed", "error"):
-            outcome = "failed"
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary=f"Meka session check failed: {err}",
+                    harness_binding=ctx.make_binding(bound_sid),
+                )
+            if status == 404:
+                return TurnResult(
+                    state="session_lost",
+                    final_text="",
+                    summary=self._extract_error_summary(status, parsed, raw),
+                    harness_binding=ctx.make_binding(bound_sid),
+                )
+            if not (200 <= status < 300) and status not in (405, 501):
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary=self._extract_error_summary(status, parsed, raw),
+                    harness_binding=ctx.make_binding(bound_sid),
+                )
         else:
-            outcome = "completed"
+            create_body: dict[str, Any] = {
+                "permission": meka_perm,
+                "approvals": False,
+            }
+            if self.profile:
+                create_body["profile"] = self.profile
+            if working_dir:
+                create_body["working_directory"] = working_dir
+            if model_hint:
+                create_body["model"] = model_hint
+            if effort_hint:
+                create_body["reasoning_effort"] = effort_hint
 
-        return {
-            "outcome": outcome,
-            "final_text": self._extract_assistant_text(parsed),
-            "summary": None,
-            "harness_binding": binding,
-            "native_compacted": False,
-            "declared_artifacts": [],
-        }
+            try:
+                status, parsed, raw = self._request_json(
+                    "/v1/sessions",
+                    create_body,
+                    method="POST",
+                    timeout=PREFLIGHT_TIMEOUT_SECS,
+                )
+            except Exception as err:  # noqa: BLE001
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary=f"Meka session creation failed: {err}",
+                    harness_binding=ctx.make_binding(),
+                )
+            if not (200 <= status < 300):
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary=self._extract_error_summary(status, parsed, raw),
+                    harness_binding=ctx.make_binding(),
+                )
+            created_sid = parsed.get("id")
+            if not isinstance(created_sid, str) or not created_sid.strip():
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary="Meka session creation response missing `id`",
+                    harness_binding=ctx.make_binding(),
+                )
+            session_id = created_sid.strip()
+            ctx.bind_session(session_id)
+
+        def _abort_attempt() -> None:
+            aborted_event.set()
+            self._cancel_session(session_id, timeout=5.0)
+
+        self._register_abort(abort_key, _abort_attempt)
+        if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
+            ctx.set_abort_handler(_abort_attempt)
+
+        try:
+            # -----------------------------------------------------------------
+            # Mandatory seq=0 barrier BEFORE delivering any turn prompt
+            # -----------------------------------------------------------------
+            if not ctx.enter_running():
+                return TurnResult(
+                    state="cancelled",
+                    final_text="",
+                    summary="Turn cancelled or aborted before execution",
+                    harness_binding=ctx.make_binding(session_id),
+                )
+
+            prompt = ctx.build_prompt()
+            turn_body: dict[str, Any] = {
+                "message": prompt,
+                "stream": False,
+                "detach": False,
+                "permission": meka_perm,
+                "approvals": False,
+            }
+            if working_dir:
+                turn_body["working_directory"] = working_dir
+            if model_hint:
+                turn_body["model"] = model_hint
+            if effort_hint:
+                turn_body["reasoning_effort"] = effort_hint
+
+            result_box: "queue.Queue[tuple[int, dict[str, Any], str] | Exception]" = queue.Queue(maxsize=1)
+
+            def _post_turn() -> None:
+                try:
+                    result_box.put(
+                        self._request_json(
+                            f"/v1/sessions/{session_id}/turns",
+                            turn_body,
+                            method="POST",
+                            timeout=MEKA_TIMEOUT_SECS,
+                        )
+                    )
+                except Exception as err:  # noqa: BLE001
+                    result_box.put(err)
+
+            req_thread = threading.Thread(
+                target=_post_turn,
+                name=f"misaka-meka-turn-{session_id[:8]}",
+                daemon=True,
+            )
+            req_thread.start()
+
+            cancelled = False
+            cancel_reason = ""
+            cancel_deadline: float | None = None
+            res: tuple[int, dict[str, Any], str] | Exception | None = None
+
+            while True:
+                while True:
+                    ctrl = ctx.poll_control()
+                    if ctrl is None:
+                        break
+                    if ctrl.kind == "cancel" and not cancelled:
+                        cancelled = True
+                        cancel_reason = ctrl.instruction or "Cancelled by server"
+                        cancel_deadline = time.monotonic() + CANCEL_GRACE_SECS
+                        self._cancel_session(session_id, timeout=CANCEL_HTTP_TIMEOUT_SECS)
+
+                if aborted_event.is_set():
+                    try:
+                        res = result_box.get(timeout=ABORT_GRACE_SECS)
+                    except queue.Empty:
+                        return TurnResult(
+                            state="cancelled" if cancelled else "failed",
+                            final_text="",
+                            summary=cancel_reason if cancelled else "Meka execution aborted",
+                            harness_binding=ctx.make_binding(session_id),
+                        )
+                    break
+
+                if cancelled and cancel_deadline is not None and time.monotonic() >= cancel_deadline:
+                    return TurnResult(
+                        state="cancelled",
+                        final_text="",
+                        summary=cancel_reason,
+                        harness_binding=ctx.make_binding(session_id),
+                    )
+
+                try:
+                    res = result_box.get(timeout=0.05)
+                    break
+                except queue.Empty:
+                    continue
+
+            if isinstance(res, Exception):
+                if cancelled:
+                    return TurnResult(
+                        state="cancelled",
+                        final_text="",
+                        summary=cancel_reason,
+                        harness_binding=ctx.make_binding(session_id),
+                    )
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary=f"Meka turn request failed: {res}",
+                    harness_binding=ctx.make_binding(session_id),
+                )
+
+            assert res is not None
+            status, parsed, raw = res
+            acked_seq = getattr(getattr(ctx, "checkpointer", None), "acked_seq", 0)
+            if bound_sid and status == 404 and acked_seq == 0:
+                return TurnResult(
+                    state="session_lost",
+                    final_text="",
+                    summary=self._extract_error_summary(status, parsed, raw),
+                    harness_binding=ctx.make_binding(session_id),
+                )
+
+            if raw.strip():
+                lines = [line for line in raw.splitlines() if line.strip()]
+                if lines:
+                    ctx.emit_frames(lines)
+
+            if not (200 <= status < 300):
+                return TurnResult(
+                    state="cancelled" if cancelled else "failed",
+                    final_text="",
+                    summary=cancel_reason if cancelled else self._extract_error_summary(status, parsed, raw),
+                    harness_binding=ctx.make_binding(session_id),
+                )
+
+            turn_status = str(parsed.get("status") or "completed").strip().lower()
+            if cancelled or turn_status in ("canceled", "cancelled"):
+                outcome = "cancelled"
+                summary = cancel_reason or "Meka turn cancelled"
+                final_text = ""
+            elif turn_status in ("failed", "error"):
+                outcome = "failed"
+                summary = self._extract_error_summary(status, parsed, raw)
+                final_text = self._extract_assistant_text(parsed)
+            else:
+                outcome = "completed"
+                summary = ""
+                final_text = self._extract_assistant_text(parsed)
+
+            return TurnResult(
+                state=outcome,
+                final_text=final_text,
+                summary=summary,
+                harness_binding=ctx.make_binding(session_id),
+            )
+        finally:
+            self._unregister_abort(abort_key)
+            if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
+                ctx.set_abort_handler(None)
 
 
 def main() -> None:
@@ -283,24 +423,21 @@ def main() -> None:
     if token is None:
         token = meka_cfg.get("token")
     profile = os.environ.get("MISAKAS_MEKA_PROFILE") or meka_cfg.get("profile")
-    raw_permission = (
-        os.environ.get("MISAKAS_MEKA_PERMISSION")
-        or meka_cfg.get("permission")
-        or os.environ.get("MISAKAS_AGENT_PERMISSION")
-        or cfg.default_permission
-        or "read"
-    )
-    permission = meka_permission_for_permission(normalize_agent_permission(str(raw_permission)))
+
+    raw_permission = os.environ.get("MISAKAS_MEKA_PERMISSION") or meka_cfg.get("permission")
+    if raw_permission is not None and str(raw_permission).strip():
+        norm_perm = normalize_permission(str(raw_permission))
+        if norm_perm is not None:
+            cfg.harness_permission = norm_perm
 
     adapter = MekaWorkerAdapter(
         cfg,
         meka_url=str(meka_url),
         bearer_token=token,
         profile=profile,
-        permission=str(permission),
     )
     client = WorkerClient(cfg.server_url, cfg.token)
-    run_forever(cfg, client, adapter)
+    worker_claim_loop(cfg, client, adapter)
 
 
 if __name__ == "__main__":
