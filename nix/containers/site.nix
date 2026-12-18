@@ -185,6 +185,11 @@
         pkgs.openssl
         pkgs.coreutils
       ];
+      environment = {
+        # Skip client-side UDP/53 propagation polling (breaks behind intercepting/caching resolvers);
+        # Let's Encrypt still verifies the TXT record directly against the authoritative NS.
+        LEGO_DNS_PROPAGATION_WAIT = lib.mkDefault "30s";
+      };
       unitConfig = {
         ConditionPathExists = "/etc/misakas/stack.toml";
       };
