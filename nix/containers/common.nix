@@ -5,7 +5,7 @@
     (modulesPath + "/profiles/minimal.nix")
   ];
 
-  boot.isContainer = true;
+  boot.isNspawnContainer = true;
   nix.enable = false;
   system.stateVersion = "26.11";
   networking.useDHCP = false;

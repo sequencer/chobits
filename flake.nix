@@ -14,6 +14,15 @@
             overlays = [ self.overlays.default ];
           })
         );
+      mkContainerSystem =
+        system: module:
+        nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [
+            { nixpkgs.overlays = [ self.overlays.default ]; }
+            module
+          ];
+        };
     in {
       overlays = {
         default = import ./nix/overlay.nix;
@@ -29,22 +38,19 @@
           ;
         default = pkgs.misakas;
 
-        site-container-tarball = (nixpkgs.lib.nixosSystem {
-          system = pkgs.stdenv.hostPlatform.system;
-          modules = [
-            { nixpkgs.overlays = [ self.overlays.default ]; }
-            ./nix/containers/site.nix
-          ];
-        }).config.system.build.tarball;
+        site-container-tarball =
+          (mkContainerSystem pkgs.stdenv.hostPlatform.system ./nix/containers/site.nix).config.system.build.tarball;
 
-        worker-container-tarball = (nixpkgs.lib.nixosSystem {
-          system = pkgs.stdenv.hostPlatform.system;
-          modules = [
-            { nixpkgs.overlays = [ self.overlays.default ]; }
-            ./nix/containers/worker.nix
-          ];
-        }).config.system.build.tarball;
+        worker-container-tarball =
+          (mkContainerSystem pkgs.stdenv.hostPlatform.system ./nix/containers/worker.nix).config.system.build.tarball;
       });
+
+      nixosConfigurations = {
+        site = mkContainerSystem "x86_64-linux" ./nix/containers/site.nix;
+        worker = mkContainerSystem "x86_64-linux" ./nix/containers/worker.nix;
+        site-aarch64 = mkContainerSystem "aarch64-linux" ./nix/containers/site.nix;
+        worker-aarch64 = mkContainerSystem "aarch64-linux" ./nix/containers/worker.nix;
+      };
 
       nixosModules = {
         misakas = ./nix/modules/misakas.nix;
