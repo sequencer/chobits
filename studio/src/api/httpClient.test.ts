@@ -11,6 +11,7 @@ import {
   apiRenameWorkspaceEntry,
   apiSteerStudioRun,
   apiUpdateStudioAgent,
+  mapHumanUser,
   openStudioEventStream,
 } from './httpClient';
 
@@ -238,6 +239,31 @@ describe('httpClient v2 wire contracts', () => {
         ],
         confirm_rejected_ancestors: true,
       },
+    });
+  });
+
+  it('maps human user via /fed/v1/users/map without x-misakas-actor header', async () => {
+    const fetchSpy = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ user_id: 'u-1', address: 'alice@site~u-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const mapped = await mapHumanUser({ local_name: 'alice', display_name: 'Alice' });
+    expect(mapped).toEqual({ user_id: 'u-1', address: 'alice@site~u-1' });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/fed/v1/users/map');
+    expect(init.method).toBe('POST');
+    const hdrs = init.headers as Record<string, string>;
+    expect(hdrs['x-misakas-actor']).toBeUndefined();
+    expect(JSON.parse(String(init.body))).toEqual({
+      issuer: '',
+      subject: '',
+      local_name: 'alice',
+      display_name: 'Alice',
     });
   });
 });

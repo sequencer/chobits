@@ -44,19 +44,26 @@ pkgs.testers.runNixOSTest {
       siteId = "workstation";
       directoryUrl = "http://127.0.0.1:8700";
       environmentFile = "/etc/misakas/local.env";
-      extraEnvironment.MISAKAS_CONFIG_FILE = "/etc/misakas/site.json";
+      extraEnvironment = {
+        MISAKAS_CONFIG_FILE = "/etc/misakas/site.json";
+        MISAKAS_SITE_ADMINS = "oidc:misakas://local|owner";
+      };
     };
   };
 
   testScript = ''
     import json
 
-    def http_call(method, url, body=None, headers=None):
+    PROXY_SOCK = "/run/misakas/proxy/http.sock"
+    OWNER_HDRS = {"x-auth-issuer": "misakas://local", "x-auth-subject": "owner"}
+
+    def http_call(method, url, body=None, headers=None, unix_socket=None):
         hdrs = ["-H", "Content-Type: application/json"]
         for k, v in (headers or {}).items():
             hdrs += ["-H", f"{k}: {v}"]
         data_args = ["-d", json.dumps(body)] if body is not None else []
-        cmd = ["curl", "-sS", "-w", "\n%{http_code}", "-X", method, *hdrs, *data_args, url]
+        sock_args = ["--unix-socket", unix_socket] if unix_socket else []
+        cmd = ["curl", "-sS", "-w", "\n%{http_code}", "-X", method, *sock_args, *hdrs, *data_args, url]
         py = f"import subprocess, sys; sys.stdout.write(subprocess.check_output({cmd!r}).decode())"
         out = workstation.succeed(f"python3 -c {json.dumps(py)}")
         body_text, status_str = out.rsplit("\n", 1)
@@ -109,16 +116,28 @@ pkgs.testers.runNixOSTest {
         py = f"import subprocess; print(subprocess.check_output({cmd!r}).decode())"
         assert workstation.succeed(f"python3 -c {json.dumps(py)}").strip() == expected
 
+    # Map owner human identity over the reverse-proxy Unix socket.
+    st_map, _ = http_call(
+        "POST",
+        "http://localhost/fed/v1/users/map",
+        {"local_name": "owner", "display_name": "Workstation Owner"},
+        headers=OWNER_HDRS,
+        unix_socket=PROXY_SOCK,
+    )
+    assert st_map == 200, st_map
+
     # Register and publish a local correspondent to the shared directory.
     status, pub = http_call(
         "POST",
-        "http://127.0.0.1:8787/fed/v1/directory/publish",
+        "http://localhost/fed/v1/directory/publish",
         {
             "address": "assistant@workstation",
             "kind": "conversation",
             "description": "Local workstation assistant",
             "capabilities": {"harness": "codex"},
         },
+        headers=OWNER_HDRS,
+        unix_socket=PROXY_SOCK,
     )
     assert status == 200 and pub["address"] == "assistant@workstation", (status, pub)
 
@@ -141,17 +160,31 @@ pkgs.testers.runNixOSTest {
 
     status, site_after = http_call("GET", "http://127.0.0.1:8787/fed/v1/site")
     assert status == 200 and site_after["public_key_b64"] == pubkey_before, site_after
-    status, discovered = http_call("GET", "http://127.0.0.1:8787/fed/v1/discover?q=assistant")
+    status, discovered = http_call(
+        "GET",
+        "http://localhost/fed/v1/discover?q=assistant",
+        headers=OWNER_HDRS,
+        unix_socket=PROXY_SOCK,
+    )
     assert status == 200
     assert [r["address"] for r in discovered["resources"]] == ["assistant@workstation"], discovered
 
-    # Phase 3 check 1 & 2: Embedded console HTML, unmanaged worker snapshot, and /fed/* 404 isolation.
-    html = workstation.succeed("curl -fsS http://127.0.0.1:8787/")
+    # Phase 3 check 1 & 2: Embedded console HTML on proxy socket, TCP human-route 404 isolation.
+    html = workstation.succeed(f"curl -fsS --unix-socket {PROXY_SOCK} http://localhost/")
     assert "Misakas Console" in html, html[:200]
-    status, wk_snap = http_call("GET", "http://127.0.0.1:8787/fed/v1/local/workers")
+    status, wk_snap = http_call(
+        "GET",
+        "http://localhost/fed/v1/local/workers",
+        headers=OWNER_HDRS,
+        unix_socket=PROXY_SOCK,
+    )
     assert status == 200 and wk_snap["managed"] is False and wk_snap["workers"] == [], (status, wk_snap)
+    tcp_human_code = workstation.succeed(
+        "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/studio/bootstrap"
+    ).strip()
+    assert tcp_human_code == "404", tcp_human_code
     not_found_code = workstation.succeed(
-        "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/does-not-exist"
+        f"curl -s -o /dev/null -w '%{{http_code}}' --unix-socket {PROXY_SOCK} http://localhost/fed/v1/does-not-exist"
     ).strip()
     assert not_found_code == "404", not_found_code
 
@@ -201,19 +234,28 @@ pkgs.testers.runNixOSTest {
     # Phase 3 check 5: Standalone `misakas serve` auto-starts worker, handles a turn, and cleans up on SIGTERM.
     import time
 
+    SOLO_SOCK = "/tmp/solo-proxy.sock"
     workstation.succeed(
-        "nohup ${misakasPkg}/bin/misakas serve --config /tmp/solo.json >/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid"
+        "MISAKAS_WORKER_TOKEN=solo-worker-secret "
+        "MISAKAS_SITE_ADMINS='oidc:misakas://local|owner' "
+        "nohup ${misakasPkg}/bin/misakas serve --config /tmp/solo.json --proxy-socket /tmp/solo-proxy.sock "
+        ">/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid"
     )
     solo_pid = int(workstation.succeed("cat /tmp/solo.pid").strip())
     workstation.wait_for_open_port(18787)
 
-    solo_html = workstation.succeed("curl -fsS http://127.0.0.1:18787/")
+    solo_html = workstation.succeed(f"curl -fsS --unix-socket {SOLO_SOCK} http://localhost/")
     assert "Misakas Console" in solo_html, solo_html[:200]
 
     worker_pid = None
     snap = None
     for _ in range(50):
-        st_w, snap = http_call("GET", "http://127.0.0.1:18787/fed/v1/local/workers")
+        st_w, snap = http_call(
+            "GET",
+            "http://localhost/fed/v1/local/workers",
+            headers=OWNER_HDRS,
+            unix_socket=SOLO_SOCK,
+        )
         if st_w == 200 and snap and snap["managed"] and snap["workers"] and snap["workers"][0]["state"] == "running":
             worker_pid = snap["workers"][0]["pid"]
             if worker_pid is not None:
@@ -221,43 +263,72 @@ pkgs.testers.runNixOSTest {
         time.sleep(0.1)
     assert worker_pid is not None, f"Managed codex worker did not become running: {snap}"
 
-    http_call("POST", "http://127.0.0.1:18787/fed/v1/users/map", {
-        "issuer": "misakas://local",
-        "subject": "owner",
-        "local_name": "owner",
-        "display_name": "Local Owner",
-    })
-    http_call("POST", "http://127.0.0.1:18787/fed/v1/directory/publish", {
-        "address": "assistant@solo",
-        "kind": "conversation",
-        "description": "Solo Assistant",
-        "capabilities": {"harness": "codex"},
-    })
+    _, mapped_owner = http_call(
+        "POST",
+        "http://localhost/fed/v1/users/map",
+        {
+            "issuer": "misakas://local",
+            "subject": "owner",
+            "local_name": "owner",
+            "display_name": "Local Owner",
+        },
+        headers=OWNER_HDRS,
+        unix_socket=SOLO_SOCK,
+    )
+    owner_addr = mapped_owner["address"]
+    http_call(
+        "POST",
+        "http://localhost/fed/v1/directory/publish",
+        {
+            "address": "assistant@solo",
+            "kind": "conversation",
+            "description": "Solo Assistant",
+            "capabilities": {"harness": "codex"},
+        },
+        headers=OWNER_HDRS,
+        unix_socket=SOLO_SOCK,
+    )
     st_msg, msg_res = http_call(
         "POST",
-        "http://127.0.0.1:18787/fed/v1/messages",
+        "http://localhost/fed/v1/messages",
         {
             "idempotency_key": "solo-msg-1",
             "to": ["assistant@solo"],
             "kind": "job_request",
             "payload": {"text": "hello solo workspace", "harness": "codex"},
         },
-        headers={"x-auth-issuer": "misakas://local", "x-auth-subject": "owner"},
+        headers=OWNER_HDRS,
+        unix_socket=SOLO_SOCK,
     )
     assert st_msg in (200, 202), (st_msg, msg_res)
 
     done = False
     for _ in range(80):
-        _, st_body = http_call("GET", f"http://127.0.0.1:18787/fed/v1/messages/{msg_res['message_id']}")
+        _, st_body = http_call(
+            "GET",
+            f"http://localhost/fed/v1/messages/{msg_res['message_id']}",
+            headers=OWNER_HDRS,
+            unix_socket=SOLO_SOCK,
+        )
         if any(d.get("result_verified") for d in st_body.get("deliveries", [])):
             done = True
             break
         time.sleep(0.15)
     assert done, "Timed out waiting for solo standalone turn result"
 
-    _, owner_mb = http_call("GET", "http://127.0.0.1:18787/fed/v1/conversations/owner@solo/mailbox")
+    _, owner_mb = http_call(
+        "GET",
+        f"http://localhost/fed/v1/conversations/{owner_addr}/mailbox",
+        headers=OWNER_HDRS,
+        unix_socket=SOLO_SOCK,
+    )
     assert owner_mb["entries"], owner_mb
-    _, snap_conv = http_call("GET", "http://127.0.0.1:18787/fed/v1/conversations/assistant@solo/snapshot")
+    _, snap_conv = http_call(
+        "GET",
+        "http://localhost/fed/v1/conversations/assistant@solo/snapshot",
+        headers=OWNER_HDRS,
+        unix_socket=SOLO_SOCK,
+    )
     reply_text = snap_conv["canonical_history"][-1]["content"]
     assert "/tmp/solo-state/workspaces/assistant_at_solo" in reply_text, reply_text
 

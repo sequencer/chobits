@@ -953,7 +953,7 @@ fn write_table_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DeploymentMode, Settings};
+    use crate::config::Settings;
 
     #[test]
     fn parses_nixos_ansible_multi_machine_toml_config() {
@@ -961,7 +961,6 @@ mod tests {
 # Misakas managed configuration (NixOS / Ansible generated)
 [site]
 id = "us-site-01" # inline comment
-mode = "federation"
 description = """
 Primary GPU cluster in US-East
 with SPIFFE peering."""
@@ -1011,7 +1010,6 @@ unmatched = "reject"
         let settings: Settings = serde_json::from_value(json_val).unwrap();
         let site = settings.site().unwrap();
         assert_eq!(site.site_id, "us-site-01");
-        assert_eq!(site.mode, DeploymentMode::Federation);
         assert!(site.site_id_explicit);
         assert_eq!(site.admins, vec!["alice@us-site-01", "ops@us-site-01"]);
         assert_eq!(site.max_body_bytes, 33_554_432);

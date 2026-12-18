@@ -378,21 +378,12 @@ pub fn format_dashboard(snapshot: &TuiSnapshot, tab: TuiTab) -> String {
     out
 }
 
-fn attach_actor(req: reqwest::RequestBuilder, actor: &str) -> reqwest::RequestBuilder {
-    let trimmed = actor.trim();
-    if trimmed.is_empty() {
-        req
-    } else {
-        req.header("x-misakas-actor", trimmed)
-    }
-}
-
 async fn fetch_json_opt(
     client: &reqwest::Client,
     url: &str,
-    actor: &str,
 ) -> std::result::Result<Value, String> {
-    let resp = attach_actor(client.get(url), actor)
+    let resp = client
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("{url}: {e}"))?;
@@ -405,19 +396,14 @@ async fn fetch_json_opt(
         .map_err(|e| format!("{url}: invalid JSON: {e}"))
 }
 
-async fn fetch_snapshot(
-    client: &reqwest::Client,
-    base_url: &str,
-    actor_override: &str,
-) -> TuiSnapshot {
+async fn fetch_snapshot(client: &reqwest::Client, base_url: &str) -> TuiSnapshot {
     let mut snap = TuiSnapshot {
         server_url: base_url.to_owned(),
-        actor: actor_override.to_owned(),
         ..TuiSnapshot::default()
     };
     let mut errors = Vec::new();
 
-    match fetch_json_opt(client, &format!("{base_url}/fed/v1/studio/bootstrap"), &snap.actor).await {
+    match fetch_json_opt(client, &format!("{base_url}/fed/v1/studio/bootstrap")).await {
         Ok(boot) => {
             if let Some(s) = boot
                 .get("site_id")
@@ -434,7 +420,13 @@ async fn fetch_snapshot(
             {
                 snap.site_id = s.to_owned();
             }
-            if let Some(m) = boot
+            if let Some(peering) = boot
+                .get("peeringEnabled")
+                .or_else(|| boot.get("peering_enabled"))
+                .and_then(Value::as_bool)
+            {
+                snap.mode = if peering { "peered" } else { "standalone" }.to_owned();
+            } else if let Some(m) = boot
                 .get("deploymentMode")
                 .or_else(|| boot.get("mode"))
                 .and_then(Value::as_str)
@@ -453,7 +445,7 @@ async fn fetch_snapshot(
                 snap.endpoint = ep.to_owned();
             }
             if snap.actor.is_empty() {
-                for key in ["viewer", "current_actor", "actor", "local_owner"] {
+                for key in ["viewer", "current_actor", "actor"] {
                     if let Some(a) = boot.get(key).and_then(Value::as_str)
                         && !a.trim().is_empty()
                     {
@@ -476,7 +468,7 @@ async fn fetch_snapshot(
         Err(err) => errors.push(err),
     }
 
-    match fetch_json_opt(client, &format!("{base_url}/fed/v1/local/workers"), &snap.actor).await {
+    match fetch_json_opt(client, &format!("{base_url}/fed/v1/local/workers")).await {
         Ok(w) => {
             snap.workers_managed = w.get("managed").and_then(Value::as_bool).unwrap_or(false);
             snap.workers = extract_array(&w, &["workers"]);
@@ -484,27 +476,21 @@ async fn fetch_snapshot(
         Err(err) => errors.push(err),
     }
 
-    match fetch_json_opt(client, &format!("{base_url}/fed/v1/peers/requests"), &snap.actor).await {
+    match fetch_json_opt(client, &format!("{base_url}/fed/v1/peers/requests")).await {
         Ok(p) => {
             snap.peer_requests = extract_array(&p, &["requests", "peers"]);
         }
         Err(err) => errors.push(err),
     }
 
-    match fetch_json_opt(
-        client,
-        &format!("{base_url}/fed/v1/gate/holds?status=pending"),
-        &snap.actor,
-    )
-    .await
-    {
+    match fetch_json_opt(client, &format!("{base_url}/fed/v1/gate/holds?status=pending")).await {
         Ok(h) => {
             snap.holds = extract_array(&h, &["holds"]);
         }
         Err(err) => errors.push(err),
     }
 
-    match fetch_json_opt(client, &format!("{base_url}/fed/v1/resources/shares"), &snap.actor).await {
+    match fetch_json_opt(client, &format!("{base_url}/fed/v1/resources/shares")).await {
         Ok(s) => {
             snap.shares = extract_array(&s, &["shares"]);
         }
@@ -538,11 +524,11 @@ async fn execute_action(
     action: &TuiAction,
 ) -> Result<Option<String>> {
     let base = &snapshot.server_url;
-    let actor = &snapshot.actor;
     match action {
         TuiAction::PairPeer { endpoint } => {
             let url = format!("{base}/fed/v1/peers/requests");
-            let resp = attach_actor(client.post(&url), actor)
+            let resp = client
+                .post(&url)
                 .json(&json!({ "endpoint": endpoint }))
                 .send()
                 .await
@@ -560,7 +546,8 @@ async fn execute_action(
                 .map(|v| str_field(v, &["id"]).to_owned())
                 .unwrap_or_else(|_| id.clone());
             let url = format!("{base}/fed/v1/peers/requests/{full_id}/decision");
-            let resp = attach_actor(client.post(&url), actor)
+            let resp = client
+                .post(&url)
                 .json(&json!({ "approved": approved }))
                 .send()
                 .await
@@ -591,7 +578,8 @@ async fn execute_action(
                 "recipients_hash": str_field(hold, &["recipients_hash"]),
                 "attachments_hash": str_field(hold, &["attachments_hash"]),
             });
-            let resp = attach_actor(client.post(&url), actor)
+            let resp = client
+                .post(&url)
                 .json(&body_payload)
                 .send()
                 .await
@@ -605,7 +593,8 @@ async fn execute_action(
         }
         TuiAction::GrantShare { resource, grantee } => {
             let url = format!("{base}/fed/v1/resources/shares");
-            let resp = attach_actor(client.post(&url), actor)
+            let resp = client
+                .post(&url)
                 .json(&json!({
                     "resource_address": resource,
                     "grantee_address": grantee,
@@ -625,7 +614,8 @@ async fn execute_action(
                 .map(|v| str_field(v, &["id"]).to_owned())
                 .unwrap_or_else(|_| id.clone());
             let url = format!("{base}/fed/v1/resources/shares/{full_id}");
-            let resp = attach_actor(client.delete(&url), actor)
+            let resp = client
+                .delete(&url)
                 .send()
                 .await
                 .with_context(|| format!("DELETE {url}"))?;
@@ -641,9 +631,8 @@ async fn execute_action(
 }
 
 /// Run the interactive terminal dashboard against `server_url`.
-pub async fn run_tui(server_url: &str, actor: Option<&str>) -> Result<()> {
+pub async fn run_tui(server_url: &str) -> Result<()> {
     let base_url = normalize_server_url(server_url);
-    let actor_str = actor.map(str::trim).unwrap_or("").to_owned();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
@@ -655,7 +644,7 @@ pub async fn run_tui(server_url: &str, actor: Option<&str>) -> Result<()> {
     let mut action_err: Option<String> = None;
 
     loop {
-        let mut snapshot = fetch_snapshot(&client, &base_url, &actor_str).await;
+        let mut snapshot = fetch_snapshot(&client, &base_url).await;
         if status_msg.is_some() {
             snapshot.status_message = status_msg.take();
         }

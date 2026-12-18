@@ -720,10 +720,16 @@ def build_sandboxed_command(
         [
             "/run/spire",
             "/run/openbao",
+            "/run/misakas",
             os.fspath(workspaces_root),
             os.path.join(cwd_real, ".misakas"),
         ]
     )
+    proxy_sock = os.environ.get("MISAKAS_PROXY_SOCKET", "").strip()
+    if proxy_sock:
+        proxy_parent = os.path.dirname(os.path.expanduser(proxy_sock))
+        if proxy_parent and proxy_parent not in ("/", "/run", "/tmp"):
+            raw_masks.append(proxy_parent)
     if state_dir is not None:
         raw_masks.append(os.fspath(state_dir))
 

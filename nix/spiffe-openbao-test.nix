@@ -350,6 +350,10 @@ EOF
     };
 
     environment.etc."misakas/bao-ca.crt".source = "${testCerts}/bao-ca.crt";
+    environment.etc."misakas/worker-token" = {
+      text = "spiffe-vm-worker-secret-${siteId}\n";
+      mode = "0400";
+    };
 
     services.misakas = {
       enable = true;
@@ -362,6 +366,8 @@ EOF
       inherit siteId;
       siteEndpoint = "https://${hostName}:8788";
       directoryUrl = "https://control:8700";
+      workerTokenFile = "/etc/misakas/worker-token";
+      extraEnvironment.MISAKAS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/ops|ops-a,oidc:https://keycloak.demo/realms/ops|sec-admin";
 
       spiffe = {
         enable = true;
@@ -621,13 +627,23 @@ pkgs.testers.runNixOSTest {
           raise AssertionError(f"Timed out waiting for: {desc}")
 
       def local_api(node, method, path, body=None, headers=None, expect_ok=True):
+          default_sub = "sec-admin" if node is siteB else "ops-a"
+          merged = {
+              "x-auth-issuer": "https://keycloak.demo/realms/ops",
+              "x-auth-subject": default_sub,
+          }
+          if headers:
+              merged.update(headers)
           hdrs = ["-H", "Content-Type: application/json"]
-          for k, v in (headers or {}).items():
+          for k, v in merged.items():
               hdrs += ["-H", f"{k}: {v}"]
-          cmd = ["curl", "-sS", "-w", "\n%{http_code}", "-X", method]
+          cmd = [
+              "curl", "-sS", "--unix-socket", "/run/misakas/proxy/http.sock",
+              "-w", "\n%{http_code}", "-X", method
+          ]
           if body is not None:
               cmd += ["-d", json.dumps(body)]
-          cmd += hdrs + [f"http://127.0.0.1:8787{path}"]
+          cmd += hdrs + [f"http://localhost{path}"]
           py = f"import subprocess, sys; sys.stdout.write(subprocess.check_output({cmd!r}).decode())"
           out = node.succeed(f"python3 -c {shlex.quote(py)}")
           body_text, status_str = out.rsplit("\n", 1)
@@ -864,6 +880,12 @@ pkgs.testers.runNixOSTest {
       print("  [ok] Split-listener SPIFFE rejections passed (directory spoof=403, inbox unauth/forged=403, worker on peer=404, local loopback-only)")
 
       print("=== Scene 3: Publish resources & prove bwrap sandbox blocks SPIRE socket + secret env vars ===")
+      local_api(siteA, "POST", "/fed/v1/users/map", {
+          "issuer": "https://keycloak.demo/realms/ops",
+          "subject": "ops-a",
+          "local_name": "ops",
+          "display_name": "Ops Admin",
+      })
       local_api(siteA, "POST", "/fed/v1/directory/publish", {
           "address": "planner@site-a",
           "kind": "conversation",
@@ -895,7 +917,6 @@ pkgs.testers.runNixOSTest {
               "kind": "job_request",
               "payload": {"text": "[PROBE_SANDBOX]", "harness": "codex-deploy"},
           },
-          headers={"x-misakas-actor": "planner@site-a"},
       )
       hold_p = wait_for("hold for sandbox probe", lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
       local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_p['id']}/decision", {
@@ -931,7 +952,6 @@ pkgs.testers.runNixOSTest {
               "kind": "job_request",
               "payload": {"text": "[MCP_EXEC:Unauthorized dry-run]", "harness": "codex-deploy"},
           },
-          headers={"x-misakas-actor": "planner@site-a"},
       )
       hold_d = wait_for("Gate 1 hold for deny job", lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
       local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_d['id']}/decision", {
@@ -980,7 +1000,6 @@ pkgs.testers.runNixOSTest {
               "kind": "job_request",
               "payload": {"text": "[MCP_EXEC:Production rollout]", "harness": "codex-deploy"},
           },
-          headers={"x-misakas-actor": "planner@site-a"},
       )
       hold_ok = wait_for("Gate 1 hold for approved job", lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
       local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_ok['id']}/decision", {

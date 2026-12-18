@@ -29,8 +29,9 @@ _install-units:
 
 install-master: _install-tools _install-units
     @if [ ! -f "{{config_dir}}/local-cd-master.env" ]; then \
-      printf 'MISAKAS_SITE_ID=misakas-master\nMISAKAS_LISTEN_ADDR=%s\nMISAKAS_CLEAN_STATE=1\nMISAKAS_ENABLE_BACKUP=0\nMISAKAS_ENABLE_ROLLBACK=0\n' \
-        "{{master_listen}}" > "{{config_dir}}/local-cd-master.env"; \
+      tok="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"; \
+      printf 'MISAKAS_SITE_ID=misakas-master\nMISAKAS_LISTEN_ADDR=%s\nMISAKAS_PROXY_SOCKET=%s\nMISAKAS_WORKER_TOKEN=%s\nMISAKAS_CLEAN_STATE=1\nMISAKAS_ENABLE_BACKUP=0\nMISAKAS_ENABLE_ROLLBACK=0\n' \
+        "{{master_listen}}" "{{state_dir}}/master-proxy.sock" "$tok" > "{{config_dir}}/local-cd-master.env"; \
     fi
     systemctl --user daemon-reload
     systemctl --user enable misakas-cd@master.service
@@ -38,12 +39,24 @@ install-master: _install-tools _install-units
 
 install-stable: _install-tools _install-units
     @if [ ! -f "{{config_dir}}/local-cd-stable.env" ]; then \
-      printf 'MISAKAS_LISTEN_ADDR=%s\nMISAKAS_CLEAN_STATE=0\nMISAKAS_ENABLE_BACKUP=1\nMISAKAS_ENABLE_ROLLBACK=1\n' \
-        "{{stable_listen}}" > "{{config_dir}}/local-cd-stable.env"; \
+      tok="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"; \
+      printf 'MISAKAS_LISTEN_ADDR=%s\nMISAKAS_PROXY_SOCKET=%s\nMISAKAS_WORKER_TOKEN=%s\nMISAKAS_CLEAN_STATE=0\nMISAKAS_ENABLE_BACKUP=1\nMISAKAS_ENABLE_ROLLBACK=1\n' \
+        "{{stable_listen}}" "{{state_dir}}/stable-proxy.sock" "$tok" > "{{config_dir}}/local-cd-stable.env"; \
     fi
     systemctl --user daemon-reload
     systemctl --user enable misakas-cd@stable.service
     systemctl --user enable --now misakas-cd-deploy@stable.path
+
+dev:
+    @bash -euo pipefail -c '\
+      tok="${MISAKAS_WORKER_TOKEN:-$(python3 -c "import secrets; print(secrets.token_hex(32))")}"; \
+      sock="${MISAKAS_PROXY_SOCKET:-.misakas/proxy/http.sock}"; \
+      export MISAKAS_WORKER_TOKEN="$tok" MISAKAS_PROXY_SOCKET="$sock"; \
+      python3 scripts/dev-auth-proxy.py & \
+      proxy_pid=$!; \
+      trap "kill $proxy_pid 2>/dev/null || true" EXIT INT TERM; \
+      nix develop -c cargo run --locked --bin misakas -- serve --site-id dev --proxy-socket "$sock" \
+    '
 
 install: install-master install-stable
 

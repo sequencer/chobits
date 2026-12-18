@@ -16,7 +16,7 @@ use crate::federation::peering::is_valid_share_policy;
 use crate::federation::types::{
     Actor, Address, AgentAccessDecision, AgentPolicyRule, AttachmentManifest, CorrespondentKind,
     FedError, FedResult, HarnessBinding, Payload, WorkerStatusEvent, deleted_sentinel_address,
-    derive_local_owner_uuid, new_uuid_v4, normalize_permission, perm_rank, same_account_id,
+    new_uuid_v4, normalize_permission, perm_rank, same_account_id,
 };
 use crate::federation::worker_api::{
     CancelTurnRequest, ExpiryScope, ReconcileTurnRequest, SteerTurnRequest,
@@ -87,21 +87,6 @@ fn actor_idempotency_key(actor: &Actor) -> String {
     match actor.address.discriminator_id() {
         Some(id) => format!("{}~{id}", actor.address.site),
         None => actor.address.as_canonical(),
-    }
-}
-
-/// Filter OS username to `[A-Za-z0-9._-]`, truncate to 128 bytes, falling back to `"local-owner"`
-/// if empty or case-insensitively `"deleted"` (§1.5.3).
-fn sanitize_local_owner_name(raw: &str) -> String {
-    let filtered: String = raw
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-        .take(128)
-        .collect();
-    if filtered.is_empty() || filtered.eq_ignore_ascii_case("deleted") {
-        "local-owner".to_owned()
-    } else {
-        filtered
     }
 }
 
@@ -1110,7 +1095,7 @@ pub struct NewThreadDraftDto {
 #[serde(rename_all = "camelCase")]
 pub struct StudioBootstrapDto {
     pub viewer: String,
-    pub deployment_mode: String,
+    pub peering_enabled: bool,
     pub is_site_admin: bool,
     pub preferences: UserPreferencesDto,
     pub sites: Vec<StudioSiteDto>,
@@ -1600,190 +1585,6 @@ fn build_thread_summary_markdown(thread: &ThreadDto) -> String {
 // ============================================================================
 
 impl FederationEngine {
-    /// Resolve the local Studio owner `<name>@<site>~<uuidv8>`, inserting into
-    /// `fed_users` / `fed_correspondents` if missing, and seeding 1 starter project + welcome
-    /// thread on a brand-new empty database (§1.5.3).
-    pub async fn resolve_or_seed_local_owner(&self) -> FedResult<Actor> {
-        let raw_user = std::env::var("USER")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "local-owner".into());
-        let local_name = sanitize_local_owner_name(&raw_user);
-        let actor_uuid = derive_local_owner_uuid(&self.public_key_b64());
-        let addr = Address::with_id(&local_name, &actor_uuid, self.site_id())
-            .map_err(|e| FedError::BadRequest(e.to_string()))?;
-        let canonical = addr.as_canonical();
-        let display_name = raw_user.trim().to_owned();
-
-        let mut tx = self.db.begin_write().await?;
-        let existing_owner = sqlx::query(
-            "SELECT id, address FROM fed_users
-             WHERE site_id = $1 AND issuer = 'local' AND subject = 'local-owner'",
-        )
-        .bind(self.site_id())
-        .fetch_optional(&mut *tx)
-        .await?;
-        if existing_owner.is_none() {
-            self.ensure_local_name_unique_tx(&mut tx, addr.short_name(), Some(&canonical))
-                .await?;
-        }
-        let user_id_str = actor_uuid.hyphenated().to_string();
-        let row = sqlx::query(
-            "INSERT INTO fed_users (id, site_id, issuer, subject, address, display_name, archived)
-             VALUES ($1, $2, 'local', 'local-owner', $3, $4, 0)
-             ON CONFLICT (site_id, issuer, subject) DO UPDATE SET
-                display_name = excluded.display_name
-             RETURNING id, address",
-        )
-        .bind(&user_id_str)
-        .bind(self.site_id())
-        .bind(&canonical)
-        .bind(&display_name)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let resolved_id = parse_uuid(row.get::<&str, _>(0))?;
-        let resolved_addr_str: String = row.get(1);
-        let resolved_addr = Address::from_str(&resolved_addr_str)?;
-
-        sqlx::query(
-            "INSERT INTO fed_correspondents
-                (id, site_id, address, kind, description, published, archived)
-             VALUES ($1, $2, $3, 'human', $4, 0, 0)
-             ON CONFLICT (site_id, address) DO NOTHING",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(self.site_id())
-        .bind(&resolved_addr_str)
-        .bind(&display_name)
-        .execute(&mut *tx)
-        .await?;
-
-        // Seed 1 starter project + welcome thread ONLY on brand-new empty DBs.
-        let project_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM studio_projects WHERE site_id = $1",
-        )
-        .bind(self.site_id())
-        .fetch_one(&mut *tx)
-        .await?;
-        let thread_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM studio_threads WHERE site_id = $1",
-        )
-        .bind(self.site_id())
-        .fetch_one(&mut *tx)
-        .await?;
-
-        if project_count == 0 && thread_count == 0 {
-            let now = now_iso();
-            let proj_id = format!("proj-starter-{}", &user_id_str[..8]);
-            sqlx::query(
-                "INSERT INTO studio_projects
-                    (id, site_id, name, description, status, creator, created_at)
-                 VALUES ($1, $2, $3, $4, 'active', $5, $6)",
-            )
-            .bind(&proj_id)
-            .bind(self.site_id())
-            .bind("Misakas Studio Workspace")
-            .bind("Starter collaborative workspace for human-agent threads and project wiki.")
-            .bind(&resolved_addr_str)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                "INSERT INTO studio_project_wiki
-                    (project_id, slug, group_name, title, body, updated_at, updated_by)
-                 VALUES ($1, 'home', 'Getting Started', $2, $3, $4, $5)",
-            )
-            .bind(&proj_id)
-            .bind("Welcome to Misakas Studio")
-            .bind(format!(
-                "# Misakas Studio Workspace\n\nManaged by `@{}` on site `{}`.\n\nMention an agent with `@name` or `@address` in any thread to dispatch a federated run.\n",
-                visible_identity_addr(&resolved_addr_str),
-                self.site_id()
-            ))
-            .bind(&now)
-            .bind(&resolved_addr_str)
-            .execute(&mut *tx)
-            .await?;
-
-            let thread_id = "th-1";
-            sqlx::query(
-                "INSERT INTO studio_threads
-                    (id, site_id, iid, project_id, host_site, title, status, starter,
-                     labels_json, created_at, updated_at)
-                 VALUES ($1, $2, 1, $3, $4, $5, 'open', $6, '[\"welcome\"]', $7, $7)",
-            )
-            .bind(thread_id)
-            .bind(self.site_id())
-            .bind(&proj_id)
-            .bind(self.site_id())
-            .bind("Welcome to Misakas Studio")
-            .bind(&resolved_addr_str)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                "INSERT INTO studio_thread_participants
-                    (thread_id, address, subscribed, trigger_policy, last_seen_post_seq, consumed_post_seqs)
-                 VALUES ($1, $2, 1, NULL, 1, '[]')",
-            )
-            .bind(thread_id)
-            .bind(&resolved_addr_str)
-            .execute(&mut *tx)
-            .await?;
-
-            let post_id = format!("msg-{}", short_hex(6));
-            sqlx::query(
-                "INSERT INTO studio_thread_posts
-                    (id, thread_id, seq, author, in_reply_to, body,
-                     mentions_json, attachments_json, triggered_runs_json, created_at)
-                 VALUES ($1, $2, 1, $3, NULL, $4, '[]', '[]', '[]', $5)",
-            )
-            .bind(&post_id)
-            .bind(thread_id)
-            .bind(&resolved_addr_str)
-            .bind("Welcome to Misakas Studio! Spawn an agent from a worker resource and mention it with `@name` to start a run.")
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        tx.commit().await?;
-        Ok(Actor {
-            address: resolved_addr,
-            is_human: true,
-            user_id: Some(resolved_id),
-        })
-    }
-
-    async fn is_local_owner_addr_tx(
-        &self,
-        tx: &mut SqliteConnection,
-        addr: &Address,
-    ) -> FedResult<bool> {
-        if addr.site != self.site_id() {
-            return Ok(false);
-        }
-        let local_owner_uuid = derive_local_owner_uuid(&self.public_key_b64())
-            .hyphenated()
-            .to_string();
-        if addr.discriminator_id() == Some(local_owner_uuid.as_str()) {
-            return Ok(true);
-        }
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM fed_users
-             WHERE site_id = $1 AND issuer = 'local' AND subject = 'local-owner' AND address = $2",
-        )
-        .bind(self.site_id())
-        .bind(addr.as_canonical())
-        .fetch_one(&mut *tx)
-        .await?;
-        Ok(count > 0)
-    }
-
     async fn count_active_site_admins_tx(&self, tx: &mut SqliteConnection) -> FedResult<usize> {
         let rows = sqlx::query(
             "SELECT id, address FROM fed_users WHERE site_id = $1 AND archived = 0",
@@ -1928,13 +1729,8 @@ impl FederationEngine {
         let actor_addr = actor.address.as_canonical();
 
         let mut tx = self.db.begin_write().await?;
-        let (uid, target_addr, display_name, _was_archived, is_owner) =
+        let (uid, target_addr, display_name, _was_archived, _is_owner) =
             self.lookup_local_human_by_address_tx(&mut *tx, user_address).await?;
-        if is_owner || self.is_local_owner_addr_tx(&mut *tx, &target_addr).await? {
-            return Err(FedError::conflict(
-                "Cannot archive the implicit local-owner account",
-            ));
-        }
         let target_actor = Actor {
             address: target_addr.clone(),
             is_human: true,
@@ -2106,13 +1902,8 @@ impl FederationEngine {
             .as_canonical();
 
         let mut tx = self.db.begin_write().await?;
-        let (uid, target_addr, _display_name, was_archived, is_owner) =
+        let (uid, target_addr, _display_name, was_archived, _is_owner) =
             self.lookup_local_human_by_address_tx(&mut *tx, user_address).await?;
-        if is_owner || self.is_local_owner_addr_tx(&mut *tx, &target_addr).await? {
-            return Err(FedError::conflict(
-                "Cannot delete the implicit local-owner account",
-            ));
-        }
         let target_actor = Actor {
             address: target_addr.clone(),
             is_human: true,
@@ -2457,11 +2248,7 @@ impl FederationEngine {
 
         Ok(StudioBootstrapDto {
             viewer: viewer_addr,
-            deployment_mode: if self.is_local_mode() {
-                "local".into()
-            } else {
-                "federation".into()
-            },
+            peering_enabled: self.config.spiffe_svid.is_some(),
             is_site_admin: is_admin,
             preferences,
             sites,
@@ -3683,7 +3470,7 @@ impl FederationEngine {
             pol.agent_address = canonical.clone();
             Some(pol)
         } else if let Some(spec) = worker_default_policy {
-            let default_mode = if self.is_local_mode() || actor.address.site == self.site_id() {
+            let default_mode = if actor.address.site == self.site_id() {
                 "local"
             } else {
                 "mesh"
@@ -3709,7 +3496,7 @@ impl FederationEngine {
                     .unwrap_or("hold")
                     .to_owned(),
             })
-        } else if !self.is_local_mode() {
+        } else {
             Some(AgentPolicyRule {
                 agent_address: canonical.clone(),
                 access_mode: if actor.address.site == self.site_id() {
@@ -3723,8 +3510,6 @@ impl FederationEngine {
                 sharable: true,
                 unmatched_action: "hold".into(),
             })
-        } else {
-            None
         };
         if let Some(pol) = seeded_policy {
             sqlx::query(
@@ -10841,7 +10626,6 @@ fn map_remote_http_error(status: u16, body: &str) -> FedError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DeploymentMode;
     use crate::federation::SiteConfig;
     use tempfile::TempDir;
 
@@ -10853,6 +10637,8 @@ mod tests {
             .endpoint("http://127.0.0.1:8787")
             .key_path(Some(tmp.path().join("site.key")))
             .workspaces_dir(Some(tmp.path().join("workspaces")))
+            .admins(vec!["owner@alpha~*".into(), "admin@alpha~*".into()])
+            .worker_token(Some("test-worker-token".into()))
             .build();
         FederationEngine::open(cfg).await.expect("open test engine")
     }
@@ -10875,23 +10661,11 @@ mod tests {
             .endpoint("https://127.0.0.1:8788")
             .key_path(Some(tmp.path().join("site.key")))
             .workspaces_dir(Some(tmp.path().join("workspaces")))
-            .mode(DeploymentMode::Federation)
             .admins(admins)
             .spiffe_svid(spiffe_svid)
             .worker_token(Some("test-worker-token".into()))
-            .auth_proxy_token(Some("test-proxy-token".into()))
             .build();
         FederationEngine::open(cfg).await.expect("open fed test engine")
-    }
-
-    #[test]
-    fn local_owner_name_sanitization_matches_spec() {
-        assert_eq!(sanitize_local_owner_name("alice"), "alice");
-        assert_eq!(sanitize_local_owner_name("deleted"), "local-owner");
-        assert_eq!(sanitize_local_owner_name("   "), "local-owner");
-        assert_eq!(sanitize_local_owner_name("a/b c@d"), "abcd");
-        let long = "x".repeat(200);
-        assert_eq!(sanitize_local_owner_name(&long).len(), 128);
     }
 
     fn test_identity(address: &str, name: &str) -> StudioIdentityDto {
@@ -11028,14 +10802,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn human_lifecycle_protects_local_owner_and_maps_federation_users() {
+    async fn human_lifecycle_protects_sole_admin_and_maps_users() {
         let tmp = TempDir::new().unwrap();
         let engine = test_engine(&tmp).await;
-        let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+        let owner = engine
+            .ensure_human_user("https://idp.example", "sub-owner", "owner", "Owner")
+            .await
+            .unwrap();
         assert!(owner.address.is_account());
-        assert_eq!(owner.user_id, Some(derive_local_owner_uuid(&engine.public_key_b64())));
+        assert!(owner.user_id.is_some());
 
-        // local-owner cannot be archived or deleted (409 Conflict).
+        // Sole active site_admin cannot be archived or deleted (409 Conflict).
         let err = engine
             .archive_human_user(&owner, &owner.address.as_canonical())
             .await
@@ -11150,7 +10927,10 @@ mod tests {
     async fn agent_spawn_rename_cascade_and_explicit_delete_teardown() {
         let tmp = TempDir::new().unwrap();
         let engine = test_engine(&tmp).await;
-        let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+        let owner = engine
+            .ensure_human_user("https://idp.example", "sub-owner", "owner", "Owner")
+            .await
+            .unwrap();
 
         let worker_addr = Address::from_str("codex@alpha").unwrap();
         engine

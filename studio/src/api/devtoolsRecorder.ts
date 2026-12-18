@@ -259,7 +259,7 @@ export function buildDemoCaptureFallback(thread: Thread, viewer: string): Devtoo
       sizeBytes: 4280,
       startedAtIso: iso,
       timeShort: time,
-      requestHeaders: { Accept: 'application/json', 'x-misakas-actor': viewer },
+      requestHeaders: { Accept: 'application/json' },
       responseBody: {
         mode: 'demo-fallback',
         viewer,
@@ -280,7 +280,7 @@ export function buildDemoCaptureFallback(thread: Thread, viewer: string): Devtoo
       sizeBytes: 1840,
       startedAtIso: iso,
       timeShort: time,
-      requestHeaders: { Accept: 'application/json', 'x-misakas-actor': viewer },
+      requestHeaders: { Accept: 'application/json' },
       responseBody: {
         threadId: thread.id,
         iid: thread.iid,

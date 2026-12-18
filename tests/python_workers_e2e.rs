@@ -2,7 +2,6 @@
 //! (`workers/misaka-worker-agy` and `workers/misaka-worker-codex`) against a live
 //! local `misakas` HTTP server with fake `agy` and `codex` CLI scripts in tempdirs.
 
-use misakas::config::DeploymentMode;
 use misakas::federation::studio_store::{CreateThreadReq, SpawnAgentReq, SubmitPostReq};
 use misakas::federation::types::{Address, AgentPolicyRule, CorrespondentKind};
 use misakas::federation::worker_api::TurnFramesResponse;
@@ -51,7 +50,6 @@ async fn spawn_live_server(
         .state_dir(Some(state_dir.clone()))
         .workspaces_dir(Some(state_dir.join("workspaces")))
         .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
-        .mode(DeploymentMode::Local)
         .worker_token(Some(worker_token.to_owned()))
         .build();
     let engine = FederationEngine::open(cfg).await.unwrap();
@@ -87,7 +85,10 @@ async fn e2e_python_worker_agy_against_live_server() {
     let worker_token = "py-agy-worker-secret";
     let (engine, base_url, handles) = spawn_live_server(tmp.path(), "py-agy-site", worker_token).await;
 
-    let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+    let owner = engine
+        .ensure_human_user("https://idp.example", "sub-owner", "owner", "Owner")
+        .await
+        .unwrap();
     let worker_addr = Address::new("agy", "py-agy-site").unwrap();
     engine
         .register_correspondent(
@@ -205,6 +206,10 @@ print(json.dumps({{
     let worker_state = tmp.path().join("worker-agy-state");
     let child = Command::new("python3")
         .arg(&worker_script)
+        .env_remove("MISAKAS_BWRAP_BIN")
+        .env_remove("MISAKAS_SANDBOX_MASK_PATHS")
+        .env_remove("MISAKAS_PROXY_SOCKET")
+        .env("PYTHONPATH", repo_workers_dir())
         .env("MISAKAS_SERVER_URL", &base_url)
         .env("MISAKAS_WORKER_TOKEN", worker_token)
         .env("MISAKAS_WORKER_ID", "w-agy-e2e")
@@ -316,7 +321,10 @@ async fn e2e_python_worker_codex_against_live_server() {
     let (engine, base_url, handles) =
         spawn_live_server(tmp.path(), "py-codex-site", worker_token).await;
 
-    let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+    let owner = engine
+        .ensure_human_user("https://idp.example", "sub-owner", "owner", "Owner")
+        .await
+        .unwrap();
     let worker_addr = Address::new("codex", "py-codex-site").unwrap();
     engine
         .register_correspondent(
@@ -403,6 +411,10 @@ for raw in sys.stdin:
     let worker_state = tmp.path().join("worker-codex-state");
     let child = Command::new("python3")
         .arg(&worker_script)
+        .env_remove("MISAKAS_BWRAP_BIN")
+        .env_remove("MISAKAS_SANDBOX_MASK_PATHS")
+        .env_remove("MISAKAS_PROXY_SOCKET")
+        .env("PYTHONPATH", repo_workers_dir())
         .env("MISAKAS_SERVER_URL", &base_url)
         .env("MISAKAS_WORKER_TOKEN", worker_token)
         .env("MISAKAS_WORKER_ID", "w-codex-e2e")
@@ -480,6 +492,8 @@ for raw in sys.stdin:
     let http = reqwest::Client::new();
     let th_json: Value = http
         .get(format!("{base_url}/fed/v1/threads/{}", th.id))
+        .header("x-auth-issuer", "https://idp.example")
+        .header("x-auth-subject", "sub-owner")
         .send()
         .await
         .unwrap()

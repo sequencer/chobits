@@ -41,6 +41,8 @@ import {
 function StudioShell(): JSX.Element {
   const {
     bootstrapSettled,
+    authState,
+    completeOnboarding,
     centerView,
     activeProjectId,
     activeThreadId,
@@ -243,6 +245,11 @@ function StudioShell(): JSX.Element {
     });
   };
 
+  const [onboardHandle, setOnboardHandle] = useState('');
+  const [onboardDisplay, setOnboardDisplay] = useState('');
+  const [onboardError, setOnboardError] = useState<string | null>(null);
+  const [onboardBusy, setOnboardBusy] = useState(false);
+
   const handleToggleMobileRight = () => {
     setMobileNavOpen(false);
     if (isThreadView && activeThread) {
@@ -251,6 +258,127 @@ function StudioShell(): JSX.Element {
       setMobileAuxRightOpen((open) => !open);
     }
   };
+
+  if (authState.kind === 'unmapped') {
+    return (
+      <div
+        className="gl-auth-screen"
+        data-studio-settled={bootstrapSettled ? 'true' : 'false'}
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '24px',
+          background: 'var(--bg-canvas)',
+          color: 'var(--text-primary)',
+        }}
+      >
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setOnboardError(null);
+            setOnboardBusy(true);
+            const err = await completeOnboarding(onboardHandle, onboardDisplay);
+            setOnboardBusy(false);
+            if (err) {
+              setOnboardError(err);
+            }
+          }}
+          style={{
+            width: '100%',
+            maxWidth: '400px',
+            padding: '24px',
+            borderRadius: '8px',
+            border: '1px solid var(--border-subtle)',
+            background: 'var(--bg-surface)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '12px',
+          }}
+        >
+          <h2 style={{ margin: 0, fontSize: '18px' }}>Complete Your Misakas Account</h2>
+          <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-muted)' }}>
+            Choose a local handle for this site. Your identity is verified by your site proxy
+            {authState.subject ? ` (${authState.subject})` : ''}.
+          </p>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
+            <span>Handle</span>
+            <input
+              type="text"
+              required
+              placeholder="alice"
+              value={onboardHandle}
+              onChange={(e) => setOnboardHandle(e.target.value)}
+              className="gl-input"
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
+            <span>Display Name</span>
+            <input
+              type="text"
+              placeholder="Alice"
+              value={onboardDisplay}
+              onChange={(e) => setOnboardDisplay(e.target.value)}
+              className="gl-input"
+            />
+          </label>
+          {onboardError && (
+            <div style={{ fontSize: '12px', color: 'var(--danger-fg, #e5534b)' }}>
+              {onboardError}
+            </div>
+          )}
+          <button type="submit" className="gl-btn gl-btn-primary" disabled={onboardBusy}>
+            {onboardBusy ? 'Creating account...' : 'Create account'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  if (authState.kind === 'unauthorized') {
+    return (
+      <div
+        className="gl-auth-screen"
+        data-studio-settled={bootstrapSettled ? 'true' : 'false'}
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '24px',
+          background: 'var(--bg-canvas)',
+          color: 'var(--text-primary)',
+        }}
+      >
+        <div
+          style={{
+            width: '100%',
+            maxWidth: '400px',
+            padding: '24px',
+            borderRadius: '8px',
+            border: '1px solid var(--border-subtle)',
+            background: 'var(--bg-surface)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '12px',
+          }}
+        >
+          <h2 style={{ margin: 0, fontSize: '18px' }}>Sign in required</h2>
+          <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-muted)' }}>
+            {authState.message || 'Authentication is required to access Misakas Studio.'}
+          </p>
+          <button
+            type="button"
+            className="gl-btn gl-btn-primary"
+            onClick={() => window.location.reload()}
+          >
+            Sign in / Reload
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>

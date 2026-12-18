@@ -7,14 +7,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum DeploymentMode {
-    #[default]
-    Local,
-    Federation,
-}
-
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -33,8 +25,6 @@ pub struct Settings {
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct FederationOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) auth_proxy_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) worker_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,8 +55,6 @@ pub(super) struct SiteStudioOptions {
 pub(super) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) mode: Option<DeploymentMode>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -79,8 +67,6 @@ pub(super) struct SiteOptions {
         deserialize_with = "string_list"
     )]
     pub(super) outbound_approvers: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) auth_proxy_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) allow_loopback_peers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,6 +193,8 @@ pub(super) struct SiteHttpOptions {
     pub(super) public_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) listen_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) proxy_socket: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) peer_listen_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -514,24 +502,11 @@ impl Settings {
     ) -> Result<()> {
         let env = Environment(&read);
         env.string("MISAKAS_SITE_ID", &mut self.site.id);
-        if let Some(mode_raw) = env.text("MISAKAS_SITE_MODE") {
-            let trimmed = mode_raw.trim().to_ascii_lowercase();
-            if !trimmed.is_empty() {
-                self.site.mode = Some(match trimmed.as_str() {
-                    "local" => DeploymentMode::Local,
-                    "federation" => DeploymentMode::Federation,
-                    other => anyhow::bail!(
-                        "Unsupported MISAKAS_SITE_MODE '{other}' (expected 'local' or 'federation')"
-                    ),
-                });
-            }
-        }
         env.list("MISAKAS_SITE_ADMINS", &mut self.site.admins);
         env.list(
             "MISAKAS_OUTBOUND_APPROVERS",
             &mut self.site.outbound_approvers,
         );
-        env.string("MISAKAS_AUTH_PROXY_TOKEN", &mut self.site.auth_proxy_token);
         env.flag(
             "MISAKAS_ALLOW_LOOPBACK_PEERS",
             &mut self.site.allow_loopback_peers,
@@ -587,6 +562,7 @@ impl Settings {
                 anyhow::anyhow!("MISAKAS_LISTEN_ADDR must be an IP address and port")
             })?);
         }
+        env.path("MISAKAS_PROXY_SOCKET", &mut self.site.http.proxy_socket);
         env.string(
             "MISAKAS_PEER_LISTEN_ADDR",
             &mut self.site.http.peer_listen_addr,

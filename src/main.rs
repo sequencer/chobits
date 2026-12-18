@@ -75,7 +75,7 @@ async fn main() -> Result<()> {
         }
         CliCommand::Tui(args) => {
             let server = args.server.as_deref().unwrap_or("http://127.0.0.1:8787");
-            misakas::tui::run_tui(server, args.actor.as_deref()).await?;
+            misakas::tui::run_tui(server).await?;
             return Ok(());
         }
         CliCommand::Peer(cmd) => {
@@ -97,6 +97,7 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
     let mut config = Settings::load_from_path(serve_args.config.as_deref())?;
     config.apply_cli_serve_overrides(
         serve_args.listen.as_deref(),
+        serve_args.proxy_socket.as_deref(),
         serve_args.state_dir.as_deref(),
         serve_args.site_id.as_deref(),
         serve_args.no_workers,
@@ -105,6 +106,7 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
     misakas::init_logging(config.log_filter())?;
 
     let site = config.site()?;
+    site.validate_worker_token()?;
     std::fs::create_dir_all(&site.state_dir)
         .with_context(|| format!("Creating state directory {}", site.state_dir.display()))?;
 
@@ -112,7 +114,6 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
     let local_addr = local_listener.local_addr()?;
 
     let transport = SpiffeTransport::initialize(&config).await?;
-    site.validate_spiffe_mode(&transport)?;
     if site.peer_listen_addr.is_some() && transport.svid.is_none() {
         anyhow::bail!(
             "site.http.peer_listen_addr requires an active SPIFFE X.509-SVID transport (§2.3)"
@@ -166,29 +167,37 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
         .as_deref()
         .and_then(|path| resolve_studio_dist(Some(path)))
         .or_else(|| resolve_studio_dist(Some(Path::new("studio/dist"))));
-    // §2.3 Listener Isolation: local listener NEVER exposes /fed/v1/inbox or /fed/v1/peer/*.
-    let base_routes = misakas::federation::http::local_routes(engine.clone());
-    let mut local_app = base_routes
+    // Split local authority: reverse-proxy Unix socket for human/Studio traffic,
+    // loopback TCP listener strictly for workers & per-turn agent tokens (§2.3).
+    let mut proxy_app = misakas::federation::http::proxy_routes(engine.clone())
         .merge(local_ui_support_routes(explicit_studio_dist.is_none()))
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
     if let Some((studio_dist, studio_index)) = explicit_studio_dist {
-        local_app = local_app
+        proxy_app = proxy_app
             .fallback_service(ServeDir::new(&studio_dist).fallback(ServeFile::new(studio_index)));
     }
+    let worker_agent_app = misakas::federation::http::worker_agent_routes(engine.clone())
+        .layer(DefaultBodyLimit::max(site.max_body_bytes));
+
+    #[cfg(unix)]
+    let proxy_listener = bind_proxy_unix_socket(&site.proxy_socket)?;
 
     match (peer_listener, peer_local_addr, transport.svid) {
         (Some(peer_listener), Some(peer_addr), Some(svid)) => {
             let peer_app = misakas::federation::http::peer_routes(engine)
                 .layer(DefaultBodyLimit::max(site.max_body_bytes));
             tracing::info!(
-                local_address = %local_addr,
+                worker_address = %local_addr,
+                proxy_socket = %site.proxy_socket.display(),
                 peer_address = %peer_addr,
                 spiffe_id = %svid.current_spiffe_id(),
-                "Site listening (split local HTTP + peer SPIFFE mTLS)"
+                "Site listening (proxy Unix socket + worker/agent HTTP + peer SPIFFE mTLS)"
             );
             let mut m_rx = srv_shutdown_rx.clone();
+            #[cfg(unix)]
             tokio::try_join!(
-                serve_axum_until(local_listener, local_app, srv_shutdown_rx.clone()),
+                serve_axum_unix_until(proxy_listener, proxy_app, srv_shutdown_rx.clone()),
+                serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
                 async move {
                     tokio::select! {
                         res = misakas::spiffe::serve_axum_with_spiffe_mtls(
@@ -202,15 +211,121 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
                     }
                 },
             )?;
+            #[cfg(not(unix))]
+            {
+                let _ = proxy_app;
+                tokio::try_join!(
+                    serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
+                    async move {
+                        tokio::select! {
+                            res = misakas::spiffe::serve_axum_with_spiffe_mtls(
+                                peer_listener,
+                                peer_app,
+                                svid,
+                                transport.domains,
+                                false,
+                            ) => res,
+                            _ = wait_watch(&mut m_rx) => Ok(()),
+                        }
+                    },
+                )?;
+            }
         }
         _ => {
-            tracing::info!(address = %local_addr, protocol = "http", "Site listening (local-only; peer mTLS inactive)");
-            serve_axum_until(local_listener, local_app, srv_shutdown_rx).await?;
+            tracing::info!(
+                worker_address = %local_addr,
+                proxy_socket = %site.proxy_socket.display(),
+                protocol = "http",
+                "Site listening (proxy Unix socket + worker/agent HTTP; peer mTLS inactive)"
+            );
+            #[cfg(unix)]
+            tokio::try_join!(
+                serve_axum_unix_until(proxy_listener, proxy_app, srv_shutdown_rx.clone()),
+                serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx),
+            )?;
+            #[cfg(not(unix))]
+            {
+                let _ = proxy_app;
+                serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx).await?;
+            }
         }
     }
 
+    #[cfg(unix)]
+    cleanup_proxy_unix_socket(&site.proxy_socket);
+
     supervisor.shutdown().await;
     Ok(())
+}
+
+#[cfg(unix)]
+fn bind_proxy_unix_socket(path: &Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Creating proxy socket directory {}", parent.display()))?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750))
+            .with_context(|| format!("Setting permissions on {}", parent.display()))?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_socket() {
+                std::fs::remove_file(path)
+                    .with_context(|| format!("Removing stale proxy socket {}", path.display()))?;
+            } else {
+                anyhow::bail!(
+                    "Refusing to overwrite non-socket path at proxy_socket {}",
+                    path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("Inspecting proxy_socket {}", path.display()));
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("Binding proxy Unix socket {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        .with_context(|| format!("Setting permissions on proxy socket {}", path.display()))?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+fn cleanup_proxy_unix_socket(path: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(unix)]
+async fn serve_axum_unix_until(
+    listener: tokio::net::UnixListener,
+    app: axum::Router,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let mut rx1 = shutdown_rx.clone();
+    let mut rx2 = shutdown_rx;
+    let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { wait_watch(&mut rx1).await })
+    ));
+    tokio::select! {
+        res = &mut serve => res.map_err(anyhow::Error::from),
+        _ = wait_watch(&mut rx2) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), serve).await {
+                Ok(res) => res.map_err(anyhow::Error::from),
+                Err(_) => Ok(()),
+            }
+        }
+    }
 }
 
 fn local_ui_support_routes(serve_unmounted_placeholder: bool) -> axum::Router {

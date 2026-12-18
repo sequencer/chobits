@@ -581,9 +581,6 @@ impl FederationEngine {
         if !requester_is_human {
             return Ok(false);
         }
-        if self.is_local_mode() {
-            return Ok(true);
-        }
         for admin_pat in &self.config.admins {
             if self
                 .matches_principal_entry_tx(conn, requester, admin_pat)

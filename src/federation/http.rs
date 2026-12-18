@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::str::FromStr;
 use tokio::sync::{broadcast, mpsc};
-use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 impl IntoResponse for FedError {
@@ -52,15 +52,76 @@ impl IntoResponse for FedError {
     }
 }
 
-/// Build the complete `/fed/v1/*` Axum router (used in single-listener dev & tests).
+/// Build the complete `/fed/v1/*` Axum router (used in single-listener in-process tests).
 pub fn routes(engine: FederationEngine) -> Router {
-    local_routes(engine.clone()).merge(peer_only_routes(engine))
+    let authed_test = human_routes_inner().route_layer(middleware::from_fn_with_state(
+        engine.clone(),
+        authenticate_test_local_middleware,
+    ));
+    let worker_routes = worker_routes_inner(engine.clone());
+
+    Router::new()
+        .route("/fed/v1/health", get(health_info))
+        .route("/fed/v1/site", get(site_info))
+        .route("/fed/v1/users/map", post(map_human_user))
+        .merge(authed_test)
+        .merge(worker_routes)
+        .with_state(engine.clone())
+        .merge(peer_only_routes(engine))
 }
 
-/// Local control-plane, WebUI API, and worker router (`/fed/v1/site`, `/fed/v1/worker/*`, etc.).
-/// Deliberately excludes `/fed/v1/inbox` and all `/fed/v1/peer/*` routes (§2.3).
-pub fn local_routes(engine: FederationEngine) -> Router {
-    let authed_local = Router::new()
+/// Human/Studio control-plane router exposed strictly on the reverse-proxy Unix socket.
+/// Deliberately excludes `/fed/v1/worker/*`, `/fed/v1/inbox`, and all `/fed/v1/peer/*` routes.
+pub fn proxy_routes(engine: FederationEngine) -> Router {
+    let authed_proxy = human_routes_inner().route_layer(middleware::from_fn_with_state(
+        engine.clone(),
+        authenticate_proxy_middleware,
+    ));
+
+    Router::new()
+        .route("/fed/v1/health", get(health_info))
+        .route("/fed/v1/site", get(site_info))
+        .route("/fed/v1/users/map", post(map_human_user))
+        .merge(authed_proxy)
+        .with_state(engine)
+}
+
+/// Worker & agent router exposed on the loopback TCP listener (`site.http.listen_addr`).
+/// Never accepts `x-auth-*` human proxy headers or exposes human/Studio mutation routes.
+pub fn worker_agent_routes(engine: FederationEngine) -> Router {
+    let worker_routes = worker_routes_inner(engine.clone());
+    let agent_routes = Router::new()
+        .route("/fed/v1/discover", get(discover))
+        .route("/fed/v1/threads/{thread_id}", get(get_studio_thread))
+        .route("/fed/v1/blobs/{sha256}", get(download_blob))
+        .route_layer(middleware::from_fn_with_state(
+            engine.clone(),
+            authenticate_agent_middleware,
+        ));
+
+    Router::new()
+        .route("/fed/v1/health", get(health_info))
+        .route("/fed/v1/site", get(site_info))
+        .merge(worker_routes)
+        .merge(agent_routes)
+        .with_state(engine)
+}
+
+fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
+    Router::new()
+        .route("/fed/v1/worker/claim", post(worker_claim))
+        .route(
+            "/fed/v1/worker/attempts/{attempt_id}/checkpoint",
+            post(worker_checkpoint).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            engine,
+            verify_worker_token_middleware,
+        ))
+}
+
+fn human_routes_inner() -> Router<FederationEngine> {
+    Router::new()
         // Discovery & shared directory
         .route("/fed/v1/discover", get(discover))
         .route("/fed/v1/directory/sites", get(list_directory_sites))
@@ -288,32 +349,6 @@ pub fn local_routes(engine: FederationEngine) -> Router {
             "/fed/v1/threads/{thread_id}/git/status",
             get(get_thread_git_status),
         )
-        .route_layer(middleware::from_fn_with_state(
-            engine.clone(),
-            authenticate_local_middleware,
-        ));
-
-    // Worker routes authenticate via configured worker bearer token (claim & checkpoint only; v1 /dispatch, /renew, /finish removed).
-    let worker_routes = Router::new()
-        .route("/fed/v1/worker/claim", post(worker_claim))
-        .route(
-            "/fed/v1/worker/attempts/{attempt_id}/checkpoint",
-            post(worker_checkpoint).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            engine.clone(),
-            verify_worker_token_middleware,
-        ));
-
-    Router::new()
-        // Anonymous public read routes in both local and federation modes (§2.1)
-        .route("/fed/v1/health", get(health_info))
-        .route("/fed/v1/site", get(site_info))
-        // Reverse-proxy user provisioning route (§2.1)
-        .route("/fed/v1/users/map", post(map_human_user))
-        .merge(authed_local)
-        .merge(worker_routes)
-        .with_state(engine)
 }
 
 fn peer_only_routes(engine: FederationEngine) -> Router {
@@ -396,126 +431,141 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
-fn verify_auth_proxy_token(engine: &FederationEngine, headers: &HeaderMap) -> FedResult<()> {
-    let expected = engine
-        .config
-        .auth_proxy_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            FedError::Unauthorized("Auth proxy token is not configured for federation mode".into())
-        })?;
-    let supplied = headers
-        .get("x-misakas-proxy-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if supplied != expected {
-        return Err(FedError::Unauthorized(
-            "Invalid or missing x-misakas-proxy-token header".into(),
-        ));
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= std::hint::black_box(*x ^ *y);
     }
-    Ok(())
+    diff == 0
 }
 
-async fn authenticate_local_request(
+fn parse_required_proxy_identity(headers: &HeaderMap) -> FedResult<(&str, &str)> {
+    if headers.contains_key("x-misakas-actor") {
+        return Err(FedError::BadRequest(
+            "x-misakas-actor header is forbidden alongside reverse-proxy authentication".into(),
+        ));
+    }
+    let has_issuer = headers.contains_key("x-auth-issuer");
+    let has_subject = headers.contains_key("x-auth-subject");
+    if !has_issuer && !has_subject {
+        return Err(FedError::Unauthorized(
+            "Missing valid authentication credentials".into(),
+        ));
+    }
+    let issuer = headers
+        .get("x-auth-issuer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FedError::BadRequest("Missing or empty x-auth-issuer header".into()))?;
+    let subject = headers
+        .get("x-auth-subject")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FedError::BadRequest("Missing or empty x-auth-subject header".into()))?;
+    Ok((issuer, subject))
+}
+
+async fn authenticate_proxy_headers(
+    engine: &FederationEngine,
+    headers: &HeaderMap,
+) -> FedResult<Actor> {
+    let (issuer, subject) = parse_required_proxy_identity(headers)?;
+    let actor = engine
+        .resolve_human_identity(issuer, subject)
+        .await?
+        .ok_or_else(|| {
+            FedError::unauthorized_with_details(
+                format!("External identity ({issuer}, {subject}) is not mapped to a local user"),
+                json!({
+                    "code": "unmapped_user",
+                    "issuer": issuer,
+                    "subject": subject,
+                }),
+            )
+        })?;
+    engine.ensure_account_active(&actor).await?;
+    Ok(actor)
+}
+
+async fn authenticate_agent_headers(
     engine: &FederationEngine,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
 ) -> FedResult<Actor> {
-    if engine.is_local_mode() {
-        let owner = engine.resolve_or_seed_local_owner().await?;
-        if let Some(actor_str) = headers
-            .get("x-misakas-actor")
-            .and_then(|v| v.to_str().ok())
-        {
-            let addr = Address::from_str(actor_str.trim())
-                .map_err(|_| FedError::Unauthorized(format!("Invalid x-misakas-actor: {actor_str}")))?;
-            if addr.site != engine.site_id() {
-                return Err(FedError::Unauthorized(format!(
-                    "Unknown non-local actor '{}'",
-                    addr
-                )));
-            }
-            if owner.address == addr
-                || (addr.discriminator_id().is_none()
-                    && addr.short_name() == owner.address.short_name())
-            {
-                return Ok(owner);
-            }
-            let actor = match engine.resolve_local_actor(&addr).await {
-                Ok(a) => a,
-                Err(FedError::NotFound(m)) | Err(FedError::Unauthorized(m)) => {
-                    return Err(FedError::Unauthorized(m));
-                }
-                Err(other) => return Err(other),
-            };
-            engine.ensure_account_active(&actor).await?;
-            return Ok(actor);
-        }
-        return Ok(owner);
+    if headers.contains_key("x-auth-issuer") || headers.contains_key("x-auth-subject") {
+        return Err(FedError::Unauthorized(
+            "x-auth-* headers are only accepted on the reverse-proxy Unix socket".into(),
+        ));
     }
-
-    // deployment_mode == "federation"
-    let has_issuer = headers.contains_key("x-auth-issuer");
-    let has_subject = headers.contains_key("x-auth-subject");
-    if has_issuer || has_subject {
-        verify_auth_proxy_token(engine, headers)?;
-        if headers.contains_key("x-misakas-actor") {
-            return Err(FedError::BadRequest(
-                "x-misakas-actor header is forbidden alongside x-auth-* proxy headers".into(),
-            ));
-        }
-        let issuer = headers
-            .get("x-auth-issuer")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| FedError::BadRequest("Missing or empty x-auth-issuer header".into()))?;
-        let subject = headers
-            .get("x-auth-subject")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                FedError::BadRequest("Missing or empty x-auth-subject header".into())
-            })?;
-        let actor = engine
-            .resolve_human_identity(issuer, subject)
-            .await?
-            .ok_or_else(|| {
-                FedError::Unauthorized(format!(
-                    "External identity ({issuer}, {subject}) is not mapped to a local user"
-                ))
-            })?;
-        engine.ensure_account_active(&actor).await?;
-        return Ok(actor);
+    let Some(token) = extract_bearer_token(headers) else {
+        return Err(FedError::Unauthorized(
+            "Missing valid agent bearer token".into(),
+        ));
+    };
+    let actor = engine.authenticate_agent_token(token).await?;
+    if !route_allowed_for_agent(method, path) {
+        return Err(FedError::Forbidden(format!(
+            "Agent token is not permitted to access {method} {path}"
+        )));
     }
-
-    if let Some(token) = extract_bearer_token(headers) {
-        let actor = engine.authenticate_agent_token(token).await?;
-        if !route_allowed_for_agent(method, path) {
-            return Err(FedError::Forbidden(format!(
-                "Agent token is not permitted to access {method} {path}"
-            )));
-        }
-        return Ok(actor);
-    }
-
-    Err(FedError::Unauthorized(
-        "Missing valid authentication credentials".into(),
-    ))
+    Ok(actor)
 }
 
-async fn authenticate_local_middleware(
+async fn authenticate_proxy_middleware(
+    State(engine): State<FederationEngine>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let actor = match authenticate_proxy_headers(&engine, req.headers()).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    req.extensions_mut().insert(actor);
+    next.run(req).await
+}
+
+async fn authenticate_agent_middleware(
     State(engine): State<FederationEngine>,
     mut req: Request,
     next: Next,
 ) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
-    let actor = match authenticate_local_request(&engine, &method, &path, req.headers()).await {
+    let actor = match authenticate_agent_headers(&engine, &method, &path, req.headers()).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    req.extensions_mut().insert(actor);
+    next.run(req).await
+}
+
+async fn authenticate_test_local_middleware(
+    State(engine): State<FederationEngine>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let headers = req.headers();
+    let actor = if headers.contains_key("x-misakas-actor")
+        || headers.contains_key("x-auth-issuer")
+        || headers.contains_key("x-auth-subject")
+    {
+        authenticate_proxy_headers(&engine, headers).await
+    } else if extract_bearer_token(headers).is_some() {
+        authenticate_agent_headers(&engine, &method, &path, headers).await
+    } else {
+        Err(FedError::Unauthorized(
+            "Missing valid authentication credentials".into(),
+        ))
+    };
+    let actor = match actor {
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };
@@ -535,19 +585,18 @@ async fn verify_worker_token_middleware(
 }
 
 fn check_worker_auth(engine: &FederationEngine, headers: &HeaderMap) -> FedResult<()> {
-    if let Some(expected) = &engine.config.worker_token {
-        let token = extract_bearer_token(headers).unwrap_or("");
-        if token.is_empty() || token != expected {
-            return Err(FedError::Unauthorized("Invalid worker bearer token".into()));
-        }
-        Ok(())
-    } else if engine.is_local_mode() {
-        Ok(())
-    } else {
-        Err(FedError::Unauthorized(
-            "Worker token is not configured for federation mode".into(),
-        ))
+    let expected = engine
+        .config
+        .worker_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| FedError::Unauthorized("Worker token is not configured".into()))?;
+    let token = extract_bearer_token(headers).unwrap_or("");
+    if token.is_empty() || !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+        return Err(FedError::Unauthorized("Invalid worker bearer token".into()));
     }
+    Ok(())
 }
 
 /// Authenticate peer mTLS X.509-SVID BEFORE body extraction so unauthenticated callers cannot
@@ -700,7 +749,7 @@ async fn site_info(State(engine): State<FederationEngine>) -> Json<Value> {
     Json(json!({
         "site_id": engine.site_id(),
         "site_uuid": engine.identity.site_uuid(),
-        "mode": engine.config.mode,
+        "peering_enabled": engine.config.spiffe_svid.is_some(),
         "spiffe_id": spiffe_id,
         "trust_domain": trust_domain,
         "endpoint": engine.config.endpoint,
@@ -727,71 +776,18 @@ async fn map_human_user(
     headers: HeaderMap,
     Json(body): Json<MapUserBody>,
 ) -> FedResult<Json<Value>> {
-    if headers.contains_key("x-misakas-actor")
-        && (headers.contains_key("x-auth-issuer") || headers.contains_key("x-auth-subject"))
+    let (hdr_issuer, hdr_subject) = parse_required_proxy_identity(&headers)?;
+    let body_issuer = body.issuer.trim();
+    let body_subject = body.subject.trim();
+    if (!body_issuer.is_empty() && body_issuer != hdr_issuer)
+        || (!body_subject.is_empty() && body_subject != hdr_subject)
     {
         return Err(FedError::BadRequest(
-            "x-misakas-actor header is forbidden alongside x-auth-* proxy headers".into(),
+            "Request body issuer/subject conflicts with verified x-auth-* headers".into(),
         ));
     }
-
-    let (issuer, subject) = if !engine.is_local_mode() {
-        verify_auth_proxy_token(&engine, &headers)?;
-        if headers.contains_key("x-misakas-actor") {
-            return Err(FedError::BadRequest(
-                "x-misakas-actor header is forbidden on /fed/v1/users/map in federation mode"
-                    .into(),
-            ));
-        }
-        let hdr_issuer = headers
-            .get("x-auth-issuer")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| FedError::BadRequest("Missing or empty x-auth-issuer header".into()))?;
-        let hdr_subject = headers
-            .get("x-auth-subject")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                FedError::BadRequest("Missing or empty x-auth-subject header".into())
-            })?;
-        let body_issuer = body.issuer.trim();
-        let body_subject = body.subject.trim();
-        if (!body_issuer.is_empty() && body_issuer != hdr_issuer)
-            || (!body_subject.is_empty() && body_subject != hdr_subject)
-        {
-            return Err(FedError::BadRequest(
-                "Request body issuer/subject conflicts with verified x-auth-* headers".into(),
-            ));
-        }
-        (hdr_issuer.to_owned(), hdr_subject.to_owned())
-    } else {
-        let hdr_issuer = headers
-            .get("x-auth-issuer")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let hdr_subject = headers
-            .get("x-auth-subject")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match (hdr_issuer, hdr_subject) {
-            (Some(i), Some(s)) => (i.to_owned(), s.to_owned()),
-            _ => {
-                let i = body.issuer.trim();
-                let s = body.subject.trim();
-                if i.is_empty() || s.is_empty() {
-                    return Err(FedError::BadRequest(
-                        "Missing issuer or subject for user mapping".into(),
-                    ));
-                }
-                (i.to_owned(), s.to_owned())
-            }
-        }
-    };
+    let issuer = hdr_issuer.to_owned();
+    let subject = hdr_subject.to_owned();
 
     let actor = engine
         .ensure_human_user(&issuer, &subject, &body.local_name, &body.display_name)
@@ -1601,7 +1597,7 @@ async fn studio_bootstrap(
 async fn studio_events_sse(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
-) -> FedResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+) -> FedResult<impl IntoResponse> {
     require_human(&actor)?;
     // Subscribe BEFORE snapshotting current_seq so no live event is missed around hello.
     let mut rx = engine.subscribe_studio_events();
@@ -1659,7 +1655,17 @@ async fn studio_events_sse(
         }
     });
 
-    Ok(Sse::new(ReceiverStream::new(stream_rx)).keep_alive(KeepAlive::default()))
+    let sse = Sse::new(ReceiverStream::new(stream_rx)).keep_alive(KeepAlive::default());
+    let mut resp = sse.into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    Ok(resp)
 }
 
 async fn update_my_preferences(
@@ -2682,6 +2688,7 @@ mod tests {
                 .endpoint("http://127.0.0.1:0")
                 .database_url(":memory:")
                 .state_dir(tmp.path().join("state"))
+                .worker_token(Some("test-worker-token".into()))
                 .build(),
         )
         .await

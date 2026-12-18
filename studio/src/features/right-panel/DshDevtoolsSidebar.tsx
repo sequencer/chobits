@@ -188,7 +188,7 @@ export function DshDevtoolsSidebar({
   const t = useSliceT(PANEL_MESSAGES);
   const {
     viewer,
-    deploymentMode,
+    peeringEnabled,
     backendConnected,
     identities,
     mailHolds,
@@ -556,7 +556,7 @@ export function DshDevtoolsSidebar({
 
   const hostStatePayload = useMemo(
     () => ({
-      deploymentMode,
+      peeringEnabled,
       backendConnected,
       viewer,
       activeThread: {
@@ -603,7 +603,7 @@ export function DshDevtoolsSidebar({
       },
     }),
     [
-      deploymentMode,
+      peeringEnabled,
       backendConnected,
       viewer,
       thread,

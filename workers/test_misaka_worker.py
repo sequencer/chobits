@@ -478,6 +478,26 @@ class TestSandboxAndProcessSpawner(unittest.TestCase):
                 ["codex"],
             )
 
+            # 5. MISAKAS_PROXY_SOCKET parent directory is masked via --tmpfs
+            proxy_dir = root / "proxy-sock-dir"
+            proxy_dir.mkdir()
+            proxy_sock = proxy_dir / "http.sock"
+            with unittest.mock.patch.dict(os.environ, {"MISAKAS_PROXY_SOCKET": str(proxy_sock)}):
+                cmd_proxy = mw.build_sandboxed_command(
+                    ["codex"],
+                    "workspace-write",
+                    turn_dir,
+                    ws_root,
+                    state_dir,
+                    "/usr/bin/bwrap",
+                    [],
+                    [],
+                    process_cwd=cwd_dir,
+                )
+            canon_proxy = os.path.realpath(str(proxy_dir))
+            idx_proxy = cmd_proxy.index(canon_proxy)
+            self.assertEqual(cmd_proxy[idx_proxy - 1], "--tmpfs")
+
     def test_dedicated_spawner_thread_pgid_and_stream_readers(self) -> None:
         spawner = mw.ProcessSpawner()
         procs: list[subprocess.Popen[bytes]] = []

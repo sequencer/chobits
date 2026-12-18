@@ -492,7 +492,28 @@ in
     port = lib.mkOption {
       type = lib.types.port;
       default = 8787;
-      description = "TCP port for the Misakas local HTTP server.";
+      description = "TCP port for the Misakas worker/agent HTTP listener.";
+    };
+
+    proxySocket = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/misakas/proxy/http.sock";
+      description = ''
+        Unix domain socket path (`MISAKAS_PROXY_SOCKET`) exposed exclusively to the
+        reverse auth proxy (for example Caddy) for human/Studio HTTP requests.
+      '';
+    };
+
+    proxyGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "misakas-proxy";
+      description = "Unix group granted read/write access to `services.misakas.proxySocket`.";
+    };
+
+    createProxyGroup = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Whether to create `services.misakas.proxyGroup` automatically.";
     };
 
     peerListenAddress = lib.mkOption {
@@ -862,9 +883,15 @@ in
 
     users.groups.misakas = lib.mkIf usesDefaultMisakasGroup { };
 
+    users.groups.${cfg.proxyGroup} = lib.mkIf (cfg.enable && cfg.createProxyGroup) { };
+
     systemd.tmpfiles.rules =
       lib.optional (cfg.enable && cfg.stateDir != "/var/lib/misakas")
         "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
+      ++ lib.optionals (cfg.enable && lib.hasPrefix "/run/misakas/proxy/" cfg.proxySocket) [
+        "d '/run/misakas' 0751 ${cfg.user} ${cfg.group} -"
+        "d '/run/misakas/proxy' 2750 ${cfg.user} ${cfg.proxyGroup} -"
+      ]
       ++ lib.optional anyUsesDefaultCodexDir
         "d '${cfg.stateDir}/codex' 0755 ${cfg.user} ${cfg.group} -"
       ++ lib.mapAttrsToList (
@@ -892,6 +919,7 @@ in
           environment =
             {
               MISAKAS_LISTEN_ADDR = "${formatHost cfg.listenAddress}:${toString cfg.port}";
+              MISAKAS_PROXY_SOCKET = cfg.proxySocket;
               MISAKAS_SITE_ID = cfg.siteId;
               MISAKAS_STATE_DIR = cfg.stateDir;
             }

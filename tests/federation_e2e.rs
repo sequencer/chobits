@@ -19,7 +19,6 @@ use axum::Router;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{Duration as ChronoDuration, Utc};
 use ed25519_dalek::{Signer, SigningKey};
-use misakas::config::DeploymentMode;
 use misakas::federation::crypto::{SiteIdentity, sha256_hex};
 use misakas::federation::db::open_sqlite_pool;
 use misakas::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
@@ -29,7 +28,7 @@ use misakas::federation::types::{
     Address, AgentAccessDecision, AgentPolicyRule, AttachmentUpload, CheckpointRequest,
     ClaimTurnRequest, ClaimedTurn, CorrespondentKind, FedError, HarnessBinding, HoldHashBinding,
     MessageKind, Payload, PeerControlActionKind, SenderState, TurnOutcome, derive_deleted_uuid,
-    derive_local_owner_uuid, derive_site_uuid,
+    derive_site_uuid,
 };
 use misakas::federation::worker_api::{
     CancelTurnRequest, ExpiryScope, MAX_UNSTARTED_REQUEUES, ReconcileTurnRequest, SteerTurnRequest,
@@ -99,6 +98,7 @@ async fn spawn_local_site(
         .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
         .outbox_poll_interval(Duration::from_millis(60))
         .allow_loopback_peers(true)
+        .worker_token(Some("worker-secret-token".into()))
         .build();
     mutate(&mut cfg);
     let engine = FederationEngine::open(cfg).await.unwrap();
@@ -280,11 +280,9 @@ async fn spawn_federation_site_split(
         .workspaces_dir(Some(state_dir.join("workspaces")))
         .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
         .shared_directory_url(shared_dir_url)
-        .mode(DeploymentMode::Federation)
         .spiffe_svid(Some(svid.clone()))
         .spiffe_trust_domains(vec!["misakas.test".into()])
         .require_spiffe_peers(true)
-        .auth_proxy_token(Some("proxy-secret-token".into()))
         .worker_token(Some("worker-secret-token".into()))
         .allow_loopback_peers(true)
         .outbox_poll_interval(Duration::from_millis(60))
@@ -293,7 +291,7 @@ async fn spawn_federation_site_split(
 
     let engine = FederationEngine::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let local_app = misakas::federation::http::local_routes(engine.clone());
+    let local_app = misakas::federation::http::routes(engine.clone());
     let peer_app = misakas::federation::http::peer_routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(local_listener, local_app).await;
@@ -382,111 +380,154 @@ where
     }
 }
 
+async fn unix_http_request(
+    sock_path: &Path,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(sock_path).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    if let Some(b) = body {
+        req.push_str(b);
+    }
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let raw = String::from_utf8_lossy(&buf).into_owned();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status_line = head.lines().next().unwrap_or("");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    (code, resp_body.to_owned())
+}
+
 // ============================================================================
-// Test 1: Auth, Deployment Modes, Identity Derivation, Listener Isolation & Delete
+// Test 1: Unified Auth, Unix Proxy Socket, TCP Isolation, Identity & Delete
 // ============================================================================
 
 #[tokio::test]
 async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
     let dir = EphemeralDir::start();
 
-    // 1. Federation startup MUST fail without MISAKAS_AUTH_PROXY_TOKEN or worker_token.
-    let svid_err = write_test_spiffe_pem(dir.path(), "bad-fed", 90);
-    let err_no_tokens = FederationEngine::open(
+    // 1. Startup MUST fail without worker_token, and succeeds WITHOUT SPIFFE when worker_token is set.
+    let err_no_worker = FederationEngine::open(
         SiteConfig::builder()
-            .site_id("bad-fed")
-            .endpoint("https://127.0.0.1:8788")
+            .site_id("bad-tok")
+            .endpoint("http://127.0.0.1:8787")
             .database_url(":memory:")
-            .mode(DeploymentMode::Federation)
-            .spiffe_svid(Some(svid_err))
             .build(),
     )
     .await
     .err()
     .unwrap();
-    assert!(err_no_tokens.to_string().contains("auth_proxy_token"));
+    assert!(err_no_worker.to_string().contains("worker_token"));
 
-    // 2. Local mode: headerless resolves to local-owner UUIDv8; local-owner protected from archive/DELETE (409).
-    let (local_eng, local_url, local_handles) = spawn_local_site("laptop", &dir, |_| {}).await;
-    let local_app_only = misakas::federation::http::local_routes(local_eng.clone());
-    let (iso_addr, iso_handle) = spawn_router(local_app_only).await;
+    let (solo_eng, solo_url, solo_handles) = spawn_local_site("solo", &dir, |cfg| {
+        cfg.admins = vec!["ops@solo~*".into()];
+    })
+    .await;
+    assert!(solo_eng.config.spiffe_svid.is_none());
+    assert_eq!(solo_eng.identity.site_uuid(), derive_site_uuid(&solo_eng.public_key_b64()));
+    assert_eq!(solo_eng.identity.site_uuid().get_version_num(), 8);
+    assert_eq!(derive_deleted_uuid(&solo_eng.public_key_b64()).get_version_num(), 8);
+
+    // 2. Listener isolation (§2.3): proxy_routes on a real Unix socket vs worker_agent_routes on TCP.
+    let sock_path = dir.path().join("proxy.sock");
+    let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let proxy_app = misakas::federation::http::proxy_routes(solo_eng.clone());
+    let proxy_handle = tokio::spawn(async move {
+        let _ = axum::serve(unix_listener, proxy_app).await;
+    });
+    let worker_agent_app = misakas::federation::http::worker_agent_routes(solo_eng.clone());
+    let (wa_addr, wa_handle) = spawn_router(worker_agent_app).await;
     let http = reqwest::Client::new();
 
-    // Listener isolation (§2.3): local_routes MUST NOT expose /fed/v1/inbox or /fed/v1/peer/*.
-    assert_eq!(
-        http.post(format!("http://{iso_addr}/fed/v1/inbox"))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        404
-    );
-    assert_eq!(
-        http.post(format!("http://{iso_addr}/fed/v1/peer/pair"))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        404
-    );
+    // proxy_routes MUST NOT expose /fed/v1/worker/*, /fed/v1/inbox, or /fed/v1/peer/*.
+    assert_eq!(unix_http_request(&sock_path, "POST", "/fed/v1/worker/claim", &[], Some("{}")).await.0, 404);
+    assert_eq!(unix_http_request(&sock_path, "POST", "/fed/v1/inbox", &[], Some("{}")).await.0, 404);
+    assert_eq!(unix_http_request(&sock_path, "POST", "/fed/v1/peer/pair", &[], Some("{}")).await.0, 404);
 
-    let boot: Value = http
-        .get(format!("{local_url}/fed/v1/studio/bootstrap"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let owner_addr: Address = boot["viewer"].as_str().unwrap().parse().unwrap();
-    let expected_owner_uuid = derive_local_owner_uuid(&local_eng.public_key_b64());
-    assert_eq!(owner_addr.id_uuid(), Some(expected_owner_uuid));
-    assert_eq!(expected_owner_uuid.get_version_num(), 8);
-    assert_eq!(
-        local_eng.identity.site_uuid(),
-        derive_site_uuid(&local_eng.public_key_b64())
-    );
-    assert_eq!(local_eng.identity.site_uuid().get_version_num(), 8);
-    let del_sentinel_uuid = derive_deleted_uuid(&local_eng.public_key_b64());
-    assert_eq!(del_sentinel_uuid.get_version_num(), 8);
+    // proxy_routes rejects x-misakas-actor (400) and returns 401 unmapped_user before /users/map.
+    let (smug_code, _) = unix_http_request(
+        &sock_path,
+        "GET",
+        "/fed/v1/studio/bootstrap",
+        &[
+            ("x-auth-issuer", "https://id.team"),
+            ("x-auth-subject", "sub-ops"),
+            ("x-misakas-actor", "ops@solo"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(smug_code, 400);
 
-    // Archive/DELETE on local-owner returns 409.
-    assert_eq!(
-        http.post(format!(
-            "{local_url}/fed/v1/users/{}/archive",
-            owner_addr.as_canonical()
-        ))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16(),
-        409
-    );
-    assert_eq!(
-        http.delete(format!(
-            "{local_url}/fed/v1/users/{}",
-            owner_addr.as_canonical()
-        ))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16(),
-        409
-    );
+    let (unmapped_code, unmapped_body) = unix_http_request(
+        &sock_path,
+        "GET",
+        "/fed/v1/studio/bootstrap",
+        &[
+            ("x-auth-issuer", "https://id.team"),
+            ("x-auth-subject", "sub-ops"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(unmapped_code, 401);
+    let unmapped_json: Value = serde_json::from_str(&unmapped_body).unwrap();
+    assert_eq!(unmapped_json["details"]["code"], "unmapped_user");
 
-    // Local mode validates x-misakas-actor (401 unknown/non-local).
+    // Map via Unix socket (no x-misakas-proxy-token!), then bootstrap returns 200 with peeringEnabled=false.
+    let (map_code, map_body) = unix_http_request(
+        &sock_path,
+        "POST",
+        "/fed/v1/users/map",
+        &[
+            ("x-auth-issuer", "https://id.team"),
+            ("x-auth-subject", "sub-ops"),
+        ],
+        Some(r#"{"local_name":"ops","display_name":"Ops"}"#),
+    )
+    .await;
+    assert_eq!(map_code, 200);
+    let mapped_solo: Value = serde_json::from_str(&map_body).unwrap();
+    assert!(mapped_solo["address"].as_str().unwrap().starts_with("ops@solo~"));
+
+    let (boot_code, boot_body) = unix_http_request(
+        &sock_path,
+        "GET",
+        "/fed/v1/studio/bootstrap",
+        &[
+            ("x-auth-issuer", "https://id.team"),
+            ("x-auth-subject", "sub-ops"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(boot_code, 200);
+    let boot_json: Value = serde_json::from_str(&boot_body).unwrap();
+    assert_eq!(boot_json["peeringEnabled"], false);
+
+    // worker_agent_routes MUST reject x-auth-* (401 on /discover) and exclude human routes (404).
     assert_eq!(
-        http.get(format!("{local_url}/fed/v1/studio/bootstrap"))
-            .header(
-                "x-misakas-actor",
-                "nobody@laptop~11111111-1111-4111-8111-111111111111"
-            )
+        http.get(format!("http://{wa_addr}/fed/v1/discover"))
+            .header("x-auth-issuer", "https://id.team")
+            .header("x-auth-subject", "sub-ops")
             .send()
             .await
             .unwrap()
@@ -494,8 +535,32 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
             .as_u16(),
         401
     );
+    assert_eq!(
+        http.post(format!("http://{wa_addr}/fed/v1/users/map"))
+            .header("x-auth-issuer", "https://id.team")
+            .header("x-auth-subject", "sub-ops")
+            .json(&json!({ "local_name": "ops", "display_name": "Ops" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("http://{wa_addr}/fed/v1/studio/bootstrap"))
+            .header("x-auth-issuer", "https://id.team")
+            .header("x-auth-subject", "sub-ops")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    let _ = solo_url;
 
-    // 3. Federation mode: strict HTTP auth boundary, proxy token, smuggling guard, agent_token scoping.
+    // 3. Full peered site: HTTP auth boundary, smuggling guard, agent_token scoping & DELETE teardown.
     let (fed_eng, fed_local_url, _fed_peer_url, fed_handles) =
         spawn_federation_site_split("fed-a", &dir, 1, None, |cfg| {
             cfg.admins = vec!["ops@fed-a~*".into()];
@@ -534,7 +599,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
     // Header smuggling: x-misakas-actor + x-auth-* -> 400 Bad Request.
     assert_eq!(
         http.post(format!("{fed_local_url}/fed/v1/users/map"))
-            .header("x-misakas-proxy-token", "proxy-secret-token")
             .header("x-auth-issuer", "https://idp.example")
             .header("x-auth-subject", "sub-ops")
             .header("x-misakas-actor", "ops@fed-a~11111111-1111-4111-8111-111111111111")
@@ -550,7 +614,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
     // Map human user -> random UUIDv4; verify subsequent proxy requests work and smuggling fails 400.
     let ops_mapped: Value = http
         .post(format!("{fed_local_url}/fed/v1/users/map"))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-ops")
         .json(&json!({ "local_name": "ops", "display_name": "Ops Admin" }))
@@ -567,7 +630,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
 
     assert_eq!(
         http.get(format!("{fed_local_url}/fed/v1/studio/bootstrap"))
-            .header("x-misakas-proxy-token", "proxy-secret-token")
             .header("x-auth-issuer", "https://idp.example")
             .header("x-auth-subject", "sub-ops")
             .header("x-misakas-actor", ops_addr.as_canonical())
@@ -583,7 +645,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
     let worker_addr = register_worker_service(&fed_eng, "codex", "codex").await;
     let agent_res: Value = http
         .post(format!("{fed_local_url}/fed/v1/studio/agents"))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-ops")
         .json(&json!({
@@ -614,7 +675,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
     // Upload a blob so we can verify agent_token GET /fed/v1/blobs/{sha256}.
     let blob_resp: Value = http
         .post(format!("{fed_local_url}/fed/v1/blobs?name=note.txt"))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-ops")
         .body("hello blob")
@@ -630,7 +690,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
 
     let th_res: Value = http
         .post(format!("{fed_local_url}/fed/v1/threads"))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-ops")
         .json(&json!({
@@ -761,7 +820,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
             "{fed_local_url}/fed/v1/studio/agents/{}",
             scout_addr.as_canonical()
         ))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-ops")
         .json(&json!({ "name": "scout-renamed" }))
@@ -776,7 +834,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
         "{fed_local_url}/fed/v1/turns/{}/cancel",
         claimed.turn_id
     ))
-    .header("x-misakas-proxy-token", "proxy-secret-token")
     .header("x-auth-issuer", "https://idp.example")
     .header("x-auth-subject", "sub-ops")
     .json(&CancelTurnRequest {
@@ -794,7 +851,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
             "{fed_local_url}/fed/v1/studio/agents/{}",
             scout_addr.as_canonical()
         ))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-ops")
         .json(&json!({ "harness": "agy" }))
@@ -811,7 +867,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
             "{fed_local_url}/fed/v1/studio/agents/{}",
             scout_addr.as_canonical()
         ))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-ops")
         .json(&json!({ "name": "scout-v2" }))
@@ -833,7 +888,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
         "{fed_local_url}/fed/v1/studio/agents/{}",
         renamed_addr.as_canonical()
     ))
-    .header("x-misakas-proxy-token", "proxy-secret-token")
     .header("x-auth-issuer", "https://idp.example")
     .header("x-auth-subject", "sub-ops")
     .send()
@@ -848,7 +902,6 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
 
     let th_after_del: Value = http
         .get(format!("{fed_local_url}/fed/v1/threads/{thread_id}"))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-ops")
         .send()
@@ -861,8 +914,9 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
         .unwrap();
     assert!(th_after_del["summaryAgent"].is_null());
 
-    iso_handle.abort();
-    for h in local_handles.into_iter().chain(fed_handles) {
+    proxy_handle.abort();
+    wa_handle.abort();
+    for h in solo_handles.into_iter().chain(fed_handles) {
         h.abort();
     }
 }
@@ -918,19 +972,19 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
     assert_eq!(req_count, 0);
     assert_eq!(turn_count, 0);
 
-    let owner = engine.resolve_or_seed_local_owner().await.unwrap();
     let alice = engine
         .ensure_human_user("https://idp.example", "sub-alice-1", "alice", "Alice")
         .await
         .unwrap();
     let worker_addr = register_worker_service(&engine, "codex-pool", "codex").await;
-    let conv = spawn_agent_via_engine(&engine, &owner, "studio", &worker_addr, None).await;
+    let conv = spawn_agent_via_engine(&engine, &alice, "studio", &worker_addr, None).await;
 
     // `misaka-file://` is FORBIDDEN on human `POST /fed/v1/messages` (§6).
     let http = reqwest::Client::new();
     assert_eq!(
         http.post(format!("{base_url}/fed/v1/messages"))
-            .header("x-misakas-actor", alice.address.as_canonical())
+            .header("x-auth-issuer", "https://idp.example")
+            .header("x-auth-subject", "sub-alice-1")
             .json(&SubmitMessageRequest {
                 idempotency_key: None,
                 to: vec![conv.clone()],
@@ -976,7 +1030,8 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
     };
     let sub1: Value = http
         .post(format!("{base_url}/fed/v1/messages"))
-        .header("x-misakas-actor", alice.address.as_canonical())
+        .header("x-auth-issuer", "https://idp.example")
+        .header("x-auth-subject", "sub-alice-1")
         .header("Idempotency-Key", "idem-1")
         .json(&req1)
         .send()
@@ -1001,7 +1056,8 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
 
     let sub1_replay: Value = http
         .post(format!("{base_url}/fed/v1/messages"))
-        .header("x-misakas-actor", alice.address.as_canonical())
+        .header("x-auth-issuer", "https://idp.example")
+        .header("x-auth-subject", "sub-alice-1")
         .header("Idempotency-Key", "idem-1")
         .json(&req1)
         .send()
@@ -1018,7 +1074,8 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
     conflict_req.payload.text = "Changed text under same key".into();
     assert_eq!(
         http.post(format!("{base_url}/fed/v1/messages"))
-            .header("x-misakas-actor", alice.address.as_canonical())
+            .header("x-auth-issuer", "https://idp.example")
+            .header("x-auth-subject", "sub-alice-1")
             .header("Idempotency-Key", "idem-1")
             .json(&conflict_req)
             .send()
@@ -1149,7 +1206,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
     assert_eq!(st3.deliveries[0].state, SenderState::Withdrawn);
 
     // HarnessWorkerLease fencing: Worker A claims Turn 1 with 1s lease; rival Worker B gets 409!
-    let worker_client = WorkerClient::new(&base_url, None).unwrap();
+    let worker_client = WorkerClient::new(&base_url, Some("worker-secret-token".into())).unwrap();
     let inst_a = Uuid::new_v4();
     let inst_b = Uuid::new_v4();
     let claimed_pre = worker_client
@@ -1229,7 +1286,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
         cfg.signing_seed_b64 = Some(saved_seed);
     })
     .await;
-    let worker_client2 = WorkerClient::new(&base_url2, None).unwrap();
+    let worker_client2 = WorkerClient::new(&base_url2, Some("worker-secret-token".into())).unwrap();
     let inst_c = Uuid::new_v4();
     // Wait until HarnessWorkerLease's CLAIM_HOLD_MARGIN or replace expired lease cleanly:
     // Clear expired lease timestamp for fast test determinism (simulating >15s restart gap).
@@ -1367,7 +1424,8 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
     // Verify opaque non-JSON TurnFrame stored verbatim via GET /turns/{id}/frames!
     let frames_resp: TurnFramesResponse = http
         .get(format!("{base_url2}/fed/v1/turns/{}/frames", claimed2.turn_id))
-        .header("x-misakas-actor", alice.address.as_canonical())
+        .header("x-auth-issuer", "https://idp.example")
+        .header("x-auth-subject", "sub-alice-1")
         .send()
         .await
         .unwrap()
@@ -1535,13 +1593,12 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
 async fn e2e_session_lost_recovery_only_inherit_and_alias_routing() {
     let dir = EphemeralDir::start();
     let (engine, base_url, handles) = spawn_local_site("site-sl", &dir, |_| {}).await;
-    let owner = engine.resolve_or_seed_local_owner().await.unwrap();
     let alice = engine
         .ensure_human_user("https://idp.example", "sub-alice", "alice", "Alice")
         .await
         .unwrap();
     let worker_addr = register_worker_service(&engine, "codex", "codex").await;
-    let old_agent = spawn_agent_via_engine(&engine, &owner, "coder", &worker_addr, None).await;
+    let old_agent = spawn_agent_via_engine(&engine, &alice, "coder", &worker_addr, None).await;
     let old_id = old_agent.id.clone().unwrap();
 
     // Verify workspace_id directory exists and stays intact across session_lost!
@@ -1569,7 +1626,7 @@ async fn e2e_session_lost_recovery_only_inherit_and_alias_routing() {
         .unwrap();
 
     let adapter = ProgrammableAdapter::new("codex", false);
-    let client = WorkerClient::new(&base_url, None).unwrap();
+    let client = WorkerClient::new(&base_url, Some("worker-secret-token".into())).unwrap();
     let runner = WorkerRunner::new("w-codex", client.clone(), adapter.clone());
 
     // Turn 1 succeeds and binds native session_id.
@@ -1997,7 +2054,6 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
     let http = reqwest::Client::new();
     let remote_agent: Value = http
         .post(format!("{local_a}/fed/v1/studio/agents"))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-alice")
         .header("Idempotency-Key", "spawn-remote-1")
@@ -2032,7 +2088,6 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
             "{local_a}/fed/v1/studio/agents/{}",
             remote_addr.as_canonical()
         ))
-        .header("x-misakas-proxy-token", "proxy-secret-token")
         .header("x-auth-issuer", "https://idp.example")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "name": "remote-coder-v2" }))
@@ -2254,7 +2309,6 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
         "{local_a}/fed/v1/studio/agents/{}/archive",
         remote_addr_v2.as_canonical()
     ))
-    .header("x-misakas-proxy-token", "proxy-secret-token")
     .header("x-auth-issuer", "https://idp.example")
     .header("x-auth-subject", "sub-alice")
     .send()
@@ -2266,7 +2320,6 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
         "{local_a}/fed/v1/studio/agents/{}/unarchive",
         remote_addr_v2.as_canonical()
     ))
-    .header("x-misakas-proxy-token", "proxy-secret-token")
     .header("x-auth-issuer", "https://idp.example")
     .header("x-auth-subject", "sub-alice")
     .send()
@@ -2278,7 +2331,6 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
         "{local_a}/fed/v1/studio/agents/{}",
         remote_addr_v2.as_canonical()
     ))
-    .header("x-misakas-proxy-token", "proxy-secret-token")
     .header("x-auth-issuer", "https://idp.example")
     .header("x-auth-subject", "sub-alice")
     .send()
