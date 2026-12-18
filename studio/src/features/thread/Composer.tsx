@@ -1,3 +1,4 @@
+import { Plus } from 'lucide-react';
 import {
   useEffect,
   useMemo,
@@ -522,7 +523,7 @@ export function Composer({ thread }: ComposerProps) {
             )}
 
             <div className="gl-editor-body">
-              {mentionQuery !== null && (mentionMatches.length > 0 || activeAgentCount === 0) && (
+              {mentionQuery !== null && (
                 <div className="mention-popover">
                   {activeAgentCount === 0 && (
                     <div className="gl-mention-empty-spawn">
@@ -532,20 +533,6 @@ export function Composer({ thread }: ComposerProps) {
                           {t('mentionEmptyNoAgentsDesc')}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="btn-sm btn-confirm"
-                        onClick={(e) => {
-                          const anchor = e.currentTarget;
-                          setMentionQuery(null);
-                          void spawnAndOpenAgentProfile(anchor, {
-                            originThreadId: thread.id,
-                            onSpawned: (created) => handleInsertMention(created.address),
-                          });
-                        }}
-                      >
-                        {t('mentionEmptySpawnBtn')}
-                      </button>
                     </div>
                   )}
                   {mentionMatches.map((id) => (
@@ -571,6 +558,33 @@ export function Composer({ thread }: ComposerProps) {
                       </span>
                     </button>
                   ))}
+                  <div
+                    className={`gl-mention-create-footer${
+                      mentionMatches.length > 0 ? ' has-sep' : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      className="mention-option gl-mention-create-option"
+                      data-mention-action="create-agent"
+                      onClick={(e) => {
+                        const anchor = e.currentTarget;
+                        setMentionQuery(null);
+                        void spawnAndOpenAgentProfile(anchor, {
+                          originThreadId: thread.id,
+                          onSpawned: (created) => handleInsertMention(created.address),
+                        });
+                      }}
+                    >
+                      <span className="gl-mention-create-main">
+                        <span className="nt-mention-create-icon" aria-hidden="true">
+                          <Plus size={12} strokeWidth={2.2} />
+                        </span>
+                        <span>{t('mentionCreateAgent')}</span>
+                      </span>
+                      <span className="gl-mention-create-hint">{t('mentionCreateAgentHint')}</span>
+                    </button>
+                  </div>
                 </div>
               )}
 

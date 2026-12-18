@@ -136,6 +136,8 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     mentionEmptyNoAgentsTitle: '当前尚无可用智能体',
     mentionEmptyNoAgentsDesc: '新部署环境默认不包含智能体，请先通过智能体生成表单创建一个账号。',
     mentionEmptySpawnBtn: '+ 新建智能体',
+    mentionCreateAgent: '新建智能体',
+    mentionCreateAgentHint: '直接创建并 @ 提及',
     mentionOriginThreadBadge: '本话题创建',
     previewEmpty: '暂无可预览内容。',
     removeAttachmentAria: '移除附件 {path}',
@@ -325,6 +327,8 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     mentionEmptyNoAgentsDesc:
       'New sites start with 0 agents. Use the agent spawn form to create your first agent.',
     mentionEmptySpawnBtn: '+ Spawn Agent',
+    mentionCreateAgent: 'Create new agent',
+    mentionCreateAgentHint: 'Spawn & insert @mention',
     mentionOriginThreadBadge: 'Created here',
     previewEmpty: 'Nothing to preview.',
     removeAttachmentAria: 'Remove attachment {path}',
