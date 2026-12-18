@@ -157,6 +157,8 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     composerHintMiddle: ' 跨站路由，按 ',
     composerHintAfter: ' 发送。',
     sendMessage: '发送消息',
+    noAgentWakeWarning: '本条消息不会唤醒任何智能体（可使用 @ 提及或点击回复唤醒）。确认仍然发送吗？',
+    sendAnyway: '仍然发送',
 
     // AgentRunsSidebar
     drawerTitlePrefix: '运行详情',
@@ -348,6 +350,8 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     composerHintMiddle: ' routing, and ',
     composerHintAfter: ' to send.',
     sendMessage: 'Send message',
+    noAgentWakeWarning: 'This message will not wake any agent (use @mention or reply to wake). Send anyway?',
+    sendAnyway: 'Send anyway',
 
     // AgentRunsSidebar
     drawerTitlePrefix: 'Run',

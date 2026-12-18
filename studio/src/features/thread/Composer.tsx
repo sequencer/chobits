@@ -1,4 +1,4 @@
-import { Plus } from 'lucide-react';
+import { Plus, TriangleAlert } from 'lucide-react';
 import {
   useEffect,
   useMemo,
@@ -86,6 +86,7 @@ export function Composer({ thread }: ComposerProps) {
   const [editorMode, setEditorMode] = useState<'write' | 'preview'>('write');
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [attachOpen, setAttachOpen] = useState(false);
+  const [confirmNoAgentSend, setConfirmNoAgentSend] = useState(false);
   const [maxRelativeDepth, setMaxRelativeDepth] = useState<number>(() =>
     typeof window !== 'undefined' && window.innerWidth <= 720 ? 3 : 6,
   );
@@ -121,6 +122,7 @@ export function Composer({ thread }: ComposerProps) {
     setEditorMode('write');
     setMentionQuery(null);
     setAttachOpen(false);
+    setConfirmNoAgentSend(false);
   }, [thread.id]);
 
   useEffect(() => {
@@ -196,6 +198,10 @@ export function Composer({ thread }: ComposerProps) {
     () => wakePlan.agents.filter((e) => !e.skipped),
     [wakePlan.agents],
   );
+
+  useEffect(() => {
+    setConfirmNoAgentSend(false);
+  }, [draft, replyTarget?.seq, wokenAgents.length]);
 
   const notifiedHumans = useMemo(
     () => wakePlan.humans.filter((e) => !e.skipped && e.address !== viewer),
@@ -334,13 +340,18 @@ export function Composer({ thread }: ComposerProps) {
     setAttachOpen(false);
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = (force = false) => {
     if (!draft.trim()) return;
+    if (!force && !confirmNoAgentSend && wokenAgents.length === 0) {
+      setConfirmNoAgentSend(true);
+      return;
+    }
     const sent = submitPost(thread.id);
     if (sent) {
       setEditorMode('write');
       setMentionQuery(null);
       setAttachOpen(false);
+      setConfirmNoAgentSend(false);
     }
   };
 
@@ -355,6 +366,9 @@ export function Composer({ thread }: ComposerProps) {
       } else if (attachOpen) {
         e.preventDefault();
         setAttachOpen(false);
+      } else if (confirmNoAgentSend) {
+        e.preventDefault();
+        setConfirmNoAgentSend(false);
       }
     }
   };
@@ -661,6 +675,44 @@ export function Composer({ thread }: ComposerProps) {
             </div>
           </div>
 
+          {confirmNoAgentSend && wokenAgents.length === 0 && (
+            <div className="gl-composer-no-agent-warn" role="alert">
+              <span className="gl-composer-no-agent-warn-copy">
+                <TriangleAlert size={14} aria-hidden="true" />
+                <span>{t('noAgentWakeWarning')}</span>
+              </span>
+              <div className="gl-composer-no-agent-warn-actions">
+                {skippedCount > 0 && (
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    onClick={() => restoreAllWakeTargets(thread.id)}
+                  >
+                    {t('restoreAllWake', { count: skippedCount })}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => {
+                    setConfirmNoAgentSend(false);
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  {tc('cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-sm btn-confirm"
+                  data-confirm-no-agent-send="true"
+                  onClick={() => handleSubmit(true)}
+                >
+                  {t('sendAnyway')}
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="gl-composer-submit-row">
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
               {t('composerHintBefore')}
@@ -674,7 +726,7 @@ export function Composer({ thread }: ComposerProps) {
                 type="button"
                 className="btn-confirm"
                 disabled={!draft.trim()}
-                onClick={handleSubmit}
+                onClick={() => handleSubmit()}
               >
                 {t('sendMessage')}
               </button>

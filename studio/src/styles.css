@@ -2334,6 +2334,34 @@ a.gl-att-chip.is-clickable:hover {
   margin-top: 16px;
   padding-top: 4px;
 }
+.gl-composer-no-agent-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--amber-border);
+  border-left: 3px solid var(--amber);
+  border-radius: 6px;
+  background: var(--amber-bg);
+  color: var(--text);
+  font-size: 12px;
+}
+.gl-composer-no-agent-warn-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--amber);
+  font-weight: 500;
+}
+.gl-composer-no-agent-warn-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
 .gl-editor-card {
   min-width: 0;
   border: 1px solid var(--border);

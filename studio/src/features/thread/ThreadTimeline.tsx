@@ -45,7 +45,6 @@ import {
   isSeqVisibleInPage,
   latestPageRootForThread,
   maxRelativeDepthForWidth,
-  pageRootForSeq,
   previousLevelSeqForFocus,
   type RedditCommentNode,
 } from '../../lib/redditTree';
@@ -332,7 +331,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
       if (!seq) return;
       if (!isSeqVisibleInPage(treeData.parentBySeq, activeFocusSeq, seq, maxRelativeDepth)) {
         setThreadFocusSeq(
-          pageRootForSeq(treeData.parentBySeq, seq, maxRelativeDepth),
+          latestPageRootForThread(treeData.parentBySeq, seq, maxRelativeDepth),
           { replace: false },
         );
       }
