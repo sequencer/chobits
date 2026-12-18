@@ -26,10 +26,6 @@ pub struct Settings {
 #[serde(default, deny_unknown_fields)]
 pub(super) struct FederationOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) worker_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) workspaces_dir: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) max_agent_hop_depth: Option<u32>,
     #[serde(
         default,
@@ -82,6 +78,8 @@ pub(super) struct SiteOptions {
     pub(super) directory_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) state_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) runtime_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) studio_dist: Option<PathBuf>,
     pub(super) studio: SiteStudioOptions,
@@ -221,8 +219,6 @@ pub(super) struct SiteWorkersOptions {
     pub(super) auto_discover: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) workspaces_dir: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) local_owners: Option<BTreeMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -530,6 +526,7 @@ impl Settings {
         env.string("MISAKAS_DATABASE_URL", &mut self.site.database_url);
         env.string("MISAKAS_DIRECTORY_URL", &mut self.site.directory_url);
         env.path("MISAKAS_STATE_DIR", &mut self.site.state_dir);
+        env.path("MISAKAS_RUNTIME_DIR", &mut self.site.runtime_dir);
         env.path("MISAKAS_STUDIO_DIST", &mut self.site.studio_dist);
         env.string("MISAKAS_STORAGE_BACKEND", &mut self.site.storage.backend);
         env.path("MISAKAS_STORAGE_ROOT", &mut self.site.storage.root);

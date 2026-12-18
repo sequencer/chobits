@@ -70,20 +70,6 @@
           default = misakas;
         });
 
-      hydraJobs = {
-        localContinuousDeployment = forEachSystem (pkgs:
-          let
-            sys = pkgs.stdenv.hostPlatform.system;
-          in
-          pkgs.symlinkJoin {
-            name = "misakas-local-cd-${self.packages.${sys}.misakas.version}";
-            paths = [
-              self.packages.${sys}.misakas
-              self.packages.${sys}.studio
-            ];
-          });
-      };
-
       nixosModules = {
         misakas = import ./nix/module.nix { inherit self; };
         bao = import ./nix/bao-module.nix { inherit self; };

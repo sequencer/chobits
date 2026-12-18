@@ -22,8 +22,8 @@ claim turns over [the federation HTTP API](src/federation/http.rs) with `bubblew
 
 Rust binaries ([Cargo.toml](Cargo.toml)):
 
-- [`misakas`](src/main.rs) — site server (`serve`, default), config wizard (`configure`), terminal dashboard
-  (`tui`), SPIFFE peer pairing (`peer`), and same-site resource sharing (`share`). Splits the local loopback
+- [`misakas`](src/main.rs) — site server (`serve`, default), config wizard (`configure`), SPIFFE peer
+  pairing (`peer`), and same-site resource sharing (`share`). Splits the local loopback
   HTTP listener (default `127.0.0.1:8787`) from the optional peer SPIFFE mTLS listener, serves Studio static
   assets, runs outbox/recovery loops, and optionally supervises local workers.
 - [`misaka-directory`](src/bin/misaka-directory.rs) — shared federation directory server (`SharedDirectoryService`).
@@ -99,9 +99,6 @@ Inside `nix develop` (provides Rust, SQLite, Node 24, Python 3, `codex`, and `bu
 cargo run --locked --bin misakas -- configure --site-id workstation
 MISAKAS_WORKER_TOKEN="$(openssl rand -hex 32)" cargo run --locked --bin misakas -- serve --site-id workstation
 python3 scripts/dev-auth-proxy.py
-
-# Terminal dashboard for workers, peers, holds, and shares (against proxy URL)
-cargo run --locked --bin misakas -- tui --server http://127.0.0.1:8080
 ```
 
 Pass `--no-workers` to `serve` when running external workers or a standalone directory separately:

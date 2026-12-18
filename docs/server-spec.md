@@ -381,9 +381,9 @@ function recover_lost_session(attempt: Attempt, turn: Turn, req: SessionLostChec
 
 ### 2.1 Unified Listener Separation & Request Authentication
 
-Misakas enforces one unified authentication model in all environments (with no separate `local` vs. `federation` mode) and decouples SPIFFE cross-site peering (`spiffe.socket` / `spiffe.tls`) from HTTP human authentication. Every deployment requires non-empty `configured_worker_token` (`MISAKAS_WORKER_TOKEN`) at startup.
+Misakas enforces one unified authentication model in all environments (with no separate `local` vs. `federation` mode) and decouples SPIFFE cross-site peering (`spiffe.socket` / `spiffe.tls`) from HTTP human authentication. Every deployment requires a non-empty `worker_token` (`MISAKAS_WORKER_TOKEN` / `worker.token`); when omitted on `misakas serve` startup, the server generates a 32-byte CSPRNG hex token, persists it atomically at `<state_dir>/credentials/worker-token` (`0600`), and logs it once when newly created.
 
-- **Reverse-Proxy Unix Socket (`site.http.proxy_socket` / `MISAKAS_PROXY_SOCKET`, default `<state_dir>/proxy/http.sock`):** Exclusively serves Studio UI, human API routes, and `POST /fed/v1/users/map`. Trusts `x-auth-issuer` and `x-auth-subject` headers injected by the same-host reverse auth proxy (kernel file permissions + `bwrap` masking protect the socket). Reverse proxies MUST strip any client-supplied `x-misakas-*` and `x-auth-*` headers before forwarding.
+- **Reverse-Proxy Unix Socket (`site.http.proxy_socket` / `MISAKAS_PROXY_SOCKET`, default `<runtime_dir>/proxy/http.sock`):** Exclusively serves Studio UI, human API routes, and `POST /fed/v1/users/map`. Trusts `x-auth-issuer` and `x-auth-subject` headers injected by the same-host reverse auth proxy (kernel file permissions + `bwrap` masking protect the socket). Reverse proxies MUST strip any client-supplied `x-misakas-*` and `x-auth-*` headers before forwarding.
 - **Worker & Agent TCP Listener (`site.http.listen_addr`, default `127.0.0.1:8787`):** Exclusively serves `GET /fed/v1/health`, `GET /fed/v1/site`, `/fed/v1/worker/*` (authenticated by constant-time `MISAKAS_WORKER_TOKEN`), and the 3 read-only per-turn `agent_token` routes (`GET /fed/v1/discover`, `GET /fed/v1/threads/{id}`, `GET /fed/v1/blobs/{sha256}`). It NEVER accepts `x-auth-*` headers or exposes Studio/human mutation routes.
 
 ```pseudocode
@@ -2366,7 +2366,22 @@ function recover_on_startup(now: Timestamp):
     arm deadline timer for next min(Attempt.lease_expires_at, PendingRequest.expires_at, held_passive_expires_at) (if any)
 ```
 
-- **Worker supervisor:** When `site.workers.managed = true`, deduplicates configured entries and discovered `misaka-worker-*` binaries by `harness` (rejecting duplicate configured `harness` entries at startup so at most one Worker Process per `harness` spawns on the site), restarts crashed workers with exponential backoff (`1s` to `30s`), immediately runs `clear_dead_managed_worker_claims(harness, now)` upon observing a managed worker exit (`waitpid`), requires or generates `MISAKAS_WORKER_TOKEN` (note: `federation` mode MUST fail startup if `configured_worker_token` is unset per [Section 2.1](#21-deployment-modes--request-authentication)), always exports the resolved absolute `MISAKAS_WORKSPACES_DIR` (default `<state_dir>/workspaces`), and appends `<state_dir>` to `MISAKAS_SANDBOX_MASK_PATHS` when `bwrap` is enabled (workers re-bind `<turn_working_dir>` after `--tmpfs` whenever it lies under `<state_dir>`).
+- **Worker supervisor:** When `site.workers.managed = true`, deduplicates configured entries and discovered `misaka-worker-*` binaries by `harness` (rejecting duplicate configured `harness` entries at startup so at most one Worker Process per `harness` spawns on the site), restarts crashed workers with exponential backoff (`1s` to `30s`), immediately runs `clear_dead_managed_worker_claims(harness, now)` upon observing a managed worker exit (`waitpid`), requires `worker_token` (auto-generated and persisted at `<state_dir>/credentials/worker-token` on first startup when unset per [Section 2.1](#21-unified-listener-separation--request-authentication), and forwarded as `MISAKAS_WORKER_TOKEN` to managed workers), always exports the resolved absolute `MISAKAS_WORKSPACES_DIR` (default `<state_dir>/workspaces`), `MISAKAS_RUNTIME_DIR`, and `MISAKAS_PROXY_SOCKET`, and appends `<state_dir>` to `MISAKAS_SANDBOX_MASK_PATHS` when `bwrap` is enabled (workers re-bind `<turn_working_dir>` after `--tmpfs` whenever it lies under `<state_dir>`).
+
+### 8.1 Filesystem & Runtime Directory Layout
+
+Misakas separates persistent state, ephemeral runtime sockets, and configuration by lifecycle and `bubblewrap` isolation boundary:
+
+| Role | CLI / Env / Config | User Default (XDG) | NixOS Default | Contents & Permissions |
+|---|---|---|---|---|
+| **Config** | `--config` / `MISAKAS_CONFIG_FILE` | `$XDG_CONFIG_HOME/misakas/config.{toml,json}` | `/etc/misakas` | Non-secret site/worker configuration (`deny_unknown_fields`). |
+| **Persistent State** | `--state-dir` / `MISAKAS_STATE_DIR` / `site.state_dir` | `$XDG_DATA_HOME/misakas` (fallback `.misakas`) | `/var/lib/misakas` | `site.db` (+ `-wal`/`-shm`), `blobs/` (when `storage.backend = "fs"`), `staging/` (`0700`, purged on startup), `credentials/`, and default `workspaces/`. |
+| **Credentials** | `<state_dir>/credentials/` | `<state_dir>/credentials/` | `/var/lib/misakas/credentials/` | Directory `0700`; contains `site-ml-dsa-44.key` (`0600`) and auto-generated `worker-token` (`0600`, created only if `MISAKAS_WORKER_TOKEN` / `worker.token` is unset). |
+| **Workspaces** | `MISAKAS_WORKSPACES_DIR` / `site.workers.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/misakas/workspaces` | Per-thread/conversation working trees (`<workspaces_dir>/<slug>`, `0700`). |
+| **Runtime** | `--runtime-dir` / `MISAKAS_RUNTIME_DIR` / `site.runtime_dir` | `$XDG_RUNTIME_DIR/misakas` (fallback `<state_dir>/run`) | `/run/misakas` | Ephemeral runtime artifacts and `proxy/` (`0750` or `2750` with proxy group) hosting `http.sock` (`0660`, default `MISAKAS_PROXY_SOCKET` / `site.http.proxy_socket`). |
+
+- **Sandbox masking contract:** Under `workspace-write` and `read-only` tiers, `bubblewrap` masks `<state_dir>`, `<workspaces_dir>`, `/run/spire`, `/run/openbao`, `/run/misakas`, `<runtime_dir>` (or `<runtime_dir>/proxy` if `<runtime_dir>` is a broad root), and `proxy_socket`'s parent directory with `--tmpfs`, then re-binds only the active `<turn_working_dir>` last. Masking MUST never mount `--tmpfs` over broad shared roots (`/`, `/run`, `/run/user`, `/tmp`, `/home`, `/var`, `$HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`, `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`).
+- **Config key cleanup:** Legacy `site.federation.{workspaces_dir,worker_token}`, `federation.{workspaces_dir,worker_token}`, `site.workers.token`, and server fallbacks to `worker.{state_dir,workspaces_dir}` are not supported; `worker.{state_dir,workspaces_dir,token}` remain solely for standalone worker processes.
 
 ---
 

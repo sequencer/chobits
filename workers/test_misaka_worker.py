@@ -498,6 +498,34 @@ class TestSandboxAndProcessSpawner(unittest.TestCase):
             idx_proxy = cmd_proxy.index(canon_proxy)
             self.assertEqual(cmd_proxy[idx_proxy - 1], "--tmpfs")
 
+            # 6. Broad XDG_RUNTIME_DIR is NOT masked, while MISAKAS_RUNTIME_DIR subdir IS masked
+            xdg_rt = root / "xdg-runtime"
+            rt_sub = xdg_rt / "misakas"
+            rt_sub.mkdir(parents=True)
+            with unittest.mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_RUNTIME_DIR": str(xdg_rt),
+                    "MISAKAS_RUNTIME_DIR": str(rt_sub),
+                    "MISAKAS_PROXY_SOCKET": str(xdg_rt / "http.sock"),
+                },
+            ):
+                cmd_rt = mw.build_sandboxed_command(
+                    ["codex"],
+                    "workspace-write",
+                    turn_dir,
+                    ws_root,
+                    state_dir,
+                    "/usr/bin/bwrap",
+                    [],
+                    [],
+                    process_cwd=cwd_dir,
+                )
+            self.assertNotIn(os.path.realpath(str(xdg_rt)), cmd_rt)
+            canon_rt = os.path.realpath(str(rt_sub))
+            idx_rt = cmd_rt.index(canon_rt)
+            self.assertEqual(cmd_rt[idx_rt - 1], "--tmpfs")
+
     def test_dedicated_spawner_thread_pgid_and_stream_readers(self) -> None:
         spawner = mw.ProcessSpawner()
         procs: list[subprocess.Popen[bytes]] = []

@@ -497,7 +497,8 @@ in
 
     proxySocket = lib.mkOption {
       type = lib.types.str;
-      default = "/run/misakas/proxy/http.sock";
+      default = "${cfg.runtimeDir}/proxy/http.sock";
+      defaultText = lib.literalExpression ''"''${config.services.misakas.runtimeDir}/proxy/http.sock"'';
       description = ''
         Unix domain socket path (`MISAKAS_PROXY_SOCKET`) exposed exclusively to the
         reverse auth proxy (for example Caddy) for human/Studio HTTP requests.
@@ -575,7 +576,13 @@ in
     stateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/misakas";
-      description = "State directory storing the site ML-DSA-44 keypair and local runtime state (`MISAKAS_STATE_DIR`).";
+      description = "Persistent data/state directory storing site.db, blobs, credentials, and workspaces (`MISAKAS_STATE_DIR`).";
+    };
+
+    runtimeDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/misakas";
+      description = "Ephemeral runtime directory for sockets and runtime artifacts (`MISAKAS_RUNTIME_DIR`).";
     };
 
     workingDirectory = lib.mkOption {
@@ -607,9 +614,10 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Runtime path to a file containing the raw bearer token shared between the Misakas site
-        server and its HTTP workers (`MISAKAS_WORKER_TOKEN`). Loaded via systemd `LoadCredential`
-        so secrets are not written into `/nix/store`.
+        Optional runtime path to a file containing the raw bearer token shared between the Misakas
+        site server and its HTTP workers (`MISAKAS_WORKER_TOKEN`). Loaded via systemd `LoadCredential`
+        so secrets are not written into `/nix/store`. When omitted, `misakas` generates and persists
+        `<stateDir>/credentials/worker-token` (`0600`) on first start.
       '';
     };
 
@@ -888,9 +896,9 @@ in
     systemd.tmpfiles.rules =
       lib.optional (cfg.enable && cfg.stateDir != "/var/lib/misakas")
         "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
-      ++ lib.optionals (cfg.enable && lib.hasPrefix "/run/misakas/proxy/" cfg.proxySocket) [
-        "d '/run/misakas' 0751 ${cfg.user} ${cfg.group} -"
-        "d '/run/misakas/proxy' 2750 ${cfg.user} ${cfg.proxyGroup} -"
+      ++ lib.optionals (cfg.enable && lib.hasPrefix "${cfg.runtimeDir}/proxy/" cfg.proxySocket) [
+        "d '${cfg.runtimeDir}' 0751 ${cfg.user} ${cfg.group} -"
+        "d '${cfg.runtimeDir}/proxy' 2750 ${cfg.user} ${cfg.proxyGroup} -"
       ]
       ++ lib.optional anyUsesDefaultCodexDir
         "d '${cfg.stateDir}/codex' 0755 ${cfg.user} ${cfg.group} -"
@@ -920,6 +928,7 @@ in
             {
               MISAKAS_LISTEN_ADDR = "${formatHost cfg.listenAddress}:${toString cfg.port}";
               MISAKAS_PROXY_SOCKET = cfg.proxySocket;
+              MISAKAS_RUNTIME_DIR = cfg.runtimeDir;
               MISAKAS_SITE_ID = cfg.siteId;
               MISAKAS_STATE_DIR = cfg.stateDir;
             }

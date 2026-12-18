@@ -1,4 +1,4 @@
-//! CLI subcommands for `misakas` (`serve`, `configure`, `tui`, `peer`, `share`, help, version).
+//! CLI subcommands for `misakas` (`serve`, `configure`, `peer`, `share`, help, version).
 
 use crate::config::{
     ManagedWorkerSpec, Settings, default_config_path, default_state_dir, detect_site_features,
@@ -18,6 +18,7 @@ pub struct ServeArgs {
     pub listen: Option<String>,
     pub proxy_socket: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
+    pub runtime_dir: Option<PathBuf>,
     pub site_id: Option<String>,
     pub no_workers: bool,
 }
@@ -40,11 +41,6 @@ pub struct ConfigureArgs {
     pub agy_bin: Option<String>,
     pub non_interactive: bool,
     pub print: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TuiArgs {
-    pub server: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +83,6 @@ pub enum ShareCommand {
 pub enum CliCommand {
     Serve(ServeArgs),
     Configure(ConfigureArgs),
-    Tui(TuiArgs),
     Peer(PeerCommand),
     Share(ShareCommand),
     Help,
@@ -99,22 +94,21 @@ pub fn help_text() -> &'static str {
 Usage:
   misakas [serve] [OPTIONS]
   misakas configure [OPTIONS]
-  misakas tui [--server <URL>]
   misakas peer <pair|list|approve|reject> [ARGS] [OPTIONS]
   misakas share <grant|revoke|list> [ARGS] [OPTIONS]
 
 Subcommands:
   serve                Start the Misakas server, embedded WebUI, and local workers (default)
   configure            Interactive/scripted wizard to write Misakas config JSON/TOML
-  tui                  Interactive terminal dashboard for workers, peers, holds, and shares
   peer                 Manage SPIFFE federation peer pairing requests
   share                Manage same-site 1-hop resource shares
 
 Serve Options:
   --config <PATH>        Path to TOML/JSON config file (default: MISAKAS_CONFIG_FILE or XDG config)
   --listen <ADDR>        Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787)
-  --proxy-socket <PATH>  Reverse-proxy Unix socket path (default: <state_dir>/proxy/http.sock)
+  --proxy-socket <PATH>  Reverse-proxy Unix socket path (default: <runtime_dir>/proxy/http.sock)
   --state-dir <PATH>     State/database directory (default: ~/.local/share/misakas)
+  --runtime-dir <PATH>   Ephemeral runtime directory (default: $XDG_RUNTIME_DIR/misakas or <state_dir>/run)
   --site-id <ID>         Site identifier (default: local)
   --no-workers           Do not spawn or supervise local worker wrappers
 
@@ -147,7 +141,7 @@ Share Subcommands:
   share revoke <ID>            Revoke an existing resource share
   share list                   List visible resource shares
 
-Control Options (tui, peer, share):
+Control Options (peer, share):
   --server <URL>             Misakas proxy or server URL (default: http://127.0.0.1:8787)
 
 General Options:
@@ -178,7 +172,6 @@ where
         "-V" | "--version" => Ok(CliCommand::Version),
         "configure" => parse_configure(&items[1..]),
         "serve" => parse_serve(&items[1..]),
-        "tui" => parse_tui(&items[1..]),
         "peer" => parse_peer(&items[1..]),
         "share" => parse_share(&items[1..]),
         first if first.starts_with('-') => parse_serve(&items),
@@ -216,6 +209,7 @@ fn parse_serve(items: &[String]) -> Result<CliCommand> {
                 || arg.starts_with("--listen")
                 || arg.starts_with("--proxy-socket")
                 || arg.starts_with("--state-dir")
+                || arg.starts_with("--runtime-dir")
                 || arg.starts_with("--site-id") =>
             {
                 let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
@@ -226,6 +220,7 @@ fn parse_serve(items: &[String]) -> Result<CliCommand> {
                     "--listen" => parsed.listen = Some(val),
                     "--proxy-socket" => parsed.proxy_socket = Some(PathBuf::from(val)),
                     "--state-dir" => parsed.state_dir = Some(PathBuf::from(val)),
+                    "--runtime-dir" => parsed.runtime_dir = Some(PathBuf::from(val)),
                     "--site-id" => parsed.site_id = Some(val),
                     _ => bail!("Unknown option '{flag}'. Run `misakas --help` for usage."),
                 }
@@ -288,30 +283,6 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
         idx += 1;
     }
     Ok(CliCommand::Configure(parsed))
-}
-
-fn parse_tui(items: &[String]) -> Result<CliCommand> {
-    let mut parsed = TuiArgs::default();
-    let mut idx = 0usize;
-    while idx < items.len() {
-        let arg = &items[idx];
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(CliCommand::Help),
-            "-V" | "--version" => return Ok(CliCommand::Version),
-            _ if arg.starts_with("--server") => {
-                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                    unreachable!();
-                };
-                match flag.as_str() {
-                    "--server" => parsed.server = Some(val),
-                    _ => bail!("Unknown option '{flag}' for `misakas tui`."),
-                }
-            }
-            other => bail!("Unknown option '{other}' for `misakas tui`."),
-        }
-        idx += 1;
-    }
-    Ok(CliCommand::Tui(parsed))
 }
 
 fn parse_peer(items: &[String]) -> Result<CliCommand> {
@@ -1056,6 +1027,7 @@ mod tests {
                 listen: Some("127.0.0.1:9000".into()),
                 proxy_socket: None,
                 state_dir: None,
+                runtime_dir: None,
                 site_id: None,
                 no_workers: true,
             })
@@ -1151,19 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parser_supports_tui_peer_and_share_subcommands() {
-        assert_eq!(
-            parse_args([
-                OsString::from("misakas"),
-                OsString::from("tui"),
-                OsString::from("--server"),
-                OsString::from("http://127.0.0.1:9090"),
-            ])
-            .unwrap(),
-            CliCommand::Tui(TuiArgs {
-                server: Some("http://127.0.0.1:9090".into()),
-            })
-        );
+    fn cli_parser_supports_peer_and_share_subcommands() {
         assert_eq!(
             parse_args([
                 OsString::from("misakas"),

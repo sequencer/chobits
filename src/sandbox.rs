@@ -22,6 +22,43 @@ pub fn normalize_sandbox_permission(raw: &str) -> &'static str {
     }
 }
 
+fn is_broad_root_mask(path: &Path) -> bool {
+    let raw_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for fixed in ["/", "/run", "/run/user", "/tmp", "/home", "/var"] {
+        let fp = Path::new(fixed);
+        if path == fp || raw_canon == fp {
+            return true;
+        }
+        if let Ok(fc) = std::fs::canonicalize(fp)
+            && raw_canon == fc
+        {
+            return true;
+        }
+    }
+    for var in [
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+    ] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            let vp = PathBuf::from(val);
+            if path == vp || raw_canon == vp {
+                return true;
+            }
+            if let Ok(vc) = std::fs::canonicalize(&vp)
+                && raw_canon == vc
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Wrap `cmd` in a permission-tiered `bubblewrap` invocation (`worker-spec.md` §5.2).
 /// Returns `cmd.to_vec()` unchanged if `cfg.bwrap_bin` is unset/empty.
 pub fn build_sandboxed_command(
@@ -49,12 +86,20 @@ pub fn build_sandboxed_command(
     raw_masks.push(PathBuf::from("/run/spire"));
     raw_masks.push(PathBuf::from("/run/openbao"));
     raw_masks.push(PathBuf::from("/run/misakas"));
+    if let Some(runtime_dir) = std::env::var_os("MISAKAS_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        let rt = PathBuf::from(runtime_dir);
+        if is_broad_root_mask(&rt) {
+            raw_masks.push(rt.join("proxy"));
+        } else {
+            raw_masks.push(rt);
+        }
+    }
     if let Some(proxy_sock) = std::env::var_os("MISAKAS_PROXY_SOCKET")
         && let Some(parent) = Path::new(&proxy_sock).parent()
         && !parent.as_os_str().is_empty()
-        && parent != Path::new("/")
-        && parent != Path::new("/run")
-        && parent != Path::new("/tmp")
+        && !is_broad_root_mask(parent)
     {
         raw_masks.push(parent.to_path_buf());
     }
@@ -272,8 +317,11 @@ mod tests {
         assert_eq!(raw, cmd);
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn bwrap_masks_proxy_socket_parent_directory_when_configured() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join("state");
         let ws_root = state_dir.join("workspaces");
@@ -309,5 +357,65 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(wrapped.windows(2).any(|w| w == ["--tmpfs", &canon_proxy]));
+    }
+
+    #[test]
+    fn bwrap_skips_broad_xdg_runtime_root_and_masks_misakas_runtime_subdir() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let ws_root = state_dir.join("workspaces");
+        let turn_dir = ws_root.join("th-1");
+        let xdg_rt = tmp.path().join("xdg-runtime");
+        let rt_subdir = xdg_rt.join("misakas");
+        std::fs::create_dir_all(&turn_dir).unwrap();
+        std::fs::create_dir_all(&rt_subdir).unwrap();
+        let broad_sock = xdg_rt.join("http.sock");
+
+        let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_rt = std::env::var_os("MISAKAS_RUNTIME_DIR");
+        let prev_sock = std::env::var_os("MISAKAS_PROXY_SOCKET");
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &xdg_rt);
+            std::env::set_var("MISAKAS_RUNTIME_DIR", &rt_subdir);
+            std::env::set_var("MISAKAS_PROXY_SOCKET", &broad_sock);
+        }
+        let cfg = SandboxConfig {
+            bwrap_bin: Some("/usr/bin/bwrap".into()),
+            mask_paths: vec![],
+            harness_state_dirs: vec![],
+        };
+        let cmd = vec!["codex".to_owned()];
+        let wrapped = build_sandboxed_command(
+            &cmd,
+            "workspace-write",
+            &turn_dir,
+            &ws_root,
+            Some(&state_dir),
+            &cfg,
+        );
+        match prev_xdg {
+            Some(v) => unsafe { std::env::set_var("XDG_RUNTIME_DIR", v) },
+            None => unsafe { std::env::remove_var("XDG_RUNTIME_DIR") },
+        }
+        match prev_rt {
+            Some(v) => unsafe { std::env::set_var("MISAKAS_RUNTIME_DIR", v) },
+            None => unsafe { std::env::remove_var("MISAKAS_RUNTIME_DIR") },
+        }
+        match prev_sock {
+            Some(v) => unsafe { std::env::set_var("MISAKAS_PROXY_SOCKET", v) },
+            None => unsafe { std::env::remove_var("MISAKAS_PROXY_SOCKET") },
+        }
+
+        let canon_xdg = std::fs::canonicalize(&xdg_rt)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canon_rt = std::fs::canonicalize(&rt_subdir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(!wrapped.windows(2).any(|w| w == ["--tmpfs", &canon_xdg]));
+        assert!(wrapped.windows(2).any(|w| w == ["--tmpfs", &canon_rt]));
     }
 }

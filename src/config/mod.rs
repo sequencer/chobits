@@ -99,6 +99,18 @@ pub fn default_state_dir() -> Option<PathBuf> {
     default_state_dir_with(|key| std::env::var_os(key))
 }
 
+pub fn default_runtime_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let dir = env("XDG_RUNTIME_DIR")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    Some(PathBuf::from(dir).join("misakas"))
+}
+
+pub fn default_runtime_dir() -> Option<PathBuf> {
+    default_runtime_dir_with(|key| std::env::var_os(key))
+}
+
 pub fn parse_settings_str(raw: &str, path: Option<&Path>) -> Result<Settings> {
     let is_toml_ext = path
         .and_then(|p| p.extension())
@@ -164,6 +176,9 @@ impl Settings {
         if settings.site.state_dir.is_none() {
             settings.site.state_dir = default_state_dir_with(&env);
         }
+        if settings.site.runtime_dir.is_none() {
+            settings.site.runtime_dir = default_runtime_dir_with(&env);
+        }
         Ok(settings)
     }
 
@@ -172,6 +187,7 @@ impl Settings {
         listen_addr: Option<&str>,
         proxy_socket: Option<&Path>,
         state_dir: Option<&Path>,
+        runtime_dir: Option<&Path>,
         site_id: Option<&str>,
         no_workers: bool,
     ) {
@@ -183,6 +199,9 @@ impl Settings {
         }
         if let Some(dir) = state_dir {
             self.site.state_dir = Some(dir.to_path_buf());
+        }
+        if let Some(dir) = runtime_dir {
+            self.site.runtime_dir = Some(dir.to_path_buf());
         }
         if let Some(id) = site_id {
             self.site.id = Some(id.to_owned());
@@ -577,7 +596,26 @@ unmatched = "hold"
         assert_eq!(site.admins, vec!["alice@fed-node-1"]);
         assert_eq!(site.agents.len(), 1);
         assert_eq!(site.agents[0].address, "reviewer@fed-node-1");
-        assert_eq!(site.proxy_socket, PathBuf::from(".misakas/proxy/http.sock"));
+        assert_eq!(site.runtime_dir, PathBuf::from(".misakas/run"));
+        assert_eq!(site.proxy_socket, PathBuf::from(".misakas/run/proxy/http.sock"));
+        assert_eq!(
+            site.credentials_dir(),
+            PathBuf::from(".misakas/credentials")
+        );
+
+        let xdg_rt_dir = dir.path().join("xdg-rt");
+        let rt_loaded = Settings::load_with_override(None, |key| match key {
+            "XDG_CONFIG_HOME" => Some(dir.path().join("xdg-cfg").into_os_string()),
+            "XDG_RUNTIME_DIR" => Some(xdg_rt_dir.clone().into_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        let rt_site = rt_loaded.site().unwrap();
+        assert_eq!(rt_site.runtime_dir, xdg_rt_dir.join("misakas"));
+        assert_eq!(
+            rt_site.proxy_socket,
+            xdg_rt_dir.join("misakas").join("proxy").join("http.sock")
+        );
     }
 
     #[test]
@@ -599,8 +637,11 @@ harness = "codex"
         let bad_hop_settings = parse_settings_str(bad_hop, Some(Path::new("cfg.json"))).unwrap();
         assert!(bad_hop_settings.site().is_err());
 
-        // Unknown field in JSON or TOML rejected
+        // Unknown field in JSON or TOML rejected (including removed legacy fallbacks)
         assert!(parse_settings_str(r#"{"federation":{"unknown_key":1}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"federation":{"workspaces_dir":"/tmp/x"}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"federation":{"worker_token":"x"}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"site":{"workers":{"token":"x"}}}"#, None).is_err());
         assert!(parse_settings_str("[site.studio]\nbogus = 1\n", Some(Path::new("c.toml"))).is_err());
 
         // Valid v2 config resolves all v2 fields
@@ -640,5 +681,62 @@ harness_state_dirs = ["/home/user/.codex"]
         // Missing worker_token fails validation
         let missing_tok = parse_settings_str(r#"{"site":{"id":"site-a"}}"#, None).unwrap();
         assert!(missing_tok.site().unwrap().validate_worker_token().is_err());
+    }
+
+    #[test]
+    fn worker_token_load_or_create_persists_once_and_respects_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+
+        let mut s1 = Settings::load_with_override(None, |key| match key {
+            "MISAKAS_STATE_DIR" => Some(state_dir.as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap()
+        .site()
+        .unwrap();
+        assert!(s1.load_or_create_worker_token().unwrap());
+        let tok1 = s1.worker_token.clone().unwrap();
+        assert_eq!(tok1.len(), 64);
+        assert!(tok1.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let creds_dir = state_dir.join("credentials");
+        let tok_path = creds_dir.join("worker-token");
+        assert_eq!(std::fs::read_to_string(&tok_path).unwrap(), tok1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&creds_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let mut s2 = Settings::load_with_override(None, |key| match key {
+            "MISAKAS_STATE_DIR" => Some(state_dir.as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap()
+        .site()
+        .unwrap();
+        assert!(!s2.load_or_create_worker_token().unwrap());
+        assert_eq!(s2.worker_token.as_deref(), Some(tok1.as_str()));
+
+        let fresh_state = dir.path().join("fresh-state");
+        let mut s3 = Settings::load_with_override(None, |key| match key {
+            "MISAKAS_STATE_DIR" => Some(fresh_state.as_os_str().to_owned()),
+            "MISAKAS_WORKER_TOKEN" => Some("explicit-tok".into()),
+            _ => None,
+        })
+        .unwrap()
+        .site()
+        .unwrap();
+        assert!(!s3.load_or_create_worker_token().unwrap());
+        assert_eq!(s3.worker_token.as_deref(), Some("explicit-tok"));
+        assert!(!fresh_state.join("credentials").join("worker-token").exists());
     }
 }

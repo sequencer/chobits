@@ -7,7 +7,6 @@ pub mod openbao;
 pub mod sandbox;
 pub mod spiffe;
 pub mod supervisor;
-pub mod tui;
 pub mod worker;
 
 use anyhow::{Context, Result};

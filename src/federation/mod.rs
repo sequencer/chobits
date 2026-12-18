@@ -172,7 +172,7 @@ impl SiteConfig {
             .storage(Some(settings.storage.clone()))
             .workspaces_dir(Some(settings.workspaces_dir.clone()))
             .max_blob_bytes(settings.max_blob_bytes)
-            .key_path(settings.state_dir.join("site-ml-dsa-44.key"))
+            .key_path(settings.credentials_dir().join("site-ml-dsa-44.key"))
             .shared_directory_url(settings.directory_url.clone())
             .auto_publish(settings.publish.clone())
             .auto_wake_on_result(settings.auto_wake_on_result)
@@ -203,10 +203,9 @@ impl SiteConfig {
             return dir.clone();
         }
         if let Some(ref kp) = self.key_path
-            && let Some(parent) = kp.parent()
-            && !parent.as_os_str().is_empty()
+            && let Some(dir) = state_dir_from_key_path(kp)
         {
-            return parent.to_path_buf();
+            return dir;
         }
         let trimmed = self.database_url.trim();
         if trimmed != ":memory:" && trimmed != "sqlite::memory:" {
@@ -244,6 +243,19 @@ impl SiteConfig {
     }
 }
 
+fn state_dir_from_key_path(kp: &std::path::Path) -> Option<PathBuf> {
+    let parent = kp.parent().filter(|p| !p.as_os_str().is_empty())?;
+    if parent.file_name() == Some(std::ffi::OsStr::new("credentials")) {
+        return match parent.parent() {
+            Some(grandparent) if !grandparent.as_os_str().is_empty() => {
+                Some(grandparent.to_path_buf())
+            }
+            _ => Some(PathBuf::from(".")),
+        };
+    }
+    Some(parent.to_path_buf())
+}
+
 fn resolve_default_storage_config(config: &SiteConfig) -> BlobStorageConfig {
     if let Some(cfg) = &config.storage {
         return cfg.clone();
@@ -253,11 +265,10 @@ fn resolve_default_storage_config(config: &SiteConfig) -> BlobStorageConfig {
         return BlobStorageConfig::Memory;
     }
     if let Some(kp) = &config.key_path
-        && let Some(parent) = kp.parent()
-        && !parent.as_os_str().is_empty()
+        && let Some(dir) = state_dir_from_key_path(kp)
     {
         return BlobStorageConfig::Fs {
-            root: parent.join("blobs"),
+            root: dir.join("blobs"),
         };
     }
     let raw_db = trimmed

@@ -723,6 +723,8 @@ fn build_worker_env(
 ) -> BTreeMap<String, String> {
     let abs_workspaces_dir = resolve_absolute_path(&site.workspaces_dir);
     let abs_state_dir = resolve_absolute_path(&site.state_dir);
+    let abs_runtime_dir = resolve_absolute_path(&site.runtime_dir);
+    let abs_proxy_socket = resolve_absolute_path(&site.proxy_socket);
     let state_dir_str = abs_state_dir.to_string_lossy().into_owned();
 
     let mut env = BTreeMap::new();
@@ -730,6 +732,14 @@ fn build_worker_env(
     env.insert("MISAKAS_WORKER_ID".into(), format!("local-{name}"));
     env.insert("MISAKAS_HARNESS_NAME".into(), harness.to_owned());
     env.insert("MISAKAS_STATE_DIR".into(), state_dir_str.clone());
+    env.insert(
+        "MISAKAS_RUNTIME_DIR".into(),
+        abs_runtime_dir.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "MISAKAS_PROXY_SOCKET".into(),
+        abs_proxy_socket.to_string_lossy().into_owned(),
+    );
     env.insert(
         "MISAKAS_WORKSPACES_DIR".into(),
         abs_workspaces_dir.to_string_lossy().into_owned(),

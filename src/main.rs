@@ -73,11 +73,6 @@ async fn main() -> Result<()> {
             run_configure(args, &mut reader, &mut writer)?;
             return Ok(());
         }
-        CliCommand::Tui(args) => {
-            let server = args.server.as_deref().unwrap_or("http://127.0.0.1:8787");
-            misakas::tui::run_tui(server).await?;
-            return Ok(());
-        }
         CliCommand::Peer(cmd) => {
             run_peer_command(cmd).await?;
             return Ok(());
@@ -99,16 +94,24 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
         serve_args.listen.as_deref(),
         serve_args.proxy_socket.as_deref(),
         serve_args.state_dir.as_deref(),
+        serve_args.runtime_dir.as_deref(),
         serve_args.site_id.as_deref(),
         serve_args.no_workers,
     );
 
     misakas::init_logging(config.log_filter())?;
 
-    let site = config.site()?;
-    site.validate_worker_token()?;
+    let mut site = config.site()?;
     std::fs::create_dir_all(&site.state_dir)
         .with_context(|| format!("Creating state directory {}", site.state_dir.display()))?;
+    let generated_worker_token = site.load_or_create_worker_token()?;
+    if generated_worker_token && let Some(tok) = site.worker_token.as_deref() {
+        tracing::warn!(
+            path = %site.worker_token_path().display(),
+            worker_token = %tok,
+            "Generated new worker token on first startup (saved with mode 0600); copy it to external workers as MISAKAS_WORKER_TOKEN"
+        );
+    }
 
     let local_listener = tokio::net::TcpListener::bind(site.listen_addr).await?;
     let local_addr = local_listener.local_addr()?;

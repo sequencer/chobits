@@ -692,6 +692,28 @@ def _is_path_inside(child: str, parent: str) -> bool:
         return False
 
 
+def _is_broad_root_mask(path: str) -> bool:
+    expanded = os.path.expanduser(path)
+    norm = os.path.normpath(os.path.abspath(expanded))
+    canon = os.path.realpath(norm)
+    broad_roots: list[str] = ["/", "/run", "/run/user", "/tmp", "/home", "/var"]
+    for var in (
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+    ):
+        val = os.environ.get(var, "").strip()
+        if val:
+            broad_roots.append(val)
+    for root in broad_roots:
+        root_norm = os.path.normpath(os.path.abspath(os.path.expanduser(root)))
+        if norm == root_norm or canon == os.path.realpath(root_norm):
+            return True
+    return False
+
+
 def build_sandboxed_command(
     cmd: list[str],
     effective_permission: str,
@@ -725,10 +747,17 @@ def build_sandboxed_command(
             os.path.join(cwd_real, ".misakas"),
         ]
     )
+    runtime_dir = os.environ.get("MISAKAS_RUNTIME_DIR", "").strip()
+    if runtime_dir:
+        expanded_rt = os.path.expanduser(runtime_dir)
+        if _is_broad_root_mask(expanded_rt):
+            raw_masks.append(os.path.join(expanded_rt, "proxy"))
+        else:
+            raw_masks.append(expanded_rt)
     proxy_sock = os.environ.get("MISAKAS_PROXY_SOCKET", "").strip()
     if proxy_sock:
         proxy_parent = os.path.dirname(os.path.expanduser(proxy_sock))
-        if proxy_parent and proxy_parent not in ("/", "/run", "/tmp"):
+        if proxy_parent and not _is_broad_root_mask(proxy_parent):
             raw_masks.append(proxy_parent)
     if state_dir is not None:
         raw_masks.append(os.fspath(state_dir))

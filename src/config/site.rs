@@ -4,9 +4,12 @@ use super::{
 use crate::federation::blobs::BlobStorageConfig;
 use crate::federation::types::{SiteFeatures, normalize_permission};
 use anyhow::{Context, Result};
+use rand::Rng as _;
 use std::collections::HashSet;
+use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use zeroize::Zeroizing;
 
 pub struct SiteSettings {
     pub listen_addr: SocketAddr,
@@ -15,6 +18,7 @@ pub struct SiteSettings {
     pub max_body_bytes: usize,
     pub max_blob_bytes: u64,
     pub state_dir: PathBuf,
+    pub runtime_dir: PathBuf,
     pub workspaces_dir: PathBuf,
     pub storage: BlobStorageConfig,
     pub studio_dist: Option<PathBuf>,
@@ -52,6 +56,16 @@ pub struct SiteSettings {
 }
 
 impl SiteSettings {
+    /// Directory holding site-local credentials (`site-ml-dsa-44.key`, `worker-token`).
+    pub fn credentials_dir(&self) -> PathBuf {
+        self.state_dir.join("credentials")
+    }
+
+    /// Default path to the persisted worker bearer token (`0600`).
+    pub fn worker_token_path(&self) -> PathBuf {
+        self.credentials_dir().join("worker-token")
+    }
+
     /// Enforce non-empty `worker_token` (`MISAKAS_WORKER_TOKEN`) at startup.
     pub fn validate_worker_token(&self) -> Result<()> {
         let has_worker = self
@@ -64,6 +78,98 @@ impl SiteSettings {
             "non-empty worker_token (MISAKAS_WORKER_TOKEN) is required"
         );
         Ok(())
+    }
+
+    /// Use an explicitly configured `worker_token`, or load/generate one at
+    /// `<state_dir>/credentials/worker-token` (`0600`). Returns `true` if newly generated.
+    pub fn load_or_create_worker_token(&mut self) -> Result<bool> {
+        if let Some(tok) = self
+            .worker_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.worker_token = Some(tok.to_owned());
+            return Ok(false);
+        }
+
+        let creds_dir = self.credentials_dir();
+        let path = self.worker_token_path();
+        let read_token = || -> Result<String> {
+            let raw = Zeroizing::new(
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("Reading worker token {}", path.display()))?,
+            );
+            let trimmed = raw.trim().to_owned();
+            anyhow::ensure!(
+                !trimmed.is_empty(),
+                "Worker token file {} is empty",
+                path.display()
+            );
+            Ok(trimmed)
+        };
+
+        match std::fs::read_to_string(&path).map(Zeroizing::new) {
+            Ok(raw) => {
+                let trimmed = raw.trim().to_owned();
+                anyhow::ensure!(
+                    !trimmed.is_empty(),
+                    "Worker token file {} is empty",
+                    path.display()
+                );
+                self.worker_token = Some(trimmed);
+                return Ok(false);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Reading worker token {}", path.display()));
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&creds_dir)
+                .with_context(|| {
+                    format!("Creating credentials directory {}", creds_dir.display())
+                })?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&creds_dir).with_context(|| {
+            format!("Creating credentials directory {}", creds_dir.display())
+        })?;
+
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(&mut *bytes);
+        let token = Zeroizing::new(hex::encode(&*bytes));
+
+        let mut tmp = tempfile::NamedTempFile::new_in(&creds_dir)
+            .with_context(|| format!("Creating temporary worker token in {}", creds_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .context("Setting permissions on worker token file")?;
+        }
+        tmp.write_all(token.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => {
+                self.worker_token = Some(token.to_string());
+                Ok(true)
+            }
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
+                self.worker_token = Some(read_token()?);
+                Ok(false)
+            }
+            Err(err) => Err(err.error)
+                .with_context(|| format!("Persisting worker token {}", path.display())),
+        }
     }
 }
 
@@ -136,23 +242,25 @@ impl Settings {
             .site
             .state_dir
             .clone()
-            .or_else(|| self.worker.state_dir.clone())
             .unwrap_or_else(|| ".misakas".into());
+        let runtime_dir: PathBuf = self
+            .site
+            .runtime_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| state_dir.join("run"));
         let proxy_socket: PathBuf = self
             .site
             .http
             .proxy_socket
             .clone()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| state_dir.join("proxy").join("http.sock"));
+            .unwrap_or_else(|| runtime_dir.join("proxy").join("http.sock"));
         let workspaces_dir: PathBuf = self
             .site
             .workers
             .workspaces_dir
             .clone()
-            .or_else(|| self.site.federation.workspaces_dir.clone())
-            .or_else(|| self.federation.workspaces_dir.clone())
-            .or_else(|| self.worker.workspaces_dir.clone())
             .unwrap_or_else(|| state_dir.join("workspaces"));
         let database_url = self
             .site
@@ -275,13 +383,7 @@ impl Settings {
                 .map_err(|e| anyhow::anyhow!("Invalid default_worker_permission: {e}"))?;
         }
 
-        let worker_token = self
-            .worker
-            .token
-            .clone()
-            .or_else(|| self.site.workers.token.clone())
-            .or_else(|| self.site.federation.worker_token.clone())
-            .or_else(|| self.federation.worker_token.clone());
+        let worker_token = self.worker.token.clone();
 
         let auto_accept_peers = self.spiffe.auto_accept_peers.clone().unwrap_or_default();
 
@@ -322,6 +424,7 @@ impl Settings {
                 .max_blob_bytes
                 .unwrap_or(crate::federation::blobs::DEFAULT_MAX_BLOB_BYTES),
             state_dir,
+            runtime_dir,
             workspaces_dir,
             storage,
             studio_dist: self.site.studio_dist.clone(),
