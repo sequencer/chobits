@@ -220,6 +220,106 @@ class MisakactlTests(unittest.TestCase):
                 unix_srv.server_close()
                 kan_sock.close()
 
+    def test_up_starts_acme_service_when_certs_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            save_config(cfg_path, cfg)
+
+            runner = CliRunner()
+            with (
+                mock.patch("misakactl.cli._prepare_runtime_credentials"),
+                mock.patch(
+                    "misakactl.cli.subprocess.run",
+                    return_value=mock.Mock(returncode=0),
+                ) as run_mock,
+            ):
+                res = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "up"],
+                )
+
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(
+                [call.args[0] for call in run_mock.call_args_list],
+                [
+                    ["systemctl", "start", "misakas-acme.service"],
+                    [
+                        "systemctl",
+                        "start",
+                        "misakas-kanidm.service",
+                        "misakas-oauth2-proxy.service",
+                        "misakas.service",
+                        "misakas-caddy.service",
+                        "misakas-acme.timer",
+                    ],
+                ],
+            )
+
+            with (
+                mock.patch("misakactl.cli._prepare_runtime_credentials"),
+                mock.patch(
+                    "misakactl.cli.subprocess.run",
+                    return_value=mock.Mock(returncode=1),
+                ) as fail_mock,
+            ):
+                fail_res = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "up"],
+                )
+
+            self.assertNotEqual(fail_res.exit_code, 0)
+            self.assertIn("journalctl -u misakas-acme", fail_res.output)
+            self.assertEqual(
+                [call.args[0] for call in fail_mock.call_args_list],
+                [["systemctl", "start", "misakas-acme.service"]],
+            )
+
+    def test_up_skips_acme_service_when_certs_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            save_config(cfg_path, cfg)
+
+            certs_dir = root / "acme" / "certificates"
+            certs_dir.mkdir(parents=True, exist_ok=True)
+            for host in ("misakas.example.com", "id.example.com"):
+                (certs_dir / f"{host}.crt").write_text("crt", encoding="utf-8")
+                (certs_dir / f"{host}.key").write_text("key", encoding="utf-8")
+
+            runner = CliRunner()
+            with (
+                mock.patch("misakactl.cli._prepare_runtime_credentials"),
+                mock.patch(
+                    "misakactl.cli.subprocess.run",
+                    return_value=mock.Mock(returncode=0),
+                ) as run_mock,
+            ):
+                res = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "up"],
+                )
+
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(
+                [call.args[0] for call in run_mock.call_args_list],
+                [
+                    [
+                        "systemctl",
+                        "start",
+                        "misakas-kanidm.service",
+                        "misakas-oauth2-proxy.service",
+                        "misakas.service",
+                        "misakas-caddy.service",
+                        "misakas-acme.timer",
+                    ],
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

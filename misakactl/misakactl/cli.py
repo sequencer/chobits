@@ -546,6 +546,16 @@ def _enabled_units(cfg: dict[str, Any]) -> list[str]:
     return units
 
 
+def _missing_tls_certs(cfg: dict[str, Any]) -> list[str]:
+    cert_dir = cfg["acme"]["cert_dir"]
+    missing: list[str] = []
+    for domain in (cfg["domain"], cfg["idp_domain"]):
+        crt_path, key_path = lego_cert_paths(cert_dir, domain)
+        if not (crt_path.is_file() and key_path.is_file()):
+            missing.append(domain)
+    return missing
+
+
 @cli.command("up")
 @click.pass_obj
 def cmd_up(obj: _Ctx) -> None:
@@ -559,6 +569,15 @@ def cmd_up(obj: _Ctx) -> None:
 
     render_stack(cfg, obj.output_dir)
     _prepare_runtime_credentials(cfg)
+    if cfg["caddy"].get("enabled", True):
+        missing = _missing_tls_certs(cfg)
+        if missing:
+            click.echo(f"Issuing missing TLS certificates for: {', '.join(missing)}...")
+            res = subprocess.run(["systemctl", "start", "misakas-acme.service"], check=False)
+            if res.returncode != 0:
+                raise click.ClickException(
+                    "misakas-acme.service failed; check 'journalctl -u misakas-acme -n 50'."
+                )
     subprocess.run(["systemctl", "start", *_enabled_units(cfg)], check=True)
 
 
