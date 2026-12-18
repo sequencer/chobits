@@ -5,96 +5,146 @@
   outputs = { self, nixpkgs, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
-      forEachSystem = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
+      forEachSystem =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (import nixpkgs {
+            inherit system;
+            overlays = [ self.overlays.default ];
+          })
+        );
     in {
-      packages = forEachSystem (pkgs:
-        let
-          fs = pkgs.lib.fileset;
-          misakas = pkgs.rustPlatform.buildRustPackage {
-            pname = "misakas";
-            version = "0.1.0";
-            src = fs.toSource {
-              root = ./.;
-              fileset = fs.unions [
-                ./Cargo.toml
-                ./Cargo.lock
-                ./src
-                ./sql
-                ./workers
-              ];
-            };
-            cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
-            buildInputs = [ pkgs.sqlite ];
-            postInstall = ''
-              mkdir -p "$out/lib/misakas"
-              cp workers/misaka_worker.py "$out/lib/misakas/misaka_worker.py"
-              for script in misaka-worker-codex misaka-worker-meka misaka-worker-agy; do
-                install -m 0755 "workers/$script" "$out/bin/$script"
-                substituteInPlace "$out/bin/$script" \
-                  --replace-fail "#!/usr/bin/env python3" "#!${pkgs.python3}/bin/python3"
-                wrapProgram "$out/bin/$script" \
-                  --prefix PYTHONPATH : "$out/lib/misakas"
-              done
-            '';
-            # Unit & integration tests run via `cargo test` and NixOS VMs (`checks.<system>.*`).
-            doCheck = false;
-          };
+      overlays = {
+        default = import ./nix/overlay.nix;
+        misakas = self.overlays.default;
+      };
 
-          studio = pkgs.buildNpmPackage {
-            pname = "misakas-studio";
-            version = "0.1.0";
-            nodejs = pkgs.nodejs_24;
-            src = fs.toSource {
-              root = ./studio;
-              fileset = fs.unions [
-                ./studio/package.json
-                ./studio/package-lock.json
-                ./studio/index.html
-                ./studio/tsconfig.json
-                ./studio/vite.config.ts
-                ./studio/src
-              ];
-            };
-            npmDepsHash = "sha256-yyYyud69vrklRPaYhlctWQuei+3jClSP+xuHfic44mQ=";
-            npmBuildScript = "build";
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out/share/misakas"
-              cp -r dist "$out/share/misakas/studio"
-              runHook postInstall
-            '';
-          };
-        in {
-          inherit misakas studio;
-          default = misakas;
-        });
+      packages = forEachSystem (pkgs: {
+        inherit (pkgs)
+          misakas
+          misakas-studio
+          misakas-workers
+          misakactl
+          ;
+        default = pkgs.misakas;
+
+        site-container-tarball = (nixpkgs.lib.nixosSystem {
+          system = pkgs.stdenv.hostPlatform.system;
+          modules = [
+            { nixpkgs.overlays = [ self.overlays.default ]; }
+            ./nix/containers/site.nix
+          ];
+        }).config.system.build.tarball;
+
+        worker-container-tarball = (nixpkgs.lib.nixosSystem {
+          system = pkgs.stdenv.hostPlatform.system;
+          modules = [
+            { nixpkgs.overlays = [ self.overlays.default ]; }
+            ./nix/containers/worker.nix
+          ];
+        }).config.system.build.tarball;
+      });
 
       nixosModules = {
-        misakas = import ./nix/module.nix { inherit self; };
-        bao = import ./nix/bao-module.nix { inherit self; };
+        misakas = ./nix/modules/misakas.nix;
+        stack = ./nix/modules/stack.nix;
+        bao = ./nix/modules/bao.nix;
         default = self.nixosModules.misakas;
       };
 
       checks = forEachSystem (pkgs: {
         federation-demo = import ./nix/federation-demo.nix {
           inherit pkgs;
-          misakasPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.misakas;
+          misakasPkg = pkgs.misakas;
           misakasModule = self.nixosModules.misakas;
         };
 
         local-deployment = import ./nix/local-deployment-test.nix {
           inherit pkgs;
-          misakasPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.misakas;
+          misakasPkg = pkgs.misakas;
           misakasModule = self.nixosModules.misakas;
         };
 
         spiffe-openbao = import ./nix/spiffe-openbao-test.nix {
           inherit pkgs;
-          misakasPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.misakas;
+          misakasPkg = pkgs.misakas;
           misakasModule = self.nixosModules.misakas;
           baoModule = self.nixosModules.bao;
         };
+
+        stack-integration = import ./nix/stack-test.nix {
+          inherit pkgs;
+          stackModule = self.nixosModules.stack;
+        };
+
+        stack-schema =
+          let
+            evalSample =
+              extra:
+              nixpkgs.lib.nixosSystem {
+                system = pkgs.stdenv.hostPlatform.system;
+                modules = [
+                  { nixpkgs.overlays = [ self.overlays.default ]; }
+                  self.nixosModules.stack
+                  { boot.isContainer = true; }
+                  extra
+                ];
+              };
+
+            defaultEval = evalSample { };
+            sampleEval = evalSample {
+              services.misakas.stack = {
+                enable = true;
+                domain = "misakas.example.com";
+                idpDomain = "id.example.com";
+                site = {
+                  id = "team-a";
+                  admins = [ "oidc:https://id.example.com/oauth2/openid/misakas|sub-1" ];
+                };
+                acme = {
+                  email = "admin@example.com";
+                  provider = "cloudflare";
+                  tokenEnvVar = "CF_DNS_API_TOKEN";
+                };
+              };
+            };
+
+            failedAssertions = map (a: a.message) (
+              builtins.filter (a: !a.assertion) sampleEval.config.assertions
+            );
+
+            defaultJson = pkgs.writeText "stack-default.json" (
+              builtins.toJSON defaultEval.config.services.misakas.stack._exportedConfig
+            );
+            sampleJson = pkgs.writeText "stack-sample.json" (
+              builtins.toJSON sampleEval.config.services.misakas.stack._exportedConfig
+            );
+            assertionsJson = pkgs.writeText "stack-assertions.json" (builtins.toJSON failedAssertions);
+            py = pkgs.python3.withPackages (p: [ p.jsonschema ]);
+          in
+          pkgs.runCommand "check-stack-schema" { } ''
+            ${py}/bin/python3 - <<'PY'
+            import json
+            import sys
+            import jsonschema
+
+            with open("${assertionsJson}", "r", encoding="utf-8") as f:
+                failed = json.load(f)
+            if failed:
+                sys.stderr.write(f"Failed NixOS assertions: {failed}\n")
+                sys.exit(1)
+
+            with open("${./schema/stack.schema.json}", "r", encoding="utf-8") as f:
+                schema = json.load(f)
+
+            for path in ("${defaultJson}", "${sampleJson}"):
+                with open(path, "r", encoding="utf-8") as f:
+                    doc = json.load(f)
+                jsonschema.Draft202012Validator(schema).validate(doc)
+            PY
+            touch "$out"
+          '';
       });
 
       apps = forEachSystem (pkgs:

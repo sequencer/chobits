@@ -1,15 +1,8 @@
-{ self ? null }:
 { config, lib, pkgs, ... }:
 
 let
   cfg = config.services.misakas;
   dirCfg = config.services.misaka-directory;
-
-  defaultPkg =
-    if self != null then
-      self.packages.${pkgs.stdenv.hostPlatform.system}.misakas
-    else
-      pkgs.misakas;
 
   spiffeOptions = {
     enable = lib.mkEnableOption "SPIFFE X.509-SVID mTLS identity via SPIRE Workload API";
@@ -476,11 +469,12 @@ in
   options.services.misakas = {
     enable = lib.mkEnableOption "Misakas federation site server";
 
-    package = lib.mkOption {
-      type = lib.types.package;
-      default = defaultPkg;
-      defaultText = lib.literalExpression "pkgs.misakas";
-      description = "The Misakas package providing `misakas`, `misaka-worker-codex`, `misaka-worker-meka`, `misaka-worker-agy`, and `misaka-directory`.";
+    package = lib.mkPackageOption pkgs "misakas" {
+      extraDescription = "Must provide `misakas` and `misaka-directory`.";
+    };
+
+    workersPackage = lib.mkPackageOption pkgs "misakas-workers" {
+      extraDescription = "Must provide `misaka-worker-codex`, `misaka-worker-meka`, and `misaka-worker-agy`.";
     };
 
     listenAddress = lib.mkOption {
@@ -800,11 +794,8 @@ in
   options.services.misaka-directory = {
     enable = lib.mkEnableOption "Misakas shared federation directory service";
 
-    package = lib.mkOption {
-      type = lib.types.package;
-      default = defaultPkg;
-      defaultText = lib.literalExpression "pkgs.misakas";
-      description = "The Misakas package providing `misaka-directory`.";
+    package = lib.mkPackageOption pkgs "misakas" {
+      extraDescription = "Must provide `misaka-directory`.";
     };
 
     listenAddress = lib.mkOption {
@@ -1034,7 +1025,7 @@ in
               WorkingDirectory = cfg.mekaWorker.workingDirectory;
               ExecStart = mkExecStart {
                 name = "misaka-meka-start";
-                bin = "${cfg.package}/bin/misaka-worker-meka";
+                bin = lib.getExe' cfg.workersPackage "misaka-worker-meka";
                 tokenFile = cfg.mekaWorker.workerTokenFile;
               };
               Restart = "on-failure";
@@ -1139,7 +1130,7 @@ in
               WorkingDirectory = wcfg.workingDirectory;
               ExecStart = mkExecStart {
                 name = "misaka-codex-${name}-start";
-                bin = "${cfg.package}/bin/misaka-worker-codex";
+                bin = lib.getExe' cfg.workersPackage "misaka-worker-codex";
                 tokenFile = wcfg.workerTokenFile;
               };
               Restart = "on-failure";
@@ -1205,7 +1196,7 @@ in
               WorkingDirectory = wcfg.workingDirectory;
               ExecStart = mkExecStart {
                 name = "misaka-agy-${name}-start";
-                bin = "${cfg.package}/bin/misaka-worker-agy";
+                bin = lib.getExe' cfg.workersPackage "misaka-worker-agy";
                 tokenFile = wcfg.workerTokenFile;
               };
               Restart = "on-failure";

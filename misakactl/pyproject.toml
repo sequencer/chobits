@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "misakactl"
+version = "0.1.0"
+description = "Unified stack configuration and service control CLI for Misakas"
+requires-python = ">=3.11"
+dependencies = [
+  "click>=8.1",
+  "jsonschema>=4.20",
+  "tomli-w>=1.0",
+]
+
+[project.scripts]
+misakactl = "misakactl.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["misakactl*"]
+
+[tool.setuptools.package-data]
+misakactl = ["stack.schema.json"]

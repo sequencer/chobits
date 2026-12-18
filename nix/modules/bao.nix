@@ -1,15 +1,8 @@
-{ self ? null }:
 { config, lib, pkgs, ... }:
 
 let
   mcpCfg = config.services.misaka-bao-mcp;
   gateCfg = config.services.misaka-bao-gate;
-
-  defaultPkg =
-    if self != null then
-      self.packages.${pkgs.stdenv.hostPlatform.system}.misakas
-    else
-      pkgs.misakas;
 
   spiffeOptions = {
     enable = lib.mkEnableOption "SPIFFE X.509-SVID mTLS identity via SPIRE Workload API";
@@ -56,11 +49,8 @@ in
   options.services.misaka-bao-mcp = {
     enable = lib.mkEnableOption "Standalone SPIFFE + OpenBao Streamable HTTP MCP daemon (`misaka-bao-mcp`)";
 
-    package = lib.mkOption {
-      type = lib.types.package;
-      default = defaultPkg;
-      defaultText = lib.literalExpression "pkgs.misakas";
-      description = "The Misakas package providing `misaka-bao-mcp`.";
+    package = lib.mkPackageOption pkgs "misakas" {
+      extraDescription = "Must provide `misaka-bao-mcp`.";
     };
 
     listenAddress = lib.mkOption {
@@ -222,11 +212,8 @@ in
   options.services.misaka-bao-gate = {
     enable = lib.mkEnableOption "Misakas OpenBao Control-Group IM approval gate (`misaka-bao-gate`)";
 
-    package = lib.mkOption {
-      type = lib.types.package;
-      default = defaultPkg;
-      defaultText = lib.literalExpression "pkgs.misakas";
-      description = "The Misakas package providing `misaka-bao-gate`.";
+    package = lib.mkPackageOption pkgs "misakas" {
+      extraDescription = "Must provide `misaka-bao-gate`.";
     };
 
     listenAddress = lib.mkOption {

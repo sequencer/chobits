@@ -1,0 +1,545 @@
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.services.misakas.stack;
+
+  splitAddr =
+    raw:
+    let
+      m6 = builtins.match "\\[([0-9a-fA-F:%._-]+)]:([0-9]+)" raw;
+      m4 = builtins.match "([^:]+):([0-9]+)" raw;
+    in
+    if m6 != null then
+      {
+        host = builtins.elemAt m6 0;
+        port = lib.toInt (builtins.elemAt m6 1);
+      }
+    else if m4 != null then
+      {
+        host = builtins.elemAt m4 0;
+        port = lib.toInt (builtins.elemAt m4 1);
+      }
+    else
+      null;
+
+  siteAddr = splitAddr cfg.site.listenAddr;
+  siteHost = if siteAddr != null then siteAddr.host else "127.0.0.1";
+  sitePort = if siteAddr != null then siteAddr.port else 8787;
+
+  kanidmOrigin = if cfg.kanidm.origin != "" then cfg.kanidm.origin else "https://${cfg.idpDomain}";
+  kanidmIssuer = "${lib.removeSuffix "/" kanidmOrigin}/oauth2/openid/${cfg.kanidm.oauth2ClientId}";
+
+  legoCertPaths =
+    domain:
+    let
+      stem = builtins.replaceStrings [ "*" ] [ "_" ] domain;
+    in
+    {
+      crt = "${cfg.acme.certDir}/certificates/${stem}.crt";
+      key = "${cfg.acme.certDir}/certificates/${stem}.key";
+    };
+
+  idpCert = legoCertPaths cfg.idpDomain;
+  appCert = legoCertPaths cfg.domain;
+
+  exportedConfig = {
+    domain = cfg.domain;
+    idp_domain = cfg.idpDomain;
+    site = {
+      id = cfg.site.id;
+      listen_addr = cfg.site.listenAddr;
+      allow_non_loopback = cfg.site.allowNonLoopback;
+      state_dir = cfg.site.stateDir;
+      runtime_dir = cfg.site.runtimeDir;
+      workspaces_dir = cfg.site.workspacesDir;
+      managed_workers = cfg.site.managedWorkers;
+      admins = cfg.site.admins;
+      extra_config = cfg.site.extraConfig;
+    };
+    acme = {
+      email = cfg.acme.email;
+      provider = cfg.acme.provider;
+      token_env_var = cfg.acme.tokenEnvVar;
+      token_file = cfg.acme.tokenFile;
+      resolvers = cfg.acme.resolvers;
+      staging = cfg.acme.staging;
+      server = cfg.acme.server;
+      cert_dir = cfg.acme.certDir;
+    };
+    caddy = {
+      enabled = cfg.caddy.enabled;
+      http_port = cfg.caddy.httpPort;
+      https_port = cfg.caddy.httpsPort;
+      extra_config = cfg.caddy.extraConfig;
+    };
+    kanidm = {
+      bind_address = cfg.kanidm.bindAddress;
+      origin = cfg.kanidm.origin;
+      tls_chain = cfg.kanidm.tlsChain;
+      tls_key = cfg.kanidm.tlsKey;
+      db_path = cfg.kanidm.dbPath;
+      oauth2_client_id = cfg.kanidm.oauth2ClientId;
+      extra_settings = cfg.kanidm.extraSettings;
+    };
+    oauth2_proxy = {
+      http_address = cfg.oauth2Proxy.httpAddress;
+      cookie_domains = cfg.oauth2Proxy.cookieDomains;
+      whitelist_domains = cfg.oauth2Proxy.whitelistDomains;
+      secrets_file = cfg.oauth2Proxy.secretsFile;
+      extra_config = cfg.oauth2Proxy.extraConfig;
+    };
+  };
+
+  stackToml = (pkgs.formats.toml { }).generate "misakas-stack.toml" exportedConfig;
+  extraSiteConfigFile = (pkgs.formats.json { }).generate "misakas-extra-site.json" {
+    site = cfg.site.extraConfig;
+  };
+in
+{
+  imports = [
+    ./misakas.nix
+  ];
+
+  options.services.misakas.stack = {
+    enable = lib.mkEnableOption "Misakas unified site stack (Misakas + Kanidm + oauth2-proxy + Caddy + lego)";
+
+    misakactlPackage = lib.mkPackageOption pkgs "misakactl" { };
+
+    studioPackage = lib.mkPackageOption pkgs "misakas-studio" { };
+
+    domain = lib.mkOption {
+      type = lib.types.singleLineStr;
+      default = "";
+      description = "Primary HTTPS domain serving Misakas Studio (for example `misakas.example.com`).";
+    };
+
+    idpDomain = lib.mkOption {
+      type = lib.types.singleLineStr;
+      default = "";
+      description = "HTTPS domain serving Kanidm WebAuthn login (for example `id.example.com`).";
+    };
+
+    site = {
+      id = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "local";
+        description = "Misakas site identifier.";
+      };
+
+      listenAddr = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "127.0.0.1:8787";
+        description = "Worker and per-turn agent HTTP listener address (`IP:port`).";
+      };
+
+      allowNonLoopback = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow binding `site.listenAddr` to a non-loopback address.";
+      };
+
+      stateDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/misakas";
+        description = "Persistent Misakas state directory.";
+      };
+
+      runtimeDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/misakas";
+        description = "Ephemeral Misakas runtime directory hosting `proxy/http.sock`.";
+      };
+
+      workspacesDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/misakas/workspaces";
+        description = "Root directory for per-thread and per-conversation workspaces.";
+      };
+
+      managedWorkers = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether the Misakas server spawns and supervises local workers.";
+      };
+
+      admins = lib.mkOption {
+        type = lib.types.listOf lib.types.singleLineStr;
+        default = [ ];
+        description = "Site administrator identities (for example `oidc:<issuer>|<sub>`).";
+      };
+
+      extraConfig = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+        description = "Extra settings merged into generated `site` configuration JSON.";
+      };
+    };
+
+    acme = {
+      email = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "";
+        description = "ACME account contact email for `lego`.";
+      };
+
+      provider = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "";
+        description = "`lego` DNS-01 provider code (for example `cloudflare`, `route53`, `hetzner`).";
+      };
+
+      tokenEnvVar = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "";
+        description = "Environment variable name expected by `lego` for the DNS provider token.";
+      };
+
+      tokenFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/etc/misakas/credentials/dns-token";
+        description = "Path to mode-0600 file containing the raw DNS API token.";
+      };
+
+      resolvers = lib.mkOption {
+        type = lib.types.listOf lib.types.singleLineStr;
+        default = [ "1.1.1.1" "8.8.8.8" ];
+        description = "Recursive DNS resolvers used by `lego` during DNS-01 propagation checks.";
+      };
+
+      staging = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Use Let's Encrypt staging ACME directory for testing.";
+      };
+
+      server = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "";
+        description = "Optional custom ACME directory URL (overrides `acme.staging` when non-empty).";
+      };
+
+      certDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/misakas-acme";
+        description = "`lego` state directory storing issued certificates and ACME account keys.";
+      };
+    };
+
+    caddy = {
+      enabled = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Whether Caddy terminates TLS and proxies `domain` and `idpDomain`.";
+      };
+
+      httpPort = lib.mkOption {
+        type = lib.types.port;
+        default = 80;
+        description = "HTTP port bound by Caddy.";
+      };
+
+      httpsPort = lib.mkOption {
+        type = lib.types.port;
+        default = 443;
+        description = "HTTPS port bound by Caddy.";
+      };
+
+      extraConfig = lib.mkOption {
+        type = lib.types.lines;
+        default = "";
+        description = "Optional raw Caddyfile snippet appended to the generated Caddyfile.";
+      };
+    };
+
+    kanidm = {
+      package = lib.mkPackageOption pkgs "kanidm_1_12" { };
+
+      bindAddress = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "127.0.0.1:8443";
+        description = "Loopback bind address for Kanidm HTTPS server.";
+      };
+
+      origin = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "";
+        description = "Kanidm WebAuthn origin URL (defaults to `https://<idpDomain>` when empty).";
+      };
+
+      tlsChain = lib.mkOption {
+        type = lib.types.str;
+        default = "/etc/misakas/kanidm/loopback.crt";
+        description = "Loopback TLS certificate chain path for Kanidm.";
+      };
+
+      tlsKey = lib.mkOption {
+        type = lib.types.str;
+        default = "/etc/misakas/kanidm/loopback.key";
+        description = "Loopback TLS private key path for Kanidm.";
+      };
+
+      dbPath = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/kanidm/kanidm.db";
+        description = "Kanidm SQLite database file path.";
+      };
+
+      oauth2ClientId = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "misakas";
+        description = "OAuth2/OIDC client ID registered in Kanidm.";
+      };
+
+      extraSettings = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+        description = "Additional settings merged into `services.kanidm.server.settings`.";
+      };
+    };
+
+    oauth2Proxy = {
+      httpAddress = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "127.0.0.1:4180";
+        description = "Loopback listen address for `oauth2-proxy`.";
+      };
+
+      cookieDomains = lib.mkOption {
+        type = lib.types.listOf lib.types.singleLineStr;
+        default = [ ];
+        description = "Optional session cookie domains.";
+      };
+
+      whitelistDomains = lib.mkOption {
+        type = lib.types.listOf lib.types.singleLineStr;
+        default = [ ];
+        description = "Optional allowed redirect domains.";
+      };
+
+      secretsFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/etc/misakas/credentials/oauth2-proxy.env";
+        description = "Environment file holding `OAUTH2_PROXY_CLIENT_SECRET` and `OAUTH2_PROXY_COOKIE_SECRET`.";
+      };
+
+      extraConfig = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+        description = "Additional settings merged into `services.oauth2-proxy.extraConfig`.";
+      };
+    };
+
+    _exportedConfig = lib.mkOption {
+      type = lib.types.attrsOf lib.types.anything;
+      readOnly = true;
+      internal = true;
+      default = exportedConfig;
+      description = "Schema-shaped attribute set exported for schema conformance validation.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.domain != "" && cfg.idpDomain != "";
+        message = "services.misakas.stack.domain and services.misakas.stack.idpDomain must be non-empty when enabled.";
+      }
+      {
+        assertion = siteAddr != null;
+        message = "services.misakas.stack.site.listenAddr must be in '<ip>:<port>' or '[<ipv6>]:<port>' form (got '${cfg.site.listenAddr}').";
+      }
+      {
+        assertion =
+          cfg.site.allowNonLoopback
+          || siteHost == "127.0.0.1"
+          || siteHost == "::1"
+          || lib.hasPrefix "127." siteHost;
+        message = "services.misakas.stack.site.listenAddr '${cfg.site.listenAddr}' requires services.misakas.stack.site.allowNonLoopback = true.";
+      }
+      {
+        assertion = cfg.kanidm.dbPath == "/var/lib/kanidm/kanidm.db";
+        message = "services.misakas.stack.kanidm.dbPath must be '/var/lib/kanidm/kanidm.db' on NixOS (services.kanidm.server.settings.db_path is read-only).";
+      }
+      {
+        assertion = (!cfg.caddy.enabled) || (cfg.acme.email != "" && cfg.acme.provider != "" && cfg.acme.tokenEnvVar != "");
+        message = "services.misakas.stack.acme.{email,provider,tokenEnvVar} must be set when caddy.enabled is true.";
+      }
+    ];
+
+    services.misakas = {
+      enable = lib.mkDefault true;
+      siteId = lib.mkDefault cfg.site.id;
+      listenAddress = lib.mkDefault siteHost;
+      port = lib.mkDefault sitePort;
+      allowNonLoopback = lib.mkDefault cfg.site.allowNonLoopback;
+      stateDir = lib.mkDefault cfg.site.stateDir;
+      runtimeDir = lib.mkDefault cfg.site.runtimeDir;
+      studioDist = lib.mkDefault "${cfg.studioPackage}/share/misakas/studio";
+      extraEnvironment =
+        {
+          MISAKAS_MANAGED_WORKERS = lib.mkDefault (if cfg.site.managedWorkers then "1" else "0");
+          MISAKAS_WORKSPACES_DIR = lib.mkDefault cfg.site.workspacesDir;
+        }
+        // lib.optionalAttrs (cfg.site.admins != [ ]) {
+          MISAKAS_SITE_ADMINS = lib.mkDefault (lib.concatStringsSep "," cfg.site.admins);
+        }
+        // lib.optionalAttrs (cfg.site.extraConfig != { }) {
+          MISAKAS_CONFIG_FILE = lib.mkDefault (toString extraSiteConfigFile);
+        };
+    };
+
+    services.kanidm = {
+      package = lib.mkDefault cfg.kanidm.package;
+      server = {
+        enable = lib.mkDefault true;
+        settings = lib.mapAttrs (_: lib.mkDefault) (
+          {
+            domain = cfg.idpDomain;
+            origin = kanidmOrigin;
+            bindaddress = cfg.kanidm.bindAddress;
+            tls_chain = cfg.kanidm.tlsChain;
+            tls_key = cfg.kanidm.tlsKey;
+          }
+          // cfg.kanidm.extraSettings
+        );
+      };
+    };
+
+    services.oauth2-proxy = {
+      enable = lib.mkDefault true;
+      provider = lib.mkDefault "oidc";
+      oidcIssuerUrl = lib.mkDefault kanidmIssuer;
+      clientID = lib.mkDefault cfg.kanidm.oauth2ClientId;
+      keyFile = lib.mkDefault cfg.oauth2Proxy.secretsFile;
+      httpAddress = lib.mkDefault cfg.oauth2Proxy.httpAddress;
+      reverseProxy = lib.mkDefault true;
+      setXauthrequest = lib.mkDefault true;
+      email.domains = lib.mkDefault [ "*" ];
+      scope = lib.mkDefault "openid profile email";
+      cookie.secure = lib.mkDefault true;
+      extraConfig = lib.mapAttrs (_: lib.mkDefault) (
+        {
+          code-challenge-method = "S256";
+          cookie-samesite = "lax";
+          skip-provider-button = true;
+        }
+        // lib.optionalAttrs (cfg.oauth2Proxy.cookieDomains != [ ]) {
+          cookie-domain = cfg.oauth2Proxy.cookieDomains;
+        }
+        // lib.optionalAttrs (cfg.oauth2Proxy.whitelistDomains != [ ]) {
+          whitelist-domain = cfg.oauth2Proxy.whitelistDomains;
+        }
+        // cfg.oauth2Proxy.extraConfig
+      );
+    };
+
+    users.users.${config.services.caddy.user}.extraGroups = lib.mkIf cfg.caddy.enabled [
+      config.services.misakas.proxyGroup
+    ];
+
+    services.caddy = lib.mkIf cfg.caddy.enabled {
+      enable = lib.mkDefault true;
+      globalConfig = lib.mkDefault ''
+        auto_https off
+        http_port ${toString cfg.caddy.httpPort}
+        https_port ${toString cfg.caddy.httpsPort}
+      '';
+      extraConfig = lib.mkDefault cfg.caddy.extraConfig;
+      virtualHosts.${cfg.idpDomain}.extraConfig = lib.mkDefault ''
+        tls ${idpCert.crt} ${idpCert.key}
+        reverse_proxy https://${cfg.kanidm.bindAddress} {
+          transport http {
+            tls_insecure_skip_verify
+          }
+        }
+      '';
+      virtualHosts.${cfg.domain}.extraConfig = lib.mkDefault ''
+        tls ${appCert.crt} ${appCert.key}
+        request_header -x-misakas-*
+        request_header -x-auth-*
+
+        handle /oauth2/* {
+          reverse_proxy ${cfg.oauth2Proxy.httpAddress}
+        }
+
+        handle {
+          forward_auth ${cfg.oauth2Proxy.httpAddress} {
+            uri /oauth2/auth
+            copy_headers X-Auth-Request-User X-Auth-Request-Email
+            @unauthorized status 401
+            handle_response @unauthorized {
+              redir * /oauth2/start?rd={uri}
+            }
+          }
+
+          reverse_proxy unix/${config.services.misakas.proxySocket} {
+            header_up X-Auth-Issuer "${kanidmIssuer}"
+            header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
+            flush_interval -1
+          }
+        }
+      '';
+    };
+
+    systemd.tmpfiles.rules =
+      [
+        "d '/etc/misakas' 0755 root root -"
+        "d '/etc/misakas/credentials' 0700 root root -"
+        "d '/etc/misakas/kanidm' 0750 root kanidm -"
+      ]
+      ++ lib.optional cfg.caddy.enabled "d '${cfg.acme.certDir}' 0750 root ${config.services.caddy.group} -";
+
+    systemd.services.misakas-kanidm-loopback-cert = {
+      description = "Generate loopback TLS certificate for Kanidm";
+      wantedBy = [ "kanidm.service" ];
+      before = [ "kanidm.service" ];
+      unitConfig = {
+        ConditionPathExists = "!${cfg.kanidm.tlsChain}";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        parent_dir="$(dirname ${lib.escapeShellArg cfg.kanidm.tlsChain})"
+        mkdir -p "$parent_dir"
+        chmod 0750 "$parent_dir"
+        chown root:kanidm "$parent_dir"
+        ${lib.getExe pkgs.openssl} req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+          -days 3650 -nodes -subj "/CN=${cfg.idpDomain}" \
+          -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+          -keyout ${lib.escapeShellArg cfg.kanidm.tlsKey} \
+          -out ${lib.escapeShellArg cfg.kanidm.tlsChain}
+        chmod 0644 ${lib.escapeShellArg cfg.kanidm.tlsChain}
+        chmod 0640 ${lib.escapeShellArg cfg.kanidm.tlsKey}
+        chown root:kanidm ${lib.escapeShellArg cfg.kanidm.tlsKey}
+      '';
+    };
+
+    systemd.services.misakas-acme = lib.mkIf cfg.caddy.enabled {
+      description = "Obtain/renew Misakas TLS certificates via lego DNS-01";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      path = [
+        pkgs.lego
+        pkgs.openssl
+        pkgs.coreutils
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe cfg.misakactlPackage} --config ${stackToml} acme-renew --no-reload";
+        ExecStartPost = "+${lib.getExe' pkgs.systemd "systemctl"} try-reload-or-restart caddy.service";
+      };
+    };
+
+    systemd.timers.misakas-acme = lib.mkIf cfg.caddy.enabled {
+      description = "Daily lego DNS-01 certificate renewal for Misakas";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "daily";
+        RandomizedDelaySec = "1h";
+        Persistent = true;
+      };
+    };
+  };
+}

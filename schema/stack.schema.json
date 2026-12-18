@@ -1,0 +1,312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://misakas.dev/schemas/stack.schema.json",
+  "title": "Misakas Stack Configuration",
+  "description": "Canonical configuration schema shared by misakactl and NixOS services.misakas.stack.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "domain",
+    "idp_domain",
+    "site",
+    "acme",
+    "caddy",
+    "kanidm",
+    "oauth2_proxy"
+  ],
+  "properties": {
+    "domain": {
+      "type": "string",
+      "default": "",
+      "description": "Primary HTTPS domain serving Misakas Studio (for example misakas.example.com)."
+    },
+    "idp_domain": {
+      "type": "string",
+      "default": "",
+      "description": "HTTPS domain serving Kanidm WebAuthn login (for example id.example.com)."
+    },
+    "site": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "required": [
+        "id",
+        "listen_addr",
+        "allow_non_loopback",
+        "state_dir",
+        "runtime_dir",
+        "workspaces_dir",
+        "managed_workers",
+        "admins",
+        "extra_config"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "default": "local",
+          "description": "Misakas site identifier."
+        },
+        "listen_addr": {
+          "type": "string",
+          "minLength": 1,
+          "default": "127.0.0.1:8787",
+          "description": "Worker and per-turn agent HTTP listener address (IP:port)."
+        },
+        "allow_non_loopback": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow binding listen_addr to a non-loopback interface."
+        },
+        "state_dir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/var/lib/misakas",
+          "description": "Persistent Misakas state directory (site.db, blobs, credentials)."
+        },
+        "runtime_dir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/run/misakas",
+          "description": "Ephemeral Misakas runtime directory hosting proxy/http.sock."
+        },
+        "workspaces_dir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/var/lib/misakas/workspaces",
+          "description": "Root directory for per-thread and per-conversation workspaces."
+        },
+        "managed_workers": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether the Misakas server spawns and supervises local workers."
+        },
+        "admins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Site administrator identities (for example oidc:<issuer>|<sub>)."
+        },
+        "extra_config": {
+          "type": "object",
+          "additionalProperties": true,
+          "default": {},
+          "description": "Extra keys merged into generated site configuration."
+        }
+      }
+    },
+    "acme": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "required": [
+        "email",
+        "provider",
+        "token_env_var",
+        "token_file",
+        "resolvers",
+        "staging",
+        "server",
+        "cert_dir"
+      ],
+      "properties": {
+        "email": {
+          "type": "string",
+          "default": "",
+          "description": "ACME account contact email for lego."
+        },
+        "provider": {
+          "type": "string",
+          "default": "",
+          "description": "lego DNS-01 provider code (for example cloudflare, route53, hetzner)."
+        },
+        "token_env_var": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable name expected by lego for the DNS provider token (for example CF_DNS_API_TOKEN)."
+        },
+        "token_file": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/etc/misakas/credentials/dns-token",
+          "description": "Path to mode-0600 file containing the raw DNS API token."
+        },
+        "resolvers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [
+            "1.1.1.1",
+            "8.8.8.8"
+          ],
+          "description": "Recursive DNS resolvers used by lego during DNS-01 propagation checks."
+        },
+        "staging": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use Let's Encrypt staging ACME directory for testing."
+        },
+        "server": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom ACME directory URL (overrides acme.staging when non-empty)."
+        },
+        "cert_dir": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/var/lib/misakas-acme",
+          "description": "lego state directory storing issued certificates and ACME account keys."
+        }
+      }
+    },
+    "caddy": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "required": [
+        "enabled",
+        "http_port",
+        "https_port",
+        "extra_config"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether Caddy terminates TLS and proxies domain/idp_domain."
+        },
+        "http_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 80,
+          "description": "HTTP port bound by Caddy."
+        },
+        "https_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 443,
+          "description": "HTTPS port bound by Caddy."
+        },
+        "extra_config": {
+          "type": "string",
+          "default": "",
+          "description": "Optional raw Caddyfile snippet appended to the generated Caddyfile."
+        }
+      }
+    },
+    "kanidm": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "required": [
+        "bind_address",
+        "origin",
+        "tls_chain",
+        "tls_key",
+        "db_path",
+        "oauth2_client_id",
+        "extra_settings"
+      ],
+      "properties": {
+        "bind_address": {
+          "type": "string",
+          "minLength": 1,
+          "default": "127.0.0.1:8443",
+          "description": "Loopback bind address for Kanidm HTTPS server."
+        },
+        "origin": {
+          "type": "string",
+          "default": "",
+          "description": "Kanidm WebAuthn origin URL (defaults to https://<idp_domain> when empty)."
+        },
+        "tls_chain": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/etc/misakas/kanidm/loopback.crt",
+          "description": "Loopback TLS certificate chain path for Kanidm."
+        },
+        "tls_key": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/etc/misakas/kanidm/loopback.key",
+          "description": "Loopback TLS private key path for Kanidm."
+        },
+        "db_path": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/var/lib/kanidm/kanidm.db",
+          "description": "Kanidm SQLite database file path."
+        },
+        "oauth2_client_id": {
+          "type": "string",
+          "minLength": 1,
+          "default": "misakas",
+          "description": "OAuth2/OIDC client ID registered in Kanidm."
+        },
+        "extra_settings": {
+          "type": "object",
+          "additionalProperties": true,
+          "default": {},
+          "description": "Additional settings merged into generated kanidm.toml."
+        }
+      }
+    },
+    "oauth2_proxy": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "required": [
+        "http_address",
+        "cookie_domains",
+        "whitelist_domains",
+        "secrets_file",
+        "extra_config"
+      ],
+      "properties": {
+        "http_address": {
+          "type": "string",
+          "minLength": 1,
+          "default": "127.0.0.1:4180",
+          "description": "Loopback listen address for oauth2-proxy."
+        },
+        "cookie_domains": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Optional session cookie domains."
+        },
+        "whitelist_domains": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Optional allowed redirect domains."
+        },
+        "secrets_file": {
+          "type": "string",
+          "minLength": 1,
+          "default": "/etc/misakas/credentials/oauth2-proxy.env",
+          "description": "Environment file holding OAUTH2_PROXY_CLIENT_SECRET and OAUTH2_PROXY_COOKIE_SECRET."
+        },
+        "extra_config": {
+          "type": "object",
+          "additionalProperties": true,
+          "default": {},
+          "description": "Additional settings merged into generated oauth2-proxy.cfg."
+        }
+      }
+    }
+  }
+}

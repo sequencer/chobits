@@ -1,0 +1,208 @@
+{ config, lib, pkgs, ... }:
+
+{
+  imports = [
+    ./common.nix
+  ];
+
+  networking.hostName = lib.mkDefault "misakas-site";
+
+  environment.systemPackages = [
+    pkgs.misakas
+    pkgs.misakactl
+    pkgs.caddy
+    pkgs.lego
+    pkgs.oauth2-proxy
+    pkgs.kanidm_1_12
+    pkgs.openssl
+    pkgs.sqlite
+    pkgs.curl
+    pkgs.jq
+    pkgs.iproute2
+  ];
+
+  users.groups = {
+    misakas = { };
+    misakas-proxy = { };
+    caddy = { };
+    kanidm = { };
+    oauth2-proxy = { };
+  };
+
+  users.users = {
+    misakas = {
+      isSystemUser = true;
+      group = "misakas";
+      home = "/var/lib/misakas";
+    };
+    caddy = {
+      isSystemUser = true;
+      group = "caddy";
+      extraGroups = [ "misakas-proxy" ];
+      home = "/var/lib/caddy";
+      createHome = true;
+    };
+    kanidm = {
+      isSystemUser = true;
+      group = "kanidm";
+      home = "/var/lib/kanidm";
+    };
+    oauth2-proxy = {
+      isSystemUser = true;
+      group = "oauth2-proxy";
+    };
+  };
+
+  systemd.tmpfiles.rules = [
+    "d /etc/misakas 0755 root root -"
+    "d /etc/misakas/credentials 0700 root root -"
+    "d /etc/misakas/kanidm 0750 root kanidm -"
+    "d /etc/misakas/generated 0755 root root -"
+    "d /etc/misakas/Caddyfile.d 0755 root root -"
+    "d /var/lib/misakas 0750 misakas misakas -"
+    "d /var/lib/misakas/workspaces 0750 misakas misakas -"
+    "d /var/lib/misakas-acme 0750 root caddy -"
+    "d /var/lib/kanidm 0700 kanidm kanidm -"
+    "d /run/misakas 0751 misakas misakas -"
+    "d /run/misakas/proxy 2750 misakas misakas-proxy -"
+  ];
+
+  systemd.services = {
+    misakas-kanidm = {
+      description = "Kanidm WebAuthn Identity Provider (Misakas Stack)";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      wantedBy = [ "multi-user.target" ];
+      unitConfig = {
+        ConditionPathExists = "/etc/misakas/generated/kanidm.toml";
+      };
+      serviceConfig = {
+        User = "kanidm";
+        Group = "kanidm";
+        StateDirectory = "kanidm";
+        StateDirectoryMode = "0700";
+        RuntimeDirectory = "kanidmd";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ "/var/lib/kanidm" ];
+        ExecStart = "${lib.getExe' pkgs.kanidm_1_12 "kanidmd"} server -c /etc/misakas/generated/kanidm.toml";
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+
+    misakas-oauth2-proxy = {
+      description = "oauth2-proxy OIDC bridge (Misakas Stack)";
+      after = [ "network-online.target" "misakas-kanidm.service" ];
+      wants = [ "network-online.target" ];
+      wantedBy = [ "multi-user.target" ];
+      unitConfig = {
+        ConditionPathExists = [
+          "/etc/misakas/generated/oauth2-proxy.cfg"
+          "/etc/misakas/credentials/oauth2-proxy.env"
+        ];
+      };
+      serviceConfig = {
+        User = "oauth2-proxy";
+        Group = "oauth2-proxy";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        LoadCredential = [ "env:/etc/misakas/credentials/oauth2-proxy.env" ];
+        ExecStart = pkgs.writeShellScript "misakas-oauth2-proxy-start" ''
+          set -euo pipefail
+          set -a
+          . "$CREDENTIALS_DIRECTORY/env"
+          set +a
+          exec ${lib.getExe pkgs.oauth2-proxy} --config /etc/misakas/generated/oauth2-proxy.cfg
+        '';
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+
+    misakas = {
+      description = "Misakas site server (Misakas Stack)";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      wantedBy = [ "multi-user.target" ];
+      unitConfig = {
+        ConditionPathExists = "/etc/misakas/generated/misakas.json";
+      };
+      environment = {
+        MISAKAS_STUDIO_DIST = "${pkgs.misakas-studio}/share/misakas/studio";
+      };
+      serviceConfig = {
+        User = "misakas";
+        Group = "misakas";
+        StateDirectory = "misakas";
+        RuntimeDirectory = "misakas";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ExecStart = "${lib.getExe pkgs.misakas} serve --config /etc/misakas/generated/misakas.json --no-workers";
+        Restart = "on-failure";
+        RestartSec = 3;
+      };
+    };
+
+    misakas-caddy = {
+      description = "Caddy TLS reverse proxy (Misakas Stack)";
+      after = [ "network-online.target" "misakas.service" "misakas-oauth2-proxy.service" "misakas-kanidm.service" ];
+      wants = [ "network-online.target" ];
+      wantedBy = [ "multi-user.target" ];
+      unitConfig = {
+        ConditionPathExists = "/etc/misakas/generated/Caddyfile";
+      };
+      serviceConfig = {
+        User = "caddy";
+        Group = "caddy";
+        StateDirectory = "caddy";
+        SupplementaryGroups = [ "misakas-proxy" ];
+        AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ "/run/misakas/proxy" ];
+        ExecStart = "${lib.getExe pkgs.caddy} run --config /etc/misakas/generated/Caddyfile --adapter caddyfile";
+        ExecReload = "${lib.getExe pkgs.caddy} reload --config /etc/misakas/generated/Caddyfile --adapter caddyfile --force";
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+
+    misakas-acme = {
+      description = "Obtain/renew Misakas TLS certificates via lego DNS-01";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      path = [
+        pkgs.lego
+        pkgs.openssl
+        pkgs.coreutils
+      ];
+      unitConfig = {
+        ConditionPathExists = "/etc/misakas/stack.toml";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe pkgs.misakactl} acme-renew --no-reload";
+        ExecStartPost = "+${lib.getExe' pkgs.systemd "systemctl"} try-reload-or-restart misakas-caddy.service";
+      };
+    };
+  };
+
+  systemd.timers.misakas-acme = {
+    description = "Daily lego DNS-01 certificate renewal for Misakas";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "daily";
+      RandomizedDelaySec = "1h";
+      Persistent = true;
+    };
+  };
+}

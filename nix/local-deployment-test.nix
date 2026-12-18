@@ -5,7 +5,7 @@
 #   - Custom Unix user (`alice`) + zero-setup embedded SQLite storage (`<stateDir>/site.db`)
 #   - Runtime `environmentFile` (`MISAKAS_WORKER_TOKEN`) enforcement on worker HTTP endpoints
 #   - Local shared `misaka-directory` registration, discovery, and SQLite durability across restart
-{ pkgs, misakasPkg, misakasModule ? import ./module.nix { } }:
+{ pkgs, misakasPkg, misakasModule ? ./modules/misakas.nix }:
 
 pkgs.testers.runNixOSTest {
   name = "misakas-local-deployment";

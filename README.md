@@ -31,7 +31,7 @@ Rust binaries ([Cargo.toml](Cargo.toml)):
   (`bao_list`, `bao_exec`).
 - [`misaka-bao-gate`](src/bin/misaka-bao-gate.rs) — standalone OpenBao `control_group` ↔ human IM approval bridge.
 
-Python stdlib worker adapters (`workers/`, packaged into `bin/` by [flake.nix](flake.nix), sharing
+Python stdlib worker adapters (`workers/`, packaged separately as `packages.<system>.misakas-workers` by [pkgs/workers/package.nix](pkgs/workers/package.nix), sharing
 [`workers/misaka_worker.py`](workers/misaka_worker.py)):
 
 - [`misaka-worker-codex`](workers/misaka-worker-codex) — drives `codex app-server --listen stdio://`.
@@ -110,10 +110,11 @@ PYTHONPATH=workers MISAKAS_HARNESS_NAME=codex workers/misaka-worker-codex
 
 ## NixOS
 
-The flake exports `nixosModules.misakas` (`nixosModules.default`) and `nixosModules.bao`:
+The flake exports `overlays.default`, `nixosModules.misakas` (`nixosModules.default`), `nixosModules.stack`, and `nixosModules.bao`:
 
 ```nix
 # In your NixOS flake configuration (inputs.misakas.url = "github:xinpian-tech/misakas"):
+nixpkgs.overlays = [ inputs.misakas.overlays.default ];
 imports = [
   inputs.misakas.nixosModules.default
   inputs.misakas.nixosModules.bao # optional: standalone OpenBao MCP & IM approval gate
@@ -132,7 +133,7 @@ services.misakas = {
 };
 ```
 
-See [nix/module.nix](nix/module.nix) and [nix/bao-module.nix](nix/bao-module.nix) for `agyWorkers`, `mekaWorker`,
+See [nix/modules/misakas.nix](nix/modules/misakas.nix), [nix/modules/stack.nix](nix/modules/stack.nix), and [nix/modules/bao.nix](nix/modules/bao.nix) for `agyWorkers`, `mekaWorker`,
 external `mcpServers`, `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxChars}`.
 
 ## Verify

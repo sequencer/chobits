@@ -10,7 +10,7 @@
 # Both `misaka-codex` and `misaka-meka` are the REAL compiled worker binaries speaking their
 # real native protocols (Codex app-server stdio JSON-RPC and Meka `/v1/sessions` HTTP API)
 # against offline deterministic harness emulators inside the NixOS VM sandbox.
-{ pkgs, misakasPkg, misakasModule ? import ./module.nix { } }:
+{ pkgs, misakasPkg, misakasModule ? ./modules/misakas.nix }:
 
 let
   # Offline Codex app-server stdio JSON-RPC emulator for the NixOS VM sandbox.

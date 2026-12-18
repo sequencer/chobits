@@ -5,7 +5,7 @@
 #   - Standalone `misaka-bao-mcp` daemon holding the OpenBao identity (`siteB` worker configures MCP URL only)
 #   - `bubblewrap` sandbox isolation (`/run/spire` & `/run/openbao` masked; secret env vars scrubbed)
 #   - Dual human approval gates: Misakas `fed_holds` (Gate 1) + OpenBao `control_group` -> IM (Gate 2)
-{ pkgs, misakasPkg, misakasModule ? import ./module.nix { }, baoModule ? import ./bao-module.nix { } }:
+{ pkgs, misakasPkg, misakasModule ? ./modules/misakas.nix, baoModule ? ./modules/bao.nix }:
 
 let
   trustDomain = "misakas.internal";
