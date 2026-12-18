@@ -1500,7 +1500,8 @@ fn format_thread_wake_context(
     let mut out = format!(
         "[Wake-up Context]\nOriginal wake-up message: {api_link} ({canonical_uri}; {})\n\
          Thread API: GET {api_link}\n\
-         Discover API: GET {server_url}/fed/v1/discover",
+         Discover API: GET {server_url}/fed/v1/discover\n\
+         Workspace files: save shareable files/images in this workspace and reference them as misaka-file://<rel_path>",
         details.join(" · ")
     );
     let tok = agent_token.trim();

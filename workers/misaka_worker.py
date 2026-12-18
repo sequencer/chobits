@@ -1131,6 +1131,7 @@ def format_thread_wake_context(
         f"Original wake-up message: {http_api_url} ({' · '.join(details)})",
         f"Thread API: GET {thread_get_url}",
         f"Discover API: GET {discover_url}",
+        "Workspace files: save shareable files/images in this workspace and reference them as misaka-file://<rel_path>",
     ]
     if agent_token:
         lines.append(

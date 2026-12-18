@@ -2184,6 +2184,24 @@ button.gl-spine-connector.is-connector-hover::before {
   font-size: 12.5px;
 }
 .gl-note-body pre code { background: transparent; padding: 0; }
+.md-image-link {
+  display: inline-block;
+  max-width: 100%;
+  margin: 6px 0;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  vertical-align: middle;
+}
+.md-image {
+  display: block;
+  max-width: 100%;
+  max-height: 480px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
 
 .gl-note-attachments {
   padding: 8px 14px;
@@ -2192,6 +2210,32 @@ button.gl-spine-connector.is-connector-hover::before {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+.gl-note-image-gallery {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+.gl-note-image-card {
+  display: block;
+  max-width: min(100%, 360px);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.gl-note-image-card:hover {
+  border-color: var(--blue-border);
+}
+.gl-note-image-thumb {
+  display: block;
+  max-width: 100%;
+  max-height: 280px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
 }
 .gl-att-chip {
   display: inline-flex;
@@ -2204,13 +2248,16 @@ button.gl-spine-connector.is-connector-hover::before {
   font-size: 12px;
   max-width: 100%;
 }
-button.gl-att-chip.is-clickable {
+button.gl-att-chip.is-clickable,
+a.gl-att-chip.is-clickable {
   cursor: pointer;
   font-weight: 400;
   padding: 4px 8px;
   color: var(--text);
+  text-decoration: none;
 }
-button.gl-att-chip.is-clickable:hover {
+button.gl-att-chip.is-clickable:hover,
+a.gl-att-chip.is-clickable:hover {
   border-color: var(--blue-border);
   background: var(--blue-bg);
 }

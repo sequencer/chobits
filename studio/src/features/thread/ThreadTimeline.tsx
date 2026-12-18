@@ -5,7 +5,9 @@ import {
   ChevronDown,
   ChevronRight,
   CornerLeftUp,
+  Download,
   FileCode2,
+  Image as ImageIcon,
   Minus,
   Plus,
   ShieldAlert,
@@ -31,6 +33,11 @@ import {
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
+import {
+  extractEmbeddedBlobShas,
+  parseMisakaBlobUri,
+  resolveBlobHttpUrl,
+} from '../../lib/blobUri';
 import { InlineMentionText, MarkdownBody } from '../../lib/markdownLite';
 import {
   ancestorSeqsOf,
@@ -941,38 +948,114 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
               <div className="gl-note-body">
                 <MarkdownBody
                   text={post.body}
+                  attachments={post.attachments}
                   onOpenFile={(path) => openAttachmentInEditor(thread.id, path)}
                   onJumpSeq={jumpToPostSeq}
                 />
               </div>
 
-              {post.attachments.length > 0 && (
-                <div className="gl-note-attachments">
-                  {post.attachments.map((att) =>
-                    att.isText ? (
-                      <button
-                        key={att.uri}
-                        type="button"
-                        className="gl-att-chip is-clickable"
-                        title={t('openAttachmentTitle', { path: att.path })}
-                        onClick={() => openAttachmentInEditor(thread.id, att.path)}
-                      >
-                        <FileCode2 size={13} aria-hidden="true" />
-                        <strong>{att.path}</strong>
-                        <span className="gl-att-uri">{att.uri}</span>
-                        <span className="gl-badge">{att.size}</span>
-                        <span className="gl-att-open-hint">{t('openAttachmentHint')}</span>
-                      </button>
-                    ) : (
-                      <span key={att.uri} className="gl-att-chip">
-                        <strong>{att.path}</strong>
-                        <span className="gl-att-uri">{att.uri}</span>
-                        <span className="gl-badge">{att.size}</span>
-                      </span>
-                    ),
-                  )}
-                </div>
-              )}
+              {post.attachments.length > 0 && (() => {
+                const embeddedShas = extractEmbeddedBlobShas(post.body);
+                const unembeddedImages = post.attachments
+                  .map((att) => {
+                    if (att.kind !== 'image') return null;
+                    const parsed = parseMisakaBlobUri(att.uri);
+                    const blobUrl = resolveBlobHttpUrl(att.uri);
+                    if (!parsed || !blobUrl || embeddedShas.has(parsed.sha256)) {
+                      return null;
+                    }
+                    return { att, blobUrl };
+                  })
+                  .filter((entry): entry is { att: (typeof post.attachments)[number]; blobUrl: string } => entry !== null);
+
+                return (
+                  <div className="gl-note-attachments">
+                    {unembeddedImages.length > 0 && (
+                      <div className="gl-note-image-gallery">
+                        {unembeddedImages.map(({ att, blobUrl }) => (
+                          <a
+                            key={`img-${att.uri}`}
+                            href={blobUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="gl-note-image-card"
+                            title={att.name}
+                          >
+                            <img
+                              src={blobUrl}
+                              alt={att.name}
+                              className="gl-note-image-thumb"
+                              loading="lazy"
+                            />
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                    {post.attachments.map((att) => {
+                      if (att.isText) {
+                        return (
+                          <button
+                            key={att.uri}
+                            type="button"
+                            className="gl-att-chip is-clickable"
+                            title={t('openAttachmentTitle', { path: att.path })}
+                            onClick={() => openAttachmentInEditor(thread.id, att.path)}
+                          >
+                            <FileCode2 size={13} aria-hidden="true" />
+                            <strong>{att.path}</strong>
+                            <span className="gl-att-uri">{att.uri}</span>
+                            <span className="gl-badge">{att.size}</span>
+                            <span className="gl-att-open-hint">{t('openAttachmentHint')}</span>
+                          </button>
+                        );
+                      }
+                      const blobUrl = resolveBlobHttpUrl(att.uri);
+                      if (att.kind === 'image' && blobUrl) {
+                        return (
+                          <a
+                            key={att.uri}
+                            href={blobUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="gl-att-chip is-clickable"
+                            title={att.name}
+                          >
+                            <ImageIcon size={13} aria-hidden="true" />
+                            <strong>{att.path}</strong>
+                            <span className="gl-att-uri">{att.uri}</span>
+                            <span className="gl-badge">{att.size}</span>
+                          </a>
+                        );
+                      }
+                      if (blobUrl) {
+                        return (
+                          <a
+                            key={att.uri}
+                            href={blobUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            download={att.name}
+                            className="gl-att-chip is-clickable"
+                            title={att.name}
+                          >
+                            <Download size={13} aria-hidden="true" />
+                            <strong>{att.path}</strong>
+                            <span className="gl-att-uri">{att.uri}</span>
+                            <span className="gl-badge">{att.size}</span>
+                          </a>
+                        );
+                      }
+                      return (
+                        <span key={att.uri} className="gl-att-chip">
+                          <strong>{att.path}</strong>
+                          <span className="gl-att-uri">{att.uri}</span>
+                          <span className="gl-badge">{att.size}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </article>
           </div>
         </div>

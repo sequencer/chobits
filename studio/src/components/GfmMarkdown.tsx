@@ -1,8 +1,9 @@
 import { Children, isValidElement, useContext, useMemo, type ReactNode } from 'react';
-import ReactMarkdown, { type Components } from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { StudioContext } from '../api/studioContext';
 import { isDeletedSentinelAddress } from '../api/wakePlan';
+import { resolveBlobHttpUrl } from '../lib/blobUri';
 import {
   DELETED_ACCOUNT_LABEL,
   formatVisibleName,
@@ -213,6 +214,23 @@ function makeGfmComponents(
         </a>
       );
     },
+    img({ src, alt, title, ...props }) {
+      if (!src) {
+        return null;
+      }
+      const isExternal = src.startsWith('http://') || src.startsWith('https://');
+      return (
+        <img
+          src={src}
+          alt={alt ?? ''}
+          title={title}
+          className="md-image"
+          loading="lazy"
+          referrerPolicy={isExternal ? 'no-referrer' : undefined}
+          {...props}
+        />
+      );
+    },
   };
 }
 
@@ -232,7 +250,15 @@ export function GfmMarkdown({ text }: GfmMarkdownProps) {
   const components = makeGfmComponents(tocByLine, fallbackIds, identities, hasStudio);
 
   return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={components}
+      urlTransform={(url) =>
+        url.startsWith('misaka-blob://')
+          ? (resolveBlobHttpUrl(url) ?? '')
+          : defaultUrlTransform(url)
+      }
+    >
       {text}
     </ReactMarkdown>
   );

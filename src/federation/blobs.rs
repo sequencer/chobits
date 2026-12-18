@@ -5,6 +5,7 @@ use crate::federation::crypto::sha256_hex;
 use crate::federation::types::{AttachmentManifest, FedError, FedResult};
 use crate::federation::workspace_fs::{
     open_contained_file_in_root_read, open_contained_workspace_file_read, sanitize_rel_path,
+    thread_workspace_dir,
 };
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -118,12 +119,19 @@ pub fn guess_media_type(name: &str) -> &'static str {
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
+        Some("avif") => "image/avif",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
         Some("pdf") => "application/pdf",
         Some("tar") => "application/x-tar",
         Some("gz" | "tgz") => "application/gzip",
         Some("zip") => "application/zip",
         _ => "application/octet-stream",
     }
+}
+
+pub fn is_image_filename(name: &str) -> bool {
+    guess_media_type(name).starts_with("image/")
 }
 
 /// Compute byte ranges of Markdown fenced code blocks (```` ``` ```` / `~~~`) and inline code spans (`` `...` ``).
@@ -274,6 +282,269 @@ pub fn extract_misaka_file_refs(text: &str) -> Vec<MisakaFileRef> {
         });
         cursor = end.max(start + MISAKA_FILE_PREFIX.len());
     }
+    refs
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn strip_workspace_root(
+    abs_str: &str,
+    workspace_root: &Path,
+    canon_root: Option<&Path>,
+) -> Option<String> {
+    let abs_path = Path::new(abs_str);
+    let rel = abs_path
+        .strip_prefix(workspace_root)
+        .ok()
+        .or_else(|| canon_root.and_then(|cr| abs_path.strip_prefix(cr).ok()))?;
+    let rel_str = rel.to_str()?.trim_start_matches('/');
+    if rel_str.is_empty() {
+        return None;
+    }
+    Some(rel_str.to_string())
+}
+
+fn resolve_workspace_image_rel_path(
+    raw_dest: &str,
+    workspace_root: &Path,
+    canon_root: Option<&Path>,
+) -> Option<String> {
+    let trimmed = raw_dest.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for ignored_prefix in [
+        "misaka-file://",
+        "misaka-blob://",
+        "misaka-thread://",
+        "misaka-mail://",
+        "https://",
+        "http://",
+        "data:",
+        "mailto:",
+        "javascript:",
+    ] {
+        if lower.starts_with(ignored_prefix) {
+            return None;
+        }
+    }
+
+    let rel = if lower.starts_with("file://") {
+        let after_scheme = &trimmed[7..];
+        let path_part = if after_scheme.len() >= 10
+            && after_scheme[..9].eq_ignore_ascii_case("localhost")
+            && after_scheme.as_bytes()[9] == b'/'
+        {
+            &after_scheme[9..]
+        } else {
+            after_scheme
+        };
+        if !path_part.starts_with('/') {
+            return None;
+        }
+        let decoded = percent_decode_utf8(path_part)?;
+        strip_workspace_root(&decoded, workspace_root, canon_root)?
+    } else if trimmed.starts_with('/') {
+        let decoded = if trimmed.contains('%') {
+            percent_decode_utf8(trimmed).unwrap_or_else(|| trimmed.to_string())
+        } else {
+            trimmed.to_string()
+        };
+        strip_workspace_root(&decoded, workspace_root, canon_root)?
+    } else {
+        let mut rel = if trimmed.contains('%') {
+            percent_decode_utf8(trimmed).unwrap_or_else(|| trimmed.to_string())
+        } else {
+            trimmed.to_string()
+        };
+        while let Some(stripped) = rel.strip_prefix("./") {
+            rel = stripped.to_string();
+        }
+        if rel.is_empty() {
+            return None;
+        }
+        rel
+    };
+
+    if !is_image_filename(&rel) {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Extract Markdown image `![alt](dest)` references pointing to image files inside `workspace_root`
+/// (relative paths, contained absolute paths, or contained `file://` URIs) outside Markdown
+/// fenced code blocks and inline code spans. Paths outside `workspace_root` are left untouched.
+pub fn extract_markdown_image_workspace_refs(
+    text: &str,
+    workspace_root: &Path,
+) -> Vec<MisakaFileRef> {
+    let code_ranges = markdown_code_ranges(text);
+    let canon_root = std::fs::canonicalize(workspace_root).ok();
+    let bytes = text.as_bytes();
+    let mut refs = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_idx) = text[cursor..].find("![") {
+        let start = cursor + rel_idx;
+        if offset_in_ranges(start, &code_ranges) {
+            cursor = start + 2;
+            continue;
+        }
+
+        // Parse `[alt]` on a single line, honoring `\` escapes.
+        let mut pos = start + 2;
+        let mut close_bracket = None;
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b == b'\\' && pos + 1 < bytes.len() && !matches!(bytes[pos + 1], b'\n' | b'\r') {
+                pos += 2;
+                continue;
+            }
+            if matches!(b, b'\n' | b'\r') {
+                break;
+            }
+            if b == b']' {
+                close_bracket = Some(pos);
+                break;
+            }
+            pos += 1;
+        }
+        let Some(bracket_end) = close_bracket else {
+            cursor = start + 2;
+            continue;
+        };
+        if bytes.get(bracket_end + 1) != Some(&b'(') {
+            cursor = start + 2;
+            continue;
+        }
+
+        let mut p = bracket_end + 2;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        let dest_start = p;
+        let (dest_end, raw_inner, after_dest) = if bytes.get(p) == Some(&b'<') {
+            p += 1;
+            let mut gt_pos = None;
+            while p < bytes.len() {
+                let b = bytes[p];
+                if matches!(b, b'\n' | b'\r' | b'<') {
+                    break;
+                }
+                if b == b'>' {
+                    gt_pos = Some(p);
+                    break;
+                }
+                p += 1;
+            }
+            let Some(gt) = gt_pos else {
+                cursor = start + 2;
+                continue;
+            };
+            (gt + 1, &text[dest_start + 1..gt], gt + 1)
+        } else {
+            let mut depth = 0usize;
+            while p < bytes.len() {
+                let b = bytes[p];
+                if matches!(b, b'\n' | b'\r' | b' ' | b'\t') {
+                    break;
+                }
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                p += 1;
+            }
+            (p, &text[dest_start..p], p)
+        };
+
+        // Verify optional title and closing `)` on the same line.
+        let mut tail = after_dest;
+        while tail < bytes.len() && matches!(bytes[tail], b' ' | b'\t') {
+            tail += 1;
+        }
+        if tail < bytes.len() && matches!(bytes[tail], b'"' | b'\'') {
+            let quote = bytes[tail];
+            tail += 1;
+            let mut closed_quote = false;
+            while tail < bytes.len() {
+                let b = bytes[tail];
+                if b == b'\\' && tail + 1 < bytes.len() && !matches!(bytes[tail + 1], b'\n' | b'\r')
+                {
+                    tail += 2;
+                    continue;
+                }
+                if matches!(b, b'\n' | b'\r') {
+                    break;
+                }
+                if b == quote {
+                    tail += 1;
+                    closed_quote = true;
+                    break;
+                }
+                tail += 1;
+            }
+            if !closed_quote {
+                cursor = start + 2;
+                continue;
+            }
+            while tail < bytes.len() && matches!(bytes[tail], b' ' | b'\t') {
+                tail += 1;
+            }
+        }
+        if bytes.get(tail) != Some(&b')') {
+            cursor = start + 2;
+            continue;
+        }
+
+        if dest_start < dest_end
+            && !offset_in_ranges(dest_start, &code_ranges)
+            && let Some(rel_path) =
+                resolve_workspace_image_rel_path(raw_inner, workspace_root, canon_root.as_deref())
+        {
+            refs.push(MisakaFileRef {
+                start: dest_start,
+                end: dest_end,
+                rel_path,
+            });
+        }
+        cursor = tail + 1;
+    }
+
     refs
 }
 
@@ -485,7 +756,21 @@ pub async fn stage_workspace_files_privately(
 
     tokio::task::spawn_blocking(move || -> FedResult<StagedCheckpointArtifacts> {
         let mut stage = PrivateBlobStage::new(&state_dir_owned, attempt_id)?;
-        let refs = extract_misaka_file_refs(&text_owned);
+        let mut refs = extract_misaka_file_refs(&text_owned);
+        if let Ok(ws_root) = thread_workspace_dir(&workspaces_dir_owned, &ws_key_owned) {
+            refs.extend(extract_markdown_image_workspace_refs(&text_owned, &ws_root));
+        }
+        refs.sort_by_key(|r| (r.start, r.end));
+        let mut deduped_refs: Vec<MisakaFileRef> = Vec::with_capacity(refs.len());
+        let mut prev_end = 0usize;
+        for r in refs {
+            if r.start < prev_end {
+                continue;
+            }
+            prev_end = r.end;
+            deduped_refs.push(r);
+        }
+        let refs = deduped_refs;
         if refs.is_empty() {
             return Ok(StagedCheckpointArtifacts {
                 rewritten_text: text_owned,
@@ -1336,5 +1621,105 @@ mod tests {
         .unwrap();
         assert_eq!(fs_store.backend_name(), "fs");
         exercise_store(&fs_store).await;
+    }
+
+    #[test]
+    fn guess_media_type_and_image_detection() {
+        assert_eq!(guess_media_type("a.avif"), "image/avif");
+        assert_eq!(guess_media_type("b.bmp"), "image/bmp");
+        assert_eq!(guess_media_type("c.ico"), "image/x-icon");
+        assert!(is_image_filename("plot.PNG"));
+        assert!(is_image_filename("photo.avif"));
+        assert!(!is_image_filename("notes.txt"));
+        assert!(!is_image_filename("archive.zip"));
+    }
+
+    #[tokio::test]
+    async fn markdown_image_detection_and_containment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let workspaces_dir = tmp.path().join("workspaces");
+        let ws = workspaces_dir.join("th-img");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join("random-image.jpg"), b"jpeg-bytes").unwrap();
+        std::fs::write(ws.join("sub/plot.png"), b"png-bytes").unwrap();
+        std::fs::write(ws.join("my image.png"), b"spaced-png").unwrap();
+        std::fs::write(ws.join("notes.txt"), b"not-an-image").unwrap();
+
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_img = outside_dir.join("secret.png");
+        std::fs::write(&outside_img, b"secret").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_img, ws.join("sym.png")).unwrap();
+
+        let ws_abs = ws.join("random-image.jpg");
+        let ws_spaced_uri = format!(
+            "file://{}/my%20image.png",
+            ws.to_str().unwrap()
+        );
+        let outside_uri = format!("file://{}", outside_img.to_str().unwrap());
+        let existing_blob_sha = "a".repeat(64);
+        let existing_blob_uri = format!("misaka-blob://sha256/{existing_blob_sha}/done.png");
+
+        let md = format!(
+            "Rel: ![rel](random-image.jpg)\n\
+             Sub: ![sub](./sub/plot.png \"title\")\n\
+             Spaced: ![spaced](<my image.png>)\n\
+             Abs: ![abs]({})\n\
+             FileUri: ![furi]({ws_spaced_uri})\n\
+             Explicit: ![explicit](misaka-file://random-image.jpg)\n\
+             OutsideAbs: ![out_abs]({})\n\
+             OutsideUri: ![out_uri]({outside_uri})\n\
+             External: ![ext](https://example.com/pic.png)\n\
+             ExistingBlob: ![blob]({existing_blob_uri})\n\
+             NonImg: ![txt](notes.txt)\n\
+             Traversal: ![esc](../outside/secret.png)\n\
+             Symlink: ![sym](sym.png)\n\
+             InlineCode: `![code](random-image.jpg)`\n\
+             ```\n\
+             ![fenced](sub/plot.png)\n\
+             ```\n",
+            ws_abs.to_str().unwrap(),
+            outside_img.to_str().unwrap(),
+        );
+
+        let staged = stage_workspace_files_privately(
+            &state_dir,
+            &workspaces_dir,
+            "th-img",
+            Uuid::new_v4(),
+            &md,
+            DEFAULT_MAX_BLOB_BYTES,
+        )
+        .await
+        .unwrap();
+
+        // 3 distinct valid workspace images: random-image.jpg, sub/plot.png, my image.png
+        assert_eq!(staged.stage.files().len(), 3);
+        // Outside paths, https://, misaka-blob://, and non-image notes.txt are NOT warnings;
+        // traversal (../outside/secret.png) and symlink (sym.png) emit non-fatal warnings.
+        #[cfg(unix)]
+        assert_eq!(staged.warnings.len(), 2, "warnings: {:?}", staged.warnings);
+
+        // Check rewritten outputs
+        assert!(staged.rewritten_text.contains("Rel: ![rel](misaka-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("Sub: ![sub](misaka-blob://sha256/"));
+        assert!(staged.rewritten_text.contains(" \"title\")"));
+        assert!(staged.rewritten_text.contains("Spaced: ![spaced](misaka-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("Abs: ![abs](misaka-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("FileUri: ![furi](misaka-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("Explicit: ![explicit](misaka-blob://sha256/"));
+        // Outside, external, existing blob, non-image, traversal, symlink, and code remain unrewritten
+        assert!(staged.rewritten_text.contains(&format!("OutsideAbs: ![out_abs]({})", outside_img.to_str().unwrap())));
+        assert!(staged.rewritten_text.contains(&format!("OutsideUri: ![out_uri]({outside_uri})")));
+        assert!(staged.rewritten_text.contains("External: ![ext](https://example.com/pic.png)"));
+        assert!(staged.rewritten_text.contains(&format!("ExistingBlob: ![blob]({existing_blob_uri})")));
+        assert!(staged.rewritten_text.contains("NonImg: ![txt](notes.txt)"));
+        assert!(staged.rewritten_text.contains("Traversal: ![esc](../outside/secret.png)"));
+        assert!(staged.rewritten_text.contains("Symlink: ![sym](sym.png)"));
+        assert!(staged.rewritten_text.contains("`![code](random-image.jpg)`"));
+        assert!(staged.rewritten_text.contains("![fenced](sub/plot.png)"));
     }
 }

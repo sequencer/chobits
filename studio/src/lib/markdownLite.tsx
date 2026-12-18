@@ -3,7 +3,8 @@ import { StudioContext } from '../api/studioContext';
 import { isDeletedSentinelAddress } from '../api/wakePlan';
 import { IdentityBadge } from '../components/IdentityBadge';
 import { ShikiCodeBlock } from '../components/ShikiCodeBlock';
-import type { Identity } from '../types/models';
+import type { Attachment, Identity } from '../types/models';
+import { parseMisakaBlobUri, resolveBlobHttpUrl, resolveMarkdownImageSrc } from './blobUri';
 import {
   DELETED_ACCOUNT_LABEL,
   formatVisibleName,
@@ -13,6 +14,7 @@ import {
 
 export interface MarkdownBodyProps {
   text: string;
+  attachments?: readonly Attachment[];
   onOpenFile?: (path: string) => void;
   onJumpSeq?: (seq: number) => void;
 }
@@ -46,7 +48,9 @@ function buildInlinePattern(flags: InlineFlags): RegExp {
     parts.push('\\*(?<italic>[^\\s*](?:[^*]*?[^\\s*])?)\\*');
   }
   parts.push(
-    '\\[(?<linkText>[^\\]]+)\\]\\((?<linkUrl>(?:https?:\\/\\/|mailto:)[^\\s)]+)\\)',
+    '!\\[(?<imgAlt>[^\\]]*)\\]\\((?<imgSrc>[^\\s)]+)(?:\\s+"(?<imgTitle>[^"]*)")?\\)',
+    '\\[(?<linkText>[^\\]]+)\\]\\((?<linkUrl>(?:https?:\\/\\/|mailto:|misaka-blob:\\/\\/)[^\\s)]+)\\)',
+    'misaka-blob:\\/\\/sha256\\/(?<blobBareSha>[0-9a-f]{64})\\/(?<blobBareName>[^\\s)]+)',
     'misaka-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
     `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART}(?:~[A-Za-z0-9._-]+)?)`,
     `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${MENTION_LOCAL_PART}~${HEX_UUID_PART})(?![A-Za-z0-9_~@-])`,
@@ -86,6 +90,7 @@ function renderInline(
   hasStudio: boolean,
   onOpenFile?: (path: string) => void,
   onJumpSeq?: (seq: number) => void,
+  allowedBlobShas?: ReadonlySet<string>,
   flags: InlineFlags = { bold: true, italic: true, strike: true },
 ): ReactNode[] {
   const pattern = buildInlinePattern(flags);
@@ -111,36 +116,127 @@ function renderInline(
     } else if (groups.bold !== undefined) {
       nodes.push(
         <strong key={tokenKey}>
-          {renderInline(groups.bold, tokenKey, identities, hasStudio, onOpenFile, onJumpSeq, {
-            ...flags,
-            bold: false,
-          })}
+          {renderInline(
+            groups.bold,
+            tokenKey,
+            identities,
+            hasStudio,
+            onOpenFile,
+            onJumpSeq,
+            allowedBlobShas,
+            {
+              ...flags,
+              bold: false,
+            },
+          )}
         </strong>,
       );
     } else if (groups.strike !== undefined) {
       nodes.push(
         <del key={tokenKey}>
-          {renderInline(groups.strike, tokenKey, identities, hasStudio, onOpenFile, onJumpSeq, {
-            ...flags,
-            strike: false,
-          })}
+          {renderInline(
+            groups.strike,
+            tokenKey,
+            identities,
+            hasStudio,
+            onOpenFile,
+            onJumpSeq,
+            allowedBlobShas,
+            {
+              ...flags,
+              strike: false,
+            },
+          )}
         </del>,
       );
     } else if (groups.italic !== undefined) {
       nodes.push(
         <em key={tokenKey}>
-          {renderInline(groups.italic, tokenKey, identities, hasStudio, onOpenFile, onJumpSeq, {
-            ...flags,
-            italic: false,
-          })}
+          {renderInline(
+            groups.italic,
+            tokenKey,
+            identities,
+            hasStudio,
+            onOpenFile,
+            onJumpSeq,
+            allowedBlobShas,
+            {
+              ...flags,
+              italic: false,
+            },
+          )}
         </em>,
       );
+    } else if (groups.imgSrc !== undefined) {
+      const alt = stripAddressUuids(groups.imgAlt ?? '');
+      const resolved = resolveMarkdownImageSrc(groups.imgSrc, allowedBlobShas);
+      if (resolved) {
+        const titleText = groups.imgTitle ? stripAddressUuids(groups.imgTitle) : undefined;
+        nodes.push(
+          <a
+            key={tokenKey}
+            href={resolved.src}
+            target="_blank"
+            rel="noreferrer"
+            className="md-image-link"
+            title={titleText || alt || undefined}
+          >
+            <img
+              src={resolved.src}
+              alt={alt}
+              title={titleText}
+              className="md-image"
+              loading="lazy"
+              referrerPolicy={resolved.isExternal ? 'no-referrer' : undefined}
+            />
+          </a>,
+        );
+      } else {
+        nodes.push(stripAddressUuids(match[0]));
+      }
     } else if (groups.linkText !== undefined && groups.linkUrl !== undefined) {
-      nodes.push(
-        <a key={tokenKey} href={groups.linkUrl} target="_blank" rel="noreferrer">
-          {stripAddressUuids(groups.linkText)}
-        </a>,
-      );
+      if (groups.linkUrl.startsWith('misaka-blob://')) {
+        const blobUrl = resolveBlobHttpUrl(groups.linkUrl, allowedBlobShas);
+        if (blobUrl) {
+          nodes.push(
+            <a key={tokenKey} href={blobUrl} target="_blank" rel="noreferrer">
+              {stripAddressUuids(groups.linkText)}
+            </a>,
+          );
+        } else {
+          nodes.push(stripAddressUuids(match[0]));
+        }
+      } else {
+        nodes.push(
+          <a key={tokenKey} href={groups.linkUrl} target="_blank" rel="noreferrer">
+            {stripAddressUuids(groups.linkText)}
+          </a>,
+        );
+      }
+    } else if (groups.blobBareSha !== undefined && groups.blobBareName !== undefined) {
+      const blobName = groups.blobBareName.replace(/[.,:;]+$/, '');
+      const trailing = groups.blobBareName.slice(blobName.length);
+      const rawUri = `misaka-blob://sha256/${groups.blobBareSha}/${blobName}`;
+      const blobUrl = blobName ? resolveBlobHttpUrl(rawUri, allowedBlobShas) : null;
+      if (blobUrl) {
+        nodes.push(
+          <a
+            key={tokenKey}
+            href={blobUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="gl-att-chip is-clickable"
+            title={blobName}
+          >
+            <code className="mono">{rawUri}</code>
+          </a>,
+        );
+      } else {
+        nodes.push(rawUri);
+      }
+      if (trailing) {
+        nodes.push(trailing);
+      }
     } else if (groups.fileRaw !== undefined) {
       const filePath = groups.fileRaw.replace(/[.,:;]+$/, '');
       const trailing = groups.fileRaw.slice(filePath.length);
@@ -242,6 +338,7 @@ function renderTextBlock(
   hasStudio: boolean,
   onOpenFile?: (path: string) => void,
   onJumpSeq?: (seq: number) => void,
+  allowedBlobShas?: ReadonlySet<string>,
 ): ReactNode[] {
   const lines = block.split('\n');
   const elements: ReactNode[] = [];
@@ -258,7 +355,15 @@ function renderTextBlock(
         renderHeading(
           headingMatch[1].length,
           hKey,
-          renderInline(headingMatch[2].trim(), hKey, identities, hasStudio, onOpenFile, onJumpSeq),
+          renderInline(
+            headingMatch[2].trim(),
+            hKey,
+            identities,
+            hasStudio,
+            onOpenFile,
+            onJumpSeq,
+            allowedBlobShas,
+          ),
         ),
       );
       i++;
@@ -289,6 +394,7 @@ function renderTextBlock(
                     hasStudio,
                     onOpenFile,
                     onJumpSeq,
+                    allowedBlobShas,
                   )}
                 </th>
               ))}
@@ -307,6 +413,7 @@ function renderTextBlock(
                         hasStudio,
                         onOpenFile,
                         onJumpSeq,
+                        allowedBlobShas,
                       )}
                     </td>
                   ))}
@@ -343,6 +450,7 @@ function renderTextBlock(
                       hasStudio,
                       onOpenFile,
                       onJumpSeq,
+                      allowedBlobShas,
                     )}
                   </span>
                 </li>
@@ -357,6 +465,7 @@ function renderTextBlock(
                   hasStudio,
                   onOpenFile,
                   onJumpSeq,
+                  allowedBlobShas,
                 )}
               </li>
             );
@@ -383,6 +492,7 @@ function renderTextBlock(
                 hasStudio,
                 onOpenFile,
                 onJumpSeq,
+                allowedBlobShas,
               )}
             </li>
           ))}
@@ -402,7 +512,15 @@ function renderTextBlock(
           {qLines.map((qLine, qIdx) => (
             <Fragment key={`${bqKey}-${qIdx}`}>
               {qIdx > 0 && <br />}
-              {renderInline(qLine, `${bqKey}-${qIdx}`, identities, hasStudio, onOpenFile, onJumpSeq)}
+              {renderInline(
+                qLine,
+                `${bqKey}-${qIdx}`,
+                identities,
+                hasStudio,
+                onOpenFile,
+                onJumpSeq,
+                allowedBlobShas,
+              )}
             </Fragment>
           ))}
         </blockquote>,
@@ -435,7 +553,15 @@ function renderTextBlock(
           {pLines.map((pLine, pIdx) => (
             <Fragment key={`${pKey}-${pIdx}`}>
               {pIdx > 0 && <br />}
-              {renderInline(pLine, `${pKey}-${pIdx}`, identities, hasStudio, onOpenFile, onJumpSeq)}
+              {renderInline(
+                pLine,
+                `${pKey}-${pIdx}`,
+                identities,
+                hasStudio,
+                onOpenFile,
+                onJumpSeq,
+                allowedBlobShas,
+              )}
             </Fragment>
           ))}
         </p>,
@@ -503,10 +629,18 @@ export function InlineMentionText({ text }: { text: string }) {
  * Interactive GFM Markdown renderer for thread notes, summaries, and Composer preview,
  * preserving Misakas `@identity`, `misaka-file://`, and `#seq` links plus Shiki code blocks.
  */
-export function MarkdownBody({ text, onOpenFile, onJumpSeq }: MarkdownBodyProps) {
+export function MarkdownBody({ text, attachments, onOpenFile, onJumpSeq }: MarkdownBodyProps) {
   const studioCtx = useContext(StudioContext);
   const identities = studioCtx?.identities ?? [];
   const hasStudio = Boolean(studioCtx);
+  const allowedBlobShas =
+    attachments !== undefined
+      ? new Set(
+          attachments
+            .map((att) => parseMisakaBlobUri(att.uri)?.sha256)
+            .filter((sha): sha is string => Boolean(sha)),
+        )
+      : undefined;
 
   const normalized = (text || '').replace(/\r\n/g, '\n');
   if (!normalized.trim()) {
@@ -525,7 +659,15 @@ export function MarkdownBody({ text, onOpenFile, onJumpSeq }: MarkdownBodyProps)
       const blocks = textChunk.split(/\n{2,}/).filter((b) => b.trim().length > 0);
       for (const block of blocks) {
         parts.push(
-          ...renderTextBlock(block, `seg-${segIdx++}`, identities, hasStudio, onOpenFile, onJumpSeq),
+          ...renderTextBlock(
+            block,
+            `seg-${segIdx++}`,
+            identities,
+            hasStudio,
+            onOpenFile,
+            onJumpSeq,
+            allowedBlobShas,
+          ),
         );
       }
     }
@@ -542,7 +684,15 @@ export function MarkdownBody({ text, onOpenFile, onJumpSeq }: MarkdownBodyProps)
     const blocks = tail.split(/\n{2,}/).filter((b) => b.trim().length > 0);
     for (const block of blocks) {
       parts.push(
-        ...renderTextBlock(block, `seg-${segIdx++}`, identities, hasStudio, onOpenFile, onJumpSeq),
+        ...renderTextBlock(
+          block,
+          `seg-${segIdx++}`,
+          identities,
+          hasStudio,
+          onOpenFile,
+          onJumpSeq,
+          allowedBlobShas,
+        ),
       );
     }
   }

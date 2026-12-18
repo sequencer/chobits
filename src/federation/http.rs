@@ -976,6 +976,24 @@ async fn stream_blob_response(
     if let Ok(len_hdr) = header::HeaderValue::from_str(&size_bytes.to_string()) {
         headers.insert(header::CONTENT_LENGTH, len_hdr);
     }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    if media_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("image/svg+xml")
+    {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static("sandbox"),
+        );
+    }
     Ok(resp)
 }
 
@@ -2648,4 +2666,86 @@ async fn get_thread_git_status(
     let root = studio_workspaces_root(&engine);
     let git = workspace_fs::get_workspace_git_repo(&root, &thread_id).await?;
     Ok(Json(serde_json::to_value(git).map_err(anyhow::Error::from)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::federation::SiteConfig;
+
+    #[tokio::test]
+    async fn blob_download_headers_include_nosniff_cache_and_svg_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = FederationEngine::open(
+            SiteConfig::builder()
+                .site_id("blob-hdr-test")
+                .endpoint("http://127.0.0.1:0")
+                .database_url(":memory:")
+                .state_dir(tmp.path().join("state"))
+                .build(),
+        )
+        .await
+        .unwrap();
+
+        let png_manifest = engine
+            .put_blob_from_body(
+                "image/png",
+                "plot.png",
+                Body::from(Bytes::from_static(b"\x89PNG\r\n\x1a\n")),
+            )
+            .await
+            .unwrap();
+        let svg_manifest = engine
+            .put_blob_from_body(
+                "image/svg+xml",
+                "icon.svg",
+                Body::from(Bytes::from_static(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+                )),
+            )
+            .await
+            .unwrap();
+
+        let png_resp = stream_blob_response(&engine, &png_manifest.sha256)
+            .await
+            .unwrap();
+        assert_eq!(
+            png_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            png_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            png_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, max-age=31536000, immutable"
+        );
+        assert!(png_resp.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+
+        let svg_resp = stream_blob_response(&engine, &svg_manifest.sha256)
+            .await
+            .unwrap();
+        assert_eq!(
+            svg_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
+            "sandbox"
+        );
+    }
 }

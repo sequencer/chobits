@@ -2,13 +2,20 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { StudioProvider } from '../api/studioStore';
 import { I18nProvider } from '../i18n';
+import type { Attachment } from '../types/models';
+import { extractEmbeddedBlobShas } from './blobUri';
 import { MarkdownBody } from './markdownLite';
 
-function renderBody(text: string): string {
+function renderBody(text: string, attachments?: readonly Attachment[]): string {
   return renderToStaticMarkup(
     <I18nProvider>
       <StudioProvider>
-        <MarkdownBody text={text} onOpenFile={vi.fn()} onJumpSeq={vi.fn()} />
+        <MarkdownBody
+          text={text}
+          attachments={attachments}
+          onOpenFile={vi.fn()}
+          onJumpSeq={vi.fn()}
+        />
       </StudioProvider>
     </I18nProvider>,
   );
@@ -83,5 +90,65 @@ describe('MarkdownBody GFM rendering', () => {
     expect(html).toContain('<del>');
     expect(html).toContain('test@example.com');
     expect(html).toContain('<code class="md-inline-code">alice@laptop</code>');
+  });
+
+  it('renders misaka-blob:// and https:// images while blocking unsafe schemes and unattached blobs', () => {
+    const allowedSha = 'a'.repeat(64);
+    const spoofedSha = 'b'.repeat(64);
+    const attachments: Attachment[] = [
+      {
+        name: 'chart.png',
+        uri: `misaka-blob://sha256/${allowedSha}/chart.png`,
+        path: 'chart.png',
+        size: '12 KB',
+        kind: 'image',
+        isText: false,
+      },
+    ];
+
+    const md = [
+      `BlobImg: ![Chart](misaka-blob://sha256/${allowedSha}/chart.png "Quarterly")`,
+      `Spoofed: ![Spoof](misaka-blob://sha256/${spoofedSha}/evil.png)`,
+      'ExternalHttps: ![Ext](https://cdn.example.com/pic.png)',
+      'BlockedHttp: ![Http](http://cdn.example.com/pic.png)',
+      'BlockedFile: ![Local](file:///tmp/secret.png)',
+      'BlockedAbs: ![Abs](/home/user/secret.png)',
+      'BlockedJs: ![Js](javascript:alert(1))',
+      `BlobLink: [Download chart](misaka-blob://sha256/${allowedSha}/chart.png)`,
+      `BareBlob: misaka-blob://sha256/${allowedSha}/chart.png.`,
+      `CodeImg: \`![NotRendered](misaka-blob://sha256/${allowedSha}/chart.png)\``,
+    ].join('\n');
+
+    const html = renderBody(md, attachments);
+    expect(html).toContain(`src="/fed/v1/blobs/${allowedSha}"`);
+    expect(html).toContain('alt="Chart"');
+    expect(html).toContain('title="Quarterly"');
+    expect(html).toContain('src="https://cdn.example.com/pic.png"');
+    expect(html).toContain('referrerPolicy="no-referrer"');
+    expect(html).not.toContain(`/fed/v1/blobs/${spoofedSha}`);
+    expect(html).not.toContain('http://cdn.example.com/pic.png"');
+    expect(html).not.toContain('src="file://');
+    expect(html).not.toContain('src="/home/user');
+    expect(html).not.toContain('src="javascript:');
+    expect(html).toContain(`href="/fed/v1/blobs/${allowedSha}"`);
+    expect(html).toContain('Download chart');
+    expect(html).toContain(`<code class="md-inline-code">![NotRendered](misaka-blob://sha256/${allowedSha}/chart.png)</code>`);
+  });
+
+  it('extractEmbeddedBlobShas skips code blocks and inline code', () => {
+    const shaA = 'a'.repeat(64);
+    const shaB = 'b'.repeat(64);
+    const shaC = 'c'.repeat(64);
+    const md = [
+      `![ok](misaka-blob://sha256/${shaA}/a.png)`,
+      `\`![inline](misaka-blob://sha256/${shaB}/b.png)\``,
+      '```md',
+      `![fenced](misaka-blob://sha256/${shaC}/c.png)`,
+      '```',
+    ].join('\n');
+    const embedded = extractEmbeddedBlobShas(md);
+    expect(embedded.has(shaA)).toBe(true);
+    expect(embedded.has(shaB)).toBe(false);
+    expect(embedded.has(shaC)).toBe(false);
   });
 });
