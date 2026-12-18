@@ -158,7 +158,7 @@ impl WorkerSupervisor {
         extra_wrapper_dirs: &[PathBuf],
         engine: Option<FederationEngine>,
     ) -> Result<Self> {
-        site.validate_federation_tokens()?;
+        site.validate_worker_token()?;
         validate_worker_entries(&site.worker_entries)?;
 
         let abs_workspaces_dir = resolve_absolute_path(&site.workspaces_dir);
@@ -1189,6 +1189,9 @@ mod tests {
                         }
                     ]
                 }
+            },
+            "worker": {
+                "token": "test-worker-token"
             }
         }))
         .unwrap();
@@ -1276,15 +1279,12 @@ mod tests {
         ];
         assert!(WorkerSupervisor::spawn(&dup_site, "http://127.0.0.1:8787", &[]).await.is_err());
 
-        // Federation mode without auth_proxy_token / worker_token fails spawn
-        let mut fed_site = settings.site().unwrap();
-        fed_site.mode = crate::config::DeploymentMode::Federation;
-        assert!(WorkerSupervisor::spawn(&fed_site, "http://127.0.0.1:8787", &[]).await.is_err());
-        fed_site.auth_proxy_token = Some("proxy-secret".into());
-        assert!(WorkerSupervisor::spawn(&fed_site, "http://127.0.0.1:8787", &[]).await.is_err());
-        fed_site.worker_token = Some("worker-secret".into());
-        fed_site.managed_workers = false;
-        assert!(WorkerSupervisor::spawn(&fed_site, "http://127.0.0.1:8787", &[]).await.is_ok());
+        // Missing worker_token fails spawn
+        let mut tok_site = settings.site().unwrap();
+        assert!(WorkerSupervisor::spawn(&tok_site, "http://127.0.0.1:8787", &[]).await.is_err());
+        tok_site.worker_token = Some("worker-secret".into());
+        tok_site.managed_workers = false;
+        assert!(WorkerSupervisor::spawn(&tok_site, "http://127.0.0.1:8787", &[]).await.is_ok());
     }
 
     #[test]
@@ -1366,6 +1366,9 @@ mod tests {
                         }
                     ]
                 }
+            },
+            "worker": {
+                "token": "test-worker-token"
             }
         }))
         .unwrap();

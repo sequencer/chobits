@@ -18,7 +18,7 @@ pub mod types;
 pub mod worker_api;
 pub mod workspace_fs;
 
-use crate::config::{AutoPublishSpec, DeploymentMode, ManagedWorkerSpec, SiteSettings};
+use crate::config::{AutoPublishSpec, ManagedWorkerSpec, SiteSettings};
 use crate::federation::blobs::{BlobStorageConfig, BlobStore};
 use crate::federation::db::{dt_to_ms, ms_to_dt, open_sqlite_pool, parse_json, to_json};
 use crate::spiffe::SpiffeTransport;
@@ -89,12 +89,9 @@ pub struct SiteConfig {
     /// Optional base64 ML-DSA-44 seed (useful for deterministic configs or restarts in tests).
     #[builder(default, setter(into))]
     pub signing_seed_b64: Option<String>,
-    /// Bearer token required on `/fed/v1/worker/*` endpoints (mandatory in `federation` mode).
+    /// Bearer token required on `/fed/v1/worker/*` endpoints.
     #[builder(default, setter(into))]
     pub worker_token: Option<String>,
-    /// Shared secret required from the reverse auth proxy on `federation` mode human requests.
-    #[builder(default, setter(into))]
-    pub auth_proxy_token: Option<String>,
     /// Outbox polling interval (minimum backoff).
     #[builder(default = Duration::from_millis(200))]
     pub outbox_poll_interval: Duration,
@@ -119,13 +116,10 @@ pub struct SiteConfig {
     /// Expected SPIFFE path of the shared directory service (default `/directory`).
     #[builder(default = "/directory".to_owned(), setter(into))]
     pub directory_spiffe_path: String,
-    /// Deployment mode (`local` for single-UID workstation, `federation` for multi-site SPIFFE team).
-    #[builder(default)]
-    pub mode: DeploymentMode,
-    /// Site administrator identity patterns (enforced in `federation` mode).
+    /// Site administrator identity patterns.
     #[builder(default)]
     pub admins: Vec<String>,
-    /// Site outbound Mail Gate approver patterns (enforced in `federation` mode).
+    /// Site outbound Mail Gate approver patterns.
     #[builder(default)]
     pub outbound_approvers: Vec<String>,
     /// Configured per-worker-resource local owners (`worker_address_or_name -> [patterns]`).
@@ -183,15 +177,11 @@ impl SiteConfig {
             .auto_publish(settings.publish.clone())
             .auto_wake_on_result(settings.auto_wake_on_result)
             .worker_token(settings.worker_token.clone())
-            .auth_proxy_token(settings.auth_proxy_token.clone())
             .auto_compact_max_turns(settings.compact_turns)
             .auto_compact_max_chars(settings.compact_chars)
             .spiffe_svid(transport.svid.clone())
             .spiffe_trust_domains(transport.domains.clone())
-            .require_spiffe_peers(
-                tls && (settings.require_peers || settings.mode == DeploymentMode::Federation),
-            )
-            .mode(settings.mode)
+            .require_spiffe_peers(tls && settings.require_peers)
             .admins(settings.admins.clone())
             .outbound_approvers(settings.outbound_approvers.clone())
             .worker_local_owners(settings.worker_local_owners.clone())
@@ -240,27 +230,16 @@ impl SiteConfig {
             .unwrap_or_else(|| self.effective_state_dir().join("workspaces"))
     }
 
-    pub fn validate_federation_tokens(&self) -> Result<()> {
-        if self.mode == DeploymentMode::Federation {
-            let has_proxy = self
-                .auth_proxy_token
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            anyhow::ensure!(
-                has_proxy,
-                "site.mode = 'federation' requires non-empty auth_proxy_token (MISAKAS_AUTH_PROXY_TOKEN)"
-            );
-            let has_worker = self
-                .worker_token
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            anyhow::ensure!(
-                has_worker,
-                "site.mode = 'federation' requires non-empty worker_token (MISAKAS_WORKER_TOKEN)"
-            );
-        }
+    pub fn validate_worker_token(&self) -> Result<()> {
+        let has_worker = self
+            .worker_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        anyhow::ensure!(
+            has_worker,
+            "non-empty worker_token (MISAKAS_WORKER_TOKEN) is required"
+        );
         Ok(())
     }
 }
@@ -320,13 +299,7 @@ impl FederationEngine {
     /// Open the site's SQLite schema, validate configuration, initialize ML-DSA-44 identity,
     /// record site metadata, and run v2 startup recovery (§8).
     pub async fn open(mut config: SiteConfig) -> Result<Self> {
-        if config.mode == DeploymentMode::Federation {
-            anyhow::ensure!(
-                config.spiffe_svid.is_some(),
-                "site.mode = 'federation' requires SPIFFE X.509-SVID configuration"
-            );
-            config.validate_federation_tokens()?;
-        }
+        config.validate_worker_token()?;
         anyhow::ensure!(
             (1..=256).contains(&config.max_agent_hop_depth),
             "max_agent_hop_depth must be within 1..=256 (got {})",
@@ -495,13 +468,9 @@ impl FederationEngine {
                 let rule = types::AgentPolicyRule::from_auto_publish_spec(
                     spec,
                     engine.site_id(),
-                    engine.config.mode,
                 )?;
                 engine.upsert_agent_policy(&rule).await?;
             }
-        }
-        if engine.is_local_mode() {
-            engine.resolve_or_seed_local_owner().await?;
         }
         if engine.config.shared_directory_url.is_some() {
             let _ = engine.publish_site_profile_to_shared_directory().await;

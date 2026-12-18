@@ -131,19 +131,18 @@ stateDiagram-v2
     Archived --> Deleted : Delete account
 ```
 
-*Note: The implicit single-UID `local-owner` account in `local` mode remains `Active` for the lifetime of the site state directory; archive and delete requests against it return `409 Conflict`. Explicit `DELETE` performs full teardown without inheritance ([Section 1.5.5](#155-ui-archival-archived-and-deletion-deleted)), whereas automatic `"session_lost"` retires `<old_id>` and applies the Recovery-Only Inherit Policy onto a fresh `<name>@<site>~<new_uuidv4>` ([Section 1.5.6](#156-automatic-session_lost-self-recovery--recovery-only-inherit-policy-no-conversation-migration)).*
+*Note: Explicit `DELETE` performs full teardown without inheritance ([Section 1.5.5](#155-ui-archival-archived-and-deletion-deleted)), whereas automatic `"session_lost"` retires `<old_id>` and applies the Recovery-Only Inherit Policy onto a fresh `<name>@<site>~<new_uuidv4>` ([Section 1.5.6](#156-automatic-session_lost-self-recovery--recovery-only-inherit-policy-no-conversation-migration)).*
 
 #### 1.5.3 Provisioning (`-> Active`)
 
-1. **Human (`local` mode):** At startup (and on the first loopback HTTP request), the server seeds the single-UID `local-owner` using `issuer = "local"`, `subject = "local-owner"`, and deterministic UUIDv8 ([Section 1.3](#13-id-generation-algorithms)). Its `<name>` filters the host OS username to `[A-Za-z0-9._-]`, truncates to `128` bytes, and falls back to `"local-owner"` if empty or case-insensitively equal to `"deleted"`. `local-owner` holds implicit `site_admin` authority in `local` mode and cannot be archived or deleted (`409 Conflict`).
-2. **Human (`federation` mode):** `POST /fed/v1/users/map` binds the proxy-authenticated `("x-auth-issuer", "x-auth-subject")` to `<name>@<site>~<uuidv4>`, allocating a random UUIDv4 `<id>` on initial creation. Re-mapping an existing active or archived `(issuer, subject)` updates `display_name` idempotently while keeping `<name>` and `<id>` unchanged; re-mapping after account deletion allocates a new UUIDv4 `<id>`.
-3. **Agent:** Fresh sites initialize with **0** Agent Accounts. Only an authenticated `Active` human MAY spawn an Agent Account (`POST /fed/v1/studio/agents`, optionally carrying an `Idempotency-Key` header and `initial_policy`) against a `worker_address`:
+1. **Human (`POST /fed/v1/users/map`):** Binds the reverse-proxy-authenticated `("x-auth-issuer", "x-auth-subject")` to `<name>@<site>~<uuidv4>`, allocating a random UUIDv4 `<id>` on initial creation. Re-mapping an existing active or archived `(issuer, subject)` updates `display_name` idempotently while keeping `<name>` and `<id>` unchanged; re-mapping after account deletion allocates a new UUIDv4 `<id>`.
+2. **Agent:** Fresh sites initialize with **0** Agent Accounts. Only an authenticated `Active` human MAY spawn an Agent Account (`POST /fed/v1/studio/agents`, optionally carrying an `Idempotency-Key` header and `initial_policy`) against a `worker_address`:
    - If `worker_address` refers to a paired remote site's published Worker Resource (`<worker>@<remote_site>`), the local server forwards `POST /fed/v1/peer/agents/spawn` (with `Idempotency-Key`) over SPIFFE mTLS (identifying the requesting human `actor`) so `<remote_site>` verifies `actor.site == peer_site`, evaluates `worker_address`'s access policy, allocates `<name>@<remote_site>~<uuidv4>` locally on `<remote_site>`, and returns the created Agent Account metadata. Unpaired remote sites MUST reject (`403` / `409`).
    - Both local and remote spawns evaluate `worker_address`'s `AgentPolicyRule` (if present); because spawn is synchronous, `Hold` on spawn policy rejects with `403 Forbidden` unless covered by an active standing share or `worker_owner` / `site_admin` authority.
    - Assigns an explicit `<name>` (`>= 2` valid ASCII characters) or auto-generates `<harness>-<adj>-<hex>`, allocates a random UUIDv4 `<id>`, and checks case-insensitive per-site `<name>` uniqueness (`409 Conflict` on collision or reserved `"deleted"`).
    - Enforces `worker_ceiling = resolve_worker_ceiling(worker_res, site)` ([Section 3.4](#34-server-authoritative-execution-metadata-derivation)): requesting `PERM_RANK[sandbox_mode] > PERM_RANK[worker_ceiling]` MUST reject with `403 Forbidden` unless the spawning human is in `worker_res.local_owners` or `site.admins`.
    - Fixes `worker_address`, `harness`, and `workspace_id = id` immutably, records `creator_address` and optional informational `origin_thread_id` (stored without a local Thread foreign-key constraint so cross-site spawns succeed), initializes `permission_policy_version = 1` and `permission_updated_at = created_at`, initializes `HarnessBinding { session_id: "", harness: worker.harness, worker_id: "", permission: sandbox_mode }`, and seeds initial `AgentPolicy`:
-     `initial_policy ?? worker_res.default_agent_policy ?? (AgentPolicy(access_mode = "local", allow = [creator_address], hold = [], unmatched_action = "hold", approvers = [creator_address], sharable = true) if deployment_mode == "federation" else null)`.
+     `initial_policy ?? worker_res.default_agent_policy ?? AgentPolicy(access_mode = "local", allow = [creator_address], hold = [], unmatched_action = "hold", approvers = [creator_address], sharable = true)`.
    - Spawning creates **`0` Worker Processes and `0` Harness Child Processes**; the native harness session is allocated lazily on the agent's first executed Turn.
 
 #### 1.5.4 Mutation & Rename Rules (`Active` only)
@@ -378,66 +377,59 @@ function recover_lost_session(attempt: Attempt, turn: Turn, req: SessionLostChec
 
 ---
 
-## 2. Deployment Modes, Authentication & Cryptography
+## 2. Authentication, Listener Isolation & Cryptography
 
-### 2.1 Deployment Modes & Request Authentication
+### 2.1 Unified Listener Separation & Request Authentication
 
-- **`local` (default):** Single-UID workstation convenience mode on loopback with **no HTTP identity or privilege security enforcement**. Headerless loopback requests resolve to the seeded `local-owner` human (`ClaimedTurn.agent_token` is `""`), so browser sessions, local CLI tools, and harness subprocesses share `local-owner` authority. Deployments requiring privilege separation MUST use `federation` mode.
-- **`federation`:** Enforces strict HTTP identity separation on both listeners and requires active SPIFFE X.509-SVID transport plus non-empty `auth_proxy_token` (`MISAKAS_AUTH_PROXY_TOKEN`) **and** non-empty `configured_worker_token` at startup (regardless of whether `site.workers.managed` is `true` or `false`). Reverse auth proxies MUST strip any client-supplied `x-misakas-*` headers before forwarding.
+Misakas enforces one unified authentication model in all environments (with no separate `local` vs. `federation` mode) and decouples SPIFFE cross-site peering (`spiffe.socket` / `spiffe.tls`) from HTTP human authentication. Every deployment requires non-empty `configured_worker_token` (`MISAKAS_WORKER_TOKEN`) at startup.
+
+- **Reverse-Proxy Unix Socket (`site.http.proxy_socket` / `MISAKAS_PROXY_SOCKET`, default `<state_dir>/proxy/http.sock`):** Exclusively serves Studio UI, human API routes, and `POST /fed/v1/users/map`. Trusts `x-auth-issuer` and `x-auth-subject` headers injected by the same-host reverse auth proxy (kernel file permissions + `bwrap` masking protect the socket). Reverse proxies MUST strip any client-supplied `x-misakas-*` and `x-auth-*` headers before forwarding.
+- **Worker & Agent TCP Listener (`site.http.listen_addr`, default `127.0.0.1:8787`):** Exclusively serves `GET /fed/v1/health`, `GET /fed/v1/site`, `/fed/v1/worker/*` (authenticated by constant-time `MISAKAS_WORKER_TOKEN`), and the 3 read-only per-turn `agent_token` routes (`GET /fed/v1/discover`, `GET /fed/v1/threads/{id}`, `GET /fed/v1/blobs/{sha256}`). It NEVER accepts `x-auth-*` headers or exposes Studio/human mutation routes.
 
 ```pseudocode
-function authenticate_local_route(req: HttpRequest, now: Timestamp) -> Actor | Error:
-    if deployment_mode == "local":
-        owner = resolve_or_seed_local_owner()
-        if req has header "x-misakas-actor":
-            actor = lookup_local_account(req.header("x-misakas-actor"))   // 401 if unknown/non-local
-            if actor.archived or actor.address == deleted_sentinel_address(local_site):
-                reject 403 Forbidden
-            return Actor(address = actor.address, is_human = (actor.kind == "human"))
-        return owner
-
-    // deployment_mode == "federation"
+function authenticate_proxy_socket(req: HttpRequest) -> Actor | Error:
     if req.method == "GET" and req.path in {"/fed/v1/health", "/fed/v1/site"}:
-        return AnonymousPublicRead   // Always permitted regardless of auth headers
+        return AnonymousPublicRead
 
-    if req has worker route prefix "/fed/v1/worker/*":
-        verify req.bearer_token is non-empty and req.bearer_token == configured_worker_token   // 401 otherwise
-        return WorkerActor
+    if req has header "x-misakas-actor":
+        reject 400 Bad Request   // Legacy actor header smuggling is always forbidden
+
+    require non-empty headers ("x-auth-issuer", "x-auth-subject")   // 401 if both absent; 400 if partial/empty
 
     if req.method == "POST" and req.path == "/fed/v1/users/map":
-        if req.header("x-misakas-proxy-token") != MISAKAS_AUTH_PROXY_TOKEN:
-            reject 401 Unauthorized
-        require non-empty headers ("x-auth-issuer", "x-auth-subject")   // 400 otherwise; binds strictly header identity
         return ProxyProvisionActor(issuer = req.header("x-auth-issuer"), subject = req.header("x-auth-subject"))
 
-    if req has headers ("x-auth-issuer", "x-auth-subject"):
-        if req.header("x-misakas-proxy-token") != MISAKAS_AUTH_PROXY_TOKEN:
-            reject 401 Unauthorized
-        if req has header "x-misakas-actor":
-            reject 400 Bad Request   // Forbids header smuggling alongside OIDC proxy identity
-        actor = lookup_mapped_human(req.header("x-auth-issuer"), req.header("x-auth-subject"))   // 401 if unmapped, 403 if Archived
-        return actor
+    actor = lookup_mapped_human(req.header("x-auth-issuer"), req.header("x-auth-subject"))
+    if actor is null:
+        reject 401 Unauthorized (details = { "code": "unmapped_user", "issuer": ..., "subject": ... })
+    if actor.archived:
+        reject 403 Forbidden
+    return actor
 
-    if req has Authorization Bearer token:
-        attempt = lookup_attempt_by_agent_token(token)
+function authenticate_worker_agent_tcp(req: HttpRequest, now: Timestamp) -> Actor | Error:
+    if req.method == "GET" and req.path in {"/fed/v1/health", "/fed/v1/site"}:
+        return AnonymousPublicRead
+
+    if req has headers ("x-auth-issuer" or "x-auth-subject"):
+        reject 401 Unauthorized   // Human proxy headers are rejected on the TCP listener
+
+    if req has worker route prefix "/fed/v1/worker/*":
+        verify constant_time_eq(req.bearer_token, configured_worker_token)   // 401 otherwise
+        return WorkerActor
+
+    if req.method == "GET" and req.path in {"/fed/v1/discover", "/fed/v1/threads/{id}", "/fed/v1/blobs/{sha256}"}:
+        attempt = lookup_attempt_by_agent_token(req.bearer_token)
         if attempt is null:
             reject 401 Unauthorized
         turn = load_turn(attempt.turn_id)
-        // Explicit timestamp guard: expired leases lose access immediately without timer delay.
         if (turn.current_attempt_id != attempt.id)
            or (turn.status not in {"claimed", "running"})
            or (attempt.status not in {"claimed", "running"})
            or (now >= attempt.lease_expires_at):
             reject 401 Unauthorized
-        if not route_allowed_for_agent(req.method, req.path, turn.conversation_address):
-            // Permitted strictly:
-            // - GET /fed/v1/threads/{id} (ThreadParticipant OR Thread.summary_agent; returns gate-filtered posts)
-            // - GET /fed/v1/discover (local cache read only; never triggers remote directory sync)
-            // - GET /fed/v1/blobs/{sha256}
-            reject 403 Forbidden
         return Actor(address = turn.conversation_address, is_human = false)
 
-    reject 401 Unauthorized
+    reject 404 Not Found
 ```
 
 ### 2.2 ML-DSA-44 Identity, Canonical JSON (RFC 8785) & Hash Formulas
@@ -471,7 +463,8 @@ function authenticate_local_route(req: HttpRequest, now: Timestamp) -> Actor | E
 ### 2.3 Listener Isolation & HTTP Error Envelope
 
 - **Error response schema:** Every `4xx`/`5xx` HTTP error returns `{ "error": "<human-readable message>", "status": <uint16>, "details": <object|omitted> }`.
-- **Local listener (`listen_addr`, default `127.0.0.1:8787`):** Rejects non-loopback bind unless `allow_non_loopback = true`. Excludes `/fed/v1/inbox` and all `/fed/v1/peer/*` routes (including `/fed/v1/peer/pair`, `/fed/v1/peer/pair/ack`, and `/fed/v1/peer/agents/*`). Peer mTLS routes MUST NOT be exposed without an active SPIFFE mTLS peer listener.
+- **Proxy Unix socket (`site.http.proxy_socket`, default `<state_dir>/proxy/http.sock`):** Serves human/Studio endpoints and `POST /fed/v1/users/map`. Excludes `/fed/v1/worker/*`, `/fed/v1/inbox`, and all `/fed/v1/peer/*` routes.
+- **Worker/agent TCP listener (`listen_addr`, default `127.0.0.1:8787`):** Rejects non-loopback bind unless `allow_non_loopback = true`. Excludes human/Studio mutation routes, `/fed/v1/users/map`, `/fed/v1/inbox`, and all `/fed/v1/peer/*` routes. Peer mTLS routes MUST NOT be exposed without an active SPIFFE mTLS peer listener.
 - **Peer listener (`peer_listen_addr`, default `<listen_ip>:<listen_port + 1>` when SPIFFE is active):** Extracts exact single X.509 URI SAN `spiffe://<trust_domain>/site/<site_id>` before body parsing, verifies `<trust_domain>` against `spiffe.trust_domains`, rejects mismatched `x-misakas-peer-site`, and binds verified `(peer_site, cert_trust_domain, cert_spiffe_id)`. Outbound mTLS connections to a paired peer MUST verify the remote server certificate presents exact URI SAN `spiffe://<pinned_trust_domain>/site/<target_site_id>`.
 
 ### 2.4 Configuration Validation
@@ -2409,11 +2402,11 @@ function recover_on_startup(now: Timestamp):
 | **Projects & Wikis** | `GET/POST /fed/v1/projects`, `GET/PATCH/DELETE /fed/v1/projects/{project_id}`, `GET/POST /fed/v1/projects/{project_id}/members`, `PATCH/DELETE /fed/v1/projects/{project_id}/members/{addr}`, `GET/POST /fed/v1/projects/{project_id}/wiki`, `GET/PUT/DELETE /fed/v1/projects/{project_id}/wiki/{slug}`, `GET /fed/v1/wikis` |
 | **Threads, Agents & Workspaces** | `GET/POST /fed/v1/threads`, `GET/PATCH /fed/v1/threads/{thread_id}`, `PUT/DELETE /fed/v1/threads/{thread_id}/pin`, `POST /fed/v1/threads/{thread_id}/posts`, `POST /fed/v1/threads/{thread_id}/read`, `POST /fed/v1/threads/{thread_id}/posts/{seq}/mention-handled`, `PUT /fed/v1/threads/{thread_id}/summary-agent`, `PUT /fed/v1/threads/{thread_id}/summary`, `POST /fed/v1/threads/{thread_id}/summary/refresh`, `PUT/DELETE /fed/v1/threads/{thread_id}/participants/{addr}`, `GET /fed/v1/studio/workers`, `POST /fed/v1/studio/agents`, `PATCH /fed/v1/studio/agents/{addr}`, `DELETE /fed/v1/studio/agents/{addr}`, `POST /fed/v1/studio/agents/{addr}/{archive,unarchive}`, `POST /fed/v1/threads/{thread_id}/runs/{run_id}/{steer,cancel,reconcile}`, `GET /fed/v1/threads/{thread_id}/files`, `GET/PUT/DELETE /fed/v1/threads/{thread_id}/files/{*path}`, `POST /fed/v1/threads/{thread_id}/folders`, `POST /fed/v1/threads/{thread_id}/files-rename`, `GET /fed/v1/threads/{thread_id}/git/status` |
 
-- **Route-level RBAC baseline (`federation` mode):** `/fed/v1/peers/*` and `/fed/v1/directory/{publish,resources,sync}` require `site_admin`; `/fed/v1/local/workers` requires `site_admin` or `worker_owner` (while `/fed/v1/studio/workers` is read-only for authenticated humans); `/fed/v1/gate/*` policy routes require resource owner/`creator_address`/`worker_owner`/`site_admin`, and hold decisions enforce `is_authorized_hold_approver`; `/fed/v1/users/map` requires `MISAKAS_AUTH_PROXY_TOKEN` + proxy `("x-auth-issuer", "x-auth-subject")` headers.
+- **Route-level RBAC baseline:** `/fed/v1/peers/*` and `/fed/v1/directory/{publish,resources,sync}` require `site_admin`; `/fed/v1/local/workers` requires `site_admin` or `worker_owner` (while `/fed/v1/studio/workers` is read-only for authenticated humans); `/fed/v1/gate/*` policy routes require resource owner/`creator_address`/`worker_owner`/`site_admin`, and hold decisions enforce `is_authorized_hold_approver`; `/fed/v1/users/map` requires reverse-proxy `("x-auth-issuer", "x-auth-subject")` headers on the proxy Unix socket.
 
 ### 9.3 Server Conformance Checklist
 
-- [ ] **Deployment modes, identity & HTTP boundary:** `local` mode validates Active `x-misakas-actor` while documenting zero loopback HTTP privilege separation and rejecting `archive`/`DELETE` on `local-owner` (`409`); `federation` mode requires non-empty `MISAKAS_AUTH_PROXY_TOKEN` and `configured_worker_token` at startup, leaves strictly `GET /fed/v1/health` and `GET /fed/v1/site` unauthenticated, binds `POST /fed/v1/users/map` strictly to proxy-verified `("x-auth-issuer", "x-auth-subject")`, rejects `x-misakas-actor` alongside `x-auth-*` (`400`), and restricts `ClaimedTurn.agent_token` strictly to read-only gate-filtered participant/summary-agent Thread `GET`, local-cache `/discover`, and `/blobs/{sha256}` while `lease_expires_at > now`; deterministic UUIDv8 applies strictly to site singletons (`site_uuid`, `local-owner`, `deleted@<site>~<deleted_uuid>`) and random UUIDv4 applies to federation humans and spawned agents; `(<site>, <id>)`, `worker_address`, `harness`, and `workspace_id` are immutable after spawn (`<name>` rename cascades atomically); `harness_binding.harness` is the sole authoritative `/claim` routing key; explicit `DELETE` performs full teardown (including `conv-<site>-<workspace_id>` deletion and `Thread.summary_agent` clearing), whereas `"session_lost"` inserts `new_agent` (inheriting `workspace_id`, policy versions, policies, shares, memberships, active runs) before rekeying and retiring `old_addr`.
+- [ ] **Authentication, identity & HTTP boundary:** Every site requires non-empty `configured_worker_token` at startup, isolates human/Studio routes onto the reverse-proxy Unix socket (`proxy_socket`) and worker/`agent_token` routes onto the loopback TCP listener (`listen_addr`, rejecting `x-auth-*`), leaves strictly `GET /fed/v1/health` and `GET /fed/v1/site` unauthenticated, binds `POST /fed/v1/users/map` strictly to proxy-verified `("x-auth-issuer", "x-auth-subject")`, returns `401` with `details.code == "unmapped_user"` for unmapped proxy users, rejects `x-misakas-actor` (`400`), and restricts `ClaimedTurn.agent_token` strictly to read-only gate-filtered participant/summary-agent Thread `GET`, local-cache `/discover`, and `/blobs/{sha256}` while `lease_expires_at > now`; deterministic UUIDv8 applies strictly to site singletons (`site_uuid`, `deleted@<site>~<deleted_uuid>`) and random UUIDv4 applies to mapped humans and spawned agents; `(<site>, <id>)`, `worker_address`, `harness`, and `workspace_id` are immutable after spawn (`<name>` rename cascades atomically); `harness_binding.harness` is the sole authoritative `/claim` routing key; explicit `DELETE` performs full teardown (including `conv-<site>-<workspace_id>` deletion and `Thread.summary_agent` clearing), whereas `"session_lost"` inserts `new_agent` (inheriting `workspace_id`, policy versions, policies, shares, memberships, active runs) before rekeying and retiring `old_addr`.
 - [ ] **Server-authoritative execution metadata:** `authorize_execution_metadata` strips caller-supplied `permission`, `sandbox_mode`, `studio_*`, `wake_link`, `invoked_by`, and `sponsored_by`, rejects unauthorized upward permission escalation (`403` local / `"rejected"` peer) and conflicting hints (`400`), records immutable 8-field `PermissionAuthorization` provenance (`requested_override`, `authorized_perm`, `gate_approved`, `escalation_authorized`, `requester`, `authorized_at`, `agent_policy_version`, `worker_policy_version`), bumps monotonic policy versions on agent edits and runtime/startup worker/site config changes (`WorkerPolicyState`), and runs `revalidate_turn_execution_metadata` at both Turn admission and `/claim` (clock-skew-immune version checks, clamping `gate_approved` holds to `authorized_perm`, cancelling `ParticipantEvicted` Studio Turns cleanly).
 - [ ] **Cryptography, Peering, Mail & Gate invariants:** ML-DSA-44 signatures (`Sign`/`Verify`, `32`-byte seed, `1312`-byte key, `2420`-byte sig) over full **RFC 8785 (JCS)** `canonical_bytes` (with RFC 7493 safe integer bounds and verbatim signed JSON storage) cover envelopes, receipts, `SignedPeerControl` (`"misakas/control/v2"`), and `SignedPeerPair`/`SignedPeerPairAck` (`"misakas/pair/v2"` on `/fed/v1/peer/pair*`); 1:1 `site_id` key pinning + outbound SVID SAN pinning reject key substitution and unsigned directory overwrites; `/discover` enforces 30s single-flight cooldown (disabled for `agent_token`); `evaluate_inbound_access` blocks cross-site `invoked_by`, intersects `worker_res.agent_policy`, removes `mesh` empty-list shortcuts, and scopes shares to active grantors/grantees/resources; hold states enforce all transitions (`pending -> released | rejected | invalidated` and `released -> invalidated`), verify `authorized_content_hash`, warn on `unapproved_ancestor_holds` and `rejected_ancestor_holds` (`409`), and atomically approve causal ancestors oldest-first; every local or signed remote edit re-evaluates authorization, propagates replacement hold metadata, and returns requests requiring approval to `'held'`.
 - [ ] **Admission, fencing, cancellation, JIT expiry & Studio RBAC:** At most one active turn per conversation; `is_eligible_correspondence` and admission-time `select_and_consume_thread_context` exclude unapproved/rejected/invalidated/withdrawn/expired/retracted items, enforce full inbound ACL + lazy context holds on unseen Studio posts (bounded to `<= 50` posts / `<= 64 KiB` with `omitted_thread_context_count`), and advance cursors contiguously; `ThreadParticipant`s and `summary_agent` are strictly local Active accounts, `Thread.status == "closed"` blocks new posts and wakes, per-wake causal `hop_depth` enforces `max_agent_hop_depth`, unassigned Threads are creator+participant private, `GET /threads/{id}/git/status` runs non-executing `git`, and Studio SSE emits `hello` + live per-subscriber `"read"` filtered events; `/claim` enforces persistent `HarnessWorkerLease` (`worker_instance_id`), monotonic lease extension, disconnect abort, and 10-field `ClaimedTurn`; JIT `materialize_expired_state` caps `MAX_UNSTARTED_REQUEUES = 5`, rolls back unstarted passive context (with `wake_attempted` spin-loop guard), expires pending requests and passive holds, and arms the idle-zero-query deadline timer across all deadlines; `cancel_turn` finalizes `queued | reconciling -> cancelled` immediately, protects `internal_force` from HTTP wire, and suppresses Studio `result` envelopes.

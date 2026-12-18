@@ -47,7 +47,7 @@ export function DirectoryModal(): JSX.Element | null {
     directoryOpen,
     setDirectoryOpen,
     viewer,
-    deploymentMode,
+    peeringEnabled,
     isSiteAdmin,
     sites,
     identities,
@@ -492,7 +492,7 @@ export function DirectoryModal(): JSX.Element | null {
             )}
           </div>
 
-          {deploymentMode === 'federation' ? (
+          {peeringEnabled ? (
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 600, marginBottom: '8px' }}>
                 <span>{t('peerPairingHeading')}</span>

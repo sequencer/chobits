@@ -1,9 +1,8 @@
 use super::{
-    AutoPublishSpec, DeploymentMode, ManagedWorkerSpec, Settings, TextSetting, detect_site_features,
+    AutoPublishSpec, ManagedWorkerSpec, Settings, TextSetting, detect_site_features,
 };
 use crate::federation::blobs::BlobStorageConfig;
 use crate::federation::types::{SiteFeatures, normalize_permission};
-use crate::spiffe::SpiffeTransport;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -11,6 +10,7 @@ use std::path::PathBuf;
 
 pub struct SiteSettings {
     pub listen_addr: SocketAddr,
+    pub proxy_socket: PathBuf,
     pub peer_listen_addr: Option<SocketAddr>,
     pub max_body_bytes: usize,
     pub max_blob_bytes: u64,
@@ -28,10 +28,8 @@ pub struct SiteSettings {
     pub default_codex_approval_policy: Option<String>,
     pub default_meka_permission: Option<String>,
     pub worker_token: Option<String>,
-    pub auth_proxy_token: Option<String>,
     pub site_id: String,
     pub site_id_explicit: bool,
-    pub mode: DeploymentMode,
     pub admins: Vec<String>,
     pub outbound_approvers: Vec<String>,
     pub worker_local_owners: std::collections::BTreeMap<String, Vec<String>>,
@@ -54,42 +52,17 @@ pub struct SiteSettings {
 }
 
 impl SiteSettings {
-    /// Enforce that `DeploymentMode::Federation` has an initialized SPIFFE X.509-SVID transport,
-    /// non-empty `auth_proxy_token` (`MISAKAS_AUTH_PROXY_TOKEN`), and non-empty `worker_token` (§2.1).
-    pub fn validate_spiffe_mode(&self, transport: &SpiffeTransport) -> Result<()> {
-        if self.mode == DeploymentMode::Federation {
-            if transport.svid.is_none() {
-                anyhow::bail!(
-                    "site.mode = 'federation' requires SPIFFE X.509-SVID configuration (spiffe.socket or spiffe.tls)"
-                );
-            }
-            self.validate_federation_tokens()?;
-        }
-        Ok(())
-    }
-
-    /// Enforce non-empty `auth_proxy_token` and `worker_token` when `mode == DeploymentMode::Federation` (§2.1).
-    pub fn validate_federation_tokens(&self) -> Result<()> {
-        if self.mode == DeploymentMode::Federation {
-            let has_proxy = self
-                .auth_proxy_token
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            anyhow::ensure!(
-                has_proxy,
-                "site.mode = 'federation' requires non-empty auth_proxy_token (MISAKAS_AUTH_PROXY_TOKEN)"
-            );
-            let has_worker = self
-                .worker_token
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            anyhow::ensure!(
-                has_worker,
-                "site.mode = 'federation' requires non-empty worker_token (MISAKAS_WORKER_TOKEN)"
-            );
-        }
+    /// Enforce non-empty `worker_token` (`MISAKAS_WORKER_TOKEN`) at startup.
+    pub fn validate_worker_token(&self) -> Result<()> {
+        let has_worker = self
+            .worker_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        anyhow::ensure!(
+            has_worker,
+            "non-empty worker_token (MISAKAS_WORKER_TOKEN) is required"
+        );
         Ok(())
     }
 }
@@ -139,18 +112,6 @@ fn resolve_agent_spec(mut spec: AutoPublishSpec, site_id: &str) -> Result<AutoPu
 }
 
 impl Settings {
-    /// Enforce that `DeploymentMode::Federation` has an initialized SPIFFE X.509-SVID transport.
-    pub fn validate_spiffe_mode(&self, transport: &SpiffeTransport) -> Result<()> {
-        if self.site.mode.unwrap_or_default() == DeploymentMode::Federation
-            && transport.svid.is_none()
-        {
-            anyhow::bail!(
-                "site.mode = 'federation' requires SPIFFE X.509-SVID configuration (spiffe.socket or spiffe.tls)"
-            );
-        }
-        Ok(())
-    }
-
     pub fn site(&self) -> Result<SiteSettings> {
         let listen_addr = self
             .site
@@ -177,6 +138,13 @@ impl Settings {
             .clone()
             .or_else(|| self.worker.state_dir.clone())
             .unwrap_or_else(|| ".misakas".into());
+        let proxy_socket: PathBuf = self
+            .site
+            .http
+            .proxy_socket
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| state_dir.join("proxy").join("http.sock"));
         let workspaces_dir: PathBuf = self
             .site
             .workers
@@ -269,7 +237,6 @@ impl Settings {
         let site_id = self.site.id.trimmed().unwrap_or("local").to_owned();
         validate_site_id(&site_id)?;
 
-        let mode = self.site.mode.unwrap_or_default();
         let admins = self.site.admins.clone().unwrap_or_default();
         let outbound_approvers = self
             .site
@@ -315,12 +282,6 @@ impl Settings {
             .or_else(|| self.site.workers.token.clone())
             .or_else(|| self.site.federation.worker_token.clone())
             .or_else(|| self.federation.worker_token.clone());
-        let auth_proxy_token = self
-            .site
-            .auth_proxy_token
-            .trimmed_string()
-            .or_else(|| self.site.federation.auth_proxy_token.trimmed_string())
-            .or_else(|| self.federation.auth_proxy_token.trimmed_string());
 
         let auto_accept_peers = self.spiffe.auto_accept_peers.clone().unwrap_or_default();
 
@@ -352,6 +313,7 @@ impl Settings {
         };
         Ok(SiteSettings {
             listen_addr,
+            proxy_socket,
             peer_listen_addr,
             max_body_bytes: self.site.http.max_body_bytes.unwrap_or(16 * 1024 * 1024),
             max_blob_bytes: self
@@ -373,10 +335,8 @@ impl Settings {
             default_codex_approval_policy: self.worker.codex.approval_policy.trimmed_string(),
             default_meka_permission: self.worker.meka.permission.trimmed_string(),
             worker_token,
-            auth_proxy_token,
             site_id,
             site_id_explicit,
-            mode,
             admins,
             outbound_approvers,
             worker_local_owners: self.site.workers.local_owners.clone().unwrap_or_default(),

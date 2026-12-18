@@ -1,6 +1,6 @@
 //! Core domain types for the Misakas v2 Site Server specification (`docs/server-spec.md`).
 
-use crate::config::{AutoPublishSpec, DeploymentMode};
+use crate::config::AutoPublishSpec;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -807,7 +807,6 @@ impl AgentPolicyRule {
     pub fn from_auto_publish_spec(
         spec: &AutoPublishSpec,
         site_id: &str,
-        mode: DeploymentMode,
     ) -> FedResult<Self> {
         let agent_address = if !spec.address.trim().is_empty() {
             let trimmed = spec.address.trim();
@@ -824,15 +823,7 @@ impl AgentPolicyRule {
             ));
         };
 
-        let access_mode = if mode == DeploymentMode::Local
-            && spec.allow.is_empty()
-            && spec.hold.is_empty()
-            && spec.unmatched.is_none()
-        {
-            "local".to_owned()
-        } else {
-            "mesh".to_owned()
-        };
+        let access_mode = "mesh".to_owned();
 
         let unmatched_action = match spec.unmatched.as_deref() {
             Some(raw) => {
@@ -844,10 +835,7 @@ impl AgentPolicyRule {
                 }
                 norm
             }
-            None if mode == DeploymentMode::Federation || !spec.allow.is_empty() => {
-                "hold".to_owned()
-            }
-            None => "allow".to_owned(),
+            None => "hold".to_owned(),
         };
 
         Ok(Self {
@@ -1378,6 +1366,10 @@ pub struct HttpErrorEnvelope {
 pub enum FedError {
     BadRequest(String),
     Unauthorized(String),
+    UnauthorizedWithDetails {
+        message: String,
+        details: Value,
+    },
     Forbidden(String),
     NotFound(String),
     Conflict {
@@ -1390,6 +1382,13 @@ pub enum FedError {
 }
 
 impl FedError {
+    pub fn unauthorized_with_details(message: impl Into<String>, details: Value) -> Self {
+        Self::UnauthorizedWithDetails {
+            message: message.into(),
+            details,
+        }
+    }
+
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::Conflict {
             message: message.into(),
@@ -1407,7 +1406,7 @@ impl FedError {
     pub fn status_code(&self) -> u16 {
         match self {
             Self::BadRequest(_) => 400,
-            Self::Unauthorized(_) => 401,
+            Self::Unauthorized(_) | Self::UnauthorizedWithDetails { .. } => 401,
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
             Self::Conflict { .. } => 409,
@@ -1426,6 +1425,9 @@ impl FedError {
             | Self::PayloadTooLarge(m)
             | Self::Unavailable(m) => (m.clone(), None),
             Self::Conflict { message, details } => (message.clone(), details.clone()),
+            Self::UnauthorizedWithDetails { message, details } => {
+                (message.clone(), Some(details.clone()))
+            }
             Self::Internal(e) => (format!("{e:#}"), None),
         };
         HttpErrorEnvelope {
@@ -1440,7 +1442,8 @@ impl fmt::Display for FedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadRequest(m) => write!(f, "bad request: {m}"),
-            Self::Unauthorized(m) => write!(f, "unauthorized: {m}"),
+            Self::Unauthorized(m)
+            | Self::UnauthorizedWithDetails { message: m, .. } => write!(f, "unauthorized: {m}"),
             Self::Forbidden(m) => write!(f, "forbidden: {m}"),
             Self::NotFound(m) => write!(f, "not found: {m}"),
             Self::Conflict { message, .. } => write!(f, "conflict: {message}"),

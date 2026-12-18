@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 mod schema;
 pub use schema::{
-    AutoPublishSpec, DefaultAgentPolicySpec, DeploymentMode, ManagedWorkerSpec, Settings,
+    AutoPublishSpec, DefaultAgentPolicySpec, ManagedWorkerSpec, Settings,
 };
 
 use std::path::PathBuf;
@@ -170,12 +170,16 @@ impl Settings {
     pub fn apply_cli_serve_overrides(
         &mut self,
         listen_addr: Option<&str>,
+        proxy_socket: Option<&Path>,
         state_dir: Option<&Path>,
         site_id: Option<&str>,
         no_workers: bool,
     ) {
         if let Some(addr) = listen_addr {
             self.site.http.listen_addr = Some(addr.to_owned());
+        }
+        if let Some(sock) = proxy_socket {
+            self.site.http.proxy_socket = Some(sock.to_path_buf());
         }
         if let Some(dir) = state_dir {
             self.site.state_dir = Some(dir.to_path_buf());
@@ -552,7 +556,6 @@ mod tests {
             r#"
 [site]
 id = "fed-node-1"
-mode = "federation"
 admins = ["alice@fed-node-1"]
 
 [[site.agents]]
@@ -571,11 +574,10 @@ unmatched = "hold"
         let site = loaded.site().unwrap();
         assert_eq!(site.site_id, "fed-node-1");
         assert!(site.site_id_explicit);
-        assert_eq!(site.mode, DeploymentMode::Federation);
         assert_eq!(site.admins, vec!["alice@fed-node-1"]);
         assert_eq!(site.agents.len(), 1);
         assert_eq!(site.agents[0].address, "reviewer@fed-node-1");
-        assert!(site.validate_spiffe_mode(&crate::spiffe::SpiffeTransport::default()).is_err());
+        assert_eq!(site.proxy_socket, PathBuf::from(".misakas/proxy/http.sock"));
     }
 
     #[test]
@@ -601,13 +603,14 @@ harness = "codex"
         assert!(parse_settings_str(r#"{"federation":{"unknown_key":1}}"#, None).is_err());
         assert!(parse_settings_str("[site.studio]\nbogus = 1\n", Some(Path::new("c.toml"))).is_err());
 
-        // Valid v2 federation config resolves all v2 fields
+        // Valid v2 config resolves all v2 fields
         let v2_toml = r#"
 [site]
 id = "site-a"
-mode = "federation"
-auth_proxy_token = "proxy-secret"
 allow_loopback_peers = true
+
+[site.http]
+proxy_socket = "/run/misakas/proxy/custom.sock"
 
 [site.studio]
 max_agent_hop_depth = 12
@@ -627,15 +630,15 @@ harness_state_dirs = ["/home/user/.codex"]
 "#;
         let v2_settings = parse_settings_str(v2_toml, Some(Path::new("cfg.toml"))).unwrap();
         let site = v2_settings.site().unwrap();
-        assert_eq!(site.auth_proxy_token.as_deref(), Some("proxy-secret"));
+        assert_eq!(site.proxy_socket, PathBuf::from("/run/misakas/proxy/custom.sock"));
         assert_eq!(site.worker_token.as_deref(), Some("worker-secret"));
         assert_eq!(site.workspaces_dir, PathBuf::from("/tmp/ws-a"));
         assert_eq!(site.max_agent_hop_depth, 12);
         assert!(site.allow_loopback_peers);
-        site.validate_federation_tokens().unwrap();
+        site.validate_worker_token().unwrap();
 
-        // Missing auth_proxy_token or worker_token fails federation validation
-        let missing_tok = parse_settings_str(r#"{"site":{"id":"site-a","mode":"federation"}}"#, None).unwrap();
-        assert!(missing_tok.site().unwrap().validate_federation_tokens().is_err());
+        // Missing worker_token fails validation
+        let missing_tok = parse_settings_str(r#"{"site":{"id":"site-a"}}"#, None).unwrap();
+        assert!(missing_tok.site().unwrap().validate_worker_token().is_err());
     }
 }

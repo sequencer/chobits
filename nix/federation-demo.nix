@@ -262,6 +262,7 @@ let
       siteEndpoint = "http://${hostName}:8787";
       directoryUrl = "http://directory:8700";
       workerTokenFile = "/etc/misakas/worker-token";
+      extraEnvironment.MISAKAS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/team|alice-sub,oidc:https://keycloak.demo/realms/team|admin-b-sub,oidc:https://keycloak.demo/realms/team|admin-c-sub";
 
       codexWorkers = pkgs.lib.mapAttrs (
         _: w:
@@ -354,16 +355,24 @@ pkgs.testers.runNixOSTest {
     import time
 
     def api(node, method, path, body=None, headers=None, expect_ok=True):
+        default_sub = "admin-b-sub" if node is siteB else ("admin-c-sub" if node is siteC else "alice-sub")
+        merged = {
+            "x-auth-issuer": "https://keycloak.demo/realms/team",
+            "x-auth-subject": default_sub,
+        }
+        if headers:
+            merged.update(headers)
         hdrs = ["-H", "Content-Type: application/json"]
-        for k, v in (headers or {}).items():
+        for k, v in merged.items():
             hdrs += ["-H", f"{k}: {v}"]
         data_args = []
         if body is not None:
             raw = json.dumps(body)
             data_args = ["-d", raw]
         cmd = [
-            "curl", "-sS", "-w", "\n%{http_code}", "-X", method,
-            *hdrs, *data_args, f"http://127.0.0.1:8787{path}"
+            "curl", "-sS", "--unix-socket", "/run/misakas/proxy/http.sock",
+            "-w", "\n%{http_code}", "-X", method,
+            *hdrs, *data_args, f"http://localhost{path}"
         ]
         # Quote safely via python on the guest to avoid shell escaping headaches.
         py = f"import subprocess, sys; sys.stdout.write(subprocess.check_output({cmd!r}).decode())"
@@ -458,7 +467,6 @@ pkgs.testers.runNixOSTest {
                 "content_b64": base64.b64encode(patch_bytes).decode(),
             }],
         },
-        headers={"x-misakas-actor": "planner@site-a"},
     )
     m1_id = m1["message_id"]
 
@@ -502,7 +510,6 @@ pkgs.testers.runNixOSTest {
             "kind": "job_request",
             "payload": {"text": "Sensitive deployment review"},
         },
-        headers={"x-misakas-actor": "planner@site-a"},
     )
     _, m_fast = api(
         siteA,
@@ -514,7 +521,6 @@ pkgs.testers.runNixOSTest {
             "kind": "job_request",
             "payload": {"text": "Ordinary unheld request"},
         },
-        headers={"x-misakas-actor": "planner@site-a"},
     )
 
     # Ordinary job completes immediately while held job waits!
@@ -745,7 +751,6 @@ pkgs.testers.runNixOSTest {
             "kind": "job_request",
             "payload": {"text": "Benchmark fleet throughput"},
         },
-        headers={"x-misakas-actor": "planner@site-a"},
     )
     del_c = wait_for("Site C verified result", lambda: next(
         (d for d in api(siteA, "GET", f"/fed/v1/messages/{m_c['message_id']}")[1]["deliveries"]

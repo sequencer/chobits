@@ -11,7 +11,6 @@
 //!   per-subscriber `"read"` filter) + fenced `/fed/v1/mcp/{attempt_id}` `misaka_thread_context`.
 
 use ed25519_dalek::{Signer, SigningKey};
-use misakas::config::DeploymentMode;
 use misakas::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
 use misakas::federation::peering::AgentAccessDecision;
 use misakas::federation::types::{
@@ -187,7 +186,8 @@ async fn spawn_local_site(
         .state_dir(Some(state_dir.clone()))
         .workspaces_dir(Some(state_dir.join("workspaces")))
         .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
-        .mode(DeploymentMode::Local)
+        .worker_token(Some("worker-secret".into()))
+        .admins(vec![format!("owner@{site_id}~*")])
         .build();
     mutate(&mut cfg);
     let engine = FederationEngine::open(cfg).await.unwrap();
@@ -217,16 +217,14 @@ async fn spawn_fed_site(
         .state_dir(Some(state_dir.clone()))
         .workspaces_dir(Some(state_dir.join("workspaces")))
         .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
-        .mode(DeploymentMode::Federation)
         .spiffe_svid(Some(svid))
         .spiffe_trust_domains(vec!["misakas.test".into()])
-        .auth_proxy_token(Some("proxy-secret".into()))
         .worker_token(Some("worker-secret".into()))
         .build();
     mutate(&mut cfg);
     let engine = FederationEngine::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let router = misakas::federation::http::local_routes(engine.clone());
+    let router = misakas::federation::http::routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     }));
@@ -249,8 +247,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     async fn map_user(http: &reqwest::Client, url: &str, issuer: &str, subject: &str, name: &str) -> Address {
         let v: Value = http
             .post(format!("{url}/fed/v1/users/map"))
-            .header("x-misakas-proxy-token", "proxy-secret")
-            .header("x-auth-issuer", issuer)
+                .header("x-auth-issuer", issuer)
             .header("x-auth-subject", subject)
             .json(&json!({ "local_name": name, "display_name": name }))
             .send()
@@ -271,7 +268,6 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     // 1. Alice creates a project with Bob as `read` member + creates a Wiki page.
     let proj_resp: Value = http
         .post(format!("{url}/fed/v1/projects"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -292,7 +288,6 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     // Another human Charlie (not in project) CANNOT see Alice's project wikis!
     let _charlie = map_user(&http, &url, "idp", "sub-charlie", "charlie").await;
     http.put(format!("{url}/fed/v1/projects/{proj_id}/wiki/arch"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "group": "Design", "title": "Architecture", "body": "# Arch" }))
@@ -303,7 +298,6 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .unwrap();
     let bob_wikis: Value = http
         .get(format!("{url}/fed/v1/wikis"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -317,7 +311,6 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     assert_eq!(bob_wikis.as_object().unwrap().len(), 1);
     let charlie_wikis: Value = http
         .get(format!("{url}/fed/v1/wikis"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-charlie")
         .send()
@@ -333,7 +326,6 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     // 2. Bob (`read` role) CANNOT post to a project thread (403); Alice can!
     let th_proj: Value = http
         .post(format!("{url}/fed/v1/threads"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -352,8 +344,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     let th_proj_id = th_proj["thread"]["id"].as_str().unwrap().to_owned();
     assert_eq!(
         http.post(format!("{url}/fed/v1/threads/{th_proj_id}/posts"))
-            .header("x-misakas-proxy-token", "proxy-secret")
-            .header("x-auth-issuer", "idp")
+                .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-bob")
             .json(&json!({ "body": "read-only cannot post" }))
             .send()
@@ -369,7 +360,6 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         "{url}/fed/v1/projects/{proj_id}/members/{}",
         bob.as_canonical()
     ))
-    .header("x-misakas-proxy-token", "proxy-secret")
     .header("x-auth-issuer", "idp")
     .header("x-auth-subject", "sub-alice")
     .send()
@@ -379,8 +369,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     .unwrap();
     assert_eq!(
         http.get(format!("{url}/fed/v1/threads/{th_proj_id}"))
-            .header("x-misakas-proxy-token", "proxy-secret")
-            .header("x-auth-issuer", "idp")
+                .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-bob")
             .send()
             .await
@@ -393,7 +382,6 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     // 4. Unassigned Thread (`project_id: null`) is private to creator/participants/site_admin!
     let th_priv: Value = http
         .post(format!("{url}/fed/v1/threads"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -411,8 +399,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     let th_priv_id = th_priv["thread"]["id"].as_str().unwrap().to_owned();
     assert_eq!(
         http.get(format!("{url}/fed/v1/threads/{th_priv_id}"))
-            .header("x-misakas-proxy-token", "proxy-secret")
-            .header("x-auth-issuer", "idp")
+                .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-bob")
             .send()
             .await
@@ -424,8 +411,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     // site_admin override can inspect it!
     assert_eq!(
         http.get(format!("{url}/fed/v1/threads/{th_priv_id}"))
-            .header("x-misakas-proxy-token", "proxy-secret")
-            .header("x-auth-issuer", "idp")
+                .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-admin")
             .send()
             .await
@@ -439,8 +425,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     let remote_agent = "scout@other-site~11111111-1111-4111-8111-111111111111";
     assert_eq!(
         http.put(format!("{url}/fed/v1/threads/{th_priv_id}/summary-agent"))
-            .header("x-misakas-proxy-token", "proxy-secret")
-            .header("x-auth-issuer", "idp")
+                .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-alice")
             .json(&json!({ "summaryAgent": remote_agent }))
             .send()
@@ -454,7 +439,6 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         http.put(format!(
             "{url}/fed/v1/threads/{th_priv_id}/participants/{remote_agent}"
         ))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "subscribed": true }))
@@ -468,7 +452,6 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
 
     // 6. Closed thread rejects new posts (409).
     http.patch(format!("{url}/fed/v1/threads/{th_priv_id}"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "status": "closed" }))
@@ -479,8 +462,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .unwrap();
     assert_eq!(
         http.post(format!("{url}/fed/v1/threads/{th_priv_id}/posts"))
-            .header("x-misakas-proxy-token", "proxy-secret")
-            .header("x-auth-issuer", "idp")
+                .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-alice")
             .json(&json!({ "body": "closed!" }))
             .send()
@@ -506,10 +488,16 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
 async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_local_site(tmp.path(), "laptop", |_| {}).await;
+    let _owner = engine
+        .ensure_human_user("idp", "sub-owner", "owner", "Owner")
+        .await
+        .unwrap();
     let http = reqwest::Client::new();
 
     let th: Value = http
         .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .json(&json!({ "title": "Workspace FS", "prompt": "Start" }))
         .send()
         .await
@@ -523,6 +511,8 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
 
     // Write valid workspace file via HTTP and reject traversal & `.git` paths (400).
     http.put(format!("{url}/fed/v1/threads/{thread_id}/files/src%2Flib.rs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .json(&json!({ "content": "pub fn answer() -> u32 { 42 }\n" }))
         .send()
         .await
@@ -533,6 +523,8 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
         http.put(format!(
             "{url}/fed/v1/threads/{thread_id}/files/..%2Fescape.txt"
         ))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .json(&json!({ "content": "bad" }))
         .send()
         .await
@@ -545,6 +537,8 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
         http.put(format!(
             "{url}/fed/v1/threads/{thread_id}/files/.git%2Fconfig"
         ))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .json(&json!({ "content": "bad" }))
         .send()
         .await
@@ -566,6 +560,8 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
     );
     let git_real: Value = http
         .get(format!("{url}/fed/v1/threads/{thread_id}/git/status"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .send()
         .await
         .unwrap()
@@ -580,6 +576,8 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
     {
         let th_sym: Value = http
             .post(format!("{url}/fed/v1/threads"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-owner")
             .json(&json!({ "title": "Symlink git", "prompt": "Start" }))
             .send()
             .await
@@ -595,6 +593,8 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
         std::os::unix::fs::symlink(ws_root.join(".git"), sym_ws.join(".git")).unwrap();
         let git_sym: Value = http
             .get(format!("{url}/fed/v1/threads/{sym_id}/git/status"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-owner")
             .send()
             .await
             .unwrap()
@@ -612,6 +612,8 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
     });
     let p1: Value = http
         .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .header("Idempotency-Key", "post-file-1")
         .json(&post_body)
         .send()
@@ -646,6 +648,8 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
     // Same Idempotency-Key + raw body replays cleanly even after misaka-file:// rewriting!
     let p1_replay: Value = http
         .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .header("Idempotency-Key", "post-file-1")
         .json(&post_body)
         .send()
@@ -742,7 +746,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     // Create a shared project for Alice & Bob.
     let proj_resp: Value = http
         .post(format!("{url}/fed/v1/projects"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -762,7 +765,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     // Thread starts with Alice mentioning @helper (and completes Turn 1 so helper is enrolled at head).
     let th: Value = http
         .post(format!("{url}/fed/v1/threads"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -843,7 +845,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     // [NO_REPLY] opt-out produces ZERO ThreadPosts!
     let th_no_reply: Value = http
         .get(format!("{url}/fed/v1/threads/{thread_id}"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -866,7 +867,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     //    Wait: Bob's post triggers a lazy unseen context hold when Alice's @helper wake is processed / held!
     let bob_post: Value = http
         .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({ "body": "Bob unapproved context note" }))
@@ -891,8 +891,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     // Alice posts 55 unseen non-mentioning posts (> 50 cap).
     for i in 0..55 {
         http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
-            .header("x-misakas-proxy-token", "proxy-secret")
-            .header("x-auth-issuer", "idp")
+                .header("x-auth-issuer", "idp")
             .header("x-auth-subject", "sub-alice")
             .json(&json!({ "body": format!("Delta note {i}") }))
             .send()
@@ -907,7 +906,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     // First, Bob sends `@helper` (which enters `held` with a real hold), THEN Alice replies to Bob's post with `@helper`!
     let bob_wake: Value = http
         .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({ "body": format!("@{} from bob (held)", helper_addr.as_canonical()) }))
@@ -930,7 +928,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
         .unwrap();
     let alice_wake: Value = http
         .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1051,7 +1048,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
 
     // Gate-filtered agent Thread read via agent_token: a fresh unapproved Hold-tier post by Bob MUST be filtered out!
     http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .json(&json!({ "body": "Bob unapproved post after batch" }))
@@ -1172,7 +1168,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
 
     let th_hop: Value = http
         .post(format!("{url}/fed/v1/threads"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1194,7 +1189,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
         http.put(format!(
             "{url}/fed/v1/threads/{th_hop_id}/participants/{addr}"
         ))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "subscribed": true, "triggerPolicy": "auto" }))
@@ -1263,7 +1257,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
 
     let th_hop_after: Value = http
         .get(format!("{url}/fed/v1/threads/{th_hop_id}"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1286,7 +1279,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
 
     // ParticipantEvicted: queue a turn for helper, remove helper participant, claim -> cancelled cleanly!
     http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({ "body": format!("@{} before eviction", helper_addr.as_canonical()) }))
@@ -1299,7 +1291,6 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
         "{url}/fed/v1/threads/{thread_id}/participants/{}",
         helper_addr.as_canonical()
     ))
-    .header("x-misakas-proxy-token", "proxy-secret")
     .header("x-auth-issuer", "idp")
     .header("x-auth-subject", "sub-alice")
     .send()
@@ -1396,7 +1387,6 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
     // Open SSE stream as Bob (non-admin, NOT in Alice's private thread!).
     let mut sse_bob = http
         .get(format!("{url}/fed/v1/studio/events"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-bob")
         .send()
@@ -1419,7 +1409,6 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
     // Also open SSE stream as Alice!
     let mut sse_alice = http
         .get(format!("{url}/fed/v1/studio/events"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1436,7 +1425,6 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
     // Alice creates an unassigned private Thread mentioning @planner.
     let th: Value = http
         .post(format!("{url}/fed/v1/threads"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .json(&json!({
@@ -1570,7 +1558,6 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
 
     let frames: TurnFramesResponse = http
         .get(format!("{url}/fed/v1/turns/{}/frames", claimed.turn_id))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1588,7 +1575,6 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
 
     let hydrated_after: Value = http
         .get(format!("{url}/fed/v1/threads/{thread_id}"))
-        .header("x-misakas-proxy-token", "proxy-secret")
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
         .send()
@@ -1630,7 +1616,10 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
     let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |_| {}).await;
     let http = reqwest::Client::new();
 
-    let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+    let owner = engine
+        .ensure_human_user("idp", "sub-owner", "owner", "Owner")
+        .await
+        .unwrap();
     let worker_addr = Address::new("codex", "local").unwrap();
     engine
         .register_correspondent(
@@ -1664,6 +1653,8 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
     // 1. Plain email / bare address without leading `@` must NOT match or wake.
     let no_wake_th: Value = http
         .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .json(&json!({
             "title": "Email only",
             "prompt": "Contact user@example.com or agy-delta-302@local without leading @"
@@ -1689,6 +1680,8 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
     // 2. `@<name>@<site>` (without `~<id>`) resolves to the canonical address and queues a turn.
     let wake_th: Value = http
         .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .json(&json!({
             "title": "Name at site mention",
             "prompt": "Please review @agy-delta-302@local"
@@ -1724,7 +1717,10 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |_| {}).await;
     let http = reqwest::Client::new();
-    let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+    let owner = engine
+        .ensure_human_user("idp", "sub-owner", "owner", "Owner")
+        .await
+        .unwrap();
 
     let worker_addr = Address::new("agy", "local").unwrap();
     engine
@@ -1758,14 +1754,30 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
 
     let mut sse = http
         .get(format!("{url}/fed/v1/studio/events"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
+    assert_eq!(
+        sse.headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+    assert_eq!(
+        sse.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
 
     let th_res: Value = http
         .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .json(&json!({
             "title": "Status ABI test",
             "prompt": format!("@{} run status check", agent.address)
@@ -1780,7 +1792,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
         .unwrap();
     let thread_id = th_res["thread"]["id"].as_str().unwrap().to_owned();
 
-    let worker_client = WorkerClient::new(&url, None).unwrap();
+    let worker_client = WorkerClient::new(&url, Some("worker-secret".into())).unwrap();
     let inst = Uuid::new_v4();
     let claimed = worker_client
         .claim(&ClaimTurnRequest {
@@ -1879,6 +1891,8 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
 
     let th_after: Value = http
         .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
         .send()
         .await
         .unwrap()

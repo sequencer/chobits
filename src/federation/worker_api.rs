@@ -1,7 +1,6 @@
 //! v2 Worker Execution Protocol, Admission, Fencing, Checkpointing, JIT Expiry & Startup Recovery
 //! (`docs/server-spec.md` §1.5.6, §3.4, §4.2, §4.3, §5, §7.3, §8).
 
-use crate::config::DeploymentMode;
 use crate::federation::FederationEngine;
 use crate::federation::blobs::{
     MISAKA_FILE_PREFIX, publish_staged_blobs, purge_staging_dir, stage_workspace_files_privately,
@@ -2470,12 +2469,10 @@ impl FederationEngine {
             let attempt_id_str = attempt_id.hyphenated().to_string();
             let lease_until = now + ChronoDuration::seconds(lease_secs);
             let lease_until_ms = dt_to_ms(lease_until);
-            let (agent_token, agent_token_hash) = if self.config.mode == DeploymentMode::Federation {
+            let (agent_token, agent_token_hash) = {
                 let tok = generate_ephemeral_agent_token();
                 let hash = sha256_hex(tok.as_bytes());
                 (tok, Some(hash))
-            } else {
-                (String::new(), None)
             };
 
             sqlx::query(

@@ -40,12 +40,22 @@ Python stdlib worker adapters (`workers/`, packaged into `bin/` by [flake.nix](f
 
 ## Configuration
 
-`site.mode` selects the deployment mode:
+Misakas enforces one unified authentication model across all deployments (no separate `local` vs.
+`federation` mode):
 
-- `local` (default): single-UID loopback workstation mode with no HTTP identity or privilege separation
-  (headerless requests resolve to `local-owner`).
-- `federation`: enforces strict HTTP identity separation and requires SPIFFE X.509-SVID transport plus
-  non-empty `MISAKAS_AUTH_PROXY_TOKEN` and `MISAKAS_WORKER_TOKEN`.
+- **Proxy Unix socket (`site.http.proxy_socket` / `MISAKAS_PROXY_SOCKET`, default `<state_dir>/proxy/http.sock`):**
+  Exclusively serves Studio and human API routes, trusting `x-auth-issuer` and `x-auth-subject` injected
+  by the same-host reverse auth proxy.
+- **Worker/agent TCP listener (`site.http.listen_addr`, default `127.0.0.1:8787`):**
+  Exclusively serves `/fed/v1/health`, `/fed/v1/site`, `/fed/v1/worker/*` (requiring non-empty
+  `MISAKAS_WORKER_TOKEN`), and the 3 read-only per-turn `agent_token` routes (`/discover`,
+  `GET /threads/{id}`, `GET /blobs/{sha256}`). It never accepts `x-auth-*` headers.
+- **Peer SPIFFE mTLS listener (`site.http.peer_listen_addr`):** Optional, enabled independently when
+  `spiffe.socket` or `spiffe.tls` is configured for cross-site peering.
+
+For production WebAuthn (iPhone Face ID / YubiKey) with Kanidm + `oauth2-proxy` + Caddy on NixOS, see
+[docs/auth-kanidm.md](docs/auth-kanidm.md). For local development without TLS, run `just dev` (or
+`scripts/dev-auth-proxy.py`).
 
 Rust binaries load TOML or JSON config once at startup from `--config`, `MISAKAS_CONFIG_FILE`, or
 `${XDG_CONFIG_HOME:-~/.config}/misakas/config.{toml,json}`; Python workers read JSON from `MISAKAS_CONFIG_FILE`
@@ -55,7 +65,10 @@ Rust binaries load TOML or JSON config once at startup from `--config`, `MISAKAS
 {
   "site": {
     "id": "workstation",
-    "http": { "listen_addr": "127.0.0.1:8787" },
+    "http": {
+      "listen_addr": "127.0.0.1:8787",
+      "proxy_socket": ".misakas/proxy/http.sock"
+    },
     "state_dir": ".misakas"
   },
   "worker": {
@@ -82,12 +95,13 @@ Inside `nix develop` (provides Rust, SQLite, Node 24, Python 3, `codex`, and `bu
 # Optional static Studio build (or set MISAKAS_STUDIO_DIST)
 (cd studio && npm ci && npm run build)
 
-# Generate a config file or start the site server with supervised local workers
+# Generate a config file or start the site server + dev auth proxy
 cargo run --locked --bin misakas -- configure --site-id workstation
-cargo run --locked --bin misakas -- serve --site-id workstation
+MISAKAS_WORKER_TOKEN="$(openssl rand -hex 32)" cargo run --locked --bin misakas -- serve --site-id workstation
+python3 scripts/dev-auth-proxy.py
 
-# Terminal dashboard for workers, peers, holds, and shares
-cargo run --locked --bin misakas -- tui
+# Terminal dashboard for workers, peers, holds, and shares (against proxy URL)
+cargo run --locked --bin misakas -- tui --server http://127.0.0.1:8080
 ```
 
 Pass `--no-workers` to `serve` when running external workers or a standalone directory separately:

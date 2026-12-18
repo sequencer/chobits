@@ -2,7 +2,6 @@ import type {
   AgentTriggerPolicy,
   ApprovalHistoryItem,
   Attachment,
-  DeploymentMode,
   Identity,
   MailGateHold,
   MailGatePolicy,
@@ -45,14 +44,8 @@ export class ApiError extends Error {
   }
 }
 
-let activeActorAddress: string | null = null;
-
-export function setHttpClientActor(address: string | null): void {
-  activeActorAddress = address;
-}
-
 export interface StudioBootstrapResponse {
-  deploymentMode?: DeploymentMode;
+  peeringEnabled?: boolean;
   viewer: string;
   isSiteAdmin?: boolean;
   sites: SiteInfo[];
@@ -96,9 +89,6 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   };
   if (init?.body !== undefined) {
     headers['Content-Type'] = 'application/json';
-  }
-  if (activeActorAddress) {
-    headers['x-misakas-actor'] = activeActorAddress;
   }
   if (init?.headers) {
     const extra = new Headers(init.headers);
@@ -952,4 +942,19 @@ export function apiGetWorkspaceGitStatus(
   return requestJson<WorkspaceGitRepo>(
     `/fed/v1/threads/${enc(threadId)}/git/status`,
   );
+}
+
+export function mapHumanUser(req: {
+  local_name: string;
+  display_name: string;
+}): Promise<{ user_id: string; address: string }> {
+  return requestJson<{ user_id: string; address: string }>('/fed/v1/users/map', {
+    method: 'POST',
+    body: JSON.stringify({
+      issuer: '',
+      subject: '',
+      local_name: req.local_name,
+      display_name: req.display_name,
+    }),
+  });
 }

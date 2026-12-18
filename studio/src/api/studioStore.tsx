@@ -5,7 +5,6 @@ import type {
   ApprovalHistoryItem,
   Attachment,
   CenterViewMode,
-  DeploymentMode,
   Identity,
   IdentityPopoverState,
   MailGateHold,
@@ -120,8 +119,8 @@ import {
   apiUpsertThreadParticipant,
   apiUpsertWikiPage,
   fetchStudioBootstrap,
+  mapHumanUser,
   openStudioEventStream,
-  setHttpClientActor,
   type AncestorHoldWarningDetails,
   type StudioBootstrapResponse,
 } from './httpClient';
@@ -143,6 +142,7 @@ import { StudioContext } from './studioContext';
 import type {
   MailGateDecisionOptions,
   MailGateDecisionResult,
+  StudioAuthState,
   StudioContextValue,
 } from './studioContext';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from './wakePlan';
@@ -860,7 +860,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
   const [backendConnected, setBackendConnected] = useState<boolean>(false);
   const backendConnectedRef = useRef<boolean>(false);
-  const [deploymentMode, setDeploymentMode] = useState<DeploymentMode>('local');
+  const [peeringEnabled, setPeeringEnabled] = useState<boolean>(false);
+  const [authState, setAuthState] = useState<StudioAuthState>({ kind: 'ok' });
+  const [sessionEpoch, setSessionEpoch] = useState<number>(0);
   const [isSiteAdmin, setIsSiteAdmin] = useState<boolean>(false);
   const [resourceShares, setResourceShares] = useState<ResourceShare[]>(INITIAL_RESOURCE_SHARES);
   const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>(
@@ -1052,8 +1054,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const replaceNextFocusRef = useRef<boolean>(false);
 
   const applyBootstrap = useCallback((data: StudioBootstrapResponse) => {
-    if (data.deploymentMode) {
-      setDeploymentMode(data.deploymentMode);
+    if (typeof data.peeringEnabled === 'boolean') {
+      setPeeringEnabled(data.peeringEnabled);
     }
     const nextAdmin =
       typeof data.isSiteAdmin === 'boolean'
@@ -1065,7 +1067,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     }
     if (data.viewer) {
       setViewerState(data.viewer);
-      setHttpClientActor(data.viewer);
     }
     if (Array.isArray(data.sites)) {
       setSites(data.sites);
@@ -1568,9 +1569,31 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           }
           scheduleRefresh();
         });
-      } catch {
-        // Offline / pure Vite preview / unit test mode: keep demoData silently
+      } catch (err) {
         backendConnectedRef.current = false;
+        if (err instanceof ApiError && err.status === 401) {
+          const details =
+            err.details && typeof err.details === 'object'
+              ? (err.details as { code?: string; issuer?: string; subject?: string })
+              : undefined;
+          if (!cancelled) {
+            if (details?.code === 'unmapped_user') {
+              setAuthState({
+                kind: 'unmapped',
+                issuer: details.issuer,
+                subject: details.subject,
+              });
+            } else {
+              setAuthState({
+                kind: 'unauthorized',
+                message: err.message,
+              });
+            }
+            setBootstrapSettled(true);
+          }
+          return;
+        }
+        // Offline / pure Vite preview / unit test mode: keep demoData silently
         if (!cancelled) {
           reconcileInitialRoute(INITIAL_THREADS, INITIAL_PROJECTS, 'alice@laptop');
         }
@@ -1586,7 +1609,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         closeSse();
       }
     };
-  }, [applyBootstrap, loadThreadWorkspace, refreshBootstrapFromBackend]);
+  }, [applyBootstrap, loadThreadWorkspace, refreshBootstrapFromBackend, sessionEpoch]);
 
   // Listen to browser Back/Forward navigation
   useEffect(() => {
@@ -2314,9 +2337,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const setViewer = useCallback(
     (address: string) => {
       setViewerState(address);
-      if (backendConnectedRef.current) {
-        setHttpClientActor(address);
-      }
       setIdentityPopoverState(null);
 
       setActiveProjectId((prevProjId) => {
@@ -5699,11 +5719,30 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [isSiteAdmin, peerRequests, refreshBootstrapFromBackend, viewer],
   );
 
+  const completeOnboarding = useCallback(
+    async (localName: string, displayName: string): Promise<string | null> => {
+      try {
+        await mapHumanUser({
+          local_name: localName.trim(),
+          display_name: displayName.trim() || localName.trim(),
+        });
+        setAuthState({ kind: 'ok' });
+        setSessionEpoch((n) => n + 1);
+        return null;
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      }
+    },
+    [],
+  );
+
   const value = useMemo<StudioContextValue>(
     () => ({
       bootstrapSettled,
       backendConnected,
-      deploymentMode,
+      peeringEnabled,
+      authState,
+      completeOnboarding,
       isSiteAdmin,
       resourceShares,
       approvalHistory,
@@ -5904,7 +5943,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [
       bootstrapSettled,
       backendConnected,
-      deploymentMode,
+      peeringEnabled,
+      authState,
+      completeOnboarding,
       isSiteAdmin,
       resourceShares,
       approvalHistory,

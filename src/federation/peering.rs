@@ -1,7 +1,6 @@
 //! SPIFFE peer pairing, 1:1 site key pinning, per-agent ACL policies, and same-site resource sharing
 //! (`docs/server-spec.md` §3.1, §3.3).
 
-use crate::config::DeploymentMode;
 use crate::federation::FederationEngine;
 use crate::federation::crypto::{
     decode_ml_dsa_44_public_key, extract_raw_json_member, verify_signed_peer_pair,
@@ -377,11 +376,6 @@ fn peer_request_from_row(row: &sqlx::sqlite::SqliteRow) -> PeerRequestRecord {
 }
 
 impl FederationEngine {
-    /// True when the site runs in single-machine `DeploymentMode::Local`.
-    pub fn is_local_mode(&self) -> bool {
-        self.config.mode == DeploymentMode::Local
-    }
-
     /// Check whether `addr` matches a principal pattern (`Address` / ACL pattern or `oidc:<issuer>|<subject>`).
     pub(crate) async fn matches_principal_entry_tx(
         &self,
@@ -420,15 +414,11 @@ impl FederationEngine {
 
     /// Check whether `actor` is an authorized administrator for this site.
     ///
-    /// In Local mode (or when `site.admins` is empty in Local mode), any authenticated local human is admin.
-    /// In Federation mode, requires `actor.is_human`, `actor.address.site == local_site`, and matching
+    /// Requires `actor.is_human`, `actor.address.site == local_site`, and matching
     /// `site.admins` (supports canonical ACL patterns; use `is_site_admin_tx` for `oidc:` matching).
     pub fn is_site_admin(&self, actor: &Actor) -> bool {
         if !actor.is_human || actor.address.site != self.site_id() {
             return false;
-        }
-        if self.is_local_mode() {
-            return true;
         }
         if self.config.admins.is_empty() {
             return false;
@@ -450,9 +440,6 @@ impl FederationEngine {
         }
         if !self.is_account_active_tx(conn, &actor.address).await? {
             return Ok(false);
-        }
-        if self.is_local_mode() {
-            return Ok(true);
         }
         for pat in &self.config.admins {
             if self
@@ -2764,11 +2751,11 @@ mod tests {
 
     async fn test_engine(
         site_id: &str,
-        mode: DeploymentMode,
+        with_spiffe: bool,
         admins: Vec<String>,
         auto_accept_peers: Vec<String>,
     ) -> FederationEngine {
-        let spiffe_svid = if mode == DeploymentMode::Federation {
+        let spiffe_svid = if with_spiffe {
             let ca_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
             let leaf_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
             let snap = crate::spiffe::test_support::make_test_ca_and_svid(
@@ -2786,13 +2773,11 @@ mod tests {
             .site_id(site_id)
             .endpoint("https://127.0.0.1:8788")
             .database_url(":memory:")
-            .mode(mode)
             .admins(admins)
             .auto_accept_peers(auto_accept_peers)
             .allow_loopback_peers(true)
             .spiffe_svid(spiffe_svid)
             .worker_token(Some("test-worker-token".into()))
-            .auth_proxy_token(Some("test-proxy-token".into()))
             .build();
         FederationEngine::open(cfg).await.unwrap()
     }
@@ -2801,7 +2786,7 @@ mod tests {
     async fn strict_1to1_pinning_and_signed_pair_validation() {
         let engine = test_engine(
             "site-a",
-            DeploymentMode::Federation,
+            true,
             vec!["alice@site-a~*".into()],
             vec!["spiffe://misakas.test/site/site-b".into()],
         )

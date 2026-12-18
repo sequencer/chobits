@@ -48,6 +48,16 @@ pub fn build_sandboxed_command(
     let mut raw_masks: Vec<PathBuf> = cfg.mask_paths.clone();
     raw_masks.push(PathBuf::from("/run/spire"));
     raw_masks.push(PathBuf::from("/run/openbao"));
+    raw_masks.push(PathBuf::from("/run/misakas"));
+    if let Some(proxy_sock) = std::env::var_os("MISAKAS_PROXY_SOCKET")
+        && let Some(parent) = Path::new(&proxy_sock).parent()
+        && !parent.as_os_str().is_empty()
+        && parent != Path::new("/")
+        && parent != Path::new("/run")
+        && parent != Path::new("/tmp")
+    {
+        raw_masks.push(parent.to_path_buf());
+    }
     raw_masks.push(workspaces_root.to_path_buf());
     if let Ok(cwd) = std::env::current_dir() {
         raw_masks.push(cwd.join(".misakas"));
@@ -260,5 +270,44 @@ mod tests {
             },
         );
         assert_eq!(raw, cmd);
+    }
+
+    #[test]
+    fn bwrap_masks_proxy_socket_parent_directory_when_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let ws_root = state_dir.join("workspaces");
+        let turn_dir = ws_root.join("th-1");
+        let proxy_dir = tmp.path().join("proxy-dir");
+        std::fs::create_dir_all(&turn_dir).unwrap();
+        std::fs::create_dir_all(&proxy_dir).unwrap();
+        let proxy_sock = proxy_dir.join("http.sock");
+        let prev = std::env::var_os("MISAKAS_PROXY_SOCKET");
+        unsafe {
+            std::env::set_var("MISAKAS_PROXY_SOCKET", &proxy_sock);
+        }
+        let cfg = SandboxConfig {
+            bwrap_bin: Some("/usr/bin/bwrap".into()),
+            mask_paths: vec![],
+            harness_state_dirs: vec![],
+        };
+        let cmd = vec!["codex".to_owned()];
+        let wrapped = build_sandboxed_command(
+            &cmd,
+            "workspace-write",
+            &turn_dir,
+            &ws_root,
+            Some(&state_dir),
+            &cfg,
+        );
+        match prev {
+            Some(v) => unsafe { std::env::set_var("MISAKAS_PROXY_SOCKET", v) },
+            None => unsafe { std::env::remove_var("MISAKAS_PROXY_SOCKET") },
+        }
+        let canon_proxy = std::fs::canonicalize(&proxy_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(wrapped.windows(2).any(|w| w == ["--tmpfs", &canon_proxy]));
     }
 }

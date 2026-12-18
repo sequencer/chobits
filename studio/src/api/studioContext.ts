@@ -8,7 +8,6 @@ import type {
   ApprovalHistoryItem,
   Attachment,
   CenterViewMode,
-  DeploymentMode,
   Identity,
   IdentityPopoverState,
   MailGateHold,
@@ -232,12 +231,19 @@ export interface StudioApi {
   revokeResourceShare(shareId: string): void;
   requestPeerPairing(peerEndpoint: string, peerSiteId?: string): void;
   decidePeerRequest(requestId: string, action: 'approve' | 'reject'): void;
+  completeOnboarding(localName: string, displayName: string): Promise<string | null>;
 }
+
+export type StudioAuthState =
+  | { kind: 'ok' }
+  | { kind: 'unmapped'; issuer?: string; subject?: string }
+  | { kind: 'unauthorized'; message: string };
 
 export interface StudioContextValue extends StudioApi {
   bootstrapSettled: boolean;
   backendConnected: boolean;
-  deploymentMode: DeploymentMode;
+  peeringEnabled: boolean;
+  authState: StudioAuthState;
   isSiteAdmin: boolean;
   resourceShares: ResourceShare[];
   approvalHistory: ApprovalHistoryItem[];
