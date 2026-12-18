@@ -10,15 +10,17 @@ import os
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import click
 
-from .render import lego_cert_paths, render_stack
+from .render import lego_cert_paths, oauth2_client_secret_path, render_stack, sync_local_hosts
 from .schema import (
     atomic_write_text,
     get_dotted,
@@ -167,21 +169,321 @@ def _ensure_kanidm_loopback_cert(cfg: dict[str, Any]) -> None:
     _chgrp_best_effort(key, "kanidm")
 
 
+def _get_env_var(path: Path, key: str) -> str | None:
+    if not path.is_file():
+        return None
+    prefix = f"{key}="
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith(prefix):
+            val = line[len(prefix) :].strip()
+            return val or None
+    return None
+
+
+def _set_env_var(path: Path, key: str, value: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    prefix = f"{key}="
+    lines: list[str] = []
+    if path.exists():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    replaced = False
+    updated: list[str] = []
+    for line in lines:
+        if line.startswith(prefix):
+            updated.append(f"{prefix}{value}")
+            replaced = True
+        else:
+            updated.append(line)
+    if not replaced:
+        updated.append(f"{prefix}{value}")
+    atomic_write_text(path, "\n".join(updated) + "\n", mode=mode)
+
+
 def _ensure_oauth2_cookie_secret(secrets_file: Path) -> None:
-    secrets_file.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(secrets_file.parent, 0o700)
-    existing = ""
-    if secrets_file.exists():
-        existing = secrets_file.read_text(encoding="utf-8")
-    if "OAUTH2_PROXY_COOKIE_SECRET=" in existing:
+    if _get_env_var(secrets_file, "OAUTH2_PROXY_COOKIE_SECRET"):
         return
     secret = secrets.token_urlsafe(32)[:32]
-    prefix = existing if (not existing or existing.endswith("\n")) else existing + "\n"
-    atomic_write_text(
-        secrets_file,
-        f"{prefix}OAUTH2_PROXY_COOKIE_SECRET={secret}\n",
-        mode=0o600,
+    _set_env_var(secrets_file, "OAUTH2_PROXY_COOKIE_SECRET", secret, mode=0o600)
+
+
+def _ensure_oauth2_client_secret(cfg: dict[str, Any]) -> Path:
+    secrets_file = Path(cfg["oauth2_proxy"]["secrets_file"])
+    client_secret_file = oauth2_client_secret_path(cfg)
+    _ensure_oauth2_cookie_secret(secrets_file)
+
+    secret = ""
+    if client_secret_file.is_file():
+        secret = client_secret_file.read_text(encoding="utf-8").strip()
+    if not secret:
+        secret = _get_env_var(secrets_file, "OAUTH2_PROXY_CLIENT_SECRET") or ""
+    if not secret:
+        secret = secrets.token_urlsafe(36)
+
+    client_secret_file.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(client_secret_file.parent, 0o700)
+    if not client_secret_file.is_file() or client_secret_file.read_text(encoding="utf-8").strip() != secret:
+        atomic_write_text(client_secret_file, secret + "\n", mode=0o600)
+    if _get_env_var(secrets_file, "OAUTH2_PROXY_CLIENT_SECRET") != secret:
+        _set_env_var(secrets_file, "OAUTH2_PROXY_CLIENT_SECRET", secret, mode=0o600)
+    return client_secret_file
+
+
+def _wait_for_tcp(host: str, port: int, timeout: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ok, _ = _probe_tcp(host, port, timeout=1.0)
+        if ok:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _parse_recovered_password(stdout_text: str) -> str | None:
+    for line in reversed(stdout_text.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            pw = data.get("output") or data.get("password")
+            if isinstance(pw, str) and pw.strip():
+                return pw.strip()
+    return None
+
+
+def _bootstrap_kanidm(
+    cfg: dict[str, Any],
+    output_dir: Path,
+    kanidm_config: Path | None = None,
+    kanidm_url: str | None = None,
+) -> None:
+    k_host, k_port = _parse_host_port(cfg["kanidm"]["bind_address"])
+    if not _wait_for_tcp(k_host, k_port, timeout=30.0):
+        raise click.ClickException(
+            f"Kanidm did not start listening on {k_host}:{k_port} within 30s."
+        )
+
+    provision_path = output_dir / "kanidm-provision.json"
+    if not provision_path.is_file():
+        render_stack(cfg, output_dir)
+
+    k_cfg = kanidm_config or (output_dir / "kanidm.toml")
+    if not k_cfg.is_file():
+        raise click.ClickException(
+            f"Kanidm config not found at {k_cfg}; run `misakactl render` or pass --kanidm-config."
+        )
+
+    _ensure_oauth2_client_secret(cfg)
+
+    recover_proc = subprocess.run(
+        ["runuser", "-u", "kanidm", "--", "kanidmd", "scripting", "recover-account", "-c", str(k_cfg), "idm_admin"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    if recover_proc.returncode != 0:
+        detail = recover_proc.stderr.strip() or f"exit status {recover_proc.returncode}"
+        raise click.ClickException(f"Failed to recover Kanidm idm_admin account: {detail}")
+
+    idm_pw = _parse_recovered_password(recover_proc.stdout)
+    if not idm_pw:
+        raise click.ClickException("Could not parse idm_admin password from `kanidmd scripting recover-account`.")
+
+    if kanidm_url:
+        url = kanidm_url
+    else:
+        url_host = f"[{k_host}]" if ":" in k_host else k_host
+        url = f"https://{url_host}:{k_port}"
+
+    prov_env = os.environ.copy()
+    prov_env["KANIDM_PROVISION_IDM_ADMIN_TOKEN"] = idm_pw
+    prov_proc = subprocess.run(
+        [
+            "kanidm-provision",
+            "--no-auto-remove",
+            "--accept-invalid-certs",
+            "--url",
+            url,
+            "--state",
+            str(provision_path),
+        ],
+        env=prov_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if prov_proc.returncode != 0:
+        detail = (prov_proc.stderr or prov_proc.stdout).strip() or f"exit status {prov_proc.returncode}"
+        raise click.ClickException(f"kanidm-provision failed: {detail}")
+
+
+def _dns_skip_name(pkt: bytes, off: int) -> int:
+    while off < len(pkt):
+        length = pkt[off]
+        if length == 0:
+            return off + 1
+        if (length & 0xC0) == 0xC0:
+            return off + 2
+        off += 1 + length
+    return len(pkt)
+
+
+def _dns_read_name(pkt: bytes, off: int) -> tuple[str, int]:
+    labels: list[str] = []
+    next_off = off
+    jumped = False
+    cur = off
+    for _ in range(16):
+        if cur >= len(pkt):
+            break
+        length = pkt[cur]
+        if length == 0:
+            if not jumped:
+                next_off = cur + 1
+            break
+        if (length & 0xC0) == 0xC0:
+            if cur + 1 >= len(pkt):
+                break
+            ptr = ((length & 0x3F) << 8) | pkt[cur + 1]
+            if not jumped:
+                next_off = cur + 2
+                jumped = True
+            cur = ptr
+            continue
+        cur += 1
+        labels.append(pkt[cur : cur + length].decode("ascii", errors="replace"))
+        cur += length
+    return ".".join(labels), next_off
+
+
+def _udp_dns_query(server: str, name: str, qtype: int, timeout: float = 2.0) -> dict[str, Any] | None:
+    host = server.strip()
+    port = 53
+    if host.startswith("[") and "]:" in host:
+        host, port_s = host[1:].rsplit("]:", 1)
+        port = int(port_s)
+    elif host.count(":") == 1:
+        host, port_s = host.rsplit(":", 1)
+        port = int(port_s)
+
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
+    except OSError:
+        return None
+    if not addr_infos:
+        return None
+    family, socktype, proto, _, sockaddr = addr_infos[0]
+
+    qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.strip(".").split(".") if p) + b"\x00"
+    pkt = struct.pack("!HHHHHH", 0x4D53, 0x0100, 1, 0, 0, 0) + qname + struct.pack("!HH", qtype, 1)
+
+    sock = socket.socket(family, socktype, proto)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(pkt, sockaddr)
+        data, _ = sock.recvfrom(4096)
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+    if len(data) < 12:
+        return None
+    _tid, flags, qdcount, ancount, nscount, _arcount = struct.unpack("!HHHHHH", data[:12])
+    off = 12
+    for _ in range(qdcount):
+        off = _dns_skip_name(data, off) + 4
+
+    ns_hosts: list[str] = []
+    for _ in range(ancount):
+        off = _dns_skip_name(data, off)
+        if off + 10 > len(data):
+            break
+        rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", data[off : off + 10])
+        rdata_off = off + 10
+        if rtype == 2:
+            ns_name, _ = _dns_read_name(data, rdata_off)
+            if ns_name:
+                ns_hosts.append(ns_name)
+        off = rdata_off + rdlen
+
+    soa_ttl: int | None = None
+    for _ in range(nscount):
+        off = _dns_skip_name(data, off)
+        if off + 10 > len(data):
+            break
+        rtype, _rclass, ttl, rdlen = struct.unpack("!HHIH", data[off : off + 10])
+        if rtype == 6 and soa_ttl is None:
+            soa_ttl = ttl
+        off += 10 + rdlen
+
+    return {
+        "flags": flags,
+        "aa": bool(flags & 0x0400),
+        "ancount": ancount,
+        "nscount": nscount,
+        "ns_hosts": ns_hosts,
+        "soa_ttl": soa_ttl,
+    }
+
+
+def _check_udp53_interception(cfg: dict[str, Any]) -> tuple[bool, str]:
+    """Detect blocked or transparently intercepted UDP/53 resolvers."""
+    domain = (cfg.get("domain") or "").strip() or "example.com"
+    resolvers = [str(r).strip() for r in (cfg.get("acme", {}).get("resolvers") or []) if str(r).strip()]
+    if not resolvers:
+        resolvers = ["1.1.1.1", "8.8.8.8"]
+    probe_name = f"_acme-challenge.{domain}"
+
+    try:
+        resolver_results: list[tuple[str, dict[str, Any]]] = []
+        for srv in resolvers[:2]:
+            res = _udp_dns_query(srv, probe_name, 16)
+            if res is not None:
+                resolver_results.append((srv, res))
+
+        if not resolver_results:
+            return True, "UDP/53 queries to configured resolvers timed out"
+
+        first_srv = resolver_results[0][0]
+        labels = [p for p in domain.split(".") if p]
+        ns_hosts: list[str] = []
+        for idx in range(len(labels) - 1):
+            zone = ".".join(labels[idx:])
+            ns_res = _udp_dns_query(first_srv, zone, 2)
+            if ns_res and ns_res["ns_hosts"]:
+                ns_hosts = ns_res["ns_hosts"]
+                break
+
+        if ns_hosts:
+            auth_res = _udp_dns_query(ns_hosts[0], probe_name, 16)
+            if auth_res is not None and not auth_res["aa"]:
+                return (
+                    True,
+                    f"authoritative NS {ns_hosts[0]} responded non-authoritatively (UDP/53 appears intercepted)",
+                )
+
+        if len(resolver_results) >= 2:
+            r0, res0 = resolver_results[0]
+            r1, res1 = resolver_results[1]
+            if (
+                not res0["aa"]
+                and not res1["aa"]
+                and res0["soa_ttl"] is not None
+                and res0["soa_ttl"] == res1["soa_ttl"]
+            ):
+                return (
+                    True,
+                    f"resolvers {r0} and {r1} returned identical non-authoritative SOA TTL {res0['soa_ttl']} (UDP/53 appears intercepted)",
+                )
+    except Exception as exc:  # noqa: BLE001
+        return False, f"UDP/53 probe skipped ({exc})"
+
+    return False, "UDP/53 resolvers look reachable and un-intercepted"
 
 
 def _write_dns_token(token_file: Path, raw_token: str) -> None:
@@ -334,6 +636,18 @@ def cmd_init(obj: _Ctx) -> None:
         value = click.prompt(label, default=current, show_default=bool(current))
         cfg = set_dotted(cfg, key, value)
 
+    cfg["local_hosts"] = click.confirm(
+        f"Add 127.0.0.1 entry for {cfg['domain']} / {cfg['idp_domain']} to /etc/hosts?",
+        default=bool(cfg.get("local_hosts", False)),
+    )
+
+    if cfg["acme"].get("provider") and not (cfg["acme"].get("propagation_wait") or "").strip():
+        intercepted, reason = _check_udp53_interception(cfg)
+        if intercepted:
+            click.echo(f"Note: {reason}. lego's local DNS-01 propagation check may fail.")
+            if click.confirm("Set acme.propagation_wait = 30s to skip local UDP/53 polling?", default=True):
+                cfg["acme"]["propagation_wait"] = "30s"
+
     save_config(obj.config_path, cfg)
     click.echo(f"Saved {obj.config_path}")
 
@@ -352,6 +666,8 @@ def cmd_init(obj: _Ctx) -> None:
 
     render_stack(cfg, obj.output_dir)
     click.echo(f"Rendered configs into {obj.output_dir}")
+    if sync_local_hosts(cfg):
+        click.echo("Updated /etc/hosts")
 
 
 @cli.command("set")
@@ -452,6 +768,29 @@ def cmd_render(obj: _Ctx) -> None:
     written = render_stack(cfg, obj.output_dir)
     for path in written.values():
         click.echo(f"Rendered {path}")
+    if sync_local_hosts(cfg):
+        click.echo("Updated /etc/hosts")
+
+
+@cli.command("bootstrap-kanidm")
+@click.option(
+    "--kanidm-config",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Path to kanidm.toml (defaults to <output-dir>/kanidm.toml).",
+)
+@click.option("--kanidm-url", default=None, help="Override Kanidm HTTPS URL (defaults to bind_address).")
+@click.pass_obj
+def cmd_bootstrap_kanidm(obj: _Ctx, kanidm_config: Path | None, kanidm_url: str | None) -> None:
+    """Declaratively provision the Misakas OAuth2 client in Kanidm and sync oauth2-proxy secrets."""
+    cfg = load_config(obj.config_path)
+    errors = validate_config(cfg, strict=True)
+    if errors:
+        for err in errors:
+            click.echo(f"ERROR: {err}", err=True)
+        sys.exit(1)
+    _bootstrap_kanidm(cfg, obj.output_dir, kanidm_config=kanidm_config, kanidm_url=kanidm_url)
+    click.echo("Provisioned Kanidm OAuth2 client and synced oauth2-proxy secrets.")
 
 
 @cli.command("acme-renew")
@@ -486,6 +825,9 @@ def cmd_acme_renew(obj: _Ctx, no_reload: bool, caddy_unit: str) -> None:
     cert_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env[acme["token_env_var"]] = token
+    prop_wait = (acme.get("propagation_wait") or "").strip()
+    if prop_wait and "LEGO_DNS_PROPAGATION_WAIT" not in env:
+        env["LEGO_DNS_PROPAGATION_WAIT"] = prop_wait
 
     for domain in (cfg["domain"], cfg["idp_domain"]):
         crt_path, key_path = lego_cert_paths(str(cert_dir), domain)
@@ -568,8 +910,10 @@ def cmd_up(obj: _Ctx) -> None:
         sys.exit(1)
 
     render_stack(cfg, obj.output_dir)
+    sync_local_hosts(cfg)
     _prepare_runtime_credentials(cfg)
-    if cfg["caddy"].get("enabled", True):
+    caddy_enabled = bool(cfg["caddy"].get("enabled", True))
+    if caddy_enabled:
         missing = _missing_tls_certs(cfg)
         if missing:
             click.echo(f"Issuing missing TLS certificates for: {', '.join(missing)}...")
@@ -578,7 +922,31 @@ def cmd_up(obj: _Ctx) -> None:
                 raise click.ClickException(
                     "misakas-acme.service failed; check 'journalctl -u misakas-acme -n 50'."
                 )
-    subprocess.run(["systemctl", "start", *_enabled_units(cfg)], check=True)
+
+    phase1 = [SYSTEMD_UNITS["kanidm"]]
+    if caddy_enabled:
+        phase1.extend([SYSTEMD_UNITS["caddy"], "misakas-acme.timer"])
+    subprocess.run(["systemctl", "start", *phase1], check=True)
+
+    secrets_file = Path(cfg["oauth2_proxy"]["secrets_file"])
+    if not _get_env_var(secrets_file, "OAUTH2_PROXY_CLIENT_SECRET"):
+        click.echo("Bootstrapping Kanidm OAuth2 client...")
+        _bootstrap_kanidm(cfg, obj.output_dir)
+
+    idp_domain = (cfg.get("idp_domain") or "").strip()
+    if idp_domain:
+        try:
+            socket.getaddrinfo(idp_domain, None)
+        except OSError:
+            click.echo(
+                f"Warning: {idp_domain} does not resolve yet; oauth2-proxy will retry until DNS or local_hosts is configured.",
+                err=True,
+            )
+
+    subprocess.run(
+        ["systemctl", "start", SYSTEMD_UNITS["oauth2-proxy"], SYSTEMD_UNITS["misakas"]],
+        check=True,
+    )
 
 
 @cli.command("down")
@@ -676,7 +1044,24 @@ def cmd_doctor(obj: _Ctx) -> None:
     proxy_sock = Path(cfg["site"]["runtime_dir"]) / "proxy" / "http.sock"
     checks.append((proxy_sock.exists(), f"proxy socket ({proxy_sock})"))
 
-    for binary in ("misakas", "caddy", "lego", "kanidmd", "oauth2-proxy", "openssl"):
+    for host_key in ("domain", "idp_domain"):
+        host_val = (cfg.get(host_key) or "").strip()
+        if host_val:
+            try:
+                socket.getaddrinfo(host_val, None)
+                checks.append((True, f"DNS resolution for {host_val}"))
+            except OSError as exc:
+                checks.append((False, f"DNS resolution for {host_val}: {exc}"))
+
+    prop_wait = (cfg.get("acme", {}).get("propagation_wait") or "").strip()
+    if prop_wait:
+        checks.append((True, f"acme.propagation_wait configured ({prop_wait})"))
+    else:
+        intercepted, reason = _check_udp53_interception(cfg)
+        suffix = " (consider: misakactl set acme.propagation_wait 30s)" if intercepted else ""
+        checks.append((not intercepted, f"DNS UDP/53 check: {reason}{suffix}"))
+
+    for binary in ("misakas", "caddy", "lego", "kanidmd", "kanidm-provision", "oauth2-proxy", "openssl"):
         checks.append((shutil.which(binary) is not None, f"binary '{binary}' in PATH"))
 
     for ok, msg in checks:

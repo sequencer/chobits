@@ -61,7 +61,35 @@ EOF
         if rc != 0:
             raise RuntimeError(f"Command {cmd} failed ({rc}):\n{buf}")
 
-    run_with_pty_password(["kanidm", "login"], "test-idm-admin-password")
+    recover = subprocess.run(
+        [
+            "runuser",
+            "-u",
+            "kanidm",
+            "--",
+            "kanidmd",
+            "scripting",
+            "recover-account",
+            "-c",
+            "/etc/misakas/generated/kanidm.toml",
+            "idm_admin",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    idm_pw = None
+    for line in reversed(recover.stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            data = json.loads(line)
+            if isinstance(data, dict) and (data.get("output") or data.get("password")):
+                idm_pw = data.get("output") or data.get("password")
+                break
+    if not idm_pw:
+        raise RuntimeError(f"Could not parse recovered idm_admin password: {recover.stdout!r}")
+
+    run_with_pty_password(["kanidm", "login"], idm_pw)
     subprocess.run(
         ["kanidm", "group", "account-policy", "enable", "misakas_users"],
         env=env,
@@ -312,6 +340,7 @@ pkgs.testers.runNixOSTest {
 
     site =
       {
+        config,
         lib,
         pkgs,
         nodes,
@@ -342,12 +371,17 @@ pkgs.testers.runNixOSTest {
           pkgs.chromium
           pkgs.curl
           pkgs.jq
-          pkgs.kanidm_1_12
+          pkgs.kanidmWithSecretProvisioning_1_12
+          pkgs.kanidm-provision
           pkgs.misakactl
           pkgs.nssTools
           pkgs.openssl
+          pkgs.util-linux
           (pkgs.python3.withPackages (p: [ p.playwright ]))
         ];
+
+        environment.etc."misakas/stack-test-base.toml".source =
+          (pkgs.formats.toml { }).generate "misakas-stack.toml" config.services.misakas.stack._exportedConfig;
 
         services.misakas.stack = {
           enable = true;
@@ -368,30 +402,13 @@ pkgs.testers.runNixOSTest {
 
         services.kanidm.provision = {
           enable = true;
-          idmAdminPasswordFile = "/run/test-idm-admin-pw";
           groups.misakas_users = { };
           persons.alice = {
             displayName = "Alice";
             mailAddresses = [ "alice@example.test" ];
             groups = [ "misakas_users" ];
           };
-          systems.oauth2.misakas = {
-            displayName = "Misakas Studio";
-            originUrl = "https://${domain}/oauth2/callback";
-            originLanding = "https://${domain}/";
-            basicSecretFile = "/run/test-oauth2-secret";
-            scopeMaps.misakas_users = [
-              "openid"
-              "profile"
-              "email"
-            ];
-          };
         };
-
-        systemd.tmpfiles.rules = [
-          "f /run/test-oauth2-secret 0400 kanidm kanidm - test-client-secret-value"
-          "f /run/test-idm-admin-pw 0400 kanidm kanidm - test-idm-admin-password"
-        ];
 
         systemd.services = {
           # Defer Caddy and oauth2-proxy until initial ACME certs & Pebble root CA are ready.
@@ -458,11 +475,20 @@ pkgs.testers.runNixOSTest {
     site.wait_for_open_port(443, timeout=30)
     assert site.succeed("curl -s --cacert /run/pebble-root.pem -o /dev/null -w '%{http_code}' https://${idpDomain}/status").strip() == "200"
 
-    # 5. Populate oauth2-proxy secrets and start oauth2-proxy.
-    site.succeed(
-        "install -m 0600 /dev/null /etc/misakas/credentials/oauth2-proxy.env && "
-        "printf 'OAUTH2_PROXY_CLIENT_SECRET=test-client-secret-value\\nOAUTH2_PROXY_COOKIE_SECRET=0123456789abcdef0123456789abcdef\\n' > /etc/misakas/credentials/oauth2-proxy.env"
-    )
+    # 5. Provision OAuth2 client declaratively via misakactl (kanidm-provision) and start oauth2-proxy.
+    site.succeed("install -m 0644 /etc/misakas/stack-test-base.toml /etc/misakas/stack.toml")
+    site.succeed("misakactl render")
+    site.succeed("misakactl bootstrap-kanidm")
+    assert site.succeed("stat -c '%a' /etc/misakas/credentials/oauth2-client-secret").strip() == "600"
+    assert site.succeed("stat -c '%a' /etc/misakas/credentials/oauth2-proxy.env").strip() == "600"
+    secret1 = site.succeed("cat /etc/misakas/credentials/oauth2-client-secret").strip()
+    assert len(secret1) > 0
+    env_text = site.succeed("cat /etc/misakas/credentials/oauth2-proxy.env")
+    assert "OAUTH2_PROXY_COOKIE_SECRET=" in env_text
+    assert f"OAUTH2_PROXY_CLIENT_SECRET={secret1}" in env_text
+    # Verify idempotency (same client secret preserved, alice stays in misakas_users)
+    site.succeed("misakactl bootstrap-kanidm")
+    assert site.succeed("cat /etc/misakas/credentials/oauth2-client-secret").strip() == secret1
     site.succeed("systemctl start oauth2-proxy.service")
     site.wait_for_unit("oauth2-proxy.service")
     site.wait_for_open_port(4180, timeout=30)

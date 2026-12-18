@@ -8,6 +8,7 @@
   "required": [
     "domain",
     "idp_domain",
+    "local_hosts",
     "site",
     "acme",
     "caddy",
@@ -24,6 +25,11 @@
       "type": "string",
       "default": "",
       "description": "HTTPS domain serving Kanidm WebAuthn login (for example id.example.com)."
+    },
+    "local_hosts": {
+      "type": "boolean",
+      "default": false,
+      "description": "Manage a 127.0.0.1 /etc/hosts marker block for domain and idp_domain."
     },
     "site": {
       "type": "object",
@@ -110,6 +116,7 @@
         "resolvers",
         "staging",
         "server",
+        "propagation_wait",
         "cert_dir"
       ],
       "properties": {
@@ -155,6 +162,11 @@
           "type": "string",
           "default": "",
           "description": "Optional custom ACME directory URL (overrides acme.staging when non-empty)."
+        },
+        "propagation_wait": {
+          "type": "string",
+          "default": "",
+          "description": "Optional lego DNS-01 propagation wait duration (for example 30s) to bypass local UDP/53 polling."
         },
         "cert_dir": {
           "type": "string",

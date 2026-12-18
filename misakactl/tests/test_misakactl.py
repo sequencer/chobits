@@ -17,7 +17,7 @@ from unittest import mock
 from click.testing import CliRunner
 
 from misakactl.cli import cli
-from misakactl.render import render_stack
+from misakactl.render import HOSTS_BEGIN, HOSTS_END, render_stack, sync_local_hosts
 from misakactl.schema import (
     default_config,
     get_dotted,
@@ -42,6 +42,7 @@ def _populated_config(root: Path) -> dict:
     cfg["acme"]["token_env_var"] = "CF_DNS_API_TOKEN"
     cfg["acme"]["token_file"] = str(root / "creds" / "dns-token")
     cfg["acme"]["cert_dir"] = str(root / "acme")
+    cfg["oauth2_proxy"]["secrets_file"] = str(root / "creds" / "oauth2-proxy.env")
     return cfg
 
 
@@ -125,7 +126,26 @@ class MisakactlTests(unittest.TestCase):
             written = render_stack(cfg, out_dir)
             self.assertEqual(
                 set(written.keys()),
-                {"misakas.json", "kanidm.toml", "oauth2-proxy.cfg", "Caddyfile", "acme.env"},
+                {
+                    "misakas.json",
+                    "kanidm.toml",
+                    "kanidm-provision.json",
+                    "oauth2-proxy.cfg",
+                    "Caddyfile",
+                    "acme.env",
+                },
+            )
+
+            prov_doc = json.loads(written["kanidm-provision.json"].read_text(encoding="utf-8"))
+            self.assertFalse(prov_doc["groups"]["misakas_users"]["overwriteMembers"])
+            self.assertTrue(prov_doc["groups"]["misakas_users"]["present"])
+            self.assertEqual(
+                prov_doc["systems"]["oauth2"]["misakas"]["basicSecretFile"],
+                str(root / "creds" / "oauth2-client-secret"),
+            )
+            self.assertEqual(
+                prov_doc["systems"]["oauth2"]["misakas"]["originUrl"],
+                "https://misakas.example.com/oauth2/callback",
             )
 
             misakas_doc = json.loads(written["misakas.json"].read_text(encoding="utf-8"))
@@ -230,7 +250,10 @@ class MisakactlTests(unittest.TestCase):
 
             runner = CliRunner()
             with (
+                mock.patch("misakactl.cli.sync_local_hosts", return_value=False),
                 mock.patch("misakactl.cli._prepare_runtime_credentials"),
+                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock,
+                mock.patch("misakactl.cli.socket.getaddrinfo", return_value=[]),
                 mock.patch(
                     "misakactl.cli.subprocess.run",
                     return_value=mock.Mock(returncode=0),
@@ -242,6 +265,7 @@ class MisakactlTests(unittest.TestCase):
                 )
 
             self.assertEqual(res.exit_code, 0, res.output)
+            boot_mock.assert_called_once()
             self.assertEqual(
                 [call.args[0] for call in run_mock.call_args_list],
                 [
@@ -250,16 +274,22 @@ class MisakactlTests(unittest.TestCase):
                         "systemctl",
                         "start",
                         "misakas-kanidm.service",
-                        "misakas-oauth2-proxy.service",
-                        "misakas.service",
                         "misakas-caddy.service",
                         "misakas-acme.timer",
+                    ],
+                    [
+                        "systemctl",
+                        "start",
+                        "misakas-oauth2-proxy.service",
+                        "misakas.service",
                     ],
                 ],
             )
 
             with (
+                mock.patch("misakactl.cli.sync_local_hosts", return_value=False),
                 mock.patch("misakactl.cli._prepare_runtime_credentials"),
+                mock.patch("misakactl.cli._bootstrap_kanidm"),
                 mock.patch(
                     "misakactl.cli.subprocess.run",
                     return_value=mock.Mock(returncode=1),
@@ -291,9 +321,19 @@ class MisakactlTests(unittest.TestCase):
                 (certs_dir / f"{host}.crt").write_text("crt", encoding="utf-8")
                 (certs_dir / f"{host}.key").write_text("key", encoding="utf-8")
 
+            secrets_file = Path(cfg["oauth2_proxy"]["secrets_file"])
+            secrets_file.parent.mkdir(parents=True, exist_ok=True)
+            secrets_file.write_text(
+                "OAUTH2_PROXY_COOKIE_SECRET=cookie\nOAUTH2_PROXY_CLIENT_SECRET=existing\n",
+                encoding="utf-8",
+            )
+
             runner = CliRunner()
             with (
+                mock.patch("misakactl.cli.sync_local_hosts", return_value=False),
                 mock.patch("misakactl.cli._prepare_runtime_credentials"),
+                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock,
+                mock.patch("misakactl.cli.socket.getaddrinfo", return_value=[]),
                 mock.patch(
                     "misakactl.cli.subprocess.run",
                     return_value=mock.Mock(returncode=0),
@@ -305,6 +345,7 @@ class MisakactlTests(unittest.TestCase):
                 )
 
             self.assertEqual(res.exit_code, 0, res.output)
+            boot_mock.assert_not_called()
             self.assertEqual(
                 [call.args[0] for call in run_mock.call_args_list],
                 [
@@ -312,13 +353,152 @@ class MisakactlTests(unittest.TestCase):
                         "systemctl",
                         "start",
                         "misakas-kanidm.service",
-                        "misakas-oauth2-proxy.service",
-                        "misakas.service",
                         "misakas-caddy.service",
                         "misakas-acme.timer",
                     ],
+                    [
+                        "systemctl",
+                        "start",
+                        "misakas-oauth2-proxy.service",
+                        "misakas.service",
+                    ],
                 ],
             )
+
+    def test_sync_local_hosts_add_update_and_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            hosts = root / "hosts"
+            hosts.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+
+            self.assertFalse(sync_local_hosts(cfg, hosts_path=hosts))
+            self.assertEqual(hosts.read_text(encoding="utf-8"), "127.0.0.1 localhost\n")
+
+            cfg["local_hosts"] = True
+            self.assertTrue(sync_local_hosts(cfg, hosts_path=hosts))
+            text = hosts.read_text(encoding="utf-8")
+            self.assertIn(HOSTS_BEGIN, text)
+            self.assertIn("127.0.0.1 misakas.example.com id.example.com", text)
+            self.assertIn(HOSTS_END, text)
+
+            # Replacing an existing symlink replaces it atomically with a regular file.
+            link_hosts = root / "hosts-link"
+            link_hosts.symlink_to(root / "nonexistent-target")
+            self.assertTrue(sync_local_hosts(cfg, hosts_path=link_hosts))
+            self.assertFalse(link_hosts.is_symlink())
+            self.assertIn("127.0.0.1 misakas.example.com id.example.com", link_hosts.read_text(encoding="utf-8"))
+
+            cfg["local_hosts"] = False
+            self.assertTrue(sync_local_hosts(cfg, hosts_path=hosts))
+            cleaned = hosts.read_text(encoding="utf-8")
+            self.assertNotIn(HOSTS_BEGIN, cleaned)
+            self.assertEqual(cleaned, "127.0.0.1 localhost\n")
+
+    def test_acme_renew_forwards_propagation_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            cfg["acme"]["propagation_wait"] = "30s"
+            cfg_path = root / "stack.toml"
+            save_config(cfg_path, cfg)
+
+            token_path = Path(cfg["acme"]["token_file"])
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            token_path.write_text("dns-secret\n", encoding="utf-8")
+
+            runner = CliRunner()
+            with mock.patch("misakactl.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as run_mock:
+                res = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "acme-renew", "--no-reload"],
+                )
+
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(len(run_mock.call_args_list), 2)
+            for call in run_mock.call_args_list:
+                self.assertEqual(call.kwargs["env"]["LEGO_DNS_PROPAGATION_WAIT"], "30s")
+
+    def test_bootstrap_kanidm_reuses_secret_and_calls_provision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            save_config(cfg_path, cfg)
+            render_stack(cfg, out_dir)
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "runuser":
+                    return mock.Mock(returncode=0, stdout='{"output": "recovered-pw"}\n', stderr="")
+                if cmd[0] == "kanidm-provision":
+                    self.assertEqual(kwargs["env"]["KANIDM_PROVISION_IDM_ADMIN_TOKEN"], "recovered-pw")
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            runner = CliRunner()
+            with (
+                mock.patch("misakactl.cli._wait_for_tcp", return_value=True),
+                mock.patch("misakactl.cli.subprocess.run", side_effect=fake_run) as run_mock,
+            ):
+                res1 = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "bootstrap-kanidm"],
+                )
+                self.assertEqual(res1.exit_code, 0, res1.output)
+
+                client_file = root / "creds" / "oauth2-client-secret"
+                secrets_file = Path(cfg["oauth2_proxy"]["secrets_file"])
+                self.assertEqual(client_file.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(secrets_file.stat().st_mode & 0o777, 0o600)
+                secret1 = client_file.read_text(encoding="utf-8").strip()
+                self.assertTrue(secret1)
+                env_text = secrets_file.read_text(encoding="utf-8")
+                self.assertIn("OAUTH2_PROXY_COOKIE_SECRET=", env_text)
+                self.assertIn(f"OAUTH2_PROXY_CLIENT_SECRET={secret1}", env_text)
+
+                res2 = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "bootstrap-kanidm"],
+                )
+                self.assertEqual(res2.exit_code, 0, res2.output)
+                self.assertEqual(client_file.read_text(encoding="utf-8").strip(), secret1)
+                self.assertEqual(len(run_mock.call_args_list), 4)
+
+    def test_init_prompts_local_hosts_and_propagation_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            runner = CliRunner()
+            stdin_data = "\n".join(
+                [
+                    "misakas.example.com",
+                    "id.example.com",
+                    "admin@example.com",
+                    "cloudflare",
+                    "CF_DNS_API_TOKEN",
+                    "laptop",
+                    "y",  # local_hosts
+                    "y",  # acme.propagation_wait = 30s
+                ]
+            ) + "\n"
+            with (
+                mock.patch("misakactl.cli._check_udp53_interception", return_value=(True, "intercepted")),
+                mock.patch("misakactl.cli.getpass.getpass", return_value=""),
+                mock.patch("misakactl.cli.sync_local_hosts", return_value=True) as hosts_mock,
+            ):
+                res = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "init"],
+                    input=stdin_data,
+                )
+
+            self.assertEqual(res.exit_code, 0, res.output)
+            hosts_mock.assert_called_once()
+            saved = load_config(cfg_path)
+            self.assertTrue(saved["local_hosts"])
+            self.assertEqual(saved["acme"]["propagation_wait"], "30s")
 
 
 if __name__ == "__main__":

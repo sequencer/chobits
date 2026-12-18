@@ -45,6 +45,7 @@ let
   exportedConfig = {
     domain = cfg.domain;
     idp_domain = cfg.idpDomain;
+    local_hosts = cfg.localHosts;
     site = {
       id = cfg.site.id;
       listen_addr = cfg.site.listenAddr;
@@ -64,6 +65,7 @@ let
       resolvers = cfg.acme.resolvers;
       staging = cfg.acme.staging;
       server = cfg.acme.server;
+      propagation_wait = cfg.acme.propagationWait;
       cert_dir = cfg.acme.certDir;
     };
     caddy = {
@@ -117,6 +119,12 @@ in
       type = lib.types.singleLineStr;
       default = "";
       description = "HTTPS domain serving Kanidm WebAuthn login (for example `id.example.com`).";
+    };
+
+    localHosts = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Manage a 127.0.0.1 `/etc/hosts` marker block for `domain` and `idpDomain`.";
     };
 
     site = {
@@ -216,6 +224,12 @@ in
         type = lib.types.singleLineStr;
         default = "";
         description = "Optional custom ACME directory URL (overrides `acme.staging` when non-empty).";
+      };
+
+      propagationWait = lib.mkOption {
+        type = lib.types.singleLineStr;
+        default = "";
+        description = "Optional `lego` DNS-01 propagation wait duration (for example `30s`) to bypass local UDP/53 polling.";
       };
 
       certDir = lib.mkOption {

@@ -7,13 +7,29 @@
 
   networking.hostName = lib.mkDefault "misakas-site";
 
+  environment.etc.hosts.enable = lib.mkForce false;
+
+  system.activationScripts.misakasEnsureHosts = {
+    deps = [ "etc" ];
+    text = ''
+      if [ -L /etc/hosts ] && [ ! -e /etc/hosts ]; then
+        rm -f /etc/hosts
+      fi
+      if [ ! -e /etc/hosts ]; then
+        printf '127.0.0.1 localhost\n::1 localhost\n' > /etc/hosts
+        chmod 0644 /etc/hosts
+      fi
+    '';
+  };
+
   environment.systemPackages = [
     pkgs.misakas
     pkgs.misakactl
     pkgs.caddy
     pkgs.lego
     pkgs.oauth2-proxy
-    pkgs.kanidm_1_12
+    pkgs.kanidmWithSecretProvisioning_1_12
+    pkgs.kanidm-provision
     pkgs.openssl
     pkgs.sqlite
     pkgs.curl
@@ -87,7 +103,7 @@
         ProtectSystem = "strict";
         ProtectHome = true;
         ReadWritePaths = [ "/var/lib/kanidm" ];
-        ExecStart = "${lib.getExe' pkgs.kanidm_1_12 "kanidmd"} server -c /etc/misakas/generated/kanidm.toml";
+        ExecStart = "${lib.getExe' pkgs.kanidmWithSecretProvisioning_1_12 "kanidmd"} server -c /etc/misakas/generated/kanidm.toml";
         Restart = "on-failure";
         RestartSec = 5;
       };
@@ -185,11 +201,6 @@
         pkgs.openssl
         pkgs.coreutils
       ];
-      environment = {
-        # Skip client-side UDP/53 propagation polling (breaks behind intercepting/caching resolvers);
-        # Let's Encrypt still verifies the TXT record directly against the authoritative NS.
-        LEGO_DNS_PROPAGATION_WAIT = lib.mkDefault "30s";
-      };
       unitConfig = {
         ConditionPathExists = "/etc/misakas/stack.toml";
       };
