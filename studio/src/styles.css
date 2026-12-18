@@ -2316,6 +2316,20 @@ a.gl-att-chip.is-clickable:hover {
 }
 
 /* Composer */
+.gl-composer-timeline {
+  --rd-rail-w: 32px;
+  --rd-rail-gap: 8px;
+  --rd-indent: 40px;
+  margin-left: min(
+    calc(var(--composer-reply-depth, 0) * var(--rd-indent)),
+    max(0px, calc(100% - 280px))
+  );
+  transition: margin-left 0.14s ease;
+}
+.gl-composer-timeline .gl-composer-row {
+  grid-template-columns: var(--rd-rail-w) minmax(0, 1fr);
+  gap: var(--rd-rail-gap);
+}
 .gl-composer-row {
   margin-top: 16px;
   padding-top: 4px;
@@ -8328,6 +8342,15 @@ button.gl-mobile-right-btn,
     --rd-elbow-y: 20px;
     --rd-elbow-reach: 2px;
     --rd-elbow-radius: 8px;
+  }
+  .gl-composer-timeline {
+    --rd-rail-w: 24px;
+    --rd-rail-gap: 6px;
+    --rd-indent: 24px;
+    margin-left: min(
+      calc(var(--composer-reply-depth, 0) * var(--rd-indent)),
+      max(0px, calc(100% - 220px))
+    );
   }
   .rd-rail-col img.gl-avatar.md {
     width: 24px;

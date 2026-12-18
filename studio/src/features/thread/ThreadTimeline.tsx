@@ -43,6 +43,7 @@ import {
   ancestorSeqsOf,
   buildRedditCommentTree,
   isSeqVisibleInPage,
+  latestPageRootForThread,
   maxRelativeDepthForWidth,
   pageRootForSeq,
   previousLevelSeqForFocus,
@@ -152,6 +153,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
   const collapsedRefs = useRef<Map<number, HTMLElement>>(new Map());
   const flashTimerRef = useRef<number | null>(null);
   const handledScrollNonceRef = useRef<number | null>(null);
+  const autoFocusedThreadIdRef = useRef<string | null>(null);
 
   const [hoveredBranchSeq, setHoveredBranchSeq] = useState<number | null>(null);
   const [flashingSeq, setFlashingSeq] = useState<number | null>(null);
@@ -352,6 +354,35 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
       treeData.parentBySeq,
     ],
   );
+
+  useEffect(() => {
+    if (autoFocusedThreadIdRef.current === thread.id) return;
+    if (scrollTargetSeq !== null || threadFocusSeq !== null) {
+      autoFocusedThreadIdRef.current = thread.id;
+      return;
+    }
+    if (treeData.maxSeq <= 0) return;
+    const measuredWidth = timelineWrapRef.current?.getBoundingClientRect().width ?? 0;
+    const effectiveDepth =
+      measuredWidth > 0 ? maxRelativeDepthForWidth(measuredWidth) : maxRelativeDepth;
+    const targetFocus = latestPageRootForThread(
+      treeData.parentBySeq,
+      treeData.maxSeq,
+      effectiveDepth,
+    );
+    autoFocusedThreadIdRef.current = thread.id;
+    if (targetFocus !== null) {
+      setThreadFocusSeq(targetFocus, { replace: true });
+    }
+  }, [
+    maxRelativeDepth,
+    scrollTargetSeq,
+    setThreadFocusSeq,
+    thread.id,
+    threadFocusSeq,
+    treeData.maxSeq,
+    treeData.parentBySeq,
+  ]);
 
   useEffect(() => {
     if (!scrollTargetSeq) return;

@@ -3,6 +3,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ChangeEvent,
   type KeyboardEvent,
 } from 'react';
@@ -19,6 +20,11 @@ import {
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { MarkdownBody } from '../../lib/markdownLite';
+import {
+  buildRedditCommentTree,
+  maxRelativeDepthForWidth,
+  relativeDepthInPage,
+} from '../../lib/redditTree';
 import type {
   Attachment,
   Thread,
@@ -53,6 +59,7 @@ export function Composer({ thread }: ComposerProps) {
     composerAttachmentsByThread,
     replyTargetByThread,
     skippedWakeByThread,
+    threadFocusSeq,
     getThreadAccess,
     computeThreadWakePlan,
     setComposerDraft,
@@ -71,12 +78,37 @@ export function Composer({ thread }: ComposerProps) {
   const t = useSliceT(THREAD_MESSAGES);
 
   const access = getThreadAccess(thread);
+  const composerTimelineRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [editorMode, setEditorMode] = useState<'write' | 'preview'>('write');
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [attachOpen, setAttachOpen] = useState(false);
+  const [maxRelativeDepth, setMaxRelativeDepth] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth <= 720 ? 3 : 6,
+  );
+
+  useEffect(() => {
+    const parentEl = composerTimelineRef.current?.parentElement;
+    if (!parentEl) return undefined;
+    const updateWidth = (width: number) => {
+      if (width <= 0) return;
+      const next = maxRelativeDepthForWidth(width);
+      setMaxRelativeDepth((prev) => (prev === next ? prev : next));
+    };
+    const cs = window.getComputedStyle(parentEl);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    updateWidth(parentEl.clientWidth - padX);
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width);
+      }
+    });
+    ro.observe(parentEl);
+    return () => ro.disconnect();
+  }, [access.canTalk, thread.id]);
 
   const draft = composerDraftByThread[thread.id] ?? '';
   const attachments = composerAttachmentsByThread[thread.id] ?? [];
@@ -107,6 +139,22 @@ export function Composer({ thread }: ComposerProps) {
     document.addEventListener('mousedown', handleDocClick);
     return () => document.removeEventListener('mousedown', handleDocClick);
   }, [attachOpen]);
+
+  const parentBySeq = useMemo(() => buildRedditCommentTree(thread).parentBySeq, [thread]);
+  const replyDepth = useMemo(
+    () =>
+      relativeDepthInPage(
+        parentBySeq,
+        threadFocusSeq,
+        replyTarget?.seq ?? null,
+        maxRelativeDepth,
+      ),
+    [maxRelativeDepth, parentBySeq, replyTarget?.seq, threadFocusSeq],
+  );
+  const composerTimelineStyle = useMemo(
+    () => ({ '--composer-reply-depth': replyDepth }) as CSSProperties,
+    [replyDepth],
+  );
 
   const activeAgentCount = useMemo(
     () =>
@@ -316,6 +364,8 @@ export function Composer({ thread }: ComposerProps) {
         return t('reasonMention');
       case 'auto-subscribe':
         return t('reasonAutoSubscribe');
+      case 'thread-reply':
+        return t('reasonThreadReply');
       case 'subscriber':
         return t('reasonSubscriber');
     }
@@ -353,7 +403,12 @@ export function Composer({ thread }: ComposerProps) {
   };
 
   return (
-    <div className="gl-timeline">
+    <div
+      ref={composerTimelineRef}
+      className="gl-timeline gl-composer-timeline"
+      data-reply-depth={replyDepth}
+      style={composerTimelineStyle}
+    >
       <div className="gl-composer-row">
         <div className="gl-spine-node">
           <Avatar address={viewer} size="md" />
