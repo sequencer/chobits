@@ -25,112 +25,6 @@ EOF
     fi
   '';
 
-  kanidmSetupScript = pkgs.writeText "kanidm-setup.py" ''
-    import json
-    import os
-    import pty
-    import re
-    import subprocess
-    import sys
-
-    env = os.environ.copy()
-    env["KANIDM_URL"] = "https://${idpDomain}"
-    env["KANIDM_CA_PATH"] = "/run/pebble-root.pem"
-    env["KANIDM_NAME"] = "idm_admin"
-
-    def run_with_pty_password(cmd, password):
-        pid, master = pty.fork()
-        if pid == 0:
-            os.execvpe(cmd[0], cmd, env)
-        sent = False
-        buf = ""
-        while True:
-            try:
-                chunk = os.read(master, 1024).decode("utf-8", errors="replace")
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf += chunk
-            if not sent and ("password" in buf.lower() or ":" in buf):
-                os.write(master, (password + "\n").encode("utf-8"))
-                sent = True
-        os.close(master)
-        _, status = os.waitpid(pid, 0)
-        rc = os.waitstatus_to_exitcode(status)
-        if rc != 0:
-            raise RuntimeError(f"Command {cmd} failed ({rc}):\n{buf}")
-
-    recover = subprocess.run(
-        [
-            "runuser",
-            "-u",
-            "kanidm",
-            "--",
-            "kanidmd",
-            "scripting",
-            "recover-account",
-            "-c",
-            "/etc/misakas/generated/kanidm.toml",
-            "idm_admin",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    idm_pw = None
-    for line in reversed(recover.stdout.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            data = json.loads(line)
-            if isinstance(data, dict) and (data.get("output") or data.get("password")):
-                idm_pw = data.get("output") or data.get("password")
-                break
-    if not idm_pw:
-        raise RuntimeError(f"Could not parse recovered idm_admin password: {recover.stdout!r}")
-
-    run_with_pty_password(["kanidm", "login"], idm_pw)
-    subprocess.run(
-        ["kanidm", "group", "account-policy", "enable", "misakas_users"],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
-    subprocess.run(
-        ["kanidm", "group", "account-policy", "credential-type-minimum", "misakas_users", "passkey"],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
-    proc = subprocess.run(
-        ["kanidm", "person", "credential", "create-reset-token", "alice", "-o", "json"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    text = proc.stdout.strip()
-    url = None
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("{"):
-            data = json.loads(line)
-            if isinstance(data, dict):
-                if data.get("url"):
-                    url = data["url"]
-                    break
-                if data.get("token"):
-                    url = f"https://${idpDomain}/ui/reset?token={data['token']}"
-                    break
-    if not url:
-        m = re.search(r"https://[^\s\"']+", text)
-        if m:
-            url = m.group(0)
-    if not url:
-        raise RuntimeError(f"Could not extract reset URL from kanidm output: {text!r}")
-    print(url)
-  '';
-
   webauthnScript = pkgs.writeText "test-webauthn.py" ''
     import json
     import sys
@@ -400,16 +294,6 @@ pkgs.testers.runNixOSTest {
           kanidm.package = pkgs.kanidmWithSecretProvisioning_1_12;
         };
 
-        services.kanidm.provision = {
-          enable = true;
-          groups.misakas_users = { };
-          persons.alice = {
-            displayName = "Alice";
-            mailAddresses = [ "alice@example.test" ];
-            groups = [ "misakas_users" ];
-          };
-        };
-
         systemd.services = {
           # Defer Caddy and oauth2-proxy until initial ACME certs & Pebble root CA are ready.
           caddy.wantedBy = lib.mkForce [ ];
@@ -532,13 +416,24 @@ pkgs.testers.runNixOSTest {
     ).strip()
     assert smuggle_code == "400", f"Expected 400 on legacy actor smuggling, got {smuggle_code}"
 
-    # 9. End-to-end WebAuthn passkey enrollment & OIDC login via Chromium CDP Virtual Authenticator.
+    # 9. Create alice via misakactl REST API and run Chromium CDP WebAuthn enrollment + OIDC login.
     site.succeed(
         "mkdir -p /root/.pki/nssdb && "
         "certutil -d sql:/root/.pki/nssdb -N --empty-password && "
         "certutil -d sql:/root/.pki/nssdb -A -t 'C,,' -n pebble -i /run/pebble-root.pem"
     )
-    reset_url = site.succeed("python3 ${kanidmSetupScript}").strip().splitlines()[-1]
+    create_out = site.succeed(
+        "misakactl user create alice --display-name Alice --email alice@example.test --admin"
+    )
+    assert "Created user 'alice'." in create_out, create_out
+    assert "Granted admin role: oidc:https://${idpDomain}/oauth2/openid/misakas|" in create_out, create_out
+    site.wait_for_open_port(8787, timeout=30)
+    create_out2 = site.succeed(
+        "misakactl user create alice --display-name Alice --email alice@example.test --admin"
+    )
+    assert "User 'alice' already exists." in create_out2, create_out2
+    reset_url = site.succeed("misakactl user reset alice --ttl 600").strip().splitlines()[-1]
+    assert reset_url.startswith("https://${idpDomain}/ui/reset?token="), reset_url
     site.succeed(f"HOME=/root PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 python3 ${webauthnScript} '{reset_url}'")
 
     # 10. Verify idempotent ACME renewal + ExecStartPost reload of caddy.service.

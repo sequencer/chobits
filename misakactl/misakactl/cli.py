@@ -10,17 +10,25 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
 import time
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import click
 
-from .render import lego_cert_paths, oauth2_client_secret_path, render_stack, sync_local_hosts
+from .render import (
+    kanidm_issuer_url,
+    lego_cert_paths,
+    oauth2_client_secret_path,
+    render_stack,
+    sync_local_hosts,
+)
 from .schema import (
     atomic_write_text,
     get_dotted,
@@ -255,6 +263,166 @@ def _parse_recovered_password(stdout_text: str) -> str | None:
     return None
 
 
+def _recover_idm_admin_password(k_cfg: Path) -> str:
+    if not k_cfg.is_file():
+        raise click.ClickException(
+            f"Kanidm config not found at {k_cfg}; run `misakactl render` or pass --kanidm-config."
+        )
+    recover_proc = subprocess.run(
+        ["runuser", "-u", "kanidm", "--", "kanidmd", "scripting", "recover-account", "-c", str(k_cfg), "idm_admin"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if recover_proc.returncode != 0:
+        detail = recover_proc.stderr.strip() or f"exit status {recover_proc.returncode}"
+        raise click.ClickException(f"Failed to recover Kanidm idm_admin account: {detail}")
+
+    idm_pw = _parse_recovered_password(recover_proc.stdout)
+    if not idm_pw:
+        raise click.ClickException("Could not parse idm_admin password from `kanidmd scripting recover-account`.")
+    return idm_pw
+
+
+def _resolve_idm_admin_password(k_cfg: Path, password_file: Path | None) -> str:
+    if password_file is not None:
+        if not password_file.is_file():
+            raise click.ClickException(f"idm_admin password file not found: {password_file}")
+        pw = password_file.read_text(encoding="utf-8").strip()
+        if not pw:
+            raise click.ClickException(f"idm_admin password file is empty: {password_file}")
+        return pw
+    return _recover_idm_admin_password(k_cfg)
+
+
+class _KanidmClient:
+    """Minimal loopback HTTPS client for Kanidm's JSON REST API."""
+
+    def __init__(self, host: str, port: int, timeout: float = 10.0) -> None:
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.token: str | None = None
+        self._ssl_ctx = ssl._create_unverified_context()
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], Any]:
+        req_headers = {"Accept": "application/json"}
+        if self.token:
+            req_headers["Authorization"] = f"Bearer {self.token}"
+        payload: str | None = None
+        if body is not None:
+            req_headers["Content-Type"] = "application/json"
+            payload = json.dumps(body)
+        if headers:
+            req_headers.update(headers)
+
+        conn = http.client.HTTPSConnection(
+            self.host,
+            self.port,
+            timeout=self.timeout,
+            context=self._ssl_ctx,
+        )
+        try:
+            conn.request(method, path, body=payload, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        except OSError as exc:
+            raise click.ClickException(
+                f"Kanidm API request {method} {path} failed: {exc}"
+            ) from exc
+        finally:
+            conn.close()
+
+        parsed: Any = None
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = raw
+        return resp.status, resp_headers, parsed
+
+    def authenticate_password(self, username: str, password: str) -> str:
+        status, hdrs, data = self.request(
+            "POST",
+            "/v1/auth",
+            {"step": {"init2": {"username": username, "issue": "token", "privileged": True}}},
+        )
+        sess_hdr = hdrs.get("x-kanidm-auth-session-id")
+        if status != 200 or not sess_hdr:
+            raise click.ClickException(f"Kanidm auth init failed ({status}): {data}")
+
+        auth_hdr = {"x-kanidm-auth-session-id": sess_hdr}
+        status, _, data = self.request(
+            "POST",
+            "/v1/auth",
+            {"step": {"begin": "password"}},
+            headers=auth_hdr,
+        )
+        if status != 200:
+            raise click.ClickException(f"Kanidm auth begin failed ({status}): {data}")
+
+        status, _, data = self.request(
+            "POST",
+            "/v1/auth",
+            {"step": {"cred": {"password": password}}},
+            headers=auth_hdr,
+        )
+        state = data.get("state") if isinstance(data, dict) else None
+        if isinstance(state, dict) and "denied" in state:
+            raise click.ClickException(
+                f"Kanidm authentication denied for {username}: {state['denied']}"
+            )
+        if status != 200 or not isinstance(state, dict) or not isinstance(state.get("success"), str):
+            raise click.ClickException(f"Kanidm auth credential step failed ({status}).")
+
+        self.token = state["success"]
+        return self.token
+
+
+def _open_kanidm_client(
+    cfg: dict[str, Any],
+    output_dir: Path,
+    kanidm_config: Path | None = None,
+    idm_admin_password_file: Path | None = None,
+    kanidm_url: str | None = None,
+) -> _KanidmClient:
+    if kanidm_url:
+        parsed = urllib.parse.urlparse(kanidm_url)
+        k_host = parsed.hostname or "127.0.0.1"
+        k_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    else:
+        k_host, k_port = _parse_host_port(cfg["kanidm"]["bind_address"])
+
+    if not _wait_for_tcp(k_host, k_port, timeout=15.0):
+        raise click.ClickException(
+            f"Kanidm is not reachable on {k_host}:{k_port}; ensure `misakas-kanidm` is running."
+        )
+
+    k_cfg = kanidm_config or (output_dir / "kanidm.toml")
+    pw = _resolve_idm_admin_password(k_cfg, idm_admin_password_file)
+    client = _KanidmClient(k_host, k_port)
+    client.authenticate_password("idm_admin", pw)
+    return client
+
+
+def _create_reset_url(client: _KanidmClient, cfg: dict[str, Any], username: str, ttl: int) -> str:
+    encoded = urllib.parse.quote(username, safe="")
+    status, _, data = client.request("GET", f"/v1/person/{encoded}/_credential/_update_intent/{ttl}")
+    if status != 200 or not isinstance(data, dict) or not isinstance(data.get("token"), str):
+        raise click.ClickException(
+            f"Failed to create credential reset token for '{username}' ({status}): {data}"
+        )
+    origin = (cfg["kanidm"].get("origin") or "").strip() or f"https://{cfg['idp_domain']}"
+    return f"{origin.rstrip('/')}/ui/reset?token={data['token']}"
+
+
 def _bootstrap_kanidm(
     cfg: dict[str, Any],
     output_dir: Path,
@@ -272,26 +440,8 @@ def _bootstrap_kanidm(
         render_stack(cfg, output_dir)
 
     k_cfg = kanidm_config or (output_dir / "kanidm.toml")
-    if not k_cfg.is_file():
-        raise click.ClickException(
-            f"Kanidm config not found at {k_cfg}; run `misakactl render` or pass --kanidm-config."
-        )
-
     _ensure_oauth2_client_secret(cfg)
-
-    recover_proc = subprocess.run(
-        ["runuser", "-u", "kanidm", "--", "kanidmd", "scripting", "recover-account", "-c", str(k_cfg), "idm_admin"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if recover_proc.returncode != 0:
-        detail = recover_proc.stderr.strip() or f"exit status {recover_proc.returncode}"
-        raise click.ClickException(f"Failed to recover Kanidm idm_admin account: {detail}")
-
-    idm_pw = _parse_recovered_password(recover_proc.stdout)
-    if not idm_pw:
-        raise click.ClickException("Could not parse idm_admin password from `kanidmd scripting recover-account`.")
+    idm_pw = _recover_idm_admin_password(k_cfg)
 
     if kanidm_url:
         url = kanidm_url
@@ -791,6 +941,191 @@ def cmd_bootstrap_kanidm(obj: _Ctx, kanidm_config: Path | None, kanidm_url: str 
         sys.exit(1)
     _bootstrap_kanidm(cfg, obj.output_dir, kanidm_config=kanidm_config, kanidm_url=kanidm_url)
     click.echo("Provisioned Kanidm OAuth2 client and synced oauth2-proxy secrets.")
+
+
+@cli.group("user")
+def user_group() -> None:
+    """Create Kanidm users and generate passkey enrollment/reset links."""
+
+
+@user_group.command("create")
+@click.argument("username")
+@click.option("--display-name", default=None, help="Display name (defaults to USERNAME).")
+@click.option("--email", default=None, help="Email address attached to the Kanidm person.")
+@click.option("--admin", "is_admin", is_flag=True, help="Grant Misakas site admin role to this user.")
+@click.option("--ttl", default=3600, show_default=True, type=int, help="Reset token lifetime in seconds.")
+@click.option(
+    "--kanidm-config",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Path to kanidm.toml (defaults to <output-dir>/kanidm.toml).",
+)
+@click.option(
+    "--idm-admin-password-file",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Read idm_admin password from file instead of running `kanidmd scripting recover-account`.",
+)
+@click.option("--kanidm-url", default=None, help="Override Kanidm HTTPS URL (defaults to bind_address).")
+@click.pass_obj
+def cmd_user_create(
+    obj: _Ctx,
+    username: str,
+    display_name: str | None,
+    email: str | None,
+    is_admin: bool,
+    ttl: int,
+    kanidm_config: Path | None,
+    idm_admin_password_file: Path | None,
+    kanidm_url: str | None,
+) -> None:
+    """Create or update a Kanidm user, add to `misakas_users`, and print a passkey enrollment URL."""
+    cfg = load_config(obj.config_path)
+    errors = validate_config(cfg, strict=True)
+    if errors:
+        for err in errors:
+            click.echo(f"ERROR: {err}", err=True)
+        sys.exit(1)
+
+    client = _open_kanidm_client(
+        cfg,
+        obj.output_dir,
+        kanidm_config=kanidm_config,
+        idm_admin_password_file=idm_admin_password_file,
+        kanidm_url=kanidm_url,
+    )
+    encoded = urllib.parse.quote(username, safe="")
+    status, _, existing = client.request("GET", f"/v1/person/{encoded}")
+    if status == 404 or (status == 200 and existing is None):
+        c_status, _, c_data = client.request(
+            "POST",
+            "/v1/person",
+            {"attrs": {"name": [username], "displayname": [display_name or username]}},
+        )
+        if c_status != 200:
+            raise click.ClickException(f"Failed to create user '{username}' ({c_status}): {c_data}")
+        click.echo(f"Created user '{username}'.")
+    elif status == 200:
+        if display_name is not None:
+            u_status, _, u_data = client.request(
+                "PUT", f"/v1/person/{encoded}/_attr/displayname", [display_name]
+            )
+            if u_status != 200:
+                raise click.ClickException(
+                    f"Failed to update display name for '{username}' ({u_status}): {u_data}"
+                )
+        click.echo(f"User '{username}' already exists.")
+    else:
+        raise click.ClickException(f"Failed to look up user '{username}' ({status}): {existing}")
+
+    if email is not None and email.strip():
+        m_status, _, m_data = client.request(
+            "PUT", f"/v1/person/{encoded}/_attr/mail", [email.strip()]
+        )
+        if m_status != 200:
+            raise click.ClickException(
+                f"Failed to set email for '{username}' ({m_status}): {m_data}"
+            )
+
+    p_status, _, person = client.request("GET", f"/v1/person/{encoded}")
+    if p_status != 200 or not isinstance(person, dict) or not isinstance(person.get("attrs"), dict):
+        raise click.ClickException(f"Failed to read user '{username}' attributes ({p_status}): {person}")
+    attrs = person["attrs"]
+    uuids = attrs.get("uuid") or []
+    if not uuids:
+        raise click.ClickException(f"User '{username}' has no uuid attribute in Kanidm.")
+    uuid = uuids[0]
+    spns = attrs.get("spn") or [username]
+    spn = spns[0]
+
+    g_status, _, group_obj = client.request("GET", "/v1/group/misakas_users")
+    if g_status == 404 or (g_status == 200 and group_obj is None):
+        raise click.ClickException(
+            "Group 'misakas_users' not found in Kanidm; run `misakactl bootstrap-kanidm` or `misakactl up` first."
+        )
+    if g_status != 200 or not isinstance(group_obj, dict):
+        raise click.ClickException(f"Failed to inspect group 'misakas_users' ({g_status}): {group_obj}")
+
+    raw_members = (group_obj.get("attrs") or {}).get("member") or []
+    member_list = raw_members if isinstance(raw_members, list) else []
+    already_member = any(
+        m == username or m == spn or (isinstance(m, str) and m.startswith(f"{username}@"))
+        for m in member_list
+    )
+    if not already_member:
+        a_status, _, a_data = client.request(
+            "POST", "/v1/group/misakas_users/_attr/member", [username]
+        )
+        if a_status != 200:
+            raise click.ClickException(
+                f"Failed to add '{username}' to misakas_users ({a_status}): {a_data}"
+            )
+
+    if is_admin:
+        identity = f"oidc:{kanidm_issuer_url(cfg)}|{uuid}"
+        if identity not in cfg["site"]["admins"]:
+            cfg["site"]["admins"].append(identity)
+            save_config(obj.config_path, cfg)
+            render_stack(cfg, obj.output_dir)
+            if shutil.which("systemctl") and _systemd_unit_state(SYSTEMD_UNITS["misakas"])[0] == "active":
+                subprocess.run(["systemctl", "restart", SYSTEMD_UNITS["misakas"]], check=True)
+        click.echo(f"Granted admin role: {identity}")
+
+    url = _create_reset_url(client, cfg, username, ttl)
+    click.echo(f"Passkey enrollment URL (valid {ttl}s):")
+    click.echo(url)
+
+
+@user_group.command("reset")
+@click.argument("username")
+@click.option("--ttl", default=3600, show_default=True, type=int, help="Reset token lifetime in seconds.")
+@click.option(
+    "--kanidm-config",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Path to kanidm.toml (defaults to <output-dir>/kanidm.toml).",
+)
+@click.option(
+    "--idm-admin-password-file",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Read idm_admin password from file instead of running `kanidmd scripting recover-account`.",
+)
+@click.option("--kanidm-url", default=None, help="Override Kanidm HTTPS URL (defaults to bind_address).")
+@click.pass_obj
+def cmd_user_reset(
+    obj: _Ctx,
+    username: str,
+    ttl: int,
+    kanidm_config: Path | None,
+    idm_admin_password_file: Path | None,
+    kanidm_url: str | None,
+) -> None:
+    """Generate a new passkey enrollment/reset URL for an existing Kanidm user."""
+    cfg = load_config(obj.config_path)
+    errors = validate_config(cfg, strict=True)
+    if errors:
+        for err in errors:
+            click.echo(f"ERROR: {err}", err=True)
+        sys.exit(1)
+
+    client = _open_kanidm_client(
+        cfg,
+        obj.output_dir,
+        kanidm_config=kanidm_config,
+        idm_admin_password_file=idm_admin_password_file,
+        kanidm_url=kanidm_url,
+    )
+    encoded = urllib.parse.quote(username, safe="")
+    status, _, person = client.request("GET", f"/v1/person/{encoded}")
+    if status == 404 or (status == 200 and person is None):
+        raise click.ClickException(f"User '{username}' not found.")
+    if status != 200:
+        raise click.ClickException(f"Failed to look up user '{username}' ({status}): {person}")
+
+    url = _create_reset_url(client, cfg, username, ttl)
+    click.echo(f"Passkey reset URL (valid {ttl}s):")
+    click.echo(url)
 
 
 @cli.command("acme-renew")

@@ -14,9 +14,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import click
 from click.testing import CliRunner
 
-from misakactl.cli import cli
+from misakactl.cli import _KanidmClient, cli
 from misakactl.render import HOSTS_BEGIN, HOSTS_END, render_stack, sync_local_hosts
 from misakactl.schema import (
     default_config,
@@ -499,6 +500,226 @@ class MisakactlTests(unittest.TestCase):
             saved = load_config(cfg_path)
             self.assertTrue(saved["local_hosts"])
             self.assertEqual(saved["acme"]["propagation_wait"], "30s")
+
+    def test_kanidm_client_auth_flow(self) -> None:
+        recorded: list[tuple[str, str, dict, dict]] = []
+
+        class _FakeConn:
+            def __init__(self, host, port, timeout=10.0, context=None):
+                self._step = len(recorded)
+                self._responses = [
+                    (
+                        200,
+                        [("X-Kanidm-Auth-Session-Id", "sess-jwt-123")],
+                        json.dumps({"sessionid": "ignored", "state": {"choose": ["password"]}}),
+                    ),
+                    (
+                        200,
+                        [],
+                        json.dumps({"sessionid": "ignored", "state": {"continue": ["password"]}}),
+                    ),
+                    (
+                        200,
+                        [],
+                        json.dumps({"sessionid": "ignored", "state": {"success": "bearer-tok-999"}}),
+                    ),
+                    (
+                        200,
+                        [("X-Kanidm-Auth-Session-Id", "sess-jwt-456")],
+                        json.dumps({"sessionid": "ignored", "state": {"choose": ["password"]}}),
+                    ),
+                    (
+                        200,
+                        [],
+                        json.dumps({"sessionid": "ignored", "state": {"continue": ["password"]}}),
+                    ),
+                    (
+                        200,
+                        [],
+                        json.dumps({"sessionid": "ignored", "state": {"denied": "bad credential"}}),
+                    ),
+                ]
+
+            def request(self, method, path, body=None, headers=None):
+                recorded.append((method, path, json.loads(body), dict(headers or {})))
+                self._resp = self._responses[len(recorded) - 1]
+
+            def getresponse(self):
+                status, hdrs, raw = self._resp
+                resp = mock.Mock()
+                resp.status = status
+                resp.getheaders.return_value = hdrs
+                resp.read.return_value = raw.encode("utf-8")
+                return resp
+
+            def close(self):
+                pass
+
+        with mock.patch("misakactl.cli.http.client.HTTPSConnection", _FakeConn):
+            client = _KanidmClient("127.0.0.1", 8443)
+            tok = client.authenticate_password("idm_admin", "secret-pass")
+            self.assertEqual(tok, "bearer-tok-999")
+            self.assertEqual(client.token, "bearer-tok-999")
+
+            with self.assertRaises(click.ClickException) as ctx:
+                _KanidmClient("127.0.0.1", 8443).authenticate_password("idm_admin", "super-secret-leak-check")
+            self.assertIn("denied", str(ctx.exception))
+            self.assertNotIn("super-secret-leak-check", str(ctx.exception))
+
+        self.assertEqual(
+            recorded[0][2],
+            {"step": {"init2": {"username": "idm_admin", "issue": "token", "privileged": True}}},
+        )
+        self.assertEqual(recorded[1][2], {"step": {"begin": "password"}})
+        self.assertEqual(recorded[1][3]["x-kanidm-auth-session-id"], "sess-jwt-123")
+        self.assertEqual(recorded[2][2], {"step": {"cred": {"password": "secret-pass"}}})
+        self.assertEqual(recorded[2][3]["x-kanidm-auth-session-id"], "sess-jwt-123")
+
+    def test_user_create_and_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            cfg["site"]["admins"] = []
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            save_config(cfg_path, cfg)
+
+            state = {"exists": False, "members": [], "calls": []}
+
+            class _FakeClient:
+                def request(self, method, path, body=None, headers=None):
+                    state["calls"].append((method, path, body))
+                    if method == "GET" and path == "/v1/person/alice":
+                        if not state["exists"]:
+                            return 404, {}, "Entry not found"
+                        return (
+                            200,
+                            {},
+                            {
+                                "attrs": {
+                                    "name": ["alice"],
+                                    "spn": ["alice@id.example.com"],
+                                    "uuid": ["11111111-2222-3333-4444-555555555555"],
+                                }
+                            },
+                        )
+                    if method == "POST" and path == "/v1/person":
+                        state["exists"] = True
+                        return 200, {}, {}
+                    if method == "PUT" and path.startswith("/v1/person/alice/_attr/"):
+                        return 200, {}, {}
+                    if method == "GET" and path == "/v1/group/misakas_users":
+                        attrs = {"name": ["misakas_users"]}
+                        if state["members"]:
+                            attrs["member"] = list(state["members"])
+                        return 200, {}, {"attrs": attrs}
+                    if method == "POST" and path == "/v1/group/misakas_users/_attr/member":
+                        state["members"].extend(body)
+                        return 200, {}, {}
+                    if method == "GET" and path == "/v1/person/alice/_credential/_update_intent/3600":
+                        return 200, {}, {"token": "reset-tok-123", "expiry_time": "2026-12-19T01:00:00Z"}
+                    raise AssertionError(f"Unexpected call: {method} {path}")
+
+            runner = CliRunner()
+            with (
+                mock.patch("misakactl.cli._open_kanidm_client", return_value=_FakeClient()),
+                mock.patch("misakactl.cli.shutil.which", return_value="/bin/systemctl"),
+                mock.patch("misakactl.cli._systemd_unit_state", return_value=("active", "running")),
+                mock.patch("misakactl.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as sub_mock,
+            ):
+                res1 = runner.invoke(
+                    cli,
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "--output-dir",
+                        str(out_dir),
+                        "user",
+                        "create",
+                        "alice",
+                        "--display-name",
+                        "Alice",
+                        "--email",
+                        "alice@example.com",
+                        "--admin",
+                    ],
+                )
+                self.assertEqual(res1.exit_code, 0, res1.output)
+                self.assertIn("Created user 'alice'.", res1.output)
+                self.assertIn(
+                    "Granted admin role: oidc:https://id.example.com/oauth2/openid/misakas|11111111-2222-3333-4444-555555555555",
+                    res1.output,
+                )
+                self.assertIn("https://id.example.com/ui/reset?token=reset-tok-123", res1.output)
+                sub_mock.assert_called_once_with(["systemctl", "restart", "misakas.service"], check=True)
+
+                saved = load_config(cfg_path)
+                self.assertEqual(
+                    saved["site"]["admins"],
+                    ["oidc:https://id.example.com/oauth2/openid/misakas|11111111-2222-3333-4444-555555555555"],
+                )
+                misakas_json = json.loads((out_dir / "misakas.json").read_text(encoding="utf-8"))
+                self.assertEqual(misakas_json["site"]["admins"], saved["site"]["admins"])
+
+                state["calls"].clear()
+                res2 = runner.invoke(
+                    cli,
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "--output-dir",
+                        str(out_dir),
+                        "user",
+                        "create",
+                        "alice",
+                        "--display-name",
+                        "Alice",
+                        "--email",
+                        "alice@example.com",
+                        "--admin",
+                    ],
+                )
+                self.assertEqual(res2.exit_code, 0, res2.output)
+                self.assertIn("User 'alice' already exists.", res2.output)
+                self.assertIn("https://id.example.com/ui/reset?token=reset-tok-123", res2.output)
+                sub_mock.assert_called_once()
+                call_pairs = [(m, p) for m, p, _ in state["calls"]]
+                self.assertNotIn(("POST", "/v1/person"), call_pairs)
+                self.assertNotIn(("POST", "/v1/group/misakas_users/_attr/member"), call_pairs)
+
+    def test_user_reset_existing_and_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            save_config(cfg_path, cfg)
+
+            class _FakeClient:
+                def request(self, method, path, body=None, headers=None):
+                    if method == "GET" and path == "/v1/person/alice":
+                        return 200, {}, {"attrs": {"name": ["alice"]}}
+                    if method == "GET" and path == "/v1/person/ghost":
+                        return 404, {}, "Entry not found"
+                    if method == "GET" and path == "/v1/person/alice/_credential/_update_intent/600":
+                        return 200, {}, {"token": "fresh-tok-456", "expiry_time": "2026-12-19T01:00:00Z"}
+                    raise AssertionError(f"Unexpected call: {method} {path}")
+
+            runner = CliRunner()
+            with mock.patch("misakactl.cli._open_kanidm_client", return_value=_FakeClient()):
+                ok_res = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "user", "reset", "alice", "--ttl", "600"],
+                )
+                self.assertEqual(ok_res.exit_code, 0, ok_res.output)
+                self.assertIn("https://id.example.com/ui/reset?token=fresh-tok-456", ok_res.output)
+
+                err_res = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "user", "reset", "ghost"],
+                )
+                self.assertNotEqual(err_res.exit_code, 0)
+                self.assertIn("not found", err_res.output)
 
 
 if __name__ == "__main__":
