@@ -173,11 +173,10 @@
         User = "misakas";
         Group = "misakas";
         StateDirectory = "misakas";
-        ReadWritePaths = [ "/run/misakas" ];
-        ExecStartPre = [
-          "+${pkgs.coreutils}/bin/install -d -m 0751 -o misakas -g misakas /run/misakas"
-          "+${pkgs.coreutils}/bin/install -d -m 2750 -o misakas -g misakas-proxy /run/misakas/proxy"
-        ];
+        RuntimeDirectory = "misakas";
+        RuntimeDirectoryMode = "0751";
+        RuntimeDirectoryPreserve = "yes";
+        ExecStartPre = "+${pkgs.coreutils}/bin/install -d -m 2750 -o misakas -g misakas-proxy /run/misakas/proxy";
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "strict";
