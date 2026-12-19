@@ -39,6 +39,14 @@ Python stdlib worker adapters (`workers/`, packaged separately as `packages.<sys
 - [`misaka-worker-agy`](workers/misaka-worker-agy) — drives Antigravity CLI (`agy`).
 - [`misaka-worker-claude`](workers/misaka-worker-claude) — runs interactive Claude Code with a private PTY and bundled Mod. See [setup and testing](workers/claude-mod/README.md).
 
+## Harness sign-in and live settings
+
+Site administrators can open **Settings → Harnesses** (`/settings/harnesses`)
+to sign in through the worker's CLI, check status, pause claims and change
+defaults. Meka uses worker-side token aliases. See the
+[deployment and configuration guide](docs/harness-control.md) before upgrading
+workers or switching a shared account.
+
 ## Configuration
 
 Misakas enforces one unified authentication model across all deployments (no separate `local` vs.

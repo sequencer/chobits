@@ -303,3 +303,15 @@ CREATE TABLE IF NOT EXISTS fed_site_pins (
     pinned_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     PRIMARY KEY (site_id, remote_site_id)
 );
+
+-- Only typed, non-secret harness overrides. Login challenges never enter SQLite.
+CREATE TABLE IF NOT EXISTS studio_harness_settings (
+    site_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    settings TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (site_id, harness, kind)
+);

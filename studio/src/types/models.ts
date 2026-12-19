@@ -10,7 +10,7 @@ export function normalizeTriggerPolicy(raw?: string | null): AgentTriggerPolicy 
   const norm = raw?.trim().toLowerCase();
   return norm === 'auto' || norm === 'free' ? 'auto' : 'mention';
 }
-export type SettingsSection = 'general' | 'resources' | 'resources-history';
+export type SettingsSection = 'general' | 'harnesses' | 'resources' | 'resources-history';
 export type ResourceSharePolicy =
   | 'always_ask'
   | '1d'

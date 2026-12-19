@@ -672,7 +672,12 @@ class TestCodexAdapter(unittest.TestCase):
                 claimed = _sample_claimed_turn(attempt_id="att-cancel-mid")
 
                 def _trigger_mid_cancel() -> None:
-                    time.sleep(0.15)
+                    # Slow child startup must not turn this into a pre-flight cancellation.
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if log_path.exists() and '"turn/start"' in log_path.read_text(encoding="utf-8"):
+                            break
+                        time.sleep(0.01)
                     with server.lock:
                         server.cancel_on_seq = 0
 

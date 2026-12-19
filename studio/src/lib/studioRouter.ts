@@ -117,7 +117,7 @@ export function parseStudioLocation(
         ? 'resources-history'
         : sub === 'resources'
           ? 'resources'
-          : 'general';
+          : sub === 'harnesses' ? 'harnesses' : 'general';
     return {
       centerView: 'settings',
       threadRef: null,
@@ -223,6 +223,7 @@ export function buildStudioUrl(input: StudioUrlState): string {
     case 'wiki':
       return '/wiki';
     case 'settings':
+      if (input.settingsSection === 'harnesses') return '/settings/harnesses';
       if (input.settingsSection === 'resources-history') {
         return '/settings/resources/history';
       }

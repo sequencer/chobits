@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable
 
+import harness_control
 from misaka_worker import (
     ControlEvent,
     HarnessAdapter,
@@ -26,17 +27,16 @@ from misaka_worker import (
     WorkerClient,
     WorkerConfig,
     WorkerPreflightError,
+    LoginRequired,
     build_sandboxed_command,
     codex_sandbox_for_permission,
     get_default_spawner,
     load_worker_config,
     make_status_event,
     normalize_permission,
-    run_launch_preflight,
     scrub_child_environment,
     stream_process_pipes,
     terminate_process_group,
-    worker_claim_loop,
 )
 
 
@@ -448,7 +448,7 @@ class CodexWorkerAdapter:
                 if picked
                 else f"codex login status exited with code {proc.returncode}"
             )
-            raise WorkerPreflightError(
+            raise LoginRequired(
                 f"codex login check failed: {detail} (run 'codex login' or set OPENAI_API_KEY)"
             )
 
@@ -868,7 +868,7 @@ class CodexWorkerAdapter:
 def main() -> None:
     cfg = load_worker_config(
         "codex",
-        default_harness_state_dirs=[os.path.expanduser("~/.codex")],
+        default_harness_state_dirs=[os.path.expanduser(os.getenv("CODEX_HOME") or "~/.codex")],
     )
     codex_cfg = (cfg.file_cfg.get("worker") or {}).get("codex") or {}
     codex_bin = (
@@ -894,9 +894,8 @@ def main() -> None:
         str(codex_bin),
         approval_policy=str(approval_policy),
     )
-    run_launch_preflight(adapter, harness_name=cfg.harness_name)
     client = WorkerClient(cfg.server_url, cfg.token)
-    worker_claim_loop(cfg, client, adapter)
+    harness_control.run(cfg, client, adapter, "codex", str(codex_bin))
 
 
 if __name__ == "__main__":

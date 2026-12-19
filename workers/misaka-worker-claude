@@ -22,6 +22,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+import harness_control
 import misaka_worker as mw
 
 
@@ -348,7 +349,7 @@ class ClaudeWorkerAdapter:
             )
             info = json.loads(status.stdout) if status.returncode == 0 else {}
             if not isinstance(info, dict) or info.get("loggedIn") is not True:
-                raise mw.WorkerPreflightError("Log in to Claude Code under the worker account")
+                raise mw.LoginRequired("Log in to Claude Code under the worker account")
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             raise mw.WorkerPreflightError("Cannot check Claude Code login. Check MISAKAS_CLAUDE_BIN.") from exc
 
@@ -397,8 +398,8 @@ def main():
     cfg = mw.load_worker_config("claude-code", default_harness_state_dirs=[os.path.expanduser(profile)])
     settings = (cfg.file_cfg.get("worker") or {}).get("claude") or {}
     adapter = ClaudeWorkerAdapter(os.environ.get("MISAKAS_CLAUDE_BIN") or settings.get("binary") or "claude")
-    mw.run_launch_preflight(adapter, harness_name=cfg.harness_name)
-    mw.run_forever(cfg, mw.WorkerClient(cfg.server_url, cfg.token), adapter)
+    client = mw.WorkerClient(cfg.server_url, cfg.token)
+    harness_control.run(cfg, client, adapter, "claude", adapter.binary)
 
 
 if __name__ == "__main__":

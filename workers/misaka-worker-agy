@@ -11,6 +11,7 @@ import sys
 import threading
 from typing import Any
 
+import harness_control
 from misaka_worker import (
     HarnessBinding,
     TurnContext,
@@ -18,11 +19,10 @@ from misaka_worker import (
     WorkerClient,
     WorkerConfig,
     WorkerPreflightError,
+    LoginRequired,
     load_worker_config,
     make_status_event,
     normalize_permission,
-    run_forever,
-    run_launch_preflight,
     scrub_child_environment,
     stream_process_pipes,
     terminate_process_group,
@@ -343,7 +343,7 @@ class AgyWorkerAdapter:
             out_txt = proc.stdout.decode("utf-8", errors="replace").strip()
             lines = [ln.strip() for ln in (err_txt or out_txt).splitlines() if ln.strip()]
             detail = lines[-1] if lines else f"agy login --status exited with code {proc.returncode}"
-            raise WorkerPreflightError(_format_agy_auth_error(detail, env))
+            raise LoginRequired(_format_agy_auth_error(detail, env))
 
     def execute_turn(self, ctx: TurnContext) -> TurnResult:
         # 1. Non-prompt pre-flight checks strictly BEFORE ctx.enter_running()
@@ -374,6 +374,8 @@ class AgyWorkerAdapter:
 
         raw_cmd = [resolved_bin]
         raw_cmd.extend(agy_cli_flags_for_permission(ctx.effective_permission))
+        if agent := self.cfg.harness_settings.get("agyAgent"):
+            raw_cmd.append("--agent=" + agent)
         if bound_sid:
             raw_cmd.extend(["--conversation", bound_sid])
         model = ctx.model_hint()
@@ -839,9 +841,8 @@ def main() -> None:
     )
     agy_bin = resolve_agy_binary(cfg)
     adapter = AgyWorkerAdapter(cfg, agy_bin)
-    run_launch_preflight(adapter, harness_name=cfg.harness_name)
     client = WorkerClient(cfg.server_url, cfg.token)
-    run_forever(cfg, client, adapter)
+    harness_control.run(cfg, client, adapter, "agy", agy_bin)
 
 
 if __name__ == "__main__":

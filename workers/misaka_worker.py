@@ -67,6 +67,10 @@ class WorkerPreflightError(RuntimeError):
     """Raised when a harness worker fails startup/login preflight checks."""
 
 
+class LoginRequired(WorkerPreflightError):
+    """The CLI reported no usable login, as distinct from a broken installation."""
+
+
 class ClaimConflict(Exception):
     """Raised when /claim returns 409 Conflict (another live worker owns the harness)."""
 
@@ -389,6 +393,7 @@ class WorkerConfig:
     )
     harness_state_dirs: list[str] = field(default_factory=list)
     file_cfg: dict[str, Any] = field(default_factory=dict)
+    harness_settings: dict[str, Any] = field(default_factory=dict)
 
     @property
     def heartbeat_interval_secs(self) -> float:
@@ -624,7 +629,15 @@ def resolve_turn_workspace(config: WorkerConfig, claimed: dict[str, Any]) -> pat
 
 
 def resolve_effective_permission(config: WorkerConfig, claimed: dict[str, Any]) -> str:
-    """Resolve server-authoritative permission tier with startup-validated fallback."""
+    """A site cap may narrow but can never elevate server-authorized access."""
+    tier = _requested_permission(config, claimed)
+    cap = config.harness_settings.get("permissionCap")
+    if cap and VALID_PERMISSIONS.index(tier) > VALID_PERMISSIONS.index(cap):
+        return cap
+    return tier
+
+
+def _requested_permission(config: WorkerConfig, claimed: dict[str, Any]) -> str:
     snap = claimed.get("input_snapshot") or {}
     payload = snap.get("payload") or {}
     meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
@@ -661,6 +674,7 @@ def is_sensitive_sandbox_env(key: str) -> bool:
                 "MISAKAS_BAO",
                 "MISAKAS_MCP",
                 "MISAKAS_TLS_",
+                "MISAKAS_MEKA_CREDENTIAL_",
                 "MISAKAS_DATABASE_",
             )
         )
@@ -1336,11 +1350,13 @@ class WorkerClient:
     ) -> tuple[int, dict[str, Any] | None]:
         url = f"{self.base_url}{path}"
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self.token is not None:
-            headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+        if self.token is not None:
+            req.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                if resp.geturl() != url:
+                    raise ProtocolError("Unexpected worker endpoint redirect")
                 status = int(getattr(resp, "status", 200))
                 if status == 204:
                     return 204, None
@@ -2397,7 +2413,7 @@ class TurnContext:
         model = payload.get("model")
         if isinstance(model, str) and model.strip():
             return model.strip()
-        return None
+        return self.config.harness_settings.get("model")
 
     def reasoning_effort_hint(self) -> str | None:
         payload = (self.claimed.get("input_snapshot") or {}).get("payload") or {}
@@ -2409,7 +2425,7 @@ class TurnContext:
         eff = payload.get("reasoning_effort")
         if isinstance(eff, str) and eff.strip():
             return eff.strip()
-        return None
+        return self.config.harness_settings.get("effort")
 
     def poll_control(self, timeout: float | None = None) -> ControlEvent | None:
         try:
@@ -2650,6 +2666,16 @@ class WarmSessionPool:
             self._terminate(child)
         return len(expired)
 
+    def reconfigure(self, capacity: int, ttl: int) -> None:
+        """Drop cached children without shutting down the reaper, after a drain."""
+        with self._lock:
+            self.max_warm_sessions = capacity
+            self.session_idle_ttl_secs = ttl
+            children = [slot.child for slot in self.slots.values()]
+            self.slots.clear()
+        for child in children:
+            self._terminate(child)
+
     def terminate_all(self) -> int:
         self._stop_event.set()
         self._wake_reaper.set()
@@ -2858,6 +2884,7 @@ def worker_claim_loop(
     sleep_fn: Callable[[float], None] = time.sleep,
     rand_fn: Callable[[float, float], float] = random.uniform,
     exit_on_fatal: bool = True,
+    control: Any = None,
 ) -> str:
     """Run the v2 `/claim` loop with UUIDv4 instance ID, concurrency fence, and clean shutdown."""
     worker_instance_id = str(uuid.uuid4())
@@ -2934,14 +2961,24 @@ def worker_claim_loop(
             if max_iterations is not None and iterations >= max_iterations:
                 break
 
-            acquired = False
-            while not stop_ev.is_set():
-                if slots.acquire(timeout=0.1):
-                    acquired = True
+            if control is not None:
+                with active_mu:
+                    active = len(active_handles)
+                try:
+                    accept = control.tick(active, pool)
+                except AuthFatal:
+                    _on_fatal("Worker control authentication failed")
                     break
-            if not acquired or stop_ev.is_set():
-                if acquired:
-                    slots.release()
+                if not accept:
+                    stop_ev.wait(0.1)
+                    continue
+                if not active and max_conc != config.max_concurrency:
+                    max_conc = config.max_concurrency
+                    slots = threading.Semaphore(max_conc)
+            if not slots.acquire(timeout=0.1):
+                continue
+            if stop_ev.is_set():
+                slots.release()
                 break
 
             iterations += 1
@@ -3024,6 +3061,7 @@ def worker_claim_loop(
             def _run_attempt(
                 h: _AttemptHandle = handle,
                 turn_data: dict[str, Any] = claimed,
+                held_slots: threading.Semaphore = slots,
             ) -> None:
                 try:
                     execute_claimed_attempt(
@@ -3052,7 +3090,7 @@ def worker_claim_loop(
                             active_by_identity.pop(h.identity, None)
                         active_handles.discard(h)
                     h.done_event.set()
-                    slots.release()
+                    held_slots.release()
 
             t = threading.Thread(
                 target=_run_attempt,
@@ -3062,6 +3100,8 @@ def worker_claim_loop(
             handle.thread = t
             t.start()
     finally:
+        if control is not None:
+            control.close()
         # Clean shutdown sequence (Section 2.1):
         # 1. stop_ev is already set (or max_iterations reached -> wait for active attempts).
         with active_mu:

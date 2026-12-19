@@ -6,9 +6,11 @@ import {
   Moon,
   Plus,
   ShieldCheck,
+  Terminal,
   SlidersHorizontal,
   Sun,
 } from 'lucide-react';
+import { HarnessSettings } from './HarnessSettings';
 import { useStudio } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
@@ -58,6 +60,7 @@ export function UserSettingsPage() {
   const {
     centerView,
     settingsSection,
+    isSiteAdmin,
     theme,
     setTheme,
     viewer,
@@ -171,7 +174,23 @@ export function UserSettingsPage() {
             <span>{t('settingsTabResources')}</span>
             {myShares.length > 0 && <span className="gl-badge">{myShares.length}</span>}
           </button>
+          {isSiteAdmin && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={settingsSection === 'harnesses'}
+              className={settingsSection === 'harnesses' ? 'gl-settings-tab active' : 'gl-settings-tab'}
+              onClick={() => openUserSettings('harnesses')}
+            >
+              <Terminal size={14} aria-hidden="true" />
+              {locale === 'zh-CN' ? '运行器' : 'Harnesses'}
+            </button>
+          )}
         </nav>
+
+        {settingsSection === 'harnesses' && (isSiteAdmin
+          ? <HarnessSettings key={viewer} />
+          : <p>{locale === 'zh-CN' ? '仅站点管理员可管理运行器。' : 'Site administrators only.'}</p>)}
 
         {settingsSection === 'general' && (
           <>

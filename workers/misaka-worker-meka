@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
+import harness_control
 from misaka_worker import (
     HarnessAdapter,
     HarnessBinding,
@@ -23,7 +24,6 @@ from misaka_worker import (
     load_worker_config,
     meka_permission_for_permission,
     normalize_permission,
-    worker_claim_loop,
 )
 
 
@@ -438,7 +438,7 @@ def main() -> None:
         profile=profile,
     )
     client = WorkerClient(cfg.server_url, cfg.token)
-    worker_claim_loop(cfg, client, adapter)
+    harness_control.run(cfg, client, adapter, "meka", None)
 
 
 if __name__ == "__main__":
