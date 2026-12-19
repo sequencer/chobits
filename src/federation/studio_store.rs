@@ -2207,6 +2207,7 @@ impl FederationEngine {
         let preferences = self.get_user_preferences(viewer).await?;
         let sites = self.list_studio_sites().await?;
         let mut identities = self.list_studio_identities(workers).await?;
+        self.redact_agent_settings(viewer, &mut identities).await?;
         let worker_resources = self.list_studio_worker_resources(workers).await?;
         let projects = self.list_visible_projects(viewer).await?;
         let threads = self.list_visible_threads(viewer).await?;
@@ -2279,6 +2280,39 @@ impl FederationEngine {
         })
     }
 
+    // Agent instructions can contain project details. Apply the edit ACL to
+    // the config on bootstrap, directory refresh and live identity events.
+    async fn redact_agent_settings(&self, viewer: &Actor, identities: &mut [StudioIdentityDto]) -> FedResult<()> {
+        if !identities.iter().any(|id| id.harness_config.is_some()) {
+            return Ok(());
+        }
+        let mut conn = self.db.pool().acquire().await?;
+        if viewer.is_human && self.is_site_admin_tx(&mut conn, viewer).await? {
+            return Ok(());
+        }
+        let mut ownership = HashMap::new();
+        for id in identities.iter_mut().filter(|id| id.harness_config.is_some()) {
+            if viewer.is_human && id.creator.as_deref().and_then(|s| Address::from_str(s).ok())
+                .is_some_and(|creator| same_account_id(&viewer.address, &creator)) {
+                continue;
+            }
+            let addr = id.worker_address.as_deref().unwrap_or_default();
+            let owns = match ownership.get(addr) {
+                Some(&found) => found,
+                None => {
+                    let found = match Address::from_str(addr) {
+                        Ok(worker) if viewer.is_human => self.is_worker_owner_or_admin_tx(&mut conn, &viewer.address, &worker).await?,
+                        _ => false,
+                    };
+                    ownership.insert(addr.to_owned(), found);
+                    found
+                }
+            };
+            if !owns { id.harness_config = None; }
+        }
+        Ok(())
+    }
+
     fn redact_identities_for_threads(
         &self,
         identities: &mut [StudioIdentityDto],
@@ -2303,6 +2337,7 @@ impl FederationEngine {
         workers: Option<&WorkerSupervisorSnapshot>,
     ) -> FedResult<Vec<StudioIdentityDto>> {
         let mut identities = self.list_studio_identities(workers).await?;
+        self.redact_agent_settings(viewer, &mut identities).await?;
         let threads = self.list_visible_threads(viewer).await?;
         let visible_ids: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
         self.redact_identities_for_threads(&mut identities, &visible_ids);
@@ -2328,6 +2363,7 @@ impl FederationEngine {
                 visible_ids.insert(tid);
             }
         }
+        self.redact_agent_settings(viewer, std::slice::from_mut(&mut identity)).await?;
         self.redact_identities_for_threads(std::slice::from_mut(&mut identity), &visible_ids);
         Ok(identity)
     }
@@ -10967,6 +11003,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_instruction_visibility_follows_management_access() {
+        let tmp = TempDir::new().unwrap();
+        let engine = test_federation_engine(&tmp, vec!["admin@alpha~*".into()]).await;
+        let owner = engine.ensure_human_user("idp", "creator", "creator", "Creator").await.unwrap();
+        let other = engine.ensure_human_user("idp", "other", "other", "Other").await.unwrap();
+        let admin = engine.ensure_human_user("idp", "admin", "admin", "Admin").await.unwrap();
+        let mut id = test_identity("helper@alpha", "helper");
+        id.creator = Some(owner.address.as_canonical());
+        id.worker_address = Some("codex@alpha".into());
+        id.harness_config = Some(serde_json::from_value(json!({
+            "kind":"codex","advanced":{"systemPrompt":"private"}
+        })).unwrap());
+        for (actor, visible) in [(&owner,true), (&admin,true), (&other,false)] {
+            let redacted = engine.redact_identity_for_viewer(actor, id.clone()).await.unwrap();
+            assert_eq!(redacted.harness_config.is_some(), visible);
+            let event = StudioLiveEvent {
+                seq: 1, kind: "agent_updated".into(), thread_id: None, project_id: None,
+                payload: json!(&id), emitted_at: Utc::now(),
+            };
+            let live = engine.redact_studio_event_for_viewer(actor, event).await.unwrap();
+            assert_eq!(live.payload.get("harnessConfig").is_some(), visible);
+        }
+    }
+
+    #[tokio::test]
     async fn agent_spawn_rename_cascade_and_explicit_delete_teardown() {
         let tmp = TempDir::new().unwrap();
         let engine = test_engine(&tmp).await;
@@ -10994,7 +11055,10 @@ mod tests {
             worker_address: "codex@alpha".into(),
             model: Some("gpt-5".into()),
             reasoning_effort: Some("high".into()),
-            harness_config: Some(serde_json::from_value(json!({"kind":"codex","webSearch":"cached","summary":"concise"})).unwrap()),
+            harness_config: Some(serde_json::from_value(json!({
+                "kind":"codex", "webSearch":"cached", "summary":"concise",
+                "advanced":{"systemPrompt":"Only for this agent.\n中文","developerInstructions":"Review code"}
+            })).unwrap()),
             sandbox_mode: Some("read-only".into()),
             origin_thread_id: None,
             initial_policy: None,

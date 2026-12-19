@@ -277,3 +277,21 @@ def run(cfg, client, adapter, kind, binary=None):
         raise mw.WorkerPreflightError("Harness control requires loopback or HTTPS")
     control = Control(cfg, adapter, kind, binary)
     mw.worker_claim_loop(cfg, client, adapter, control=control, wait_ms=1800)
+
+def setting_lines(value: str) -> list[str]:
+    return [line.strip() for line in value.splitlines() if line.strip()]
+
+
+def native_settings(settings: dict, allowed: list[str], lists: tuple[str, ...] = ()) -> dict:
+    """Build nested CLI settings only from fixed paths, never from caller-provided keys."""
+    result = {}
+    for key in allowed:
+        if key not in settings:
+            continue
+        target = result
+        *path, leaf = key.split(".")
+        for part in path:
+            target = target.setdefault(part, {})
+        value = settings[key]
+        target[leaf] = setting_lines(value) if key in lists else value
+    return result

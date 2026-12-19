@@ -12,6 +12,69 @@ resetting the agent permission. Review that permission before saving because
 the inherited value may allow more access. Current turns keep their settings.
 Jobs already admitted can retain the model and effort from their snapshot.
 
+## Detailed settings
+
+Open **Prompts and instructions** in an agent editor. Other groups include
+context, tools, search, sandbox, subagents, output and session behavior
+as supported by the selected adapter. Search with a translated label or
+a native key such as `tools.web_search`. **Overrides only** filters the
+detailed fields. Clearing one restores inheritance after saving. Editing
+a basic field leaves the detailed draft intact. Switching worker during
+creation starts a new draft.
+
+### Where instructions go
+
+| Field in `harnessConfig.advanced` | Destination and behavior |
+| --- | --- |
+| Codex `systemPrompt` | Replaces `baseInstructions` on App Server thread start and resume. The model's default coding instructions can be lost. |
+| Codex `developerInstructions` | Supplies the developer message on start. On a cold resume the original developer message can remain in history. The worker appends the current developer message with `thread/inject_items` after entering the running state. Warm turns reuse the thread. |
+| Codex `compact_prompt` | Supplies instructions for history summarization. |
+| Claude `systemPrompt` and `appendSystemPrompt` | Replace the system prompt and append to it, independently. Prefer append for project guidance. The worker passes private files to the [Claude CLI](https://code.claude.com/docs/en/cli-reference#system-prompt-flags) and removes them on child shutdown. |
+| Claude `systemPromptSnapshot` | The configured adapter defaults to `off` so edits take effect after restarting the process. Selecting `on` permits reuse of the original snapshot. |
+| All adapters `promptPrefix` and `promptSuffix` | Wrap each user message around the server-prepared task, including after resume. They have user-message authority. |
+
+[Antigravity CLI](https://antigravity.google/docs/cli/reference/) in print mode
+does not offer a per-session system prompt flag. Its [rules](https://antigravity.google/docs/rules/)
+can be shared by multiple agents. [Meka's instructions endpoint](https://docs.meka.bot/usage/http-api.html)
+changes the whole service. The worker leaves both alone.
+
+Editing settings never rewrites prior conversation history. Earlier instructions
+may remain visible to a model. In particular, clearing a Codex override on an
+existing thread can restore that thread's original base prompt. Start a separate
+agent when a clean history is required.
+
+### Scope and validation
+
+- The [editable field catalog](../studio/src/lib/harnessFields.json) contains
+  the input type, limits, bilingual labels and native mapping for every detailed
+  setting. Studio renders it and the server validates against it. Unknown keys,
+  inappropriate adapters and attempts to reverse one-way restrictions fail
+  validation. Workers use fixed paths and flags.
+- Enter one domain, file name or rule per line. Structured output fields
+  take a JSON object as text. The adapter parses it before sending it to the
+  provider. Provider-specific schema restrictions still apply. Each prompt is
+  limited to 32,768 characters. The detailed object is limited to 96 KiB in UTF-8.
+- Codex passes nested [configuration overrides](https://developers.openai.com/codex/config-reference/)
+  on thread startup and resume. Output schema, disabled plugin IDs and service tier
+  use [App Server turn parameters](https://developers.openai.com/codex/app-server/).
+  A service tier or a longer cache lifetime may change charges.
+- Claude loads [session settings](https://code.claude.com/docs/en/settings-reference)
+  from a temporary file. Shell restrictions require host support. The PTY
+  adapter reserves Chrome, MCP, hook startup, session IDs and permission mode.
+  Terminal appearance options affect only the CLI rendering.
+- Antigravity receives session-only settings, server mode and output schema.
+  Automatic approval can be removed. Slash expansion stays disabled. Meka
+  updates title and pin with a session PATCH. Pinning affects retention.
+  Select **Detach project** to explicitly leave an existing memory scope.
+- The searchable index includes [Codex schema](https://developers.openai.com/codex/config-schema.json)
+  and [Antigravity schema](https://antigravity.google/schemas/v1/settings.json)
+  keys, Claude settings, CLI flags and Meka session controls. Index entries
+  outside the editable catalog identify worker, policy or adapter constraints.
+  An indexed key does not imply installed-version support. The
+  [index builder](../scripts/index-harness-settings.py) documents snapshot inputs.
+  Host paths, arbitrary hooks, environment variables, secrets, shared authentication
+  and protocol transport remain outside agent control.
+
 ## What each adapter applies
 
 | Adapter | Per-agent behavior |
@@ -63,17 +126,27 @@ on edit or send just the matching `kind` to reset. An example Codex edit follows
     "webSearch": "cached",
     "verbosity": "medium",
     "summary": "concise",
-    "coldStart": true
+    "coldStart": true,
+    "advanced": {
+      "developerInstructions": "Review only the requested change.\nInclude test evidence.",
+      "tools.web_search.allowed_domains": "docs.rs\nrust-lang.org",
+      "model_auto_compact_token_limit": 96000,
+      "allow_login_shell": false
+    }
   }
 }
 ```
 
 The server persists the validated object in `studio_agents.harness_config`
-and copies it on session recovery. It appears in Studio identity data, so
-keep secrets out of these fields. Workers receive it as a server-owned
+and copies it on session recovery. Studio only includes configuration in
+identity lists and live events for agent managers. The network recorder
+redacts it. Instructions still reach the worker and model and may appear
+in history, responses or logs. Keep secrets out. Workers receive a server-owned
 `harness_config` on the claim. Message metadata cannot set this field.
 Deploy the database migration, Studio and workers together before relying
 on new restrictions. Older workers may ignore the optional claim field.
+Before rolling back to a server that rejects `advanced`, clear the detailed
+overrides using the current server or restore a pre-upgrade database backup.
 
 ## Shared worker controls
 

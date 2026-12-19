@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import { AdvancedHarnessFields } from './AdvancedHarnessFields';
 import { ExternalLink, RotateCcw } from 'lucide-react';
 import { useI18n, useSliceT } from '../i18n';
 import { SHELL_MESSAGES } from '../i18n/shellMessages';
@@ -310,7 +311,7 @@ export function AgentHarnessFields({
               d?.projects ?? [],
               {},
               t('保留当前 / 新建无项目', 'Keep current or start without one'),
-              !d?.projects.length && !opts.project,
+              !!opts.advanced?.clearProject || (!d?.projects.length && !opts.project),
             )}
           </div>
           <p className="agent-note">
@@ -363,6 +364,7 @@ export function AgentHarnessFields({
           opts.coldStart,
           (v) => change({ ...opts, coldStart: v }),
         )}
+      {opts && <AdvancedHarnessFields key={kind} options={opts} change={change} />}
       <div className="agent-options-foot">
         <span className="agent-note">
           {t('仅影响此智能体的新任务', 'Applies to new tasks for this agent')}

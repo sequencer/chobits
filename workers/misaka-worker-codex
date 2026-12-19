@@ -40,6 +40,23 @@ from misaka_worker import (
 )
 
 
+CODEX_SETTINGS = """
+        compact_prompt plan_mode_reasoning_effort review_model model_context_window
+        model_auto_compact_token_limit model_auto_compact_token_limit_scope
+        model_post_turn_compact_threshold_percent tool_output_token_limit project_doc_max_bytes
+        project_doc_fallback_filenames include_environment_context include_environment_context_time
+        include_apps_instructions include_collaboration_mode_instructions memories.use_memories
+        memories.generate_memories memories.disable_on_external_context
+        tools.web_search.context_size tools.web_search.allowed_domains
+        tools.web_search.location.country tools.web_search.location.region
+        tools.web_search.location.city tools.web_search.location.timezone
+        background_terminal_max_timeout allow_login_shell tools.update_plan.enabled
+        features.shell_tool features.view_image features.image_generation features.apps
+        features.plugins features.apply_patch_preserve_line_endings features.image_detail_original
+        agents.enabled agents.default_subagent_model agents.default_subagent_reasoning_effort
+        agents.max_depth agents.max_concurrent_threads_per_session agents.interrupt_message
+    """.split()
+
 HANDSHAKE_TIMEOUT_SECS = 30.0
 CANCEL_GRACE_SECS = 2.0
 
@@ -579,13 +596,20 @@ class CodexWorkerAdapter:
                 "approvalPolicy": self.approval_policy,
             }
 
-            config = {}
+            advanced = options.get("advanced", {})
+            if "systemPrompt" in advanced:
+                thread_opts["baseInstructions"] = advanced["systemPrompt"]
+            if "developerInstructions" in advanced:
+                thread_opts["developerInstructions"] = advanced["developerInstructions"]
+            config = harness_control.native_settings(advanced, CODEX_SETTINGS, ("project_doc_fallback_filenames", "tools.web_search.allowed_domains"))
+
             if options.get("webSearch"):
                 config["web_search"] = options["webSearch"]
             if options.get("verbosity"):
                 config["model_verbosity"] = options["verbosity"]
             if config:
                 thread_opts["config"] = config
+            resuming = bool(bound_sid and child.active_thread_id != bound_sid)
             if bound_sid:
                 if child.active_thread_id == bound_sid:
                     thread_id = bound_sid
@@ -657,6 +681,19 @@ class CodexWorkerAdapter:
                     harness_binding=ctx.make_binding(thread_id),
                 )
 
+            # On resume the initial developer message is already in history.
+            # The native resume parameter alone does not update that message.
+            # Append the current instructions once on cold resume, after the
+            # checkpoint barrier. Warm turns keep this thread's context.
+            if resuming and advanced.get("developerInstructions"):
+                child.rpc("thread/inject_items", {
+                    "threadId": thread_id,
+                    "items": [{
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": advanced["developerInstructions"]}],
+                    }],
+                })
             prompt = ctx.build_prompt()
             turn_params: dict[str, Any] = {
                 "threadId": thread_id,
@@ -668,6 +705,13 @@ class CodexWorkerAdapter:
                 turn_params["effort"] = effort_hint
             if options.get("summary"):
                 turn_params["summary"] = options["summary"]
+
+            if "serviceTier" in advanced:
+                turn_params["serviceTierForTurn"] = advanced["serviceTier"]
+            if "outputSchema" in advanced:
+                turn_params["outputSchema"] = json.loads(advanced["outputSchema"])
+            if "disabledPluginIds" in advanced:
+                turn_params["disabledPluginIds"] = harness_control.setting_lines(advanced["disabledPluginIds"])
 
             turn_rpc_id = child.next_rpc_id()
             child.send({"id": turn_rpc_id, "method": "turn/start", "params": turn_params})

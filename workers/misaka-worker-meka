@@ -171,6 +171,8 @@ class MekaWorkerAdapter:
         # configured for Meka's profile-based HTTP API.
         managed = options.get("kind") == "meka"
         meka_perm = meka_permission_for_permission(effective_perm)
+        advanced = options.get("advanced", {}) if managed else {}
+        preflight_timeout = advanced.get("preflightTimeoutSeconds", PREFLIGHT_TIMEOUT_SECS)
         session_settings = {}
         if managed:
             meka_perm = {"full": "unrestricted", "write": "workspace"}.get(meka_perm, "read")
@@ -197,7 +199,7 @@ class MekaWorkerAdapter:
                 status, parsed, raw = self._request_json(
                     f"/v1/sessions/{bound_sid}",
                     method="GET",
-                    timeout=PREFLIGHT_TIMEOUT_SECS,
+                    timeout=preflight_timeout,
                 )
             except Exception as err:  # noqa: BLE001
                 return TurnResult(
@@ -224,16 +226,6 @@ class MekaWorkerAdapter:
                 if not 200 <= status < 300:
                     return TurnResult(state="failed", summary="Meka session lookup unavailable",
                                       harness_binding=ctx.make_binding(bound_sid))
-                changes = {k: v for k, v in session_settings.items() if parsed.get(k) != v}
-                if changes:
-                    try:
-                        status, parsed, raw = self._request_json(
-                            f"/v1/sessions/{bound_sid}", changes, method="PATCH", timeout=PREFLIGHT_TIMEOUT_SECS)
-                    except Exception:
-                        status = 503
-                    if not 200 <= status < 300:
-                        return TurnResult(state="failed", summary=f"Meka session update failed ({status})",
-                                          harness_binding=ctx.make_binding(bound_sid))
         else:
             create_body: dict[str, Any] = {
                 "permission": meka_perm,
@@ -254,7 +246,7 @@ class MekaWorkerAdapter:
                     "/v1/sessions",
                     create_body,
                     method="POST",
-                    timeout=PREFLIGHT_TIMEOUT_SECS,
+                    timeout=preflight_timeout,
                 )
             except Exception as err:  # noqa: BLE001
                 return TurnResult(
@@ -281,9 +273,30 @@ class MekaWorkerAdapter:
             session_id = created_sid.strip()
             ctx.bind_session(session_id)
 
+        if managed:
+            # Title and pin are PATCH-only. On resume, update only differences
+            # so pin timestamps and retention state are preserved.
+            changes = {}
+            if bound_sid:
+                changes.update({k: v for k, v in session_settings.items() if parsed.get(k) != v})
+                if advanced.get("clearProject") and parsed.get("project"):
+                    changes["project"] = ""
+            for key in ("title", "pinned"):
+                if key in advanced and parsed.get(key) != advanced[key]:
+                    changes[key] = advanced[key]
+            if changes:
+                try:
+                    status, _, _ = self._request_json(
+                        f"/v1/sessions/{session_id}", changes, method="PATCH", timeout=preflight_timeout)
+                except Exception:
+                    status = 503
+                if not 200 <= status < 300:
+                    return TurnResult(state="failed", summary=f"Meka session update failed ({status})",
+                                      harness_binding=ctx.make_binding(session_id))
+
         def _abort_attempt() -> None:
             aborted_event.set()
-            self._cancel_session(session_id, timeout=5.0)
+            self._cancel_session(session_id, timeout=advanced.get("cancelTimeoutSeconds", 5.0))
 
         self._register_abort(abort_key, _abort_attempt)
         if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
@@ -356,7 +369,7 @@ class MekaWorkerAdapter:
                         cancelled = True
                         cancel_reason = ctrl.instruction or "Cancelled by server"
                         cancel_deadline = time.monotonic() + CANCEL_GRACE_SECS
-                        self._cancel_session(session_id, timeout=CANCEL_HTTP_TIMEOUT_SECS)
+                        self._cancel_session(session_id, timeout=advanced.get("cancelTimeoutSeconds", CANCEL_HTTP_TIMEOUT_SECS))
 
                 if aborted_event.is_set():
                     try:

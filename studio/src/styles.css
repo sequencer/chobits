@@ -9001,3 +9001,55 @@ button.nt-mention-option.is-active .nt-mention-enter-hint {
 .agent-tools .agent-note { margin-top: 8px; }
 .agent-options-foot { border-top: 1px solid var(--border-subtle); padding-top: 8px; }
 .nt-inline-dialog-body .agent-options { flex-shrink: 0; }
+
+.harness-details { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.detail-toolbar, .detail-search, .detail-label, .detail-hint, .native-index li {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.detail-toolbar { padding: 6px 0; }
+.detail-toolbar strong { margin-right: auto; }
+.detail-toolbar button[aria-pressed="true"] { color: var(--blue); background: var(--blue-bg); }
+.detail-search { position: relative; flex: 0 1 270px; min-width: 0; }
+.detail-search svg { position: absolute; left: 9px; color: var(--text-secondary); }
+.agent-options .detail-search input { width: 100%; min-width: 0; height: 31px; padding: 5px 8px 5px 29px; font-size: 12px; }
+.detail-group { border-radius: 7px; border: 1px solid var(--border); min-width: 0; overflow: hidden; }
+.harness-details .detail-trigger {
+  display: flex; width: 100%; border: 0; box-shadow: none; border-radius: 0;
+  text-align: left; font-size: 13px; padding: 9px 12px; height: auto; font-weight: 600;
+  justify-content: flex-start; gap: 8px; background: var(--bg-subtle); color: inherit;
+}
+.harness-details .detail-trigger:hover { background: var(--blue-bg); }
+.detail-trigger[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.detail-trigger span { color: var(--blue); font-size: 11px; font-weight: 500; }
+.detail-trigger small { color: var(--text-secondary); margin-left: auto; font-weight: 400; }
+.detail-body:not([hidden]) {
+  min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
+  align-items: start; padding: 12px; gap: 13px 16px; border-top: 1px solid var(--border-subtle);
+}
+.detail-body[hidden] { display: none; }
+.detail-wide { grid-column: 1 / -1; }
+.detail-field code, .native-index code {
+  font-size: 11px; font-weight: 400; color: var(--text-secondary); overflow-wrap: anywhere; white-space: normal;
+}
+.detail-label { min-height: 22px; }
+.detail-label button.btn-subtle { font-size: 11px; height: 22px; padding: 0 5px; color: var(--blue); }
+.agent-options .detail-field textarea {
+  font: inherit; line-height: 1.52; min-height: 72px; width: 100%; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 5px; resize: vertical; box-sizing: border-box;
+  background: var(--bg); color: inherit; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.agent-options .detail-field textarea:focus { outline: 2px solid var(--blue); outline-offset: -1px; }
+.detail-hint { font-size: 11.5px; gap: 2px; }
+.detail-hint span:first-child { flex: 1 1 170px; }
+.detail-hint span:last-child:not(:first-child) { margin-left: auto; font-variant-numeric: tabular-nums; }
+.native-index { padding: 0 12px 10px; }
+.native-index ul { list-style: none; padding: 0; margin-bottom: 0; max-height: 275px; overflow-y: auto; }
+.native-index li { padding: 6px 0; border-top: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 12px; }
+
+/* Keep the save action within reach for long prompts and search results. */
+.agent-settings .gl-dash-section:has(.agent-editor) { overflow: clip; }
+.agent-editor > .harness-row {
+  position: sticky; bottom: 0; padding: 10px 0; background: var(--bg);
+  border-top: 1px solid var(--border-subtle); z-index: 1;
+}
+.agent-editor .detail-field :is(input,textarea,select) { scroll-margin-block: 70px; }

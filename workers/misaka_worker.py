@@ -2409,7 +2409,11 @@ class TurnContext:
         return self.checkpointer.current_session_id()
 
     def build_prompt(self) -> str:
-        return build_turn_prompt(self.server_url, self.claimed)
+        body = build_turn_prompt(self.server_url, self.claimed)
+        settings = self.agent_config.get("advanced", {})
+        return "\n\n".join(part for part in (
+            settings.get("promptPrefix"), body, settings.get("promptSuffix")
+        ) if part)
 
     def model_hint(self) -> str | None:
         payload = (self.claimed.get("input_snapshot") or {}).get("payload") or {}

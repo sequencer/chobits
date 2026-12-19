@@ -35,11 +35,13 @@ export interface SiteInfo {
   status: 'online' | 'degraded' | 'offline';
 }
 
-export type AgentHarnessConfig =
+export type AgentOption = string | number | boolean;
+export type AgentHarnessConfig = { advanced?: Record<string, AgentOption> } & (
   | { kind: 'codex'; webSearch?: string | null; verbosity?: string | null; summary?: string | null; coldStart?: boolean }
   | { kind: 'claude'; disabledTools?: string[]; disableSkills?: boolean; coldStart?: boolean }
   | { kind: 'agy'; agent?: string | null; mode?: string | null; timeoutSeconds?: number | null; sandbox?: boolean }
-  | { kind: 'meka'; profile?: string | null; project?: string | null; timeoutSeconds?: number | null };
+  | { kind: 'meka'; profile?: string | null; project?: string | null; timeoutSeconds?: number | null }
+);
 
 export interface AgentDefaults {
   kind: AgentHarnessConfig['kind'];

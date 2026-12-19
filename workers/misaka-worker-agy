@@ -29,6 +29,11 @@ from misaka_worker import (
 )
 
 
+AGY_SETTINGS = """
+        artifactReviewPolicy allowNonWorkspaceAccess useG1Credits orchestrator.planner
+        orchestrator.executor verbosity
+    """.split()
+
 VALID_AGY_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
 
 _SESSION_LOST_MARKERS = (
@@ -381,6 +386,19 @@ class AgyWorkerAdapter:
         elif options.get("mode") == "accept-edits" and permission == "full-access":
             permission = "workspace-write"
         raw_cmd.extend(agy_cli_flags_for_permission(permission))
+        advanced = options.get("advanced", {})
+        if advanced.get("requireApproval") and "--dangerously-skip-permissions" in raw_cmd:
+            raw_cmd.remove("--dangerously-skip-permissions")
+        if advanced.get("serverMode") == "embedded":
+            raw_cmd.append("--no-server")
+        elif advanced.get("serverMode") == "shared":
+            raw_cmd.append("--server")
+        if "jsonSchema" in advanced:
+            schema = json.loads(advanced["jsonSchema"])
+            raw_cmd.append("--json-schema=" + json.dumps(schema, ensure_ascii=False))
+        settings = harness_control.native_settings(advanced, AGY_SETTINGS)
+        if settings:
+            raw_cmd.append("--settings=" + json.dumps(settings, ensure_ascii=False))
         if agent := options.get("agent") or self.cfg.harness_settings.get("agyAgent"):
             raw_cmd.append("--agent=" + agent)
         if seconds := options.get("timeoutSeconds"):

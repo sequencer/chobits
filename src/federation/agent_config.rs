@@ -1,7 +1,104 @@
 //! Per-agent options. No raw argv, arbitrary settings, environment or credentials.
 use super::types::{FedError, FedResult};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::{collections::BTreeMap, sync::LazyLock};
+
+type Advanced = BTreeMap<String, Value>;
+
+// Studio renders this same closed set of fields. A name in the read-only
+// vendor index never grants permission to send a setting to a worker.
+#[derive(Deserialize)]
+struct Field {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    choices: Vec<String>,
+    #[serde(default)]
+    min: u64,
+    #[serde(default)]
+    max: u64,
+    #[serde(default)]
+    limit: usize,
+}
+
+static FIELDS: LazyLock<BTreeMap<String, BTreeMap<String, Field>>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../studio/src/lib/harnessFields.json"))
+        .expect("Invalid harness field catalog")
+});
+
+fn clean_text(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.chars()
+            .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+}
+
+fn hostname(s: &str) -> bool {
+    s.len() <= 253
+        && s.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+impl Field {
+    fn accepts(&self, v: &Value) -> bool {
+        let s = v.as_str().unwrap_or_default();
+        match self.kind.as_str() {
+            "bool" => v.is_boolean(),
+            "enable" => v.as_bool() == Some(true),
+            "disable" => v.as_bool() == Some(false),
+            "enum" => self.choices.iter().any(|x| x == s),
+            "int" => v
+                .as_u64()
+                .is_some_and(|n| (self.min..=self.max).contains(&n)),
+            "text" => {
+                clean_text(s) && !s.chars().any(char::is_control) && s.chars().count() <= self.limit
+            }
+            "prompt" => clean_text(s) && s.chars().count() <= self.limit,
+            "schema" => {
+                s.chars().count() <= self.limit
+                    && serde_json::from_str::<Value>(s).is_ok_and(|schema| schema.is_object())
+            }
+            "list" | "domains" | "filenames" => {
+                let items: Vec<_> = s.lines().map(str::trim).filter(|x| !x.is_empty()).collect();
+                clean_text(s)
+                    && !items.is_empty()
+                    && items.len() <= self.limit
+                    && items.into_iter().all(|x| {
+                        !x.chars().any(char::is_control)
+                            && match self.kind.as_str() {
+                                "domains" => hostname(x),
+                                "filenames" => valid_selector(x),
+                                _ => x.len() <= 512,
+                            }
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+fn validate_advanced(kind: &str, advanced: &Advanced) -> FedResult<()> {
+    if advanced.is_empty() {
+        return Ok(());
+    }
+    if serde_json::to_vec(advanced).map_or(true, |s| s.len() > 96 * 1024) {
+        return Err(invalid("advanced (96 KiB)"));
+    }
+    for (name, value) in advanced {
+        let field = FIELDS
+            .get(kind)
+            .and_then(|m| m.get(name))
+            .ok_or_else(|| invalid("advanced"))?;
+        if !field.accepts(value) {
+            return Err(invalid(name));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -12,6 +109,8 @@ use std::collections::BTreeMap;
 )]
 pub enum AgentHarnessConfig {
     Codex {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        advanced: Advanced,
         web_search: Option<String>,
         verbosity: Option<String>,
         summary: Option<String>,
@@ -19,6 +118,8 @@ pub enum AgentHarnessConfig {
         cold_start: bool,
     },
     Claude {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        advanced: Advanced,
         #[serde(default)]
         disabled_tools: Vec<String>,
         #[serde(default)]
@@ -27,6 +128,8 @@ pub enum AgentHarnessConfig {
         cold_start: bool,
     },
     Agy {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        advanced: Advanced,
         agent: Option<String>,
         mode: Option<String>,
         timeout_seconds: Option<u32>,
@@ -34,6 +137,8 @@ pub enum AgentHarnessConfig {
         sandbox: bool,
     },
     Meka {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        advanced: Advanced,
         profile: Option<String>,
         project: Option<String>,
         timeout_seconds: Option<u32>,
@@ -119,6 +224,15 @@ pub(super) fn validate(
             choice("reasoningEffort", Some(s), levels)?;
         }
     }
+    if let Some(
+        Codex { advanced, .. }
+        | Claude { advanced, .. }
+        | Agy { advanced, .. }
+        | Meka { advanced, .. },
+    ) = config
+    {
+        validate_advanced(kind, advanced)?;
+    }
     match (kind, config) {
         (_, None) => (),
         (
@@ -186,8 +300,12 @@ pub(super) fn validate(
                 profile,
                 project,
                 timeout_seconds,
+                advanced,
             }),
         ) => {
+            if project.is_some() && advanced.contains_key("clearProject") {
+                return Err(invalid("project and clearProject"));
+            }
             if profile
                 .as_ref()
                 .is_some_and(|v| !defaults.is_some_and(|d| d.profiles.contains(v)))
@@ -220,6 +338,55 @@ pub(super) fn valid_selector(s: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_settings_are_validated_before_storage() {
+        for (kind, fields) in FIELDS.iter() {
+            for (name, field) in fields {
+                let valid = match field.kind.as_str() {
+                    "disable" => json!(false),
+                    "bool" | "enable" => json!(true),
+                    "enum" => json!(field.choices[0]),
+                    "int" => json!(field.min),
+                    "schema" => json!(r#"{"type":"object"}"#),
+                    "domains" => json!("docs.example.com"),
+                    "filenames" => json!("RULES.md"),
+                    "text" if field.limit == 2 => json!("CN"),
+                    _ => json!("example"),
+                };
+                let value = json!({"kind":kind,"advanced":{name:valid}});
+                let cfg = serde_json::from_value(value.clone()).unwrap();
+                validate(kind, None, None, None, Some(&cfg)).unwrap();
+                assert_eq!(json!(cfg)["advanced"], value["advanced"]);
+            }
+        }
+        for (kind, bad) in [
+            ("codex", json!({"baseInstructions":true})),
+            (
+                "codex",
+                json!({"shell_environment_policy.set":{"PATH":"dir"}}),
+            ),
+            ("codex", json!({"features.shell_tool":true})),
+            ("codex", json!({"model_context_window":0})),
+            ("codex", json!({"project_doc_fallback_filenames":"../path"})),
+            (
+                "codex",
+                json!({"tools.web_search.allowed_domains":"user@foo.bar"}),
+            ),
+            ("claude", json!({"systemPrompt":"a\u{0}b"})),
+            ("claude", json!({"permissions.allow":"Bash"})),
+            ("agy", json!({"jsonSchema":"./file.json"})),
+            ("agy", json!({"systemPrompt":"unsupported"})),
+            ("meka", json!({"title":"a\nb"})),
+            ("meka", json!({"hooks":{}})),
+        ] {
+            let cfg = serde_json::from_value(json!({"kind":kind,"advanced":bad})).unwrap();
+            assert!(
+                validate(kind, None, None, None, Some(&cfg)).is_err(),
+                "{kind}: {bad}"
+            );
+        }
+    }
 
     #[test]
     fn adapter_scoping_and_bounds() {

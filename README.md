@@ -43,6 +43,8 @@ Python stdlib worker adapters (`workers/`, packaged separately as `packages.<sys
 
 Open **Settings → Harnesses** (`/settings/harnesses`) to configure individual
 agents. Agent creation and identity editing use the same adapter-specific fields.
+Search [detailed settings](docs/harness-control.md#detailed-settings) for system
+prompts, context limits, tools, output formats and native parameter names.
 Site administrators manage shared logins, limits and defaults separately.
 Meka uses worker-side token aliases. See the
 [deployment and configuration guide](docs/harness-control.md) before upgrading
