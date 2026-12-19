@@ -581,6 +581,21 @@ class TestCodexAdapter(unittest.TestCase):
                     ev6 = self._read_log(log_path)
                     pid5 = ev6[0]["pid"]
                     self.assertNotEqual(pid5, pid4)
+
+                    # Same session and model. Agent settings alone retire the cached child.
+                    log_path.unlink()
+                    c7 = dict(c6, attempt_id="a7", harness_config={
+                        "kind": "codex", "webSearch": "disabled", "verbosity": "low",
+                        "summary": "concise", "coldStart": True,
+                    })
+                    mw.execute_claimed_attempt(cfg, client, c7, adapter, warm_pool=pool)
+                    ev7 = self._read_log(log_path)
+                    self.assertNotEqual(ev7[0]["pid"], pid5)
+                    resume = next(e["params"] for e in ev7 if e["method"] == "thread/resume")
+                    self.assertEqual(resume["config"], {"web_search": "disabled", "model_verbosity": "low"})
+                    turn = next(e["params"] for e in ev7 if e["method"] == "turn/start")
+                    self.assertEqual(turn["summary"], "concise")
+                    self.assertFalse(pool.slots)
             finally:
                 pool.close()
                 server.stop()
@@ -942,6 +957,14 @@ class _FakeMekaDaemon:
                         return
                 self._reply(404, {"error": {"message": "Not found"}})
 
+            def do_PATCH(self) -> None:  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with parent.lock:
+                    parent.requests.append(("PATCH", self.path, body))
+                    session = parent.sessions[self.path.split("/")[-1]]
+                    session.update(body)
+                    self._reply(200, session)
+
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b""
@@ -1004,6 +1027,43 @@ class _FakeMekaDaemon:
 
 
 class TestMekaAdapter(unittest.TestCase):
+    def test_agent_profiles_are_scoped_checked_and_applied_before_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {
+            "MISAKAS_MEKA_AGENT_PROFILES": "one,two", "MISAKAS_MEKA_AGENT_PROJECTS": "docs",
+        }):
+            site = _RecordingSiteServer().start()
+            meka = _FakeMekaDaemon().start()
+            try:
+                cfg = mw.WorkerConfig("meka", "w-meka", site.base_url, workspaces_dir=f"{tmp}/ws")
+                client = mw.WorkerClient(site.base_url)
+                adapter = meka_mod.MekaWorkerAdapter(cfg, meka_url=meka.base_url, profile="base")
+
+                def attempt(name, sid=""):
+                    claimed = _sample_claimed_turn(attempt_id=name, harness="meka", session_id=sid,
+                        metadata={"permission": "workspace-write", "harness_config": {"profile":"spoof"}})
+                    claimed["harness_config"] = {"kind":"meka","profile":name,"project":"docs","timeoutSeconds":30}
+                    mw.execute_claimed_attempt(cfg, client, claimed, adapter)
+
+                attempt("one")
+                create = meka.requests[0][2]
+                self.assertEqual(create["profile"], "one")
+                self.assertEqual(create["project"], "docs")
+                self.assertEqual(create["permission"], "workspace")
+                self.assertNotIn("model", create)
+                self.assertEqual(set(meka.requests[-1][2]), {"message", "stream", "detach"})
+                sid = next(iter(meka.sessions))
+                attempt("two", sid)
+                self.assertEqual(meka.requests[-2], ("PATCH", "/v1/sessions/"+sid, {"profile":"two"}))
+                self.assertEqual(meka.requests[-1][0], "POST")
+                count = len(meka.requests)
+                attempt("forbidden", sid)
+                self.assertEqual(len(meka.requests), count)
+                self.assertEqual(site.checkpoints[-1]["state"], "failed")
+                self.assertEqual(adapter.profile, "base")
+            finally:
+                meka.stop()
+                site.stop()
+
     def test_meka_zero_subprocesses_barrier_permissions_hints_and_frames(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             site = _RecordingSiteServer().start()

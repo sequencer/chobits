@@ -135,11 +135,17 @@ def claude_command(ctx, binary, socket_dir):
         tools += ["Edit", "Write", "NotebookEdit"]
         if ctx.config.bwrap_bin or ctx.effective_permission == "full-access":
             tools.append("Bash")
+    options = ctx.agent_config
+    tools = [t for t in tools if t not in options.get("disabledTools", [])]
     argv = [
         binary, "--no-chrome", "--strict-mcp-config", "--restricted",
         "--permission-mode", "dontAsk", "--tools", ",".join(tools),
-        "--allowedTools", ",".join(tools), "--plugin-dir", str(MOD),
+        "--plugin-dir", str(MOD),
     ]
+    if tools:
+        argv += ["--allowedTools", ",".join(tools)]
+    if options.get("disableSkills"):
+        argv.append("--disable-slash-commands")
     sid = ctx.bound_session_id()
     if sid:
         if str(uuid.UUID(sid)) != sid:
@@ -375,6 +381,7 @@ class ClaudeWorkerAdapter:
             else:
                 child = pool.acquire(
                     ctx.parsed_address, ctx.bound_session_id(), *key, lambda *_: ClaudeSession(ctx, self.binary),
+                    agent_config=ctx.agent_config,
                 )
             result = drive(ctx, child, aborted)
             outcome = result.state
@@ -388,8 +395,8 @@ class ClaudeWorkerAdapter:
                     child.close()
                 else:
                     pool.release(
-                        pool.make_key(ctx.parsed_address, child.session, *key),
-                        child, outcome, cancelled_or_aborted=aborted.is_set(),
+                        pool.make_key(ctx.parsed_address, child.session, *key, agent_config=ctx.agent_config),
+                        child, outcome, cancelled_or_aborted=aborted.is_set() or ctx.agent_config.get("coldStart", False),
                     )
 
 

@@ -2383,6 +2383,9 @@ class TurnContext:
     ) -> None:
         self.config = config
         self.claimed = claimed
+        # Only the server-owned claim field may control the adapter. The payload
+        # and its metadata can come from a remote message sender.
+        self.agent_config = claimed.get("harness_config") or {}
         self.turn = claimed  # convenience alias
         self.client = client
         self.checkpointer = checkpointer
@@ -2486,7 +2489,7 @@ class _WarmSlot:
     last_used_at: float
 
 
-WarmPoolKey = tuple[tuple[str, str], str, str, str, str, str]
+WarmPoolKey = tuple[tuple[str, str], str, str, str, str, str, str]
 
 
 def _default_is_alive(child: Any) -> bool:
@@ -2554,6 +2557,7 @@ class WarmSessionPool:
         working_dir: str | os.PathLike[str],
         model_hint: str | None = None,
         effort_hint: str | None = None,
+        agent_config: dict[str, Any] | None = None,
     ) -> WarmPoolKey:
         parsed = conv_addr if isinstance(conv_addr, ParsedAddress) else parse_address(conv_addr)
         canon_dir = os.path.realpath(os.path.abspath(os.fspath(working_dir)))
@@ -2564,6 +2568,7 @@ class WarmSessionPool:
             canon_dir,
             model_hint or "",
             effort_hint or "",
+            json.dumps(agent_config or {}, sort_keys=True),
         )
 
     def _reaper_loop(self) -> None:
@@ -2586,9 +2591,10 @@ class WarmSessionPool:
         model_hint: str | None,
         effort_hint: str | None,
         spawn_fn: Callable[[str, str, pathlib.Path, str | None, str | None], Any],
+        agent_config: dict[str, Any] | None = None,
     ) -> Any:
         parsed = conv_addr if isinstance(conv_addr, ParsedAddress) else parse_address(conv_addr)
-        key = self.make_key(parsed, session_id, perm, working_dir, model_hint, effort_hint)
+        key = self.make_key(parsed, session_id, perm, working_dir, model_hint, effort_hint, agent_config)
         stale_children: list[Any] = []
 
         with self._lock:

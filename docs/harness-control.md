@@ -1,10 +1,87 @@
-# Sign in and configure harnesses from Studio
+# Agent settings and shared harness sign-in
 
-Go to **Settings → Harnesses** (`/settings/harnesses`) as an active local site
-administrator. Each entry controls one worker queue, including all agents using
-that queue. The controls also work for separately supervised Python workers.
-The Studio identity and the worker's provider identity have different scopes.
-Use an account authorized for the workload and its billing arrangement.
+Open **Settings → Harnesses → Agent settings** (`/settings/harnesses`).
+Search by name, worker or model and choose **Configure** beside the intended
+agent. The same controls appear when creating an agent and when editing its
+identity card. The agent creator, worker owner or site administrator can edit
+an active agent. The worker and harness remain fixed after creation.
+
+**Save for this agent** applies to new work for the selected agent. Clearing
+a field removes its override. **Restore defaults** prepares a draft, including
+resetting the agent permission. Review that permission before saving because
+the inherited value may allow more access. Current turns keep their settings.
+Jobs already admitted can retain the model and effort from their snapshot.
+
+## What each adapter applies
+
+| Adapter | Per-agent behavior |
+| --- | --- |
+| [Codex App Server](https://developers.openai.com/codex/app-server/) | Model, effort and summary are turn parameters. The [configuration reference](https://developers.openai.com/codex/config-reference/) describes the thread overrides for web search and verbosity. Choose disabled, cached or live search. This setting only controls the search tool. Summary and verbosity depend on model support. |
+| [Claude Code](https://code.claude.com/docs/en/cli-reference) | Choose a model alias or ID and an effort level. Uncheck individual tools to remove them from both the available and pre-approved lists. Disabling skills also disables slash commands. A checked box never grants a tool outside the worker's permission and sandbox policy. |
+| [Antigravity](https://antigravity.google/docs/cli/reference/) | Set model, effort, a native agent from `agy agents`, a print timeout in seconds and an optional terminal sandbox request. Plan mode removes automatic permission approval. Accept-edits can narrow auto mode. Read-only always runs in plan mode. The CLI sandbox depends on host support. |
+| [Meka HTTP API](https://docs.meka.bot/usage/http-api.html) | A profile selects the model and billing account. A project scopes memory. A per-agent HTTP response timeout defaults to 300 seconds. The adapter sends session options separately from the turn message. |
+
+The effort menu lists adapter choices. Check model availability with the
+provider. A turn's explicit model and effort take priority over the agent
+defaults. Codex and Claude normally reuse a warm process only for the same
+agent, session, permission, workspace, model, effort and adapter settings.
+Enable **Close the process after each turn** to preserve conversation history
+while avoiding warm process reuse.
+
+### Meka provisioning
+
+Set `MISAKAS_MEKA_AGENT_PROFILES=standard,careful` and
+`MISAKAS_MEKA_AGENT_PROJECTS=docs,example` on the worker to offer those names.
+Each list accepts up to 32 names made of ASCII letters, digits, dots, underscores
+and hyphens, starting with a letter, digit or underscore. Restart that worker
+after changing the lists. Every agent manager on this queue can select these
+names. Delegate only accounts and memory scopes appropriate for everyone on
+the queue. Both the server and the worker check these selections.
+
+A selected profile or project is sent on session creation. For a resumed
+session the worker checks the current settings and uses `PATCH` before
+delivering a new prompt. Changing profile may share existing conversation
+history with a new account. Leaving a selection blank keeps the existing
+session's choice. A fresh session uses the worker or server default profile
+and starts without a project. Clearing an override does not undo a previous
+session change. Agents without a Meka configuration retain the original
+compatibility API until configured. Profile-based sessions take model and
+effort from the profile.
+
+### API and persistence
+
+`POST /fed/v1/studio/agents` and `PATCH /fed/v1/studio/agents/{addr}` accept
+`harnessConfig` alongside `model`, `reasoningEffort` and `sandboxMode`.
+A supplied object replaces the adapter settings. Omit it to preserve them
+on edit or send just the matching `kind` to reset. An example Codex edit follows.
+
+```json
+{
+  "reasoningEffort": "high",
+  "harnessConfig": {
+    "kind": "codex",
+    "webSearch": "cached",
+    "verbosity": "medium",
+    "summary": "concise",
+    "coldStart": true
+  }
+}
+```
+
+The server persists the validated object in `studio_agents.harness_config`
+and copies it on session recovery. It appears in Studio identity data, so
+keep secrets out of these fields. Workers receive it as a server-owned
+`harness_config` on the claim. Message metadata cannot set this field.
+Deploy the database migration, Studio and workers together before relying
+on new restrictions. Older workers may ignore the optional claim field.
+
+## Shared worker controls
+
+Site administrators can open **Shared sign-in and workers** to manage the
+provider login, queue defaults, permission cap, concurrency, warm pool and
+pause switch. These controls affect every agent using that worker, including
+separately supervised Python workers. Use an account authorized for the
+workload and its billing arrangement.
 
 ## Deployment
 
@@ -47,7 +124,7 @@ aliases at the source and restart the worker after rotating secrets.
 
 ## Configuration and rollout
 
-Choose **Configure** to edit a revision. Clearing an override restores the
+Choose **Shared defaults and limits** to edit a worker revision. Clearing an override restores the
 worker default. Reset prepares a clean draft, including resuming claims. Review
 and save it to apply. If another administrator saves first, reopen the editor.
 The server persists only typed overrides and edit metadata by site, queue and
@@ -57,12 +134,12 @@ Use the existing sandbox and server policies for isolation.
 
 | Field | Scope and bounds |
 | --- | --- |
-| Default model, reasoning effort | All adapters, when the turn omits a hint. Available effort levels depend on the adapter and model. |
+| Default model, reasoning effort | Used when no turn or agent hint is set. Meka profile sessions use profile settings. Available effort levels depend on the adapter and model. |
 | Permission cap | Read only, workspace write, or full access as an upper bound. |
 | Concurrency, pause | 1–64 attempts. Pausing stops new claims after the worker observes the change. |
 | Warm sessions, idle seconds | Codex and Claude. 0–128 sessions, 1–86400 seconds. Zero sessions disables caching. |
 | Antigravity agent | Passed as a single `--agent` value. |
-| Meka profile and token alias | Profile selects new sessions. Alias selects the HTTP credential. |
+| Meka profile and token alias | Default profile for new sessions. Alias selects the HTTP credential. |
 
 A save or account change stops the worker from starting another claim once
 observed. In-flight claims and attempts finish. Idle cached children retire

@@ -7,15 +7,8 @@ import {
   type HarnessAction,
   type HarnessConfig,
 } from '../../api/harnesses';
+import { effortLevels as efforts, harnessNames as names } from '../../lib/agentHarness';
 import { useI18n } from '../../i18n';
-
-const names = { codex: 'Codex', agy: 'Antigravity', claude: 'Claude Code', meka: 'Meka' };
-const efforts = {
-  codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-  agy: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
-  meka: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-};
 
 function useText() {
   const { locale } = useI18n();
@@ -55,7 +48,7 @@ export function HarnessSettings() {
     <div className="harness-settings">
       <p>
         {t(
-          '站点共享配置。登录会影响此运行器上的所有智能体。任务结束后应用变更，凭据由运行器所在机器管理。',
+          '仅管理员可见。登录和共享默认值会影响此运行器上的所有智能体。任务结束后应用变更，凭据由运行器所在机器管理。',
           'Site-wide settings. Signing in affects all agents using this harness. Changes apply after running tasks finish. Credentials stay on the worker.',
         )}
       </p>
@@ -221,7 +214,7 @@ function HarnessCard({
             onClick={() => setDraft({ revision: h.revision, settings: { ...h.settings } })}
           >
             <Settings2 size={14} />
-            {t('配置', 'Configure')}
+            {t('共享默认值与限制', 'Shared defaults and limits')}
           </button>
         </div>
         {h.kind === 'meka' ? (

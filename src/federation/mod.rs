@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod db;
 pub mod directory;
 pub mod gate;
+pub mod agent_config;
 mod harness_control;
 pub mod http;
 pub mod mail;

@@ -505,6 +505,7 @@ class CodexWorkerAdapter:
         working_dir = ctx.working_dir
         model_hint = ctx.model_hint()
         effort_hint = ctx.reasoning_effort_hint()
+        options = ctx.agent_config
         pool = ctx.warm_pool if getattr(ctx, "warm_pool", None) is not None else self.warm_pool
 
         aborted_event = threading.Event()
@@ -535,6 +536,7 @@ class CodexWorkerAdapter:
                     working_dir,
                     model_hint,
                     effort_hint,
+                    options,
                 )
                 child = pool.acquire(
                     ctx.parsed_address,
@@ -544,6 +546,7 @@ class CodexWorkerAdapter:
                     model_hint,
                     effort_hint,
                     _spawn_for_pool,
+                    options,
                 )
             else:
                 child = self._spawn_app_server(ctx, working_dir)
@@ -576,6 +579,13 @@ class CodexWorkerAdapter:
                 "approvalPolicy": self.approval_policy,
             }
 
+            config = {}
+            if options.get("webSearch"):
+                config["web_search"] = options["webSearch"]
+            if options.get("verbosity"):
+                config["model_verbosity"] = options["verbosity"]
+            if config:
+                thread_opts["config"] = config
             if bound_sid:
                 if child.active_thread_id == bound_sid:
                     thread_id = bound_sid
@@ -656,6 +666,8 @@ class CodexWorkerAdapter:
                 turn_params["model"] = model_hint
             if effort_hint:
                 turn_params["effort"] = effort_hint
+            if options.get("summary"):
+                turn_params["summary"] = options["summary"]
 
             turn_rpc_id = child.next_rpc_id()
             child.send({"id": turn_rpc_id, "method": "turn/start", "params": turn_params})
@@ -852,12 +864,13 @@ class CodexWorkerAdapter:
                         working_dir,
                         model_hint,
                         effort_hint,
+                        options,
                     )
                     pool.release(
                         final_key if clean_completed else (pool_key or final_key),
                         child,
                         outcome=outcome,
-                        cancelled_or_aborted=(not clean_completed),
+                        cancelled_or_aborted=(not clean_completed or options.get("coldStart", False)),
                     )
                 elif not clean_completed:
                     child.close()

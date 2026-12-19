@@ -1859,6 +1859,7 @@ mod tests {
             workspace_id: Uuid::parse_str("7c9e6679-7425-40de-944b-e07fc1f90ae7").unwrap(),
             origin_site: "site-a".into(),
             origin_message_id: "msg-1".into(),
+            harness_config: None,
             input_snapshot: InputSnapshot {
                 request_id: Some(Uuid::new_v4()),
                 origin_site: "site-a".into(),

@@ -6,6 +6,8 @@ import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
+import { AgentHarnessFields } from '../../components/AgentHarnessFields';
+import { configFor } from '../../lib/agentHarness';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import {
   formatMentionHandle,
@@ -81,6 +83,7 @@ export function NewThreadModal() {
   const [pendingMentionRange, setPendingMentionRange] = useState<{ start: number; end: number } | null>(null);
   const [workerAddress, setWorkerAddress] = useState('');
   const [agentName, setAgentName] = useState('');
+  const [harnessConfig, setHarnessConfig] = useState<SpawnAgentInput['harnessConfig']>();
   const [agentModel, setAgentModel] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState('');
   const [sandboxMode, setSandboxMode] = useState('');
@@ -127,7 +130,7 @@ export function NewThreadModal() {
     if (!promptEl) return;
     const rect = promptEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    setAgentDialogSize(computeInlineDialogSize(rect.width, rect.height, 420));
+    setAgentDialogSize(computeInlineDialogSize(rect.width, rect.height, 540));
     setDraftDialogSize(computeInlineDialogSize(rect.width, rect.height, 360));
   }, []);
 
@@ -458,6 +461,16 @@ export function NewThreadModal() {
 
   if (!newThreadModalOpen) return null;
 
+  // Make room for the selected adapter without changing the user's composer size.
+  const displayRect = agentDialogOpen
+    ? computeCenteredIslandRect(
+        Math.max(580, islandRect.width),
+        Math.max(642, islandRect.height),
+        window.innerWidth,
+        window.innerHeight,
+      )
+    : islandRect;
+
   const insertAddressIntoRange = (range: { start: number; end: number }, address: string) => {
     const inserted = `${formatMentionHandle(address)} `;
     const current = promptRef.current?.value ?? prompt;
@@ -480,6 +493,7 @@ export function NewThreadModal() {
   const openInlineAgentDialog = (range: { start: number; end: number }) => {
     setPendingMentionRange(range);
     setWorkerAddress('');
+    setHarnessConfig(undefined);
     setAgentName('');
     setAgentModel('');
     setReasoningEffort('');
@@ -560,6 +574,7 @@ export function NewThreadModal() {
     const payload: SpawnAgentInput = {
       workerAddress,
       name: cleanName || undefined,
+      harnessConfig: configFor(worker, harnessConfig),
       model: agentModel.trim() || undefined,
       reasoningEffort: reasoningEffort || undefined,
       sandboxMode: sandboxMode || undefined,
@@ -716,10 +731,10 @@ export function NewThreadModal() {
       <div
         className="nt-island"
         style={{
-          left: `${islandRect.left}px`,
-          top: `${islandRect.top}px`,
-          width: `${islandRect.width}px`,
-          height: `${islandRect.height}px`,
+          left: `${displayRect.left}px`,
+          top: `${displayRect.top}px`,
+          width: `${displayRect.width}px`,
+          height: `${displayRect.height}px`,
         }}
       >
         {RESIZE_DIRS.map((dir) => (
@@ -869,7 +884,13 @@ export function NewThreadModal() {
                           <select
                             ref={agentWorkerRef}
                             value={workerAddress}
-                            onChange={(e) => setWorkerAddress(e.target.value)}
+                            onChange={(e) => {
+                              setWorkerAddress(e.target.value);
+                              setAgentModel('');
+                              setReasoningEffort('');
+                              setSandboxMode('');
+                              setHarnessConfig(undefined);
+                            }}
                           >
                             <option value="">{t('newThreadAgentSelectWorker')}</option>
                             {workerResources.map((w) => (
@@ -891,47 +912,19 @@ export function NewThreadModal() {
                         </label>
                       </div>
 
-                      <div className="nt-agent-grid-2">
-                        <label className="gl-field-col">
-                          <span className="gl-field-label">{t('spawnAgentModelLabel')}</span>
-                          <input
-                            type="text"
-                            value={agentModel}
-                            onChange={(e) => setAgentModel(e.target.value)}
-                            placeholder={t('spawnAgentModelPlaceholder')}
-                          />
-                        </label>
-
-                        <label className="gl-field-col">
-                          <span className="gl-field-label">{t('spawnAgentEffortLabel')}</span>
-                          <select
-                            value={reasoningEffort}
-                            onChange={(e) => setReasoningEffort(e.target.value)}
-                          >
-                            <option value="">{t('spawnAgentEffortDefault')}</option>
-                            <option value="low">low</option>
-                            <option value="medium">medium</option>
-                            <option value="high">high</option>
-                          </select>
-                        </label>
-                      </div>
-
-                      <label className="gl-field-col">
-                        <span className="gl-field-label">{t('spawnAgentPermissionLabel')}</span>
-                        <select
-                          value={sandboxMode}
-                          onChange={(e) => setSandboxMode(e.target.value)}
-                        >
-                          <option value="">{t('spawnAgentPermissionDefault')}</option>
-                          <option value="read-only">{t('spawnAgentPermissionReadOnly')}</option>
-                          <option value="workspace-write">
-                            {t('spawnAgentPermissionWorkspaceWrite')}
-                          </option>
-                          <option value="full-access">
-                            {t('spawnAgentPermissionFullAccess')}
-                          </option>
-                        </select>
-                      </label>
+                      {workerAddress && (
+                        <AgentHarnessFields
+                          worker={workerResources.find((w) => w.address === workerAddress)}
+                          model={agentModel}
+                          onModelChange={setAgentModel}
+                          reasoningEffort={reasoningEffort}
+                          onReasoningEffortChange={setReasoningEffort}
+                          sandboxMode={sandboxMode}
+                          onSandboxModeChange={setSandboxMode}
+                          harnessConfig={harnessConfig}
+                          onHarnessConfigChange={setHarnessConfig}
+                        />
+                      )}
                     </>
                   )}
 

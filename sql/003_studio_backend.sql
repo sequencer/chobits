@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS studio_agents (
     workspace_id TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     reasoning_effort TEXT NOT NULL DEFAULT '',
+    harness_config TEXT,
     sandbox_mode TEXT NOT NULL DEFAULT '',
     permission_policy_version INTEGER NOT NULL DEFAULT 1,
     permission_updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),

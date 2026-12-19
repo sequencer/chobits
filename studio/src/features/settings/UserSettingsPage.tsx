@@ -10,7 +10,7 @@ import {
   SlidersHorizontal,
   Sun,
 } from 'lucide-react';
-import { HarnessSettings } from './HarnessSettings';
+import { AgentHarnessSettings } from './AgentHarnessSettings';
 import { useStudio } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
@@ -174,8 +174,7 @@ export function UserSettingsPage() {
             <span>{t('settingsTabResources')}</span>
             {myShares.length > 0 && <span className="gl-badge">{myShares.length}</span>}
           </button>
-          {isSiteAdmin && (
-            <button
+          <button
               type="button"
               role="tab"
               aria-selected={settingsSection === 'harnesses'}
@@ -183,14 +182,17 @@ export function UserSettingsPage() {
               onClick={() => openUserSettings('harnesses')}
             >
               <Terminal size={14} aria-hidden="true" />
-              {locale === 'zh-CN' ? '运行器' : 'Harnesses'}
-            </button>
-          )}
+            {locale === 'zh-CN' ? '运行器' : 'Harnesses'}
+          </button>
         </nav>
 
-        {settingsSection === 'harnesses' && (isSiteAdmin
-          ? <HarnessSettings key={viewer} />
-          : <p>{locale === 'zh-CN' ? '仅站点管理员可管理运行器。' : 'Site administrators only.'}</p>)}
+        {settingsSection === 'harnesses' && (
+          <AgentHarnessSettings key={viewer} agents={identities.filter((agent) => {
+            if (agent.kind !== 'agent' || agent.archived || !agent.workerAddress) return false;
+            return (isSiteAdmin && agent.site === siteId) || sameAddr(agent.creator, viewer) ||
+              workerResources.some(w => sameAddr(w.address, agent.workerAddress) && w.owners.some(o => sameAddr(o, viewer)));
+          })} />
+        )}
 
         {settingsSection === 'general' && (
           <>

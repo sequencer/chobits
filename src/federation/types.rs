@@ -935,7 +935,7 @@ pub struct ClaimTurnRequest {
     pub wait_ms: u64,
 }
 
-/// Worker claimed turn response (`200 ClaimedTurn`, all 10 top-level fields required, §5.1).
+/// Worker claimed turn response (`200 ClaimedTurn`, 10 required fields plus optional agent settings, §5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedTurn {
     pub turn_id: Uuid,
@@ -945,6 +945,9 @@ pub struct ClaimedTurn {
     pub origin_site: String,
     pub origin_message_id: String,
     pub input_snapshot: InputSnapshot,
+    /// Server-owned settings read at claim time, outside caller-supplied metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<super::agent_config::AgentHarnessConfig>,
     pub harness_binding: HarnessBinding,
     pub agent_token: String,
     pub lease_expires_at: DateTime<Utc>,

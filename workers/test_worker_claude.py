@@ -152,6 +152,7 @@ class TestClaudeWorker(unittest.TestCase):
 
     def test_permission_tool_sets(self):
         ctx = Mock()
+        ctx.agent_config = {}
         ctx.bound_session_id.return_value = ""
         ctx.model_hint.return_value = ctx.reasoning_effort_hint.return_value = None
         for permission, sandbox, edit, shell in [
@@ -172,6 +173,24 @@ class TestClaudeWorker(unittest.TestCase):
                 self.assertEqual("Bash" in tools, shell)
                 if sandbox:
                     self.assertLess(cmd.index("--ro-bind"), cmd.index("--chdir"))
+
+    def test_agent_tools_are_subtractive(self):
+        ctx = Mock()
+        ctx.config.bwrap_bin = None
+        ctx.effective_permission = "full-access"
+        ctx.bound_session_id.return_value = ""
+        ctx.model_hint.return_value = ctx.reasoning_effort_hint.return_value = None
+        ctx.build_sandboxed_command.side_effect = lambda cmd: cmd
+        ctx.agent_config = {"kind": "claude", "disableSkills": True, "disabledTools": ["Bash", "Edit"]}
+        cmd = claude.claude_command(ctx, "claude", self.root)
+        self.assertIn("--disable-slash-commands", cmd)
+        for switch in ("--tools", "--allowedTools"):
+            self.assertEqual(cmd[cmd.index(switch)+1], "Read,Glob,Grep,Write,NotebookEdit")
+        ctx.effective_permission = "read-only"
+        ctx.agent_config = {"kind": "claude", "disabledTools": ["Read", "Glob", "Grep"]}
+        cmd = claude.claude_command(ctx, "claude", self.root)
+        self.assertEqual(cmd[cmd.index("--tools")+1], "")
+        self.assertNotIn("--allowedTools", cmd)
 
     def test_interactive_steers_and_warm_reuse(self):
         self.adapter.check_launch_preflight()

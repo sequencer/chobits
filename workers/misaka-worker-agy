@@ -373,9 +373,20 @@ class AgyWorkerAdapter:
         is_resume = bool(bound_sid)
 
         raw_cmd = [resolved_bin]
-        raw_cmd.extend(agy_cli_flags_for_permission(ctx.effective_permission))
-        if agent := self.cfg.harness_settings.get("agyAgent"):
+        options = ctx.agent_config
+        # Execution mode can only narrow the worker-authorized flags.
+        permission = ctx.effective_permission
+        if options.get("mode") == "plan":
+            permission = "read-only"
+        elif options.get("mode") == "accept-edits" and permission == "full-access":
+            permission = "workspace-write"
+        raw_cmd.extend(agy_cli_flags_for_permission(permission))
+        if agent := options.get("agent") or self.cfg.harness_settings.get("agyAgent"):
             raw_cmd.append("--agent=" + agent)
+        if seconds := options.get("timeoutSeconds"):
+            raw_cmd.append(f"--print-timeout={seconds}s")
+        if options.get("sandbox"):
+            raw_cmd.append("--sandbox")
         if bound_sid:
             raw_cmd.extend(["--conversation", bound_sid])
         model = ctx.model_hint()

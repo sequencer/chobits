@@ -727,6 +727,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "helper@ctx-site".into(),
                     access_mode: "mesh".into(),
@@ -1124,6 +1125,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 reasoning_effort: None,
                 sandbox_mode: None,
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "hop-a@ctx-site".into(),
                     access_mode: "local".into(),
@@ -1150,6 +1152,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 reasoning_effort: None,
                 sandbox_mode: None,
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "hop-b@ctx-site".into(),
                     access_mode: "local".into(),
@@ -1369,6 +1372,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "planner@sse-site".into(),
                     access_mode: "local".into(),
@@ -1643,6 +1647,7 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: None,
             },
             None,
@@ -1745,6 +1750,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                 reasoning_effort: None,
                 sandbox_mode: Some("full-access".into()),
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: None,
             },
             None,

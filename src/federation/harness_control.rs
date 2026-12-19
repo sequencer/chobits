@@ -1,6 +1,7 @@
 //! Worker-pulled local control channel. Only configuration is durable. Each
 //! login belongs to one human, one harness, and one private worker incarnation.
 use super::FederationEngine;
+use super::agent_config::{AgentDefaults, WorkerDefaults, valid_selector};
 use super::types::{Actor, FedError, FedResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -93,13 +94,8 @@ pub(super) struct Settings {
 
 impl Settings {
     fn validate(&self, kind: Kind, aliases: &[String]) -> FedResult<()> {
-        let bad_effort = self.effort.as_deref().is_some_and(|s| !match kind {
-            Kind::Codex => matches!(s, "none" | "minimal" | "low" | "medium" | "high" | "xhigh"),
-            Kind::Claude => matches!(s, "low" | "medium" | "high" | "xhigh" | "max"),
-            Kind::Agy | Kind::Meka => {
-                matches!(s, "none" | "low" | "medium" | "high" | "xhigh" | "max")
-            }
-        });
+        let levels = super::agent_config::effort_levels(kind.name());
+        let bad_effort = self.effort.as_deref().is_some_and(|s| !levels.contains(&s));
         if bad_effort
             || self.model.as_deref().is_some_and(|s| !valid_name(s))
             || self
@@ -187,6 +183,10 @@ pub(super) struct Pulse {
     defaults: Option<Defaults>,
     #[serde(default)]
     aliases: Vec<String>,
+    #[serde(default)]
+    profiles: Vec<String>,
+    #[serde(default)]
+    projects: Vec<String>,
     progress: Option<Progress>,
 }
 
@@ -283,6 +283,29 @@ impl Entry {
 pub(super) struct Registry(BTreeMap<String, Entry>);
 
 impl Registry {
+    pub(super) fn agent_defaults(&self) -> WorkerDefaults {
+        self.0
+            .iter()
+            .map(|(name, e)| {
+                let s = &e.settings;
+                let p = &e.pulse;
+                (
+                    name.clone(),
+                    AgentDefaults {
+                        kind: p.kind.name().into(),
+                        model: s.model.clone(),
+                        effort: s.effort.clone(),
+                        permission_cap: s.permission_cap.clone(),
+                        agy_agent: s.agy_agent.clone(),
+                        profile: s.profile.clone(),
+                        profiles: p.profiles.clone(),
+                        projects: p.projects.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn prune(&mut self) {
         self.0.retain(|_, e| {
             if e.expired() {
@@ -306,7 +329,13 @@ impl FederationEngine {
             || !valid_name(&p.worker)
             || p.aliases.len() > 64
             || p.aliases.iter().any(|a| !valid_name(a))
-            || (p.kind != Kind::Meka && !p.aliases.is_empty())
+            || p.profiles.len() + p.projects.len() > 64
+            || p.profiles
+                .iter()
+                .chain(&p.projects)
+                .any(|s| !valid_selector(s))
+            || (p.kind != Kind::Meka
+                && !(p.aliases.is_empty() && p.profiles.is_empty() && p.projects.is_empty()))
         {
             return Err(invalid());
         }

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useStudio } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
+import { AgentHarnessFields } from '../../components/AgentHarnessFields';
+import { configFor } from '../../lib/agentHarness';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import type { SpawnAgentInput } from '../../types/models';
@@ -17,6 +19,8 @@ export interface SpawnAgentFieldsProps {
   onReasoningEffortChange: (effort: string) => void;
   sandboxMode?: string;
   onSandboxModeChange?: (mode: string) => void;
+  harnessConfig?: SpawnAgentInput['harnessConfig'];
+  onHarnessConfigChange?: (value: SpawnAgentInput['harnessConfig']) => void;
   error?: string | null;
 }
 
@@ -28,14 +32,14 @@ export function SpawnAgentFields({
   onNameChange,
   model,
   onModelChange,
-  reasoningEffort,
-  onReasoningEffortChange,
-  sandboxMode = '',
-  onSandboxModeChange,
   error,
+  onHarnessConfigChange,
+  ...fields
 }: SpawnAgentFieldsProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const { workerResources } = useStudio();
+  const [localConfig, setLocalConfig] = useState<SpawnAgentInput['harnessConfig']>();
+  const changeOptions = onHarnessConfigChange ?? setLocalConfig;
   const selectedWorker = workerResources.find((w) => w.address === workerAddress) ?? null;
 
   if (workerResources.length === 0) {
@@ -55,6 +59,10 @@ export function SpawnAgentFields({
           disabled={workerReadOnly}
           onChange={(e) => {
             const nextAddr = e.target.value;
+            changeOptions(undefined);
+            fields.onReasoningEffortChange('');
+            fields.onSandboxModeChange?.('');
+            if (model) onModelChange('');
             onWorkerAddressChange(nextAddr);
             const nextWorker = workerResources.find((w) => w.address === nextAddr);
             if (nextWorker?.defaultModel) {
@@ -85,55 +93,14 @@ export function SpawnAgentFields({
         <span className="gl-field-hint">{t('spawnAgentNameHint')}</span>
       </label>
 
-      <div className="gl-spawn-two-col">
-        <label className="gl-field-col">
-          <span className="gl-field-label">
-            {t('spawnAgentModelLabel')}{' '}
-            <span className="gl-field-opt">{t('optionalTag')}</span>
-          </span>
-          <input
-            type="text"
-            value={model}
-            onChange={(e) => onModelChange(e.target.value)}
-            placeholder={
-              selectedWorker?.defaultModel ?? t('spawnAgentModelPlaceholder')
-            }
-          />
-        </label>
-
-        <label className="gl-field-col">
-          <span className="gl-field-label">{t('spawnAgentEffortLabel')}</span>
-          <select
-            value={reasoningEffort}
-            onChange={(e) => onReasoningEffortChange(e.target.value)}
-          >
-            <option value="">{t('spawnAgentEffortDefault')}</option>
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
-          </select>
-        </label>
-      </div>
-
-      <label className="gl-field-col">
-        <span className="gl-field-label">{t('spawnAgentPermissionLabel')}</span>
-        <select
-          data-testid="agent-permission-select"
-          value={sandboxMode}
-          onChange={(e) => onSandboxModeChange?.(e.target.value)}
-        >
-          <option value="">{t('spawnAgentPermissionDefault')}</option>
-          <option value="read-only">{t('spawnAgentPermissionReadOnly')}</option>
-          <option value="workspace-write">{t('spawnAgentPermissionWorkspaceWrite')}</option>
-          <option value="full-access">{t('spawnAgentPermissionFullAccess')}</option>
-          {sandboxMode &&
-          sandboxMode !== 'read-only' &&
-          sandboxMode !== 'workspace-write' &&
-          sandboxMode !== 'full-access' ? (
-            <option value={sandboxMode}>{sandboxMode}</option>
-          ) : null}
-        </select>
-      </label>
+      <AgentHarnessFields
+        {...fields}
+        model={model}
+        onModelChange={onModelChange}
+        worker={selectedWorker ?? undefined}
+        harnessConfig={fields.harnessConfig ?? localConfig}
+        onHarnessConfigChange={changeOptions}
+      />
 
       {error && (
         <div className="gl-form-error" role="alert">
@@ -157,6 +124,8 @@ export function SpawnAgentModal() {
   } = useStudio();
 
   const [workerAddress, setWorkerAddress] = useState('');
+  const [harnessConfig, setHarnessConfig] = useState<SpawnAgentInput['harnessConfig']>();
+  useEffect(() => setHarnessConfig(undefined), [spawnAgentModalOpen, workerAddress]);
   const [name, setName] = useState('');
   const [model, setModel] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState('');
@@ -213,6 +182,7 @@ export function SpawnAgentModal() {
     const payload: SpawnAgentInput = {
       workerAddress,
       name: cleanName || undefined,
+      harnessConfig: configFor(worker, harnessConfig),
       model: model.trim() || undefined,
       reasoningEffort: reasoningEffort || undefined,
       sandboxMode: sandboxMode || undefined,
@@ -256,6 +226,8 @@ export function SpawnAgentModal() {
             onWorkerAddressChange={setWorkerAddress}
             name={name}
             onNameChange={setName}
+            harnessConfig={harnessConfig}
+            onHarnessConfigChange={setHarnessConfig}
             model={model}
             onModelChange={setModel}
             reasoningEffort={reasoningEffort}

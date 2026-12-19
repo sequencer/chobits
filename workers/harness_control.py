@@ -28,6 +28,12 @@ HOSTS = {
 }
 
 
+def meka_choices(key):
+    """Only names explicitly delegated by the operator may be used by agent creators."""
+    values = os.getenv("MISAKAS_MEKA_AGENT_" + key.upper(), "").split(",")
+    return sorted({v.strip() for v in values if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", v.strip())})[:32]
+
+
 def challenge(kind, output):
     clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", output)
     for link in re.findall(r"https://[^\s\x1b]+(?=\s)", clean):
@@ -214,6 +220,10 @@ class Control:
                "instance": self.instance, "worker": self.cfg.worker_id, "harness": self.cfg.harness_name,
                "kind": self.kind, "active": active, "applied": self.applied, "auth": self.auth,
                "progress": self.progress, "aliases": sorted(self.credentials)}
+        if self.kind == "meka":
+            for key in ("profiles", "projects"):
+                if names := meka_choices(key):
+                    req[key] = names
         try:
             status, response = self.client._post_raw("/fed/v1/worker/harness", mw.encode_checkpoint_json(req))
             if (status != 200 or not isinstance(response, dict)

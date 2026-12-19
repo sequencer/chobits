@@ -113,6 +113,7 @@ async fn e2e_python_worker_agy_against_live_server() {
                 reasoning_effort: Some("medium".into()),
                 sandbox_mode: Some("full-access".into()),
                 origin_thread_id: None,
+                harness_config: Some(serde_json::from_value(json!({"kind":"agy","agent":"review","timeoutSeconds":45})).unwrap()),
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "antigrav@py-agy-site".into(),
                     access_mode: "local".into(),
@@ -153,6 +154,7 @@ with open({log_path:?}, "a", encoding="utf-8") as fh:
 assert "--input-format" in args and "text" in args, args
 assert "--output-format" in args and "stream-json" in args, args
 assert "--mode" in args and "auto" in args, args
+assert "--agent=review" in args and "--print-timeout=45s" in args, args
 assert "--dangerously-skip-permissions" in args, args
 
 conv = None
@@ -349,6 +351,7 @@ async fn e2e_python_worker_codex_against_live_server() {
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "codexer@py-codex-site".into(),
                     access_mode: "local".into(),

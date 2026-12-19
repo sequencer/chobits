@@ -2452,10 +2452,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         ? threads.find((t) => t.id === input.originThreadId)
         : undefined;
       const effRaw = input.reasoningEffort?.trim();
-      const reasoningEffort =
-        effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
-          ? effRaw
-          : undefined;
+      const reasoningEffort = effRaw || undefined;
       const sandboxMode = input.sandboxMode?.trim() || undefined;
       const newAgent: Identity = {
         address: `${shortName}@${worker.site}~${shortHex(8)}`,
@@ -2467,6 +2464,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         harness: worker.harness,
         model: input.model?.trim() || worker.defaultModel,
         sandboxMode,
+        harnessConfig: input.harnessConfig,
         reasoningEffort,
         status: 'online',
         workerAddress: worker.address,
@@ -2657,10 +2655,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         safeInput.reasoningEffort !== undefined
           ? safeInput.reasoningEffort.trim()
           : target.reasoningEffort;
-      const nextEffort =
-        effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
-          ? effRaw
-          : undefined;
+      const nextEffort = effRaw || undefined;
       const nextSandboxMode =
         safeInput.sandboxMode !== undefined
           ? safeInput.sandboxMode.trim() || undefined
@@ -2679,6 +2674,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         harness: nextHarness,
         model: nextModel,
         sandboxMode: nextSandboxMode,
+        harnessConfig: safeInput.harnessConfig ?? target.harnessConfig,
         reasoningEffort: nextEffort,
         role: `${nextHarness} agent${nextModel ? ` · ${nextModel}` : ''}`,
       };
@@ -3520,10 +3516,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             shortName = `${worker.harness || 'agent'}-${shortHex(4)}`;
           }
           const effRaw = input.spawnAgent.reasoningEffort?.trim();
-          const reasoningEffort =
-            effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
-              ? effRaw
-              : undefined;
+          const reasoningEffort = effRaw || undefined;
           offlineSpawned = {
             address: `${shortName}@${worker.site}~${shortHex(8)}`,
             name: shortName,
@@ -3534,6 +3527,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             role: `${worker.harness} agent`,
             harness: worker.harness,
             model: input.spawnAgent.model?.trim() || worker.defaultModel,
+            harnessConfig: input.spawnAgent.harnessConfig,
+            sandboxMode: input.spawnAgent.sandboxMode,
             reasoningEffort,
             status: 'online',
             workerAddress: worker.address,

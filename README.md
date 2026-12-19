@@ -41,9 +41,10 @@ Python stdlib worker adapters (`workers/`, packaged separately as `packages.<sys
 
 ## Harness sign-in and live settings
 
-Site administrators can open **Settings → Harnesses** (`/settings/harnesses`)
-to sign in through the worker's CLI, check status, pause claims and change
-defaults. Meka uses worker-side token aliases. See the
+Open **Settings → Harnesses** (`/settings/harnesses`) to configure individual
+agents. Agent creation and identity editing use the same adapter-specific fields.
+Site administrators manage shared logins, limits and defaults separately.
+Meka uses worker-side token aliases. See the
 [deployment and configuration guide](docs/harness-control.md) before upgrading
 workers or switching a shared account.
 
