@@ -43,23 +43,13 @@ import type {
 } from '../types/models';
 import { normalizeTriggerPolicy } from '../types/models';
 import {
-  INITIAL_APPROVAL_HISTORY,
-  INITIAL_FILES_BY_THREAD,
-  INITIAL_GIT_BY_THREAD,
-  INITIAL_IDENTITIES,
-  INITIAL_MAIL_GATE_POLICY,
-  INITIAL_MAIL_HOLDS,
-  INITIAL_PROJECTS,
-  INITIAL_RESOURCE_SHARES,
-  INITIAL_SITES,
-  INITIAL_THREADS,
-  INITIAL_USER_PINNED_THREADS,
-  INITIAL_USER_THREAD_DIRS,
-  INITIAL_USER_THREAD_DRAFTS,
-  INITIAL_USER_VIRTUAL_DIRS,
-  INITIAL_WIKI_BY_PROJECT,
-  INITIAL_WORKER_RESOURCES,
-} from './demoData';
+  EMPTY_MAIL_GATE_POLICY,
+  STUDIO_RELOADED_VERSION_KEY,
+  computeReconnectDelayMs,
+  decideAssetUpdateAction,
+  isDemoModeEnabled,
+  type BackendConnectionStatus,
+} from './studioRuntime';
 import {
   ApiError,
   apiAddProjectMember,
@@ -841,7 +831,13 @@ function buildThreadSummaryMarkdown(thread: Thread): string {
   return lines.join('\n');
 }
 
-export function StudioProvider({ children }: { children: ReactNode }) {
+export function StudioProvider({
+  children,
+  initialBootstrap,
+}: {
+  children: ReactNode;
+  initialBootstrap?: Partial<StudioBootstrapResponse>;
+}) {
   const initialRoute = useMemo(
     () =>
       typeof window !== 'undefined'
@@ -850,35 +846,34 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [],
   );
   const initialRouteRef = useRef(initialRoute);
-  const resolvedInitialThreadId = useMemo(() => {
-    if (!initialRoute.threadRef) return 'th-42';
-    return resolveThreadFromRef(INITIAL_THREADS, initialRoute.threadRef)?.id ?? initialRoute.threadRef;
-  }, [initialRoute]);
+  const resolvedInitialThreadId = useMemo(
+    () => initialRoute.threadRef ?? '',
+    [initialRoute],
+  );
 
   const [bootstrapSettled, setBootstrapSettled] = useState<boolean>(
     () => typeof window === 'undefined',
   );
   const [backendConnected, setBackendConnected] = useState<boolean>(false);
   const backendConnectedRef = useRef<boolean>(false);
+  const [backendStatus, setBackendStatus] = useState<BackendConnectionStatus>('connecting');
+  const [backendError, setBackendError] = useState<string | null>(null);
+  const [studioUpdateAvailable, setStudioUpdateAvailable] = useState<boolean>(false);
   const [peeringEnabled, setPeeringEnabled] = useState<boolean>(false);
   const [authState, setAuthState] = useState<StudioAuthState>({ kind: 'ok' });
   const [sessionEpoch, setSessionEpoch] = useState<number>(0);
   const [isSiteAdmin, setIsSiteAdmin] = useState<boolean>(false);
-  const [resourceShares, setResourceShares] = useState<ResourceShare[]>(INITIAL_RESOURCE_SHARES);
-  const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>(
-    INITIAL_APPROVAL_HISTORY,
-  );
-  const [workerResources, setWorkerResources] = useState<WorkerResource[]>(
-    INITIAL_WORKER_RESOURCES,
-  );
+  const [resourceShares, setResourceShares] = useState<ResourceShare[]>([]);
+  const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>([]);
+  const [workerResources, setWorkerResources] = useState<WorkerResource[]>([]);
   const [peerRequests, setPeerRequests] = useState<PeerPairingRequest[]>([]);
 
-  const [theme, setThemeState] = useState<ThemeMode>('light');
-  const [viewer, setViewerState] = useState<string>('alice@laptop');
-  const [sites, setSites] = useState<SiteInfo[]>(INITIAL_SITES);
-  const [identities, setIdentities] = useState<Identity[]>(INITIAL_IDENTITIES);
-  const [projects, setProjects] = useState<Project[]>(INITIAL_PROJECTS);
-  const [threads, setThreads] = useState<Thread[]>(INITIAL_THREADS);
+  const [theme, setThemeState] = useState<ThemeMode>(initialBootstrap?.preferences?.theme ?? 'light');
+  const [viewer, setViewerState] = useState<string>(initialBootstrap?.viewer ?? '');
+  const [sites, setSites] = useState<SiteInfo[]>(initialBootstrap?.sites ?? []);
+  const [identities, setIdentities] = useState<Identity[]>(initialBootstrap?.identities ?? []);
+  const [projects, setProjects] = useState<Project[]>(initialBootstrap?.projects ?? []);
+  const [threads, setThreads] = useState<Thread[]>(initialBootstrap?.threads ?? []);
 
   const [centerView, setCenterView] = useState<CenterViewMode>(initialRoute.centerView);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
@@ -920,13 +915,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [activeFileByThread, setActiveFileByThread] = useState<Record<string, string | null>>(() =>
     initialRoute.editorFile ? { [resolvedInitialThreadId]: initialRoute.editorFile } : {},
   );
-  const [filesByThread, setFilesByThread] = useState<Record<string, WorkspaceFile[]>>(
-    INITIAL_FILES_BY_THREAD,
-  );
+  const [filesByThread, setFilesByThread] = useState<Record<string, WorkspaceFile[]>>({});
   const [foldersByThread, setFoldersByThread] = useState<Record<string, string[]>>({});
-  const [gitByThread, setGitByThread] = useState<Record<string, WorkspaceGitRepo>>(
-    INITIAL_GIT_BY_THREAD,
-  );
+  const [gitByThread, setGitByThread] = useState<Record<string, WorkspaceGitRepo>>({});
   const [compareFileByThread, setCompareFileByThread] = useState<
     Record<string, Record<string, boolean>>
   >({});
@@ -963,9 +954,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [compactedContextByThread, setCompactedContextByThread] = useState<
     Record<string, Record<string, number>>
   >({});
-  const [wikiByProject, setWikiByProject] = useState<Record<string, ProjectWikiPage[]>>(
-    INITIAL_WIKI_BY_PROJECT,
-  );
+  const [wikiByProject, setWikiByProject] = useState<Record<string, ProjectWikiPage[]>>({});
   const [activeWikiSlugByProject, setActiveWikiSlugByProject] = useState<Record<string, string>>(
     () =>
       initialRoute.projectId && initialRoute.wikiSlug
@@ -976,24 +965,22 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [wikiDraftGroup, setWikiDraftGroup] = useState('');
   const [wikiDraftTitle, setWikiDraftTitle] = useState('');
   const [wikiDraftBody, setWikiDraftBody] = useState('');
-  const [userPinnedByViewer, setUserPinnedByViewer] = useState<Record<string, string[]>>(
-    INITIAL_USER_PINNED_THREADS,
-  );
+  const [userPinnedByViewer, setUserPinnedByViewer] = useState<Record<string, string[]>>({});
   const [userArchivedByViewer, setUserArchivedByViewer] = useState<Record<string, string[]>>({});
   const [archivedThreadsOpen, setArchivedThreadsOpenState] = useState<boolean>(false);
   const [userVirtualDirsByViewer, setUserVirtualDirsByViewer] = useState<
     Record<string, VirtualThreadDirectory[]>
-  >(INITIAL_USER_VIRTUAL_DIRS);
+  >({});
   const [userThreadDirByViewer, setUserThreadDirByViewer] = useState<
     Record<string, Record<string, string>>
-  >(INITIAL_USER_THREAD_DIRS);
+  >({});
   const [userThreadDraftsByViewer, setUserThreadDraftsByViewer] = useState<
     Record<string, NewThreadDraft[]>
-  >(INITIAL_USER_THREAD_DRAFTS);
+  >({});
   const [editingThreadDraftId, setEditingThreadDraftId] = useState<string | null>(null);
-  const [mailHolds, setMailHolds] = useState<MailGateHold[]>(INITIAL_MAIL_HOLDS);
-  const [mailGatePolicy, setMailGatePolicy] = useState<MailGatePolicy>(INITIAL_MAIL_GATE_POLICY);
-  const mailGatePolicyRef = useRef<MailGatePolicy>(INITIAL_MAIL_GATE_POLICY);
+  const [mailHolds, setMailHolds] = useState<MailGateHold[]>([]);
+  const [mailGatePolicy, setMailGatePolicy] = useState<MailGatePolicy>(EMPTY_MAIL_GATE_POLICY);
+  const mailGatePolicyRef = useRef<MailGatePolicy>(EMPTY_MAIL_GATE_POLICY);
   useEffect(() => {
     mailGatePolicyRef.current = mailGatePolicy;
   }, [mailGatePolicy]);
@@ -1020,6 +1007,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const lastBootIdRef = useRef<string | null>(null);
   const lastEventSeqRef = useRef<number>(0);
+  const initialAssetVersionRef = useRef<string | null>(null);
+  const hasUnsavedDraftsRef = useRef<boolean>(false);
   const inFlightFrameFetchesRef = useRef<Set<string>>(new Set());
 
   const [identityPopover, setIdentityPopoverState] = useState<IdentityPopoverState>(null);
@@ -1034,6 +1023,64 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     seq: number;
   } | null>(null);
   const [newProjectModalOpen, setNewProjectModalOpenState] = useState<boolean>(false);
+
+  useEffect(() => {
+    const hasComposerDraft = Object.values(composerDraftByThread).some((d) => d.trim().length > 0);
+    hasUnsavedDraftsRef.current =
+      hasComposerDraft || newThreadModalOpen || newProjectModalOpen || wikiDraftMode !== 'view';
+  }, [composerDraftByThread, newThreadModalOpen, newProjectModalOpen, wikiDraftMode]);
+
+  const reloadStudio = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.location.reload();
+    }
+  }, []);
+
+  const retryBootstrap = useCallback(() => {
+    setBackendStatus('connecting');
+    setBackendError(null);
+    setSessionEpoch((n) => n + 1);
+  }, []);
+
+  const handleIncomingAssetVersion = useCallback((incoming?: string | null): boolean => {
+    const trimmed = incoming?.trim() || null;
+    if (!trimmed) return false;
+    if (initialAssetVersionRef.current === null) {
+      initialAssetVersionRef.current = trimmed;
+      return false;
+    }
+    let lastReloaded: string | null = null;
+    try {
+      lastReloaded =
+        typeof window !== 'undefined' && window.sessionStorage
+          ? window.sessionStorage.getItem(STUDIO_RELOADED_VERSION_KEY)
+          : null;
+    } catch {
+      lastReloaded = null;
+    }
+    const action = decideAssetUpdateAction({
+      initialVersion: initialAssetVersionRef.current,
+      incomingVersion: trimmed,
+      hasUnsavedDrafts: hasUnsavedDraftsRef.current,
+      lastReloadedVersion: lastReloaded,
+    });
+    if (action === 'auto-reload') {
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.setItem(STUDIO_RELOADED_VERSION_KEY, trimmed);
+        }
+      } catch {
+        // Ignore storage errors (private browsing / restricted storage)
+      }
+      if (typeof window !== 'undefined') {
+        window.location.reload();
+        return true;
+      }
+    } else if (action === 'prompt-reload') {
+      setStudioUpdateAvailable(true);
+    }
+    return false;
+  }, []);
 
   const scrollNonceRef = useRef(initialRoute.postSeq !== undefined ? 1 : 0);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
@@ -1053,10 +1100,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const lastWrittenFocusRef = useRef<number | null>(initialRoute.focusSeq ?? null);
   const replaceNextFocusRef = useRef<boolean>(false);
 
-  const applyBootstrap = useCallback((data: StudioBootstrapResponse) => {
-    if (typeof data.peeringEnabled === 'boolean') {
-      setPeeringEnabled(data.peeringEnabled);
-    }
+  const applyBootstrap = useCallback(
+    (data: StudioBootstrapResponse) => {
+      if (handleIncomingAssetVersion(data.studioAssetVersion)) {
+        return;
+      }
+      if (typeof data.peeringEnabled === 'boolean') {
+        setPeeringEnabled(data.peeringEnabled);
+      }
     const nextAdmin =
       typeof data.isSiteAdmin === 'boolean'
         ? data.isSiteAdmin
@@ -1174,7 +1225,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     if (typeof data.preferences?.compareSideBySide === 'boolean') {
       setCompareSideBySideState(data.preferences.compareSideBySide);
     }
-  }, []);
+  }, [handleIncomingAssetVersion]);
 
   const refreshBootstrapFromBackend = useCallback(async () => {
     try {
@@ -1219,6 +1270,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
     let closeSse: (() => void) | null = null;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let bootstrapAttempt = 0;
+    let sseAttempt = 0;
 
     const scheduleRefresh = () => {
       if (cancelled || refreshTimer !== null) return;
@@ -1282,24 +1337,25 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setBootstrapSettled(true);
     };
 
-    void (async () => {
-      try {
-        const bootstrap = await fetchStudioBootstrap();
-        if (cancelled) return;
-        applyBootstrap(bootstrap);
-        backendConnectedRef.current = true;
-        setBackendConnected(true);
-        reconcileInitialRoute(
-          bootstrap.threads ?? [],
-          bootstrap.projects ?? [],
-          bootstrap.viewer || 'alice@laptop',
-          Boolean(bootstrap.isSiteAdmin),
-        );
-
-        closeSse = openStudioEventStream((evt) => {
+    const connectSse = () => {
+      if (cancelled) return;
+      if (closeSse) {
+        closeSse();
+        closeSse = null;
+      }
+      closeSse = openStudioEventStream(
+        (evt) => {
           if (cancelled) return;
           if (evt.type === 'hello' && evt.payload && typeof evt.payload === 'object') {
-            const hello = evt.payload as { bootId?: string; currentSeq?: number };
+            sseAttempt = 0;
+            const hello = evt.payload as {
+              bootId?: string;
+              currentSeq?: number;
+              studioAssetVersion?: string;
+            };
+            if (handleIncomingAssetVersion(hello.studioAssetVersion)) {
+              return;
+            }
             const prevBootId = lastBootIdRef.current;
             const prevSeq = lastEventSeqRef.current;
             if (hello.bootId) {
@@ -1568,9 +1624,75 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             }
           }
           scheduleRefresh();
-        });
+        },
+        (_err, closed) => {
+          if (cancelled || !closed) return;
+          if (closeSse) {
+            closeSse();
+            closeSse = null;
+          }
+          if (sseReconnectTimer !== null) return;
+          sseAttempt += 1;
+          const delayMs = computeReconnectDelayMs(sseAttempt);
+          sseReconnectTimer = setTimeout(() => {
+            sseReconnectTimer = null;
+            if (!cancelled) {
+              connectSse();
+            }
+          }, delayMs);
+        },
+      );
+    };
+
+    const loadBootstrap = async () => {
+      if (isDemoModeEnabled()) {
+        const demo = await import('./demoData');
+        if (cancelled) return;
+        setResourceShares(demo.INITIAL_RESOURCE_SHARES);
+        setApprovalHistory(demo.INITIAL_APPROVAL_HISTORY);
+        setWorkerResources(demo.INITIAL_WORKER_RESOURCES);
+        setViewerState('alice@laptop');
+        setSites(demo.INITIAL_SITES);
+        setIdentities(demo.INITIAL_IDENTITIES);
+        setProjects(demo.INITIAL_PROJECTS);
+        setThreads(demo.INITIAL_THREADS);
+        setFilesByThread(demo.INITIAL_FILES_BY_THREAD);
+        setGitByThread(demo.INITIAL_GIT_BY_THREAD);
+        setWikiByProject(demo.INITIAL_WIKI_BY_PROJECT);
+        setUserPinnedByViewer(demo.INITIAL_USER_PINNED_THREADS);
+        setUserVirtualDirsByViewer(demo.INITIAL_USER_VIRTUAL_DIRS);
+        setUserThreadDirByViewer(demo.INITIAL_USER_THREAD_DIRS);
+        setUserThreadDraftsByViewer(demo.INITIAL_USER_THREAD_DRAFTS);
+        setMailHolds(demo.INITIAL_MAIL_HOLDS);
+        setMailGatePolicy(demo.INITIAL_MAIL_GATE_POLICY);
+        setBackendStatus('demo');
+        setBackendError(null);
+        reconcileInitialRoute(demo.INITIAL_THREADS, demo.INITIAL_PROJECTS, 'alice@laptop');
+        return;
+      }
+
+      try {
+        const bootstrap = await fetchStudioBootstrap();
+        if (cancelled) return;
+        bootstrapAttempt = 0;
+        if (handleIncomingAssetVersion(bootstrap.studioAssetVersion)) {
+          return;
+        }
+        applyBootstrap(bootstrap);
+        backendConnectedRef.current = true;
+        setBackendConnected(true);
+        setBackendStatus('connected');
+        setBackendError(null);
+        reconcileInitialRoute(
+          bootstrap.threads ?? [],
+          bootstrap.projects ?? [],
+          bootstrap.viewer || '',
+          Boolean(bootstrap.isSiteAdmin),
+        );
+        connectSse();
       } catch (err) {
         backendConnectedRef.current = false;
+        setBackendConnected(false);
         if (err instanceof ApiError && err.status === 401) {
           const details =
             err.details && typeof err.details === 'object'
@@ -1593,23 +1715,45 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           }
           return;
         }
-        // Offline / pure Vite preview / unit test mode: keep demoData silently
         if (!cancelled) {
-          reconcileInitialRoute(INITIAL_THREADS, INITIAL_PROJECTS, 'alice@laptop');
+          bootstrapAttempt += 1;
+          setBackendStatus('reconnecting');
+          setBackendError(err instanceof Error ? err.message : String(err));
+          const delayMs = computeReconnectDelayMs(bootstrapAttempt);
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (!cancelled) {
+              void loadBootstrap();
+            }
+          }, delayMs);
         }
       }
-    })();
+    };
+
+    void loadBootstrap();
 
     return () => {
       cancelled = true;
       if (refreshTimer !== null) {
         clearTimeout(refreshTimer);
       }
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+      }
+      if (sseReconnectTimer !== null) {
+        clearTimeout(sseReconnectTimer);
+      }
       if (closeSse) {
         closeSse();
       }
     };
-  }, [applyBootstrap, loadThreadWorkspace, refreshBootstrapFromBackend, sessionEpoch]);
+  }, [
+    applyBootstrap,
+    handleIncomingAssetVersion,
+    loadThreadWorkspace,
+    refreshBootstrapFromBackend,
+    sessionEpoch,
+  ]);
 
   // Listen to browser Back/Forward navigation
   useEffect(() => {
@@ -5740,6 +5884,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     () => ({
       bootstrapSettled,
       backendConnected,
+      backendStatus,
+      backendError,
+      studioUpdateAvailable,
+      retryBootstrap,
+      reloadStudio,
       peeringEnabled,
       authState,
       completeOnboarding,
@@ -5943,6 +6092,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [
       bootstrapSettled,
       backendConnected,
+      backendStatus,
+      backendError,
+      studioUpdateAvailable,
+      retryBootstrap,
+      reloadStudio,
       peeringEnabled,
       authState,
       completeOnboarding,

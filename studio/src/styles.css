@@ -8912,3 +8912,59 @@ button.nt-mention-option.is-active .nt-mention-enter-hint {
   color: var(--text-secondary);
   line-height: 1.45;
 }
+
+.gl-auth-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.gl-boot-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 22px 24px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gl-boot-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gl-boot-error {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 6px 8px;
+  word-break: break-word;
+}
+
+.gl-update-banner {
+  position: sticky;
+  top: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 7px 14px;
+  background: var(--amber-bg);
+  border-bottom: 1px solid var(--amber-border);
+  color: var(--text);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}

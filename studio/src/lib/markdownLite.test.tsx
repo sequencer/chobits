@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { INITIAL_IDENTITIES } from '../api/demoData';
 import { StudioProvider } from '../api/studioStore';
 import { I18nProvider } from '../i18n';
 import type { Attachment } from '../types/models';
@@ -9,7 +10,7 @@ import { MarkdownBody } from './markdownLite';
 function renderBody(text: string, attachments?: readonly Attachment[]): string {
   return renderToStaticMarkup(
     <I18nProvider>
-      <StudioProvider>
+      <StudioProvider initialBootstrap={{ viewer: 'alice@laptop', identities: INITIAL_IDENTITIES }}>
         <MarkdownBody
           text={text}
           attachments={attachments}

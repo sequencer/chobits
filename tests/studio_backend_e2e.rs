@@ -1919,3 +1919,170 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
         h.abort();
     }
 }
+
+#[tokio::test]
+async fn e2e_studio_static_cache_and_asset_version_reload() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dist_dir = tmp.path().join("studio-dist");
+    let assets_dir = dist_dir.join("assets");
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    let index_path = dist_dir.join("index.html");
+    let index_v1 = b"<!doctype html><html><script type=\"module\" src=\"/assets/index-v1.js\"></script></html>";
+    std::fs::write(&index_path, index_v1).unwrap();
+    std::fs::write(assets_dir.join("index-v1.js"), b"export const v = 1;").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let state_dir = tmp.path().join("cache-state");
+    let cfg = SiteConfig::builder()
+        .site_id("local")
+        .endpoint(url.clone())
+        .database_url(tmp.path().join("cache.db").to_string_lossy().into_owned())
+        .state_dir(Some(state_dir.clone()))
+        .workspaces_dir(Some(state_dir.join("workspaces")))
+        .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
+        .worker_token(Some("worker-secret".into()))
+        .admins(vec!["owner@local~*".into()])
+        .build();
+    let engine = FederationEngine::open(cfg).await.unwrap();
+    engine.set_studio_index_path(index_path.clone());
+    engine
+        .ensure_human_user("idp", "sub-owner", "owner", "Owner")
+        .await
+        .unwrap();
+
+    let mut handles = engine.spawn_background_tasks();
+    let router = misakas::federation::http::routes(engine.clone())
+        .fallback_service(misakas::federation::http::studio_dist_router(
+            dist_dir.clone(),
+            index_path.clone(),
+        ));
+    handles.push(tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    }));
+
+    let http = reqwest::Client::new();
+    let expected_v1 = misakas::federation::hash_asset_bytes(index_v1);
+
+    // 1. GET / with Nix-style epoch If-Modified-Since must return 200 OK (never 304) with no-store.
+    let root_v1 = http
+        .get(format!("{url}/"))
+        .header("if-modified-since", "Thu, 01 Jan 1970 00:00:01 GMT")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root_v1.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        root_v1
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-store, must-revalidate")
+    );
+    assert!(root_v1.headers().get("last-modified").is_none());
+    assert_eq!(
+        root_v1.headers().get("etag").and_then(|v| v.to_str().ok()),
+        Some(format!("\"{expected_v1}\"").as_str())
+    );
+    assert_eq!(root_v1.bytes().await.unwrap().as_ref(), index_v1);
+
+    // 2. Bootstrap & SSE hello both advertise studioAssetVersion matching index.html.
+    let boot_v1: Value = http
+        .get(format!("{url}/fed/v1/studio/bootstrap"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot_v1["studioAssetVersion"], expected_v1);
+
+    let mut sse_v1 = http
+        .get(format!("{url}/fed/v1/studio/events"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut hello_buf_v1 = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !hello_buf_v1.contains(&expected_v1) && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(400), sse_v1.chunk()).await
+        {
+            hello_buf_v1.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    assert!(
+        hello_buf_v1.contains("event: hello") && hello_buf_v1.contains(&expected_v1),
+        "SSE hello must carry studioAssetVersion v1: {hello_buf_v1}"
+    );
+    drop(sse_v1);
+
+    // 3. Simulate a Studio bundle update and verify index.html, bootstrap, and SSE hello all update.
+    let index_v2 = b"<!doctype html><html><script type=\"module\" src=\"/assets/index-v2.js\"></script></html>";
+    std::fs::write(&index_path, index_v2).unwrap();
+    let expected_v2 = misakas::federation::hash_asset_bytes(index_v2);
+    assert_ne!(expected_v1, expected_v2);
+
+    let root_v2 = http
+        .get(format!("{url}/"))
+        .header("if-modified-since", "Thu, 01 Jan 1970 00:00:01 GMT")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root_v2.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        root_v2.headers().get("etag").and_then(|v| v.to_str().ok()),
+        Some(format!("\"{expected_v2}\"").as_str())
+    );
+    assert_eq!(root_v2.bytes().await.unwrap().as_ref(), index_v2);
+
+    let boot_v2: Value = http
+        .get(format!("{url}/fed/v1/studio/bootstrap"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot_v2["studioAssetVersion"], expected_v2);
+
+    let mut sse_v2 = http
+        .get(format!("{url}/fed/v1/studio/events"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-owner")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut hello_buf_v2 = String::new();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !hello_buf_v2.contains(&expected_v2) && tokio::time::Instant::now() < deadline2 {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(400), sse_v2.chunk()).await
+        {
+            hello_buf_v2.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    assert!(
+        hello_buf_v2.contains("event: hello") && hello_buf_v2.contains(&expected_v2),
+        "SSE hello must carry studioAssetVersion v2: {hello_buf_v2}"
+    );
+
+    for h in handles {
+        h.abort();
+    }
+}

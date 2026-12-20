@@ -9,7 +9,6 @@ use misakas::spiffe::SpiffeTransport;
 use misakas::supervisor::WorkerSupervisor;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use tower_http::services::{ServeDir, ServeFile};
 
 fn resolve_studio_dist(explicit: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
     match explicit {
@@ -176,8 +175,11 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
         .merge(local_ui_support_routes(explicit_studio_dist.is_none()))
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
     if let Some((studio_dist, studio_index)) = explicit_studio_dist {
-        proxy_app = proxy_app
-            .fallback_service(ServeDir::new(&studio_dist).fallback(ServeFile::new(studio_index)));
+        engine.set_studio_index_path(studio_index.clone());
+        proxy_app = proxy_app.fallback_service(misakas::federation::http::studio_dist_router(
+            studio_dist,
+            studio_index,
+        ));
     }
     let worker_agent_app = misakas::federation::http::worker_agent_routes(engine.clone())
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
