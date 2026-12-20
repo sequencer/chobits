@@ -7089,7 +7089,6 @@ impl FederationEngine {
             }
         }
 
-        let is_reply = req.in_reply_to.is_some();
         for p in &thread.participants {
             if !p.subscribed || p.address == actor_addr {
                 continue;
@@ -7098,12 +7097,9 @@ impl FederationEngine {
                 continue;
             };
             if id.kind == "agent" {
-                // Replies wake all subscribed local agents with `is_mention = false` so they
-                // receive the collaboration note and may silently skip with `[NO_REPLY]`.
                 if !id.archived
                     && id.site == self.site_id()
-                    && (is_reply
-                        || matches!(p.trigger_policy.as_deref(), Some("auto") | Some("free")))
+                    && matches!(p.trigger_policy.as_deref(), Some("auto") | Some("free"))
                     && seen_agents.insert(p.address.clone())
                 {
                     wake_agents.push((p.address.clone(), false));
@@ -11132,7 +11128,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thread_spawn_defaults_to_auto_and_reply_wakes_all_subscribed_agents() {
+    async fn thread_spawn_defaults_to_auto_and_reply_respects_trigger_policy() {
         let tmp = TempDir::new().unwrap();
         let engine = test_engine(&tmp).await;
         let owner = engine
@@ -11181,25 +11177,13 @@ mod tests {
         assert!(lead.subscribed);
         assert_eq!(lead.trigger_policy.as_deref(), Some("auto"));
 
-        // 2. Spawn two mention-only agents (one subscribed, one unsubscribed) and a second subscribed mention-only agent to skip.
+        // 2. Spawn two mention-only agents (one subscribed, one unsubscribed).
         let helper = engine
             .spawn_studio_agent(
                 &owner,
                 SpawnAgentReq {
                     worker_address: "codex@alpha".into(),
                     name: Some("helper".into()),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        let skipped = engine
-            .spawn_studio_agent(
-                &owner,
-                SpawnAgentReq {
-                    worker_address: "codex@alpha".into(),
-                    name: Some("skipped".into()),
                     ..Default::default()
                 },
                 None,
@@ -11236,18 +11220,6 @@ mod tests {
                 &owner,
                 &thread.id,
                 UpdateParticipantReq {
-                    address: skipped.address.clone(),
-                    subscribed: Some(true),
-                    trigger_policy: Some("mention".into()),
-                },
-            )
-            .await
-            .unwrap();
-        engine
-            .update_studio_participant(
-                &owner,
-                &thread.id,
-                UpdateParticipantReq {
                     address: unsub.address.clone(),
                     subscribed: Some(false),
                     trigger_policy: Some("mention".into()),
@@ -11256,7 +11228,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 3. Top-level post (in_reply_to: None) does NOT wake mention-only `helper`.
+        // 3. Top-level post (in_reply_to: None) wakes `auto` `lead` and does NOT wake mention-only `helper`.
         let top_dto = engine
             .submit_studio_post(
                 &owner,
@@ -11278,18 +11250,17 @@ mod tests {
             .collect();
         assert!(top_runs.contains(&lead.address));
         assert!(!top_runs.contains(&helper.address));
-        assert!(!top_runs.contains(&skipped.address));
         assert!(!top_runs.contains(&unsub.address));
 
-        // 4. Reply post (in_reply_to: Some(1)) wakes subscribed `lead` AND `helper`, respects `skipped_targets`, and skips `unsub`.
+        // 4. Reply post (in_reply_to: Some(1)) without @mention does NOT wake mention-only `helper`;
+        // it still wakes `auto` `lead` unless skipped.
         let reply_dto = engine
             .submit_studio_post(
                 &owner,
                 &thread.id,
                 SubmitPostReq {
-                    body: "Replying to post 1".into(),
+                    body: "Replying to post 1 without mention".into(),
                     in_reply_to: Some(1),
-                    skipped_targets: vec![skipped.address.clone()],
                     ..Default::default()
                 },
             )
@@ -11304,15 +11275,61 @@ mod tests {
             })
             .collect();
         assert!(reply_runs.contains(&lead.address));
-        assert!(reply_runs.contains(&helper.address));
-        assert!(!reply_runs.contains(&skipped.address));
+        assert!(!reply_runs.contains(&helper.address));
         assert!(!reply_runs.contains(&unsub.address));
 
-        // Confirm `helper`'s reply wake is recorded with `trigger_is_mention = false` so the
-        // worker receives `studio_collaboration_note` and may return `[NO_REPLY]`.
+        // 5. Reply post skipping `lead` wakes no agents at all.
+        let skipped_reply_dto = engine
+            .submit_studio_post(
+                &owner,
+                &thread.id,
+                SubmitPostReq {
+                    body: "Quiet note replying to post 1".into(),
+                    in_reply_to: Some(1),
+                    skipped_targets: vec![lead.address.clone()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let skipped_reply_runs: Vec<String> = skipped_reply_dto
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                ThreadTimelineItemDto::Run(r) if r.triggered_by_seq == 4 => Some(r.agent.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(skipped_reply_runs.is_empty());
+
+        // 6. Reply post explicitly mentioning `helper` wakes `helper` (with `trigger_is_mention = true`) and `lead`.
+        let mention_reply_dto = engine
+            .submit_studio_post(
+                &owner,
+                &thread.id,
+                SubmitPostReq {
+                    body: format!("@{} please take a look", helper.address),
+                    in_reply_to: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mention_reply_runs: Vec<String> = mention_reply_dto
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                ThreadTimelineItemDto::Run(r) if r.triggered_by_seq == 5 => Some(r.agent.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(mention_reply_runs.contains(&lead.address));
+        assert!(mention_reply_runs.contains(&helper.address));
+        assert!(!mention_reply_runs.contains(&unsub.address));
+
         let helper_ctx_raw: String = sqlx::query_scalar(
             "SELECT local_studio_ctx FROM fed_pending_requests
-             WHERE site_id = $1 AND target_address = $2 AND local_studio_ctx LIKE '%\"post_seq\":3%'",
+             WHERE site_id = $1 AND target_address = $2 AND local_studio_ctx LIKE '%\"post_seq\":5%'",
         )
         .bind(engine.site_id())
         .bind(&helper.address)
@@ -11320,6 +11337,6 @@ mod tests {
         .await
         .unwrap();
         let helper_ctx: Value = serde_json::from_str(&helper_ctx_raw).unwrap();
-        assert_eq!(helper_ctx["trigger_is_mention"], json!(false));
+        assert_eq!(helper_ctx["trigger_is_mention"], json!(true));
     }
 }

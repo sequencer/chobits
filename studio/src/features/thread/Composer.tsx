@@ -379,8 +379,6 @@ export function Composer({ thread }: ComposerProps) {
         return t('reasonMention');
       case 'auto-subscribe':
         return t('reasonAutoSubscribe');
-      case 'thread-reply':
-        return t('reasonThreadReply');
       case 'subscriber':
         return t('reasonSubscriber');
     }

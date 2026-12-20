@@ -2037,10 +2037,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const computeThreadWakePlan = useCallback(
     (thread: Thread, draftText: string): WakePlan =>
-      computeWakePlan(thread, draftText, viewer, identities, skippedWakeByThread[thread.id], {
-        isReply: Boolean(replyTargetByThread[thread.id]),
-      }),
-    [identities, replyTargetByThread, skippedWakeByThread, viewer],
+      computeWakePlan(thread, draftText, viewer, identities, skippedWakeByThread[thread.id]),
+    [identities, skippedWakeByThread, viewer],
   );
 
   const getThreadWorkspaceSlug = useCallback(
@@ -4302,11 +4300,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       if (!rawDraft && attachments.length === 0) return false;
 
       const skippedMap = skippedWakeByThread[threadId];
-      const replyTarget = replyTargetByThread[threadId] ?? null;
-      const plan = computeWakePlan(thread, rawDraft, viewer, identities, skippedMap, {
-        isReply: Boolean(replyTarget),
-      });
+      const plan = computeWakePlan(thread, rawDraft, viewer, identities, skippedMap);
       const mentions = extractMentions(rawDraft, identities);
+      const replyTarget = replyTargetByThread[threadId] ?? null;
       const nextSeq = getMaxSeq(thread.items) + 1;
       const createdAt = nowTime();
 

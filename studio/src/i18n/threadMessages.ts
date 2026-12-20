@@ -148,7 +148,6 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     willNotifyAction: '将通知',
     reasonMention: '被 @ 提及',
     reasonAutoSubscribe: '自由协作',
-    reasonThreadReply: '回复唤醒（可不回复）',
     reasonSubscriber: '订阅者',
     wakeChipTooltip: '{action} @{address}（{reason}）',
     skipTurnTooltip: '跳过此轮（本轮不触发 @{address}）',
@@ -157,7 +156,7 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     composerHintMiddle: ' 跨站路由，按 ',
     composerHintAfter: ' 发送。',
     sendMessage: '发送消息',
-    noAgentWakeWarning: '本条消息不会唤醒任何智能体（可使用 @ 提及或点击回复唤醒）。确认仍然发送吗？',
+    noAgentWakeWarning: '本条消息不会唤醒任何智能体（可使用 @ 提及唤醒）。确认仍然发送吗？',
     sendAnyway: '仍然发送',
 
     // AgentRunsSidebar
@@ -341,7 +340,6 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     willNotifyAction: 'Will notify',
     reasonMention: '@mentioned',
     reasonAutoSubscribe: 'free communication',
-    reasonThreadReply: 'thread reply (may skip)',
     reasonSubscriber: 'subscriber',
     wakeChipTooltip: '{action} @{address} ({reason})',
     skipTurnTooltip: 'Skip @{address} for this turn',
@@ -350,7 +348,7 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     composerHintMiddle: ' routing, and ',
     composerHintAfter: ' to send.',
     sendMessage: 'Send message',
-    noAgentWakeWarning: 'This message will not wake any agent (use @mention or reply to wake). Send anyway?',
+    noAgentWakeWarning: 'This message will not wake any agent (use @mention to wake). Send anyway?',
     sendAnyway: 'Send anyway',
 
     // AgentRunsSidebar
