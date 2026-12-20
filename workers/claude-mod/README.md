@@ -6,21 +6,34 @@ sends keystrokes, or exposes a terminal for attachment.
 
 ## Setup
 
-1. Install Claude Code separately and put the Misakas worker scripts on the site's
-   `PATH`. The Nix `misakas-workers` package includes the wrapper and Mod. Claude Code
+The site supervisor automatically starts `claude@<site>` on the `claude-code`
+queue when it finds both `misaka-worker-claude` and `claude`. Managed workers
+and automatic discovery are enabled by default.
+
+1. Install Claude Code separately on the site service's `PATH`. The Nix
+   `misakas-workers` package provides the wrapper and Mod. Claude Code
    2.1.353 was tested with the Mod hooks and `--restricted`.
-2. As the worker OS user, set `CLAUDE_CONFIG_DIR` to a dedicated persistent directory
-   outside the site state and workspaces. Start `claude` in the workspaces root, sign
-   in, complete onboarding and review the trust prompt. Only grant trust if appropriate
-   for every workspace below that root. Exit Claude Code and check `claude auth status`
-   with the same environment. The worker inherits Claude Code's provider credentials.
-3. Add an entry to the site configuration and adjust the paths. The worker is opt-in.
-   The supervisor registers it in Studio as `claude@<site>`.
+2. As the worker OS user, sign in and complete onboarding in the workspaces
+   root. Only grant trust if appropriate for every workspace below it.
+   Check `claude auth status` in the same environment as the service. The
+   worker uses `CLAUDE_CONFIG_DIR` or the account's default `~/.claude` profile.
+   Use a dedicated profile outside the site state and workspaces for a shared site.
+3. Start or restart the site. The supervisor runs the same startup checks as
+   for other managed workers. A failed login check can prevent site startup.
+
+To disable only Claude, add this entry to the site configuration.
 
 ```toml
-[site.workers]
-managed = true
+[[site.workers.entries]]
+name = "claude"
+enabled = false
+```
 
+To customize the paths, use `misakas configure --claude-wrapper <path> --claude-bin <path>`
+or supply an entry like the following instead. Explicit entries take precedence
+over automatic discovery.
+
+```toml
 [[site.workers.entries]]
 name = "claude"
 harness = "claude-code"
