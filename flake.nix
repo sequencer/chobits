@@ -1,8 +1,11 @@
 {
   description = "Chobits federation agent framework and local Codex conversation harness";
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    llm-agents.url = "github:numtide/llm-agents.nix";
+  };
 
-  outputs = { self, nixpkgs, ... }:
+  outputs = inputs@{ self, nixpkgs, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forEachSystem =
@@ -18,6 +21,7 @@
         system: module:
         nixpkgs.lib.nixosSystem {
           inherit system;
+          specialArgs = { inherit inputs; };
           modules = [
             { nixpkgs.overlays = [ self.overlays.default ]; }
             module
@@ -54,6 +58,7 @@
 
       nixosModules = {
         chobits = ./nix/modules/chobits.nix;
+        worker = ./nix/modules/worker.nix;
         stack = ./nix/modules/stack.nix;
         bao = ./nix/modules/bao.nix;
         default = self.nixosModules.chobits;
@@ -99,119 +104,6 @@
           inherit pkgs;
           stackModule = self.nixosModules.stack;
         };
-
-        stack-schema =
-          let
-            evalSample =
-              extra:
-              nixpkgs.lib.nixosSystem {
-                system = pkgs.stdenv.hostPlatform.system;
-                modules = [
-                  { nixpkgs.overlays = [ self.overlays.default ]; }
-                  self.nixosModules.stack
-                  { boot.isContainer = true; }
-                  extra
-                ];
-              };
-
-            defaultEval = evalSample { };
-            sampleEval = evalSample {
-              services.chobits.stack = {
-                enable = true;
-                domain = "chobits.example.com";
-                idpDomain = "id.example.com";
-                site = {
-                  id = "team-a";
-                  admins = [ "oidc:https://id.example.com/oauth2/openid/chobits|sub-1" ];
-                };
-                acme = {
-                  email = "admin@example.com";
-                  provider = "cloudflare";
-                  tokenEnvVar = "CF_DNS_API_TOKEN";
-                };
-              };
-            };
-            remoteKanidmEval = evalSample {
-              services.chobits.stack = {
-                enable = true;
-                domain = "canary.chobits.example.com";
-                idpDomain = "id.example.com";
-                localHosts = true;
-                kanidm = {
-                  useRemote = true;
-                  oauth2ClientId = "chobits-canary";
-                };
-                site = {
-                  id = "canary";
-                  admins = [ "oidc:https://id.example.com/oauth2/openid/chobits-canary|sub-1" ];
-                };
-                acme = {
-                  email = "admin@example.com";
-                  provider = "cloudflare";
-                  tokenEnvVar = "CF_DNS_API_TOKEN";
-                };
-              };
-            };
-
-            failedAssertions =
-              map (a: a.message) (builtins.filter (a: !a.assertion) sampleEval.config.assertions)
-              ++ map (a: a.message) (builtins.filter (a: !a.assertion) remoteKanidmEval.config.assertions);
-
-            remoteInvariants = {
-              kanidmServerEnabled = remoteKanidmEval.config.services.kanidm.server.enable;
-              hasIdpVhost = builtins.hasAttr "id.example.com" remoteKanidmEval.config.services.caddy.virtualHosts;
-              hasAppVhost = builtins.hasAttr "canary.chobits.example.com" remoteKanidmEval.config.services.caddy.virtualHosts;
-              hasLoopbackCertService = builtins.hasAttr "chobits-kanidm-loopback-cert" remoteKanidmEval.config.systemd.services;
-              oidcIssuerUrl = remoteKanidmEval.config.services.oauth2-proxy.oidcIssuerUrl;
-              localHosts127 = remoteKanidmEval.config.networking.hosts."127.0.0.1";
-            };
-
-            defaultJson = pkgs.writeText "stack-default.json" (
-              builtins.toJSON defaultEval.config.services.chobits.stack._exportedConfig
-            );
-            sampleJson = pkgs.writeText "stack-sample.json" (
-              builtins.toJSON sampleEval.config.services.chobits.stack._exportedConfig
-            );
-            remoteJson = pkgs.writeText "stack-remote-kanidm.json" (
-              builtins.toJSON remoteKanidmEval.config.services.chobits.stack._exportedConfig
-            );
-            remoteInvariantsJson = pkgs.writeText "stack-remote-invariants.json" (
-              builtins.toJSON remoteInvariants
-            );
-            assertionsJson = pkgs.writeText "stack-assertions.json" (builtins.toJSON failedAssertions);
-            py = pkgs.python3.withPackages (p: [ p.jsonschema ]);
-          in
-          pkgs.runCommand "check-stack-schema" { } ''
-            ${py}/bin/python3 - <<'PY'
-            import json
-            import sys
-            import jsonschema
-
-            with open("${assertionsJson}", "r", encoding="utf-8") as f:
-                failed = json.load(f)
-            if failed:
-                sys.stderr.write(f"Failed NixOS assertions: {failed}\n")
-                sys.exit(1)
-
-            with open("${./schema/stack.schema.json}", "r", encoding="utf-8") as f:
-                json_schema = json.load(f)
-
-            for path in ("${defaultJson}", "${sampleJson}", "${remoteJson}"):
-                with open(path, "r", encoding="utf-8") as f:
-                    doc = json.load(f)
-                jsonschema.Draft202012Validator(json_schema).validate(doc)
-
-            with open("${remoteInvariantsJson}", "r", encoding="utf-8") as f:
-                inv = json.load(f)
-            assert inv["kanidmServerEnabled"] is False, inv
-            assert inv["hasIdpVhost"] is False, inv
-            assert inv["hasAppVhost"] is True, inv
-            assert inv["hasLoopbackCertService"] is False, inv
-            assert inv["oidcIssuerUrl"] == "https://id.example.com/oauth2/openid/chobits-canary", inv
-            assert inv["localHosts127"] == ["canary.chobits.example.com"], inv
-            PY
-            touch "$out"
-          '';
       });
 
       apps = forEachSystem (pkgs:

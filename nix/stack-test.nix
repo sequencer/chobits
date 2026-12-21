@@ -281,7 +281,22 @@ pkgs.testers.runNixOSTest {
         };
 
         environment.etc."chobits/stack-test-base.toml".source =
-          (pkgs.formats.toml { }).generate "chobits-stack.toml" config.services.chobits.stack._exportedConfig;
+          (pkgs.formats.toml { }).generate "chobits-stack.toml" {
+            inherit domain;
+            idp_domain = idpDomain;
+            site = {
+              id = "test-site";
+              admins = [ "oidc:https://${idpDomain}/oauth2/openid/chobits|test-admin" ];
+            };
+            acme = {
+              email = "admin@example.test";
+              provider = "exec";
+              token_env_var = "EXEC_PATH";
+              server = "https://${nodes.acme.test-support.acme.caDomain}/dir";
+              resolvers = [ "${nodes.acme.networking.primaryIPAddress}:53" ];
+              propagation_wait = "1s";
+            };
+          };
 
         services.chobits.stack = {
           enable = true;

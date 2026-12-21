@@ -15,18 +15,7 @@ buildPythonApplication {
   pyproject = true;
   strictDeps = true;
 
-  src = lib.fileset.toSource {
-    root = ../..;
-    fileset = lib.fileset.unions [
-      ../../chobitsctl
-      ../../schema/stack.schema.json
-    ];
-  };
-
-  postUnpack = ''
-    cp "$sourceRoot/schema/stack.schema.json" "$sourceRoot/chobitsctl/chobitsctl/stack.schema.json"
-    sourceRoot="$sourceRoot/chobitsctl"
-  '';
+  src = ../../chobitsctl;
 
   build-system = [ setuptools ];
 

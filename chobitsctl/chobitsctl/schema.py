@@ -17,16 +17,12 @@ import tomli_w
 
 
 def load_schema() -> dict[str, Any]:
-    """Load the canonical stack JSON Schema from package data or repo fallback."""
-    try:
-        pkg_file = importlib.resources.files("chobitsctl").joinpath("stack.schema.json")
-        if pkg_file.is_file():
-            return json.loads(pkg_file.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ModuleNotFoundError):
-        pass
-
-    repo_schema = Path(__file__).resolve().parents[2] / "schema" / "stack.schema.json"
-    return json.loads(repo_schema.read_text(encoding="utf-8"))
+    """Load the stack.toml JSON Schema bundled inside the chobitsctl package."""
+    pkg_file = importlib.resources.files("chobitsctl").joinpath("stack.schema.json")
+    if pkg_file.is_file():
+        return json.loads(pkg_file.read_text(encoding="utf-8"))
+    local_schema = Path(__file__).resolve().with_name("stack.schema.json")
+    return json.loads(local_schema.read_text(encoding="utf-8"))
 
 
 def _defaults_from_node(node: dict[str, Any]) -> Any:

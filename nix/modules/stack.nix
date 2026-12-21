@@ -42,59 +42,17 @@ let
   idpCert = legoCertPaths cfg.idpDomain;
   appCert = legoCertPaths cfg.domain;
 
-  exportedConfig = {
-    domain = cfg.domain;
-    idp_domain = cfg.idpDomain;
-    local_hosts = cfg.localHosts;
-    site = {
-      id = cfg.site.id;
-      listen_addr = cfg.site.listenAddr;
-      allow_non_loopback = cfg.site.allowNonLoopback;
-      state_dir = cfg.site.stateDir;
-      runtime_dir = cfg.site.runtimeDir;
-      workspaces_dir = cfg.site.workspacesDir;
-      managed_workers = cfg.site.managedWorkers;
-      worker_token = "";
-      admins = cfg.site.admins;
-      extra_config = cfg.site.extraConfig;
-    };
-    acme = {
-      email = cfg.acme.email;
-      provider = cfg.acme.provider;
-      token_env_var = cfg.acme.tokenEnvVar;
-      token_file = cfg.acme.tokenFile;
-      resolvers = cfg.acme.resolvers;
-      staging = cfg.acme.staging;
-      server = cfg.acme.server;
-      propagation_wait = cfg.acme.propagationWait;
-      cert_dir = cfg.acme.certDir;
-    };
-    caddy = {
-      enabled = cfg.caddy.enabled;
-      http_port = cfg.caddy.httpPort;
-      https_port = cfg.caddy.httpsPort;
-      extra_config = cfg.caddy.extraConfig;
-    };
-    kanidm = {
-      use_remote = cfg.kanidm.useRemote;
-      bind_address = cfg.kanidm.bindAddress;
-      origin = cfg.kanidm.origin;
-      tls_chain = cfg.kanidm.tlsChain;
-      tls_key = cfg.kanidm.tlsKey;
-      db_path = cfg.kanidm.dbPath;
-      oauth2_client_id = cfg.kanidm.oauth2ClientId;
-      extra_settings = cfg.kanidm.extraSettings;
-    };
-    oauth2_proxy = {
-      http_address = cfg.oauth2Proxy.httpAddress;
-      cookie_domains = cfg.oauth2Proxy.cookieDomains;
-      whitelist_domains = cfg.oauth2Proxy.whitelistDomains;
-      secrets_file = cfg.oauth2Proxy.secretsFile;
-      extra_config = cfg.oauth2Proxy.extraConfig;
-    };
-  };
+  acmeDomains = lib.unique (
+    [ cfg.domain ] ++ lib.optional (!cfg.kanidm.useRemote) cfg.idpDomain
+  );
+  acmeServer =
+    if cfg.acme.server != "" then
+      cfg.acme.server
+    else if cfg.acme.staging then
+      "https://acme-staging-v02.api.letsencrypt.org/directory"
+    else
+      "";
 
-  stackToml = (pkgs.formats.toml { }).generate "chobits-stack.toml" exportedConfig;
   extraSiteConfigFile = (pkgs.formats.json { }).generate "chobits-extra-site.json" {
     site = cfg.site.extraConfig;
   };
@@ -106,8 +64,6 @@ in
 
   options.services.chobits.stack = {
     enable = lib.mkEnableOption "Chobits unified site stack (Chobits + Kanidm + oauth2-proxy + Caddy + lego)";
-
-    chobitsctlPackage = lib.mkPackageOption pkgs "chobitsctl" { };
 
     studioPackage = lib.mkPackageOption pkgs "chobits-studio" { };
 
@@ -356,14 +312,6 @@ in
         description = "Additional settings merged into `services.oauth2-proxy.extraConfig`.";
       };
     };
-
-    _exportedConfig = lib.mkOption {
-      type = lib.types.attrsOf lib.types.anything;
-      readOnly = true;
-      internal = true;
-      default = exportedConfig;
-      description = "Schema-shaped attribute set exported for schema conformance validation.";
-    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -389,8 +337,14 @@ in
         message = "services.chobits.stack.kanidm.dbPath must be '/var/lib/kanidm/kanidm.db' on NixOS (services.kanidm.server.settings.db_path is read-only).";
       }
       {
-        assertion = (!cfg.caddy.enabled) || (cfg.acme.email != "" && cfg.acme.provider != "" && cfg.acme.tokenEnvVar != "");
-        message = "services.chobits.stack.acme.{email,provider,tokenEnvVar} must be set when caddy.enabled is true.";
+        assertion =
+          (!cfg.caddy.enabled)
+          || (
+            cfg.acme.email != ""
+            && cfg.acme.provider != ""
+            && builtins.match "[A-Za-z_][A-Za-z0-9_]*" cfg.acme.tokenEnvVar != null
+          );
+        message = "services.chobits.stack.acme.{email,provider,tokenEnvVar} must be set (and tokenEnvVar must be a valid environment variable name) when caddy.enabled is true.";
       }
     ];
 
@@ -523,22 +477,6 @@ in
       );
     };
 
-    system.activationScripts.chobitsStackConfig = {
-      deps = [
-        "etc"
-        "users"
-        "groups"
-      ];
-      text = ''
-        if [ -f /etc/chobits/stack.toml ]; then
-          ${lib.getExe cfg.chobitsctlPackage} \
-            --config /etc/chobits/stack.toml \
-            --output-dir /etc/chobits/generated \
-            migrate --no-sync-hosts
-        fi
-      '';
-    };
-
     systemd.tmpfiles.rules =
       [
         "d '/etc/chobits' 0755 root root -"
@@ -574,21 +512,87 @@ in
       '';
     };
 
-    systemd.services.chobits-acme = lib.mkIf cfg.caddy.enabled {
-      description = "Obtain/renew Chobits TLS certificates via lego DNS-01";
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
-      path = [
-        pkgs.lego
-        pkgs.openssl
-        pkgs.coreutils
-      ];
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${lib.getExe cfg.chobitsctlPackage} --config ${stackToml} acme-renew --no-reload";
-        ExecStartPost = "+${lib.getExe' pkgs.systemd "systemctl"} try-reload-or-restart caddy.service";
+    systemd.services.chobits-acme =
+      let
+        caddyGroup = config.services.caddy.group;
+      in
+      lib.mkIf cfg.caddy.enabled {
+        description = "Obtain/renew Chobits TLS certificates via lego DNS-01";
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        path = [
+          pkgs.lego
+          pkgs.coreutils
+        ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStartPost = "+${lib.getExe' pkgs.systemd "systemctl"} try-reload-or-restart caddy.service";
+        };
+        script = ''
+          set -euo pipefail
+          token_file=${lib.escapeShellArg cfg.acme.tokenFile}
+          if [ ! -f "$token_file" ]; then
+            echo "DNS token file not found at $token_file" >&2
+            exit 1
+          fi
+          token="$(<"$token_file")"
+          token="''${token#"''${token%%[![:space:]]*}"}"
+          token="''${token%"''${token##*[![:space:]]}"}"
+          if [ -z "$token" ]; then
+            echo "DNS token file $token_file is empty" >&2
+            exit 1
+          fi
+          export ${cfg.acme.tokenEnvVar}="$token"
+          ${lib.optionalString (cfg.acme.propagationWait != "") ''
+            export LEGO_DNS_PROPAGATION_WAIT="''${LEGO_DNS_PROPAGATION_WAIT:-${cfg.acme.propagationWait}}"
+          ''}
+
+          cert_dir=${lib.escapeShellArg cfg.acme.certDir}
+          mkdir -p "$cert_dir"
+
+          ${lib.concatMapStringsSep "\n" (
+            domain:
+            let
+              certPaths = legoCertPaths domain;
+              legoFlags =
+                [
+                  "run"
+                  "--accept-tos"
+                  "--no-random-sleep"
+                  "--email"
+                  cfg.acme.email
+                  "--path"
+                  cfg.acme.certDir
+                  "--dns"
+                  cfg.acme.provider
+                ]
+                ++ lib.concatMap (r: [ "--dns.resolvers" r ]) cfg.acme.resolvers
+                ++ lib.optionals (acmeServer != "") [ "--server" acmeServer ]
+                ++ [ "--domains" domain ];
+            in
+            ''
+              extra_args=()
+              if [ -e ${lib.escapeShellArg certPaths.crt} ]; then
+                extra_args+=(--renew-days 30)
+              fi
+              ${lib.getExe pkgs.lego} ${lib.escapeShellArgs legoFlags} "''${extra_args[@]}"
+              chmod 0750 "$cert_dir"
+              chgrp ${lib.escapeShellArg caddyGroup} "$cert_dir"
+              if [ -d "$cert_dir/certificates" ]; then
+                chmod 0750 "$cert_dir/certificates"
+                chgrp ${lib.escapeShellArg caddyGroup} "$cert_dir/certificates"
+              fi
+              if [ -e ${lib.escapeShellArg certPaths.crt} ]; then
+                chmod 0644 ${lib.escapeShellArg certPaths.crt}
+              fi
+              if [ -e ${lib.escapeShellArg certPaths.key} ]; then
+                chmod 0640 ${lib.escapeShellArg certPaths.key}
+                chgrp ${lib.escapeShellArg caddyGroup} ${lib.escapeShellArg certPaths.key}
+              fi
+            ''
+          ) acmeDomains}
+        '';
       };
-    };
 
     systemd.timers.chobits-acme = lib.mkIf cfg.caddy.enabled {
       description = "Daily lego DNS-01 certificate renewal for Chobits";

@@ -1,8 +1,11 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, inputs ? { }, ... }:
 
 let
   cfg = config.services.chobits;
   dirCfg = config.services.chobits-directory;
+  sys = pkgs.stdenv.hostPlatform.system;
+  llmAgentsFlake = inputs.llm-agents or (inputs.chobits.inputs.llm-agents or null);
+  agentPkgs = if llmAgentsFlake != null then (llmAgentsFlake.packages.${sys} or { }) else { };
 
   spiffeOptions = {
     enable = lib.mkEnableOption "SPIFFE X.509-SVID mTLS identity via SPIRE Workload API";
@@ -223,9 +226,12 @@ let
 
         codexPackage = lib.mkOption {
           type = lib.types.nullOr lib.types.package;
-          default = pkgs.codex;
-          defaultText = lib.literalExpression "pkgs.codex";
-          description = "Codex CLI package added to `PATH` and used as default `codexBin`. Set to `null` if providing a custom `codexBin`.";
+          default = null;
+          description = ''
+            Optional per-instance Codex CLI package override. When `null` (default), `codex`
+            is installed via `environment.systemPackages` from `llm-agents.nix` and resolved
+            through `/run/current-system/sw/bin` so CLI upgrades do not restart the worker unit.
+          '';
         };
 
         codexBin = lib.mkOption {
@@ -235,8 +241,8 @@ let
               "${wcfg.codexPackage}/bin/codex"
             else
               "codex";
-          defaultText = lib.literalExpression ''"''${codexPackage}/bin/codex"'';
-          description = "Executable invoked by `chobits-codex` (`CHOBITS_CODEX_BIN`).";
+          defaultText = lib.literalExpression ''if codexPackage != null then "''${codexPackage}/bin/codex" else "codex"'';
+          description = "Executable invoked by `chobits-worker-codex` (`CHOBITS_CODEX_BIN`).";
         };
 
         codexHome = lib.mkOption {
@@ -652,6 +658,12 @@ in
       extraDescription = "Must provide `chobits-worker-codex`, `chobits-worker-agy`, and `chobits-worker-omp`.";
     };
 
+    extraHarnessPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = "Additional harness CLI packages installed into `environment.systemPackages` when any Chobits worker is enabled.";
+    };
+
     listenAddress = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1";
@@ -971,6 +983,28 @@ in
       createHome = true;
     };
 
+    environment.systemPackages =
+      let
+        needsSystemCodex = lib.any (
+          w: w.codexPackage == null && w.codexBin == "codex"
+        ) (lib.attrValues enabledCodexWorkers);
+        needsSystemAgy = lib.any (
+          w: w.agyPackage == null && w.agyBin == "agy"
+        ) (lib.attrValues enabledAgyWorkers);
+        needsSystemOmp = lib.any (
+          w: w.ompPackage == null && w.ompBin == "omp"
+        ) (lib.attrValues enabledOmpWorkers);
+        anyWorkerEnabled =
+          (enabledCodexWorkers != { })
+          || (enabledAgyWorkers != { })
+          || (enabledOmpWorkers != { });
+        codexPkg = agentPkgs.codex or pkgs.codex;
+      in
+      lib.optional needsSystemCodex codexPkg
+      ++ lib.optional (needsSystemAgy && (agentPkgs ? antigravity-cli)) agentPkgs.antigravity-cli
+      ++ lib.optional (needsSystemOmp && (agentPkgs ? omp)) agentPkgs.omp
+      ++ lib.optionals anyWorkerEnabled cfg.extraHarnessPackages;
+
     users.groups.chobits = lib.mkIf usesDefaultChobitsGroup { };
 
     users.groups.${cfg.proxyGroup} = lib.mkIf (cfg.enable && cfg.createProxyGroup) { };
@@ -1135,7 +1169,8 @@ in
             ++ lib.optional cfg.enable "chobits.service";
           wantedBy = [ "multi-user.target" ];
           path =
-            lib.optional (wcfg.codexPackage != null) wcfg.codexPackage
+            [ "/run/current-system/sw" ]
+            ++ lib.optional (wcfg.codexPackage != null) wcfg.codexPackage
             ++ lib.optional wcfg.sandboxIsolateSpire wcfg.bwrapPackage
             ++ wcfg.extraPackages;
           environment =
@@ -1146,6 +1181,8 @@ in
               CHOBITS_WORKER_ID = wcfg.workerId;
               CHOBITS_CODEX_BIN = wcfg.codexBin;
               CODEX_HOME = wcfg.codexHome;
+              DISABLE_AUTOUPDATER = "1";
+              NO_UPDATE_NOTIFIER = "1";
             }
             // lib.optionalAttrs (wcfg.conversationAddress != null) {
               CHOBITS_CONVERSATION_ADDRESS = wcfg.conversationAddress;
@@ -1195,7 +1232,8 @@ in
             ++ lib.optional cfg.enable "chobits.service";
           wantedBy = [ "multi-user.target" ];
           path =
-            lib.optional (wcfg.agyPackage != null) wcfg.agyPackage
+            [ "/run/current-system/sw" ]
+            ++ lib.optional (wcfg.agyPackage != null) wcfg.agyPackage
             ++ lib.optional wcfg.sandboxIsolateSpire wcfg.bwrapPackage
             ++ wcfg.extraPackages;
           environment =
@@ -1207,6 +1245,8 @@ in
               CHOBITS_AGY_BIN = wcfg.agyBin;
               ANTIGRAVITY_APP_DATA_DIR = wcfg.agyHome;
               CHOBITS_HARNESS_STATE_DIRS = wcfg.agyHome;
+              DISABLE_AUTOUPDATER = "1";
+              NO_UPDATE_NOTIFIER = "1";
             }
             // lib.optionalAttrs (wcfg.conversationAddress != null) {
               CHOBITS_CONVERSATION_ADDRESS = wcfg.conversationAddress;
@@ -1261,7 +1301,8 @@ in
             ++ lib.optional cfg.enable "chobits.service";
           wantedBy = [ "multi-user.target" ];
           path =
-            lib.optional (wcfg.ompPackage != null) wcfg.ompPackage
+            [ "/run/current-system/sw" ]
+            ++ lib.optional (wcfg.ompPackage != null) wcfg.ompPackage
             ++ lib.optional wcfg.sandboxIsolateSpire wcfg.bwrapPackage
             ++ wcfg.extraPackages;
           environment =
@@ -1275,6 +1316,8 @@ in
               PI_CODING_AGENT_DIR = wcfg.ompHome;
               OMP_CODING_AGENT_DIR = wcfg.ompHome;
               CHOBITS_HARNESS_STATE_DIRS = "${wcfg.ompHome}:${wcfg.ompSessionDir}";
+              DISABLE_AUTOUPDATER = "1";
+              NO_UPDATE_NOTIFIER = "1";
             }
             // lib.optionalAttrs (wcfg.conversationAddress != null) {
               CHOBITS_CONVERSATION_ADDRESS = wcfg.conversationAddress;

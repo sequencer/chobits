@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://chobits.dev/schemas/stack.schema.json",
   "title": "Chobits Stack Configuration",
-  "description": "Canonical configuration schema shared by chobitsctl and NixOS services.chobits.stack.",
+  "description": "Configuration schema for chobitsctl stack.toml.",
   "type": "object",
   "additionalProperties": false,
   "required": [
