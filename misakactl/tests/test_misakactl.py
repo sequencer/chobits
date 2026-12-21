@@ -5,8 +5,12 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import pty
+import select
 import socket
 import socketserver
+import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -37,6 +41,7 @@ def _populated_config(root: Path) -> dict:
     cfg["site"]["state_dir"] = str(root / "state")
     cfg["site"]["runtime_dir"] = str(root / "run")
     cfg["site"]["workspaces_dir"] = str(root / "workspaces")
+    cfg["site"]["worker_token"] = "a" * 64
     cfg["site"]["admins"] = ["oidc:https://id.example.com/oauth2/openid/misakas|uuid-1"]
     cfg["acme"]["email"] = "admin@example.com"
     cfg["acme"]["provider"] = "cloudflare"
@@ -88,36 +93,11 @@ class MisakactlTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             set_dotted(cfg, "caddy.https_port", "70000")
 
-    def test_set_dns_token_stdin_sets_0700_dir_and_0600_file_without_echo(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cfg_path = root / "stack.toml"
-            token_path = root / "creds" / "dns-token"
-            runner = CliRunner()
-            res = runner.invoke(
-                cli,
-                [
-                    "--config",
-                    str(cfg_path),
-                    "set-dns-token",
-                    "--provider",
-                    "cloudflare",
-                    "--env-var",
-                    "CF_DNS_API_TOKEN",
-                    "--token-file",
-                    str(token_path),
-                    "--stdin",
-                ],
-                input="  super-secret-dns-token \n",
-            )
-            self.assertEqual(res.exit_code, 0, res.output)
-            self.assertNotIn("super-secret-dns-token", res.output)
-            self.assertEqual(token_path.read_text(encoding="utf-8"), "super-secret-dns-token\n")
-            self.assertEqual(token_path.parent.stat().st_mode & 0o777, 0o700)
-            self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
-            loaded = load_config(cfg_path)
-            self.assertEqual(loaded["acme"]["provider"], "cloudflare")
-            self.assertEqual(loaded["acme"]["token_env_var"], "CF_DNS_API_TOKEN")
+    def test_removed_subcommands_are_absent(self) -> None:
+        for removed in ("init", "render", "set-dns-token", "validate", "doctor"):
+            self.assertNotIn(removed, cli.commands)
+        for present in ("configure", "set", "get", "status", "up", "down", "restart", "acme-renew", "bootstrap-kanidm", "user"):
+            self.assertIn(present, cli.commands)
 
     def test_render_outputs_valid_configs_and_security_headers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,6 +131,8 @@ class MisakactlTests(unittest.TestCase):
 
             misakas_doc = json.loads(written["misakas.json"].read_text(encoding="utf-8"))
             self.assertEqual(misakas_doc["site"]["id"], "site-a")
+            self.assertEqual(misakas_doc["worker"]["token"], "a" * 64)
+            self.assertEqual(written["misakas.json"].stat().st_mode & 0o777, 0o640)
             self.assertEqual(
                 misakas_doc["site"]["http"]["proxy_socket"],
                 str(root / "run" / "proxy" / "http.sock"),
@@ -221,17 +203,30 @@ class MisakactlTests(unittest.TestCase):
                 runner = CliRunner()
                 with (
                     mock.patch("misakactl.cli._systemd_unit_state", return_value=("active", "running")),
+                    mock.patch("misakactl.cli._check_udp53_interception", return_value=(False, "ok")),
                 ):
                     res = runner.invoke(cli, ["--config", str(cfg_path), "status", "--json"])
+                    text_res = runner.invoke(cli, ["--config", str(cfg_path), "status"])
 
                 self.assertEqual(res.exit_code, 0, res.output)
                 report = json.loads(res.output)
                 self.assertTrue(report["healthy"])
+                self.assertIn("checks", report)
+                self.assertTrue(
+                    any(c["message"] == "site.worker_token configured" and c["ok"] for c in report["checks"])
+                )
                 by_name = {c["name"]: c for c in report["components"]}
                 self.assertTrue(by_name["kanidm"]["healthy"])
                 self.assertTrue(by_name["oauth2-proxy"]["healthy"])
                 self.assertTrue(by_name["misakas"]["healthy"])
                 self.assertFalse(by_name["caddy"]["enabled"])
+
+                self.assertEqual(text_res.exit_code, 0, text_res.output)
+                self.assertIn("[OK]   site.worker_token configured", text_res.output)
+                self.assertLess(
+                    text_res.output.index("[OK]   strict schema validation"),
+                    text_res.output.index("COMPONENT"),
+                )
             finally:
                 tcp_srv.shutdown()
                 tcp_srv.server_close()
@@ -466,7 +461,99 @@ class MisakactlTests(unittest.TestCase):
                 self.assertEqual(client_file.read_text(encoding="utf-8").strip(), secret1)
                 self.assertEqual(len(run_mock.call_args_list), 4)
 
-    def test_init_prompts_local_hosts_and_propagation_wait(self) -> None:
+    def test_configure_first_run_and_rerun_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            token_path = root / "creds" / "dns-token"
+
+            defaults = default_config()
+            defaults["acme"]["token_file"] = str(token_path)
+            defaults["acme"]["cert_dir"] = str(root / "acme")
+            defaults["oauth2_proxy"]["secrets_file"] = str(root / "creds" / "oauth2-proxy.env")
+            defaults["kanidm"]["tls_chain"] = str(root / "kanidm" / "loopback.crt")
+            defaults["kanidm"]["tls_key"] = str(root / "kanidm" / "loopback.key")
+
+            runner = CliRunner()
+            first_stdin = "\n".join(
+                [
+                    "misakas.example.com",
+                    "id.example.com",
+                    "admin@example.com",
+                    "cloudflare",
+                    "CF_DNS_API_TOKEN",
+                    "laptop",
+                    "y",  # local_hosts
+                    "y",  # acme.propagation_wait = 30s
+                    "  super-secret-dns-token ",  # DNS API token
+                    "y",  # render confirmation
+                ]
+            ) + "\n"
+            with (
+                mock.patch("misakactl.schema.default_config", return_value=defaults),
+                mock.patch("misakactl.cli._check_udp53_interception", return_value=(True, "intercepted")),
+                mock.patch("misakactl.cli.sync_local_hosts", return_value=True) as hosts_mock,
+                mock.patch("misakactl.cli._prepare_runtime_credentials") as prep_mock,
+                mock.patch("misakactl.cli._probe_tcp", return_value=(True, "ok")),
+                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock,
+                mock.patch("misakactl.cli._acme_renew") as acme_mock,
+            ):
+                res = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "configure"],
+                    input=first_stdin,
+                )
+
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertNotIn("super-secret-dns-token", res.output)
+            self.assertEqual(token_path.read_text(encoding="utf-8"), "super-secret-dns-token\n")
+            self.assertEqual(token_path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(cfg_path.stat().st_mode & 0o777, 0o600)
+            hosts_mock.assert_called_once()
+            prep_mock.assert_called_once()
+            boot_mock.assert_called_once()
+            acme_mock.assert_called_once()
+
+            saved = load_config(cfg_path)
+            self.assertTrue(saved["local_hosts"])
+            self.assertEqual(saved["acme"]["propagation_wait"], "30s")
+            worker_tok = saved["site"]["worker_token"]
+            self.assertEqual(len(worker_tok), 64)
+            self.assertTrue(all(c in "0123456789abcdef" for c in worker_tok))
+
+            misakas_doc = json.loads((out_dir / "misakas.json").read_text(encoding="utf-8"))
+            self.assertEqual(misakas_doc["worker"]["token"], worker_tok)
+
+            # Rerun configure: pressing Enter keeps all previous values & tokens, skips
+            # bootstrap-kanidm, and runs acme-renew once.
+            rerun_stdin = "\n" * 9  # 6 prompts + local_hosts + empty DNS token + render confirm default Y
+            with (
+                mock.patch("misakactl.cli.sync_local_hosts", return_value=True) as hosts_mock2,
+                mock.patch("misakactl.cli._prepare_runtime_credentials") as prep_mock2,
+                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock2,
+                mock.patch("misakactl.cli._acme_renew") as acme_mock2,
+            ):
+                res2 = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "configure"],
+                    input=rerun_stdin,
+                )
+
+            self.assertEqual(res2.exit_code, 0, res2.output)
+            hosts_mock2.assert_called_once()
+            prep_mock2.assert_called_once()
+            boot_mock2.assert_not_called()
+            acme_mock2.assert_called_once()
+
+            saved2 = load_config(cfg_path)
+            self.assertEqual(saved2["domain"], "misakas.example.com")
+            self.assertEqual(saved2["site"]["id"], "laptop")
+            self.assertEqual(saved2["site"]["worker_token"], worker_tok)
+            self.assertEqual(token_path.read_text(encoding="utf-8"), "super-secret-dns-token\n")
+
+    def test_configure_declining_render_skips_render_bootstrap_and_acme(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg_path = root / "stack.toml"
@@ -480,26 +567,133 @@ class MisakactlTests(unittest.TestCase):
                     "cloudflare",
                     "CF_DNS_API_TOKEN",
                     "laptop",
-                    "y",  # local_hosts
-                    "y",  # acme.propagation_wait = 30s
+                    "n",  # local_hosts
+                    "",   # skip DNS token
+                    "n",  # decline render
                 ]
             ) + "\n"
             with (
-                mock.patch("misakactl.cli._check_udp53_interception", return_value=(True, "intercepted")),
-                mock.patch("misakactl.cli.getpass.getpass", return_value=""),
-                mock.patch("misakactl.cli.sync_local_hosts", return_value=True) as hosts_mock,
+                mock.patch("misakactl.cli._check_udp53_interception", return_value=(False, "ok")),
+                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock,
+                mock.patch("misakactl.cli._acme_renew") as acme_mock,
             ):
                 res = runner.invoke(
                     cli,
-                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "init"],
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "configure"],
                     input=stdin_data,
                 )
 
             self.assertEqual(res.exit_code, 0, res.output)
-            hosts_mock.assert_called_once()
-            saved = load_config(cfg_path)
-            self.assertTrue(saved["local_hosts"])
-            self.assertEqual(saved["acme"]["propagation_wait"], "30s")
+            self.assertTrue(cfg_path.is_file())
+            self.assertFalse(out_dir.exists())
+            boot_mock.assert_not_called()
+            acme_mock.assert_not_called()
+
+    def test_set_acme_related_setting_triggers_acme_renew_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            save_config(cfg_path, cfg)
+
+            token_path = Path(cfg["acme"]["token_file"])
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            token_path.write_text("dns-secret\n", encoding="utf-8")
+
+            runner = CliRunner()
+            with mock.patch("misakactl.cli._acme_renew") as acme_mock:
+                # Changing ACME setting triggers acme-renew once and re-renders.
+                r1 = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "set", "acme.staging", "true"],
+                )
+                self.assertEqual(r1.exit_code, 0, r1.output)
+                self.assertEqual(acme_mock.call_count, 1)
+                self.assertTrue((out_dir / "acme.env").is_file())
+
+                # Re-setting same value does not trigger acme-renew.
+                r2 = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "set", "acme.staging", "true"],
+                )
+                self.assertEqual(r2.exit_code, 0, r2.output)
+                self.assertEqual(acme_mock.call_count, 1)
+
+                # Changing non-ACME setting does not trigger acme-renew.
+                r3 = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "set", "site.id", "site-b"],
+                )
+                self.assertEqual(r3.exit_code, 0, r3.output)
+                self.assertEqual(acme_mock.call_count, 1)
+
+                # Changing domain triggers acme-renew once.
+                r4 = runner.invoke(
+                    cli,
+                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "set", "domain", "new.example.com"],
+                )
+                self.assertEqual(r4.exit_code, 0, r4.output)
+                self.assertEqual(acme_mock.call_count, 2)
+
+    def test_prompt_secret_masked_tty_echoes_dots_and_handles_backspace(self) -> None:
+        master_fd, slave_fd = pty.openpty()
+        env = os.environ.copy()
+        repo_pkg = str(Path(__file__).resolve().parents[1])
+        env["PYTHONPATH"] = (
+            f"{repo_pkg}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_pkg
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json; from misakactl.cli import _prompt_secret_masked; "
+                    "val = _prompt_secret_masked('Token: '); "
+                    "print('RESULT=' + json.dumps(val))"
+                ),
+            ],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+
+        chunks: list[bytes] = []
+        sent = False
+        try:
+            while True:
+                ready, _, _ = select.select([master_fd], [], [], 2.0)
+                if ready:
+                    try:
+                        data = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    chunks.append(data)
+                    joined = b"".join(chunks)
+                    if not sent and b"Token: " in joined:
+                        os.write(master_fd, b"abc\x7fde\r")
+                        sent = True
+                    if b"RESULT=" in joined:
+                        break
+                elif proc.poll() is not None:
+                    break
+            proc.wait(timeout=5)
+        finally:
+            os.close(master_fd)
+
+        transcript = b"".join(chunks).decode("utf-8", errors="replace")
+        self.assertEqual(proc.returncode, 0, transcript)
+        before_result, _, after_result = transcript.partition("RESULT=")
+        self.assertIn("•", before_result)
+        self.assertIn("\b \b", before_result)
+        self.assertNotIn("abc", before_result)
+        self.assertNotIn("abde", before_result)
+        self.assertEqual(json.loads(after_result.strip()), "abde")
 
     def test_kanidm_client_auth_flow(self) -> None:
         recorded: list[tuple[str, str, dict, dict]] = []

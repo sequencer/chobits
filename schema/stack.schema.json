@@ -43,6 +43,7 @@
         "runtime_dir",
         "workspaces_dir",
         "managed_workers",
+        "worker_token",
         "admins",
         "extra_config"
       ],
@@ -86,6 +87,11 @@
           "type": "boolean",
           "default": false,
           "description": "Whether the Misakas server spawns and supervises local workers."
+        },
+        "worker_token": {
+          "type": "string",
+          "default": "",
+          "description": "Shared bearer token authenticating HTTP workers against the Misakas site server."
         },
         "admins": {
           "type": "array",

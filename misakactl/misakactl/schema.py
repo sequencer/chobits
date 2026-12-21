@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import grp
 import importlib.resources
 import json
 import os
@@ -55,6 +56,15 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
     return out
 
 
+def chgrp_best_effort(path: Path, group_name: str) -> None:
+    """Change group ownership of `path` to `group_name` if present and permitted."""
+    try:
+        gid = grp.getgrnam(group_name).gr_gid
+        os.chown(path, -1, gid)
+    except (KeyError, PermissionError):
+        pass
+
+
 def atomic_write_text(path: Path, content: str, mode: int = 0o644) -> None:
     """Atomically write UTF-8 text to `path` with explicit permissions."""
     parent = path.parent
@@ -86,7 +96,7 @@ def load_config(path: Path) -> dict[str, Any]:
 
 def save_config(path: Path, cfg: dict[str, Any]) -> None:
     """Atomically persist `cfg` as TOML."""
-    atomic_write_text(path, tomli_w.dumps(cfg), mode=0o644)
+    atomic_write_text(path, tomli_w.dumps(cfg), mode=0o600)
 
 
 def validate_config(cfg: dict[str, Any], *, strict: bool = False) -> list[str]:

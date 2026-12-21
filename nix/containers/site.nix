@@ -11,14 +11,12 @@
     Misakas Site Container
     ----------------------
     Common misakactl commands:
-      misakactl init                  Interactive setup (writes /etc/misakas/stack.toml)
-      misakactl set <key> <val>       Update a config key (e.g. local_hosts, acme.propagation_wait)
-      misakactl set-dns-token         Save DNS-01 provider API token (mode 0600)
-      misakactl render                Render service configs into /etc/misakas/generated
+      misakactl configure             Interactive setup (writes stack.toml, DNS token, worker token, renders configs, bootstraps Kanidm, renews certs)
+      misakactl set <key> <val>       Update a config key (re-runs ACME renewal when ACME settings change)
+      misakactl get [key]             Inspect stack.toml configuration
       misakactl up                    Render, issue missing certs, bootstrap Kanidm, start stack
       misakactl down / restart        Stop or restart stack services
-      misakactl status                Check systemd state & live health of all 4 services
-      misakactl doctor                Validate schema, secrets, certs, DNS/UDP-53, binaries
+      misakactl status                Run diagnostic checks & report live health of all 4 services
       misakactl acme-renew            Issue/renew TLS certificates via lego DNS-01
       misakactl bootstrap-kanidm      Re-run declarative Kanidm OAuth2 provisioning
       misakactl user create <name>    Create Kanidm user & print passkey enrollment URL

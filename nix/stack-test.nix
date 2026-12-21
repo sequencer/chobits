@@ -1,10 +1,10 @@
 # Offline NixOS VM integration test for `services.misakas.stack` (`nix/modules/stack.nix`)
 # and `misakactl`:
 #   - Uses nixpkgs' `pebble` ACME server + `pebble-challtestsrv` DNS-01 challenge responder
-#   - Exercises `misakactl set-dns-token` (0700 dir, 0600 file), `misakas-acme.service` (`lego`
-#     DNS-01 issuance + idempotent renewal + Caddy reload), Kanidm provisioning, oauth2-proxy
-#     `/ping` + `forward_auth` gating, Caddy header stripping, Misakas Unix-socket vs. TCP
-#     listener isolation + persisted `worker-token`, and a full Chromium CDP virtual
+#   - Exercises `misakactl configure` (0700 dir, 0600 DNS token, worker token generation, config
+#     rendering, ACME renewal), `misakas-acme.service` (`lego` DNS-01 issuance + idempotent renewal
+#     + Caddy reload), Kanidm provisioning, oauth2-proxy `/ping` + `forward_auth` gating, Caddy
+#     header stripping, Misakas Unix-socket vs. TCP listener isolation, and a full Chromium CDP
 #     authenticator WebAuthn passkey enrollment + OIDC login round-trip.
 { pkgs, stackModule }:
 
@@ -267,12 +267,18 @@ pkgs.testers.runNixOSTest {
           pkgs.jq
           pkgs.kanidmWithSecretProvisioning_1_12
           pkgs.kanidm-provision
+          pkgs.lego
           pkgs.misakactl
           pkgs.nssTools
           pkgs.openssl
           pkgs.util-linux
           (pkgs.python3.withPackages (p: [ p.playwright ]))
         ];
+
+        environment.etc."misakas/worker-token" = {
+          mode = "0600";
+          text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        };
 
         environment.etc."misakas/stack-test-base.toml".source =
           (pkgs.formats.toml { }).generate "misakas-stack.toml" config.services.misakas.stack._exportedConfig;
@@ -282,6 +288,7 @@ pkgs.testers.runNixOSTest {
           inherit domain idpDomain;
           site = {
             id = "test-site";
+            workerTokenFile = "/etc/misakas/worker-token";
             admins = [ "oidc:https://${idpDomain}/oauth2/openid/misakas|test-admin" ];
           };
           acme = {
@@ -290,6 +297,7 @@ pkgs.testers.runNixOSTest {
             tokenEnvVar = "EXEC_PATH";
             server = "https://${nodes.acme.test-support.acme.caDomain}/dir";
             resolvers = [ "${nodes.acme.networking.primaryIPAddress}:53" ];
+            propagationWait = "1s";
           };
           kanidm.package = pkgs.kanidmWithSecretProvisioning_1_12;
         };
@@ -323,15 +331,26 @@ pkgs.testers.runNixOSTest {
 
     site.wait_for_unit("multi-user.target")
 
-    # 1. Store DNS hook path via misakactl set-dns-token (askpass stdin mode) & verify permissions.
+    # 1. Configure stack via `misakactl configure` (using stack-test-base.toml defaults, storing
+    #    DNS hook token with 0700/0600 permissions, generating worker_token, rendering configs, and
+    #    issuing real DNS-01 certificates via lego + Pebble + pebble-challtestsrv).
+    site.succeed("install -m 0600 /etc/misakas/stack-test-base.toml /etc/misakas/stack.toml")
     out = site.succeed(
-        "echo -n '${dnsHook}' | misakactl set-dns-token --token-file /etc/misakas/credentials/dns-token --stdin"
+        "printf '\\n\\n\\n\\n\\n\\nn\\n${dnsHook}\\ny\\n' | "
+        "LEGO_CA_CERTIFICATES='${nodes.acme.test-support.acme.caCert}' "
+        "LEGO_DNS_PROPAGATION_DISABLE_ANS=true "
+        "LEGO_DNS_PROPAGATION_DISABLE_RNS=true "
+        "EXEC_POLLING_INTERVAL=1 EXEC_PROPAGATION_TIMEOUT=10 EXEC_SEQUENCE_INTERVAL=1 "
+        "misakactl configure"
     )
     assert "${dnsHook}" not in out
     assert site.succeed("stat -c '%a' /etc/misakas/credentials").strip() == "700"
     assert site.succeed("stat -c '%a' /etc/misakas/credentials/dns-token").strip() == "600"
+    gen_worker_tok = site.succeed("misakactl get site.worker_token").strip()
+    assert len(gen_worker_tok) == 64 and all(c in "0123456789abcdef" for c in gen_worker_tok)
+    assert site.succeed("jq -r '.worker.token' /etc/misakas/generated/misakas.json").strip() == gen_worker_tok
 
-    # 2. Issue real DNS-01 certificates via lego + Pebble + pebble-challtestsrv.
+    # 2. Verify issued DNS-01 certificates & permissions (also exercise misakas-acme.service).
     site.succeed("systemctl start misakas-acme.service")
     for host in ("${domain}", "${idpDomain}"):
         site.succeed(f"test -s /var/lib/misakas-acme/certificates/{host}.crt")
@@ -342,17 +361,15 @@ pkgs.testers.runNixOSTest {
     # Fetch Pebble's issued root CA so curl, Chromium, and oauth2-proxy trust the issued certs.
     site.succeed("curl -sf https://acme.test:15000/roots/0 -o /run/pebble-root.pem && chmod 0644 /run/pebble-root.pem")
 
-    # 3. Verify Kanidm + Misakas units & credentials layout.
+    # 3. Verify Kanidm + Misakas units & credentials layout (no auto-generated worker-token file).
     site.wait_for_unit("kanidm.service")
     site.wait_for_open_port(8443, timeout=30)
     site.wait_for_unit("misakas.service")
     site.wait_for_open_port(8787, timeout=30)
 
     assert site.succeed("stat -c '%a' /var/lib/misakas/credentials").strip() == "700"
-    assert site.succeed("stat -c '%a' /var/lib/misakas/credentials/worker-token").strip() == "600"
     assert site.succeed("stat -c '%a' /var/lib/misakas/credentials/site-ml-dsa-44.key").strip() == "600"
-    worker_tok = site.succeed("cat /var/lib/misakas/credentials/worker-token").strip()
-    assert len(worker_tok) == 64 and all(c in "0123456789abcdef" for c in worker_tok)
+    site.fail("test -e /var/lib/misakas/credentials/worker-token")
 
     # 4. Start Caddy and verify Kanidm TLS termination.
     site.succeed("systemctl start caddy.service")
@@ -360,8 +377,6 @@ pkgs.testers.runNixOSTest {
     assert site.succeed("curl -s --cacert /run/pebble-root.pem -o /dev/null -w '%{http_code}' https://${idpDomain}/status").strip() == "200"
 
     # 5. Provision OAuth2 client declaratively via misakactl (kanidm-provision) and start oauth2-proxy.
-    site.succeed("install -m 0644 /etc/misakas/stack-test-base.toml /etc/misakas/stack.toml")
-    site.succeed("misakactl render")
     site.succeed("misakactl bootstrap-kanidm")
     assert site.succeed("stat -c '%a' /etc/misakas/credentials/oauth2-client-secret").strip() == "600"
     assert site.succeed("stat -c '%a' /etc/misakas/credentials/oauth2-proxy.env").strip() == "600"

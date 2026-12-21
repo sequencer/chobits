@@ -54,6 +54,7 @@ let
       runtime_dir = cfg.site.runtimeDir;
       workspaces_dir = cfg.site.workspacesDir;
       managed_workers = cfg.site.managedWorkers;
+      worker_token = "";
       admins = cfg.site.admins;
       extra_config = cfg.site.extraConfig;
     };
@@ -168,6 +169,12 @@ in
         type = lib.types.bool;
         default = false;
         description = "Whether the Misakas server spawns and supervises local workers.";
+      };
+
+      workerTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Runtime path to a file containing the Misakas worker bearer token (`MISAKAS_WORKER_TOKEN`), loaded via systemd `LoadCredential`.";
       };
 
       admins = lib.mkOption {
@@ -388,6 +395,9 @@ in
       allowNonLoopback = lib.mkDefault cfg.site.allowNonLoopback;
       stateDir = lib.mkDefault cfg.site.stateDir;
       runtimeDir = lib.mkDefault cfg.site.runtimeDir;
+      workerTokenFile = lib.mkIf (cfg.site.workerTokenFile != null) (
+        lib.mkDefault cfg.site.workerTokenFile
+      );
       studioDist = lib.mkDefault "${cfg.studioPackage}/share/misakas/studio";
       extraEnvironment =
         {

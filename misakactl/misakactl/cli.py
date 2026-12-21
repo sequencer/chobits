@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-import getpass
-import grp
+import codecs
 import http.client
 import json
 import os
 import secrets
+import select
 import shutil
 import socket
 import ssl
 import struct
 import subprocess
 import sys
+import termios
 import time
+import tty
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +33,7 @@ from .render import (
 )
 from .schema import (
     atomic_write_text,
+    chgrp_best_effort,
     get_dotted,
     load_config,
     save_config,
@@ -64,14 +67,6 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 class _Ctx:
     config_path: Path
     output_dir: Path
-
-
-def _chgrp_best_effort(path: Path, group_name: str) -> None:
-    try:
-        gid = grp.getgrnam(group_name).gr_gid
-        os.chown(path, -1, gid)
-    except (KeyError, PermissionError):
-        pass
 
 
 def _parse_host_port(addr: str) -> tuple[str, int]:
@@ -146,7 +141,7 @@ def _ensure_kanidm_loopback_cert(cfg: dict[str, Any]) -> None:
         return
     chain.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(chain.parent, 0o750)
-    _chgrp_best_effort(chain.parent, "kanidm")
+    chgrp_best_effort(chain.parent, "kanidm")
     subprocess.run(
         [
             "openssl",
@@ -174,7 +169,7 @@ def _ensure_kanidm_loopback_cert(cfg: dict[str, Any]) -> None:
     )
     os.chmod(chain, 0o644)
     os.chmod(key, 0o640)
-    _chgrp_best_effort(key, "kanidm")
+    chgrp_best_effort(key, "kanidm")
 
 
 def _get_env_var(path: Path, key: str) -> str | None:
@@ -266,7 +261,7 @@ def _parse_recovered_password(stdout_text: str) -> str | None:
 def _recover_idm_admin_password(k_cfg: Path) -> str:
     if not k_cfg.is_file():
         raise click.ClickException(
-            f"Kanidm config not found at {k_cfg}; run `misakactl render` or pass --kanidm-config."
+            f"Kanidm config not found at {k_cfg}; run `misakactl configure` or pass --kanidm-config."
         )
     recover_proc = subprocess.run(
         ["runuser", "-u", "kanidm", "--", "kanidmd", "scripting", "recover-account", "-c", str(k_cfg), "idm_admin"],
@@ -645,6 +640,222 @@ def _write_dns_token(token_file: Path, raw_token: str) -> None:
     atomic_write_text(token_file, cleaned + "\n", mode=0o600)
 
 
+def _prompt_secret_masked(prompt: str, mask_char: str = "•") -> str:
+    """Read a secret string, echoing `mask_char` dots on interactive TTYs."""
+    if not sys.stdin.isatty():
+        line = sys.stdin.readline()
+        return line.rstrip("\r\n")
+
+    out = sys.stdout
+    dot = mask_char
+    try:
+        dot.encode(out.encoding or "utf-8")
+    except (LookupError, UnicodeEncodeError):
+        dot = "*"
+
+    out.write(prompt)
+    out.flush()
+
+    fd = sys.stdin.fileno()
+    old_attrs = termios.tcgetattr(fd)
+    decoder = codecs.getincrementaldecoder("utf-8")("ignore")
+    chars: list[str] = []
+    try:
+        tty.setraw(fd)
+        while True:
+            raw = os.read(fd, 1)
+            if not raw:
+                out.write("\r\n")
+                out.flush()
+                break
+            b0 = raw[0]
+            if b0 == 0x04:  # Ctrl-D / EOF
+                out.write("\r\n")
+                out.flush()
+                break
+            if b0 in (0x0D, 0x0A):  # Enter
+                out.write("\r\n")
+                out.flush()
+                break
+            if b0 == 0x03:  # Ctrl-C
+                out.write("\r\n")
+                out.flush()
+                raise click.Abort()
+            if b0 in (0x7F, 0x08):  # Backspace / Ctrl-H
+                decoder.reset()
+                if chars:
+                    chars.pop()
+                    out.write("\b \b")
+                    out.flush()
+                continue
+            if b0 == 0x15:  # Ctrl-U (clear line)
+                decoder.reset()
+                if chars:
+                    out.write("\b \b" * len(chars))
+                    out.flush()
+                    chars.clear()
+                continue
+            if b0 == 0x1B:  # Escape or ANSI sequence (e.g. arrow keys)
+                decoder.reset()
+                if select.select([fd], [], [], 0.02)[0]:
+                    nxt = os.read(fd, 1)
+                    if nxt == b"[":
+                        while select.select([fd], [], [], 0.02)[0]:
+                            seq = os.read(fd, 1)
+                            if not seq or (0x40 <= seq[0] <= 0x7E):
+                                break
+                continue
+            if b0 < 0x20:
+                decoder.reset()
+                continue
+
+            ch = decoder.decode(raw)
+            if ch:
+                for c in ch:
+                    chars.append(c)
+                    out.write(dot)
+                out.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    return "".join(chars)
+
+
+def _is_acme_related_key(key: str) -> bool:
+    parts = [p for p in key.split(".") if p]
+    return bool(parts) and parts[0] in ("acme", "domain", "idp_domain")
+
+
+def _acme_renew(
+    cfg: dict[str, Any],
+    *,
+    no_reload: bool = False,
+    caddy_unit: str = SYSTEMD_UNITS["caddy"],
+) -> None:
+    acme = cfg["acme"]
+    token_file = Path(acme["token_file"])
+    if not token_file.is_file():
+        raise click.ClickException(
+            f"DNS token file not found at {token_file}; run `misakactl configure` first."
+        )
+    token = token_file.read_text(encoding="utf-8").strip()
+    if not token:
+        raise click.ClickException(f"DNS token file {token_file} is empty.")
+
+    cert_dir = Path(acme["cert_dir"])
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env[acme["token_env_var"]] = token
+    prop_wait = (acme.get("propagation_wait") or "").strip()
+    if prop_wait and "LEGO_DNS_PROPAGATION_WAIT" not in env:
+        env["LEGO_DNS_PROPAGATION_WAIT"] = prop_wait
+
+    for domain in (cfg["domain"], cfg["idp_domain"]):
+        crt_path, key_path = lego_cert_paths(str(cert_dir), domain)
+        cmd = [
+            "lego",
+            "run",
+            "--accept-tos",
+            "--no-random-sleep",
+            "--email",
+            acme["email"],
+            "--path",
+            str(cert_dir),
+            "--dns",
+            acme["provider"],
+        ]
+        for resolver in acme.get("resolvers") or []:
+            cmd.extend(["--dns.resolvers", resolver])
+        custom_server = (acme.get("server") or "").strip()
+        if custom_server:
+            cmd.extend(["--server", custom_server])
+        elif acme.get("staging"):
+            cmd.extend(["--server", "https://acme-staging-v02.api.letsencrypt.org/directory"])
+        cmd.extend(["--domains", domain])
+        if crt_path.exists():
+            cmd.extend(["--renew-days", "30"])
+        subprocess.run(cmd, env=env, check=True)
+        os.chmod(cert_dir, 0o750)
+        chgrp_best_effort(cert_dir, "caddy")
+        certs_subdir = cert_dir / "certificates"
+        if certs_subdir.is_dir():
+            os.chmod(certs_subdir, 0o750)
+            chgrp_best_effort(certs_subdir, "caddy")
+        if crt_path.exists():
+            os.chmod(crt_path, 0o644)
+        if key_path.exists():
+            os.chmod(key_path, 0o640)
+            chgrp_best_effort(key_path, "caddy")
+
+    if not no_reload:
+        c_active, _ = _systemd_unit_state(caddy_unit)
+        if c_active == "active":
+            subprocess.run(["systemctl", "reload", caddy_unit], check=True)
+
+
+def _collect_doctor_checks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    checks: list[tuple[bool, str]] = []
+
+    errors = validate_config(cfg, strict=True)
+    checks.append((not errors, "strict schema validation" + (f": {errors[0]}" if errors else "")))
+
+    dns_file = Path(cfg["acme"]["token_file"])
+    if dns_file.is_file():
+        mode = dns_file.stat().st_mode & 0o777
+        checks.append((mode == 0o600, f"dns token {dns_file} (mode {oct(mode)})"))
+    else:
+        checks.append((False, f"dns token missing at {dns_file}"))
+
+    o2p_file = Path(cfg["oauth2_proxy"]["secrets_file"])
+    if o2p_file.is_file():
+        text = o2p_file.read_text(encoding="utf-8")
+        has_cookie = "OAUTH2_PROXY_COOKIE_SECRET=" in text
+        has_client = "OAUTH2_PROXY_CLIENT_SECRET=" in text
+        checks.append(
+            (
+                has_cookie and has_client,
+                f"oauth2-proxy secrets {o2p_file} (cookie={has_cookie}, client={has_client})",
+            )
+        )
+    else:
+        checks.append((False, f"oauth2-proxy secrets missing at {o2p_file}"))
+
+    k_chain = Path(cfg["kanidm"]["tls_chain"])
+    k_key = Path(cfg["kanidm"]["tls_key"])
+    checks.append((k_chain.is_file() and k_key.is_file(), f"kanidm loopback cert ({k_chain})"))
+
+    has_worker_tok = bool((cfg["site"].get("worker_token") or "").strip())
+    checks.append((has_worker_tok, "site.worker_token configured"))
+
+    if cfg["caddy"].get("enabled", True) and cfg["domain"]:
+        app_crt, _ = lego_cert_paths(cfg["acme"]["cert_dir"], cfg["domain"])
+        checks.append((app_crt.is_file(), f"TLS certificate ({app_crt})"))
+
+    proxy_sock = Path(cfg["site"]["runtime_dir"]) / "proxy" / "http.sock"
+    checks.append((proxy_sock.exists(), f"proxy socket ({proxy_sock})"))
+
+    for host_key in ("domain", "idp_domain"):
+        host_val = (cfg.get(host_key) or "").strip()
+        if host_val:
+            try:
+                socket.getaddrinfo(host_val, None)
+                checks.append((True, f"DNS resolution for {host_val}"))
+            except OSError as exc:
+                checks.append((False, f"DNS resolution for {host_val}: {exc}"))
+
+    prop_wait = (cfg.get("acme", {}).get("propagation_wait") or "").strip()
+    if prop_wait:
+        checks.append((True, f"acme.propagation_wait configured ({prop_wait})"))
+    else:
+        intercepted, reason = _check_udp53_interception(cfg)
+        suffix = " (consider: misakactl set acme.propagation_wait 30s)" if intercepted else ""
+        checks.append((not intercepted, f"DNS UDP/53 check: {reason}{suffix}"))
+
+    for binary in ("misakas", "caddy", "lego", "kanidmd", "kanidm-provision", "oauth2-proxy", "openssl"):
+        checks.append((shutil.which(binary) is not None, f"binary '{binary}' in PATH"))
+
+    return [{"ok": ok, "message": msg} for ok, msg in checks]
+
+
 def _cert_expiry(crt_path: Path) -> str | None:
     if not crt_path.is_file() or not shutil.which("openssl"):
         return None
@@ -768,11 +979,13 @@ def cli(ctx: click.Context, config_path: Path, output_dir: Path) -> None:
     ctx.obj = _Ctx(config_path=config_path, output_dir=output_dir)
 
 
-@cli.command("init")
+@cli.command("configure")
 @click.pass_obj
-def cmd_init(obj: _Ctx) -> None:
-    """Interactively initialize stack.toml and optionally save the DNS API token."""
+def cmd_configure(obj: _Ctx) -> None:
+    """Interactively configure stack.toml, render service configs, and run setup tasks."""
+    is_first_configure = not obj.config_path.exists()
     cfg = load_config(obj.config_path)
+
     prompts = [
         ("domain", "Primary Studio HTTPS domain (e.g. misakas.example.com)"),
         ("idp_domain", "Kanidm IdP HTTPS domain (e.g. id.example.com)"),
@@ -798,12 +1011,25 @@ def cmd_init(obj: _Ctx) -> None:
             if click.confirm("Set acme.propagation_wait = 30s to skip local UDP/53 polling?", default=True):
                 cfg["acme"]["propagation_wait"] = "30s"
 
+    generated_worker_token = False
+    if not (cfg["site"].get("worker_token") or "").strip():
+        cfg["site"]["worker_token"] = secrets.token_hex(32)
+        generated_worker_token = True
+
     save_config(obj.config_path, cfg)
     click.echo(f"Saved {obj.config_path}")
+    if generated_worker_token:
+        click.echo("Generated new Misakas worker token (view with: misakactl get site.worker_token)")
 
-    token = getpass.getpass("DNS API token (leave empty to skip): ")
+    token_file = Path(cfg["acme"]["token_file"])
+    has_existing_token = token_file.is_file() and bool(token_file.read_text(encoding="utf-8").strip())
+    token_prompt = (
+        "DNS API token (leave empty to keep existing): "
+        if has_existing_token
+        else "DNS API token (leave empty to skip): "
+    )
+    token = _prompt_secret_masked(token_prompt)
     if token.strip():
-        token_file = Path(cfg["acme"]["token_file"])
         _write_dns_token(token_file, token)
         click.echo(f"Saved DNS token (mode 0600) to {token_file}")
 
@@ -814,10 +1040,37 @@ def cmd_init(obj: _Ctx) -> None:
             click.echo(f"  - {err}", err=True)
         return
 
-    render_stack(cfg, obj.output_dir)
-    click.echo(f"Rendered configs into {obj.output_dir}")
+    if not click.confirm(f"Render service configs into {obj.output_dir}?", default=True):
+        return
+
+    written = render_stack(cfg, obj.output_dir)
+    for path in written.values():
+        click.echo(f"Rendered {path}")
     if sync_local_hosts(cfg):
         click.echo("Updated /etc/hosts")
+
+    _prepare_runtime_credentials(cfg)
+
+    if is_first_configure:
+        k_host, k_port = _parse_host_port(cfg["kanidm"]["bind_address"])
+        k_reachable, _ = _probe_tcp(k_host, k_port, timeout=1.0)
+        if not k_reachable and shutil.which("systemctl"):
+            k_active, _ = _systemd_unit_state(SYSTEMD_UNITS["kanidm"])
+            if k_active != "active":
+                subprocess.run(["systemctl", "start", SYSTEMD_UNITS["kanidm"]], check=True)
+        click.echo("Bootstrapping Kanidm OAuth2 client...")
+        _bootstrap_kanidm(cfg, obj.output_dir)
+        click.echo("Provisioned Kanidm OAuth2 client and synced oauth2-proxy secrets.")
+
+    if cfg["caddy"].get("enabled", True):
+        if token_file.is_file():
+            click.echo("Running ACME certificate issuance/renewal...")
+            _acme_renew(cfg)
+        else:
+            click.echo(
+                f"Note: skipping ACME certificate renewal because DNS token file is missing at {token_file}.",
+                err=True,
+            )
 
 
 @cli.command("set")
@@ -828,11 +1081,27 @@ def cmd_set(obj: _Ctx, key: str, value: str) -> None:
     """Set a dotted configuration KEY to VALUE and validate against the schema."""
     cfg = load_config(obj.config_path)
     try:
+        prev_val = get_dotted(cfg, key)
+    except KeyError:
+        prev_val = None
+    try:
         updated = set_dotted(cfg, key, value)
     except (KeyError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     save_config(obj.config_path, updated)
-    click.echo(f"{key} = {json.dumps(get_dotted(updated, key))}")
+    new_val = get_dotted(updated, key)
+    click.echo(f"{key} = {json.dumps(new_val)}")
+
+    if (
+        _is_acme_related_key(key)
+        and new_val != prev_val
+        and updated["caddy"].get("enabled", True)
+        and not validate_config(updated, strict=True)
+        and Path(updated["acme"]["token_file"]).is_file()
+    ):
+        render_stack(updated, obj.output_dir)
+        click.echo("ACME-related setting changed; running certificate renewal...")
+        _acme_renew(updated)
 
 
 @cli.command("get")
@@ -850,76 +1119,6 @@ def cmd_get(obj: _Ctx, key: str | None, as_json: bool) -> None:
         click.echo(json.dumps(val, indent=2))
     else:
         click.echo(val)
-
-
-@cli.command("validate")
-@click.option("--strict", is_flag=True, help="Also require non-empty domains and ACME settings.")
-@click.pass_obj
-def cmd_validate(obj: _Ctx, strict: bool) -> None:
-    """Validate stack.toml against schema/stack.schema.json."""
-    cfg = load_config(obj.config_path)
-    errors = validate_config(cfg, strict=strict)
-    if errors:
-        for err in errors:
-            click.echo(f"ERROR: {err}", err=True)
-        sys.exit(1)
-    click.echo("Configuration valid.")
-
-
-@cli.command("set-dns-token")
-@click.option("--provider", default=None, help="Optionally update acme.provider.")
-@click.option("--env-var", default=None, help="Optionally update acme.token_env_var.")
-@click.option(
-    "--token-file",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="Target path for mode-0600 DNS token (overrides acme.token_file).",
-)
-@click.option("--stdin", "from_stdin", is_flag=True, help="Read token from stdin instead of TTY prompt.")
-@click.pass_obj
-def cmd_set_dns_token(
-    obj: _Ctx,
-    provider: str | None,
-    env_var: str | None,
-    token_file: Path | None,
-    from_stdin: bool,
-) -> None:
-    """Prompt securely (askpass-style) for the DNS API token and save it with mode 0600."""
-    cfg = load_config(obj.config_path)
-    changed = False
-    if provider is not None:
-        cfg = set_dotted(cfg, "acme.provider", provider)
-        changed = True
-    if env_var is not None:
-        cfg = set_dotted(cfg, "acme.token_env_var", env_var)
-        changed = True
-    if token_file is not None:
-        cfg = set_dotted(cfg, "acme.token_file", str(token_file))
-        changed = True
-    if changed:
-        save_config(obj.config_path, cfg)
-
-    target = token_file or Path(cfg["acme"]["token_file"])
-    raw = sys.stdin.read() if from_stdin else getpass.getpass("DNS API token: ")
-    _write_dns_token(target, raw)
-    click.echo(f"Wrote DNS token (mode 0600) to {target}")
-
-
-@cli.command("render")
-@click.pass_obj
-def cmd_render(obj: _Ctx) -> None:
-    """Validate stack.toml strictly and render service configuration files."""
-    cfg = load_config(obj.config_path)
-    errors = validate_config(cfg, strict=True)
-    if errors:
-        for err in errors:
-            click.echo(f"ERROR: {err}", err=True)
-        sys.exit(1)
-    written = render_stack(cfg, obj.output_dir)
-    for path in written.values():
-        click.echo(f"Rendered {path}")
-    if sync_local_hosts(cfg):
-        click.echo("Updated /etc/hosts")
 
 
 @cli.command("bootstrap-kanidm")
@@ -1146,65 +1345,7 @@ def cmd_acme_renew(obj: _Ctx, no_reload: bool, caddy_unit: str) -> None:
             click.echo(f"ERROR: {err}", err=True)
         sys.exit(1)
 
-    acme = cfg["acme"]
-    token_file = Path(acme["token_file"])
-    if not token_file.is_file():
-        raise click.ClickException(
-            f"DNS token file not found at {token_file}; run `misakactl set-dns-token` first."
-        )
-    token = token_file.read_text(encoding="utf-8").strip()
-    if not token:
-        raise click.ClickException(f"DNS token file {token_file} is empty.")
-
-    cert_dir = Path(acme["cert_dir"])
-    cert_dir.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env[acme["token_env_var"]] = token
-    prop_wait = (acme.get("propagation_wait") or "").strip()
-    if prop_wait and "LEGO_DNS_PROPAGATION_WAIT" not in env:
-        env["LEGO_DNS_PROPAGATION_WAIT"] = prop_wait
-
-    for domain in (cfg["domain"], cfg["idp_domain"]):
-        crt_path, key_path = lego_cert_paths(str(cert_dir), domain)
-        cmd = [
-            "lego",
-            "run",
-            "--accept-tos",
-            "--no-random-sleep",
-            "--email",
-            acme["email"],
-            "--path",
-            str(cert_dir),
-            "--dns",
-            acme["provider"],
-        ]
-        for resolver in acme.get("resolvers") or []:
-            cmd.extend(["--dns.resolvers", resolver])
-        custom_server = (acme.get("server") or "").strip()
-        if custom_server:
-            cmd.extend(["--server", custom_server])
-        elif acme.get("staging"):
-            cmd.extend(["--server", "https://acme-staging-v02.api.letsencrypt.org/directory"])
-        cmd.extend(["--domains", domain])
-        if crt_path.exists():
-            cmd.extend(["--renew-days", "30"])
-        subprocess.run(cmd, env=env, check=True)
-        os.chmod(cert_dir, 0o750)
-        _chgrp_best_effort(cert_dir, "caddy")
-        certs_subdir = cert_dir / "certificates"
-        if certs_subdir.is_dir():
-            os.chmod(certs_subdir, 0o750)
-            _chgrp_best_effort(certs_subdir, "caddy")
-        if crt_path.exists():
-            os.chmod(crt_path, 0o644)
-        if key_path.exists():
-            os.chmod(key_path, 0o640)
-            _chgrp_best_effort(key_path, "caddy")
-
-    if not no_reload:
-        c_active, _ = _systemd_unit_state(caddy_unit)
-        if c_active == "active":
-            subprocess.run(["systemctl", "reload", caddy_unit], check=True)
+    _acme_renew(cfg, no_reload=no_reload, caddy_unit=caddy_unit)
 
 
 def _prepare_runtime_credentials(cfg: dict[str, Any]) -> None:
@@ -1317,12 +1458,22 @@ def cmd_restart(obj: _Ctx) -> None:
 @click.option("--json", "as_json", is_flag=True, help="Output status as JSON.")
 @click.pass_obj
 def cmd_status(obj: _Ctx, as_json: bool) -> None:
-    """Report systemd state and live readiness/health for all 4 stack components."""
+    """Run diagnostic checks and report systemd state and live health for all 4 stack components."""
     cfg = load_config(obj.config_path)
+    checks = _collect_doctor_checks(cfg)
     report = _collect_status(cfg)
     if as_json:
-        click.echo(json.dumps(report, indent=2))
+        payload = {
+            "healthy": report["healthy"],
+            "checks": checks,
+            "components": report["components"],
+        }
+        click.echo(json.dumps(payload, indent=2))
     else:
+        for chk in checks:
+            prefix = "[OK]  " if chk["ok"] else "[WARN]"
+            click.echo(f"{prefix} {chk['message']}")
+        click.echo("")
         click.echo(f"{'COMPONENT':<14} {'UNIT':<30} {'STATE':<18} {'HEALTH':<8} DETAIL")
         for comp in report["components"]:
             state = f"{comp['active_state']}({comp['sub_state']})"
@@ -1332,76 +1483,6 @@ def cmd_status(obj: _Ctx, as_json: bool) -> None:
             )
     if not report["healthy"]:
         sys.exit(1)
-
-
-@cli.command("doctor")
-@click.pass_obj
-def cmd_doctor(obj: _Ctx) -> None:
-    """Check prerequisites, secret permissions, certificates, and binaries."""
-    cfg = load_config(obj.config_path)
-    checks: list[tuple[bool, str]] = []
-
-    errors = validate_config(cfg, strict=True)
-    checks.append((not errors, "strict schema validation" + (f": {errors[0]}" if errors else "")))
-
-    dns_file = Path(cfg["acme"]["token_file"])
-    if dns_file.is_file():
-        mode = dns_file.stat().st_mode & 0o777
-        checks.append((mode == 0o600, f"dns token {dns_file} (mode {oct(mode)})"))
-    else:
-        checks.append((False, f"dns token missing at {dns_file}"))
-
-    o2p_file = Path(cfg["oauth2_proxy"]["secrets_file"])
-    if o2p_file.is_file():
-        text = o2p_file.read_text(encoding="utf-8")
-        has_cookie = "OAUTH2_PROXY_COOKIE_SECRET=" in text
-        has_client = "OAUTH2_PROXY_CLIENT_SECRET=" in text
-        checks.append(
-            (
-                has_cookie and has_client,
-                f"oauth2-proxy secrets {o2p_file} (cookie={has_cookie}, client={has_client})",
-            )
-        )
-    else:
-        checks.append((False, f"oauth2-proxy secrets missing at {o2p_file}"))
-
-    k_chain = Path(cfg["kanidm"]["tls_chain"])
-    k_key = Path(cfg["kanidm"]["tls_key"])
-    checks.append((k_chain.is_file() and k_key.is_file(), f"kanidm loopback cert ({k_chain})"))
-
-    worker_tok = Path(cfg["site"]["state_dir"]) / "credentials" / "worker-token"
-    checks.append((worker_tok.is_file(), f"misakas worker-token ({worker_tok})"))
-
-    if cfg["caddy"].get("enabled", True) and cfg["domain"]:
-        app_crt, _ = lego_cert_paths(cfg["acme"]["cert_dir"], cfg["domain"])
-        checks.append((app_crt.is_file(), f"TLS certificate ({app_crt})"))
-
-    proxy_sock = Path(cfg["site"]["runtime_dir"]) / "proxy" / "http.sock"
-    checks.append((proxy_sock.exists(), f"proxy socket ({proxy_sock})"))
-
-    for host_key in ("domain", "idp_domain"):
-        host_val = (cfg.get(host_key) or "").strip()
-        if host_val:
-            try:
-                socket.getaddrinfo(host_val, None)
-                checks.append((True, f"DNS resolution for {host_val}"))
-            except OSError as exc:
-                checks.append((False, f"DNS resolution for {host_val}: {exc}"))
-
-    prop_wait = (cfg.get("acme", {}).get("propagation_wait") or "").strip()
-    if prop_wait:
-        checks.append((True, f"acme.propagation_wait configured ({prop_wait})"))
-    else:
-        intercepted, reason = _check_udp53_interception(cfg)
-        suffix = " (consider: misakactl set acme.propagation_wait 30s)" if intercepted else ""
-        checks.append((not intercepted, f"DNS UDP/53 check: {reason}{suffix}"))
-
-    for binary in ("misakas", "caddy", "lego", "kanidmd", "kanidm-provision", "oauth2-proxy", "openssl"):
-        checks.append((shutil.which(binary) is not None, f"binary '{binary}' in PATH"))
-
-    for ok, msg in checks:
-        prefix = "[OK]  " if ok else "[WARN]"
-        click.echo(f"{prefix} {msg}")
 
 
 def main() -> None:

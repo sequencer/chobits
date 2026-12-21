@@ -608,10 +608,10 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Optional runtime path to a file containing the raw bearer token shared between the Misakas
-        site server and its HTTP workers (`MISAKAS_WORKER_TOKEN`). Loaded via systemd `LoadCredential`
-        so secrets are not written into `/nix/store`. When omitted, `misakas` generates and persists
-        `<stateDir>/credentials/worker-token` (`0600`) on first start.
+        Runtime path to a file containing the raw bearer token shared between the Misakas site
+        server and its HTTP workers (`MISAKAS_WORKER_TOKEN`). Loaded via systemd `LoadCredential`
+        so secrets are not written into `/nix/store`. Required unless `worker.token` or
+        `MISAKAS_WORKER_TOKEN` is supplied via config or `environmentFile`.
       '';
     };
 

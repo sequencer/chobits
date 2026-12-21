@@ -101,17 +101,10 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
 
     misakas::init_logging(config.log_filter())?;
 
-    let mut site = config.site()?;
+    let site = config.site()?;
+    site.validate_worker_token()?;
     std::fs::create_dir_all(&site.state_dir)
         .with_context(|| format!("Creating state directory {}", site.state_dir.display()))?;
-    let generated_worker_token = site.load_or_create_worker_token()?;
-    if generated_worker_token && let Some(tok) = site.worker_token.as_deref() {
-        tracing::warn!(
-            path = %site.worker_token_path().display(),
-            worker_token = %tok,
-            "Generated new worker token on first startup (saved with mode 0600); copy it to external workers as MISAKAS_WORKER_TOKEN"
-        );
-    }
 
     let local_listener = tokio::net::TcpListener::bind(site.listen_addr).await?;
     let local_addr = local_listener.local_addr()?;
