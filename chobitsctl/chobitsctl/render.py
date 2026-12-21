@@ -30,6 +30,11 @@ def lego_cert_paths(cert_dir: str, domain: str) -> tuple[Path, Path]:
     return base / f"{stem}.crt", base / f"{stem}.key"
 
 
+def is_remote_kanidm(cfg: dict[str, Any]) -> bool:
+    """Return True when the stack authenticates against an external remote Kanidm IdP."""
+    return bool((cfg.get("kanidm") or {}).get("use_remote", False))
+
+
 def kanidm_issuer_url(cfg: dict[str, Any]) -> str:
     """Compute the Kanidm OIDC issuer URL for the Chobits OAuth2 client."""
     idp_domain = cfg["idp_domain"]
@@ -125,6 +130,7 @@ def render_caddyfile(cfg: dict[str, Any]) -> str:
     o2p_addr = cfg["oauth2_proxy"]["http_address"]
     proxy_sock = f"{cfg['site']['runtime_dir'].rstrip('/')}/proxy/http.sock"
     issuer = kanidm_issuer_url(cfg)
+    remote_kanidm = is_remote_kanidm(cfg)
 
     lines = [
         HEADER.rstrip("\n"),
@@ -134,44 +140,53 @@ def render_caddyfile(cfg: dict[str, Any]) -> str:
         f"  https_port {caddy['https_port']}",
         "}",
         "",
-        f"https://{idp_domain} {{",
-        f"  tls {idp_crt} {idp_key}",
-        f"  reverse_proxy https://{kanidm_addr} {{",
-        "    transport http {",
-        "      tls_insecure_skip_verify",
-        "    }",
-        "  }",
-        "}",
-        "",
-        f"https://{domain} {{",
-        f"  tls {app_crt} {app_key}",
-        "  request_header -x-chobits-*",
-        "  request_header -x-auth-*",
-        "",
-        "  handle /oauth2/* {",
-        f"    reverse_proxy {o2p_addr}",
-        "  }",
-        "",
-        "  handle {",
-        f"    forward_auth {o2p_addr} {{",
-        "      uri /oauth2/auth",
-        "      copy_headers X-Auth-Request-User X-Auth-Request-Email",
-        "      @unauthorized status 401",
-        "      handle_response @unauthorized {",
-        "        redir * /oauth2/start?rd={uri}",
-        "      }",
-        "    }",
-        "",
-        f"    reverse_proxy unix/{proxy_sock} {{",
-        f'      header_up X-Auth-Issuer "{issuer}"',
-        "      header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}",
-        "      flush_interval -1",
-        "    }",
-        "  }",
-        "}",
-        "",
-        "import /etc/chobits/Caddyfile.d/*.caddy",
     ]
+    if not remote_kanidm:
+        lines.extend(
+            [
+                f"https://{idp_domain} {{",
+                f"  tls {idp_crt} {idp_key}",
+                f"  reverse_proxy https://{kanidm_addr} {{",
+                "    transport http {",
+                "      tls_insecure_skip_verify",
+                "    }",
+                "  }",
+                "}",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            f"https://{domain} {{",
+            f"  tls {app_crt} {app_key}",
+            "  request_header -x-chobits-*",
+            "  request_header -x-auth-*",
+            "",
+            "  handle /oauth2/* {",
+            f"    reverse_proxy {o2p_addr}",
+            "  }",
+            "",
+            "  handle {",
+            f"    forward_auth {o2p_addr} {{",
+            "      uri /oauth2/auth",
+            "      copy_headers X-Auth-Request-User X-Auth-Request-Email",
+            "      @unauthorized status 401",
+            "      handle_response @unauthorized {",
+            "        redir * /oauth2/start?rd={uri}",
+            "      }",
+            "    }",
+            "",
+            f"    reverse_proxy unix/{proxy_sock} {{",
+            f'      header_up X-Auth-Issuer "{issuer}"',
+            "      header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}",
+            "      flush_interval -1",
+            "    }",
+            "  }",
+            "}",
+            "",
+            "import /etc/chobits/Caddyfile.d/*.caddy",
+        ]
+    )
     extra = (caddy.get("extra_config") or "").strip()
     if extra:
         lines.extend(["", extra])
@@ -180,7 +195,7 @@ def render_caddyfile(cfg: dict[str, Any]) -> str:
 
 def render_acme_env(cfg: dict[str, Any]) -> str:
     acme = cfg["acme"]
-    domains = f"{cfg['domain']},{cfg['idp_domain']}"
+    domains = cfg["domain"] if is_remote_kanidm(cfg) else f"{cfg['domain']},{cfg['idp_domain']}"
     resolvers = ",".join(acme.get("resolvers") or [])
     pairs = {
         "LEGO_EMAIL": acme["email"],
@@ -272,7 +287,12 @@ def sync_local_hosts(cfg: dict[str, Any], hosts_path: Path = Path("/etc/hosts"))
         existing = "127.0.0.1 localhost\n::1 localhost\n"
 
     kept = _strip_managed_hosts_block(existing.splitlines())
-    hosts = [h for h in dict.fromkeys([cfg["domain"].strip(), cfg["idp_domain"].strip()]) if h]
+    candidate_hosts = (
+        [cfg["domain"].strip()]
+        if is_remote_kanidm(cfg)
+        else [cfg["domain"].strip(), cfg["idp_domain"].strip()]
+    )
+    hosts = [h for h in dict.fromkeys(candidate_hosts) if h]
     if not hosts:
         return False
 
@@ -294,14 +314,16 @@ def sync_local_hosts(cfg: dict[str, Any], hosts_path: Path = Path("/etc/hosts"))
 
 def render_outputs(cfg: dict[str, Any]) -> dict[str, str]:
     """Render all service configuration files in memory without touching disk."""
-    return {
+    outputs: dict[str, str] = {
         "chobits.json": render_chobits_json(cfg),
-        "kanidm.toml": render_kanidm_toml(cfg),
-        "kanidm-provision.json": render_kanidm_provision(cfg),
-        "oauth2-proxy.cfg": render_oauth2_proxy_cfg(cfg),
-        "Caddyfile": render_caddyfile(cfg),
-        "acme.env": render_acme_env(cfg),
     }
+    if not is_remote_kanidm(cfg):
+        outputs["kanidm.toml"] = render_kanidm_toml(cfg)
+        outputs["kanidm-provision.json"] = render_kanidm_provision(cfg)
+    outputs["oauth2-proxy.cfg"] = render_oauth2_proxy_cfg(cfg)
+    outputs["Caddyfile"] = render_caddyfile(cfg)
+    outputs["acme.env"] = render_acme_env(cfg)
+    return outputs
 
 
 def _target_gid(group_name: str) -> int | None:
@@ -384,6 +406,14 @@ def sync_rendered_stack(
                 changed = _ensure_group(target, want_group) or changed
             if changed:
                 changed_paths.append(target)
+
+    if is_remote_kanidm(cfg) and output_dir.is_dir():
+        for obsolete_name in ("kanidm.toml", "kanidm-provision.json"):
+            obsolete_path = output_dir / obsolete_name
+            if obsolete_path.exists() or obsolete_path.is_symlink():
+                if not dry_run:
+                    obsolete_path.unlink(missing_ok=True)
+                changed_paths.append(obsolete_path)
 
     return all_paths, changed_paths
 

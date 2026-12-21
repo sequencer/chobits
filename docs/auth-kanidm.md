@@ -158,5 +158,32 @@ WHERE issuer = 'local' AND subject = 'local-owner';
 SQL
 ```
 
+---
+
+## 3. Sharing a Remote Kanidm Across Canary or Multi-Host NixOS Fleets (`kanidm.useRemote`)
+
+When running a Canary instance (`canary.chobits.team.example.com`) or multiple NixOS Chobits hosts that authenticate against one central Kanidm IdP (`id.team.example.com`), register a dedicated OAuth2 client (e.g. `chobits-canary`) on the central Kanidm host and set `kanidm.useRemote = true` (`kanidm.use_remote = true` in `stack.toml`):
+
+```nix
+services.chobits.stack = {
+  enable = true;
+  domain = "canary.chobits.team.example.com";
+  idpDomain = "id.team.example.com";
+  kanidm = {
+    useRemote = true;
+    oauth2ClientId = "chobits-canary";
+  };
+  site.id = "canary";
+  acme = {
+    email = "admin@team.example.com";
+    provider = "cloudflare";
+    tokenEnvVar = "CF_DNS_API_TOKEN";
+  };
+};
+```
+
+With `useRemote = true`, the node disables its local `kanidmd` server, loopback certificate generator, and `idpDomain` Caddy virtual host / ACME renewal while keeping `oauth2-proxy` and `X-Auth-Issuer` bound to the remote Kanidm issuer (`https://id.team.example.com/oauth2/openid/chobits-canary`).
+
+
 4. Add `"oidc:https://id.team.example.com/oauth2/openid/chobits|<kanidm-sub-uuid>"` (or your `<name>@<site>~<id>` address) to `CHOBITS_SITE_ADMINS` / `site.admins`.
 5. Start `chobits`.

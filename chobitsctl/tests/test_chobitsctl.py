@@ -1197,6 +1197,137 @@ secrets_file = "{root / 'creds' / 'oauth2-proxy.env'}"
             self.assertEqual(ro_res2.status, "unchanged")
             self.assertEqual(ro_res2.rendered_files, [])
 
+    def test_remote_kanidm_mode_renders_probes_and_skips_local_kanidm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            out_dir = root / "generated"
+
+            # First render in local Kanidm mode so kanidm.toml & kanidm-provision.json exist on disk
+            local_written = render_stack(cfg, out_dir)
+            self.assertIn("kanidm.toml", local_written)
+            self.assertTrue((out_dir / "kanidm.toml").is_file())
+            self.assertTrue((out_dir / "kanidm-provision.json").is_file())
+
+            # Switch to kanidm.use_remote = True (Canary / Fleet node sharing Prod Kanidm)
+            cfg = set_dotted(cfg, "kanidm.use_remote", "true")
+            cfg = set_dotted(cfg, "kanidm.oauth2_client_id", "chobits-canary")
+            cfg["domain"] = "canary.chobits.example.com"
+            cfg["local_hosts"] = True
+
+            remote_written = render_stack(cfg, out_dir)
+            self.assertEqual(
+                set(remote_written.keys()),
+                {"chobits.json", "oauth2-proxy.cfg", "Caddyfile", "acme.env"},
+            )
+            # Stale local Kanidm files are removed so ConditionPathExists keeps chobits-kanidm inactive
+            self.assertFalse((out_dir / "kanidm.toml").exists())
+            self.assertFalse((out_dir / "kanidm-provision.json").exists())
+
+            caddy_text = (out_dir / "Caddyfile").read_text(encoding="utf-8")
+            self.assertIn("https://canary.chobits.example.com {", caddy_text)
+            self.assertNotIn("https://id.example.com {", caddy_text)
+            self.assertIn(
+                'header_up X-Auth-Issuer "https://id.example.com/oauth2/openid/chobits-canary"',
+                caddy_text,
+            )
+
+            acme_text = (out_dir / "acme.env").read_text(encoding="utf-8")
+            self.assertIn("CHOBITS_ACME_DOMAINS=canary.chobits.example.com", acme_text)
+            self.assertNotIn("id.example.com", acme_text)
+
+            hosts_file = root / "hosts"
+            self.assertTrue(sync_local_hosts(cfg, hosts_path=hosts_file))
+            hosts_text = hosts_file.read_text(encoding="utf-8")
+            self.assertIn("127.0.0.1 canary.chobits.example.com", hosts_text)
+            self.assertNotIn("id.example.com", hosts_text)
+
+            # Verify `chobitsctl up` fails clearly if OAUTH2_PROXY_CLIENT_SECRET is missing,
+            # and succeeds without touching chobits-kanidm.service once secret is provided.
+            cfg_path = root / "stack.toml"
+            save_config(cfg_path, cfg)
+            runner = CliRunner()
+
+            # Cert present for domain ONLY (idp_domain cert is NOT required when use_remote=True)
+            certs_dir = Path(cfg["acme"]["cert_dir"]) / "certificates"
+            certs_dir.mkdir(parents=True, exist_ok=True)
+            (certs_dir / "canary.chobits.example.com.crt").write_text("crt", encoding="utf-8")
+            (certs_dir / "canary.chobits.example.com.key").write_text("key", encoding="utf-8")
+
+            with (
+                mock.patch("chobitsctl.cli.sync_local_hosts", return_value=False),
+                mock.patch("chobitsctl.cli.socket.getaddrinfo", return_value=[]),
+                mock.patch("chobitsctl.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as run_mock,
+            ):
+                missing_sec = runner.invoke(
+                    cli, ["--config", str(cfg_path), "--output-dir", str(out_dir), "up"]
+                )
+            self.assertNotEqual(missing_sec.exit_code, 0)
+            self.assertIn("OAUTH2_PROXY_CLIENT_SECRET is missing", missing_sec.output)
+
+            secrets_path = Path(cfg["oauth2_proxy"]["secrets_file"])
+            secrets_path.parent.mkdir(parents=True, exist_ok=True)
+            secrets_path.write_text(
+                "OAUTH2_PROXY_COOKIE_SECRET=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+                "OAUTH2_PROXY_CLIENT_SECRET=remote-prod-kanidm-secret\n",
+                encoding="utf-8",
+            )
+            os.chmod(secrets_path, 0o600)
+
+            with (
+                mock.patch("chobitsctl.cli.sync_local_hosts", return_value=False),
+                mock.patch("chobitsctl.cli.socket.getaddrinfo", return_value=[]),
+                mock.patch("chobitsctl.cli._bootstrap_kanidm") as boot_mock,
+                mock.patch("chobitsctl.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as run_mock,
+            ):
+                up_res = runner.invoke(
+                    cli, ["--config", str(cfg_path), "--output-dir", str(out_dir), "up"]
+                )
+            self.assertEqual(up_res.exit_code, 0, up_res.output)
+            boot_mock.assert_not_called()
+            self.assertEqual(
+                [call.args[0] for call in run_mock.call_args_list],
+                [
+                    ["systemctl", "start", "chobits-caddy.service", "chobits-acme.timer"],
+                    ["systemctl", "start", "chobits-oauth2-proxy.service", "chobits.service"],
+                ],
+            )
+            # Loopback Kanidm cert was never created
+            self.assertFalse(Path(cfg["kanidm"]["tls_chain"]).exists())
+
+            # Verify `chobitsctl status --json` probes remote OIDC discovery endpoint
+            oidc_srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+            tcp_srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+            o2p_srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+            sock_dir = root / "run" / "proxy"
+            sock_dir.mkdir(parents=True, exist_ok=True)
+            unix_srv = _UnixServer(str(sock_dir / "http.sock"), _OkHandler)
+            for srv in (oidc_srv, tcp_srv, o2p_srv, unix_srv):
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                cfg["caddy"]["enabled"] = False
+                cfg["kanidm"]["origin"] = f"http://127.0.0.1:{oidc_srv.server_port}"
+                cfg["site"]["listen_addr"] = f"127.0.0.1:{tcp_srv.server_port}"
+                cfg["oauth2_proxy"]["http_address"] = f"127.0.0.1:{o2p_srv.server_port}"
+                save_config(cfg_path, cfg)
+
+                with (
+                    mock.patch("chobitsctl.cli._systemd_unit_state", return_value=("active", "running")),
+                    mock.patch("chobitsctl.cli._check_udp53_interception", return_value=(False, "ok")),
+                ):
+                    st_res = runner.invoke(cli, ["--config", str(cfg_path), "status", "--json"])
+                self.assertEqual(st_res.exit_code, 0, st_res.output)
+                report = json.loads(st_res.output)
+                self.assertTrue(report["healthy"])
+                by_name = {c["name"]: c for c in report["components"]}
+                self.assertEqual(by_name["kanidm"]["unit"], "remote")
+                self.assertTrue(by_name["kanidm"]["healthy"])
+                self.assertIn("/.well-known/openid-configuration -> 200", by_name["kanidm"]["detail"])
+            finally:
+                for srv in (oidc_srv, tcp_srv, o2p_srv, unix_srv):
+                    srv.shutdown()
+                    srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@ import click
 
 from .migrate import MigrationError, migrate_and_render
 from .render import (
+    is_remote_kanidm,
     kanidm_issuer_url,
     lego_cert_paths,
     oauth2_client_secret_path,
@@ -114,6 +115,39 @@ def _probe_unix_http(sock_path: str, path: str, timeout: float = 2.0) -> tuple[b
         return ok, f"unix://{sock_path}{path} -> {resp.status}"
     except OSError as exc:
         return False, f"unix://{sock_path}{path}: {exc}"
+    finally:
+        conn.close()
+
+
+def _probe_remote_oidc(cfg: dict[str, Any], timeout: float = 3.0) -> tuple[bool, str]:
+    url = f"{kanidm_issuer_url(cfg)}/.well-known/openid-configuration"
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    if not host:
+        return False, f"invalid OIDC discovery URL: {url}"
+    is_https = parsed.scheme == "https"
+    port = parsed.port or (443 if is_https else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    conn: http.client.HTTPConnection
+    if is_https:
+        conn = http.client.HTTPSConnection(
+            host,
+            port,
+            timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        ok = 200 <= resp.status < 300
+        return ok, f"{url} -> {resp.status}"
+    except OSError as exc:
+        return False, f"{url}: {exc}"
     finally:
         conn.close()
 
@@ -723,7 +757,14 @@ def _prompt_secret_masked(prompt: str, mask_char: str = "•") -> str:
 
 def _is_acme_related_key(key: str) -> bool:
     parts = [p for p in key.split(".") if p]
-    return bool(parts) and parts[0] in ("acme", "domain", "idp_domain")
+    if not parts:
+        return False
+    return parts[0] in ("acme", "domain", "idp_domain") or key == "kanidm.use_remote"
+
+
+def _managed_acme_domains(cfg: dict[str, Any]) -> list[str]:
+    candidates = [cfg["domain"]] if is_remote_kanidm(cfg) else [cfg["domain"], cfg["idp_domain"]]
+    return [d for d in dict.fromkeys(candidates) if d]
 
 
 def _acme_renew(
@@ -750,7 +791,7 @@ def _acme_renew(
     if prop_wait and "LEGO_DNS_PROPAGATION_WAIT" not in env:
         env["LEGO_DNS_PROPAGATION_WAIT"] = prop_wait
 
-    for domain in (cfg["domain"], cfg["idp_domain"]):
+    for domain in _managed_acme_domains(cfg):
         crt_path, key_path = lego_cert_paths(str(cert_dir), domain)
         cmd = [
             "lego",
@@ -820,9 +861,11 @@ def _collect_doctor_checks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     else:
         checks.append((False, f"oauth2-proxy secrets missing at {o2p_file}"))
 
-    k_chain = Path(cfg["kanidm"]["tls_chain"])
-    k_key = Path(cfg["kanidm"]["tls_key"])
-    checks.append((k_chain.is_file() and k_key.is_file(), f"kanidm loopback cert ({k_chain})"))
+    remote_kanidm = is_remote_kanidm(cfg)
+    if not remote_kanidm:
+        k_chain = Path(cfg["kanidm"]["tls_chain"])
+        k_key = Path(cfg["kanidm"]["tls_key"])
+        checks.append((k_chain.is_file() and k_key.is_file(), f"kanidm loopback cert ({k_chain})"))
 
     has_worker_tok = bool((cfg["site"].get("worker_token") or "").strip())
     checks.append((has_worker_tok, "site.worker_token configured"))
@@ -851,7 +894,10 @@ def _collect_doctor_checks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         suffix = " (consider: chobitsctl set acme.propagation_wait 30s)" if intercepted else ""
         checks.append((not intercepted, f"DNS UDP/53 check: {reason}{suffix}"))
 
-    for binary in ("chobits", "caddy", "lego", "kanidmd", "kanidm-provision", "oauth2-proxy", "openssl"):
+    required_binaries = ["chobits", "caddy", "lego", "oauth2-proxy", "openssl"]
+    if not remote_kanidm:
+        required_binaries.extend(["kanidmd", "kanidm-provision"])
+    for binary in required_binaries:
         checks.append((shutil.which(binary) is not None, f"binary '{binary}' in PATH"))
 
     return [{"ok": ok, "message": msg} for ok, msg in checks]
@@ -873,22 +919,37 @@ def _cert_expiry(crt_path: Path) -> str | None:
 
 def _collect_status(cfg: dict[str, Any]) -> dict[str, Any]:
     caddy_enabled = bool(cfg["caddy"].get("enabled", True))
+    remote_kanidm = is_remote_kanidm(cfg)
     components: list[dict[str, Any]] = []
 
-    k_active, k_sub = _systemd_unit_state(SYSTEMD_UNITS["kanidm"])
-    k_host, k_port = _parse_host_port(cfg["kanidm"]["bind_address"])
-    k_ok, k_detail = _probe_tcp(k_host, k_port)
-    components.append(
-        {
-            "name": "kanidm",
-            "unit": SYSTEMD_UNITS["kanidm"],
-            "enabled": True,
-            "active_state": k_active,
-            "sub_state": k_sub,
-            "healthy": k_active == "active" and k_ok,
-            "detail": k_detail,
-        }
-    )
+    if remote_kanidm:
+        r_ok, r_detail = _probe_remote_oidc(cfg)
+        components.append(
+            {
+                "name": "kanidm",
+                "unit": "remote",
+                "enabled": True,
+                "active_state": "remote",
+                "sub_state": "oidc",
+                "healthy": r_ok,
+                "detail": r_detail,
+            }
+        )
+    else:
+        k_active, k_sub = _systemd_unit_state(SYSTEMD_UNITS["kanidm"])
+        k_host, k_port = _parse_host_port(cfg["kanidm"]["bind_address"])
+        k_ok, k_detail = _probe_tcp(k_host, k_port)
+        components.append(
+            {
+                "name": "kanidm",
+                "unit": SYSTEMD_UNITS["kanidm"],
+                "enabled": True,
+                "active_state": k_active,
+                "sub_state": k_sub,
+                "healthy": k_active == "active" and k_ok,
+                "detail": k_detail,
+            }
+        )
 
     o_active, o_sub = _systemd_unit_state(SYSTEMD_UNITS["oauth2-proxy"])
     o_host, o_port = _parse_host_port(cfg["oauth2_proxy"]["http_address"])
@@ -981,11 +1042,19 @@ def cli(ctx: click.Context, config_path: Path, output_dir: Path) -> None:
 
 
 @cli.command("configure")
+@click.option(
+    "--remote-kanidm/--local-kanidm",
+    "remote_kanidm",
+    default=None,
+    help="Configure stack to use an existing remote Kanidm IdP (`kanidm.use_remote = true`) or local kanidmd.",
+)
 @click.pass_obj
-def cmd_configure(obj: _Ctx) -> None:
+def cmd_configure(obj: _Ctx, remote_kanidm: bool | None) -> None:
     """Interactively configure stack.toml, render service configs, and run setup tasks."""
     is_first_configure = not obj.config_path.exists()
     cfg = load_config(obj.config_path)
+    if remote_kanidm is not None:
+        cfg["kanidm"]["use_remote"] = remote_kanidm
 
     prompts = [
         ("domain", "Primary Studio HTTPS domain (e.g. chobits.example.com)"),
@@ -1052,7 +1121,7 @@ def cmd_configure(obj: _Ctx) -> None:
 
     _prepare_runtime_credentials(cfg)
 
-    if is_first_configure:
+    if is_first_configure and not is_remote_kanidm(cfg):
         k_host, k_port = _parse_host_port(cfg["kanidm"]["bind_address"])
         k_reachable, _ = _probe_tcp(k_host, k_port, timeout=1.0)
         if not k_reachable and shutil.which("systemctl"):
@@ -1184,6 +1253,11 @@ def cmd_bootstrap_kanidm(obj: _Ctx, kanidm_config: Path | None, kanidm_url: str 
         for err in errors:
             click.echo(f"ERROR: {err}", err=True)
         sys.exit(1)
+    if is_remote_kanidm(cfg) and not kanidm_url:
+        raise click.ClickException(
+            "kanidm.use_remote is true; provision the OAuth2 client on the remote Kanidm host "
+            "(or pass --kanidm-url with --kanidm-config to target a reachable admin endpoint)."
+        )
     _bootstrap_kanidm(cfg, obj.output_dir, kanidm_config=kanidm_config, kanidm_url=kanidm_url)
     click.echo("Provisioned Kanidm OAuth2 client and synced oauth2-proxy secrets.")
 
@@ -1395,16 +1469,21 @@ def cmd_acme_renew(obj: _Ctx, no_reload: bool, caddy_unit: str) -> None:
 
 
 def _prepare_runtime_credentials(cfg: dict[str, Any]) -> None:
-    _ensure_kanidm_loopback_cert(cfg)
+    if not is_remote_kanidm(cfg):
+        _ensure_kanidm_loopback_cert(cfg)
     _ensure_oauth2_cookie_secret(Path(cfg["oauth2_proxy"]["secrets_file"]))
 
 
 def _enabled_units(cfg: dict[str, Any]) -> list[str]:
-    units = [
-        SYSTEMD_UNITS["kanidm"],
-        SYSTEMD_UNITS["oauth2-proxy"],
-        SYSTEMD_UNITS["chobits"],
-    ]
+    units: list[str] = []
+    if not is_remote_kanidm(cfg):
+        units.append(SYSTEMD_UNITS["kanidm"])
+    units.extend(
+        [
+            SYSTEMD_UNITS["oauth2-proxy"],
+            SYSTEMD_UNITS["chobits"],
+        ]
+    )
     if cfg["caddy"].get("enabled", True):
         units.extend([SYSTEMD_UNITS["caddy"], "chobits-acme.timer"])
     return units
@@ -1413,7 +1492,7 @@ def _enabled_units(cfg: dict[str, Any]) -> list[str]:
 def _missing_tls_certs(cfg: dict[str, Any]) -> list[str]:
     cert_dir = cfg["acme"]["cert_dir"]
     missing: list[str] = []
-    for domain in (cfg["domain"], cfg["idp_domain"]):
+    for domain in _managed_acme_domains(cfg):
         crt_path, key_path = lego_cert_paths(cert_dir, domain)
         if not (crt_path.is_file() and key_path.is_file()):
             missing.append(domain)
@@ -1445,13 +1524,23 @@ def cmd_up(obj: _Ctx) -> None:
                     "chobits-acme.service failed; check 'journalctl -u chobits-acme -n 50'."
                 )
 
-    phase1 = [SYSTEMD_UNITS["kanidm"]]
+    remote_kanidm = is_remote_kanidm(cfg)
+    phase1: list[str] = []
+    if not remote_kanidm:
+        phase1.append(SYSTEMD_UNITS["kanidm"])
     if caddy_enabled:
         phase1.extend([SYSTEMD_UNITS["caddy"], "chobits-acme.timer"])
-    subprocess.run(["systemctl", "start", *phase1], check=True)
+    if phase1:
+        subprocess.run(["systemctl", "start", *phase1], check=True)
 
     secrets_file = Path(cfg["oauth2_proxy"]["secrets_file"])
     if not _get_env_var(secrets_file, "OAUTH2_PROXY_CLIENT_SECRET"):
+        if remote_kanidm:
+            raise click.ClickException(
+                f"kanidm.use_remote is true, but OAUTH2_PROXY_CLIENT_SECRET is missing in {secrets_file}; "
+                f"register OAuth2 client '{cfg['kanidm']['oauth2_client_id']}' on the remote Kanidm IdP "
+                f"and place its client secret in {secrets_file}."
+            )
         click.echo("Bootstrapping Kanidm OAuth2 client...")
         _bootstrap_kanidm(cfg, obj.output_dir)
 

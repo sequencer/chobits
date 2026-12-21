@@ -76,6 +76,7 @@ let
       extra_config = cfg.caddy.extraConfig;
     };
     kanidm = {
+      use_remote = cfg.kanidm.useRemote;
       bind_address = cfg.kanidm.bindAddress;
       origin = cfg.kanidm.origin;
       tls_chain = cfg.kanidm.tlsChain;
@@ -273,6 +274,12 @@ in
     };
 
     kanidm = {
+      useRemote = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Authenticate against an existing remote Kanidm IdP (`origin` / `https://<idpDomain>`) instead of running a local `kanidmd` server and `idpDomain` Caddy virtual host.";
+      };
+
       package = lib.mkPackageOption pkgs "kanidm_1_12" { };
 
       bindAddress = lib.mkOption {
@@ -378,7 +385,7 @@ in
         message = "services.chobits.stack.site.listenAddr '${cfg.site.listenAddr}' requires services.chobits.stack.site.allowNonLoopback = true.";
       }
       {
-        assertion = cfg.kanidm.dbPath == "/var/lib/kanidm/kanidm.db";
+        assertion = cfg.kanidm.useRemote || cfg.kanidm.dbPath == "/var/lib/kanidm/kanidm.db";
         message = "services.chobits.stack.kanidm.dbPath must be '/var/lib/kanidm/kanidm.db' on NixOS (services.kanidm.server.settings.db_path is read-only).";
       }
       {
@@ -412,7 +419,7 @@ in
         };
     };
 
-    services.kanidm = {
+    services.kanidm = lib.mkIf (!cfg.kanidm.useRemote) {
       package = lib.mkDefault cfg.kanidm.package;
       server = {
         enable = lib.mkDefault true;
@@ -469,47 +476,51 @@ in
         https_port ${toString cfg.caddy.httpsPort}
       '';
       extraConfig = lib.mkDefault cfg.caddy.extraConfig;
-      virtualHosts.${cfg.idpDomain}.extraConfig = lib.mkDefault ''
-        tls ${idpCert.crt} ${idpCert.key}
-        reverse_proxy https://${cfg.kanidm.bindAddress} {
-          transport http {
-            tls_insecure_skip_verify
-          }
-        }
-      '';
-      virtualHosts.${cfg.domain}.extraConfig = lib.mkDefault ''
-        tls ${appCert.crt} ${appCert.key}
-        request_header -x-chobits-*
-        request_header -x-auth-*
-
-        handle /oauth2/* {
-          reverse_proxy ${cfg.oauth2Proxy.httpAddress}
-        }
-
-        handle {
-          forward_auth ${cfg.oauth2Proxy.httpAddress} {
-            uri /oauth2/auth
-            copy_headers X-Auth-Request-User X-Auth-Request-Email
-            @unauthorized status 401
-            handle_response @unauthorized {
-              redir * /oauth2/start?rd={uri}
+      virtualHosts =
+        lib.optionalAttrs (!cfg.kanidm.useRemote) {
+          ${cfg.idpDomain}.extraConfig = lib.mkDefault ''
+            tls ${idpCert.crt} ${idpCert.key}
+            reverse_proxy https://${cfg.kanidm.bindAddress} {
+              transport http {
+                tls_insecure_skip_verify
+              }
             }
-          }
-
-          reverse_proxy unix/${config.services.chobits.proxySocket} {
-            header_up X-Auth-Issuer "${kanidmIssuer}"
-            header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
-            flush_interval -1
-          }
+          '';
         }
-      '';
+        // {
+          ${cfg.domain}.extraConfig = lib.mkDefault ''
+            tls ${appCert.crt} ${appCert.key}
+            request_header -x-chobits-*
+            request_header -x-auth-*
+
+            handle /oauth2/* {
+              reverse_proxy ${cfg.oauth2Proxy.httpAddress}
+            }
+
+            handle {
+              forward_auth ${cfg.oauth2Proxy.httpAddress} {
+                uri /oauth2/auth
+                copy_headers X-Auth-Request-User X-Auth-Request-Email
+                @unauthorized status 401
+                handle_response @unauthorized {
+                  redir * /oauth2/start?rd={uri}
+                }
+              }
+
+              reverse_proxy unix/${config.services.chobits.proxySocket} {
+                header_up X-Auth-Issuer "${kanidmIssuer}"
+                header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
+                flush_interval -1
+              }
+            }
+          '';
+        };
     };
 
     networking.hosts = lib.mkIf cfg.localHosts {
-      "127.0.0.1" = lib.unique [
-        cfg.domain
-        cfg.idpDomain
-      ];
+      "127.0.0.1" = lib.unique (
+        [ cfg.domain ] ++ lib.optional (!cfg.kanidm.useRemote) cfg.idpDomain
+      );
     };
 
     system.activationScripts.chobitsStackConfig = {
@@ -532,11 +543,11 @@ in
       [
         "d '/etc/chobits' 0755 root root -"
         "d '/etc/chobits/credentials' 0700 root root -"
-        "d '/etc/chobits/kanidm' 0750 root kanidm -"
       ]
+      ++ lib.optional (!cfg.kanidm.useRemote) "d '/etc/chobits/kanidm' 0750 root kanidm -"
       ++ lib.optional cfg.caddy.enabled "d '${cfg.acme.certDir}' 0750 root ${config.services.caddy.group} -";
 
-    systemd.services.chobits-kanidm-loopback-cert = {
+    systemd.services.chobits-kanidm-loopback-cert = lib.mkIf (!cfg.kanidm.useRemote) {
       description = "Generate loopback TLS certificate for Kanidm";
       wantedBy = [ "kanidm.service" ];
       before = [ "kanidm.service" ];

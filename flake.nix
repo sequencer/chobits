@@ -59,7 +59,23 @@
         default = self.nixosModules.chobits;
       };
 
-      checks = forEachSystem (pkgs: {
+      checks = forEachSystem (pkgs:
+        let
+          sys = pkgs.stdenv.hostPlatform.system;
+          siteCfgKey = if sys == "aarch64-linux" then "site-aarch64" else "site";
+          workerCfgKey = if sys == "aarch64-linux" then "worker-aarch64" else "worker";
+        in
+        {
+        # Re-export deliverable packages and container closures into `checks` so
+        # `nix flake check` / `nix-fast-build --flake .#checks` builds & verifies
+        # every release artifact in one pass.
+        pkg-chobits = pkgs.chobits;
+        pkg-chobits-studio = pkgs.chobits-studio;
+        pkg-chobits-workers = pkgs.chobits-workers;
+        pkg-chobitsctl = pkgs.chobitsctl;
+        container-site = self.nixosConfigurations.${siteCfgKey}.config.system.build.toplevel;
+        container-worker = self.nixosConfigurations.${workerCfgKey}.config.system.build.toplevel;
+
         federation-demo = import ./nix/federation-demo.nix {
           inherit pkgs;
           chobitsPkg = pkgs.chobits;
@@ -115,16 +131,52 @@
                 };
               };
             };
+            remoteKanidmEval = evalSample {
+              services.chobits.stack = {
+                enable = true;
+                domain = "canary.chobits.example.com";
+                idpDomain = "id.example.com";
+                localHosts = true;
+                kanidm = {
+                  useRemote = true;
+                  oauth2ClientId = "chobits-canary";
+                };
+                site = {
+                  id = "canary";
+                  admins = [ "oidc:https://id.example.com/oauth2/openid/chobits-canary|sub-1" ];
+                };
+                acme = {
+                  email = "admin@example.com";
+                  provider = "cloudflare";
+                  tokenEnvVar = "CF_DNS_API_TOKEN";
+                };
+              };
+            };
 
-            failedAssertions = map (a: a.message) (
-              builtins.filter (a: !a.assertion) sampleEval.config.assertions
-            );
+            failedAssertions =
+              map (a: a.message) (builtins.filter (a: !a.assertion) sampleEval.config.assertions)
+              ++ map (a: a.message) (builtins.filter (a: !a.assertion) remoteKanidmEval.config.assertions);
+
+            remoteInvariants = {
+              kanidmServerEnabled = remoteKanidmEval.config.services.kanidm.server.enable;
+              hasIdpVhost = builtins.hasAttr "id.example.com" remoteKanidmEval.config.services.caddy.virtualHosts;
+              hasAppVhost = builtins.hasAttr "canary.chobits.example.com" remoteKanidmEval.config.services.caddy.virtualHosts;
+              hasLoopbackCertService = builtins.hasAttr "chobits-kanidm-loopback-cert" remoteKanidmEval.config.systemd.services;
+              oidcIssuerUrl = remoteKanidmEval.config.services.oauth2-proxy.oidcIssuerUrl;
+              localHosts127 = remoteKanidmEval.config.networking.hosts."127.0.0.1";
+            };
 
             defaultJson = pkgs.writeText "stack-default.json" (
               builtins.toJSON defaultEval.config.services.chobits.stack._exportedConfig
             );
             sampleJson = pkgs.writeText "stack-sample.json" (
               builtins.toJSON sampleEval.config.services.chobits.stack._exportedConfig
+            );
+            remoteJson = pkgs.writeText "stack-remote-kanidm.json" (
+              builtins.toJSON remoteKanidmEval.config.services.chobits.stack._exportedConfig
+            );
+            remoteInvariantsJson = pkgs.writeText "stack-remote-invariants.json" (
+              builtins.toJSON remoteInvariants
             );
             assertionsJson = pkgs.writeText "stack-assertions.json" (builtins.toJSON failedAssertions);
             py = pkgs.python3.withPackages (p: [ p.jsonschema ]);
@@ -142,12 +194,21 @@
                 sys.exit(1)
 
             with open("${./schema/stack.schema.json}", "r", encoding="utf-8") as f:
-                schema = json.load(f)
+                json_schema = json.load(f)
 
-            for path in ("${defaultJson}", "${sampleJson}"):
+            for path in ("${defaultJson}", "${sampleJson}", "${remoteJson}"):
                 with open(path, "r", encoding="utf-8") as f:
                     doc = json.load(f)
-                jsonschema.Draft202012Validator(schema).validate(doc)
+                jsonschema.Draft202012Validator(json_schema).validate(doc)
+
+            with open("${remoteInvariantsJson}", "r", encoding="utf-8") as f:
+                inv = json.load(f)
+            assert inv["kanidmServerEnabled"] is False, inv
+            assert inv["hasIdpVhost"] is False, inv
+            assert inv["hasAppVhost"] is True, inv
+            assert inv["hasLoopbackCertService"] is False, inv
+            assert inv["oidcIssuerUrl"] == "https://id.example.com/oauth2/openid/chobits-canary", inv
+            assert inv["localHosts127"] == ["canary.chobits.example.com"], inv
             PY
             touch "$out"
           '';

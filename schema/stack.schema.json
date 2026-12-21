@@ -224,6 +224,7 @@
       "additionalProperties": false,
       "default": {},
       "required": [
+        "use_remote",
         "bind_address",
         "origin",
         "tls_chain",
@@ -233,6 +234,11 @@
         "extra_settings"
       ],
       "properties": {
+        "use_remote": {
+          "type": "boolean",
+          "default": false,
+          "description": "Authenticate against an existing remote Kanidm IdP (origin or https://<idp_domain>) instead of running a local kanidmd server."
+        },
         "bind_address": {
           "type": "string",
           "minLength": 1,
