@@ -24,6 +24,7 @@ from typing import Any
 
 import click
 
+from .migrate import MigrationError, migrate_and_render
 from .render import (
     kanidm_issuer_url,
     lego_cert_paths,
@@ -1119,6 +1120,51 @@ def cmd_get(obj: _Ctx, key: str | None, as_json: bool) -> None:
         click.echo(json.dumps(val, indent=2))
     else:
         click.echo(val)
+
+
+@cli.command("migrate")
+@click.option("--no-render", is_flag=True, help="Migrate stack.toml without rendering service configs.")
+@click.option("--no-sync-hosts", is_flag=True, help="Do not update /etc/hosts from local_hosts.")
+@click.option("--dry-run", is_flag=True, help="Report planned migration/render changes without writing files.")
+@click.option("--strict", is_flag=True, help="Exit non-zero if strict deployment fields are incomplete.")
+@click.pass_obj
+def cmd_migrate(
+    obj: _Ctx,
+    no_render: bool,
+    no_sync_hosts: bool,
+    dry_run: bool,
+    strict: bool,
+) -> None:
+    """Safely migrate stack.toml to the current schema and atomically re-render service configs."""
+    try:
+        res = migrate_and_render(
+            obj.config_path,
+            obj.output_dir,
+            render=not no_render,
+            sync_hosts=not no_sync_hosts,
+            dry_run=dry_run,
+            strict=strict,
+        )
+    except MigrationError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    prefix = "[dry-run] " if dry_run else ""
+    if res.status == "skipped":
+        click.echo(f"{prefix}No config file at {obj.config_path}; skipping migration.")
+        return
+
+    if res.backup_path is not None:
+        click.echo(f"{prefix}Backed up {obj.config_path} to {res.backup_path}")
+    for change in res.changes:
+        click.echo(f"{prefix}Migrated: {change}")
+    for warning in res.warnings:
+        click.echo(f"{prefix}Warning: {warning}", err=True)
+    for path in res.rendered_files:
+        click.echo(f"{prefix}Rendered {path}")
+    if res.hosts_updated:
+        click.echo(f"{prefix}Updated /etc/hosts")
+    if res.status == "unchanged":
+        click.echo(f"{prefix}Config and rendered files are already up to date.")
 
 
 @cli.command("bootstrap-kanidm")

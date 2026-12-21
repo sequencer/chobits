@@ -22,6 +22,7 @@ import click
 from click.testing import CliRunner
 
 from misakactl.cli import _KanidmClient, cli
+from misakactl.migrate import MigrationError, migrate_and_render
 from misakactl.render import HOSTS_BEGIN, HOSTS_END, render_stack, sync_local_hosts
 from misakactl.schema import (
     default_config,
@@ -96,7 +97,7 @@ class MisakactlTests(unittest.TestCase):
     def test_removed_subcommands_are_absent(self) -> None:
         for removed in ("init", "render", "set-dns-token", "validate", "doctor"):
             self.assertNotIn(removed, cli.commands)
-        for present in ("configure", "set", "get", "status", "up", "down", "restart", "acme-renew", "bootstrap-kanidm", "user"):
+        for present in ("configure", "set", "get", "migrate", "status", "up", "down", "restart", "acme-renew", "bootstrap-kanidm", "user"):
             self.assertIn(present, cli.commands)
 
     def test_render_outputs_valid_configs_and_security_headers(self) -> None:
@@ -914,6 +915,287 @@ class MisakactlTests(unittest.TestCase):
                 )
                 self.assertNotEqual(err_res.exit_code, 0)
                 self.assertIn("not found", err_res.output)
+
+    def test_migrate_missing_config_is_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+
+            runner = CliRunner()
+            res = runner.invoke(
+                cli,
+                ["--config", str(cfg_path), "--output-dir", str(out_dir), "migrate"],
+            )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertIn("skipping migration", res.output)
+            self.assertFalse(cfg_path.exists())
+            self.assertFalse(out_dir.exists())
+
+    def test_migrate_imports_legacy_worker_token_strips_obsolete_keys_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            hosts_path = root / "hosts"
+            hosts_path.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+
+            state_dir = root / "state"
+            legacy_tok_file = state_dir / "credentials" / "worker-token"
+            legacy_tok_file.parent.mkdir(parents=True, exist_ok=True)
+            legacy_tok = "b" * 64
+            legacy_tok_file.write_text(legacy_tok + "\n", encoding="utf-8")
+
+            # Simulate an older pre-worker_token / pre-propagation_wait stack.toml with
+            # loose permissions (0644), an obsolete top-level + section key, and custom extra_config.
+            old_toml = f"""\
+domain = "misakas.example.com"
+idp_domain = "id.example.com"
+legacy_top_key = "drop-me"
+
+[site]
+id = "site-a"
+state_dir = "{state_dir}"
+runtime_dir = "{root / 'run'}"
+workspaces_dir = "{root / 'workspaces'}"
+old_site_flag = true
+
+[site.extra_config]
+custom_nested = "keep-me"
+
+[acme]
+email = "admin@example.com"
+provider = "cloudflare"
+token_env_var = "CF_DNS_API_TOKEN"
+token_file = "{root / 'creds' / 'dns-token'}"
+cert_dir = "{root / 'acme'}"
+
+[oauth2_proxy]
+secrets_file = "{root / 'creds' / 'oauth2-proxy.env'}"
+"""
+            cfg_path.write_text(old_toml, encoding="utf-8")
+            os.chmod(cfg_path, 0o644)
+
+            res = migrate_and_render(cfg_path, out_dir, hosts_path=hosts_path)
+            self.assertEqual(res.status, "migrated")
+            self.assertTrue(res.config_changed)
+            self.assertIsNotNone(res.backup_path)
+            assert res.backup_path is not None
+            self.assertTrue(res.backup_path.is_file())
+            self.assertEqual(res.backup_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(res.backup_path.read_text(encoding="utf-8"), old_toml)
+            self.assertEqual(cfg_path.stat().st_mode & 0o777, 0o600)
+
+            # Secret token must never appear in migration change messages.
+            for msg in res.changes:
+                self.assertNotIn(legacy_tok, msg)
+            self.assertTrue(any("removed obsolete key 'legacy_top_key'" in m for m in res.changes))
+            self.assertTrue(any("removed obsolete key 'site.old_site_flag'" in m for m in res.changes))
+            self.assertTrue(any("imported site.worker_token" in m for m in res.changes))
+
+            # Legacy worker-token file must remain untouched for rollback safety.
+            self.assertEqual(legacy_tok_file.read_text(encoding="utf-8").strip(), legacy_tok)
+
+            migrated = load_config(cfg_path)
+            self.assertEqual(migrated["site"]["worker_token"], legacy_tok)
+            self.assertEqual(migrated["site"]["extra_config"], {"custom_nested": "keep-me"})
+            self.assertEqual(validate_config(migrated, strict=True), [])
+
+            misakas_json_path = out_dir / "misakas.json"
+            self.assertEqual(misakas_json_path.stat().st_mode & 0o777, 0o640)
+            misakas_doc = json.loads(misakas_json_path.read_text(encoding="utf-8"))
+            self.assertEqual(misakas_doc["worker"]["token"], legacy_tok)
+            self.assertEqual(len(res.rendered_files), 6)
+
+            # Second run must be completely idempotent: zero writes, zero new backups.
+            inode_before = misakas_json_path.stat().st_ino
+            cfg_inode_before = cfg_path.stat().st_ino
+            backups_before = sorted(root.glob("stack.toml.bak.*"))
+
+            res2 = migrate_and_render(cfg_path, out_dir, hosts_path=hosts_path)
+            self.assertEqual(res2.status, "unchanged")
+            self.assertFalse(res2.config_changed)
+            self.assertIsNone(res2.backup_path)
+            self.assertEqual(res2.rendered_files, [])
+            self.assertFalse(res2.hosts_updated)
+            self.assertEqual(misakas_json_path.stat().st_ino, inode_before)
+            self.assertEqual(cfg_path.stat().st_ino, cfg_inode_before)
+            self.assertEqual(sorted(root.glob("stack.toml.bak.*")), backups_before)
+
+    def test_migrate_generates_worker_token_when_strict_and_no_legacy_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            cfg["site"]["worker_token"] = ""
+            cfg["local_hosts"] = True
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            hosts_path = root / "hosts"
+            hosts_path.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+            save_config(cfg_path, cfg)
+
+            res = migrate_and_render(cfg_path, out_dir, hosts_path=hosts_path)
+            self.assertEqual(res.status, "migrated")
+            self.assertTrue(res.hosts_updated)
+            self.assertIn("generated missing site.worker_token", res.changes)
+
+            migrated = load_config(cfg_path)
+            tok = migrated["site"]["worker_token"]
+            self.assertEqual(len(tok), 64)
+            self.assertTrue(all(c in "0123456789abcdef" for c in tok))
+            self.assertIn("127.0.0.1 misakas.example.com id.example.com", hosts_path.read_text(encoding="utf-8"))
+
+            # Idempotent hosts sync on second call.
+            res2 = migrate_and_render(cfg_path, out_dir, hosts_path=hosts_path)
+            self.assertEqual(res2.status, "unchanged")
+            self.assertFalse(res2.hosts_updated)
+
+    def test_migrate_incomplete_config_preserves_existing_generated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            out_dir.mkdir(parents=True)
+            sentinel = out_dir / "misakas.json"
+            sentinel.write_text('{"keep":"me"}\n', encoding="utf-8")
+
+            cfg_path.write_text('domain = ""\nidp_domain = ""\n', encoding="utf-8")
+
+            runner = CliRunner()
+            res = runner.invoke(
+                cli,
+                ["--config", str(cfg_path), "--output-dir", str(out_dir), "migrate", "--no-sync-hosts"],
+            )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertIn("Skipped rendering", res.output)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), '{"keep":"me"}\n')
+            # Worker token must not be prematurely generated on an unconfigured stub.
+            self.assertEqual(load_config(cfg_path)["site"]["worker_token"], "")
+
+            strict_res = runner.invoke(
+                cli,
+                ["--config", str(cfg_path), "--output-dir", str(out_dir), "migrate", "--strict"],
+            )
+            self.assertNotEqual(strict_res.exit_code, 0)
+
+    def test_migrate_corrupt_or_invalid_config_aborts_without_modifying_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            out_dir.mkdir(parents=True)
+            sentinel = out_dir / "Caddyfile"
+            sentinel.write_text("# existing valid caddyfile\n", encoding="utf-8")
+
+            # 1. Corrupt TOML
+            bad_toml = "domain = [unclosed\n"
+            cfg_path.write_text(bad_toml, encoding="utf-8")
+            with self.assertRaises(MigrationError):
+                migrate_and_render(cfg_path, out_dir, sync_hosts=False)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), bad_toml)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "# existing valid caddyfile\n")
+            self.assertEqual(list(root.glob("stack.toml.bak.*")), [])
+
+            # 2. Schema-invalid port
+            bad_port = '[caddy]\nhttps_port = 99999\n'
+            cfg_path.write_text(bad_port, encoding="utf-8")
+            runner = CliRunner()
+            res = runner.invoke(
+                cli,
+                ["--config", str(cfg_path), "--output-dir", str(out_dir), "migrate", "--no-sync-hosts"],
+            )
+            self.assertNotEqual(res.exit_code, 0)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), bad_port)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "# existing valid caddyfile\n")
+            self.assertEqual(list(root.glob("stack.toml.bak.*")), [])
+
+    def test_migrate_dry_run_and_no_render_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = _populated_config(root)
+            cfg["site"]["worker_token"] = ""
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            save_config(cfg_path, cfg)
+            before = cfg_path.read_text(encoding="utf-8")
+
+            runner = CliRunner()
+            dry_res = runner.invoke(
+                cli,
+                ["--config", str(cfg_path), "--output-dir", str(out_dir), "migrate", "--dry-run", "--no-sync-hosts"],
+            )
+            self.assertEqual(dry_res.exit_code, 0, dry_res.output)
+            self.assertIn("[dry-run]", dry_res.output)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), before)
+            self.assertFalse(out_dir.exists())
+            self.assertEqual(list(root.glob("stack.toml.bak.*")), [])
+
+            no_render_res = runner.invoke(
+                cli,
+                ["--config", str(cfg_path), "--output-dir", str(out_dir), "migrate", "--no-render", "--no-sync-hosts"],
+            )
+            self.assertEqual(no_render_res.exit_code, 0, no_render_res.output)
+            self.assertTrue(len(load_config(cfg_path)["site"]["worker_token"]) == 64)
+            self.assertFalse(out_dir.exists())
+
+    def test_migrate_handles_writable_and_readonly_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Writable symlink (impermanence-style)
+            persist_dir = root / "persist"
+            etc_dir = root / "etc"
+            out_dir = root / "generated"
+            persist_dir.mkdir()
+            etc_dir.mkdir()
+            cfg = _populated_config(root)
+            cfg_target = persist_dir / "stack.toml"
+            save_config(cfg_target, cfg)
+            cfg_target.write_text(
+                'obsolete_key = "drop-me"\n' + cfg_target.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            os.chmod(cfg_target, 0o644)
+            cfg_link = etc_dir / "stack.toml"
+            cfg_link.symlink_to(cfg_target)
+
+            res = migrate_and_render(cfg_link, out_dir, sync_hosts=False)
+            self.assertEqual(res.status, "migrated")
+            self.assertTrue(res.config_changed)
+            self.assertTrue(cfg_link.is_symlink())
+            self.assertEqual(cfg_link.resolve(), cfg_target.resolve())
+            self.assertEqual(cfg_target.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("obsolete_key", cfg_target.read_text(encoding="utf-8"))
+            self.assertNotIn("obsolete_key", load_config(cfg_target))
+            self.assertEqual(len(list(persist_dir.glob("stack.toml.bak.*"))), 1)
+            self.assertTrue((out_dir / "misakas.json").is_file())
+
+            # 2. Read-only symlink (declarative /nix/store-style)
+            store_dir = root / "store"
+            etc_ro_dir = root / "etc_ro"
+            out_dir_ro = root / "generated_ro"
+            store_dir.mkdir()
+            etc_ro_dir.mkdir()
+            ro_target = store_dir / "stack.toml"
+            save_config(ro_target, _populated_config(root))
+            ro_text = 'obsolete_ro_key = "drop-in-memory"\n' + ro_target.read_text(encoding="utf-8")
+            ro_target.write_text(ro_text, encoding="utf-8")
+            os.chmod(ro_target, 0o444)
+            ro_link = etc_ro_dir / "stack.toml"
+            ro_link.symlink_to(ro_target)
+
+            ro_res = migrate_and_render(ro_link, out_dir_ro, sync_hosts=False)
+            self.assertEqual(ro_res.status, "rendered")
+            self.assertFalse(ro_res.config_changed)
+            self.assertIsNone(ro_res.backup_path)
+            self.assertTrue(any("read-only" in w for w in ro_res.warnings), ro_res.warnings)
+            self.assertTrue(ro_link.is_symlink())
+            self.assertEqual(ro_target.read_text(encoding="utf-8"), ro_text)
+            self.assertTrue((out_dir_ro / "misakas.json").is_file())
+
+            ro_res2 = migrate_and_render(ro_link, out_dir_ro, sync_hosts=False)
+            self.assertEqual(ro_res2.status, "unchanged")
+            self.assertEqual(ro_res2.rendered_files, [])
 
 
 if __name__ == "__main__":

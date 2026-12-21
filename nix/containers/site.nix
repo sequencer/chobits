@@ -14,6 +14,7 @@
       misakactl configure             Interactive setup (writes stack.toml, DNS token, worker token, renders configs, bootstraps Kanidm, renews certs)
       misakactl set <key> <val>       Update a config key (re-runs ACME renewal when ACME settings change)
       misakactl get [key]             Inspect stack.toml configuration
+      misakactl migrate               Safely migrate stack.toml and re-render service configs
       misakactl up                    Render, issue missing certs, bootstrap Kanidm, start stack
       misakactl down / restart        Stop or restart stack services
       misakactl status                Run diagnostic checks & report live health of all 4 services
@@ -34,6 +35,23 @@
       if [ ! -e /etc/hosts ]; then
         printf '127.0.0.1 localhost\n::1 localhost\n' > /etc/hosts
         chmod 0644 /etc/hosts
+      fi
+    '';
+  };
+
+  system.activationScripts.misakasConfig = {
+    deps = [
+      "etc"
+      "users"
+      "groups"
+      "misakasEnsureHosts"
+    ];
+    text = ''
+      if [ -f /etc/misakas/stack.toml ]; then
+        ${lib.getExe pkgs.misakactl} \
+          --config /etc/misakas/stack.toml \
+          --output-dir /etc/misakas/generated \
+          migrate
       fi
     '';
   };
@@ -105,6 +123,7 @@
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      restartTriggers = [ pkgs.misakactl ];
       unitConfig = {
         ConditionPathExists = "/etc/misakas/generated/kanidm.toml";
       };
@@ -130,6 +149,7 @@
       after = [ "network-online.target" "misakas-kanidm.service" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      restartTriggers = [ pkgs.misakactl ];
       unitConfig = {
         ConditionPathExists = [
           "/etc/misakas/generated/oauth2-proxy.cfg"
@@ -161,6 +181,7 @@
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      restartTriggers = [ pkgs.misakactl ];
       unitConfig = {
         ConditionPathExists = "/etc/misakas/generated/misakas.json";
       };
@@ -190,6 +211,7 @@
       after = [ "network-online.target" "misakas.service" "misakas-oauth2-proxy.service" "misakas-kanidm.service" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      reloadTriggers = [ pkgs.misakactl ];
       unitConfig = {
         ConditionPathExists = "/etc/misakas/generated/Caddyfile";
       };

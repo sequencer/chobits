@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import grp
 import json
+import os
 import shlex
 from pathlib import Path
 from typing import Any
@@ -283,14 +285,16 @@ def sync_local_hosts(cfg: dict[str, Any], hosts_path: Path = Path("/etc/hosts"))
             HOSTS_END,
         ]
     )
-    atomic_write_text(hosts_path, "\n".join(kept) + "\n", mode=0o644)
+    new_body = "\n".join(kept) + "\n"
+    if hosts_path.exists() and not hosts_path.is_symlink() and existing == new_body:
+        return False
+    atomic_write_text(hosts_path, new_body, mode=0o644)
     return True
 
 
-def render_stack(cfg: dict[str, Any], output_dir: Path) -> dict[str, Path]:
-    """Write all generated service configuration files under `output_dir`."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    outputs = {
+def render_outputs(cfg: dict[str, Any]) -> dict[str, str]:
+    """Render all service configuration files in memory without touching disk."""
+    return {
         "misakas.json": render_misakas_json(cfg),
         "kanidm.toml": render_kanidm_toml(cfg),
         "kanidm-provision.json": render_kanidm_provision(cfg),
@@ -298,14 +302,93 @@ def render_stack(cfg: dict[str, Any], output_dir: Path) -> dict[str, Path]:
         "Caddyfile": render_caddyfile(cfg),
         "acme.env": render_acme_env(cfg),
     }
+
+
+def _target_gid(group_name: str) -> int | None:
+    try:
+        return grp.getgrnam(group_name).gr_gid
+    except KeyError:
+        return None
+
+
+def _ensure_group(path: Path, group_name: str) -> bool:
+    gid = _target_gid(group_name)
+    if gid is None:
+        return False
+    try:
+        if path.stat().st_gid == gid:
+            return False
+        os.chown(path, -1, gid)
+        return True
+    except PermissionError:
+        return False
+
+
+def sync_rendered_stack(
+    cfg: dict[str, Any],
+    output_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> tuple[dict[str, Path], list[Path]]:
+    """Atomically render service configs into `output_dir`, writing only changed files.
+
+    Returns `(all_paths, changed_paths)`.
+    """
+    outputs = render_outputs(cfg)
     has_worker_token = bool((cfg["site"].get("worker_token") or "").strip())
-    written: dict[str, Path] = {}
+
+    if not dry_run and not output_dir.exists():
+        output_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(output_dir, 0o755)
+
+    all_paths: dict[str, Path] = {}
+    changed_paths: list[Path] = []
     for name, content in outputs.items():
         target = output_dir / name
-        if name == "misakas.json" and has_worker_token:
-            atomic_write_text(target, content, mode=0o640)
-            chgrp_best_effort(target, "misakas")
+        all_paths[name] = target
+        want_mode = 0o640 if (name == "misakas.json" and has_worker_token) else 0o644
+        want_group = "misakas" if (name == "misakas.json" and has_worker_token) else None
+
+        content_matches = False
+        mode_matches = False
+        group_matches = True
+        if target.is_file() and not target.is_symlink():
+            try:
+                content_matches = target.read_text(encoding="utf-8") == content
+                st = target.stat()
+                mode_matches = (st.st_mode & 0o777) == want_mode
+                if want_group is not None:
+                    gid = _target_gid(want_group)
+                    group_matches = gid is None or st.st_gid == gid
+            except OSError:
+                content_matches = False
+
+        if content_matches and mode_matches and group_matches:
+            continue
+
+        if dry_run:
+            changed_paths.append(target)
+            continue
+
+        if not content_matches:
+            atomic_write_text(target, content, mode=want_mode)
+            if want_group is not None:
+                chgrp_best_effort(target, want_group)
+            changed_paths.append(target)
         else:
-            atomic_write_text(target, content, mode=0o644)
-        written[name] = target
-    return written
+            changed = False
+            if not mode_matches:
+                os.chmod(target, want_mode)
+                changed = True
+            if want_group is not None and not group_matches:
+                changed = _ensure_group(target, want_group) or changed
+            if changed:
+                changed_paths.append(target)
+
+    return all_paths, changed_paths
+
+
+def render_stack(cfg: dict[str, Any], output_dir: Path) -> dict[str, Path]:
+    """Write all generated service configuration files under `output_dir`."""
+    all_paths, _ = sync_rendered_stack(cfg, output_dir, dry_run=False)
+    return all_paths

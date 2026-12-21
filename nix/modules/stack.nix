@@ -505,6 +505,29 @@ in
       '';
     };
 
+    networking.hosts = lib.mkIf cfg.localHosts {
+      "127.0.0.1" = lib.unique [
+        cfg.domain
+        cfg.idpDomain
+      ];
+    };
+
+    system.activationScripts.misakasStackConfig = {
+      deps = [
+        "etc"
+        "users"
+        "groups"
+      ];
+      text = ''
+        if [ -f /etc/misakas/stack.toml ]; then
+          ${lib.getExe cfg.misakactlPackage} \
+            --config /etc/misakas/stack.toml \
+            --output-dir /etc/misakas/generated \
+            migrate --no-sync-hosts
+        fi
+      '';
+    };
+
     systemd.tmpfiles.rules =
       [
         "d '/etc/misakas' 0755 root root -"
