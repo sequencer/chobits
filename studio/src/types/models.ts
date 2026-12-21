@@ -326,10 +326,20 @@ export interface WorkspaceGitRepo {
   stagedAdded?: string[];
 }
 
+export type MultiQuoteMode = 'stacked' | 'inline';
+
+export interface ComposerQuoteItem {
+  id: string;
+  seq: number;
+  author: string;
+  excerpt: string;
+}
+
 export interface ReplyTarget {
   seq: number;
   author: string;
   quoteText?: string;
+  pingAuthor?: boolean;
 }
 
 export type IdentityPopoverState = {

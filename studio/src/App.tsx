@@ -422,20 +422,20 @@ function StudioShell(): JSX.Element {
         {centerView === 'settings' && <UserSettingsPage />}
         {centerView === 'thread' && (
           <main className="gl-center">
-            <div className="gl-scroll">
+            <div className={`gl-scroll${activeThread ? ' has-docked-composer' : ''}`}>
               <div className="gl-container">
                 {activeThread ? (
                   <>
                     <ThreadHeader thread={activeThread} />
                     <ThreadSummaryBox thread={activeThread} />
                     <ThreadTimeline thread={activeThread} />
-                    <Composer thread={activeThread} />
                   </>
                 ) : (
                   <div className="gl-dash-empty">{tc('emptySelectThread')}</div>
                 )}
               </div>
             </div>
+            {activeThread && <Composer thread={activeThread} />}
           </main>
         )}
 

@@ -1,6 +1,7 @@
 import { Fragment, useContext, type ReactNode } from 'react';
 import { StudioContext } from '../api/studioContext';
 import { isDeletedSentinelAddress } from '../api/wakePlan';
+import { Avatar } from '../components/Avatar';
 import { IdentityBadge } from '../components/IdentityBadge';
 import { ShikiCodeBlock } from '../components/ShikiCodeBlock';
 import type { Attachment, Identity } from '../types/models';
@@ -11,12 +12,15 @@ import {
   resolveUniqueBareMention,
   stripAddressUuids,
 } from './identityPrettifier';
+import { parseStructuredQuoteHeader } from './threadStream';
 
 export interface MarkdownBodyProps {
   text: string;
   attachments?: readonly Attachment[];
   onOpenFile?: (path: string) => void;
   onJumpSeq?: (seq: number) => void;
+  onOpenChain?: (seq: number) => void;
+  openChainLabel?: string;
 }
 
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
@@ -339,6 +343,8 @@ function renderTextBlock(
   onOpenFile?: (path: string) => void,
   onJumpSeq?: (seq: number) => void,
   allowedBlobShas?: ReadonlySet<string>,
+  onOpenChain?: (seq: number) => void,
+  openChainLabel?: string,
 ): ReactNode[] {
   const lines = block.split('\n');
   const elements: ReactNode[] = [];
@@ -507,24 +513,84 @@ function renderTextBlock(
         i++;
       }
       const bqKey = `${blockKey}-bq-${subIdx++}`;
-      elements.push(
-        <blockquote key={bqKey}>
-          {qLines.map((qLine, qIdx) => (
-            <Fragment key={`${bqKey}-${qIdx}`}>
-              {qIdx > 0 && <br />}
-              {renderInline(
-                qLine,
-                `${bqKey}-${qIdx}`,
-                identities,
-                hasStudio,
-                onOpenFile,
-                onJumpSeq,
-                allowedBlobShas,
+      const quoteHdr = qLines[0] !== undefined ? parseStructuredQuoteHeader(qLines[0]) : null;
+      if (quoteHdr) {
+        const bodyLines = [
+          ...(quoteHdr.inlineRemainder ? [quoteHdr.inlineRemainder] : []),
+          ...qLines.slice(1),
+        ];
+        elements.push(
+          <div key={bqKey} className="dl-inline-quote" data-quoted-seq={quoteHdr.seq}>
+            <div className="dl-inline-quote-head">
+              <span className="dl-inline-quote-meta">
+                {hasStudio && <Avatar address={quoteHdr.author} size="xs" disablePopover />}
+                {renderMentionNode(quoteHdr.author, `${bqKey}-author`, hasStudio)}
+                <a
+                  href={`#post-${quoteHdr.seq}`}
+                  className="gl-reply-pill mono"
+                  onClick={(e) => {
+                    if (onOpenChain) {
+                      e.preventDefault();
+                      onOpenChain(quoteHdr.seq);
+                    } else if (onJumpSeq) {
+                      e.preventDefault();
+                      onJumpSeq(quoteHdr.seq);
+                    }
+                  }}
+                >
+                  #{quoteHdr.seq}
+                </a>
+              </span>
+              {onOpenChain && (
+                <button
+                  type="button"
+                  className="dl-chain-pill is-visible"
+                  onClick={() => onOpenChain(quoteHdr.seq)}
+                >
+                  {openChainLabel ?? 'View chain'}
+                </button>
               )}
-            </Fragment>
-          ))}
-        </blockquote>,
-      );
+            </div>
+            {bodyLines.length > 0 && (
+              <div className="dl-inline-quote-text">
+                {bodyLines.map((qLine, qIdx) => (
+                  <Fragment key={`${bqKey}-ql-${qIdx}`}>
+                    {qIdx > 0 && <br />}
+                    {renderInline(
+                      qLine,
+                      `${bqKey}-ql-${qIdx}`,
+                      identities,
+                      hasStudio,
+                      onOpenFile,
+                      onJumpSeq,
+                      allowedBlobShas,
+                    )}
+                  </Fragment>
+                ))}
+              </div>
+            )}
+          </div>,
+        );
+      } else {
+        elements.push(
+          <blockquote key={bqKey}>
+            {qLines.map((qLine, qIdx) => (
+              <Fragment key={`${bqKey}-${qIdx}`}>
+                {qIdx > 0 && <br />}
+                {renderInline(
+                  qLine,
+                  `${bqKey}-${qIdx}`,
+                  identities,
+                  hasStudio,
+                  onOpenFile,
+                  onJumpSeq,
+                  allowedBlobShas,
+                )}
+              </Fragment>
+            ))}
+          </blockquote>,
+        );
+      }
     } else {
       const pLines: string[] = [];
       while (i < lines.length) {
@@ -629,7 +695,14 @@ export function InlineMentionText({ text }: { text: string }) {
  * Interactive GFM Markdown renderer for thread notes, summaries, and Composer preview,
  * preserving Misakas `@identity`, `misaka-file://`, and `#seq` links plus Shiki code blocks.
  */
-export function MarkdownBody({ text, attachments, onOpenFile, onJumpSeq }: MarkdownBodyProps) {
+export function MarkdownBody({
+  text,
+  attachments,
+  onOpenFile,
+  onJumpSeq,
+  onOpenChain,
+  openChainLabel,
+}: MarkdownBodyProps) {
   const studioCtx = useContext(StudioContext);
   const identities = studioCtx?.identities ?? [];
   const hasStudio = Boolean(studioCtx);
@@ -667,6 +740,8 @@ export function MarkdownBody({ text, attachments, onOpenFile, onJumpSeq }: Markd
             onOpenFile,
             onJumpSeq,
             allowedBlobShas,
+            onOpenChain,
+            openChainLabel,
           ),
         );
       }
@@ -692,6 +767,8 @@ export function MarkdownBody({ text, attachments, onOpenFile, onJumpSeq }: Markd
           onOpenFile,
           onJumpSeq,
           allowedBlobShas,
+          onOpenChain,
+          openChainLabel,
         ),
       );
     }

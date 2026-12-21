@@ -8,10 +8,12 @@ import type {
   ApprovalHistoryItem,
   Attachment,
   CenterViewMode,
+  ComposerQuoteItem,
   Identity,
   IdentityPopoverState,
   MailGateHold,
   MailGatePolicy,
+  MultiQuoteMode,
   NewThreadDraft,
   PeerPairingRequest,
   Project,
@@ -164,9 +166,24 @@ export interface StudioApi {
   addComposerAttachment(threadId: string, attachment: Attachment): void;
   removeComposerAttachment(threadId: string, uri: string): void;
   setReplyTarget(threadId: string, target: ReplyTarget | null): void;
+  addComposerQuote(
+    threadId: string,
+    item: { seq: number; author: string; excerpt: string },
+    inlineFormattedBlock?: string,
+  ): void;
+  removeComposerQuote(threadId: string, quoteId: string): void;
+  clearComposerQuotes(threadId: string): void;
+  setComposerQuoteMode(
+    threadId: string,
+    mode: MultiQuoteMode,
+    formatBlock?: (item: ComposerQuoteItem) => string,
+  ): void;
   toggleSkipWakeTarget(threadId: string, address: string): void;
   restoreAllWakeTargets(threadId: string): void;
-  submitPost(threadId: string): boolean;
+  submitPost(
+    threadId: string,
+    override?: { body?: string; inReplyTo?: number | null; silent?: boolean },
+  ): boolean;
   steerAgentRun(threadId: string, runId: string, instruction: string): void;
   cancelAgentRun(threadId: string, runId: string): void;
   reconcileAgentRun(
@@ -283,6 +300,8 @@ export interface StudioContextValue extends StudioApi {
   composerDraftByThread: Record<string, string>;
   composerAttachmentsByThread: Record<string, Attachment[]>;
   replyTargetByThread: Record<string, ReplyTarget | null>;
+  composerQuotesByThread: Record<string, ComposerQuoteItem[]>;
+  composerQuoteModeByThread: Record<string, MultiQuoteMode>;
   skippedWakeByThread: Record<string, Record<string, boolean>>;
   collapsedGroupsByThread: Record<string, Record<string, boolean>>;
   collapsedNodesByThread: Record<string, Record<number, boolean>>;

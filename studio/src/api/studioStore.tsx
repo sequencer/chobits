@@ -5,11 +5,13 @@ import type {
   ApprovalHistoryItem,
   Attachment,
   CenterViewMode,
+  ComposerQuoteItem,
   Identity,
   IdentityPopoverState,
   MailGateHold,
   MailGatePolicy,
   MailGateScope,
+  MultiQuoteMode,
   NewThreadDraft,
   PeerPairingRequest,
   Project,
@@ -42,6 +44,7 @@ import type {
   WorkspaceGitRepo,
 } from '../types/models';
 import { normalizeTriggerPolicy } from '../types/models';
+import { formatStructuredQuoteBlock } from '../lib/threadStream';
 import {
   INITIAL_APPROVAL_HISTORY,
   INITIAL_FILES_BY_THREAD,
@@ -951,6 +954,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [replyTargetByThread, setReplyTargetByThread] = useState<Record<string, ReplyTarget | null>>(
     {},
   );
+  const [composerQuotesByThread, setComposerQuotesByThread] = useState<
+    Record<string, ComposerQuoteItem[]>
+  >({});
+  const [composerQuoteModeByThread, setComposerQuoteModeByThread] = useState<
+    Record<string, MultiQuoteMode>
+  >({});
   const [skippedWakeByThread, setSkippedWakeByThread] = useState<
     Record<string, Record<string, boolean>>
   >({});
@@ -4265,8 +4274,101 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setReplyTarget = useCallback((threadId: string, target: ReplyTarget | null) => {
-    setReplyTargetByThread((prev) => ({ ...prev, [threadId]: target }));
+    const normalizedTarget = target
+      ? {
+          ...target,
+          pingAuthor:
+            target.pingAuthor !== undefined
+              ? target.pingAuthor
+              : target.author !== viewerRef.current,
+        }
+      : null;
+    setReplyTargetByThread((prev) => ({ ...prev, [threadId]: normalizedTarget }));
+    if (normalizedTarget) {
+      setComposerQuotesByThread((prev) =>
+        (prev[threadId]?.length ?? 0) > 0 ? { ...prev, [threadId]: [] } : prev,
+      );
+    }
   }, []);
+
+  const addComposerQuote = useCallback(
+    (
+      threadId: string,
+      item: { seq: number; author: string; excerpt: string },
+      inlineFormattedBlock?: string,
+    ) => {
+      const cleanExcerpt = item.excerpt.trim();
+      if (!cleanExcerpt) return;
+      const mode = composerQuoteModeByThread[threadId] ?? 'stacked';
+
+      setReplyTargetByThread((prev) =>
+        prev[threadId] ? { ...prev, [threadId]: null } : prev,
+      );
+
+      setComposerQuotesByThread((prev) => {
+        const existing = prev[threadId] ?? [];
+        if (existing.some((q) => q.seq === item.seq && q.excerpt === cleanExcerpt)) {
+          return prev;
+        }
+        const nextItem: ComposerQuoteItem = {
+          id: `q-${item.seq}-${shortHex(4)}`,
+          seq: item.seq,
+          author: item.author,
+          excerpt: cleanExcerpt,
+        };
+        return { ...prev, [threadId]: [...existing, nextItem] };
+      });
+
+      if (mode === 'inline') {
+        const block = inlineFormattedBlock ?? `${formatStructuredQuoteBlock(item)}\n\n`;
+        setComposerDraftByThread((prev) => {
+          const cur = prev[threadId] ?? '';
+          const sep = cur.length === 0 || /\n\n$/.test(cur) ? '' : /\n$/.test(cur) ? '\n' : '\n\n';
+          return { ...prev, [threadId]: `${cur}${sep}${block}` };
+        });
+      }
+    },
+    [composerQuoteModeByThread],
+  );
+
+  const removeComposerQuote = useCallback((threadId: string, quoteId: string) => {
+    setComposerQuotesByThread((prev) => {
+      const existing = prev[threadId] ?? [];
+      return { ...prev, [threadId]: existing.filter((q) => q.id !== quoteId) };
+    });
+  }, []);
+
+  const clearComposerQuotes = useCallback((threadId: string) => {
+    setComposerQuotesByThread((prev) => ({ ...prev, [threadId]: [] }));
+  }, []);
+
+  const setComposerQuoteMode = useCallback(
+    (
+      threadId: string,
+      mode: MultiQuoteMode,
+      formatBlock?: (item: ComposerQuoteItem) => string,
+    ) => {
+      setComposerQuoteModeByThread((prev) => ({ ...prev, [threadId]: mode }));
+      if (mode === 'inline') {
+        const pending = composerQuotesByThread[threadId] ?? [];
+        if (pending.length > 0) {
+          setComposerDraftByThread((prev) => {
+            let cur = prev[threadId] ?? '';
+            for (const q of pending) {
+              const block = formatBlock ? formatBlock(q) : formatStructuredQuoteBlock(q);
+              if (!cur.includes(`(#${q.seq})`)) {
+                const sep =
+                  cur.length === 0 ? '' : /\n\n$/.test(cur) ? '' : /\n$/.test(cur) ? '\n' : '\n\n';
+                cur = `${cur}${sep}${block}\n\n`;
+              }
+            }
+            return { ...prev, [threadId]: cur };
+          });
+        }
+      }
+    },
+    [composerQuotesByThread],
+  );
 
   const toggleSkipWakeTarget = useCallback((threadId: string, address: string) => {
     setSkippedWakeByThread((prev) => {
@@ -4289,28 +4391,119 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const submitPost = useCallback(
-    (threadId: string): boolean => {
+    (
+      threadId: string,
+      override?: { body?: string; inReplyTo?: number | null; silent?: boolean },
+    ): boolean => {
       const thread = threads.find((t) => t.id === threadId);
       if (!thread) return false;
       const access = getThreadAccess(thread);
       if (!access.canTalk) return false;
 
-      const rawDraft = (composerDraftByThread[threadId] ?? '').trim();
-      const attachments = composerAttachmentsByThread[threadId] ?? [];
-      if (!rawDraft && attachments.length === 0) return false;
+      const isDirectOverride =
+        override !== undefined && typeof override.body === 'string';
+      const forceSilent = Boolean(override?.silent);
+      const pendingQuotes = isDirectOverride
+        ? []
+        : (composerQuotesByThread[threadId] ?? []);
+      const quoteMode = composerQuoteModeByThread[threadId] ?? 'stacked';
+      const draftInput = isDirectOverride
+        ? override.body!.trim()
+        : (composerDraftByThread[threadId] ?? '').trim();
+      const attachments = isDirectOverride
+        ? []
+        : (composerAttachmentsByThread[threadId] ?? []);
 
-      const skippedMap = skippedWakeByThread[threadId];
-      const plan = computeWakePlan(thread, rawDraft, viewer, identities, skippedMap);
+      if (!draftInput && pendingQuotes.length === 0 && attachments.length === 0) {
+        return false;
+      }
+
+      const replyTarget = isDirectOverride
+        ? null
+        : (replyTargetByThread[threadId] ?? null);
+
+      let rawDraft = draftInput;
+      if (!isDirectOverride && pendingQuotes.length > 0 && quoteMode === 'stacked') {
+        const stackedMarkdown = pendingQuotes
+          .map((q) => formatStructuredQuoteBlock(q))
+          .join('\n\n');
+        rawDraft = draftInput ? `${stackedMarkdown}\n\n${draftInput}` : stackedMarkdown;
+      }
+
+      const baseSkippedMap = isDirectOverride
+        ? undefined
+        : skippedWakeByThread[threadId];
+      const effectiveSkippedMap: Record<string, boolean> = {
+        ...(baseSkippedMap ?? {}),
+      };
+
+      // Discord-style `@ ON / @ OFF` reply ping toggle:
+      // - `@ OFF` suppresses waking/notifying the replied-to author via `skippedTargets`.
+      // - `@ ON` wakes/notifies the replied-to author (prepending `@handle ` only when they
+      //   would not already be woken/notified by subscription or Free mode).
+      if (
+        !isDirectOverride &&
+        pendingQuotes.length === 0 &&
+        replyTarget &&
+        replyTarget.author !== viewer
+      ) {
+        const shouldPing = !forceSilent && (replyTarget.pingAuthor ?? true);
+        if (!shouldPing) {
+          effectiveSkippedMap[replyTarget.author] = true;
+        } else {
+          const probePlan = computeWakePlan(
+            thread,
+            rawDraft,
+            viewer,
+            identities,
+            effectiveSkippedMap,
+          );
+          const alreadyRouted =
+            probePlan.agents.some((a) => a.address === replyTarget.author) ||
+            probePlan.humans.some((h) => h.address === replyTarget.author);
+          if (!alreadyRouted) {
+            const handleToken = formatMentionHandle(replyTarget.author);
+            rawDraft = rawDraft ? `${handleToken} ${rawDraft}` : handleToken;
+          }
+        }
+      }
+
+      const plan = computeWakePlan(
+        thread,
+        rawDraft,
+        viewer,
+        identities,
+        effectiveSkippedMap,
+      );
       const mentions = extractMentions(rawDraft, identities);
-      const replyTarget = replyTargetByThread[threadId] ?? null;
+      const resolvedInReplyTo = isDirectOverride
+        ? (override.inReplyTo ?? null)
+        : replyTarget
+          ? replyTarget.seq
+          : pendingQuotes.length > 0
+            ? pendingQuotes[0]!.seq
+            : null;
       const nextSeq = getMaxSeq(thread.items) + 1;
       const createdAt = nowTime();
 
-      const activeHumans = plan.humans.filter((h) => !h.skipped);
-      const activeAgents = plan.agents.filter((a) => !a.skipped);
-      const skippedAll = [...plan.agents, ...plan.humans]
-        .filter((e) => e.skipped)
-        .map((e) => e.address);
+      const activeHumans = forceSilent
+        ? []
+        : plan.humans.filter((h) => !h.skipped);
+      const activeAgents = forceSilent
+        ? []
+        : plan.agents.filter((a) => !a.skipped);
+      const skippedAll = Array.from(
+        new Set([
+          ...(forceSilent
+            ? [...plan.agents, ...plan.humans].map((e) => e.address)
+            : [...plan.agents, ...plan.humans]
+                .filter((e) => e.skipped)
+                .map((e) => e.address)),
+          ...Object.entries(effectiveSkippedMap)
+            .filter(([, skipped]) => skipped)
+            .map(([addr]) => addr),
+        ]),
+      );
 
       const unreadFor: string[] = [];
       const unhandledMentionFor: string[] = [];
@@ -4393,7 +4586,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         id: `msg-${shortHex(6)}`,
         author: viewer,
         createdAt,
-        inReplyTo: replyTarget ? replyTarget.seq : null,
+        inReplyTo: resolvedInReplyTo,
         body: rawDraft,
         mentions,
         attachments,
@@ -4445,10 +4638,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         });
       }
 
-      setComposerDraftByThread((prev) => ({ ...prev, [threadId]: '' }));
-      setComposerAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
-      setReplyTargetByThread((prev) => ({ ...prev, [threadId]: null }));
-      setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: {} }));
+      if (!isDirectOverride) {
+        setComposerDraftByThread((prev) => ({ ...prev, [threadId]: '' }));
+        setComposerAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
+        setReplyTargetByThread((prev) => ({ ...prev, [threadId]: null }));
+        setComposerQuotesByThread((prev) => ({ ...prev, [threadId]: [] }));
+        setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: {} }));
+      }
 
       if (backendConnectedRef.current) {
         void apiCreatePost(
@@ -4456,7 +4652,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           buildCreatePostWirePayloadHelper(
             {
               body: rawDraft,
-              inReplyTo: replyTarget ? replyTarget.seq : null,
+              inReplyTo: resolvedInReplyTo,
               attachments,
               skippedTargets: skippedAll,
             },
@@ -4552,13 +4748,17 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [
       composerAttachmentsByThread,
       composerDraftByThread,
+      composerQuoteModeByThread,
+      composerQuotesByThread,
       getThreadAccess,
       identities,
       replyTargetByThread,
+      resourceShares,
       scheduleSimulatedRun,
       skippedWakeByThread,
       threads,
       viewer,
+      workerResources,
     ],
   );
 
@@ -5782,6 +5982,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       composerDraftByThread,
       composerAttachmentsByThread,
       replyTargetByThread,
+      composerQuotesByThread,
+      composerQuoteModeByThread,
       skippedWakeByThread,
       collapsedGroupsByThread,
       collapsedNodesByThread,
@@ -5878,6 +6080,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       addComposerAttachment,
       removeComposerAttachment,
       setReplyTarget,
+      addComposerQuote,
+      removeComposerQuote,
+      clearComposerQuotes,
+      setComposerQuoteMode,
       toggleSkipWakeTarget,
       restoreAllWakeTargets,
       submitPost,
@@ -5985,6 +6191,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       composerDraftByThread,
       composerAttachmentsByThread,
       replyTargetByThread,
+      composerQuotesByThread,
+      composerQuoteModeByThread,
       skippedWakeByThread,
       collapsedGroupsByThread,
       collapsedNodesByThread,
@@ -6081,6 +6289,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       addComposerAttachment,
       removeComposerAttachment,
       setReplyTarget,
+      addComposerQuote,
+      removeComposerQuote,
+      clearComposerQuotes,
+      setComposerQuoteMode,
       toggleSkipWakeTarget,
       restoreAllWakeTargets,
       submitPost,
