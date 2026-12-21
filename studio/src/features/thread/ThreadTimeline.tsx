@@ -646,20 +646,23 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
 
   const renderLiveRunStrip = (run: ThreadRunItem, scopePrefix: string): ReactNode => {
     const activity = summarizeRunActivity(run);
+    const stage = run.deliveryStage;
     const stageText =
-      run.deliveryStage === 'queued'
-        ? t('silentStageQueued')
-        : run.deliveryStage === 'claimed'
-          ? t('silentStageClaimed')
-          : run.deliveryStage === 'reconciling'
-            ? t('silentStageReconciling')
-            : run.deliveryStage === 'running'
-              ? activity.activeSummary
-                ? prettifyPlainTextMentions(activity.activeSummary, { mode: 'name-only' })
-                : t('silentStageRunning')
-              : activity.activeSummary
-                ? prettifyPlainTextMentions(activity.activeSummary, { mode: 'name-only' })
-                : t('silentStageDispatched');
+      stage === 'held'
+        ? t('silentStageHeld')
+        : stage === 'waiting'
+          ? t('silentStageWaiting')
+          : stage === 'queued'
+            ? t('silentStageQueued')
+            : stage === 'claimed'
+              ? t('silentStageClaimed')
+              : stage === 'reconciling'
+                ? t('silentStageReconciling')
+                : activity.activeSummary
+                  ? prettifyPlainTextMentions(activity.activeSummary, { mode: 'name-only' })
+                  : stage === 'running'
+                    ? t('silentStageRunning')
+                    : t('silentStageDispatched');
     const hasSteps = activity.steps.length > 0;
     const runKey = `${scopePrefix}:live:${run.runId}`;
     const isExpanded = Boolean(expandedRunIds[runKey]);

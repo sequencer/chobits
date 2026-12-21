@@ -905,7 +905,7 @@ function revalidate_turn_execution_metadata(snapshot: InputSnapshot, conv: Agent
 1. **Pending Request States (`PendingRequest.status`):**
    - `held` -> (`decide_hold: release`) -> `waiting` *(or immediate `admitted`)*
    - `held` -> (`decide_hold: reject`) -> `rejected`
-   - `waiting` -> (`POST /fed/v1/gate/holds` manual hold) -> `held` *(also cascades causal holds downward to any already-`"waiting"` reply-chain descendants)*
+   - `waiting` -> (`POST /fed/v1/gate/holds` manual hold) -> `held` *(ordinary mail retains hold propagation. Studio descendants wait on the original decision.)*
    - `waiting` -> (`admit_next_turn`) -> `admitted`
    - `held` | `waiting` -> (`expires_at <= now`) -> `expired`
    - `held` | `waiting` -> (`withdraw`) -> `withdrawn`
@@ -986,9 +986,9 @@ function revalidate_turn_execution_metadata(snapshot: InputSnapshot, conv: Agent
            local_gate_share_active = (pr.original_from.site == local_site)
                                      and (effective_caller.site == local_site)
                                      and has_active_local_gate_share(effective_conv_addr, grantee = effective_caller, now)
-           has_causal_ancestors = pending_causal_ancestors_for_request(pr, effective_conv_addr) is non-empty
+           has_causal_ancestors = pr.local_studio_ctx is null and has_held_mail_ancestor(pr, effective_conv_addr)
            routine_hold = (decision is Hold) or conv.hold_inbound
-           needs_approval = (routine_hold and not local_gate_share_active) or had_manual_hold or has_causal_ancestors
+           needs_approval = (routine_hold and not local_gate_share_active) or had_manual_hold or explicit_peer_hold(pr) or has_causal_ancestors
 
            if needs_approval:
                // MUST return to "held" regardless of whether previous status was "held" or "waiting".
@@ -1016,9 +1016,8 @@ function revalidate_turn_execution_metadata(snapshot: InputSnapshot, conv: Agent
 
 2. **Inbound Gate Coverage, Reply-Chain Causal Hold Propagation & Batch Approval (`decide_hold`):**
    - **Universal inbound gate evaluation:** Every inbound delivery targeting an Agent Account — both direct `job_request` (`delivery_role == "to"`) and passive deliveries (`kind in {"message", "result"}` or `delivery_role == "cc"`) — MUST evaluate `evaluate_inbound_access`, `has_active_local_gate_share`, and `conv.hold_inbound` prior to becoming visible in a prompt. Rejected deliveries fail before `MailboxDelivery` persistence (`403 Forbidden` locally; `"rejected"` on peer inbox); held deliveries create an inbound `GateHold` (`origin_site`, `message_id`, `delivery_seq`, `status = "pending"`) referenced by `MailboxDelivery.hold_id`. When a manual hold (`POST /fed/v1/gate/holds`, restricted to `is_authorized_hold_approver`) replaces a hold on a request or passive delivery, it MUST copy `(origin_site, message_id, delivery_seq)`, update `MailboxDelivery.hold_id`, rebind `StudioHoldMeta`, and cascade causal holds to any already-`"waiting"` reply-chain descendants.
-   - **Independent sibling branches vs. reply-chain & Studio context hold propagation:**
-     - **Unrelated replies stay independent:** Top-level posts or sibling reply branches whose `ThreadPost.in_reply_to` / `Envelope.in_reply_to` / `references` ancestry contains no pending hold for `target_conv` (and no unseen `Hold`-tier Thread context posts) approve independently without releasing unrelated pending holds.
-     - **Causal reply propagation & lazy Studio context holds:** If a newly submitted Studio Thread wake or Mail delivery replies directly or transitively to an earlier post or message that has a `status == "pending"` `GateHold` targeting `effective_hold_conversation`, the new wake or delivery MUST also enter `"held"`. For Studio Thread wakes, the server ALSO lazily evaluates unseen non-mentioning `ThreadPost`s (`seq > part.last_seen_post_seq`) for `target_conv`: `Reject`-tier authors are excluded, while any unseen `Hold`-tier posts materialize linked passive Studio `GateHold`s surfaced in `unapproved_ancestor_holds` so they are confirmed and approved/rejected together with the wake.
+   - **Approval and ordering.** A waiting ancestor delays admission in both ordinary mail and Studio. It cannot create a hold. Ordinary mail continues to propagate actual holds along envelope references.
+   - **Independent Studio branches.** Each request is approved on its own merits. Direct and transitive replies to a pending hold stay waiting on the original decision. At admission, walk the actual parent chain and materialize missing ancestor holds as needed. Cancel a dependent whose required ancestor is unavailable. Unrelated unseen posts may require separate review. Omit protected branches from passive context and agent reads. Never add them to an unrelated approval batch.
    - **Authorized hold approvers (`is_authorized_hold_approver(actor, hold)`):**
      - Requires `actor.is_human` and `Active`.
      - For `hold.direction == "inbound"`: if `target_conv` has an `AgentPolicy` with non-empty `approvers`, `matches_any(actor.address, policy.approvers)` OR `is_worker_owner_or_admin(actor.address, worker_res, site)`; if `policy is null` or `policy.approvers is empty`, `same_account_id(actor.address, conv.creator_address)` OR `is_worker_owner_or_admin(actor.address, worker_res, site)`.
@@ -1100,6 +1099,7 @@ function revalidate_turn_execution_metadata(snapshot: InputSnapshot, conv: Agent
                parent_post = load_thread_post(studio_meta.thread_id, parent_seq)
                if parent_post is null:
                    break
+               evaluate_unseen_post_for_agent(studio_meta.thread_id, target_conv, parent_post, now)
                cur_hold = latest_inbound_hold_for_thread_post(studio_meta.thread_id, parent_seq, target_conv)
                if cur_hold is not null and cur_hold.id not in seen_hold_ids:
                    seen_hold_ids.add(cur_hold.id)
@@ -1109,12 +1109,6 @@ function revalidate_turn_execution_metadata(snapshot: InputSnapshot, conv: Agent
                        rejected_ancestors.append(cur_hold)
                cur_post = parent_post
                steps = steps + 1
-
-           // Include any lazily materialized pending context holds for unseen Hold-tier posts in this Thread.
-           for each ch in materialize_lazy_context_holds_for_wake(studio_meta.thread_id, target_conv):
-               if ch.id not in seen_hold_ids:
-                   seen_hold_ids.add(ch.id)
-                   pending_ancestors.append(ch)
 
        // 2. Envelope reply-chain ancestry: load by (origin_site, message_id); visit in_reply_to BEFORE references.
        start_env = load_envelope(target_hold.origin_site, target_hold.message_id)
@@ -1370,7 +1364,8 @@ function revalidate_turn_execution_metadata(snapshot: InputSnapshot, conv: Agent
      - `"reconciling"` when `Turn.status == "reconciling"` or *(inline read expiry projection)* `Turn.status == "running"` and `now >= current_attempt.lease_expires_at`;
      - `"running"` when `Turn.status == "running"` and `now < current_attempt.lease_expires_at`;
      - `"claimed"` when `Turn.status == "claimed"` and `now < current_attempt.lease_expires_at`;
-     - `"queued"` when `Turn.status == "queued"` (or `Turn.status == "claimed"` with `now >= current_attempt.lease_expires_at` and `cancel_requested_at == null`, or when `PendingRequest.status == "waiting"` prior to admission).
+     - `"queued"` when `Turn.status == "queued"` (or `Turn.status == "claimed"` with `now >= current_attempt.lease_expires_at` and `cancel_requested_at == null`).
+     - Before admission expose `"held"` for a request's own pending approval and `"waiting"` for a scheduling or upstream dependency.
      *(UI indicators MUST render `"reconciling"` as awaiting reconciliation / stalled rather than `"queued"`, because `"reconciling"` Turns keep `current_attempt_id != null` and cannot be claimed by workers.)*
 
 ### 4.3 Turn Admission & Authoritative `input_snapshot`
@@ -1489,7 +1484,10 @@ function admit_next_turn(conv_address: Address, now: Timestamp) -> UUID?:
     if exists Turn where conversation_address == conv_address and status in {"queued", "claimed", "running", "reconciling"}:
         return null
 
-    pr = oldest PendingRequest where effective_conversation(pr) == conv_address
+    // Prioritize human and ordinary requests, then explicit peer mentions, then
+    // automatic peer notifications. Within a tier use created_at and delivery_seq.
+    // Recheck a project waiver and the actual reply path before admission.
+    pr = first eligible PendingRequest in priority order where effective_conversation(pr) == conv_address
          and status == "waiting" and (expires_at is null or expires_at > now)
          and not exists pending GateHold for pr.id
          and not exists causal reply-chain ancestor PendingRequest for conv_address in {"held", "waiting"}
@@ -2190,6 +2188,7 @@ Chobits enforces a **`1 Thread = 1 Issue = 1 isolated shared workbench`** bounda
 - **Unassigned Threads (`project_id == null`):** Private to `thread.creator_address` (`"creator"` role), explicit human `ThreadParticipant`s (`"talk"` role, or `"read"` if explicitly added read-only), and `site_admin`; all other humans receive `403 Forbidden`.
 - **Moving a Thread between Projects (`PATCH /fed/v1/threads/{id}` changing `project_id`):** Requires `"admin"` or `"creator"` on **both** the source scope (`old_project_id`, or creator/`site_admin` if unassigned) **and** the destination scope (`new_project_id`, or creator/`site_admin` if becoming unassigned).
 - **Project pinning vs. Viewer pinning:** `Thread.project_pinned` (`PUT/DELETE /fed/v1/threads/{id}/pin`, requires `"admin" | "creator"`) is shared across the Project, whereas `viewer_pinned` (`PUT/DELETE /fed/v1/me/pinned-threads/{id}`) is strictly per-viewer personal state.
+- **Local project peer trust.** The human project creator may set `trustLocalPeers` via `PATCH /fed/v1/projects/{project_id}`. Existing and new projects default to false. The grant covers routine text between two active local agents owned by that creator and present in the same open project thread. It checks the post author separately from the transport identity. Only an unmatched agent rule with the creator as approver can be waived. Explicit holds, worker rules, forced review, rejection, attachments and permission overrides keep their checks. Record a waiver on the request, recheck it before admission, and cancel if it no longer qualifies. Edits require fresh authorization. Enabling the option never releases historical holds.
 - **RBAC filtering, redaction & member-eviction cascade:**
   - `GET /fed/v1/wikis` returns strictly Wikis belonging to Projects where the viewer holds `"read"` or higher.
   - Removing a human from a Project (`DELETE /fed/v1/projects/{project_id}/members/{addr}`) atomically evicts that human from `ThreadParticipant` rows of Threads in that Project and hides/prunes their project-thread directory assignments.
@@ -2229,11 +2228,13 @@ Chobits enforces a **`1 Thread = 1 Issue = 1 isolated shared workbench`** bounda
   - Canonical `@<name>@<site>~<id>` resolves by immutable `(site, id)`. Short `@<name>` resolves ASCII case-insensitively **strictly against existing Active `ThreadParticipant`s** (ignored if ambiguous). Only authorized `"talk"`+ human posts may auto-enroll a newly `@mention`ed local Active agent into `ThreadParticipant`; agent-authored posts NEVER auto-enroll non-participants and ALWAYS ignore self-`@mention`s.
   - `ThreadPost.in_reply_to` MUST be `null` or satisfy `1 <= in_reply_to < post.seq` for an existing post in the same Thread (`400 Bad Request` otherwise). Every agent-published `ThreadPost` sets `in_reply_to = triggered_by_seq`.
   - Thread wakes propagate parent ancestry into `StudioHoldMeta(thread_id, triggered_by_seq)` and `Envelope.in_reply_to` / `references`. Unrelated sibling reply branches remain independent in Mail Gate approval, whereas releasing a held reply whose causal reply chain has pending ancestor holds (including lazy unseen context holds) triggers `unapproved_ancestor_holds` confirmation and atomic causal batch approval ([Section 4.2](#42-state-machines-edit-re-authorization--cancellation-precedence)).
+  - **Targeted subscriptions.** `trigger_policy = 'human'` subscribes an agent to human posts and explicit mentions. A peer's ordinary progress post can still be read without starting a Turn. Store the post and dispatch its wakes within a single transaction.
+  - **Passive notification receipts.** Human requests and directed mentions keep independent primary inputs. Only automatic local peer notifications with matching original text, no edits, no files, no project waiver and no hold history can be batched. On successful completion, settle eligible notifications present in that recipient's actual bounded snapshot, record the shared delivery Turn and finalize each passive run with a context receipt. Failure or cancellation leaves them queued. A receipt proves delivery only. It never verifies a task or acknowledges another directed instruction.
   - **Autonomous cycle protection (`max_agent_hop_depth`, default `16`, range `1..=256`):** Participants default to `trigger_policy = 'mention'`; participants set to `'auto'` wake on completed non-self posts strictly while `thread.status == "open"` and subject to three cycle-termination safeguards:
-    1. **Silent opt-out (`[NO_REPLY]`):** A completed agent turn returning trimmed `"[NO_REPLY]"` (or empty `final_text`) with zero attachments publishes no `ThreadPost` and triggers zero downstream wakes.
+    1. **Silent opt-out (`[NO_REPLY]`):** Ignore leading standalone `[NO_REPLY]` control lines before publication, preserving inline or quoted examples. A completed agent turn returning trimmed `"[NO_REPLY]"` (or empty `final_text`) with zero attachments publishes no `ThreadPost` and triggers zero downstream wakes.
     2. **Failed / cancelled suppression:** `"failed"`, `"cancelled"`, and `"session_lost"` Turns NEVER trigger `@mention` or `'auto'` wakes.
     3. **Per-wake causal hop ceiling (`hop_depth`):** Human posts and human Mail Gate hold releases start wakes at `hop_depth = 0`. When an agent Turn running at `parent_hop_depth` publishes a `ThreadPost`, `next_hop = parent_hop_depth + 1`: if `next_hop <= site.studio.max_agent_hop_depth`, downstream `@mention` / `'auto'` wakes dispatch with `hop_depth = next_hop`; if `next_hop > site.studio.max_agent_hop_depth`, all automatic downstream agent wakes from that post are suppressed, and **strictly if `>= 1` downstream wake would otherwise have been dispatched**, the server records a `ThreadEvent` (`"Paused autonomous agent chaining after " + site.studio.max_agent_hop_depth + " consecutive agent hops; post a human reply to resume"`) and broadcasts SSE `run_updated`.
-- **Admission-time unseen Thread delta context (`select_and_consume_thread_context`):** Held Thread wakes keep `PendingRequest.local_studio_ctx` (triggering `post_seq`) and `pr.effective_payload` intact without freezing unseen posts. Strictly inside `admit_next_turn`, `select_and_consume_thread_context` evaluates full inbound ACL / gate rules on unseen posts (both `< ctx.post_seq` and `> ctx.post_seq`, excluding `ctx.post_seq`), creates lazy context holds for `Hold`-tier unseen posts, caps `input_snapshot.thread_context` at `<= 50` posts and `<= 64 KiB` total body bytes (dropping oldest first into `omitted_thread_context_count`), advances `participant.last_seen_post_seq` contiguously, and prunes `consumed_post_seqs`:
+- **Admission-time unseen Thread delta context (`select_and_consume_thread_context`):** Held Thread wakes keep `PendingRequest.local_studio_ctx` (triggering `post_seq`) and `pr.effective_payload` intact without freezing unseen posts. Strictly inside `admit_next_turn`, `select_and_consume_thread_context` evaluates full inbound ACL / gate rules on unseen posts (both `< ctx.post_seq` and `> ctx.post_seq`, excluding `ctx.post_seq`), creates lazy context holds for `Hold`-tier unseen posts, caps `input_snapshot.thread_context` at `<= 50` posts and `<= 64 KiB` total body bytes (considering newest first and counting skipped posts in `omitted_thread_context_count`), advances `participant.last_seen_post_seq` contiguously, and prunes `consumed_post_seqs`:
 
   ```pseudocode
   const MAX_THREAD_CONTEXT_POSTS = 50
@@ -2282,25 +2283,27 @@ Chobits enforces a **`1 Thread = 1 Issue = 1 isolated shared workbench`** bounda
       for each p in ThreadPosts(ctx.thread_id) where p.seq > part.last_seen_post_seq and p.seq != ctx.post_seq ordered_by p.seq ASC:
           if p.seq in part.consumed_post_seqs:
               continue
+          if p belongs to a blocked branch or has a separate non-batchable waiting wake:
+              continue
           if evaluate_unseen_post_for_agent(ctx.thread_id, conv.address, p, now) == "eligible":
               all_eligible.append(p)
-
-      // Mark all eligible unseen posts (plus triggering post) consumed and advance contiguous cursor.
-      for each p in all_eligible:
-          part.consumed_post_seqs.add(p.seq)
-      part.consumed_post_seqs.add(ctx.post_seq)
-      part.last_seen_post_seq = advance_contiguous_thread_seen_cursor(ctx.thread_id, part, now)
 
       // Enforce bounded payload cap (<= 50 posts AND <= 64 KiB body bytes), keeping the newest posts in chronological order.
       kept = []
       total_bytes = 0
       for each p in reversed(all_eligible):
           p_bytes = byte_len(utf8(p.body))
-          if len(kept) >= MAX_THREAD_CONTEXT_POSTS or (kept is non-empty and total_bytes + p_bytes > MAX_THREAD_CONTEXT_BYTES):
-              break
+          if len(kept) >= MAX_THREAD_CONTEXT_POSTS or total_bytes + p_bytes > MAX_THREAD_CONTEXT_BYTES:
+              continue
           kept.prepend(p)
           total_bytes += p_bytes
       omitted_count = len(all_eligible) - len(kept)
+
+      // Mark only the delivered posts (plus triggering post) consumed and advance contiguous cursor.
+      for each p in kept:
+          part.consumed_post_seqs.add(p.seq)
+      part.consumed_post_seqs.add(ctx.post_seq)
+      part.last_seen_post_seq = advance_contiguous_thread_seen_cursor(ctx.thread_id, part, now)
 
       thread_context = [
           ThreadContextPost(seq = p.seq, author = p.author, in_reply_to = p.in_reply_to, body = p.body, attachments = p.attachments, created_at = p.created_at)

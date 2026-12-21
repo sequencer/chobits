@@ -4,7 +4,7 @@
 //! - `openat2` workspace containment, non-executing `git/status` (symlink `.git` rejection),
 //!   and `chobits-file://` ingestion on Studio posts + completed `/checkpoint`.
 //! - Admission-time `select_and_consume_thread_context` (`<= 50` posts / `<= 64 KiB` cap),
-//!   lazy unseen context holds (`unapproved_ancestor_holds` batch release), gate-filtered
+//!   branch-scoped lazy context holds, gate-filtered
 //!   `agent_token` Thread `GET`, `ParticipantEvicted` cancellation, `[NO_REPLY]` opt-out,
 //!   and `max_agent_hop_depth` autonomous cycle termination.
 //! - Live Studio SSE (`/fed/v1/studio/events` `hello`, `run_updated`, `run_frames`, and
@@ -15,7 +15,7 @@ use chobits::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
 use chobits::federation::peering::AgentAccessDecision;
 use chobits::federation::types::{
     Address, AgentPolicyRule, CheckpointRequest, ClaimTurnRequest, ClaimedTurn, CorrespondentKind,
-    FedError, HarnessBinding, HoldHashBinding, WorkerStatusEvent,
+    FedError, HarnessBinding, WorkerStatusEvent,
 };
 use chobits::federation::worker_api::TurnFramesResponse;
 use chobits::federation::{FederationEngine, SiteConfig};
@@ -864,7 +864,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     assert_eq!(post_count, 1);
 
     // 1. Bob (Hold-tier!) posts an unseen non-mentioning post, then Alice posts 55 unseen posts, then @helper wake!
-    //    Wait: Bob's post triggers a lazy unseen context hold when Alice's @helper wake is processed / held!
+    //    The unrelated post may need independent review but cannot block other branches.
     let bob_post: Value = http
         .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
         .header("x-auth-issuer", "idp")
@@ -942,74 +942,47 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
         .json()
         .await
         .unwrap();
-    let _ = (bob_seq, alice_wake);
-
-    // Admin inspects pending holds -> finds the held reply & lazy context hold for Bob's unseen post!
-    let pending_holds = engine.list_holds(&admin, Some("pending")).await.unwrap();
-    assert!(pending_holds.len() >= 1);
-    let reply_hold = pending_holds
+    // Alice depends on Bob, but her own allowed reply must never require a second approval.
+    let reply_seq = alice_wake["thread"]["items"]
+        .as_array()
+        .unwrap()
         .iter()
-        .max_by_key(|h| h.thread_post_seq.unwrap_or(0))
+        .filter_map(|it| it["seq"].as_i64())
+        .max()
         .unwrap();
-
-    // Release reply_hold -> if lazy context hold for `bob_seq` exists, returns 409 `unapproved_ancestor_holds` -> confirm batch!
-    let res_try = engine
+    for (seq, stage) in [(bob_wake_seq, "held"), (reply_seq, "waiting")] {
+        assert!(
+            alice_wake["thread"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|it| { it["triggeredBySeq"] == seq && it["deliveryStage"] == stage })
+        );
+    }
+    let pending = engine.list_holds(&admin, Some("pending")).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let root = &pending[0];
+    assert_eq!(root.thread_post_seq, Some(bob_wake_seq));
+    engine
         .decide_hold(
             &admin,
-            reply_hold.id,
+            root.id,
             HoldDecisionRequest {
                 action: HoldDecisionAction::Release,
-                revision: reply_hold.revision,
-                content_hash: reply_hold.content_hash.clone(),
-                recipients_hash: reply_hold.recipients_hash.clone(),
-                attachments_hash: reply_hold.attachments_hash.clone(),
+                revision: root.revision,
+                content_hash: root.content_hash.clone(),
+                recipients_hash: root.recipients_hash.clone(),
+                attachments_hash: root.attachments_hash.clone(),
                 grant_policy: None,
                 confirm_ancestor_approval: false,
                 confirmed_ancestor_holds: vec![],
                 confirm_rejected_ancestors: false,
             },
         )
-        .await;
-    if let Err(FedError::Conflict {
-        details: Some(d), ..
-    }) = res_try
-    {
-        assert_eq!(d["code"], "unapproved_ancestor_holds");
-        let bindings: Vec<HoldHashBinding> = d["ancestor_holds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|ah| HoldHashBinding {
-                hold_id: ah["hold_id"].as_str().unwrap().parse().unwrap(),
-                revision: ah["revision"].as_u64().unwrap(),
-                content_hash: ah["content_hash"].as_str().unwrap().to_owned(),
-                recipients_hash: ah["recipients_hash"].as_str().unwrap().to_owned(),
-                attachments_hash: ah["attachments_hash"].as_str().unwrap().to_owned(),
-            })
-            .collect();
-        engine
-            .decide_hold(
-                &admin,
-                reply_hold.id,
-                HoldDecisionRequest {
-                    action: HoldDecisionAction::Release,
-                    revision: reply_hold.revision,
-                    content_hash: reply_hold.content_hash.clone(),
-                    recipients_hash: reply_hold.recipients_hash.clone(),
-                    attachments_hash: reply_hold.attachments_hash.clone(),
-                    grant_policy: None,
-                    confirm_ancestor_approval: true,
-                    confirmed_ancestor_holds: bindings,
-                    confirm_rejected_ancestors: false,
-                },
-            )
-            .await
-            .unwrap();
-    } else {
-        res_try.unwrap();
-    }
+        .await
+        .unwrap();
 
-    // Also release any remaining bob hold so helper claims cleanly, and verify 50-post thread_context cap!
+    // Reject the optional background hold separately from the real reply chain.
     for h in engine.list_holds(&admin, Some("pending")).await.unwrap() {
         let _ = engine
             .decide_hold(
@@ -1045,6 +1018,16 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
         .expect("helper claim");
     assert_eq!(c2.input_snapshot.thread_context.len(), 50);
     assert!(c2.input_snapshot.omitted_thread_context_count >= 5);
+    assert_eq!(
+        c2.input_snapshot.payload.metadata["studio_post_seq"],
+        bob_wake_seq
+    );
+    assert!(
+        !c2.input_snapshot
+            .thread_context
+            .iter()
+            .any(|p| p.seq == reply_seq as u64 || p.seq == bob_seq as u64)
+    );
 
     // Gate-filtered agent Thread read via agent_token: a fresh unapproved Hold-tier post by Bob MUST be filtered out!
     http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
@@ -1111,6 +1094,40 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
         )
         .await
         .unwrap();
+
+    // The allowed reply is now independently actionable. Omitted posts survived
+    // the previous snapshot cap, and the unrelated new lazy hold does not block it.
+    let reply = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: false,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("queued human reply");
+    assert_eq!(
+        reply.input_snapshot.payload.metadata["studio_post_seq"],
+        reply_seq
+    );
+    assert!(
+        reply
+            .input_snapshot
+            .thread_context
+            .iter()
+            .any(|p| p.body == "Delta note 0")
+    );
+    assert!(
+        !reply
+            .input_snapshot
+            .thread_context
+            .iter()
+            .any(|p| p.body.contains("Bob unapproved"))
+    );
+    finish_mailbox_turn(&worker_client, &reply, "[NO_REPLY]").await;
 
     // Test max_agent_hop_depth = 2 with two 'auto' agents:
     let a1 = engine
@@ -1917,5 +1934,445 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
 
     for h in handles {
         h.abort();
+    }
+}
+
+async fn finish_mailbox_turn(worker: &WorkerClient, turn: &ClaimedTurn, text: &str) {
+    let session_id = turn.harness_binding.session_id.clone();
+    worker
+        .checkpoint(
+            turn.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    worker
+        .checkpoint(
+            turn.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: if session_id.is_empty() {
+                        Uuid::new_v4().to_string()
+                    } else {
+                        session_id
+                    },
+                    harness: "codex".into(),
+                    worker_id: "w".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                final_text: text.into(),
+                summary: text.into(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn busy_mailbox_preserves_direct_requests_and_batches_only_passive_peers() {
+    use chobits::federation::studio_store::{
+        SpawnAgentReq, SubmitPostReq, UpdateParticipantReq, UpdateProjectReq,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "local", 9, |cfg| {
+        cfg.admins = vec!["owner@local~*".into(), "other@local~*".into()];
+    })
+    .await;
+    let owner = engine
+        .ensure_human_user("idp", "sub-owner", "owner", "Owner")
+        .await
+        .unwrap();
+    let other = engine
+        .ensure_human_user("idp", "sub-other", "other", "Other")
+        .await
+        .unwrap();
+    let service = Address::new("codex", "local").unwrap();
+    engine
+        .register_correspondent(
+            &service,
+            CorrespondentKind::Service,
+            "Codex",
+            json!({"harness":"codex","permission":"workspace-write"}),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let mut agents = Vec::new();
+    for name in ["reader", "writer", "review"] {
+        let mut req = SpawnAgentReq {
+            name: Some(name.into()),
+            worker_address: service.as_canonical(),
+            sandbox_mode: Some("workspace-write".into()),
+            ..Default::default()
+        };
+        if name == "review" {
+            req.initial_policy = Some(AgentPolicyRule {
+                agent_address: "review@local".into(),
+                access_mode: "local".into(),
+                allow: vec![],
+                hold: vec![],
+                approvers: vec![owner.address.as_canonical()],
+                sharable: false,
+                unmatched_action: "hold".into(),
+            });
+        }
+        agents.push(
+            engine
+                .spawn_studio_agent(&owner, req, None)
+                .await
+                .unwrap()
+                .address,
+        );
+    }
+    let [reader, writer, review] = agents.as_slice() else {
+        unreachable!()
+    };
+    let project = engine
+        .create_studio_project(
+            &owner,
+            serde_json::from_value(json!({
+                "name": "Local coordination"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!project.trust_local_peers);
+    let grant = UpdateProjectReq {
+        trust_local_peers: Some(true),
+        ..Default::default()
+    };
+    assert!(matches!(
+        engine
+            .update_studio_project(&other, &project.id, grant.clone())
+            .await,
+        Err(FedError::Forbidden(_))
+    ));
+    let project = engine
+        .update_studio_project(&owner, &project.id, grant)
+        .await
+        .unwrap();
+    assert!(project.trust_local_peers);
+    let thread = engine
+        .create_studio_thread(
+            &owner,
+            serde_json::from_value(json!({
+                "projectId": project.id, "prompt": format!("@{reader} @{writer} begin")
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    engine
+        .update_studio_participant(
+            &owner,
+            &thread.id,
+            UpdateParticipantReq {
+                address: reader.clone(),
+                subscribed: Some(true),
+                trigger_policy: Some("auto".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let worker = WorkerClient::new(&url, Some("worker-secret".into())).unwrap();
+    let claim = ClaimTurnRequest {
+        worker_id: "w".into(),
+        worker_instance_id: Uuid::new_v4(),
+        harness: "codex".into(),
+        supports_steer: false,
+        lease_seconds: 120,
+        wait_ms: 0,
+    };
+    let mut busy = worker.claim(&claim).await.unwrap().unwrap();
+    let mut author = worker.claim(&claim).await.unwrap().unwrap();
+    if busy.conversation_address.as_canonical() != *reader {
+        std::mem::swap(&mut busy, &mut author);
+    }
+    assert_eq!(author.conversation_address.as_canonical(), *writer);
+    finish_mailbox_turn(&worker, &author, "passive one").await;
+    for reply in ["passive two".to_owned(), format!("@{reader} please verify")] {
+        engine
+            .submit_studio_post(
+                &owner,
+                &thread.id,
+                SubmitPostReq {
+                    body: format!("@{writer} report"),
+                    skipped_agents: vec![reader.clone()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let author = worker.claim(&claim).await.unwrap().unwrap();
+        finish_mailbox_turn(&worker, &author, &reply).await;
+    }
+    // #7 is a human correction without a mention. #8 depends on #7 while the agent is busy.
+    for (body, parent) in [("human correction", None), ("human follow-up", Some(7))] {
+        engine
+            .submit_studio_post(
+                &owner,
+                &thread.id,
+                SubmitPostReq {
+                    body: body.into(),
+                    in_reply_to: parent,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        engine
+            .list_holds(&owner, Some("pending"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    finish_mailbox_turn(&worker, &busy, "[NO_REPLY]").await;
+    let correction = worker.claim(&claim).await.unwrap().unwrap();
+    assert_eq!(correction.input_snapshot.payload.text, "human correction");
+    let context = &correction.input_snapshot.thread_context;
+    assert!(context.iter().any(|p| p.body == "passive one"));
+    assert!(context.iter().any(|p| p.body == "passive two"));
+    assert!(
+        !context
+            .iter()
+            .any(|p| p.body.contains("verify") || p.body.contains("follow-up"))
+    );
+    finish_mailbox_turn(&worker, &correction, "[NO_REPLY]").await;
+    let follow = worker.claim(&claim).await.unwrap().unwrap();
+    assert_eq!(follow.input_snapshot.payload.text, "human follow-up");
+    finish_mailbox_turn(&worker, &follow, "[NO_REPLY]").await;
+    let explicit = worker.claim(&claim).await.unwrap().unwrap();
+    assert!(
+        explicit
+            .input_snapshot
+            .payload
+            .text
+            .contains("please verify")
+    );
+    finish_mailbox_turn(&worker, &explicit, "[NO_REPLY]").await;
+    assert!(worker.claim(&claim).await.unwrap().is_none());
+    let history =
+        serde_json::to_value(engine.get_studio_thread(&owner, &thread.id).await.unwrap()).unwrap();
+    let batched = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| {
+            it["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains(&correction.turn_id.to_string()))
+        })
+        .count();
+    assert_eq!(batched, 2);
+
+    engine
+        .update_studio_participant(
+            &owner,
+            &thread.id,
+            UpdateParticipantReq {
+                address: reader.clone(),
+                subscribed: Some(true),
+                trigger_policy: Some("human".into()),
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{writer} update"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let next = worker.claim(&claim).await.unwrap().unwrap();
+        assert!(next.input_snapshot.payload.text.contains("update"));
+        let text = if next.conversation_address.as_canonical() == *reader {
+            "[NO_REPLY]"
+        } else {
+            "peer progress"
+        };
+        finish_mailbox_turn(&worker, &next, text).await;
+    }
+    assert!(worker.claim(&claim).await.unwrap().is_none());
+
+    // Only a peer's plain-text wake qualifies. Human mail and the disabled case stay held.
+    let scoped = engine
+        .create_studio_thread(
+            &owner,
+            serde_json::from_value(json!({
+                "projectId": project.id, "prompt": format!("@{writer} @{review} begin")
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let holds = engine.list_holds(&owner, Some("pending")).await.unwrap();
+    assert_eq!(holds.len(), 1);
+    let author = worker.claim(&claim).await.unwrap().unwrap();
+    finish_mailbox_turn(&worker, &author, &format!("@{review} review this")).await;
+    assert_eq!(
+        engine
+            .list_holds(&owner, Some("pending"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let h = &holds[0];
+    engine
+        .decide_hold(
+            &owner,
+            h.id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Reject,
+                revision: h.revision,
+                content_hash: h.content_hash.clone(),
+                recipients_hash: h.recipients_hash.clone(),
+                attachments_hash: h.attachments_hash.clone(),
+                grant_policy: None,
+                confirm_ancestor_approval: false,
+                confirmed_ancestor_holds: vec![],
+                confirm_rejected_ancestors: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        worker.claim(&claim).await.unwrap().is_none(),
+        "rejected ancestor must cancel its dependent"
+    );
+    for enabled in [true, false] {
+        engine
+            .update_studio_project(
+                &owner,
+                &project.id,
+                UpdateProjectReq {
+                    trust_local_peers: Some(enabled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .submit_studio_post(
+                &owner,
+                &scoped.id,
+                SubmitPostReq {
+                    body: format!("@{writer} next"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let author = worker.claim(&claim).await.unwrap().unwrap();
+        finish_mailbox_turn(&worker, &author, &format!("@{review} next review")).await;
+        let held = engine.list_holds(&owner, Some("pending")).await.unwrap();
+        if enabled {
+            // Only the human parent needs approval. An opted-in peer may not
+            // launder its unapproved parent into the reviewer's context.
+            assert_eq!(held.len(), 1);
+            let parent = &held[0];
+            assert_eq!(parent.thread_post_seq, Some(3));
+            assert!(parent.pending_request_id.is_none());
+            assert!(worker.claim(&claim).await.unwrap().is_none());
+            engine
+                .decide_hold(
+                    &owner,
+                    parent.id,
+                    HoldDecisionRequest {
+                        action: HoldDecisionAction::Release,
+                        revision: parent.revision,
+                        content_hash: parent.content_hash.clone(),
+                        recipients_hash: parent.recipients_hash.clone(),
+                        attachments_hash: parent.attachments_hash.clone(),
+                        grant_policy: None,
+                        confirm_ancestor_approval: false,
+                        confirmed_ancestor_holds: vec![],
+                        confirm_rejected_ancestors: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let review_turn = worker.claim(&claim).await.unwrap().unwrap();
+            assert_eq!(review_turn.conversation_address.as_canonical(), *review);
+            finish_mailbox_turn(&worker, &review_turn, "[NO_REPLY]").await;
+        } else {
+            assert_eq!(held.len(), 1);
+            assert!(held[0].pending_request_id.is_some());
+            assert_eq!(held[0].thread_post_seq, Some(6));
+            assert!(worker.claim(&claim).await.unwrap().is_none());
+        }
+    }
+    // Explicit holds name the real post author, even when the transport uses
+    // an allowed owner and project trust is enabled.
+    engine
+        .update_studio_project(
+            &owner,
+            &project.id,
+            UpdateProjectReq {
+                trust_local_peers: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: reader.clone(),
+            access_mode: "local".into(),
+            allow: vec![owner.address.as_canonical()],
+            hold: vec![writer.clone()],
+            approvers: vec![owner.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "allow".into(),
+        })
+        .await
+        .unwrap();
+    engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{writer} direct review"),
+                skipped_agents: vec![reader.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let caller = worker.claim(&claim).await.unwrap().unwrap();
+    finish_mailbox_turn(&worker, &caller, &format!("@{reader} review")).await;
+    assert!(
+        engine
+            .list_holds(&owner, Some("pending"))
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.target_address.as_canonical() == *reader && h.pending_request_id.is_some())
+    );
+    assert!(worker.claim(&claim).await.unwrap().is_none());
+
+    for handle in handles {
+        handle.abort();
     }
 }

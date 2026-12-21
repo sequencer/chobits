@@ -701,7 +701,7 @@ class TestPromptConstruction(unittest.TestCase):
         self.assertIn("http://127.0.0.1:8787/fed/v1/discover", prompt)
         self.assertIn("Authorization: Bearer tok-agent-readonly", prompt)
         # Thread context + omitted count
-        self.assertIn("4 older unseen post(s) omitted", prompt)
+        self.assertIn("4 unseen post(s) omitted", prompt)
         self.assertIn("[#3 (reply to #1) @bob@site-a~33333333-3333-4333-8333-333333333333]:", prompt)
         # Studio collaboration note
         self.assertIn("[NO_REPLY]", prompt)

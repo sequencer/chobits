@@ -176,6 +176,20 @@ describe('computeWakePlan', () => {
     'th-42',
   );
 
+  it('wakes human-policy agents for humans and explicit mentions only', () => {
+    const thread = {
+      ...th42,
+      participants: th42.participants.map((p) =>
+        p.address === 'claude-opus@idc' ? { ...p, triggerPolicy: 'human' as const } : p,
+      ),
+    };
+    const plan = (author: string, text: string) =>
+      computeWakePlan(thread, text, author, INITIAL_IDENTITIES).agents;
+    expect(plan('alice@laptop', 'Please change direction')).toHaveLength(1);
+    expect(plan('codex-5.3@laptop', 'Progress')).toHaveLength(0);
+    expect(plan('codex-5.3@laptop', '@claude-opus@idc review')).toHaveLength(1);
+  });
+
   it('wakes free-policy agents and subscribed humans while excluding authorAddress', () => {
     // In th-42: alice@laptop (sub), bob@laptop (unsub), carol@idc (sub),
     // codex-5.3@laptop (mention), claude-opus@idc (free), qwen-coder@laptop (mention)

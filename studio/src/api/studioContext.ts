@@ -117,6 +117,7 @@ export interface StudioApi {
     permission: ProjectPermission,
   ): void;
   removeProjectMember(projectId: string, address: string): void;
+  setProjectPeerTrust(projectId: string, enabled: boolean): Promise<void>;
   updateProjectDescription(projectId: string, description: string): void;
   selectProjectWikiPage(projectId: string, slug: string): void;
   startNewWikiPage(projectId: string, defaultGroup?: string): void;

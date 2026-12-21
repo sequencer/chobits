@@ -4,10 +4,11 @@ export type RightPanelMode = 'info' | 'runs' | 'editor' | 'devtools';
 export type SidebarThreadFilter = 'all' | 'subscribed' | 'mentions';
 export type TimelineFilter = 'conversation' | 'all';
 export type ProjectPermission = 'read' | 'talk' | 'admin';
-export type AgentTriggerPolicy = 'mention' | 'auto';
+export type AgentTriggerPolicy = 'mention' | 'human' | 'auto';
 
 export function normalizeTriggerPolicy(raw?: string | null): AgentTriggerPolicy {
   const norm = raw?.trim().toLowerCase();
+  if (norm === 'human') return 'human';
   return norm === 'auto' || norm === 'free' ? 'auto' : 'mention';
 }
 export type SettingsSection = 'general' | 'resources' | 'resources-history';
@@ -115,6 +116,7 @@ export interface ProjectMember {
 }
 
 export interface Project {
+  trustLocalPeers?: boolean;
   id: string;
   name: string;
   description: string;
@@ -205,7 +207,7 @@ export interface ThreadRunItem {
     | 'session_lost'
     | 'uncertain'
     | 'expired';
-  deliveryStage?: 'queued' | 'claimed' | 'running' | 'reconciling';
+  deliveryStage?: 'held' | 'waiting' | 'queued' | 'claimed' | 'running' | 'reconciling';
   turnStatus?: string;
   attemptStatus?: string;
   workerId?: string;

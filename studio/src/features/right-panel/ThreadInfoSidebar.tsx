@@ -332,7 +332,12 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                 agentSubs.map((sub) => {
                   const info = getIdentity(sub.address);
                   const isArchived = Boolean(info?.archived || info?.status === 'archived');
-                  const policy: AgentTriggerPolicy = sub.triggerPolicy ?? 'mention';
+                  const policy: AgentTriggerPolicy = normalizeTriggerPolicy(sub.triggerPolicy);
+                  const policyLabel = {
+                    auto: t('wakeFree'),
+                    human: t('wakeHuman'),
+                    mention: t('wakeMention'),
+                  }[policy];
                   const activeRun = activeRunByAgent.get(sub.address);
                   const latestRun = latestRunByAgent.get(sub.address);
                   const isOpen = expandedAgentAddress === sub.address;
@@ -405,9 +410,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                           <span className="gl-badge">
                             {isArchived
                               ? t('archivedBadge')
-                              : normalizeTriggerPolicy(policy) === 'auto'
-                                ? t('wakeFree')
-                                : t('wakeMention')}
+                              : policyLabel}
                           </span>
                           {isOpen ? (
                             <ChevronDown size={14} aria-hidden="true" />
@@ -479,7 +482,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                               <select
                                 className="gl-policy-select"
                                 aria-label={t('wakePolicyAria', { address: visibleSubAddr })}
-                                value={normalizeTriggerPolicy(policy)}
+                                value={policy}
                                 onChange={(e) => {
                                   const nextVal = e.target.value as AgentTriggerPolicy | 'unsub';
                                   if (nextVal === 'unsub') {
@@ -489,6 +492,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                                 }}
                               >
                                 <option value="mention">{t('wakeMention')}</option>
+                                <option value="human">{t('wakeHuman')}</option>
                                 <option value="auto">{t('wakeFree')}</option>
                                 <option value="unsub">{t('wakeUnsub')}</option>
                               </select>
@@ -496,9 +500,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                               <span className="gl-badge">
                                 {isArchived
                                   ? t('archivedBadge')
-                                  : normalizeTriggerPolicy(policy) === 'auto'
-                                    ? t('wakeFree')
-                                    : t('wakeMention')}
+                                  : policyLabel}
                               </span>
                             )}
                           </div>
