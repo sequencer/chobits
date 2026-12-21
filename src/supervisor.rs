@@ -18,10 +18,10 @@ use tokio::task::JoinHandle;
 
 pub const PREFLIGHT_FAILED_EXIT_CODE: i32 = 78;
 
-fn is_misaka_worker_wrapper(path: &Path) -> bool {
+fn is_chobits_worker_wrapper(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|name| name.starts_with("misaka-worker-") || name.starts_with(".misaka-worker-"))
+        .is_some_and(|name| name.starts_with("chobits-worker-") || name.starts_with(".chobits-worker-"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,7 +287,7 @@ fn spawn_worker_process(
             let mut ready_opt = Some(ready_tx);
             while let Ok(Some(line)) = lines.next_line().await {
                 eprintln!("{line}");
-                if line.contains("[misaka-worker] worker_id=")
+                if line.contains("[chobits-worker] worker_id=")
                     && let Some(tx) = ready_opt.take()
                 {
                     let _ = tx.send(());
@@ -325,7 +325,7 @@ async fn collect_stderr_tail(
 
 async fn spawn_and_verify_worker(worker: &ResolvedWorker) -> Result<(Child, JoinHandle<()>)> {
     let (mut child, captured_stderr, mut ready_rx, mut stderr_task) = spawn_worker_process(worker)?;
-    let startup_wait = if is_misaka_worker_wrapper(&worker.wrapper_path) {
+    let startup_wait = if is_chobits_worker_wrapper(&worker.wrapper_path) {
         Duration::from_secs(18)
     } else {
         Duration::from_millis(250)
@@ -727,56 +727,56 @@ fn build_worker_env(
     let state_dir_str = abs_state_dir.to_string_lossy().into_owned();
 
     let mut env = BTreeMap::new();
-    env.insert("MISAKAS_SERVER_URL".into(), server_url.to_owned());
-    env.insert("MISAKAS_WORKER_ID".into(), format!("local-{name}"));
-    env.insert("MISAKAS_HARNESS_NAME".into(), harness.to_owned());
-    env.insert("MISAKAS_STATE_DIR".into(), state_dir_str.clone());
+    env.insert("CHOBITS_SERVER_URL".into(), server_url.to_owned());
+    env.insert("CHOBITS_WORKER_ID".into(), format!("local-{name}"));
+    env.insert("CHOBITS_HARNESS_NAME".into(), harness.to_owned());
+    env.insert("CHOBITS_STATE_DIR".into(), state_dir_str.clone());
     env.insert(
-        "MISAKAS_RUNTIME_DIR".into(),
+        "CHOBITS_RUNTIME_DIR".into(),
         abs_runtime_dir.to_string_lossy().into_owned(),
     );
     env.insert(
-        "MISAKAS_PROXY_SOCKET".into(),
+        "CHOBITS_PROXY_SOCKET".into(),
         abs_proxy_socket.to_string_lossy().into_owned(),
     );
     env.insert(
-        "MISAKAS_WORKSPACES_DIR".into(),
+        "CHOBITS_WORKSPACES_DIR".into(),
         abs_workspaces_dir.to_string_lossy().into_owned(),
     );
     if let Some(tok) = &site.worker_token {
-        env.insert("MISAKAS_WORKER_TOKEN".into(), tok.clone());
+        env.insert("CHOBITS_WORKER_TOKEN".into(), tok.clone());
     }
     if let Some(bin) = harness_bin {
         let lower_h = harness.to_ascii_lowercase();
         if lower_h == "agy" || lower_h.starts_with("agy-") {
-            env.insert("MISAKAS_AGY_BIN".into(), bin.to_owned());
+            env.insert("CHOBITS_AGY_BIN".into(), bin.to_owned());
         } else if lower_h == "omp"
             || lower_h.starts_with("omp-")
             || lower_h == "oh-my-pi"
             || lower_h.starts_with("oh-my-pi-")
         {
-            env.insert("MISAKAS_OMP_BIN".into(), bin.to_owned());
+            env.insert("CHOBITS_OMP_BIN".into(), bin.to_owned());
         } else {
-            env.insert("MISAKAS_CODEX_BIN".into(), bin.to_owned());
+            env.insert("CHOBITS_CODEX_BIN".into(), bin.to_owned());
         }
     }
     if let Some(perm) = permission.or(site.default_worker_permission.as_deref()) {
-        env.insert("MISAKAS_AGENT_PERMISSION".into(), perm.to_owned());
+        env.insert("CHOBITS_AGENT_PERMISSION".into(), perm.to_owned());
     }
     if let Some(sandbox) = site.default_codex_sandbox.as_deref() {
-        env.insert("MISAKAS_CODEX_SANDBOX".into(), sandbox.to_owned());
+        env.insert("CHOBITS_CODEX_SANDBOX".into(), sandbox.to_owned());
     }
     if let Some(policy) = site.default_codex_approval_policy.as_deref() {
-        env.insert("MISAKAS_CODEX_APPROVAL_POLICY".into(), policy.to_owned());
+        env.insert("CHOBITS_CODEX_APPROVAL_POLICY".into(), policy.to_owned());
     }
     if let Some(dir) = site.default_omp_session_dir.as_deref() {
         env.insert(
-            "MISAKAS_OMP_SESSION_DIR".into(),
+            "CHOBITS_OMP_SESSION_DIR".into(),
             dir.to_string_lossy().into_owned(),
         );
     }
     if let Some(operm) = site.default_omp_permission.as_deref() {
-        env.insert("MISAKAS_OMP_PERMISSION".into(), operm.to_owned());
+        env.insert("CHOBITS_OMP_PERMISSION".into(), operm.to_owned());
     }
     if let Some(bwrap_bin) = site
         .sandbox
@@ -785,7 +785,7 @@ fn build_worker_env(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        env.insert("MISAKAS_BWRAP_BIN".into(), bwrap_bin.to_owned());
+        env.insert("CHOBITS_BWRAP_BIN".into(), bwrap_bin.to_owned());
     }
     if !site.sandbox.harness_state_dirs.is_empty() {
         let joined_dirs: Vec<String> = site
@@ -796,11 +796,11 @@ fn build_worker_env(
             .filter(|s| !s.trim().is_empty())
             .collect();
         if !joined_dirs.is_empty() {
-            env.insert("MISAKAS_HARNESS_STATE_DIRS".into(), joined_dirs.join(":"));
+            env.insert("CHOBITS_HARNESS_STATE_DIRS".into(), joined_dirs.join(":"));
         }
     }
     if let Some(parent) = wrapper_path.parent()
-        && parent.join("misaka_worker.py").is_file()
+        && parent.join("chobits_worker.py").is_file()
     {
         let parent_str = parent.to_string_lossy();
         let merged = match current_pythonpath.map(str::trim).filter(|s| !s.is_empty()) {
@@ -825,7 +825,7 @@ fn build_worker_env(
         .filter(|s| !s.trim().is_empty())
         .collect();
     let base_masks = env
-        .get("MISAKAS_SANDBOX_MASK_PATHS")
+        .get("CHOBITS_SANDBOX_MASK_PATHS")
         .map(String::as_str)
         .or(current_mask_paths)
         .map(str::to_owned);
@@ -836,7 +836,7 @@ fn build_worker_env(
         (None, true) => None,
     };
     let merged_masks = append_mask_path(combined_base.as_deref(), &state_dir_str);
-    env.insert("MISAKAS_SANDBOX_MASK_PATHS".into(), merged_masks);
+    env.insert("CHOBITS_SANDBOX_MASK_PATHS".into(), merged_masks);
     env
 }
 
@@ -856,7 +856,7 @@ pub fn discover_workers_with_env(
         return Vec::new();
     }
 
-    let current_mask_paths = std::env::var("MISAKAS_SANDBOX_MASK_PATHS").ok();
+    let current_mask_paths = std::env::var("CHOBITS_SANDBOX_MASK_PATHS").ok();
     let mut resolved = Vec::new();
     let mut seen_harnesses = HashSet::new();
 
@@ -869,7 +869,7 @@ pub fn discover_workers_with_env(
             .clone()
             .unwrap_or_else(|| entry.name.clone());
         let harness_lower = harness.trim().to_ascii_lowercase();
-        let default_wrapper = format!("misaka-worker-{}", entry.name);
+        let default_wrapper = format!("chobits-worker-{}", entry.name);
         let wrapper_name = entry.wrapper.as_deref().unwrap_or(&default_wrapper);
         let Some(wrapper_path) =
             find_executable_with_path(wrapper_name, path_var, extra_wrapper_dirs)
@@ -925,7 +925,7 @@ pub fn discover_workers_with_env(
                 .any(|e| e.name == "codex" || e.harness.as_deref() == Some("codex"));
         if !has_codex
             && let Some(wrapper_path) =
-                find_executable_with_path("misaka-worker-codex", path_var, extra_wrapper_dirs)
+                find_executable_with_path("chobits-worker-codex", path_var, extra_wrapper_dirs)
         {
             let codex_query = site.default_codex_bin.as_deref().unwrap_or("codex");
             if let Some(codex_bin) = find_executable_with_path(codex_query, path_var, &[]) {
@@ -952,7 +952,7 @@ pub fn discover_workers_with_env(
             } else {
                 tracing::info!(
                     harness_bin = %codex_query,
-                    "Found misaka-worker-codex wrapper, but Codex binary was not found; skipping auto-start"
+                    "Found chobits-worker-codex wrapper, but Codex binary was not found; skipping auto-start"
                 );
             }
         }
@@ -965,7 +965,7 @@ pub fn discover_workers_with_env(
             });
         if !has_omp
             && let Some(wrapper_path) =
-                find_executable_with_path("misaka-worker-omp", path_var, extra_wrapper_dirs)
+                find_executable_with_path("chobits-worker-omp", path_var, extra_wrapper_dirs)
         {
             let omp_query = site.default_omp_bin.as_deref().unwrap_or("omp");
             if let Some(omp_bin) = find_executable_with_path(omp_query, path_var, &[]) {
@@ -992,7 +992,7 @@ pub fn discover_workers_with_env(
             } else {
                 tracing::info!(
                     harness_bin = %omp_query,
-                    "Found misaka-worker-omp wrapper, but `omp` binary was not found; skipping auto-start"
+                    "Found chobits-worker-omp wrapper, but `omp` binary was not found; skipping auto-start"
                 );
             }
         }
@@ -1004,7 +1004,7 @@ pub fn discover_workers_with_env(
                 .any(|e| e.name == "agy" || e.harness.as_deref() == Some("agy"));
         if !has_agy
             && let Some(wrapper_path) =
-                find_executable_with_path("misaka-worker-agy", path_var, extra_wrapper_dirs)
+                find_executable_with_path("chobits-worker-agy", path_var, extra_wrapper_dirs)
         {
             if let Some(agy_bin) = find_executable_with_path("agy", path_var, &[]) {
                 let agy_bin_str = agy_bin.to_string_lossy().into_owned();
@@ -1028,7 +1028,7 @@ pub fn discover_workers_with_env(
                 });
             } else {
                 tracing::info!(
-                    "Found misaka-worker-agy wrapper, but `agy` binary was not found; skipping auto-start"
+                    "Found chobits-worker-agy wrapper, but `agy` binary was not found; skipping auto-start"
                 );
             }
         }
@@ -1104,9 +1104,9 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&workers_dir).unwrap();
 
-        let wrapper_codex = workers_dir.join("misaka-worker-codex");
+        let wrapper_codex = workers_dir.join("chobits-worker-codex");
         make_exec(&wrapper_codex, "#!/bin/sh\nexit 0\n");
-        std::fs::write(workers_dir.join("misaka_worker.py"), "# lib\n").unwrap();
+        std::fs::write(workers_dir.join("chobits_worker.py"), "# lib\n").unwrap();
 
         let settings: Settings = serde_json::from_value(json!({
             "site": { "state_dir": dir.path().join("state") }
@@ -1138,7 +1138,7 @@ mod tests {
         assert_eq!(found[0].name, "codex");
         assert_eq!(found[0].wrapper_path, wrapper_codex);
         assert_eq!(
-            found[0].env.get("MISAKAS_CODEX_BIN").map(String::as_str),
+            found[0].env.get("CHOBITS_CODEX_BIN").map(String::as_str),
             Some(codex_bin.to_str().unwrap())
         );
         assert_eq!(
@@ -1151,7 +1151,7 @@ mod tests {
         custom_site.auto_discover_workers = false;
         custom_site.worker_entries = vec![ManagedWorkerSpec {
             name: "review".into(),
-            wrapper: Some("misaka-worker-codex".into()),
+            wrapper: Some("chobits-worker-codex".into()),
             harness: Some("codex-review".into()),
             harness_bin: Some(codex_bin.to_string_lossy().into_owned()),
             permission: None,
@@ -1253,11 +1253,11 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&workers_dir).unwrap();
 
-        let wrapper_agy = workers_dir.join("misaka-worker-agy");
+        let wrapper_agy = workers_dir.join("chobits-worker-agy");
         make_exec(&wrapper_agy, "#!/bin/sh\nexit 0\n");
         let agy_bin = bin_dir.join("agy");
         make_exec(&agy_bin, "#!/bin/sh\nexit 0\n");
-        std::fs::write(workers_dir.join("misaka_worker.py"), "# lib\n").unwrap();
+        std::fs::write(workers_dir.join("chobits_worker.py"), "# lib\n").unwrap();
 
         let rel_state = PathBuf::from(".tmp-supervisor-test-state");
         let settings: Settings = serde_json::from_value(json!({
@@ -1276,14 +1276,14 @@ mod tests {
         assert_eq!(found[0].name, "agy");
         assert_eq!(found[0].harness, "agy");
         assert_eq!(
-            found[0].env.get("MISAKAS_AGY_BIN").map(String::as_str),
+            found[0].env.get("CHOBITS_AGY_BIN").map(String::as_str),
             Some(agy_bin.to_str().unwrap())
         );
-        let ws_env = found[0].env.get("MISAKAS_WORKSPACES_DIR").unwrap();
+        let ws_env = found[0].env.get("CHOBITS_WORKSPACES_DIR").unwrap();
         assert!(Path::new(ws_env).is_absolute(), "expected absolute workspaces_dir: {ws_env}");
-        let state_env = found[0].env.get("MISAKAS_STATE_DIR").unwrap();
+        let state_env = found[0].env.get("CHOBITS_STATE_DIR").unwrap();
         assert!(Path::new(state_env).is_absolute());
-        let mask_env = found[0].env.get("MISAKAS_SANDBOX_MASK_PATHS").unwrap();
+        let mask_env = found[0].env.get("CHOBITS_SANDBOX_MASK_PATHS").unwrap();
         assert!(mask_env.split(':').any(|p| p == state_env));
 
         // Duplicate harness in worker_entries fails spawn
@@ -1313,7 +1313,7 @@ mod tests {
     #[test]
     fn build_worker_env_exports_sandbox_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let wrapper = dir.path().join("misaka-worker-codex");
+        let wrapper = dir.path().join("chobits-worker-codex");
         std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
         let settings: Settings = serde_json::from_value(json!({
             "site": { "state_dir": dir.path().join("state") },
@@ -1337,13 +1337,13 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(env.get("MISAKAS_BWRAP_BIN").map(String::as_str), Some("/usr/bin/bwrap"));
+        assert_eq!(env.get("CHOBITS_BWRAP_BIN").map(String::as_str), Some("/usr/bin/bwrap"));
         assert_eq!(
-            env.get("MISAKAS_HARNESS_STATE_DIRS").map(String::as_str),
+            env.get("CHOBITS_HARNESS_STATE_DIRS").map(String::as_str),
             Some("/var/lib/codex")
         );
         let masks: Vec<&str> = env
-            .get("MISAKAS_SANDBOX_MASK_PATHS")
+            .get("CHOBITS_SANDBOX_MASK_PATHS")
             .unwrap()
             .split(':')
             .collect();
@@ -1359,11 +1359,11 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&workers_dir).unwrap();
 
-        let wrapper_omp = workers_dir.join("misaka-worker-omp");
+        let wrapper_omp = workers_dir.join("chobits-worker-omp");
         make_exec(&wrapper_omp, "#!/bin/sh\nexit 0\n");
         let omp_bin = bin_dir.join("omp");
         make_exec(&omp_bin, "#!/bin/sh\nexit 0\n");
-        std::fs::write(workers_dir.join("misaka_worker.py"), "# lib\n").unwrap();
+        std::fs::write(workers_dir.join("chobits_worker.py"), "# lib\n").unwrap();
 
         let settings: Settings = serde_json::from_value(json!({
             "site": { "state_dir": dir.path().join("state") },
@@ -1387,15 +1387,15 @@ mod tests {
         assert_eq!(found[0].name, "omp");
         assert_eq!(found[0].harness, "omp");
         assert_eq!(
-            found[0].env.get("MISAKAS_OMP_BIN").map(String::as_str),
+            found[0].env.get("CHOBITS_OMP_BIN").map(String::as_str),
             Some(omp_bin.to_str().unwrap())
         );
         assert_eq!(
-            found[0].env.get("MISAKAS_OMP_SESSION_DIR").map(String::as_str),
+            found[0].env.get("CHOBITS_OMP_SESSION_DIR").map(String::as_str),
             Some(session_dir.to_str().unwrap())
         );
         assert_eq!(
-            found[0].env.get("MISAKAS_OMP_PERMISSION").map(String::as_str),
+            found[0].env.get("CHOBITS_OMP_PERMISSION").map(String::as_str),
             Some("workspace-write")
         );
     }
@@ -1416,7 +1416,7 @@ mod tests {
         );
         make_exec(
             &failing_wrapper,
-            "#!/bin/sh\necho '[misaka-worker] preflight failed (agy): Error: not signed in' >&2\nexit 78\n",
+            "#!/bin/sh\necho '[chobits-worker] preflight failed (agy): Error: not signed in' >&2\nexit 78\n",
         );
 
         let settings: Settings = serde_json::from_value(json!({

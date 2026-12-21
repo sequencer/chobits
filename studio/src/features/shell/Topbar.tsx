@@ -91,7 +91,7 @@ export function Topbar({
           title={t('topbarBrandTooltip')}
         >
           <span className="gl-tanuki">M</span>
-          <strong className="gl-brand-label" style={{ fontSize: 14 }}>Misakas Studio</strong>
+          <strong className="gl-brand-label" style={{ fontSize: 14 }}>Chobits Studio</strong>
         </button>
 
         <span

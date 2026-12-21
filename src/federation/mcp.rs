@@ -58,7 +58,7 @@ enum SendAttachmentArg {
 }
 
 #[derive(Debug, Deserialize)]
-struct MisakaSendArgs {
+struct ChobitsSendArgs {
     to: OneOrMany,
     text: String,
     #[serde(default)]
@@ -76,13 +76,13 @@ struct MisakaSendArgs {
 }
 
 #[derive(Debug, Deserialize)]
-struct MisakaFetchAttachmentArgs {
+struct ChobitsFetchAttachmentArgs {
     sha256: String,
     dest_path: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct MisakaThreadContextArgs {
+struct ChobitsThreadContextArgs {
     #[serde(default)]
     link: Option<String>,
     #[serde(default)]
@@ -187,8 +187,8 @@ fn mcp_tools_schema() -> Value {
     json!({
         "tools": [
             {
-                "name": "misaka_discover",
-                "description": "Discover known Misakas sites (with static host hardware/environment features and human descriptions) and published remote agent/service addresses from the local directory cache.",
+                "name": "chobits_discover",
+                "description": "Discover known Chobits sites (with static host hardware/environment features and human descriptions) and published remote agent/service addresses from the local directory cache.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -201,8 +201,8 @@ fn mcp_tools_schema() -> Value {
                 }
             },
             {
-                "name": "misaka_send",
-                "description": "Send a v2 federation message or job_request from this conversation to another agent/human account (<name>@<site>~<id>), checking target site health/connectivity. Any misaka-file://<rel_path> URIs in text or entries in attachments are automatically imported from this conversation's workspace into content-addressed blob storage.",
+                "name": "chobits_send",
+                "description": "Send a v2 federation message or job_request from this conversation to another agent/human account (<name>@<site>~<id>), checking target site health/connectivity. Any chobits-file://<rel_path> URIs in text or entries in attachments are automatically imported from this conversation's workspace into content-addressed blob storage.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -215,7 +215,7 @@ fn mcp_tools_schema() -> Value {
                         },
                         "text": {
                             "type": "string",
-                            "description": "Prompt or message text to deliver. Relative workspace files referenced as misaka-file://<rel_path> are imported automatically."
+                            "description": "Prompt or message text to deliver. Relative workspace files referenced as chobits-file://<rel_path> are imported automatically."
                         },
                         "kind": {
                             "type": "string",
@@ -266,18 +266,18 @@ fn mcp_tools_schema() -> Value {
                 }
             },
             {
-                "name": "misaka_fetch_attachment",
+                "name": "chobits_fetch_attachment",
                 "description": "Download an attachment blob belonging to this conversation into a relative path inside the conversation workspace.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "sha256": {
                             "type": "string",
-                            "description": "Lowercase 64-char SHA-256 hex digest from the attachment manifest or misaka-blob://sha256/<hash>/... URI."
+                            "description": "Lowercase 64-char SHA-256 hex digest from the attachment manifest or chobits-blob://sha256/<hash>/... URI."
                         },
                         "dest_path": {
                             "type": "string",
-                            "description": "Relative destination path inside this conversation's workspace (e.g. '.misakas/inbox/weights.bin')."
+                            "description": "Relative destination path inside this conversation's workspace (e.g. '.chobits/inbox/weights.bin')."
                         }
                     },
                     "required": ["sha256", "dest_path"],
@@ -285,14 +285,14 @@ fn mcp_tools_schema() -> Value {
                 }
             },
             {
-                "name": "misaka_message_status",
+                "name": "chobits_message_status",
                 "description": "Inspect the delivery and execution status of a previously sent message_id.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "message_id": {
                             "type": "string",
-                            "description": "Message ID returned by misaka_send."
+                            "description": "Message ID returned by chobits_send."
                         }
                     },
                     "required": ["message_id"],
@@ -300,7 +300,7 @@ fn mcp_tools_schema() -> Value {
                 }
             },
             {
-                "name": "misaka_mailbox",
+                "name": "chobits_mailbox",
                 "description": "Read mailbox correspondence delivered to this conversation (never marks mail read).",
                 "inputSchema": {
                     "type": "object",
@@ -318,14 +318,14 @@ fn mcp_tools_schema() -> Value {
                 }
             },
             {
-                "name": "misaka_thread_context",
-                "description": "Fetch gate-filtered Studio thread posts, participants, summary, and the wake-up post given a wake-up message link (e.g. 'misaka-thread://<site>/<thread_id>#post-<seq>' or '<server_url>/threads/<thread_id>#post-<seq>') or thread_id. Omit link to inspect the thread that triggered the current turn.",
+                "name": "chobits_thread_context",
+                "description": "Fetch gate-filtered Studio thread posts, participants, summary, and the wake-up post given a wake-up message link (e.g. 'chobits-thread://<site>/<thread_id>#post-<seq>' or '<server_url>/threads/<thread_id>#post-<seq>') or thread_id. Omit link to inspect the thread that triggered the current turn.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "link": {
                             "type": "string",
-                            "description": "Wake-up message link ('misaka-thread://<site>/<thread_id>#post-<seq>', '<server_url>/threads/<thread_id>#post-<seq>') or thread_id. Omit to inspect the Studio thread that triggered the current turn."
+                            "description": "Wake-up message link ('chobits-thread://<site>/<thread_id>#post-<seq>', '<server_url>/threads/<thread_id>#post-<seq>') or thread_id. Omit to inspect the Studio thread that triggered the current turn."
                         },
                         "before_seq": {
                             "type": "integer",
@@ -358,11 +358,11 @@ fn parse_account_addresses(raw: Vec<String>) -> Result<Vec<Address>> {
         .collect()
 }
 
-async fn run_misaka_send(
+async fn run_chobits_send(
     engine: &FederationEngine,
     actor: &Actor,
     ws_key: &str,
-    args: MisakaSendArgs,
+    args: ChobitsSendArgs,
 ) -> Result<Value> {
     let to_addrs = parse_account_addresses(args.to.into_vec())?;
     if to_addrs.is_empty() {
@@ -520,10 +520,10 @@ async fn run_misaka_send(
     }))
 }
 
-async fn run_misaka_fetch_attachment(
+async fn run_chobits_fetch_attachment(
     engine: &FederationEngine,
     ws_key: &str,
-    args: MisakaFetchAttachmentArgs,
+    args: ChobitsFetchAttachmentArgs,
 ) -> Result<Value> {
     let (manifest, dest_path) = engine
         .fetch_conversation_attachment(ws_key, &args.sha256, &args.dest_path)
@@ -550,7 +550,7 @@ async fn handle_tool_call(
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
     let outcome: Result<Value> = match tool_name {
-        "misaka_discover" => {
+        "chobits_discover" => {
             let query = args
                 .get("query")
                 .and_then(Value::as_str)
@@ -563,15 +563,15 @@ async fn handle_tool_call(
                 .map(|(sites, resources)| json!({ "sites": sites, "resources": resources }))
                 .map_err(|e| anyhow!("{e}"))
         }
-        "misaka_send" => match serde_json::from_value::<MisakaSendArgs>(args) {
-            Ok(req) => run_misaka_send(engine, actor, ws_key, req).await,
-            Err(err) => Err(anyhow!("Invalid misaka_send arguments: {err}")),
+        "chobits_send" => match serde_json::from_value::<ChobitsSendArgs>(args) {
+            Ok(req) => run_chobits_send(engine, actor, ws_key, req).await,
+            Err(err) => Err(anyhow!("Invalid chobits_send arguments: {err}")),
         },
-        "misaka_fetch_attachment" => match serde_json::from_value::<MisakaFetchAttachmentArgs>(args) {
-            Ok(req) => run_misaka_fetch_attachment(engine, ws_key, req).await,
-            Err(err) => Err(anyhow!("Invalid misaka_fetch_attachment arguments: {err}")),
+        "chobits_fetch_attachment" => match serde_json::from_value::<ChobitsFetchAttachmentArgs>(args) {
+            Ok(req) => run_chobits_fetch_attachment(engine, ws_key, req).await,
+            Err(err) => Err(anyhow!("Invalid chobits_fetch_attachment arguments: {err}")),
         },
-        "misaka_message_status" => {
+        "chobits_message_status" => {
             let msg_id = args
                 .get("message_id")
                 .and_then(Value::as_str)
@@ -586,7 +586,7 @@ async fn handle_tool_call(
                 None => Err(anyhow!("'message_id' string is required")),
             }
         }
-        "misaka_mailbox" => {
+        "chobits_mailbox" => {
             let after_cursor = args
                 .get("after_cursor")
                 .and_then(Value::as_i64)
@@ -607,7 +607,7 @@ async fn handle_tool_call(
                 })
                 .map_err(|e| anyhow!("{e}"))
         }
-        "misaka_thread_context" => match serde_json::from_value::<MisakaThreadContextArgs>(args) {
+        "chobits_thread_context" => match serde_json::from_value::<ChobitsThreadContextArgs>(args) {
             Ok(req) => engine
                 .get_agent_thread_context(
                     actor,
@@ -618,7 +618,7 @@ async fn handle_tool_call(
                 )
                 .await
                 .map_err(|e| anyhow!("{e}")),
-            Err(err) => Err(anyhow!("Invalid misaka_thread_context arguments: {err}")),
+            Err(err) => Err(anyhow!("Invalid chobits_thread_context arguments: {err}")),
         },
         other => Err(anyhow!("Unknown MCP tool '{other}'")),
     };
@@ -664,10 +664,10 @@ pub async fn mcp_post(
                     "protocolVersion": proto,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "misakas",
+                        "name": "chobits",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Use misaka_discover to inspect sites (features and descriptions) and canonical <name>@<site>~<id> agent addresses, misaka_send to delegate jobs or message remote agents (reference workspace files as misaka-file://<rel_path> or in attachments to share blobs automatically), misaka_fetch_attachment to download oversized blobs by sha256 into your workspace, misaka_message_status to track deliveries, misaka_mailbox to inspect incoming mail, and misaka_thread_context to follow wake-up message links and read gate-filtered Studio thread context."
+                    "instructions": "Use chobits_discover to inspect sites (features and descriptions) and canonical <name>@<site>~<id> agent addresses, chobits_send to delegate jobs or message remote agents (reference workspace files as chobits-file://<rel_path> or in attachments to share blobs automatically), chobits_fetch_attachment to download oversized blobs by sha256 into your workspace, chobits_message_status to track deliveries, chobits_mailbox to inspect incoming mail, and chobits_thread_context to follow wake-up message links and read gate-filtered Studio thread context."
                 }
             })
         }

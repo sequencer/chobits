@@ -8562,7 +8562,7 @@ button.gl-mobile-right-btn,
 }
 
 @media (max-width: 520px) {
-  /* Keep Misakas M emblem cleanly visible without clipping navigation tabs */
+  /* Keep Chobits M emblem cleanly visible without clipping navigation tabs */
   .gl-brand-label {
     display: none;
   }

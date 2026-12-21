@@ -297,7 +297,7 @@ function StudioShell(): JSX.Element {
             gap: '12px',
           }}
         >
-          <h2 style={{ margin: 0, fontSize: '18px' }}>Complete Your Misakas Account</h2>
+          <h2 style={{ margin: 0, fontSize: '18px' }}>Complete Your Chobits Account</h2>
           <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-muted)' }}>
             Choose a local handle for this site. Your identity is verified by your site proxy
             {authState.subject ? ` (${authState.subject})` : ''}.
@@ -366,7 +366,7 @@ function StudioShell(): JSX.Element {
         >
           <h2 style={{ margin: 0, fontSize: '18px' }}>Sign in required</h2>
           <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-muted)' }}>
-            {authState.message || 'Authentication is required to access Misakas Studio.'}
+            {authState.message || 'Authentication is required to access Chobits Studio.'}
           </p>
           <button
             type="button"

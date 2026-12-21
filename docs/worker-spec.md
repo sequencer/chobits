@@ -1,23 +1,23 @@
-# Misakas Worker Specification
+# Chobits Worker Specification
 
 Version: 2.0
 
-This document defines the HTTP protocol, execution semantics, server-authoritative metadata contract, process isolation model, warm pooling rules, and language-neutral adapter interface required to implement a Misakas harness worker. For the Site Server protocol and persistence specification, see [`server-spec.md`](server-spec.md).
+This document defines the HTTP protocol, execution semantics, server-authoritative metadata contract, process isolation model, warm pooling rules, and language-neutral adapter interface required to implement a Chobits harness worker. For the Site Server protocol and persistence specification, see [`server-spec.md`](server-spec.md).
 
 ---
 
 ## 1. Scope, Terminology & Process Model
 
-A **Misakas worker** is a supervised OS process that executes queued AI agent turns on behalf of a single local Misakas Site Server using an underlying agent CLI or runtime (**harness**).
+A **Chobits worker** is a supervised OS process that executes queued AI agent turns on behalf of a single local Chobits Site Server using an underlying agent CLI or runtime (**harness**).
 
 ### Definitions
 
 | Term | Definition |
 |---|---|
-| **Site Server** | The local Misakas HTTP daemon (`misakas`) that owns persistent turn queues, leases, blob storage, federated mail routing, Mail Gate enforcement, and authoritative execution metadata derivation. |
+| **Site Server** | The local Chobits HTTP daemon (`chobits`) that owns persistent turn queues, leases, blob storage, federated mail routing, Mail Gate enforcement, and authoritative execution metadata derivation. |
 | **Worker** | Strictly **1** long-running, pooled worker process per `harness` type on a site (`1 Worker Process : 1 harness`, for example `codex`, `omp`, `agy`). It claims and executes turns concurrently on demand for any Conversation across any Thread using its harness. |
 | **Harness** | The underlying model runtime or CLI invoked by the worker to execute reasoning steps, tool calls, and shell commands. |
-| **Thread** | A Misakas WebUI multi-party discussion and collaboration container (`studio_thread_id`, numeric `#iid`, shared filesystem workspace) in which humans and multiple agent conversations participate. |
+| **Thread** | A Chobits WebUI multi-party discussion and collaboration container (`studio_thread_id`, numeric `#iid`, shared filesystem workspace) in which humans and multiple agent conversations participate. |
 | **Conversation** | A harness-side agent session instance addressed as `<name>@<site>~<id>` (with immutable `(<site>, <id>)` identity and mutable `<name>`), mapped **1:1** to a single native harness session on an immutable `harness`, and tracked via a concrete 4-field `HarnessBinding` record (`session_id`, `harness`, `worker_id`, `permission`). |
 | **Turn** | One logical unit of queued work (`turn_id`) admitted to a conversation's execution queue, yielding at most one committed terminal outcome. |
 | **Attempt** | One time-leased execution instance of a Turn identified by a unique `attempt_id` (UUID). `attempt_id` acts as a fencing token: `/checkpoint` mutations succeed strictly while `attempt_id` remains the Turn's active `current_attempt_id`. |
@@ -49,7 +49,7 @@ A **Misakas worker** is a supervised OS process that executes queued AI agent tu
 
 1. **OS Process Roles:**
    - **Site Server Process:** `1` OS process per site.
-   - **Worker Process (`misaka-worker-<harness>`):** Strictly `1` long-lived OS process per `harness` on the site (`1 Worker Process : 1 harness`).
+   - **Worker Process (`chobits-worker-<harness>`):** Strictly `1` long-lived OS process per `harness` on the site (`1 Worker Process : 1 harness`).
    - **Harness Child Process *(subprocess adapters: `codex`, `omp`, `agy`)*:** Child OS processes spawned on demand by the Worker Process (inside `bwrap` when configured), executing one Turn at a time over stdio/RPC.
 2. **Bounded Live Children:** `live_children <= max_concurrency + max_warm_sessions`.
 3. **Conversation Runtime States:** Each Conversation is **`Active`** (executing a leased Attempt), **`Warm-Idle`** (holding an idle pooled child process up to `max_warm_sessions` and `session_idle_ttl_secs`), or **`Sleeping`** (`0` OS processes, `0` bytes harness RAM).
@@ -67,8 +67,8 @@ A **Misakas worker** is a supervised OS process that executes queued AI agent tu
 
 ### 2.1 Binary Discovery & Lifecycle
 
-- **Executable name:** `misaka-worker-<harness>` (or explicit path configured in `site.workers.entries[].wrapper`). Must be executable and discoverable via `$PATH` or the `workers/` directory.
-- **Startup mode:** Validate all configuration (failing fast with non-zero exit on invalid `worker.permission` / `MISAKAS_AGENT_PERMISSION` values or invalid paths), then continuously long-poll `POST /fed/v1/worker/claim` until terminated.
+- **Executable name:** `chobits-worker-<harness>` (or explicit path configured in `site.workers.entries[].wrapper`). Must be executable and discoverable via `$PATH` or the `workers/` directory.
+- **Startup mode:** Validate all configuration (failing fast with non-zero exit on invalid `worker.permission` / `CHOBITS_AGENT_PERMISSION` values or invalid paths), then continuously long-poll `POST /fed/v1/worker/claim` until terminated.
 - **Signals (`SIGINT` / `SIGTERM`):**
   1. Immediately set `shutting_down = true` so the claim loop stops issuing new `/claim` requests.
   2. For any active Attempt still in unstarted `'claimed'` (`last_checkpoint_seq == 0`, prompt not yet delivered), terminate any pre-flight child process and **do NOT commit `"failed"`** so the Turn returns cleanly to `'queued'` on lease expiry or managed supervisor exit cleanup.
@@ -78,31 +78,31 @@ A **Misakas worker** is a supervised OS process that executes queued AI agent tu
 
 ### 2.2 Configuration Precedence
 
-Configuration resolves in order: environment variables -> JSON document at `MISAKAS_CONFIG_FILE` (under top-level `"worker"` and `"sandbox"`) -> defaults. Invalid `MISAKAS_AGENT_PERMISSION` / `worker.permission` strings MUST fail startup immediately rather than falling back silently.
+Configuration resolves in order: environment variables -> JSON document at `CHOBITS_CONFIG_FILE` (under top-level `"worker"` and `"sandbox"`) -> defaults. Invalid `CHOBITS_AGENT_PERMISSION` / `worker.permission` strings MUST fail startup immediately rather than falling back silently.
 
 | Environment Variable | JSON Config Key | Type | Default | Description |
 |---|---|---|---|---|
-| `MISAKAS_SERVER_URL` | `worker.server_url` | string | `"http://127.0.0.1:8787"` | Base HTTP URL of the local Site Server (trailing slash trimmed). |
-| `MISAKAS_WORKER_ID` | `worker.id` | string | `"misaka-<harness>"` | Stable logical identifier recorded diagnostically on `/claim` and in `harness_binding`. |
-| `MISAKAS_WORKER_TOKEN` | `worker.token` | string \| null | `null` | Bearer token sent on all `/fed/v1/worker/*` HTTP requests. |
-| `MISAKAS_HARNESS_NAME` | `worker.harness_name` | string | `"<harness>"` | Harness name matched 1:1 against queued turns on `/claim`. |
-| `MISAKAS_STATE_DIR` | `worker.state_dir` | string \| null | `null` | Optional Site Server state directory; used to derive default `<state_dir>/workspaces` and automatically masked inside `bwrap`. |
-| `MISAKAS_WORKSPACES_DIR` | `worker.workspaces_dir` | string | `"<state_dir>/workspaces"` *(`<process_cwd>/.misakas/workspaces` if unset; exported from `site.workers.workspaces_dir` when managed)* | Always-derived absolute root directory under which per-Thread (`<studio_thread_id>`) and per-Conversation (`conv-<site>-<workspace_id>`) subdirectories are created; never falls back to bare process `cwd`. |
-| `MISAKAS_AGENT_PERMISSION` | `worker.permission` | string | `"full-access"` | Local fallback permission tier when `ClaimedTurn` permission is omitted; unknown values fail startup. |
-| `MISAKAS_HEARTBEAT_INTERVAL_MS` | `worker.heartbeat_interval_ms` | integer | `5000` | Maximum idle interval before sending an idle heartbeat `/checkpoint` (suppressed while a sealed batch awaits retry). |
-| `MISAKAS_POLL_INTERVAL_MS` | `worker.poll_interval_ms` | integer | `200` | Pause between `/claim` retries if server returns before `wait_ms`. |
-| `MISAKAS_WORKER_MAX_CONCURRENCY` | `worker.max_concurrency` | integer | `4` | Maximum concurrent active Turns per Worker Process. |
-| `MISAKAS_MAX_WARM_SESSIONS` | `worker.max_warm_sessions` | integer | `8` | Maximum pooled `Warm-Idle` harness child processes. |
-| `MISAKAS_SESSION_IDLE_TTL_SECS` | `worker.session_idle_ttl_secs` | integer | `180` | Idle TTL after which a `Warm-Idle` child process MUST be terminated by the pool reaper. |
-| `MISAKAS_BWRAP_BIN` | `sandbox.bwrap_bin` | string \| null | `null` | Path to `bwrap` binary for mount/PID isolation. |
-| `MISAKAS_SANDBOX_MASK_PATHS` | `sandbox.mask_paths` | colon list \| string[] | `"/run/spire:/run/openbao"` *(plus `workspaces_root`, `<state_dir>`, `<cwd>/.misakas`)* | Host paths overlaid with empty `--tmpfs` (dirs) or `--ro-bind /dev/null` (regular files) inside child processes. |
-| `MISAKAS_HARNESS_STATE_DIRS` | `sandbox.harness_state_dirs` | colon list \| string[] | Harness-specific session state dirs *(e.g. `~/.codex`, `~/.omp`, `~/.gemini/antigravity-cli`)* | Host directories bind-mounted writable inside `bwrap` under `"workspace-write"` and `"read-only"` tiers so harnesses can persist native session state without `EROFS`. |
+| `CHOBITS_SERVER_URL` | `worker.server_url` | string | `"http://127.0.0.1:8787"` | Base HTTP URL of the local Site Server (trailing slash trimmed). |
+| `CHOBITS_WORKER_ID` | `worker.id` | string | `"chobits-<harness>"` | Stable logical identifier recorded diagnostically on `/claim` and in `harness_binding`. |
+| `CHOBITS_WORKER_TOKEN` | `worker.token` | string \| null | `null` | Bearer token sent on all `/fed/v1/worker/*` HTTP requests. |
+| `CHOBITS_HARNESS_NAME` | `worker.harness_name` | string | `"<harness>"` | Harness name matched 1:1 against queued turns on `/claim`. |
+| `CHOBITS_STATE_DIR` | `worker.state_dir` | string \| null | `null` | Optional Site Server state directory; used to derive default `<state_dir>/workspaces` and automatically masked inside `bwrap`. |
+| `CHOBITS_WORKSPACES_DIR` | `worker.workspaces_dir` | string | `"<state_dir>/workspaces"` *(`<process_cwd>/.chobits/workspaces` if unset; exported from `site.workers.workspaces_dir` when managed)* | Always-derived absolute root directory under which per-Thread (`<studio_thread_id>`) and per-Conversation (`conv-<site>-<workspace_id>`) subdirectories are created; never falls back to bare process `cwd`. |
+| `CHOBITS_AGENT_PERMISSION` | `worker.permission` | string | `"full-access"` | Local fallback permission tier when `ClaimedTurn` permission is omitted; unknown values fail startup. |
+| `CHOBITS_HEARTBEAT_INTERVAL_MS` | `worker.heartbeat_interval_ms` | integer | `5000` | Maximum idle interval before sending an idle heartbeat `/checkpoint` (suppressed while a sealed batch awaits retry). |
+| `CHOBITS_POLL_INTERVAL_MS` | `worker.poll_interval_ms` | integer | `200` | Pause between `/claim` retries if server returns before `wait_ms`. |
+| `CHOBITS_WORKER_MAX_CONCURRENCY` | `worker.max_concurrency` | integer | `4` | Maximum concurrent active Turns per Worker Process. |
+| `CHOBITS_MAX_WARM_SESSIONS` | `worker.max_warm_sessions` | integer | `8` | Maximum pooled `Warm-Idle` harness child processes. |
+| `CHOBITS_SESSION_IDLE_TTL_SECS` | `worker.session_idle_ttl_secs` | integer | `180` | Idle TTL after which a `Warm-Idle` child process MUST be terminated by the pool reaper. |
+| `CHOBITS_BWRAP_BIN` | `sandbox.bwrap_bin` | string \| null | `null` | Path to `bwrap` binary for mount/PID isolation. |
+| `CHOBITS_SANDBOX_MASK_PATHS` | `sandbox.mask_paths` | colon list \| string[] | `"/run/spire:/run/openbao"` *(plus `workspaces_root`, `<state_dir>`, `<cwd>/.chobits`)* | Host paths overlaid with empty `--tmpfs` (dirs) or `--ro-bind /dev/null` (regular files) inside child processes. |
+| `CHOBITS_HARNESS_STATE_DIRS` | `sandbox.harness_state_dirs` | colon list \| string[] | Harness-specific session state dirs *(e.g. `~/.codex`, `~/.omp`, `~/.gemini/antigravity-cli`)* | Host directories bind-mounted writable inside `bwrap` under `"workspace-write"` and `"read-only"` tiers so harnesses can persist native session state without `EROFS`. |
 
 ---
 
 ## 3. HTTP Wire Protocol
 
-All requests to `/fed/v1/worker/*` MUST include `Content-Type: application/json` and `Authorization: Bearer <MISAKAS_WORKER_TOKEN>` when `MISAKAS_WORKER_TOKEN` is non-null. Recommended HTTP timeout is `40s` (`> max wait_ms`).
+All requests to `/fed/v1/worker/*` MUST include `Content-Type: application/json` and `Authorization: Bearer <CHOBITS_WORKER_TOKEN>` when `CHOBITS_WORKER_TOKEN` is non-null. Recommended HTTP timeout is `40s` (`> max wait_ms`).
 
 ```mermaid
 sequenceDiagram
@@ -141,7 +141,7 @@ Claims the oldest eligible `queued` Turn whose Conversation's immutable `harness
 **Request (`ClaimTurnRequest`, all 6 fields required):**
 ```json
 {
-  "worker_id": "misaka-agy",
+  "worker_id": "chobits-agy",
   "worker_instance_id": "880e8400-e29b-41d4-a716-446655440003",
   "harness": "agy",
   "supports_steer": false,
@@ -149,7 +149,7 @@ Claims the oldest eligible `queued` Turn whose Conversation's immutable `harness
   "wait_ms": 25000
 }
 ```
-- `worker_id` (`string`): Stable configured identifier (`MISAKAS_WORKER_ID`, default `"misaka-<harness>"`) preserved across restarts purely for diagnostics (`HarnessBinding.worker_id`). NEVER used for single-process ownership fencing or session-resume checks.
+- `worker_id` (`string`): Stable configured identifier (`CHOBITS_WORKER_ID`, default `"chobits-<harness>"`) preserved across restarts purely for diagnostics (`HarnessBinding.worker_id`). NEVER used for single-process ownership fencing or session-resume checks.
 - `worker_instance_id` (`string`): Ephemeral random RFC 9562 UUIDv4 generated once in memory on Worker Process boot (shared by all concurrent pollers inside that single OS process). Persisted on server `HarnessWorkerLease` and `Attempt` rows so the Site Server enforces `1 Worker Process : 1 harness` mutual exclusion (`409 Conflict` to any competing process while a lease or `/claim` waiter is active).
 - `lease_seconds`: Clamped server-side to `[1, 3600]` (recommended `30`).
 - `wait_ms`: Clamped server-side to `[0, 25000]`.
@@ -188,7 +188,7 @@ Claims the oldest eligible `queued` Turn whose Conversation's immutable `harness
         "studio_in_reply_to": null,
         "studio_wake_mode": "thread_wake",
         "studio_thread_path": "/threads/th-...",
-        "wake_link": "misaka-thread://laptop/th-...#post-3",
+        "wake_link": "chobits-thread://laptop/th-...#post-3",
         "invoked_by": "alice@laptop~11111111-2222-4333-8444-555555555555",
         "sponsored_by": null,
         "reasoning_effort": "high",
@@ -437,7 +437,7 @@ struct AttemptCheckpointer:
                 return
             has_sealed = (sealed_inflight is not null)
             has_data = (pending_session_id is not null or pending_frames is not empty)
-            idle_due = (current_timestamp() - last_ack_at >= MISAKAS_HEARTBEAT_INTERVAL_MS)
+            idle_due = (current_timestamp() - last_ack_at >= CHOBITS_HEARTBEAT_INTERVAL_MS)
 
         if has_sealed:
             res = attempt_sealed_once()           // Retries exact sealed_inflight; pauses idle heartbeats
@@ -570,7 +570,7 @@ struct AttemptCheckpointer:
                     state = ("cancelled" if outcome == "cancelled" else "failed"),
                     checkpoint_seq = acked_seq + 1, acked_steer_seq = acked_steer_seq,
                     harness_binding = binding, raw_frames = [], final_text = "",
-                    summary = "Turn final_text exceeded 4 MiB wire limit; write large outputs to workspace files and reference misaka-file://<rel_path>"
+                    summary = "Turn final_text exceeded 4 MiB wire limit; write large outputs to workspace files and reference chobits-file://<rel_path>"
                 )
             sealed_inflight = req
 
@@ -591,9 +591,9 @@ Workers derive the Turn's working directory directly from server-authorized meta
 
 ```pseudocode
 function resolve_workspaces_root(config: WorkerConfig) -> Path:
-    raw = config.workspaces_dir                           // From MISAKAS_WORKSPACES_DIR or config file
+    raw = config.workspaces_dir                           // From CHOBITS_WORKSPACES_DIR or config file
           ?? (config.state_dir + "/workspaces" if config.state_dir is set)
-          ?? (process_cwd + "/.misakas/workspaces")
+          ?? (process_cwd + "/.chobits/workspaces")
     return canonical_absolute_path(raw)
 
 function slugify_workspace_key(key: string) -> string | Error:
@@ -674,7 +674,7 @@ function build_turn_prompt(server_url: string, claimed: ClaimedTurn) -> string:
     if trim(meta["studio_thread_id"] ?? "") != "":
         // Server-derived Thread context header [Wake-up Context]:
         // Includes HTTP API URL {server_url}/fed/v1/threads/{thread_id}#post-{post_seq},
-        // canonical URI misaka-thread://{origin_site}/{thread_id}#post-{post_seq},
+        // canonical URI chobits-thread://{origin_site}/{thread_id}#post-{post_seq},
         // #iid, title, studio_in_reply_to (when non-null), full canonical invoked_by (<name>@<site>~<id>),
         // discover URL {server_url}/fed/v1/discover, and whenever claimed.agent_token != "" (federation mode):
         // "Authorization: Bearer <agent_token>" for read-only Thread, discover, and blob GETs.
@@ -713,13 +713,13 @@ function build_turn_prompt(server_url: string, claimed: ClaimedTurn) -> string:
 
     return join(non_empty(sections), "\n\n")
 ```
-(Every sender identity in prompts MUST preserve full `<name>@<site>~<id>`. `rewrite_blobs_to_http` rewrites strictly `misaka-blob://sha256/<64-lower-hex>/<path>` tokens whose lowercase 64-hex `sha256` appears in `allowed_hashes` to `{server_url}/fed/v1/blobs/<64-lower-hex>`, preserving trailing sentence punctuation and leaving unattached/arbitrary `misaka-blob://` tokens untouched. Both `ClaimedTurn.input_snapshot.correspondence` and `ClaimedTurn.input_snapshot.thread_context` are pre-filtered by the Site Server at Turn admission; workers MUST construct prompt correspondence exclusively from `ClaimedTurn.input_snapshot` and MUST NOT read unfiltered `/conversations/{address}/mailbox` or unfiltered Thread post entries into prompts.)
+(Every sender identity in prompts MUST preserve full `<name>@<site>~<id>`. `rewrite_blobs_to_http` rewrites strictly `chobits-blob://sha256/<64-lower-hex>/<path>` tokens whose lowercase 64-hex `sha256` appears in `allowed_hashes` to `{server_url}/fed/v1/blobs/<64-lower-hex>`, preserving trailing sentence punctuation and leaving unattached/arbitrary `chobits-blob://` tokens untouched. Both `ClaimedTurn.input_snapshot.correspondence` and `ClaimedTurn.input_snapshot.thread_context` are pre-filtered by the Site Server at Turn admission; workers MUST construct prompt correspondence exclusively from `ClaimedTurn.input_snapshot` and MUST NOT read unfiltered `/conversations/{address}/mailbox` or unfiltered Thread post entries into prompts.)
 
 ### 4.4 Hints & Print-and-Forget Outbound Conventions
 
 - **Model hint:** trimmed non-empty `input_snapshot.payload.model`.
 - **Reasoning effort hint:** trimmed non-empty `metadata.reasoning_effort` -> `metadata.effort` -> `payload.reasoning_effort`.
-- **Print-and-forget outbound communication:** Agents emit canonical `@<name>@<site>~<id>` mentions and `misaka-file://<rel_path>` workspace references in plaintext `final_text`. Strictly when `"state": "completed"` commits without cancellation coercion, the Site Server ingests referenced files, creates Thread posts, applies Mail Gate holds, and dispatches downstream turns. `"failed"` and `"cancelled"` never publish Thread posts or scan mentions.
+- **Print-and-forget outbound communication:** Agents emit canonical `@<name>@<site>~<id>` mentions and `chobits-file://<rel_path>` workspace references in plaintext `final_text`. Strictly when `"state": "completed"` commits without cancellation coercion, the Site Server ingests referenced files, creates Thread posts, applies Mail Gate holds, and dispatches downstream turns. `"failed"` and `"cancelled"` never publish Thread posts or scan mentions.
 
 ### 4.5 Control Directives (`cancel` & `steer`)
 
@@ -736,13 +736,13 @@ function build_turn_prompt(server_url: string, claimed: ClaimedTurn) -> string:
 function is_sensitive_sandbox_env(key: string) -> bool:
     u = uppercase(key)
     return ("SPIFFE" in u) or ("SPIRE" in u)
-        or (u starts_with any of {"BAO_", "VAULT_", "MISAKAS_BAO", "MISAKAS_MCP", "MISAKAS_TLS_", "MISAKAS_DATABASE_"})
-        or (u in {"MISAKAS_CONFIG_FILE", "MISAKAS_WORKER_TOKEN", "MISAKAS_AUTH_PROXY_TOKEN", "DATABASE_URL"})
+        or (u starts_with any of {"BAO_", "VAULT_", "CHOBITS_BAO", "CHOBITS_MCP", "CHOBITS_TLS_", "CHOBITS_DATABASE_"})
+        or (u in {"CHOBITS_CONFIG_FILE", "CHOBITS_WORKER_TOKEN", "CHOBITS_AUTH_PROXY_TOKEN", "DATABASE_URL"})
 
 function scrub_child_environment(parent_env: map<string, string>) -> map<string, string>:
     return { k: v for (k, v) in parent_env if not is_sensitive_sandbox_env(k) }
 ```
-Provider authentication variables required by the harness itself MUST remain intact. In `local` mode (`agent_token == ""`), loopback HTTP requests intentionally share `local-owner` authority; deployments requiring privilege separation between human approvers and harness subprocesses MUST run in `federation` mode (`MISAKAS_AUTH_PROXY_TOKEN` scrubbed; child receives only attempt-scoped read-only `agent_token`).
+Provider authentication variables required by the harness itself MUST remain intact. In `local` mode (`agent_token == ""`), loopback HTTP requests intentionally share `local-owner` authority; deployments requiring privilege separation between human approvers and harness subprocesses MUST run in `federation` mode (`CHOBITS_AUTH_PROXY_TOKEN` scrubbed; child receives only attempt-scoped read-only `agent_token`).
 
 ### 5.2 Filesystem Masking (`bubblewrap`) & Parent-Death Cleanup
 
@@ -761,7 +761,7 @@ function build_sandboxed_command(
         return cmd   // Process launch still configures PR_SET_PDEATHSIG(SIGTERM) & isolated process group.
 
     canon_turn_dir = canonicalize_realpath(turn_working_dir)
-    raw_masks = configured_mask_paths ++ {"/run/spire", "/run/openbao", workspaces_root, process_cwd + "/.misakas"}
+    raw_masks = configured_mask_paths ++ {"/run/spire", "/run/openbao", workspaces_root, process_cwd + "/.chobits"}
                 ++ ([state_dir] if state_dir is not null else [])
     masks = unique(canonicalize_realpath(m) for m in raw_masks if path_exists_on_host(m))
 
@@ -836,7 +836,7 @@ function resolve_effective_permission(config: WorkerConfig, claimed: ClaimedTurn
 
 ### 5.4 `/btw` Ephemeral Side-Query Wrapper
 
-All workers wrap execution with `BtwWorkerWrapper` (`workers/misaka_worker.py`) to handle Studio UI ephemeral side queries without mutating the Conversation's bound native session or warm pool:
+All workers wrap execution with `BtwWorkerWrapper` (`workers/chobits_worker.py`) to handle Studio UI ephemeral side queries without mutating the Conversation's bound native session or warm pool:
 
 - **Detection:** Triggered when `metadata.studio_wake_mode` is one of `summary_refresh`, `btw`, `next_prompt`, `suggest_next_prompt`, `prompt_guess`, `quote_ask`, `btw_quote`; when `metadata.btw == true`, `metadata.turn_mode == "btw"`, or `metadata.ephemeral == true`; or when the prompt text starts with `/btw` (optionally preceded by `@mention` tokens).
 - **Invariants:** Forces `effective_permission = "read-only"`, sets `AttemptCheckpointer(preserve_session=True)` (suppressing `bind_session()` updates and pinning terminal `harness_binding.session_id` / `permission` to `ClaimedTurn.harness_binding`), never acquires or releases `WarmSessionPool` entries, and never commits `"session_lost"` (converting unavailable sessions to `"failed"`).
@@ -889,7 +889,7 @@ struct WarmSessionPool:
 
 ### 7.1 Adapter Interface Contract
 
-Any language implementation of a Misakas harness adapter implements the following contract:
+Any language implementation of a Chobits harness adapter implements the following contract:
 
 ```pseudocode
 interface HarnessAdapter:
@@ -921,8 +921,8 @@ interface TurnContext:
 
 Every worker implementation MUST pass verification for all items below:
 
-- [ ] **Startup, slot safety, fencing & shutdown:** Fails fast on invalid `worker.permission` / `MISAKAS_AGENT_PERMISSION`; releases acquired concurrency slots on every `204`, `409`, `5xx`, or network-error `/claim` response (`finally`-guarded on `200` execution); enforces worker-local `(site, id)` concurrency fencing; sends a process-lifetime UUIDv4 `worker_instance_id` on `/claim` (`409 Conflict` retries with `2s–5s` backoff under `1 worker : 1 harness`, `401`/`403` aborts fatally); on `SIGINT`/`SIGTERM`, sets `shutting_down = true`, never fails unstarted `'claimed'` attempts, aborts `'running'` attempts with best-effort bounded `"failed"` commit, and terminates all `Warm-Idle` children; delivers one-shot CLI prompts via `stdin` + EOF strictly after `enter_running()` commits `seq=0` and flushes pre-flight buffers (propagating every failure/cancellation), holding pre-resume frames until stored `session_id` resume succeeds or triggers `commit_session_lost()`.
+- [ ] **Startup, slot safety, fencing & shutdown:** Fails fast on invalid `worker.permission` / `CHOBITS_AGENT_PERMISSION`; releases acquired concurrency slots on every `204`, `409`, `5xx`, or network-error `/claim` response (`finally`-guarded on `200` execution); enforces worker-local `(site, id)` concurrency fencing; sends a process-lifetime UUIDv4 `worker_instance_id` on `/claim` (`409 Conflict` retries with `2s–5s` backoff under `1 worker : 1 harness`, `401`/`403` aborts fatally); on `SIGINT`/`SIGTERM`, sets `shutting_down = true`, never fails unstarted `'claimed'` attempts, aborts `'running'` attempts with best-effort bounded `"failed"` commit, and terminates all `Warm-Idle` children; delivers one-shot CLI prompts via `stdin` + EOF strictly after `enter_running()` commits `seq=0` and flushes pre-flight buffers (propagating every failure/cancellation), holding pre-resume frames until stored `session_id` resume succeeds or triggers `commit_session_lost()`.
 - [ ] **Unified checkpoint, sole-owner self-healing, 4 MiB drain & backpressure:** Serializes `/checkpoint` calls (`state_mu` + `http_inflight_mu`, `<= 1` HTTP request in flight); executes single-attempt ticks vs bounded-retry barriers; reads child `stdout`/`stderr` concurrently with lossy UTF-8 decoding, `256 KiB` valid-UTF-8 line truncation, and `16 MiB` `pending_frames` backpressure; retains byte-for-byte unchanged sealed payloads (`checkpoint_seq >= 1`) across `5xx`/network retries while pausing idle heartbeats and queueing subsequent events for `checkpoint_seq + 1`; supports sole-owner `'expired_reconciling' -> 'running'` self-healing and late terminal commits; enforces full serialized UTF-8 JSON body `<= 4 MiB` across running, terminal, cancelled, and pre-running failures (draining via `RunningCheckpoint` when running, failing diagnostically if `final_text > 4 MiB`); deduplicates `steers` by `max_enqueued_steer_seq` (including `seq=0`); aborts immediately via `adapter.abort_execution()` on `400`/`404`/`409`/`413`/`422` and aborts fatally on `401`/`403`.
 - [ ] **Authoritative metadata, prompt filtering & permissions:** Treats server-stamped `ClaimedTurn.workspace_id`, `harness_binding.harness`, and `metadata.*` (`studio_thread_id`, `studio_in_reply_to`, `studio_wake_mode`, `permission`, `sandbox_mode`, `invoked_by`, `sponsored_by`) as authoritative; injects `Authorization: Bearer <agent_token>` across ALL `federation`-mode prompts (Thread, direct-mail, and `result_wake`); constructs correspondence and chronological `thread_context` (including `omitted_thread_context_count` and `result` `outcome`/`request_message_id`) exclusively from server-filtered `ClaimedTurn.input_snapshot`; rewrites strictly lowercase `sha256` tokens present in `unique_attachments(snap)` while always listing full attachment metadata (`name`, `size_bytes`, `media_type`, `sha256`, `url`).
-- [ ] **Isolation, `bwrap` tiers & deterministic workspaces:** Scrubs all sensitive env vars (including `MISAKAS_AUTH_PROXY_TOKEN`); always derives `<workspaces_dir>` (`MISAKAS_WORKSPACES_DIR` -> `<state_dir>/workspaces` -> `<cwd>/.misakas/workspaces`), validates `slugify_workspace_key` identically to `server-spec.md` (rejecting `""`, `"."`, `".."`), creates `<workspaces_dir>/<slug>` (`studio_thread_id` or `conv-<site>-<workspace_id>` with `0700`), and stores harness sessions independently of `cwd`; when `bwrap` is enabled, mounts `--ro-bind / /` + `--tmpfs /tmp` + writable `harness_state_dirs` for `"workspace-write"`/`"read-only"`, puts `--unshare-pid` before `--proc /proc`, canonicalizes & masks secret/sibling paths (`--tmpfs` for dirs, `--ro-bind /dev/null` for regular files, always masking `workspaces_root`, `<state_dir>`, `<cwd>/.misakas`, `/run/spire`, `/run/openbao`), and mounts `<turn_working_dir>` LAST (`--bind` or `--ro-bind`); spawns children from a dedicated process-lifetime spawner OS thread with `PR_SET_PDEATHSIG(SIGTERM)`, post-`prctl` `getppid()` check, and `-pgid` process-group termination.
+- [ ] **Isolation, `bwrap` tiers & deterministic workspaces:** Scrubs all sensitive env vars (including `CHOBITS_AUTH_PROXY_TOKEN`); always derives `<workspaces_dir>` (`CHOBITS_WORKSPACES_DIR` -> `<state_dir>/workspaces` -> `<cwd>/.chobits/workspaces`), validates `slugify_workspace_key` identically to `server-spec.md` (rejecting `""`, `"."`, `".."`), creates `<workspaces_dir>/<slug>` (`studio_thread_id` or `conv-<site>-<workspace_id>` with `0700`), and stores harness sessions independently of `cwd`; when `bwrap` is enabled, mounts `--ro-bind / /` + `--tmpfs /tmp` + writable `harness_state_dirs` for `"workspace-write"`/`"read-only"`, puts `--unshare-pid` before `--proc /proc`, canonicalizes & masks secret/sibling paths (`--tmpfs` for dirs, `--ro-bind /dev/null` for regular files, always masking `workspaces_root`, `<state_dir>`, `<cwd>/.chobits`, `/run/spire`, `/run/openbao`), and mounts `<turn_working_dir>` LAST (`--bind` or `--ro-bind`); spawns children from a dedicated process-lifetime spawner OS thread with `PR_SET_PDEATHSIG(SIGTERM)`, post-`prctl` `getppid()` check, and `-pgid` process-group termination.
 - [ ] **1:1 session continuity, pooling & control directives:** Preserves full `<name>@<site>~<id>` in prompts; treats `HarnessBinding.worker_id` as diagnostic only; reports `"session_lost"` (`checkpoint_seq = 1`) strictly when stored `session_id` is confirmed missing before `acked_seq > 0`; interrupts execution cleanly via `adapter.abort_execution()` on `cancel_requested`; forwards `steer` directives in ascending `steer_seq` order when `supports_steer == true`; keys `Warm-Idle` pool on `((site, id), session_id, effective_permission, working_dir, model_hint, reasoning_effort_hint)`, pools strictly on clean non-cancelled `"completed"` turns, and runs a periodic `reap_expired_idle` timer.

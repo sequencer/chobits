@@ -1,5 +1,5 @@
-//! OpenBao SPIFFE mTLS client, standalone `misaka-bao-mcp` (`bao_list` / `bao_exec`), and
-//! Control-Group IM Gate (`misaka-bao-gate`).
+//! OpenBao SPIFFE mTLS client, standalone `chobits-bao-mcp` (`bao_list` / `bao_exec`), and
+//! Control-Group IM Gate (`chobits-bao-gate`).
 //!
 //! Security model:
 //! - Inner sandboxed commands (`bwrap`) NEVER see SPIFFE sockets, OpenBao client tokens, or
@@ -7,7 +7,7 @@
 //!   secrets into an isolated subprocess and redacting stdout/stderr) are exposed over MCP.
 //! - Sensitive OpenBao paths protected by a `control_group` ACL policy suspend execution and
 //!   return `wrap_info { token, accessor }`. `token` stays strictly in `OpenBaoClient` RAM.
-//! - `misaka-bao-gate` receives OpenBao synchronous HTTP Audit events (`hmac_accessor=false`),
+//! - `chobits-bao-gate` receives OpenBao synchronous HTTP Audit events (`hmac_accessor=false`),
 //!   returns `204 No Content` immediately, queries OpenBao's `POST /v1/sys/control-group/request`
 //!   for unforgeable `(request_entity, request_path)` metadata, merges optional caller context, and
 //!   notifies an IM webhook (Slack / Telegram / Discord bridge) with Approve / Deny endpoints.
@@ -133,7 +133,7 @@ impl OpenBaoClient {
                     .build()?
             } else {
                 bail!(
-                    "HTTPS OpenBao URL {} requires MISAKAS_BAO_CA_CERT or MISAKAS_BAO_SPIFFE_PATH",
+                    "HTTPS OpenBao URL {} requires CHOBITS_BAO_CA_CERT or CHOBITS_BAO_SPIFFE_PATH",
                     config.url
                 );
             }
@@ -814,7 +814,7 @@ struct EphemeralSecretDir {
 
 impl EphemeralSecretDir {
     fn create() -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("misakas-bao-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("chobits-bao-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         Ok(Self {
@@ -1164,7 +1164,7 @@ async fn process_mcp_post(
                     "protocolVersion": proto,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "misakas-bao",
+                        "name": "chobits-bao",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
                     "instructions": "Use bao_list to discover permitted OpenBao secret paths and metadata, and bao_exec to execute commands with secret env vars or temp files without revealing raw secrets."
@@ -1271,7 +1271,7 @@ impl BaoMcpService {
     }
 }
 
-/// Configuration for `misaka-bao-gate` (OpenBao Audit Webhook -> IM approval bridge).
+/// Configuration for `chobits-bao-gate` (OpenBao Audit Webhook -> IM approval bridge).
 #[derive(Clone)]
 pub struct BaoGateConfig {
     pub bao_client: Arc<OpenBaoClient>,
@@ -2022,7 +2022,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(init_res["result"]["serverInfo"]["name"], "misakas-bao");
+        assert_eq!(init_res["result"]["serverInfo"]["name"], "chobits-bao");
 
         let notif = http
             .post(&mcp_url)
@@ -2232,7 +2232,7 @@ mod tests {
         let leftover_temp_files = std::fs::read_dir(std::env::temp_dir())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("misakas-bao-"))
+            .filter(|e| e.file_name().to_string_lossy().starts_with("chobits-bao-"))
             .count();
         assert_eq!(leftover_temp_files, 0);
 

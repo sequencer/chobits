@@ -242,7 +242,7 @@ describe('httpClient v2 wire contracts', () => {
     });
   });
 
-  it('maps human user via /fed/v1/users/map without x-misakas-actor header', async () => {
+  it('maps human user via /fed/v1/users/map without x-chobits-actor header', async () => {
     const fetchSpy = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ user_id: 'u-1', address: 'alice@site~u-1' }), {
         status: 200,
@@ -258,7 +258,7 @@ describe('httpClient v2 wire contracts', () => {
     expect(url).toBe('/fed/v1/users/map');
     expect(init.method).toBe('POST');
     const hdrs = init.headers as Record<string, string>;
-    expect(hdrs['x-misakas-actor']).toBeUndefined();
+    expect(hdrs['x-chobits-actor']).toBeUndefined();
     expect(JSON.parse(String(init.body))).toEqual({
       issuer: '',
       subject: '',

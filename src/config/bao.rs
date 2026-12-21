@@ -47,19 +47,19 @@ impl Settings {
             .openbao
             .mcp
             .listen_addr
-            .addr("127.0.0.1:8792", "MISAKAS_BAO_MCP_LISTEN_ADDR")?;
+            .addr("127.0.0.1:8792", "CHOBITS_BAO_MCP_LISTEN_ADDR")?;
         let auth_token = self.openbao.mcp.token.secret();
         ensure!(
             listen_addr.ip().is_loopback()
                 || (self.openbao.mcp.allow_non_loopback.unwrap_or(false) && auth_token.is_some()),
-            "Non-loopback MISAKAS_BAO_MCP_LISTEN_ADDR ({listen_addr}) requires both MISAKAS_BAO_MCP_ALLOW_NON_LOOPBACK=1 and MISAKAS_BAO_MCP_TOKEN"
+            "Non-loopback CHOBITS_BAO_MCP_LISTEN_ADDR ({listen_addr}) requires both CHOBITS_BAO_MCP_ALLOW_NON_LOOPBACK=1 and CHOBITS_BAO_MCP_TOKEN"
         );
         let url = self
             .openbao
             .url
             .trimmed()
             .filter(|s| !s.trim_end_matches('/').is_empty())
-            .context("MISAKAS_BAO_URL must be set for misaka-bao-mcp")?;
+            .context("CHOBITS_BAO_URL must be set for chobits-bao-mcp")?;
         let base = self.bao_client(url, self.openbao.token.secret());
         let client = OpenBaoClientConfig {
             gate_context_url: self
@@ -119,7 +119,7 @@ impl Settings {
             .openbao
             .gate
             .listen_addr
-            .addr("127.0.0.1:8790", "MISAKAS_BAO_GATE_LISTEN_ADDR")?;
+            .addr("127.0.0.1:8790", "CHOBITS_BAO_GATE_LISTEN_ADDR")?;
         let audit_addr = self
             .openbao
             .gate
@@ -127,10 +127,10 @@ impl Settings {
             .trimmed()
             .map(str::parse::<SocketAddr>)
             .transpose()
-            .context("Invalid MISAKAS_BAO_GATE_AUDIT_LISTEN_ADDR")?;
+            .context("Invalid CHOBITS_BAO_GATE_AUDIT_LISTEN_ADDR")?;
         ensure!(
             audit_addr.is_none_or(|a| a.ip().is_loopback()),
-            "MISAKAS_BAO_GATE_AUDIT_LISTEN_ADDR must be loopback"
+            "CHOBITS_BAO_GATE_AUDIT_LISTEN_ADDR must be loopback"
         );
         Ok(GateSettings {
             listen_addr,

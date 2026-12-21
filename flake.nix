@@ -1,5 +1,5 @@
 {
-  description = "Misakas federation agent framework and local Codex conversation harness";
+  description = "Chobits federation agent framework and local Codex conversation harness";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs = { self, nixpkgs, ... }:
@@ -26,17 +26,17 @@
     in {
       overlays = {
         default = import ./nix/overlay.nix;
-        misakas = self.overlays.default;
+        chobits = self.overlays.default;
       };
 
       packages = forEachSystem (pkgs: {
         inherit (pkgs)
-          misakas
-          misakas-studio
-          misakas-workers
-          misakactl
+          chobits
+          chobits-studio
+          chobits-workers
+          chobitsctl
           ;
-        default = pkgs.misakas;
+        default = pkgs.chobits;
 
         site-container-tarball =
           (mkContainerSystem pkgs.stdenv.hostPlatform.system ./nix/containers/site.nix).config.system.build.tarball;
@@ -53,29 +53,29 @@
       };
 
       nixosModules = {
-        misakas = ./nix/modules/misakas.nix;
+        chobits = ./nix/modules/chobits.nix;
         stack = ./nix/modules/stack.nix;
         bao = ./nix/modules/bao.nix;
-        default = self.nixosModules.misakas;
+        default = self.nixosModules.chobits;
       };
 
       checks = forEachSystem (pkgs: {
         federation-demo = import ./nix/federation-demo.nix {
           inherit pkgs;
-          misakasPkg = pkgs.misakas;
-          misakasModule = self.nixosModules.misakas;
+          chobitsPkg = pkgs.chobits;
+          chobitsModule = self.nixosModules.chobits;
         };
 
         local-deployment = import ./nix/local-deployment-test.nix {
           inherit pkgs;
-          misakasPkg = pkgs.misakas;
-          misakasModule = self.nixosModules.misakas;
+          chobitsPkg = pkgs.chobits;
+          chobitsModule = self.nixosModules.chobits;
         };
 
         spiffe-openbao = import ./nix/spiffe-openbao-test.nix {
           inherit pkgs;
-          misakasPkg = pkgs.misakas;
-          misakasModule = self.nixosModules.misakas;
+          chobitsPkg = pkgs.chobits;
+          chobitsModule = self.nixosModules.chobits;
           baoModule = self.nixosModules.bao;
         };
 
@@ -100,13 +100,13 @@
 
             defaultEval = evalSample { };
             sampleEval = evalSample {
-              services.misakas.stack = {
+              services.chobits.stack = {
                 enable = true;
-                domain = "misakas.example.com";
+                domain = "chobits.example.com";
                 idpDomain = "id.example.com";
                 site = {
                   id = "team-a";
-                  admins = [ "oidc:https://id.example.com/oauth2/openid/misakas|sub-1" ];
+                  admins = [ "oidc:https://id.example.com/oauth2/openid/chobits|sub-1" ];
                 };
                 acme = {
                   email = "admin@example.com";
@@ -121,10 +121,10 @@
             );
 
             defaultJson = pkgs.writeText "stack-default.json" (
-              builtins.toJSON defaultEval.config.services.misakas.stack._exportedConfig
+              builtins.toJSON defaultEval.config.services.chobits.stack._exportedConfig
             );
             sampleJson = pkgs.writeText "stack-sample.json" (
-              builtins.toJSON sampleEval.config.services.misakas.stack._exportedConfig
+              builtins.toJSON sampleEval.config.services.chobits.stack._exportedConfig
             );
             assertionsJson = pkgs.writeText "stack-assertions.json" (builtins.toJSON failedAssertions);
             py = pkgs.python3.withPackages (p: [ p.jsonschema ]);

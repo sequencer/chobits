@@ -1,4 +1,4 @@
-"""Command-line interface for `misakactl`."""
+"""Command-line interface for `chobitsctl`."""
 
 from __future__ import annotations
 
@@ -42,13 +42,13 @@ from .schema import (
     validate_config,
 )
 
-DEFAULT_CONFIG_PATH = Path("/etc/misakas/stack.toml")
-DEFAULT_OUTPUT_DIR = Path("/etc/misakas/generated")
+DEFAULT_CONFIG_PATH = Path("/etc/chobits/stack.toml")
+DEFAULT_OUTPUT_DIR = Path("/etc/chobits/generated")
 SYSTEMD_UNITS = {
-    "kanidm": "misakas-kanidm.service",
-    "oauth2-proxy": "misakas-oauth2-proxy.service",
-    "misakas": "misakas.service",
-    "caddy": "misakas-caddy.service",
+    "kanidm": "chobits-kanidm.service",
+    "oauth2-proxy": "chobits-oauth2-proxy.service",
+    "chobits": "chobits.service",
+    "caddy": "chobits-caddy.service",
 }
 
 
@@ -262,7 +262,7 @@ def _parse_recovered_password(stdout_text: str) -> str | None:
 def _recover_idm_admin_password(k_cfg: Path) -> str:
     if not k_cfg.is_file():
         raise click.ClickException(
-            f"Kanidm config not found at {k_cfg}; run `misakactl configure` or pass --kanidm-config."
+            f"Kanidm config not found at {k_cfg}; run `chobitsctl configure` or pass --kanidm-config."
         )
     recover_proc = subprocess.run(
         ["runuser", "-u", "kanidm", "--", "kanidmd", "scripting", "recover-account", "-c", str(k_cfg), "idm_admin"],
@@ -398,7 +398,7 @@ def _open_kanidm_client(
 
     if not _wait_for_tcp(k_host, k_port, timeout=15.0):
         raise click.ClickException(
-            f"Kanidm is not reachable on {k_host}:{k_port}; ensure `misakas-kanidm` is running."
+            f"Kanidm is not reachable on {k_host}:{k_port}; ensure `chobits-kanidm` is running."
         )
 
     k_cfg = kanidm_config or (output_dir / "kanidm.toml")
@@ -736,7 +736,7 @@ def _acme_renew(
     token_file = Path(acme["token_file"])
     if not token_file.is_file():
         raise click.ClickException(
-            f"DNS token file not found at {token_file}; run `misakactl configure` first."
+            f"DNS token file not found at {token_file}; run `chobitsctl configure` first."
         )
     token = token_file.read_text(encoding="utf-8").strip()
     if not token:
@@ -848,10 +848,10 @@ def _collect_doctor_checks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         checks.append((True, f"acme.propagation_wait configured ({prop_wait})"))
     else:
         intercepted, reason = _check_udp53_interception(cfg)
-        suffix = " (consider: misakactl set acme.propagation_wait 30s)" if intercepted else ""
+        suffix = " (consider: chobitsctl set acme.propagation_wait 30s)" if intercepted else ""
         checks.append((not intercepted, f"DNS UDP/53 check: {reason}{suffix}"))
 
-    for binary in ("misakas", "caddy", "lego", "kanidmd", "kanidm-provision", "oauth2-proxy", "openssl"):
+    for binary in ("chobits", "caddy", "lego", "kanidmd", "kanidm-provision", "oauth2-proxy", "openssl"):
         checks.append((shutil.which(binary) is not None, f"binary '{binary}' in PATH"))
 
     return [{"ok": ok, "message": msg} for ok, msg in checks]
@@ -905,15 +905,15 @@ def _collect_status(cfg: dict[str, Any]) -> dict[str, Any]:
         }
     )
 
-    m_active, m_sub = _systemd_unit_state(SYSTEMD_UNITS["misakas"])
+    m_active, m_sub = _systemd_unit_state(SYSTEMD_UNITS["chobits"])
     m_host, m_port = _parse_host_port(cfg["site"]["listen_addr"])
     m_tcp_ok, m_tcp_detail = _probe_http(m_host, m_port, "/fed/v1/health")
     proxy_sock = f"{cfg['site']['runtime_dir'].rstrip('/')}/proxy/http.sock"
     m_sock_ok, m_sock_detail = _probe_unix_http(proxy_sock, "/fed/v1/health")
     components.append(
         {
-            "name": "misakas",
-            "unit": SYSTEMD_UNITS["misakas"],
+            "name": "chobits",
+            "unit": SYSTEMD_UNITS["chobits"],
             "enabled": True,
             "active_state": m_active,
             "sub_state": m_sub,
@@ -962,7 +962,7 @@ def _collect_status(cfg: dict[str, Any]) -> dict[str, Any]:
     "config_path",
     type=click.Path(path_type=Path),
     default=DEFAULT_CONFIG_PATH,
-    envvar="MISAKACTL_CONFIG",
+    envvar="CHOBITSCTL_CONFIG",
     show_default=True,
     help="Path to canonical stack TOML configuration.",
 )
@@ -970,13 +970,13 @@ def _collect_status(cfg: dict[str, Any]) -> dict[str, Any]:
     "--output-dir",
     type=click.Path(path_type=Path),
     default=DEFAULT_OUTPUT_DIR,
-    envvar="MISAKACTL_OUTPUT_DIR",
+    envvar="CHOBITSCTL_OUTPUT_DIR",
     show_default=True,
     help="Directory where rendered component configs are written.",
 )
 @click.pass_context
 def cli(ctx: click.Context, config_path: Path, output_dir: Path) -> None:
-    """Configure and manage the Misakas site stack."""
+    """Configure and manage the Chobits site stack."""
     ctx.obj = _Ctx(config_path=config_path, output_dir=output_dir)
 
 
@@ -988,12 +988,12 @@ def cmd_configure(obj: _Ctx) -> None:
     cfg = load_config(obj.config_path)
 
     prompts = [
-        ("domain", "Primary Studio HTTPS domain (e.g. misakas.example.com)"),
+        ("domain", "Primary Studio HTTPS domain (e.g. chobits.example.com)"),
         ("idp_domain", "Kanidm IdP HTTPS domain (e.g. id.example.com)"),
         ("acme.email", "ACME contact email"),
         ("acme.provider", "lego DNS-01 provider (e.g. cloudflare)"),
         ("acme.token_env_var", "lego DNS token env var (e.g. CF_DNS_API_TOKEN)"),
-        ("site.id", "Misakas site ID"),
+        ("site.id", "Chobits site ID"),
     ]
     for key, label in prompts:
         current = str(get_dotted(cfg, key))
@@ -1020,7 +1020,7 @@ def cmd_configure(obj: _Ctx) -> None:
     save_config(obj.config_path, cfg)
     click.echo(f"Saved {obj.config_path}")
     if generated_worker_token:
-        click.echo("Generated new Misakas worker token (view with: misakactl get site.worker_token)")
+        click.echo("Generated new Chobits worker token (view with: chobitsctl get site.worker_token)")
 
     token_file = Path(cfg["acme"]["token_file"])
     has_existing_token = token_file.is_file() and bool(token_file.read_text(encoding="utf-8").strip())
@@ -1177,7 +1177,7 @@ def cmd_migrate(
 @click.option("--kanidm-url", default=None, help="Override Kanidm HTTPS URL (defaults to bind_address).")
 @click.pass_obj
 def cmd_bootstrap_kanidm(obj: _Ctx, kanidm_config: Path | None, kanidm_url: str | None) -> None:
-    """Declaratively provision the Misakas OAuth2 client in Kanidm and sync oauth2-proxy secrets."""
+    """Declaratively provision the Chobits OAuth2 client in Kanidm and sync oauth2-proxy secrets."""
     cfg = load_config(obj.config_path)
     errors = validate_config(cfg, strict=True)
     if errors:
@@ -1197,7 +1197,7 @@ def user_group() -> None:
 @click.argument("username")
 @click.option("--display-name", default=None, help="Display name (defaults to USERNAME).")
 @click.option("--email", default=None, help="Email address attached to the Kanidm person.")
-@click.option("--admin", "is_admin", is_flag=True, help="Grant Misakas site admin role to this user.")
+@click.option("--admin", "is_admin", is_flag=True, help="Grant Chobits site admin role to this user.")
 @click.option("--ttl", default=3600, show_default=True, type=int, help="Reset token lifetime in seconds.")
 @click.option(
     "--kanidm-config",
@@ -1224,7 +1224,7 @@ def cmd_user_create(
     idm_admin_password_file: Path | None,
     kanidm_url: str | None,
 ) -> None:
-    """Create or update a Kanidm user, add to `misakas_users`, and print a passkey enrollment URL."""
+    """Create or update a Kanidm user, add to `chobits_users`, and print a passkey enrollment URL."""
     cfg = load_config(obj.config_path)
     errors = validate_config(cfg, strict=True)
     if errors:
@@ -1283,13 +1283,13 @@ def cmd_user_create(
     spns = attrs.get("spn") or [username]
     spn = spns[0]
 
-    g_status, _, group_obj = client.request("GET", "/v1/group/misakas_users")
+    g_status, _, group_obj = client.request("GET", "/v1/group/chobits_users")
     if g_status == 404 or (g_status == 200 and group_obj is None):
         raise click.ClickException(
-            "Group 'misakas_users' not found in Kanidm; run `misakactl bootstrap-kanidm` or `misakactl up` first."
+            "Group 'chobits_users' not found in Kanidm; run `chobitsctl bootstrap-kanidm` or `chobitsctl up` first."
         )
     if g_status != 200 or not isinstance(group_obj, dict):
-        raise click.ClickException(f"Failed to inspect group 'misakas_users' ({g_status}): {group_obj}")
+        raise click.ClickException(f"Failed to inspect group 'chobits_users' ({g_status}): {group_obj}")
 
     raw_members = (group_obj.get("attrs") or {}).get("member") or []
     member_list = raw_members if isinstance(raw_members, list) else []
@@ -1299,11 +1299,11 @@ def cmd_user_create(
     )
     if not already_member:
         a_status, _, a_data = client.request(
-            "POST", "/v1/group/misakas_users/_attr/member", [username]
+            "POST", "/v1/group/chobits_users/_attr/member", [username]
         )
         if a_status != 200:
             raise click.ClickException(
-                f"Failed to add '{username}' to misakas_users ({a_status}): {a_data}"
+                f"Failed to add '{username}' to chobits_users ({a_status}): {a_data}"
             )
 
     if is_admin:
@@ -1312,8 +1312,8 @@ def cmd_user_create(
             cfg["site"]["admins"].append(identity)
             save_config(obj.config_path, cfg)
             render_stack(cfg, obj.output_dir)
-            if shutil.which("systemctl") and _systemd_unit_state(SYSTEMD_UNITS["misakas"])[0] == "active":
-                subprocess.run(["systemctl", "restart", SYSTEMD_UNITS["misakas"]], check=True)
+            if shutil.which("systemctl") and _systemd_unit_state(SYSTEMD_UNITS["chobits"])[0] == "active":
+                subprocess.run(["systemctl", "restart", SYSTEMD_UNITS["chobits"]], check=True)
         click.echo(f"Granted admin role: {identity}")
 
     url = _create_reset_url(client, cfg, username, ttl)
@@ -1403,10 +1403,10 @@ def _enabled_units(cfg: dict[str, Any]) -> list[str]:
     units = [
         SYSTEMD_UNITS["kanidm"],
         SYSTEMD_UNITS["oauth2-proxy"],
-        SYSTEMD_UNITS["misakas"],
+        SYSTEMD_UNITS["chobits"],
     ]
     if cfg["caddy"].get("enabled", True):
-        units.extend([SYSTEMD_UNITS["caddy"], "misakas-acme.timer"])
+        units.extend([SYSTEMD_UNITS["caddy"], "chobits-acme.timer"])
     return units
 
 
@@ -1439,15 +1439,15 @@ def cmd_up(obj: _Ctx) -> None:
         missing = _missing_tls_certs(cfg)
         if missing:
             click.echo(f"Issuing missing TLS certificates for: {', '.join(missing)}...")
-            res = subprocess.run(["systemctl", "start", "misakas-acme.service"], check=False)
+            res = subprocess.run(["systemctl", "start", "chobits-acme.service"], check=False)
             if res.returncode != 0:
                 raise click.ClickException(
-                    "misakas-acme.service failed; check 'journalctl -u misakas-acme -n 50'."
+                    "chobits-acme.service failed; check 'journalctl -u chobits-acme -n 50'."
                 )
 
     phase1 = [SYSTEMD_UNITS["kanidm"]]
     if caddy_enabled:
-        phase1.extend([SYSTEMD_UNITS["caddy"], "misakas-acme.timer"])
+        phase1.extend([SYSTEMD_UNITS["caddy"], "chobits-acme.timer"])
     subprocess.run(["systemctl", "start", *phase1], check=True)
 
     secrets_file = Path(cfg["oauth2_proxy"]["secrets_file"])
@@ -1466,18 +1466,18 @@ def cmd_up(obj: _Ctx) -> None:
             )
 
     subprocess.run(
-        ["systemctl", "start", SYSTEMD_UNITS["oauth2-proxy"], SYSTEMD_UNITS["misakas"]],
+        ["systemctl", "start", SYSTEMD_UNITS["oauth2-proxy"], SYSTEMD_UNITS["chobits"]],
         check=True,
     )
 
 
 @cli.command("down")
 def cmd_down() -> None:
-    """Stop all Misakas stack systemd units."""
+    """Stop all Chobits stack systemd units."""
     units = [
-        "misakas-acme.timer",
+        "chobits-acme.timer",
         SYSTEMD_UNITS["caddy"],
-        SYSTEMD_UNITS["misakas"],
+        SYSTEMD_UNITS["chobits"],
         SYSTEMD_UNITS["oauth2-proxy"],
         SYSTEMD_UNITS["kanidm"],
     ]

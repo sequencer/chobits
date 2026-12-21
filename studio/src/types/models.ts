@@ -320,7 +320,7 @@ export interface WorkspaceGitRepo {
   headFiles: Record<string, string>;
   /** Tracks renames: current relative path -> original HEAD relative path. */
   renamedFrom?: Record<string, string>;
-  /** Relative paths or folder prefixes ignored by git (e.g. '.misakas/', 'sim/verilator_run.log'). */
+  /** Relative paths or folder prefixes ignored by git (e.g. '.chobits/', 'sim/verilator_run.log'). */
   ignoredPaths?: string[];
   /** Relative paths explicitly staged as 'added' rather than 'untracked'. */
   stagedAdded?: string[];

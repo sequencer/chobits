@@ -5,15 +5,15 @@
 //! and binds `<site_id>` from `spiffe://<trust-domain>/site/<site_id>` to published resources.
 
 use anyhow::Result;
-use misakas::config::Settings;
-use misakas::federation::SharedDirectoryService;
-use misakas::spiffe::SpiffeTransport;
-use misakas::spiffe::serve_axum_with_spiffe_mtls;
+use chobits::config::Settings;
+use chobits::federation::SharedDirectoryService;
+use chobits::spiffe::SpiffeTransport;
+use chobits::spiffe::serve_axum_with_spiffe_mtls;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Settings::load()?;
-    misakas::init_logging(config.log_filter())?;
+    chobits::init_logging(config.log_filter())?;
     let directory = config.directory()?;
     let transport = SpiffeTransport::initialize(&config).await?;
     let listener = tokio::net::TcpListener::bind(directory.listen_addr).await?;

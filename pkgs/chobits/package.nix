@@ -6,7 +6,7 @@
 }:
 
 rustPlatform.buildRustPackage {
-  pname = "misakas";
+  pname = "chobits";
   version = "0.1.0";
 
   src = lib.fileset.toSource {
@@ -28,9 +28,9 @@ rustPlatform.buildRustPackage {
   doCheck = false;
 
   meta = {
-    description = "Misakas federation agent framework and site server";
+    description = "Chobits federation agent framework and site server";
     license = lib.licenses.agpl3Plus;
-    mainProgram = "misakas";
+    mainProgram = "chobits";
     platforms = lib.platforms.linux;
   };
 }

@@ -1,4 +1,4 @@
-"""Unit and integration tests for `misaka-worker-codex` (v2)."""
+"""Unit and integration tests for `chobits-worker-codex` (v2)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import unittest
 import unittest.mock
 from typing import Any
 
-import misaka_worker as mw
+import chobits_worker as mw
 
 
 WORKERS_DIR = pathlib.Path(__file__).resolve().parent
@@ -34,7 +34,7 @@ def _load_script_module(script_name: str, module_name: str):
     return mod
 
 
-codex_mod = _load_script_module("misaka-worker-codex", "misaka_worker_codex")
+codex_mod = _load_script_module("chobits-worker-codex", "chobits_worker_codex")
 
 
 def _sample_claimed_turn(
@@ -94,7 +94,7 @@ def _sample_claimed_turn(
 
 
 class _RecordingSiteServer:
-    """Fake Misakas Site Server recording `/checkpoint` calls in exact order."""
+    """Fake Chobits Site Server recording `/checkpoint` calls in exact order."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -197,7 +197,7 @@ for line in sys.stdin:
     method = msg.get("method")
     rpc_id = msg.get("id")
     params = msg.get("params") or {}
-    record({"method": method, "params": params, "env_proxy_tok": os.environ.get("MISAKAS_AUTH_PROXY_TOKEN")})
+    record({"method": method, "params": params, "env_proxy_tok": os.environ.get("CHOBITS_AUTH_PROXY_TOKEN")})
 
     if method == "initialize":
         send({"id": rpc_id, "result": {"serverInfo": {"name": "fake-codex", "version": "1.0"}}})
@@ -292,7 +292,7 @@ class TestCodexAdapter(unittest.TestCase):
 
         with unittest.mock.patch.dict(
             os.environ,
-            {"MISAKAS_AGENT_PERMISSION": "bogus-perm"},
+            {"CHOBITS_AGENT_PERMISSION": "bogus-perm"},
             clear=True,
         ):
             with self.assertRaises(ValueError):
@@ -359,7 +359,7 @@ class TestCodexAdapter(unittest.TestCase):
                             {
                                 "FAKE_CODEX_LOG": str(log_path),
                                 "FAKE_CODEX_MODE": "normal",
-                                "MISAKAS_AUTH_PROXY_TOKEN": "super-secret-proxy-tok",
+                                "CHOBITS_AUTH_PROXY_TOKEN": "super-secret-proxy-tok",
                             },
                         ):
                             mw.execute_claimed_attempt(

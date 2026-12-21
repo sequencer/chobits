@@ -2,7 +2,7 @@
 //!
 //! Converts TOML configuration files into `serde_json::Value` for deserialization
 //! into `Settings`, and formats `serde_json::Value` back into readable TOML for
-//! `misakas configure`.
+//! `chobits configure`.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Number, Value};
@@ -958,7 +958,7 @@ mod tests {
     #[test]
     fn parses_nixos_ansible_multi_machine_toml_config() {
         let toml = r#"
-# Misakas managed configuration (NixOS / Ansible generated)
+# Chobits managed configuration (NixOS / Ansible generated)
 [site]
 id = "us-site-01" # inline comment
 description = """
@@ -976,12 +976,12 @@ max_body_bytes = 33_554_432 # 32 MiB
 [site.workers]
 managed = true
 auto_discover = false
-workspaces_dir = '/var/lib/misakas/workspaces'
+workspaces_dir = '/var/lib/chobits/workspaces'
 
 [[site.workers.entries]]
 name = "claude-code"
 harness = "claude-code"
-wrapper = "misaka-worker-claude"
+wrapper = "chobits-worker-claude"
 enabled = true
 env = { ANTHROPIC_MODEL = "claude-sonnet-4-5", RUST_LOG = "info" }
 

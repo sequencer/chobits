@@ -57,7 +57,7 @@ import { appleKeyboard } from './textZoom';
 const DEFAULT_FONT_SIZE = 13;
 const MIN_FONT_SIZE = 10;
 const MAX_FONT_SIZE = 28;
-const ZOOM_STORAGE_KEY = 'misakas.editorFontSize';
+const ZOOM_STORAGE_KEY = 'chobits.editorFontSize';
 
 function loadSavedFontSize(): number {
   try {
@@ -315,7 +315,7 @@ export function StudioEditorPane({
         {canTalk && (
           <Item
             className="menu-item"
-            onSelect={() => insertTextIntoComposer(thread.id, `misaka-file://${tabPath} `)}
+            onSelect={() => insertTextIntoComposer(thread.id, `chobits-file://${tabPath} `)}
           >
             <AtSign size={14} aria-hidden="true" />
             {t('ctxMention')}
@@ -656,7 +656,7 @@ export function StudioEditorPane({
                     className="code-icon-btn"
                     aria-label={t('mentionPathBtn')}
                     title={t('mentionPathTitle')}
-                    onClick={() => insertTextIntoComposer(thread.id, `misaka-file://${activePath} `)}
+                    onClick={() => insertTextIntoComposer(thread.id, `chobits-file://${activePath} `)}
                   >
                     <AtSign size={15} aria-hidden="true" />
                   </button>

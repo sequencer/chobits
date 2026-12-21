@@ -1,11 +1,11 @@
 //! End-to-end integration tests exercising real Python worker processes
-//! (`workers/misaka-worker-agy`, `workers/misaka-worker-codex`, and `workers/misaka-worker-omp`)
-//! against a live local `misakas` HTTP server with fake CLI scripts in tempdirs.
+//! (`workers/chobits-worker-agy`, `workers/chobits-worker-codex`, and `workers/chobits-worker-omp`)
+//! against a live local `chobits` HTTP server with fake CLI scripts in tempdirs.
 
-use misakas::federation::studio_store::{CreateThreadReq, SpawnAgentReq, SubmitPostReq};
-use misakas::federation::types::{Address, AgentPolicyRule, CorrespondentKind};
-use misakas::federation::worker_api::TurnFramesResponse;
-use misakas::federation::{FederationEngine, SiteConfig};
+use chobits::federation::studio_store::{CreateThreadReq, SpawnAgentReq, SubmitPostReq};
+use chobits::federation::types::{Address, AgentPolicyRule, CorrespondentKind};
+use chobits::federation::worker_api::TurnFramesResponse;
+use chobits::federation::{FederationEngine, SiteConfig};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -54,7 +54,7 @@ async fn spawn_live_server(
         .build();
     let engine = FederationEngine::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let router = misakas::federation::http::routes(engine.clone());
+    let router = chobits::federation::http::routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     }));
@@ -131,9 +131,9 @@ async fn e2e_python_worker_agy_against_live_server() {
 
     // Fake `agy` CLI script in tempdir:
     // - Verifies `--input-format text --output-format stream-json --mode auto --dangerously-skip-permissions`
-    // - Creates `report.txt` in cwd and returns `misaka-file://report.txt`
+    // - Creates `report.txt` in cwd and returns `chobits-file://report.txt`
     // - On resume with `--conversation agy-sid-001` when prompt contains `TRIGGER_SESSION_LOST`,
-    //   exits non-zero with `"conversation agy-sid-001 not found"` so `misaka-worker-agy`
+    //   exits non-zero with `"conversation agy-sid-001 not found"` so `chobits-worker-agy`
     //   commits `session_lost` and recovers on a fresh `agy-sid-002` session!
     let fake_agy = tmp.path().join("fake-agy");
     let log_file = tmp.path().join("agy-invocations.jsonl");
@@ -207,33 +207,33 @@ print(json.dumps({{
     "event": "result",
     "status": "COMPLETED",
     "session_id": sid,
-    "response": f"Fake agy reply on {{sid}} with misaka-file://report.txt"
+    "response": f"Fake agy reply on {{sid}} with chobits-file://report.txt"
 }}), flush=True)
 "#,
             log_path = log_file.to_string_lossy()
         ),
     );
 
-    let worker_script = repo_workers_dir().join("misaka-worker-agy");
+    let worker_script = repo_workers_dir().join("chobits-worker-agy");
     let worker_state = tmp.path().join("worker-agy-state");
     let child = Command::new("python3")
         .arg(&worker_script)
-        .env_remove("MISAKAS_BWRAP_BIN")
-        .env_remove("MISAKAS_SANDBOX_MASK_PATHS")
-        .env_remove("MISAKAS_PROXY_SOCKET")
+        .env_remove("CHOBITS_BWRAP_BIN")
+        .env_remove("CHOBITS_SANDBOX_MASK_PATHS")
+        .env_remove("CHOBITS_PROXY_SOCKET")
         .env("PYTHONPATH", repo_workers_dir())
-        .env("MISAKAS_SERVER_URL", &base_url)
-        .env("MISAKAS_WORKER_TOKEN", worker_token)
-        .env("MISAKAS_WORKER_ID", "w-agy-e2e")
-        .env("MISAKAS_HARNESS_NAME", "agy")
-        .env("MISAKAS_AGY_BIN", &fake_agy)
-        .env("MISAKAS_STATE_DIR", &worker_state)
+        .env("CHOBITS_SERVER_URL", &base_url)
+        .env("CHOBITS_WORKER_TOKEN", worker_token)
+        .env("CHOBITS_WORKER_ID", "w-agy-e2e")
+        .env("CHOBITS_HARNESS_NAME", "agy")
+        .env("CHOBITS_AGY_BIN", &fake_agy)
+        .env("CHOBITS_STATE_DIR", &worker_state)
         .env(
-            "MISAKAS_WORKSPACES_DIR",
+            "CHOBITS_WORKSPACES_DIR",
             engine.config.effective_workspaces_dir(),
         )
-        .env("MISAKAS_POLL_INTERVAL_MS", "50")
-        .env("MISAKAS_HEARTBEAT_INTERVAL_MS", "500")
+        .env("CHOBITS_POLL_INTERVAL_MS", "50")
+        .env("CHOBITS_HEARTBEAT_INTERVAL_MS", "500")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -241,8 +241,8 @@ print(json.dumps({{
         .unwrap();
     let _worker_guard = ChildGuard(child);
 
-    // 1. Create Thread mentioning @antigrav -> real `misaka-worker-agy` claims, spawns `fake-agy`,
-    //    promotes `misaka-file://report.txt`, and publishes ThreadPost!
+    // 1. Create Thread mentioning @antigrav -> real `chobits-worker-agy` claims, spawns `fake-agy`,
+    //    promotes `chobits-file://report.txt`, and publishes ThreadPost!
     let th = engine
         .create_studio_thread(
             &owner,
@@ -261,7 +261,7 @@ print(json.dumps({{
     wait_until(Duration::from_secs(15), || async {
         let dto = engine.get_studio_thread(&owner, &th.id).await.unwrap();
         dto.items.iter().any(|it| match it {
-            misakas::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
+            chobits::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
                 p.body.contains("Fake agy reply on agy-sid-001") && !p.attachments.is_empty()
             }
             _ => false,
@@ -282,7 +282,7 @@ print(json.dumps({{
     // Verify translated v1 working-status event persisted on the completed Studio run.
     let th_after_1 = engine.get_studio_thread(&owner, &th.id).await.unwrap();
     assert!(th_after_1.items.iter().any(|it| match it {
-        misakas::federation::studio_store::ThreadTimelineItemDto::Run(r) => {
+        chobits::federation::studio_store::ThreadTimelineItemDto::Run(r) => {
             r.events.iter().any(|ev| {
                 ev.kind == "tool"
                     && ev.status.as_deref() == Some("done")
@@ -293,7 +293,7 @@ print(json.dumps({{
         _ => false,
     }));
 
-    // 2. Post `TRIGGER_SESSION_LOST` -> `misaka-worker-agy` detects unknown conversation,
+    // 2. Post `TRIGGER_SESSION_LOST` -> `chobits-worker-agy` detects unknown conversation,
     //    commits `session_lost`, server inherits new UUID, and worker completes on `agy-sid-002`!
     engine
         .submit_studio_post(
@@ -310,7 +310,7 @@ print(json.dumps({{
     wait_until(Duration::from_secs(15), || async {
         let dto = engine.get_studio_thread(&owner, &th.id).await.unwrap();
         dto.items.iter().any(|it| match it {
-            misakas::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
+            chobits::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
                 p.body.contains("Fake agy reply on agy-sid-002")
             }
             _ => false,
@@ -337,7 +337,7 @@ print(json.dumps({{
         .set_studio_summary_agent(
             &owner,
             &th.id,
-            misakas::federation::studio_store::SetSummaryAgentReq {
+            chobits::federation::studio_store::SetSummaryAgentReq {
                 summary_agent: Some(recovered_addr),
             },
         )
@@ -461,26 +461,26 @@ for raw in sys.stdin:
 "#,
     );
 
-    let worker_script = repo_workers_dir().join("misaka-worker-codex");
+    let worker_script = repo_workers_dir().join("chobits-worker-codex");
     let worker_state = tmp.path().join("worker-codex-state");
     let child = Command::new("python3")
         .arg(&worker_script)
-        .env_remove("MISAKAS_BWRAP_BIN")
-        .env_remove("MISAKAS_SANDBOX_MASK_PATHS")
-        .env_remove("MISAKAS_PROXY_SOCKET")
+        .env_remove("CHOBITS_BWRAP_BIN")
+        .env_remove("CHOBITS_SANDBOX_MASK_PATHS")
+        .env_remove("CHOBITS_PROXY_SOCKET")
         .env("PYTHONPATH", repo_workers_dir())
-        .env("MISAKAS_SERVER_URL", &base_url)
-        .env("MISAKAS_WORKER_TOKEN", worker_token)
-        .env("MISAKAS_WORKER_ID", "w-codex-e2e")
-        .env("MISAKAS_HARNESS_NAME", "codex")
-        .env("MISAKAS_CODEX_BIN", &fake_codex)
-        .env("MISAKAS_STATE_DIR", &worker_state)
+        .env("CHOBITS_SERVER_URL", &base_url)
+        .env("CHOBITS_WORKER_TOKEN", worker_token)
+        .env("CHOBITS_WORKER_ID", "w-codex-e2e")
+        .env("CHOBITS_HARNESS_NAME", "codex")
+        .env("CHOBITS_CODEX_BIN", &fake_codex)
+        .env("CHOBITS_STATE_DIR", &worker_state)
         .env(
-            "MISAKAS_WORKSPACES_DIR",
+            "CHOBITS_WORKSPACES_DIR",
             engine.config.effective_workspaces_dir(),
         )
-        .env("MISAKAS_POLL_INTERVAL_MS", "50")
-        .env("MISAKAS_HEARTBEAT_INTERVAL_MS", "500")
+        .env("CHOBITS_POLL_INTERVAL_MS", "50")
+        .env("CHOBITS_HEARTBEAT_INTERVAL_MS", "500")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -506,7 +506,7 @@ for raw in sys.stdin:
     wait_until(Duration::from_secs(15), || async {
         let dto = engine.get_studio_thread(&owner, &th.id).await.unwrap();
         dto.items.iter().any(|it| match it {
-            misakas::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
+            chobits::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
                 p.body.contains("Codex reply on codex-th-001")
             }
             _ => false,
@@ -533,7 +533,7 @@ for raw in sys.stdin:
             .items
             .iter()
             .filter(|it| match it {
-                misakas::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
+                chobits::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
                     p.body.contains("Codex reply on codex-th-001")
                 }
                 _ => false,
@@ -577,7 +577,7 @@ for raw in sys.stdin:
         .set_studio_summary_agent(
             &owner,
             &th.id,
-            misakas::federation::studio_store::SetSummaryAgentReq {
+            chobits::federation::studio_store::SetSummaryAgentReq {
                 summary_agent: Some(agent_addr.clone()),
             },
         )
@@ -696,33 +696,33 @@ for raw in sys.stdin:
                 rf.write("generated by fake omp\n")
             send({"type": "tool_execution_start", "toolCallId": "omp-tc-1", "toolName": "read", "args": {"path": "Cargo.toml"}})
             send({"type": "tool_execution_end", "toolCallId": "omp-tc-1", "toolName": "read", "isError": False, "durationMs": 25})
-            reply = f"OMP reply on {active_sid} with misaka-file://omp-report.txt"
+            reply = f"OMP reply on {active_sid} with chobits-file://omp-report.txt"
         send({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})
         send({"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": reply}]}]})
 "#,
     );
 
-    let worker_script = repo_workers_dir().join("misaka-worker-omp");
+    let worker_script = repo_workers_dir().join("chobits-worker-omp");
     let worker_state = tmp.path().join("worker-omp-state");
     let child = Command::new("python3")
         .arg(&worker_script)
-        .env_remove("MISAKAS_BWRAP_BIN")
-        .env_remove("MISAKAS_SANDBOX_MASK_PATHS")
-        .env_remove("MISAKAS_PROXY_SOCKET")
+        .env_remove("CHOBITS_BWRAP_BIN")
+        .env_remove("CHOBITS_SANDBOX_MASK_PATHS")
+        .env_remove("CHOBITS_PROXY_SOCKET")
         .env("PYTHONPATH", repo_workers_dir())
-        .env("MISAKAS_SERVER_URL", &base_url)
-        .env("MISAKAS_WORKER_TOKEN", worker_token)
-        .env("MISAKAS_WORKER_ID", "w-omp-e2e")
-        .env("MISAKAS_HARNESS_NAME", "omp")
-        .env("MISAKAS_OMP_BIN", &fake_omp)
-        .env("MISAKAS_OMP_SESSION_DIR", &omp_sessions_dir)
-        .env("MISAKAS_STATE_DIR", &worker_state)
+        .env("CHOBITS_SERVER_URL", &base_url)
+        .env("CHOBITS_WORKER_TOKEN", worker_token)
+        .env("CHOBITS_WORKER_ID", "w-omp-e2e")
+        .env("CHOBITS_HARNESS_NAME", "omp")
+        .env("CHOBITS_OMP_BIN", &fake_omp)
+        .env("CHOBITS_OMP_SESSION_DIR", &omp_sessions_dir)
+        .env("CHOBITS_STATE_DIR", &worker_state)
         .env(
-            "MISAKAS_WORKSPACES_DIR",
+            "CHOBITS_WORKSPACES_DIR",
             engine.config.effective_workspaces_dir(),
         )
-        .env("MISAKAS_POLL_INTERVAL_MS", "50")
-        .env("MISAKAS_HEARTBEAT_INTERVAL_MS", "500")
+        .env("CHOBITS_POLL_INTERVAL_MS", "50")
+        .env("CHOBITS_HEARTBEAT_INTERVAL_MS", "500")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -749,7 +749,7 @@ for raw in sys.stdin:
     wait_until(Duration::from_secs(15), || async {
         let dto = engine.get_studio_thread(&owner, &th.id).await.unwrap();
         dto.items.iter().any(|it| match it {
-            misakas::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
+            chobits::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
                 p.body.contains("OMP reply on omp-sess-001") && !p.attachments.is_empty()
             }
             _ => false,
@@ -759,7 +759,7 @@ for raw in sys.stdin:
 
     let th_after_1 = engine.get_studio_thread(&owner, &th.id).await.unwrap();
     assert!(th_after_1.items.iter().any(|it| match it {
-        misakas::federation::studio_store::ThreadTimelineItemDto::Run(r) => {
+        chobits::federation::studio_store::ThreadTimelineItemDto::Run(r) => {
             r.events.iter().any(|ev| {
                 ev.kind == "tool"
                     && ev.status.as_deref() == Some("done")
@@ -796,7 +796,7 @@ for raw in sys.stdin:
             .items
             .iter()
             .filter(|it| match it {
-                misakas::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
+                chobits::federation::studio_store::ThreadTimelineItemDto::Post(p) => {
                     p.body.contains("OMP reply on omp-sess-001")
                 }
                 _ => false,

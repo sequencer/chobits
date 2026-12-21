@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://misakas.dev/schemas/stack.schema.json",
-  "title": "Misakas Stack Configuration",
-  "description": "Canonical configuration schema shared by misakactl and NixOS services.misakas.stack.",
+  "$id": "https://chobits.dev/schemas/stack.schema.json",
+  "title": "Chobits Stack Configuration",
+  "description": "Canonical configuration schema shared by chobitsctl and NixOS services.chobits.stack.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -19,7 +19,7 @@
     "domain": {
       "type": "string",
       "default": "",
-      "description": "Primary HTTPS domain serving Misakas Studio (for example misakas.example.com)."
+      "description": "Primary HTTPS domain serving Chobits Studio (for example chobits.example.com)."
     },
     "idp_domain": {
       "type": "string",
@@ -52,7 +52,7 @@
           "type": "string",
           "minLength": 1,
           "default": "local",
-          "description": "Misakas site identifier."
+          "description": "Chobits site identifier."
         },
         "listen_addr": {
           "type": "string",
@@ -68,30 +68,30 @@
         "state_dir": {
           "type": "string",
           "minLength": 1,
-          "default": "/var/lib/misakas",
-          "description": "Persistent Misakas state directory (site.db, blobs, credentials)."
+          "default": "/var/lib/chobits",
+          "description": "Persistent Chobits state directory (site.db, blobs, credentials)."
         },
         "runtime_dir": {
           "type": "string",
           "minLength": 1,
-          "default": "/run/misakas",
-          "description": "Ephemeral Misakas runtime directory hosting proxy/http.sock."
+          "default": "/run/chobits",
+          "description": "Ephemeral Chobits runtime directory hosting proxy/http.sock."
         },
         "workspaces_dir": {
           "type": "string",
           "minLength": 1,
-          "default": "/var/lib/misakas/workspaces",
+          "default": "/var/lib/chobits/workspaces",
           "description": "Root directory for per-thread and per-conversation workspaces."
         },
         "managed_workers": {
           "type": "boolean",
           "default": false,
-          "description": "Whether the Misakas server spawns and supervises local workers."
+          "description": "Whether the Chobits server spawns and supervises local workers."
         },
         "worker_token": {
           "type": "string",
           "default": "",
-          "description": "Shared bearer token authenticating HTTP workers against the Misakas site server."
+          "description": "Shared bearer token authenticating HTTP workers against the Chobits site server."
         },
         "admins": {
           "type": "array",
@@ -144,7 +144,7 @@
         "token_file": {
           "type": "string",
           "minLength": 1,
-          "default": "/etc/misakas/credentials/dns-token",
+          "default": "/etc/chobits/credentials/dns-token",
           "description": "Path to mode-0600 file containing the raw DNS API token."
         },
         "resolvers": {
@@ -177,7 +177,7 @@
         "cert_dir": {
           "type": "string",
           "minLength": 1,
-          "default": "/var/lib/misakas-acme",
+          "default": "/var/lib/chobits-acme",
           "description": "lego state directory storing issued certificates and ACME account keys."
         }
       }
@@ -247,13 +247,13 @@
         "tls_chain": {
           "type": "string",
           "minLength": 1,
-          "default": "/etc/misakas/kanidm/loopback.crt",
+          "default": "/etc/chobits/kanidm/loopback.crt",
           "description": "Loopback TLS certificate chain path for Kanidm."
         },
         "tls_key": {
           "type": "string",
           "minLength": 1,
-          "default": "/etc/misakas/kanidm/loopback.key",
+          "default": "/etc/chobits/kanidm/loopback.key",
           "description": "Loopback TLS private key path for Kanidm."
         },
         "db_path": {
@@ -265,7 +265,7 @@
         "oauth2_client_id": {
           "type": "string",
           "minLength": 1,
-          "default": "misakas",
+          "default": "chobits",
           "description": "OAuth2/OIDC client ID registered in Kanidm."
         },
         "extra_settings": {
@@ -315,7 +315,7 @@
         "secrets_file": {
           "type": "string",
           "minLength": 1,
-          "default": "/etc/misakas/credentials/oauth2-proxy.env",
+          "default": "/etc/chobits/credentials/oauth2-proxy.env",
           "description": "Environment file holding OAUTH2_PROXY_CLIENT_SECRET and OAUTH2_PROXY_COOKIE_SECRET."
         },
         "extra_config": {

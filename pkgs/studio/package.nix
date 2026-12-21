@@ -5,7 +5,7 @@
 }:
 
 buildNpmPackage {
-  pname = "misakas-studio";
+  pname = "chobits-studio";
   version = "0.1.0";
   nodejs = nodejs_24;
 
@@ -21,18 +21,18 @@ buildNpmPackage {
     ];
   };
 
-  npmDepsHash = "sha256-yyYyud69vrklRPaYhlctWQuei+3jClSP+xuHfic44mQ=";
+  npmDepsHash = "sha256-eZt1g1S9UrZPegrGcuFowK2DwVnYrZV3rlZIvcWSIyQ=";
   npmBuildScript = "build";
 
   installPhase = ''
     runHook preInstall
-    mkdir -p "$out/share/misakas"
-    cp -r dist "$out/share/misakas/studio"
+    mkdir -p "$out/share/chobits"
+    cp -r dist "$out/share/chobits/studio"
     runHook postInstall
   '';
 
   meta = {
-    description = "Misakas Studio web frontend";
+    description = "Chobits Studio web frontend";
     license = lib.licenses.agpl3Plus;
     platforms = lib.platforms.all;
   };

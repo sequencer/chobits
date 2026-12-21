@@ -85,8 +85,8 @@ pub fn build_sandboxed_command(
     let mut raw_masks: Vec<PathBuf> = cfg.mask_paths.clone();
     raw_masks.push(PathBuf::from("/run/spire"));
     raw_masks.push(PathBuf::from("/run/openbao"));
-    raw_masks.push(PathBuf::from("/run/misakas"));
-    if let Some(runtime_dir) = std::env::var_os("MISAKAS_RUNTIME_DIR")
+    raw_masks.push(PathBuf::from("/run/chobits"));
+    if let Some(runtime_dir) = std::env::var_os("CHOBITS_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
         let rt = PathBuf::from(runtime_dir);
@@ -96,7 +96,7 @@ pub fn build_sandboxed_command(
             raw_masks.push(rt);
         }
     }
-    if let Some(proxy_sock) = std::env::var_os("MISAKAS_PROXY_SOCKET")
+    if let Some(proxy_sock) = std::env::var_os("CHOBITS_PROXY_SOCKET")
         && let Some(parent) = Path::new(&proxy_sock).parent()
         && !parent.as_os_str().is_empty()
         && !is_broad_root_mask(parent)
@@ -105,7 +105,7 @@ pub fn build_sandboxed_command(
     }
     raw_masks.push(workspaces_root.to_path_buf());
     if let Ok(cwd) = std::env::current_dir() {
-        raw_masks.push(cwd.join(".misakas"));
+        raw_masks.push(cwd.join(".chobits"));
     }
     if let Some(sd) = state_dir {
         raw_masks.push(sd.to_path_buf());
@@ -185,27 +185,27 @@ pub fn build_sandboxed_command(
 }
 
 /// Returns true for environment variables holding SPIFFE, SPIRE, OpenBao, Vault, MCP config,
-/// auth proxy tokens, database, or Misakas credentials that must never be inherited by child processes.
+/// auth proxy tokens, database, or Chobits credentials that must never be inherited by child processes.
 pub fn is_sensitive_sandbox_env(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper.contains("SPIFFE")
         || upper.contains("SPIRE")
         || upper.starts_with("BAO_")
         || upper.starts_with("VAULT_")
-        || upper.starts_with("MISAKAS_BAO")
-        || upper.starts_with("MISAKAS_MCP")
-        || upper.starts_with("MISAKAS_TLS_")
-        || upper.starts_with("MISAKAS_DATABASE_")
+        || upper.starts_with("CHOBITS_BAO")
+        || upper.starts_with("CHOBITS_MCP")
+        || upper.starts_with("CHOBITS_TLS_")
+        || upper.starts_with("CHOBITS_DATABASE_")
         || matches!(
             upper.as_str(),
-            "MISAKAS_CONFIG_FILE"
-                | "MISAKAS_WORKER_TOKEN"
-                | "MISAKAS_AUTH_PROXY_TOKEN"
+            "CHOBITS_CONFIG_FILE"
+                | "CHOBITS_WORKER_TOKEN"
+                | "CHOBITS_AUTH_PROXY_TOKEN"
                 | "DATABASE_URL"
         )
 }
 
-/// Removes all sensitive Misakas, SPIFFE, SPIRE, OpenBao, MCP, auth proxy, and database env vars from a child command.
+/// Removes all sensitive Chobits, SPIFFE, SPIRE, OpenBao, MCP, auth proxy, and database env vars from a child command.
 pub fn scrub_sensitive_child_env(cmd: &mut Command) {
     for (raw_key, _) in std::env::vars_os() {
         if raw_key.to_str().is_some_and(is_sensitive_sandbox_env) {
@@ -221,15 +221,15 @@ mod tests {
     #[test]
     fn sensitive_sandbox_env_scrubber_filters_credentials_and_allows_normal_vars() {
         for sensitive in [
-            "MISAKAS_CONFIG_FILE",
-            "MISAKAS_SPIFFE_SOCKET",
-            "MISAKAS_BAO_URL",
-            "MISAKAS_MCP_SERVERS",
-            "MISAKAS_WORKER_TOKEN",
-            "MISAKAS_AUTH_PROXY_TOKEN",
-            "misakas_auth_proxy_token",
-            "MISAKAS_TLS_KEY",
-            "MISAKAS_DATABASE_URL",
+            "CHOBITS_CONFIG_FILE",
+            "CHOBITS_SPIFFE_SOCKET",
+            "CHOBITS_BAO_URL",
+            "CHOBITS_MCP_SERVERS",
+            "CHOBITS_WORKER_TOKEN",
+            "CHOBITS_AUTH_PROXY_TOKEN",
+            "chobits_auth_proxy_token",
+            "CHOBITS_TLS_KEY",
+            "CHOBITS_DATABASE_URL",
             "BAO_TOKEN",
             "DATABASE_URL",
             "vault_addr",
@@ -328,9 +328,9 @@ mod tests {
         std::fs::create_dir_all(&turn_dir).unwrap();
         std::fs::create_dir_all(&proxy_dir).unwrap();
         let proxy_sock = proxy_dir.join("http.sock");
-        let prev = std::env::var_os("MISAKAS_PROXY_SOCKET");
+        let prev = std::env::var_os("CHOBITS_PROXY_SOCKET");
         unsafe {
-            std::env::set_var("MISAKAS_PROXY_SOCKET", &proxy_sock);
+            std::env::set_var("CHOBITS_PROXY_SOCKET", &proxy_sock);
         }
         let cfg = SandboxConfig {
             bwrap_bin: Some("/usr/bin/bwrap".into()),
@@ -347,8 +347,8 @@ mod tests {
             &cfg,
         );
         match prev {
-            Some(v) => unsafe { std::env::set_var("MISAKAS_PROXY_SOCKET", v) },
-            None => unsafe { std::env::remove_var("MISAKAS_PROXY_SOCKET") },
+            Some(v) => unsafe { std::env::set_var("CHOBITS_PROXY_SOCKET", v) },
+            None => unsafe { std::env::remove_var("CHOBITS_PROXY_SOCKET") },
         }
         let canon_proxy = std::fs::canonicalize(&proxy_dir)
             .unwrap()
@@ -358,25 +358,25 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_skips_broad_xdg_runtime_root_and_masks_misakas_runtime_subdir() {
+    fn bwrap_skips_broad_xdg_runtime_root_and_masks_chobits_runtime_subdir() {
         let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join("state");
         let ws_root = state_dir.join("workspaces");
         let turn_dir = ws_root.join("th-1");
         let xdg_rt = tmp.path().join("xdg-runtime");
-        let rt_subdir = xdg_rt.join("misakas");
+        let rt_subdir = xdg_rt.join("chobits");
         std::fs::create_dir_all(&turn_dir).unwrap();
         std::fs::create_dir_all(&rt_subdir).unwrap();
         let broad_sock = xdg_rt.join("http.sock");
 
         let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
-        let prev_rt = std::env::var_os("MISAKAS_RUNTIME_DIR");
-        let prev_sock = std::env::var_os("MISAKAS_PROXY_SOCKET");
+        let prev_rt = std::env::var_os("CHOBITS_RUNTIME_DIR");
+        let prev_sock = std::env::var_os("CHOBITS_PROXY_SOCKET");
         unsafe {
             std::env::set_var("XDG_RUNTIME_DIR", &xdg_rt);
-            std::env::set_var("MISAKAS_RUNTIME_DIR", &rt_subdir);
-            std::env::set_var("MISAKAS_PROXY_SOCKET", &broad_sock);
+            std::env::set_var("CHOBITS_RUNTIME_DIR", &rt_subdir);
+            std::env::set_var("CHOBITS_PROXY_SOCKET", &broad_sock);
         }
         let cfg = SandboxConfig {
             bwrap_bin: Some("/usr/bin/bwrap".into()),
@@ -397,12 +397,12 @@ mod tests {
             None => unsafe { std::env::remove_var("XDG_RUNTIME_DIR") },
         }
         match prev_rt {
-            Some(v) => unsafe { std::env::set_var("MISAKAS_RUNTIME_DIR", v) },
-            None => unsafe { std::env::remove_var("MISAKAS_RUNTIME_DIR") },
+            Some(v) => unsafe { std::env::set_var("CHOBITS_RUNTIME_DIR", v) },
+            None => unsafe { std::env::remove_var("CHOBITS_RUNTIME_DIR") },
         }
         match prev_sock {
-            Some(v) => unsafe { std::env::set_var("MISAKAS_PROXY_SOCKET", v) },
-            None => unsafe { std::env::remove_var("MISAKAS_PROXY_SOCKET") },
+            Some(v) => unsafe { std::env::set_var("CHOBITS_PROXY_SOCKET", v) },
+            None => unsafe { std::env::remove_var("CHOBITS_PROXY_SOCKET") },
         }
 
         let canon_xdg = std::fs::canonicalize(&xdg_rt)

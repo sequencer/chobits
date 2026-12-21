@@ -1,17 +1,17 @@
-# Single-host local NixOS deployment integration test for the reusable Misakas NixOS module.
+# Single-host local NixOS deployment integration test for the reusable Chobits NixOS module.
 #
 # Verifies:
 #   - Loopback-only binding with default `allowNonLoopback = false`
 #   - Custom Unix user (`alice`) + zero-setup embedded SQLite storage (`<stateDir>/site.db`)
-#   - Runtime `environmentFile` (`MISAKAS_WORKER_TOKEN`) enforcement on worker HTTP endpoints
-#   - Local shared `misaka-directory` registration, discovery, and SQLite durability across restart
-{ pkgs, misakasPkg, misakasModule ? ./modules/misakas.nix }:
+#   - Runtime `environmentFile` (`CHOBITS_WORKER_TOKEN`) enforcement on worker HTTP endpoints
+#   - Local shared `chobits-directory` registration, discovery, and SQLite durability across restart
+{ pkgs, chobitsPkg, chobitsModule ? ./modules/chobits.nix }:
 
 pkgs.testers.runNixOSTest {
-  name = "misakas-local-deployment";
+  name = "chobits-local-deployment";
 
   nodes.workstation = { ... }: {
-    imports = [ misakasModule ];
+    imports = [ chobitsModule ];
 
     environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 ];
 
@@ -20,33 +20,33 @@ pkgs.testers.runNixOSTest {
       group = "users";
     };
 
-    environment.etc."misakas/local.env" = {
-      text = "MISAKAS_WORKER_TOKEN=local-env-secret\n";
+    environment.etc."chobits/local.env" = {
+      text = "CHOBITS_WORKER_TOKEN=local-env-secret\n";
       mode = "0440";
       user = "alice";
       group = "users";
     };
 
-    environment.etc."misakas/site.json".text = builtins.toJSON {
+    environment.etc."chobits/site.json".text = builtins.toJSON {
       site.http.max_body_bytes = 4096;
     };
 
-    services.misaka-directory = {
+    services.chobits-directory = {
       enable = true;
-      package = misakasPkg;
+      package = chobitsPkg;
     };
 
-    services.misakas = {
+    services.chobits = {
       enable = true;
-      package = misakasPkg;
+      package = chobitsPkg;
       user = "alice";
       group = "users";
       siteId = "workstation";
       directoryUrl = "http://127.0.0.1:8700";
-      environmentFile = "/etc/misakas/local.env";
+      environmentFile = "/etc/chobits/local.env";
       extraEnvironment = {
-        MISAKAS_CONFIG_FILE = "/etc/misakas/site.json";
-        MISAKAS_SITE_ADMINS = "oidc:misakas://local|owner";
+        CHOBITS_CONFIG_FILE = "/etc/chobits/site.json";
+        CHOBITS_SITE_ADMINS = "oidc:chobits://local|owner";
       };
     };
   };
@@ -54,8 +54,8 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import json
 
-    PROXY_SOCK = "/run/misakas/proxy/http.sock"
-    OWNER_HDRS = {"x-auth-issuer": "misakas://local", "x-auth-subject": "owner"}
+    PROXY_SOCK = "/run/chobits/proxy/http.sock"
+    OWNER_HDRS = {"x-auth-issuer": "chobits://local", "x-auth-subject": "owner"}
 
     def http_call(method, url, body=None, headers=None, unix_socket=None):
         hdrs = ["-H", "Content-Type: application/json"]
@@ -72,21 +72,21 @@ pkgs.testers.runNixOSTest {
 
     workstation.start()
     for unit in [
-        "misaka-directory.service",
-        "misakas.service",
+        "chobits-directory.service",
+        "chobits.service",
     ]:
         workstation.wait_for_unit(unit)
     workstation.wait_for_open_port(8700)
     workstation.wait_for_open_port(8787)
 
     # Confirm service runs as configured Unix user and binds only loopback.
-    proc_user = workstation.succeed("systemctl show -p MainPID --value misakas.service | xargs -I{} ps -o user= -p {}").strip()
-    assert proc_user == "alice", f"expected misakas to run as alice, got {proc_user!r}"
+    proc_user = workstation.succeed("systemctl show -p MainPID --value chobits.service | xargs -I{} ps -o user= -p {}").strip()
+    assert proc_user == "alice", f"expected chobits to run as alice, got {proc_user!r}"
 
     status, site = http_call("GET", "http://127.0.0.1:8787/fed/v1/site")
     assert status == 200 and site["site_id"] == "workstation", (status, site)
 
-    # Confirm runtime EnvironmentFile enforced MISAKAS_WORKER_TOKEN.
+    # Confirm runtime EnvironmentFile enforced CHOBITS_WORKER_TOKEN.
     claim_body = {"worker_id": "probe", "harness": "codex"}
     status_no_auth, _ = http_call("POST", "http://127.0.0.1:8787/fed/v1/worker/claim", claim_body)
     assert status_no_auth == 401, status_no_auth
@@ -145,17 +145,17 @@ pkgs.testers.runNixOSTest {
     assert status == 200
     assert [r["address"] for r in dir_res] == ["assistant@workstation"], dir_res
 
-    # Restart misaka-directory.service and verify SQLite-backed directory persistence.
-    workstation.succeed("systemctl restart misaka-directory.service")
-    workstation.wait_for_unit("misaka-directory.service")
+    # Restart chobits-directory.service and verify SQLite-backed directory persistence.
+    workstation.succeed("systemctl restart chobits-directory.service")
+    workstation.wait_for_unit("chobits-directory.service")
     workstation.wait_for_open_port(8700)
     status, dir_res_after = http_call("GET", "http://127.0.0.1:8700/fed/v1/directory/resources")
     assert status == 200 and [r["address"] for r in dir_res_after] == ["assistant@workstation"], (status, dir_res_after)
 
-    # Restart misakas.service and verify SQLite persistence and site key stability.
+    # Restart chobits.service and verify SQLite persistence and site key stability.
     pubkey_before = site["public_key_b64"]
-    workstation.succeed("systemctl restart misakas.service")
-    workstation.wait_for_unit("misakas.service")
+    workstation.succeed("systemctl restart chobits.service")
+    workstation.wait_for_unit("chobits.service")
     workstation.wait_for_open_port(8787)
 
     status, site_after = http_call("GET", "http://127.0.0.1:8787/fed/v1/site")
@@ -171,7 +171,7 @@ pkgs.testers.runNixOSTest {
 
     # Phase 3 check 1 & 2: Embedded console HTML on proxy socket, TCP human-route 404 isolation.
     html = workstation.succeed(f"curl -fsS --unix-socket {PROXY_SOCK} http://localhost/")
-    assert "Misakas Console" in html, html[:200]
+    assert "Chobits Console" in html, html[:200]
     status, wk_snap = http_call(
         "GET",
         "http://localhost/fed/v1/local/workers",
@@ -188,7 +188,7 @@ pkgs.testers.runNixOSTest {
     ).strip()
     assert not_found_code == "404", not_found_code
 
-    # Phase 3 check 3 & 4: `misakas configure --non-interactive` with a mock codex binary.
+    # Phase 3 check 3 & 4: `chobits configure --non-interactive` with a mock codex binary.
     import shlex, textwrap
 
     mock_codex_src = textwrap.dedent("""\
@@ -225,27 +225,27 @@ pkgs.testers.runNixOSTest {
     write_py = f"import pathlib; p = pathlib.Path('/tmp/mock-codex'); p.write_text({mock_codex_src!r}); p.chmod(0o755)"
     workstation.succeed(f"python3 -c {shlex.quote(write_py)}")
     workstation.succeed(
-        "${misakasPkg}/bin/misakas configure --non-interactive "
+        "${chobitsPkg}/bin/chobits configure --non-interactive "
         "--config /tmp/solo.json --site-id solo --listen 127.0.0.1:18787 "
         "--state-dir /tmp/solo-state --codex-bin /tmp/mock-codex"
     )
     workstation.succeed("test -f /tmp/solo.json")
 
-    # Phase 3 check 5: Standalone `misakas serve` auto-starts worker, handles a turn, and cleans up on SIGTERM.
+    # Phase 3 check 5: Standalone `chobits serve` auto-starts worker, handles a turn, and cleans up on SIGTERM.
     import time
 
     SOLO_SOCK = "/tmp/solo-proxy.sock"
     workstation.succeed(
-        "MISAKAS_WORKER_TOKEN=solo-worker-secret "
-        "MISAKAS_SITE_ADMINS='oidc:misakas://local|owner' "
-        "nohup ${misakasPkg}/bin/misakas serve --config /tmp/solo.json --proxy-socket /tmp/solo-proxy.sock "
+        "CHOBITS_WORKER_TOKEN=solo-worker-secret "
+        "CHOBITS_SITE_ADMINS='oidc:chobits://local|owner' "
+        "nohup ${chobitsPkg}/bin/chobits serve --config /tmp/solo.json --proxy-socket /tmp/solo-proxy.sock "
         ">/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid"
     )
     solo_pid = int(workstation.succeed("cat /tmp/solo.pid").strip())
     workstation.wait_for_open_port(18787)
 
     solo_html = workstation.succeed(f"curl -fsS --unix-socket {SOLO_SOCK} http://localhost/")
-    assert "Misakas Console" in solo_html, solo_html[:200]
+    assert "Chobits Console" in solo_html, solo_html[:200]
 
     worker_pid = None
     snap = None
@@ -267,7 +267,7 @@ pkgs.testers.runNixOSTest {
         "POST",
         "http://localhost/fed/v1/users/map",
         {
-            "issuer": "misakas://local",
+            "issuer": "chobits://local",
             "subject": "owner",
             "local_name": "owner",
             "display_name": "Local Owner",

@@ -1,5 +1,5 @@
 //! Content-addressed blob storage, private checkpoint staging, Markdown-aware
-//! `misaka-file://` scanning, and peer blob scoping (`docs/server-spec.md` §5.2, §6).
+//! `chobits-file://` scanning, and peer blob scoping (`docs/server-spec.md` §5.2, §6).
 
 use crate::federation::crypto::sha256_hex;
 use crate::federation::types::{AttachmentManifest, FedError, FedResult};
@@ -26,11 +26,11 @@ pub const INLINE_ATTACHMENT_THRESHOLD_BYTES: u64 = 256 * 1024;
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 /// Chunk size (64 KiB) used for streaming blob hashing, OpenDAL transfers, and HTTP responses.
 pub const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
-pub const MISAKA_FILE_PREFIX: &str = "misaka-file://";
-pub const MISAKA_BLOB_PREFIX: &str = "misaka-blob://sha256/";
+pub const CHOBITS_FILE_PREFIX: &str = "chobits-file://";
+pub const CHOBITS_BLOB_PREFIX: &str = "chobits-blob://sha256/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MisakaFileRef {
+pub struct ChobitsFileRef {
     pub start: usize,
     pub end: usize,
     pub rel_path: String,
@@ -92,7 +92,7 @@ pub fn sanitize_attachment_name(raw: &str) -> String {
 
 pub fn format_blob_uri(sha256: &str, name: &str) -> String {
     format!(
-        "{MISAKA_BLOB_PREFIX}{}/{}",
+        "{CHOBITS_BLOB_PREFIX}{}/{}",
         sha256.to_ascii_lowercase(),
         sanitize_attachment_name(name)
     )
@@ -247,18 +247,18 @@ fn offset_in_ranges(offset: usize, ranges: &[(usize, usize)]) -> bool {
     ranges.iter().any(|&(s, e)| offset >= s && offset < e)
 }
 
-/// Extract `misaka-file://<rel_path>` occurrences outside Markdown fenced code blocks and inline code spans.
-pub fn extract_misaka_file_refs(text: &str) -> Vec<MisakaFileRef> {
+/// Extract `chobits-file://<rel_path>` occurrences outside Markdown fenced code blocks and inline code spans.
+pub fn extract_chobits_file_refs(text: &str) -> Vec<ChobitsFileRef> {
     let code_ranges = markdown_code_ranges(text);
     let mut refs = Vec::new();
     let mut cursor = 0;
-    while let Some(offset) = text[cursor..].find(MISAKA_FILE_PREFIX) {
+    while let Some(offset) = text[cursor..].find(CHOBITS_FILE_PREFIX) {
         let start = cursor + offset;
         if offset_in_ranges(start, &code_ranges) {
-            cursor = start + MISAKA_FILE_PREFIX.len();
+            cursor = start + CHOBITS_FILE_PREFIX.len();
             continue;
         }
-        let path_start = start + MISAKA_FILE_PREFIX.len();
+        let path_start = start + CHOBITS_FILE_PREFIX.len();
         let rest = &text[path_start..];
         let mut rel_end_rel = rest
             .find(|c: char| {
@@ -275,12 +275,12 @@ pub fn extract_misaka_file_refs(text: &str) -> Vec<MisakaFileRef> {
             rel_end_rel -= 1;
         }
         let end = path_start + rel_end_rel;
-        refs.push(MisakaFileRef {
+        refs.push(ChobitsFileRef {
             start,
             end,
             rel_path: text[path_start..end].to_string(),
         });
-        cursor = end.max(start + MISAKA_FILE_PREFIX.len());
+        cursor = end.max(start + CHOBITS_FILE_PREFIX.len());
     }
     refs
 }
@@ -343,10 +343,10 @@ fn resolve_workspace_image_rel_path(
     }
     let lower = trimmed.to_ascii_lowercase();
     for ignored_prefix in [
-        "misaka-file://",
-        "misaka-blob://",
-        "misaka-thread://",
-        "misaka-mail://",
+        "chobits-file://",
+        "chobits-blob://",
+        "chobits-thread://",
+        "chobits-mail://",
         "https://",
         "http://",
         "data:",
@@ -407,7 +407,7 @@ fn resolve_workspace_image_rel_path(
 pub fn extract_markdown_image_workspace_refs(
     text: &str,
     workspace_root: &Path,
-) -> Vec<MisakaFileRef> {
+) -> Vec<ChobitsFileRef> {
     let code_ranges = markdown_code_ranges(text);
     let canon_root = std::fs::canonicalize(workspace_root).ok();
     let bytes = text.as_bytes();
@@ -536,7 +536,7 @@ pub fn extract_markdown_image_workspace_refs(
             && let Some(rel_path) =
                 resolve_workspace_image_rel_path(raw_inner, workspace_root, canon_root.as_deref())
         {
-            refs.push(MisakaFileRef {
+            refs.push(ChobitsFileRef {
                 start: dest_start,
                 end: dest_end,
                 rel_path,
@@ -549,7 +549,7 @@ pub fn extract_markdown_image_workspace_refs(
 }
 
 fn validate_relative_workspace_components(raw_rel: &str) -> FedResult<PathBuf> {
-    let clean = sanitize_rel_path(raw_rel.strip_prefix(MISAKA_FILE_PREFIX).unwrap_or(raw_rel))?;
+    let clean = sanitize_rel_path(raw_rel.strip_prefix(CHOBITS_FILE_PREFIX).unwrap_or(raw_rel))?;
     let mut clean_rel = PathBuf::new();
     for comp in Path::new(&clean).components() {
         if let Component::Normal(part) = comp {
@@ -738,7 +738,7 @@ pub struct StagedCheckpointArtifacts {
     pub warnings: Vec<String>,
 }
 
-/// Stage valid `misaka-file://` references from a `"completed"` checkpoint privately outside
+/// Stage valid `chobits-file://` references from a `"completed"` checkpoint privately outside
 /// `CommittedBlobs`. Invalid, escaping, missing, symlinked, non-regular, or oversized LLM tokens
 /// are skipped non-fatally with warnings and left unrewritten (§5.2, §6).
 pub async fn stage_workspace_files_privately(
@@ -756,12 +756,12 @@ pub async fn stage_workspace_files_privately(
 
     tokio::task::spawn_blocking(move || -> FedResult<StagedCheckpointArtifacts> {
         let mut stage = PrivateBlobStage::new(&state_dir_owned, attempt_id)?;
-        let mut refs = extract_misaka_file_refs(&text_owned);
+        let mut refs = extract_chobits_file_refs(&text_owned);
         if let Ok(ws_root) = thread_workspace_dir(&workspaces_dir_owned, &ws_key_owned) {
             refs.extend(extract_markdown_image_workspace_refs(&text_owned, &ws_root));
         }
         refs.sort_by_key(|r| (r.start, r.end));
-        let mut deduped_refs: Vec<MisakaFileRef> = Vec::with_capacity(refs.len());
+        let mut deduped_refs: Vec<ChobitsFileRef> = Vec::with_capacity(refs.len());
         let mut prev_end = 0usize;
         for r in refs {
             if r.start < prev_end {
@@ -801,7 +801,7 @@ pub async fn stage_workspace_files_privately(
                 Ok(f) => f,
                 Err(err) => {
                     warnings.push(format!(
-                        "Skipped misaka-file://{} ({err})",
+                        "Skipped chobits-file://{} ({err})",
                         r.rel_path
                     ));
                     continue;
@@ -811,7 +811,7 @@ pub async fn stage_workspace_files_privately(
                 Ok(m) => m,
                 Err(err) => {
                     warnings.push(format!(
-                        "Skipped misaka-file://{} (metadata error: {err})",
+                        "Skipped chobits-file://{} (metadata error: {err})",
                         r.rel_path
                     ));
                     continue;
@@ -819,7 +819,7 @@ pub async fn stage_workspace_files_privately(
             };
             if meta.len() > max_blob_bytes {
                 warnings.push(format!(
-                    "Skipped misaka-file://{} (exceeds max blob size {} bytes)",
+                    "Skipped chobits-file://{} (exceeds max blob size {} bytes)",
                     r.rel_path, max_blob_bytes
                 ));
                 continue;
@@ -855,7 +855,7 @@ pub async fn stage_workspace_files_privately(
             if oversized {
                 let _ = std::fs::remove_file(&stage_path);
                 warnings.push(format!(
-                    "Skipped misaka-file://{} (exceeds max blob size {} bytes)",
+                    "Skipped chobits-file://{} (exceeds max blob size {} bytes)",
                     r.rel_path, max_blob_bytes
                 ));
                 continue;
@@ -1420,7 +1420,7 @@ mod tests {
     use crate::federation::db::FedDb;
 
     async fn exercise_store(store: &BlobStore) {
-        let data = b"misakas opendal payload".to_vec();
+        let data = b"chobits opendal payload".to_vec();
         let hash = sha256_hex(&data);
         assert!(!store.exists(&hash).await.unwrap());
         assert!(store.get_verified(&hash).await.unwrap().is_none());
@@ -1481,17 +1481,17 @@ mod tests {
         assert!(slugify_workspace_key("..").is_err());
 
         let md = concat!(
-            "Real ref: misaka-file://out/a.txt and [b](misaka-file://sub/b.md).\n",
-            "Inline `misaka-file://ignored/inline.txt` and ``misaka-file://ignored/double.txt``.\n",
+            "Real ref: chobits-file://out/a.txt and [b](chobits-file://sub/b.md).\n",
+            "Inline `chobits-file://ignored/inline.txt` and ``chobits-file://ignored/double.txt``.\n",
             "```rust\n",
-            "let s = \"misaka-file://ignored/fenced.txt\";\n",
+            "let s = \"chobits-file://ignored/fenced.txt\";\n",
             "```\n",
             "~~~\n",
-            "misaka-file://ignored/tilde.txt\n",
+            "chobits-file://ignored/tilde.txt\n",
             "~~~\n",
-            "Trailing ref: misaka-file://c.log.\n"
+            "Trailing ref: chobits-file://c.log.\n"
         );
-        let refs = extract_misaka_file_refs(md);
+        let refs = extract_chobits_file_refs(md);
         let paths: Vec<&str> = refs.iter().map(|r| r.rel_path.as_str()).collect();
         assert_eq!(paths, vec!["out/a.txt", "sub/b.md", "c.log"]);
     }
@@ -1511,7 +1511,7 @@ mod tests {
             &workspaces_dir,
             "th-1",
             attempt_id,
-            "Valid misaka-file://out/ok.txt, invalid misaka-file://../escape.txt, missing misaka-file://nope.txt, `misaka-file://out/ok.txt`.",
+            "Valid chobits-file://out/ok.txt, invalid chobits-file://../escape.txt, missing chobits-file://nope.txt, `chobits-file://out/ok.txt`.",
             DEFAULT_MAX_BLOB_BYTES,
         )
         .await
@@ -1519,9 +1519,9 @@ mod tests {
 
         assert_eq!(staged.stage.files().len(), 1);
         assert_eq!(staged.warnings.len(), 2);
-        assert!(staged.rewritten_text.contains("misaka-blob://sha256/"));
-        assert!(staged.rewritten_text.contains("misaka-file://../escape.txt"));
-        assert!(staged.rewritten_text.contains("`misaka-file://out/ok.txt`"));
+        assert!(staged.rewritten_text.contains("chobits-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("chobits-file://../escape.txt"));
+        assert!(staged.rewritten_text.contains("`chobits-file://out/ok.txt`"));
         let stage_dir = staged.stage.stage_dir().to_path_buf();
         assert!(stage_dir.exists());
 
@@ -1535,7 +1535,7 @@ mod tests {
             &workspaces_dir,
             "th-1",
             Uuid::new_v4(),
-            "Promote misaka-file://out/ok.txt",
+            "Promote chobits-file://out/ok.txt",
             DEFAULT_MAX_BLOB_BYTES,
         )
         .await
@@ -1661,7 +1661,7 @@ mod tests {
         );
         let outside_uri = format!("file://{}", outside_img.to_str().unwrap());
         let existing_blob_sha = "a".repeat(64);
-        let existing_blob_uri = format!("misaka-blob://sha256/{existing_blob_sha}/done.png");
+        let existing_blob_uri = format!("chobits-blob://sha256/{existing_blob_sha}/done.png");
 
         let md = format!(
             "Rel: ![rel](random-image.jpg)\n\
@@ -1669,7 +1669,7 @@ mod tests {
              Spaced: ![spaced](<my image.png>)\n\
              Abs: ![abs]({})\n\
              FileUri: ![furi]({ws_spaced_uri})\n\
-             Explicit: ![explicit](misaka-file://random-image.jpg)\n\
+             Explicit: ![explicit](chobits-file://random-image.jpg)\n\
              OutsideAbs: ![out_abs]({})\n\
              OutsideUri: ![out_uri]({outside_uri})\n\
              External: ![ext](https://example.com/pic.png)\n\
@@ -1698,19 +1698,19 @@ mod tests {
 
         // 3 distinct valid workspace images: random-image.jpg, sub/plot.png, my image.png
         assert_eq!(staged.stage.files().len(), 3);
-        // Outside paths, https://, misaka-blob://, and non-image notes.txt are NOT warnings;
+        // Outside paths, https://, chobits-blob://, and non-image notes.txt are NOT warnings;
         // traversal (../outside/secret.png) and symlink (sym.png) emit non-fatal warnings.
         #[cfg(unix)]
         assert_eq!(staged.warnings.len(), 2, "warnings: {:?}", staged.warnings);
 
         // Check rewritten outputs
-        assert!(staged.rewritten_text.contains("Rel: ![rel](misaka-blob://sha256/"));
-        assert!(staged.rewritten_text.contains("Sub: ![sub](misaka-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("Rel: ![rel](chobits-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("Sub: ![sub](chobits-blob://sha256/"));
         assert!(staged.rewritten_text.contains(" \"title\")"));
-        assert!(staged.rewritten_text.contains("Spaced: ![spaced](misaka-blob://sha256/"));
-        assert!(staged.rewritten_text.contains("Abs: ![abs](misaka-blob://sha256/"));
-        assert!(staged.rewritten_text.contains("FileUri: ![furi](misaka-blob://sha256/"));
-        assert!(staged.rewritten_text.contains("Explicit: ![explicit](misaka-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("Spaced: ![spaced](chobits-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("Abs: ![abs](chobits-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("FileUri: ![furi](chobits-blob://sha256/"));
+        assert!(staged.rewritten_text.contains("Explicit: ![explicit](chobits-blob://sha256/"));
         // Outside, external, existing blob, non-image, traversal, symlink, and code remain unrewritten
         assert!(staged.rewritten_text.contains(&format!("OutsideAbs: ![out_abs]({})", outside_img.to_str().unwrap())));
         assert!(staged.rewritten_text.contains(&format!("OutsideUri: ![out_uri]({outside_uri})")));

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure Python stdlib Misakas worker adapter for Antigravity CLI (`agy`)."""
+"""Pure Python stdlib Chobits worker adapter for Antigravity CLI (`agy`)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import sys
 import threading
 from typing import Any
 
-from misaka_worker import (
+from chobits_worker import (
     BtwRequest,
     BtwWorkerWrapper,
     HarnessBinding,
@@ -42,7 +42,7 @@ _SESSION_LOST_MARKERS = (
 
 
 def agy_cli_flags_for_permission(permission: str | None) -> list[str]:
-    """Return `agy` CLI flags for a normalized Misakas permission tier.
+    """Return `agy` CLI flags for a normalized Chobits permission tier.
 
     `agy` 1.5.29 parses `--print` as a string flag (`--print="prompt"`), which
     consumes `--output-format` if passed bare and rejects stdin when empty.
@@ -285,7 +285,7 @@ def _deliver_stdin_best_effort(proc: subprocess.Popen[bytes], prompt: str) -> No
 
 
 class AgyWorkerAdapter:
-    """One-shot CLI Misakas adapter for Antigravity CLI (`agy`)."""
+    """One-shot CLI Chobits adapter for Antigravity CLI (`agy`)."""
 
     def __init__(self, cfg: WorkerConfig, agy_bin: str) -> None:
         self.cfg = cfg
@@ -1177,7 +1177,7 @@ class AgyWorkerAdapter:
 def resolve_agy_binary(cfg: WorkerConfig) -> str:
     agy_cfg = (cfg.file_cfg.get("worker") or {}).get("agy") or {}
     return str(
-        os.environ.get("MISAKAS_AGY_BIN")
+        os.environ.get("CHOBITS_AGY_BIN")
         or (agy_cfg.get("binary") if isinstance(agy_cfg, dict) else None)
         or (cfg.file_cfg.get("worker") or {}).get("agy_bin")
         or shutil.which("agy")

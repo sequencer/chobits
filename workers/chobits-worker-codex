@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure Python stdlib Misakas worker adapter for Codex (`codex app-server --listen stdio://`)."""
+"""Pure Python stdlib Chobits worker adapter for Codex (`codex app-server --listen stdio://`)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from misaka_worker import (
+from chobits_worker import (
     BtwRequest,
     BtwWorkerWrapper,
     ControlEvent,
@@ -399,7 +399,7 @@ class CodexWorkerAdapter:
                 fn()
             except Exception as err:  # noqa: BLE001
                 print(
-                    f"[misaka-worker-codex] abort callback error: {err}",
+                    f"[chobits-worker-codex] abort callback error: {err}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -467,7 +467,7 @@ class CodexWorkerAdapter:
                 raw_cmd,
                 ctx.effective_permission,
                 working_dir,
-                self.cfg.workspaces_dir or os.path.join(self.cfg.working_dir, ".misakas", "workspaces"),
+                self.cfg.workspaces_dir or os.path.join(self.cfg.working_dir, ".chobits", "workspaces"),
                 self.cfg.state_dir,
                 self.cfg.bwrap_bin,
                 self.cfg.sandbox_mask_paths,
@@ -567,7 +567,7 @@ class CodexWorkerAdapter:
             if not child.initialized:
                 child.rpc(
                     "initialize",
-                    {"clientInfo": {"name": "misaka-worker-codex", "version": "2.0.0"}},
+                    {"clientInfo": {"name": "chobits-worker-codex", "version": "2.0.0"}},
                 )
                 child.send({"method": "initialized"})
                 child.initialized = True
@@ -931,7 +931,7 @@ class CodexWorkerAdapter:
 
             child.rpc(
                 "initialize",
-                {"clientInfo": {"name": "misaka-worker-codex", "version": "2.0.0"}},
+                {"clientInfo": {"name": "chobits-worker-codex", "version": "2.0.0"}},
             )
             child.send({"method": "initialized"})
             child.initialized = True
@@ -1128,19 +1128,19 @@ def main() -> None:
     )
     codex_cfg = (cfg.file_cfg.get("worker") or {}).get("codex") or {}
     codex_bin = (
-        os.environ.get("MISAKAS_CODEX_BIN")
+        os.environ.get("CHOBITS_CODEX_BIN")
         or codex_cfg.get("binary")
         or shutil.which("codex")
         or "codex"
     )
-    raw_sandbox = os.environ.get("MISAKAS_CODEX_SANDBOX") or codex_cfg.get("sandbox")
+    raw_sandbox = os.environ.get("CHOBITS_CODEX_SANDBOX") or codex_cfg.get("sandbox")
     if raw_sandbox is not None and str(raw_sandbox).strip():
         norm_sandbox = normalize_permission(str(raw_sandbox))
         if norm_sandbox is not None:
             cfg.harness_permission = norm_sandbox
 
     approval_policy = (
-        os.environ.get("MISAKAS_CODEX_APPROVAL_POLICY")
+        os.environ.get("CHOBITS_CODEX_APPROVAL_POLICY")
         or codex_cfg.get("approval_policy")
         or "never"
     )

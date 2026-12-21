@@ -12,32 +12,32 @@
 //! - Admission, `HarnessWorkerLease` (`worker_instance_id`, `409`), unified `/checkpoint`
 //!   (`4 MiB` cap, `expired_reconciling` self-healing, `TurnFrame`, `/turns/{id}/frames`,
 //!   `cancel_turn`, `steer_turn`), JIT `materialize_expired_state` (`MAX_UNSTARTED_REQUEUES = 5`),
-//!   `misaka-file://` private staging & promotion, `GET /peer/blobs/{sha256}` scoping,
+//!   `chobits-file://` private staging & promotion, `GET /peer/blobs/{sha256}` scoping,
 //!   and remote `/peer/agents/*`.
 
 use axum::Router;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{Duration as ChronoDuration, Utc};
 use ed25519_dalek::{Signer, SigningKey};
-use misakas::federation::crypto::{SiteIdentity, sha256_hex};
-use misakas::federation::db::open_sqlite_pool;
-use misakas::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
-use misakas::federation::mail::{EditPendingRequestBody, RemoteControlBody, SubmitMessageRequest};
-use misakas::federation::studio_store::{SpawnAgentReq, UpdateAgentReq};
-use misakas::federation::types::{
+use chobits::federation::crypto::{SiteIdentity, sha256_hex};
+use chobits::federation::db::open_sqlite_pool;
+use chobits::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
+use chobits::federation::mail::{EditPendingRequestBody, RemoteControlBody, SubmitMessageRequest};
+use chobits::federation::studio_store::{SpawnAgentReq, UpdateAgentReq};
+use chobits::federation::types::{
     Address, AgentAccessDecision, AgentPolicyRule, AttachmentUpload, CheckpointRequest,
     ClaimTurnRequest, ClaimedTurn, CorrespondentKind, FedError, HarnessBinding, HoldHashBinding,
     MessageKind, Payload, PeerControlActionKind, SenderState, TurnOutcome, derive_deleted_uuid,
     derive_site_uuid,
 };
-use misakas::federation::worker_api::{
+use chobits::federation::worker_api::{
     CancelTurnRequest, ExpiryScope, MAX_UNSTARTED_REQUEUES, ReconcileTurnRequest, SteerTurnRequest,
     TurnFramesResponse,
 };
-use misakas::federation::{FederationEngine, SharedDirectoryService, SiteConfig};
-use misakas::spiffe::SpiffeSvidSource;
-use misakas::worker::mock_adapter::ProgrammableAdapter;
-use misakas::worker::{WorkerClient, WorkerRunner};
+use chobits::federation::{FederationEngine, SharedDirectoryService, SiteConfig};
+use chobits::spiffe::SpiffeSvidSource;
+use chobits::worker::mock_adapter::ProgrammableAdapter;
+use chobits::worker::{WorkerClient, WorkerRunner};
 use serde_json::{Value, json};
 use std::fs;
 use std::net::SocketAddr;
@@ -103,7 +103,7 @@ async fn spawn_local_site(
     mutate(&mut cfg);
     let engine = FederationEngine::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let router = misakas::federation::http::routes(engine.clone());
+    let router = chobits::federation::http::routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     }));
@@ -153,10 +153,10 @@ fn write_test_spiffe_pem(dir: &Path, site_id: &str, serial: u8) -> Arc<SpiffeSvi
     let mut leaf_seed = [21u8; 32];
     leaf_seed[0] = serial;
     let leaf_key = SigningKey::from_bytes(&leaf_seed);
-    let spiffe_uri = format!("spiffe://misakas.test/site/{site_id}");
+    let spiffe_uri = format!("spiffe://chobits.test/site/{site_id}");
 
     let alg_ed25519 = der_seq(&[&der_tlv(0x06, &[0x2b, 0x65, 0x70])]);
-    let ca_name = rdn_cn("misakas-e2e-ca");
+    let ca_name = rdn_cn("chobits-e2e-ca");
     let validity = der_seq(&[
         &der_tlv(0x17, b"250101000000Z"),
         &der_tlv(0x17, b"350101000000Z"),
@@ -281,7 +281,7 @@ async fn spawn_federation_site_split(
         .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
         .shared_directory_url(shared_dir_url)
         .spiffe_svid(Some(svid.clone()))
-        .spiffe_trust_domains(vec!["misakas.test".into()])
+        .spiffe_trust_domains(vec!["chobits.test".into()])
         .require_spiffe_peers(true)
         .worker_token(Some("worker-secret-token".into()))
         .allow_loopback_peers(true)
@@ -291,17 +291,17 @@ async fn spawn_federation_site_split(
 
     let engine = FederationEngine::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let local_app = misakas::federation::http::routes(engine.clone());
-    let peer_app = misakas::federation::http::peer_routes(engine.clone());
+    let local_app = chobits::federation::http::routes(engine.clone());
+    let peer_app = chobits::federation::http::peer_routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(local_listener, local_app).await;
     }));
     handles.push(tokio::spawn(async move {
-        let _ = misakas::spiffe::serve_axum_with_spiffe_mtls(
+        let _ = chobits::spiffe::serve_axum_with_spiffe_mtls(
             peer_listener,
             peer_app,
             svid,
-            vec!["misakas.test".into()],
+            vec!["chobits.test".into()],
             false,
         )
         .await;
@@ -337,7 +337,7 @@ async fn register_worker_service(engine: &FederationEngine, name: &str, harness:
 
 async fn spawn_agent_via_engine(
     engine: &FederationEngine,
-    owner: &misakas::federation::types::Actor,
+    owner: &chobits::federation::types::Actor,
     name: &str,
     worker_addr: &Address,
     sandbox_mode: Option<&str>,
@@ -449,11 +449,11 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
     // 2. Listener isolation (§2.3): proxy_routes on a real Unix socket vs worker_agent_routes on TCP.
     let sock_path = dir.path().join("proxy.sock");
     let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
-    let proxy_app = misakas::federation::http::proxy_routes(solo_eng.clone());
+    let proxy_app = chobits::federation::http::proxy_routes(solo_eng.clone());
     let proxy_handle = tokio::spawn(async move {
         let _ = axum::serve(unix_listener, proxy_app).await;
     });
-    let worker_agent_app = misakas::federation::http::worker_agent_routes(solo_eng.clone());
+    let worker_agent_app = chobits::federation::http::worker_agent_routes(solo_eng.clone());
     let (wa_addr, wa_handle) = spawn_router(worker_agent_app).await;
     let http = reqwest::Client::new();
 
@@ -462,7 +462,7 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
     assert_eq!(unix_http_request(&sock_path, "POST", "/fed/v1/inbox", &[], Some("{}")).await.0, 404);
     assert_eq!(unix_http_request(&sock_path, "POST", "/fed/v1/peer/pair", &[], Some("{}")).await.0, 404);
 
-    // proxy_routes rejects x-misakas-actor (400) and returns 401 unmapped_user before /users/map.
+    // proxy_routes rejects x-chobits-actor (400) and returns 401 unmapped_user before /users/map.
     let (smug_code, _) = unix_http_request(
         &sock_path,
         "GET",
@@ -470,7 +470,7 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
         &[
             ("x-auth-issuer", "https://id.team"),
             ("x-auth-subject", "sub-ops"),
-            ("x-misakas-actor", "ops@solo"),
+            ("x-chobits-actor", "ops@solo"),
         ],
         None,
     )
@@ -492,7 +492,7 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
     let unmapped_json: Value = serde_json::from_str(&unmapped_body).unwrap();
     assert_eq!(unmapped_json["details"]["code"], "unmapped_user");
 
-    // Map via Unix socket (no x-misakas-proxy-token!), then bootstrap returns 200 with peeringEnabled=false.
+    // Map via Unix socket (no x-chobits-proxy-token!), then bootstrap returns 200 with peeringEnabled=false.
     let (map_code, map_body) = unix_http_request(
         &sock_path,
         "POST",
@@ -596,12 +596,12 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
         401
     );
 
-    // Header smuggling: x-misakas-actor + x-auth-* -> 400 Bad Request.
+    // Header smuggling: x-chobits-actor + x-auth-* -> 400 Bad Request.
     assert_eq!(
         http.post(format!("{fed_local_url}/fed/v1/users/map"))
             .header("x-auth-issuer", "https://idp.example")
             .header("x-auth-subject", "sub-ops")
-            .header("x-misakas-actor", "ops@fed-a~11111111-1111-4111-8111-111111111111")
+            .header("x-chobits-actor", "ops@fed-a~11111111-1111-4111-8111-111111111111")
             .json(&json!({ "local_name": "ops", "display_name": "Ops" }))
             .send()
             .await
@@ -632,7 +632,7 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
         http.get(format!("{fed_local_url}/fed/v1/studio/bootstrap"))
             .header("x-auth-issuer", "https://idp.example")
             .header("x-auth-subject", "sub-ops")
-            .header("x-misakas-actor", ops_addr.as_canonical())
+            .header("x-chobits-actor", ops_addr.as_canonical())
             .send()
             .await
             .unwrap()
@@ -930,11 +930,11 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
     let dir = EphemeralDir::start();
     let db_url = dir.db_path("site-m1");
 
-    // Seed legacy `misakas_prompt_submissions` BEFORE opening FederationEngine.
+    // Seed legacy `chobits_prompt_submissions` BEFORE opening FederationEngine.
     {
         let pool = open_sqlite_pool(&db_url).await.unwrap();
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS misakas_prompt_submissions (
+            "CREATE TABLE IF NOT EXISTS chobits_prompt_submissions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 instance_id TEXT NOT NULL,
                 source_session INTEGER NOT NULL,
@@ -950,7 +950,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO misakas_prompt_submissions (instance_id, source_session, request_id, prompt)
+            "INSERT INTO chobits_prompt_submissions (instance_id, source_session, request_id, prompt)
              VALUES ('site-a', 1, 'legacy-1', 'old legacy receipt that must NEVER become a turn')",
         )
         .execute(&pool)
@@ -979,7 +979,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
     let worker_addr = register_worker_service(&engine, "codex-pool", "codex").await;
     let conv = spawn_agent_via_engine(&engine, &alice, "studio", &worker_addr, None).await;
 
-    // `misaka-file://` is FORBIDDEN on human `POST /fed/v1/messages` (§6).
+    // `chobits-file://` is FORBIDDEN on human `POST /fed/v1/messages` (§6).
     let http = reqwest::Client::new();
     assert_eq!(
         http.post(format!("{base_url}/fed/v1/messages"))
@@ -994,7 +994,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                 expires_at: None,
                 kind: MessageKind::JobRequest,
                 payload: Payload {
-                    text: "Read misaka-file://secret.txt".into(),
+                    text: "Read chobits-file://secret.txt".into(),
                     ..Default::default()
                 },
                 attachments: vec![],
@@ -1234,7 +1234,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                     wait_ms: 0,
                 })
                 .await,
-            Err(misakas::worker::WorkerClientError::ClaimConflict(_))
+            Err(chobits::worker::WorkerClientError::ClaimConflict(_))
         ),
         "rival worker_instance_id must get 409 ClaimConflict"
     );
@@ -1613,7 +1613,7 @@ async fn e2e_session_lost_recovery_only_inherit_and_alias_routing() {
     let th = engine
         .create_studio_thread(
             &alice,
-            misakas::federation::studio_store::CreateThreadReq {
+            chobits::federation::studio_store::CreateThreadReq {
                 title: "Session lost thread".into(),
                 prompt: format!("@{} turn 1", old_agent.as_canonical()),
                 project_id: None,
@@ -1640,7 +1640,7 @@ async fn e2e_session_lost_recovery_only_inherit_and_alias_routing() {
         .submit_studio_post(
             &alice,
             &th.id,
-            misakas::federation::studio_store::SubmitPostReq {
+            chobits::federation::studio_store::SubmitPostReq {
                 body: format!("@{} turn 2 triggers session_lost", old_agent.as_canonical()),
                 ..Default::default()
             },
@@ -1964,7 +1964,7 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
         Some(dir_url.clone()),
         |cfg| {
             cfg.admins = vec!["admin@site-b~*".into()];
-            cfg.auto_accept_peers = vec!["spiffe://misakas.test/site/site-a".into()];
+            cfg.auto_accept_peers = vec!["spiffe://chobits.test/site/site-a".into()];
         },
     )
     .await;
@@ -1992,22 +1992,22 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
         .await
         .unwrap();
 
-    // 1. Pair site-a -> site-b (auto-accepted via SPIFFE URI SAN match + ML-DSA-44 "misakas/pair/v2").
+    // 1. Pair site-a -> site-b (auto-accepted via SPIFFE URI SAN match + ML-DSA-44 "chobits/pair/v2").
     let pair_rec = eng_a.initiate_peer_pairing(&admin_a, &peer_b).await.unwrap();
     assert_eq!(pair_rec.status, "approved");
 
     // 1:1 key pinning rejects rogue key claiming site-b (409).
     let rogue_b = SiteIdentity::generate("site-b");
     let rogue_pair = rogue_b
-        .sign_peer_pair(misakas::federation::types::PeerPairRequestPayload {
+        .sign_peer_pair(chobits::federation::types::PeerPairRequestPayload {
             site_id: "site-b".into(),
             site_uuid: rogue_b.site_uuid(),
             endpoint: peer_b.clone(),
             public_key_b64: rogue_b.public_key_b64(),
             description: "rogue".into(),
             features: Default::default(),
-            spiffe_id: Some("spiffe://misakas.test/site/site-b".into()),
-            trust_domain: Some("misakas.test".into()),
+            spiffe_id: Some("spiffe://chobits.test/site/site-b".into()),
+            trust_domain: Some("chobits.test".into()),
             pair_nonce: Uuid::new_v4(),
         })
         .unwrap();
@@ -2015,8 +2015,8 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
         .receive_peer_pair_request(
             rogue_pair,
             Some("site-b"),
-            Some("spiffe://misakas.test/site/site-b"),
-            Some("misakas.test"),
+            Some("spiffe://chobits.test/site/site-b"),
+            Some("chobits.test"),
         )
         .await
         .unwrap_err();
@@ -2572,7 +2572,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
         .unwrap();
     assert_eq!(m3_alice.deliveries[0].state, SenderState::DeliveredWaiting);
 
-    // 4. Unified `/checkpoint`: 4 MiB cap (413), steer delivery, private `misaka-file://` staging & promotion!
+    // 4. Unified `/checkpoint`: 4 MiB cap (413), steer delivery, private `chobits-file://` staging & promotion!
     let http = reqwest::Client::new();
     let worker_client = WorkerClient::new(&base_url, Some("worker-secret-token".into())).unwrap();
     let inst = Uuid::new_v4();
@@ -2650,7 +2650,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
     assert_eq!(cp_steer.steers.len(), 1);
     assert_eq!(cp_steer.steers[0].instruction, "Include artifact report");
 
-    // Create workspace file for `misaka-file://out.txt` in conv-<site>-<workspace_id> and complete!
+    // Create workspace file for `chobits-file://out.txt` in conv-<site>-<workspace_id> and complete!
     let ws_key = format!("conv-gate-site-{}", claimed1.workspace_id);
     let ws_dir = engine.config.effective_workspaces_dir().join(&ws_key);
     fs::create_dir_all(&ws_dir).unwrap();
@@ -2671,7 +2671,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                 },
                 raw_frames: vec![],
                 status_events: vec![],
-                final_text: "See misaka-file://out.txt and ignore `misaka-file://code.txt` and bad misaka-file://../escape.txt".into(),
+                final_text: "See chobits-file://out.txt and ignore `chobits-file://code.txt` and bad chobits-file://../escape.txt".into(),
                 summary: "Done with artifact".into(),
             },
         )

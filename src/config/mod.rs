@@ -53,13 +53,13 @@ fn default_config_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<Pat
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     {
-        return Some(PathBuf::from(dir).join("misakas"));
+        return Some(PathBuf::from(dir).join("chobits"));
     }
     let home = env("HOME")
         .and_then(|v| v.into_string().ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(home).join(".config").join("misakas"))
+    Some(PathBuf::from(home).join(".config").join("chobits"))
 }
 
 pub fn default_config_path_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -81,7 +81,7 @@ pub fn default_state_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     {
-        return Some(PathBuf::from(dir).join("misakas"));
+        return Some(PathBuf::from(dir).join("chobits"));
     }
     let home = env("HOME")
         .and_then(|v| v.into_string().ok())
@@ -91,7 +91,7 @@ pub fn default_state_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<
         PathBuf::from(home)
             .join(".local")
             .join("share")
-            .join("misakas"),
+            .join("chobits"),
     )
 }
 
@@ -104,7 +104,7 @@ pub fn default_runtime_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Optio
         .and_then(|v| v.into_string().ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(dir).join("misakas"))
+    Some(PathBuf::from(dir).join("chobits"))
 }
 
 pub fn default_runtime_dir() -> Option<PathBuf> {
@@ -156,7 +156,7 @@ impl Settings {
         explicit_config: Option<&Path>,
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self> {
-        let env_config = env("MISAKAS_CONFIG_FILE")
+        let env_config = env("CHOBITS_CONFIG_FILE")
             .and_then(|v| v.into_string().ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -220,7 +220,7 @@ impl Settings {
             .site
             .state_dir
             .as_deref()
-            .unwrap_or_else(|| Path::new(".misakas"))
+            .unwrap_or_else(|| Path::new(".chobits"))
             .join("directory.db")
             .to_string_lossy()
             .into_owned();
@@ -228,7 +228,7 @@ impl Settings {
             listen_addr: self
                 .directory
                 .listen_addr
-                .addr("127.0.0.1:8700", "MISAKAS_DIRECTORY_LISTEN_ADDR")?,
+                .addr("127.0.0.1:8700", "CHOBITS_DIRECTORY_LISTEN_ADDR")?,
             require_read: self.directory.require_spiffe_read.unwrap_or(true),
             database_path: self
                 .directory
@@ -331,7 +331,7 @@ mod tests {
     #[test]
     fn file_and_env_resolve_to_a_stable_site_config() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("misakas.json");
+        let path = dir.path().join("chobits.json");
         let file = json!({
             "site": {
                 "id": "from-file", "database_url": "dbname=test",
@@ -343,10 +343,10 @@ mod tests {
         });
         std::fs::write(&path, file.to_string()).unwrap();
         let settings = Settings::load_with(|key| match key {
-            "MISAKAS_CONFIG_FILE" => Some(path.as_os_str().to_owned()),
-            "MISAKAS_SITE_ID" => Some("from-env".into()),
-            "MISAKAS_WORKER_TOKEN" => Some("".into()),
-            "MISAKAS_MAX_BODY_BYTES" => Some("1024".into()),
+            "CHOBITS_CONFIG_FILE" => Some(path.as_os_str().to_owned()),
+            "CHOBITS_SITE_ID" => Some("from-env".into()),
+            "CHOBITS_WORKER_TOKEN" => Some("".into()),
+            "CHOBITS_MAX_BODY_BYTES" => Some("1024".into()),
             _ => None,
         })
         .unwrap();
@@ -372,7 +372,7 @@ mod tests {
         let key = dir.path().join("key.pem");
         let bundle = dir.path().join("bundle.pem");
         let socket = dir.path().join("workload.sock");
-        let file = dir.path().join("misakas.json");
+        let file = dir.path().join("chobits.json");
         std::fs::write(
             &file,
             json!({
@@ -388,8 +388,8 @@ mod tests {
 
         let load = |with_socket| {
             Settings::load_with(|name| match name {
-                "MISAKAS_CONFIG_FILE" => Some(file.clone().into_os_string()),
-                "MISAKAS_SPIFFE_SOCKET" if with_socket => Some(socket.clone().into_os_string()),
+                "CHOBITS_CONFIG_FILE" => Some(file.clone().into_os_string()),
+                "CHOBITS_SPIFFE_SOCKET" if with_socket => Some(socket.clone().into_os_string()),
                 _ => None,
             })
             .unwrap()
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(mcp_servers[0].name, "one");
         let sandbox = settings.sandbox();
         assert_eq!(sandbox.mask_paths[1], Path::new("/run/with:colon"));
-        assert_eq!(settings.site().unwrap().database_url, ".misakas/site.db");
+        assert_eq!(settings.site().unwrap().database_url, ".chobits/site.db");
     }
 
     #[test]
@@ -437,7 +437,7 @@ mod tests {
         let path = dir.path().join("settings.json");
         let load = || {
             Settings::load_with(|k| {
-                (k == "MISAKAS_CONFIG_FILE").then(|| path.clone().into_os_string())
+                (k == "CHOBITS_CONFIG_FILE").then(|| path.clone().into_os_string())
             })
         };
         assert!(load().is_err());
@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn xdg_default_config_and_state_dir_and_explicit_precedence() {
         let dir = tempfile::tempdir().unwrap();
-        let xdg_cfg_dir = dir.path().join("xdg-cfg").join("misakas");
+        let xdg_cfg_dir = dir.path().join("xdg-cfg").join("chobits");
         let xdg_data_dir = dir.path().join("xdg-data");
         std::fs::create_dir_all(&xdg_cfg_dir).unwrap();
         std::fs::write(
@@ -494,10 +494,10 @@ mod tests {
         .unwrap();
         let xdg_site = xdg_loaded.site().unwrap();
         assert_eq!(xdg_site.site_id, "from-xdg");
-        assert_eq!(xdg_site.state_dir, xdg_data_dir.join("misakas"));
+        assert_eq!(xdg_site.state_dir, xdg_data_dir.join("chobits"));
         assert_eq!(
             xdg_site.workspaces_dir,
-            xdg_data_dir.join("misakas").join("workspaces")
+            xdg_data_dir.join("chobits").join("workspaces")
         );
         assert!(xdg_site.managed_workers);
         assert!(!xdg_site.auto_discover_workers);
@@ -506,7 +506,7 @@ mod tests {
 
         let explicit_loaded = Settings::load_with_override(Some(&explicit_path), |key| match key {
             "XDG_CONFIG_HOME" => Some(dir.path().join("xdg-cfg").into_os_string()),
-            "MISAKAS_CONFIG_FILE" => Some(dir.path().join("nonexistent.json").into_os_string()),
+            "CHOBITS_CONFIG_FILE" => Some(dir.path().join("nonexistent.json").into_os_string()),
             "HOME" => Some(dir.path().as_os_str().to_owned()),
             _ => None,
         })
@@ -516,7 +516,7 @@ mod tests {
         assert!(!explicit_site.managed_workers);
         assert_eq!(
             explicit_site.state_dir,
-            dir.path().join(".local").join("share").join("misakas")
+            dir.path().join(".local").join("share").join("chobits")
         );
     }
 
@@ -532,22 +532,22 @@ mod tests {
         assert_eq!(
             default_site.storage,
             crate::federation::blobs::BlobStorageConfig::Fs {
-                root: dir.path().join("misakas").join("blobs"),
+                root: dir.path().join("chobits").join("blobs"),
             }
         );
 
         let s3_settings = Settings::load_with_override(None, |key| match key {
-            "MISAKAS_STORAGE_BACKEND" => Some("s3".into()),
-            "MISAKAS_S3_BUCKET" => Some("misakas-blobs".into()),
-            "MISAKAS_S3_PREFIX" => Some("prod/".into()),
-            "MISAKAS_S3_ENDPOINT" => Some("http://127.0.0.1:9000".into()),
+            "CHOBITS_STORAGE_BACKEND" => Some("s3".into()),
+            "CHOBITS_S3_BUCKET" => Some("chobits-blobs".into()),
+            "CHOBITS_S3_PREFIX" => Some("prod/".into()),
+            "CHOBITS_S3_ENDPOINT" => Some("http://127.0.0.1:9000".into()),
             _ => None,
         })
         .unwrap();
         assert_eq!(
             s3_settings.site().unwrap().storage,
             crate::federation::blobs::BlobStorageConfig::S3 {
-                bucket: "misakas-blobs".into(),
+                bucket: "chobits-blobs".into(),
                 root: Some("prod/".into()),
                 region: None,
                 endpoint: Some("http://127.0.0.1:9000".into()),
@@ -558,7 +558,7 @@ mod tests {
         );
 
         let bad_settings = Settings::load_with_override(None, |key| match key {
-            "MISAKAS_STORAGE_BACKEND" => Some("bogus".into()),
+            "CHOBITS_STORAGE_BACKEND" => Some("bogus".into()),
             _ => None,
         })
         .unwrap();
@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn xdg_toml_discovery_and_federation_spiffe_validation() {
         let dir = tempfile::tempdir().unwrap();
-        let xdg_cfg_dir = dir.path().join("xdg-cfg").join("misakas");
+        let xdg_cfg_dir = dir.path().join("xdg-cfg").join("chobits");
         std::fs::create_dir_all(&xdg_cfg_dir).unwrap();
         std::fs::write(
             xdg_cfg_dir.join("config.toml"),
@@ -596,11 +596,11 @@ unmatched = "hold"
         assert_eq!(site.admins, vec!["alice@fed-node-1"]);
         assert_eq!(site.agents.len(), 1);
         assert_eq!(site.agents[0].address, "reviewer@fed-node-1");
-        assert_eq!(site.runtime_dir, PathBuf::from(".misakas/run"));
-        assert_eq!(site.proxy_socket, PathBuf::from(".misakas/run/proxy/http.sock"));
+        assert_eq!(site.runtime_dir, PathBuf::from(".chobits/run"));
+        assert_eq!(site.proxy_socket, PathBuf::from(".chobits/run/proxy/http.sock"));
         assert_eq!(
             site.credentials_dir(),
-            PathBuf::from(".misakas/credentials")
+            PathBuf::from(".chobits/credentials")
         );
 
         let xdg_rt_dir = dir.path().join("xdg-rt");
@@ -611,10 +611,10 @@ unmatched = "hold"
         })
         .unwrap();
         let rt_site = rt_loaded.site().unwrap();
-        assert_eq!(rt_site.runtime_dir, xdg_rt_dir.join("misakas"));
+        assert_eq!(rt_site.runtime_dir, xdg_rt_dir.join("chobits"));
         assert_eq!(
             rt_site.proxy_socket,
-            xdg_rt_dir.join("misakas").join("proxy").join("http.sock")
+            xdg_rt_dir.join("chobits").join("proxy").join("http.sock")
         );
     }
 
@@ -651,7 +651,7 @@ id = "site-a"
 allow_loopback_peers = true
 
 [site.http]
-proxy_socket = "/run/misakas/proxy/custom.sock"
+proxy_socket = "/run/chobits/proxy/custom.sock"
 
 [site.studio]
 max_agent_hop_depth = 12
@@ -671,7 +671,7 @@ harness_state_dirs = ["/home/user/.codex"]
 "#;
         let v2_settings = parse_settings_str(v2_toml, Some(Path::new("cfg.toml"))).unwrap();
         let site = v2_settings.site().unwrap();
-        assert_eq!(site.proxy_socket, PathBuf::from("/run/misakas/proxy/custom.sock"));
+        assert_eq!(site.proxy_socket, PathBuf::from("/run/chobits/proxy/custom.sock"));
         assert_eq!(site.worker_token.as_deref(), Some("worker-secret"));
         assert_eq!(site.workspaces_dir, PathBuf::from("/tmp/ws-a"));
         assert_eq!(site.max_agent_hop_depth, 12);

@@ -309,6 +309,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "chobits"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "ed25519-dalek",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "ml-dsa",
+ "opendal",
+ "rand",
+ "reqwest 0.12.28",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "spiffe",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "typed-builder",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1628,43 +1665,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "misakas"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "chrono",
- "ed25519-dalek",
- "hex",
- "hyper",
- "hyper-util",
- "ml-dsa",
- "opendal",
- "rand",
- "reqwest 0.12.28",
- "rustls",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "spiffe",
- "sqlx",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "typed-builder",
- "uuid",
- "zeroize",
 ]
 
 [[package]]

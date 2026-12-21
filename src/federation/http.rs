@@ -1,7 +1,7 @@
-//! HTTP API router for the Misakas Federation Agent Framework (`/fed/v1/*`, `docs/server-spec.md` §2.1, §2.3, §9).
+//! HTTP API router for the Chobits Federation Agent Framework (`/fed/v1/*`, `docs/server-spec.md` §2.1, §2.3, §9).
 //!
-//! All external actors (Studio browser, approval bridge, peer Misakas sites, and worker
-//! adapters `misaka-codex` / `misaka-omp` / `misaka-agy`) interact exclusively over HTTP APIs — never SQL.
+//! All external actors (Studio browser, approval bridge, peer Chobits sites, and worker
+//! adapters `chobits-codex` / `chobits-omp` / `chobits-agy`) interact exclusively over HTTP APIs — never SQL.
 
 use crate::federation::FederationEngine;
 use crate::federation::blobs::is_blob_authorized_for_peer;
@@ -183,7 +183,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
             "/fed/v1/conversations/{address}/turns",
             get(list_conversation_turns),
         )
-        // Misakas Studio SPA bootstrap, SSE live events, & preferences
+        // Chobits Studio SPA bootstrap, SSE live events, & preferences
         .route("/fed/v1/studio/bootstrap", get(studio_bootstrap))
         .route("/fed/v1/studio/events", get(studio_events_sse))
         .route("/fed/v1/me/preferences", patch(update_my_preferences))
@@ -443,9 +443,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn parse_required_proxy_identity(headers: &HeaderMap) -> FedResult<(&str, &str)> {
-    if headers.contains_key("x-misakas-actor") {
+    if headers.contains_key("x-chobits-actor") {
         return Err(FedError::BadRequest(
-            "x-misakas-actor header is forbidden alongside reverse-proxy authentication".into(),
+            "x-chobits-actor header is forbidden alongside reverse-proxy authentication".into(),
         ));
     }
     let has_issuer = headers.contains_key("x-auth-issuer");
@@ -553,7 +553,7 @@ async fn authenticate_test_local_middleware(
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let headers = req.headers();
-    let actor = if headers.contains_key("x-misakas-actor")
+    let actor = if headers.contains_key("x-chobits-actor")
         || headers.contains_key("x-auth-issuer")
         || headers.contains_key("x-auth-subject")
     {
@@ -632,12 +632,12 @@ async fn verify_peer_spiffe_layer(
     };
     if let Some(hdr_site) = req
         .headers()
-        .get("x-misakas-peer-site")
+        .get("x-chobits-peer-site")
         .and_then(|v| v.to_str().ok())
         && hdr_site != site_id
     {
         return FedError::Forbidden(format!(
-            "Header x-misakas-peer-site ({hdr_site}) conflicts with verified SPIFFE site ({site_id})"
+            "Header x-chobits-peer-site ({hdr_site}) conflicts with verified SPIFFE site ({site_id})"
         ))
         .into_response();
     }
@@ -670,17 +670,17 @@ fn effective_peer_info<'a>(
         ))
     } else {
         let site = headers
-            .get("x-misakas-peer-site")
+            .get("x-chobits-peer-site")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let spiffe = headers
-            .get("x-misakas-peer-spiffe-id")
+            .get("x-chobits-peer-spiffe-id")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let td = headers
-            .get("x-misakas-peer-trust-domain")
+            .get("x-chobits-peer-trust-domain")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -1279,7 +1279,7 @@ async fn peer_spawn_agent(
         (parsed.actor, parsed.req)
     } else {
         let hdr_actor = headers
-            .get("x-misakas-forwarded-actor")
+            .get("x-chobits-forwarded-actor")
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| {
                 FedError::BadRequest("Missing forwarded actor in peer agent spawn request".into())
@@ -1312,7 +1312,7 @@ fn parse_forwarded_peer_actor_and_payload(
             (wrapped.actor, wrapped.payload)
         } else {
             let hdr_actor = headers
-                .get("x-misakas-forwarded-actor")
+                .get("x-chobits-forwarded-actor")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| {
                     FedError::BadRequest("Missing forwarded actor for peer agent proxy".into())
@@ -1325,7 +1325,7 @@ fn parse_forwarded_peer_actor_and_payload(
         }
     } else {
         let hdr_actor = headers
-            .get("x-misakas-forwarded-actor")
+            .get("x-chobits-forwarded-actor")
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| {
                 FedError::BadRequest("Missing forwarded actor for peer agent proxy".into())
@@ -1577,7 +1577,7 @@ async fn list_conversation_turns(
 }
 
 // ============================================================================
-// Misakas Studio SPA, Workspaces, Resource Shares & Peer Pairing Endpoints
+// Chobits Studio SPA, Workspaces, Resource Shares & Peer Pairing Endpoints
 // ============================================================================
 
 fn studio_workspaces_root(engine: &FederationEngine) -> std::path::PathBuf {

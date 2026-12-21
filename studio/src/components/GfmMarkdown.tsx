@@ -254,7 +254,7 @@ export function GfmMarkdown({ text }: GfmMarkdownProps) {
       remarkPlugins={[remarkGfm]}
       components={components}
       urlTransform={(url) =>
-        url.startsWith('misaka-blob://')
+        url.startsWith('chobits-blob://')
           ? (resolveBlobHttpUrl(url) ?? '')
           : defaultUrlTransform(url)
       }

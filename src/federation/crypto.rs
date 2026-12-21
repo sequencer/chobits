@@ -17,10 +17,10 @@ use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 use zeroize::Zeroizing;
 
-pub const ENVELOPE_CONTEXT: &[u8] = b"misakas/envelope/v2";
-pub const RECEIPT_CONTEXT: &[u8] = b"misakas/receipt/v2";
-pub const CONTROL_CONTEXT: &[u8] = b"misakas/control/v2";
-pub const PAIR_CONTEXT: &[u8] = b"misakas/pair/v2";
+pub const ENVELOPE_CONTEXT: &[u8] = b"chobits/envelope/v2";
+pub const RECEIPT_CONTEXT: &[u8] = b"chobits/receipt/v2";
+pub const CONTROL_CONTEXT: &[u8] = b"chobits/control/v2";
+pub const PAIR_CONTEXT: &[u8] = b"chobits/pair/v2";
 
 /// RFC 7493 I-JSON IEEE-754 safe integer bounds `[-(2^53 - 1), 2^53 - 1]`.
 pub const MAX_SAFE_INTEGER: i128 = (1i128 << 53) - 1;
@@ -108,7 +108,7 @@ impl SiteIdentity {
         STANDARD.encode(self.signing_key.as_ref().encode())
     }
 
-    /// Deterministic RFC 9562 UUIDv8 seeded from this site's ML-DSA-44 public key (`misakas/site/v1`).
+    /// Deterministic RFC 9562 UUIDv8 seeded from this site's ML-DSA-44 public key (`chobits/site/v1`).
     pub fn site_uuid(&self) -> uuid::Uuid {
         derive_site_uuid(&self.public_key_b64())
     }
@@ -116,7 +116,7 @@ impl SiteIdentity {
     /// Deterministic RFC 9562 UUIDv8 seeded from this site's ML-DSA-44 public key, kind, and subject.
     pub fn actor_uuid(&self, kind: &str, subject_key: &str) -> uuid::Uuid {
         derive_uuid_v8(
-            "misakas/id/v1",
+            "chobits/id/v1",
             &self.public_key_b64(),
             &[kind, subject_key],
         )
@@ -165,7 +165,7 @@ impl SiteIdentity {
         })
     }
 
-    /// Sign a `PeerControlPayload` (`edit` or `withdraw`) under `"misakas/control/v2"`.
+    /// Sign a `PeerControlPayload` (`edit` or `withdraw`) under `"chobits/control/v2"`.
     pub fn sign_peer_control(
         &self,
         control: PeerControlPayload,
@@ -190,7 +190,7 @@ impl SiteIdentity {
         })
     }
 
-    /// Sign a `PeerPairRequestPayload` under `"misakas/pair/v2"`.
+    /// Sign a `PeerPairRequestPayload` under `"chobits/pair/v2"`.
     pub fn sign_peer_pair(&self, payload: PeerPairRequestPayload) -> Result<SignedPeerPair> {
         anyhow::ensure!(
             payload.site_id == self.site_id,
@@ -209,7 +209,7 @@ impl SiteIdentity {
         })
     }
 
-    /// Sign a `PeerPairAckPayload` under `"misakas/pair/v2"`.
+    /// Sign a `PeerPairAckPayload` under `"chobits/pair/v2"`.
     pub fn sign_peer_pair_ack(&self, payload: PeerPairAckPayload) -> Result<SignedPeerPairAck> {
         anyhow::ensure!(
             payload.site_id == self.site_id,
@@ -333,7 +333,7 @@ pub fn verify_signed_receipt_verbatim(
     Ok(receipt)
 }
 
-/// Verify a `SignedPeerControl` against the origin site's ML-DSA-44 public key (`misakas/control/v2`).
+/// Verify a `SignedPeerControl` against the origin site's ML-DSA-44 public key (`chobits/control/v2`).
 pub fn verify_signed_peer_control(
     signed: &SignedPeerControl,
     public_key_b64: &str,
@@ -423,7 +423,7 @@ pub fn verify_signed_peer_pair_verbatim(
     Ok(payload)
 }
 
-/// Verify a `SignedPeerPairAck` against the responder peer's ML-DSA-44 public key (`misakas/pair/v2`).
+/// Verify a `SignedPeerPairAck` against the responder peer's ML-DSA-44 public key (`chobits/pair/v2`).
 pub fn verify_signed_peer_pair_ack(
     signed: &SignedPeerPairAck,
     public_key_b64: &str,
@@ -1057,7 +1057,7 @@ pub fn attachments_hash(attachments: &[AttachmentManifest]) -> Result<String> {
     canonical_hash(&attachments)
 }
 
-/// Exact `IdempotencyKey.intent_hash` for `POST /fed/v1/messages` computed before `misaka-file://` rewriting (§2.2).
+/// Exact `IdempotencyKey.intent_hash` for `POST /fed/v1/messages` computed before `chobits-file://` rewriting (§2.2).
 #[allow(clippy::too_many_arguments)]
 pub fn intent_hash_for_message(
     attachments: &[AttachmentManifest],

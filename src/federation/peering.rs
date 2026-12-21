@@ -1823,7 +1823,7 @@ impl FederationEngine {
     /// Receive a `SignedPeerPair` request (`POST /fed/v1/peer/pair`, §3.1):
     /// - Verifies `payload.site_id == peer_site`, `payload.site_id != local_site`,
     ///   `payload.trust_domain == cert_trust_domain`, `payload.spiffe_id == cert_spiffe_id`,
-    ///   valid 1312-byte ML-DSA-44 key, `derive_site_uuid(pk) == site_uuid`, PoP signature (`"misakas/pair/v2"`),
+    ///   valid 1312-byte ML-DSA-44 key, `derive_site_uuid(pk) == site_uuid`, PoP signature (`"chobits/pair/v2"`),
     ///   strict `https://` origin endpoint, `pair_nonce` uniqueness, and 1:1 pinning.
     pub async fn receive_peer_pair_request(
         &self,
@@ -2177,7 +2177,7 @@ impl FederationEngine {
                 );
                 let _ = client
                     .post(&ack_url)
-                    .header("x-misakas-peer-site", self.site_id())
+                    .header("x-chobits-peer-site", self.site_id())
                     .json(&signed_ack)
                     .send()
                     .await;
@@ -2516,7 +2516,7 @@ impl FederationEngine {
         let pair_url = format!("{endpoint}/fed/v1/peer/pair");
         let resp = match client
             .post(&pair_url)
-            .header("x-misakas-peer-site", self.site_id())
+            .header("x-chobits-peer-site", self.site_id())
             .json(&signed_pair)
             .send()
             .await
@@ -2760,9 +2760,9 @@ mod tests {
             let leaf_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
             let snap = crate::spiffe::test_support::make_test_ca_and_svid(
                 &ca_key,
-                "misakas-test-ca",
+                "chobits-test-ca",
                 &leaf_key,
-                &format!("spiffe://misakas.test/site/{site_id}"),
+                &format!("spiffe://chobits.test/site/{site_id}"),
                 1,
             );
             Some(crate::spiffe::SpiffeSvidSource::from_snapshot(snap))
@@ -2788,7 +2788,7 @@ mod tests {
             "site-a",
             true,
             vec!["alice@site-a~*".into()],
-            vec!["spiffe://misakas.test/site/site-b".into()],
+            vec!["spiffe://chobits.test/site/site-b".into()],
         )
         .await;
 
@@ -2801,8 +2801,8 @@ mod tests {
                 public_key_b64: id_b.public_key_b64(),
                 description: "Site B".into(),
                 features: SiteFeatures::default(),
-                spiffe_id: Some("spiffe://misakas.test/site/site-b".into()),
-                trust_domain: Some("misakas.test".into()),
+                spiffe_id: Some("spiffe://chobits.test/site/site-b".into()),
+                trust_domain: Some("chobits.test".into()),
                 pair_nonce: Uuid::new_v4(),
             })
             .unwrap();
@@ -2811,8 +2811,8 @@ mod tests {
             .receive_peer_pair_request(
                 signed_pair.clone(),
                 Some("site-b"),
-                Some("spiffe://misakas.test/site/site-b"),
-                Some("misakas.test"),
+                Some("spiffe://chobits.test/site/site-b"),
+                Some("chobits.test"),
             )
             .await
             .unwrap();
@@ -2824,8 +2824,8 @@ mod tests {
                 .receive_peer_pair_request(
                     signed_pair,
                     Some("site-b"),
-                    Some("spiffe://misakas.test/site/site-b"),
-                    Some("misakas.test"),
+                    Some("spiffe://chobits.test/site/site-b"),
+                    Some("chobits.test"),
                 )
                 .await,
             Err(FedError::Conflict { .. })
@@ -2841,8 +2841,8 @@ mod tests {
                 public_key_b64: id_b_rogue.public_key_b64(),
                 description: "Rogue".into(),
                 features: SiteFeatures::default(),
-                spiffe_id: Some("spiffe://misakas.test/site/site-b".into()),
-                trust_domain: Some("misakas.test".into()),
+                spiffe_id: Some("spiffe://chobits.test/site/site-b".into()),
+                trust_domain: Some("chobits.test".into()),
                 pair_nonce: Uuid::new_v4(),
             })
             .unwrap();
@@ -2851,8 +2851,8 @@ mod tests {
                 .receive_peer_pair_request(
                     rogue_pair,
                     Some("site-b"),
-                    Some("spiffe://misakas.test/site/site-b"),
-                    Some("misakas.test"),
+                    Some("spiffe://chobits.test/site/site-b"),
+                    Some("chobits.test"),
                 )
                 .await,
             Err(FedError::Conflict { .. })

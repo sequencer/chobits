@@ -30,7 +30,7 @@ import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import {
   extractEmbeddedBlobShas,
-  parseMisakaBlobUri,
+  parseChobitsBlobUri,
   resolveBlobHttpUrl,
 } from '../../lib/blobUri';
 import {
@@ -714,7 +714,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     const unembeddedImages = post.attachments
       .map((att) => {
         if (att.kind !== 'image') return null;
-        const parsed = parseMisakaBlobUri(att.uri);
+        const parsed = parseChobitsBlobUri(att.uri);
         const blobUrl = resolveBlobHttpUrl(att.uri);
         if (!parsed || !blobUrl || embeddedShas.has(parsed.sha256)) {
           return null;

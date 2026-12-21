@@ -1,7 +1,7 @@
-export const MISAKA_BLOB_URI_RE =
-  /^misaka-blob:\/\/sha256\/([0-9a-f]{64})\/([^\s)]+)$/;
+export const CHOBITS_BLOB_URI_RE =
+  /^chobits-blob:\/\/sha256\/([0-9a-f]{64})\/([^\s)]+)$/;
 
-export interface ParsedMisakaBlobUri {
+export interface ParsedChobitsBlobUri {
   sha256: string;
   name: string;
 }
@@ -12,8 +12,8 @@ export interface ResolvedMarkdownImageSrc {
   blobSha?: string;
 }
 
-export function parseMisakaBlobUri(uri: string): ParsedMisakaBlobUri | null {
-  const match = MISAKA_BLOB_URI_RE.exec(uri.trim());
+export function parseChobitsBlobUri(uri: string): ParsedChobitsBlobUri | null {
+  const match = CHOBITS_BLOB_URI_RE.exec(uri.trim());
   if (!match || !match[1] || !match[2]) {
     return null;
   }
@@ -27,7 +27,7 @@ export function resolveBlobHttpUrl(
   uri: string,
   allowedShas?: ReadonlySet<string>,
 ): string | null {
-  const parsed = parseMisakaBlobUri(uri);
+  const parsed = parseChobitsBlobUri(uri);
   if (!parsed) {
     return null;
   }
@@ -45,8 +45,8 @@ export function resolveMarkdownImageSrc(
   if (!trimmed) {
     return null;
   }
-  if (trimmed.startsWith('misaka-blob://')) {
-    const parsed = parseMisakaBlobUri(trimmed);
+  if (trimmed.startsWith('chobits-blob://')) {
+    const parsed = parseChobitsBlobUri(trimmed);
     if (!parsed) {
       return null;
     }
@@ -114,7 +114,7 @@ function stripMarkdownCodeForScan(text: string): string {
 export function extractEmbeddedBlobShas(text: string): Set<string> {
   const shas = new Set<string>();
   const cleaned = stripMarkdownCodeForScan(text);
-  const imgRe = /!\[[^\]]*\]\(\s*(misaka-blob:\/\/sha256\/([0-9a-f]{64})\/[^\s)]+)(?:\s+"[^"]*")?\s*\)/g;
+  const imgRe = /!\[[^\]]*\]\(\s*(chobits-blob:\/\/sha256\/([0-9a-f]{64})\/[^\s)]+)(?:\s+"[^"]*")?\s*\)/g;
   let match: RegExpExecArray | null;
   while ((match = imgRe.exec(cleaned)) !== null) {
     if (match[2]) {

@@ -1,4 +1,4 @@
-"""Shared pure-stdlib Misakas HTTP worker client, checkpointer, sandbox helpers, and claim loop (v2)."""
+"""Shared pure-stdlib Chobits HTTP worker client, checkpointer, sandbox helpers, and claim loop (v2)."""
 
 from __future__ import annotations
 
@@ -48,8 +48,8 @@ DEFAULT_RETRY_TIMEOUT_SECS = 15.0
 SHUTDOWN_TERMINAL_TIMEOUT_SECS = 3.0
 
 VALID_PERMISSIONS = ("read-only", "workspace-write", "full-access")
-MISAKA_BLOB_URI_RE = re.compile(
-    r"misaka-blob://sha256/([0-9a-f]{64})/[^\s\)\]\}>\"'`,;]+"
+CHOBITS_BLOB_URI_RE = re.compile(
+    r"chobits-blob://sha256/([0-9a-f]{64})/[^\s\)\]\}>\"'`,;]+"
 )
 _SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -355,14 +355,14 @@ def _parse_int_setting(env_name: str, cfg_val: Any, default: int, *, minimum: in
 
 
 def load_file_settings() -> dict[str, Any]:
-    """Load optional JSON configuration pointed to by `MISAKAS_CONFIG_FILE`."""
-    path = os.environ.get("MISAKAS_CONFIG_FILE", "").strip()
+    """Load optional JSON configuration pointed to by `CHOBITS_CONFIG_FILE`."""
+    path = os.environ.get("CHOBITS_CONFIG_FILE", "").strip()
     if not path:
         return {}
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     if not isinstance(data, dict):
-        raise ValueError(f"MISAKAS_CONFIG_FILE must contain a JSON object: {path}")
+        raise ValueError(f"CHOBITS_CONFIG_FILE must contain a JSON object: {path}")
     return data
 
 
@@ -404,7 +404,7 @@ def load_worker_config(
     *,
     default_harness_state_dirs: list[str] | None = None,
 ) -> WorkerConfig:
-    """Resolve configuration: env -> MISAKAS_CONFIG_FILE ("worker"/"sandbox") -> defaults."""
+    """Resolve configuration: env -> CHOBITS_CONFIG_FILE ("worker"/"sandbox") -> defaults."""
     file_cfg = load_file_settings()
     wcfg = file_cfg.get("worker") or {}
     scfg = file_cfg.get("sandbox") or {}
@@ -412,33 +412,33 @@ def load_worker_config(
         raise ValueError("Config file 'worker' and 'sandbox' sections must be JSON objects")
 
     harness_name = (
-        _trimmed_env("MISAKAS_HARNESS_NAME")
+        _trimmed_env("CHOBITS_HARNESS_NAME")
         or _trimmed_str(wcfg.get("harness_name"))
         or default_harness
     )
     worker_id = (
-        _trimmed_env("MISAKAS_WORKER_ID")
+        _trimmed_env("CHOBITS_WORKER_ID")
         or _trimmed_str(wcfg.get("id"))
-        or f"misaka-{harness_name}"
+        or f"chobits-{harness_name}"
     )
     server_url = (
-        _trimmed_env("MISAKAS_SERVER_URL")
+        _trimmed_env("CHOBITS_SERVER_URL")
         or _trimmed_str(wcfg.get("server_url"))
         or "http://127.0.0.1:8787"
     ).rstrip("/")
 
-    if "MISAKAS_WORKER_TOKEN" in os.environ:
-        token = _trimmed_env("MISAKAS_WORKER_TOKEN")
+    if "CHOBITS_WORKER_TOKEN" in os.environ:
+        token = _trimmed_env("CHOBITS_WORKER_TOKEN")
     else:
         token = _trimmed_str(wcfg.get("token"))
 
-    if "MISAKAS_STATE_DIR" in os.environ:
-        state_dir = _trimmed_env("MISAKAS_STATE_DIR")
+    if "CHOBITS_STATE_DIR" in os.environ:
+        state_dir = _trimmed_env("CHOBITS_STATE_DIR")
     else:
         state_dir = _trimmed_str(wcfg.get("state_dir"))
 
-    if "MISAKAS_WORKSPACES_DIR" in os.environ:
-        workspaces_dir = _trimmed_env("MISAKAS_WORKSPACES_DIR")
+    if "CHOBITS_WORKSPACES_DIR" in os.environ:
+        workspaces_dir = _trimmed_env("CHOBITS_WORKSPACES_DIR")
     else:
         workspaces_dir = _trimmed_str(wcfg.get("workspaces_dir"))
 
@@ -447,48 +447,48 @@ def load_worker_config(
     if "permission" in wcfg and wcfg.get("permission") is not None:
         file_perm = normalize_permission(wcfg.get("permission"))
     env_perm: str | None = None
-    if "MISAKAS_AGENT_PERMISSION" in os.environ:
-        env_perm = normalize_permission(os.environ.get("MISAKAS_AGENT_PERMISSION"))
+    if "CHOBITS_AGENT_PERMISSION" in os.environ:
+        env_perm = normalize_permission(os.environ.get("CHOBITS_AGENT_PERMISSION"))
     default_permission = env_perm or file_perm or "full-access"
 
     heartbeat_interval_ms = _parse_int_setting(
-        "MISAKAS_HEARTBEAT_INTERVAL_MS",
+        "CHOBITS_HEARTBEAT_INTERVAL_MS",
         wcfg.get("heartbeat_interval_ms"),
         DEFAULT_HEARTBEAT_INTERVAL_MS,
         minimum=1,
     )
     poll_interval_ms = _parse_int_setting(
-        "MISAKAS_POLL_INTERVAL_MS",
+        "CHOBITS_POLL_INTERVAL_MS",
         wcfg.get("poll_interval_ms"),
         DEFAULT_POLL_INTERVAL_MS,
         minimum=1,
     )
     max_concurrency = _parse_int_setting(
-        "MISAKAS_WORKER_MAX_CONCURRENCY",
+        "CHOBITS_WORKER_MAX_CONCURRENCY",
         wcfg.get("max_concurrency"),
         DEFAULT_MAX_CONCURRENCY,
         minimum=1,
     )
     max_warm_sessions = _parse_int_setting(
-        "MISAKAS_MAX_WARM_SESSIONS",
+        "CHOBITS_MAX_WARM_SESSIONS",
         wcfg.get("max_warm_sessions"),
         DEFAULT_MAX_WARM_SESSIONS,
         minimum=0,
     )
     session_idle_ttl_secs = _parse_int_setting(
-        "MISAKAS_SESSION_IDLE_TTL_SECS",
+        "CHOBITS_SESSION_IDLE_TTL_SECS",
         wcfg.get("session_idle_ttl_secs"),
         DEFAULT_SESSION_IDLE_TTL_SECS,
         minimum=1,
     )
 
-    if "MISAKAS_BWRAP_BIN" in os.environ:
-        bwrap_bin = _trimmed_env("MISAKAS_BWRAP_BIN")
+    if "CHOBITS_BWRAP_BIN" in os.environ:
+        bwrap_bin = _trimmed_env("CHOBITS_BWRAP_BIN")
     else:
         bwrap_bin = _trimmed_str(scfg.get("bwrap_bin"))
 
     mask_paths = _parse_path_list(
-        "MISAKAS_SANDBOX_MASK_PATHS",
+        "CHOBITS_SANDBOX_MASK_PATHS",
         scfg.get("mask_paths"),
         ["/run/spire", "/run/openbao"],
     )
@@ -504,7 +504,7 @@ def load_worker_config(
         }.get(harness_name, [])
 
     harness_state_dirs = _parse_path_list(
-        "MISAKAS_HARNESS_STATE_DIRS",
+        "CHOBITS_HARNESS_STATE_DIRS",
         scfg.get("harness_state_dirs"),
         state_dir_defaults,
         expand_user=True,
@@ -597,7 +597,7 @@ def resolve_workspaces_root(config: WorkerConfig) -> pathlib.Path:
         raw = os.path.join(os.path.expanduser(config.state_dir), "workspaces")
     else:
         cwd = config.working_dir or os.getcwd()
-        raw = os.path.join(cwd, ".misakas", "workspaces")
+        raw = os.path.join(cwd, ".chobits", "workspaces")
     return pathlib.Path(os.path.realpath(os.path.abspath(raw)))
 
 
@@ -660,17 +660,17 @@ def is_sensitive_sandbox_env(key: str) -> bool:
             (
                 "BAO_",
                 "VAULT_",
-                "MISAKAS_BAO",
-                "MISAKAS_MCP",
-                "MISAKAS_TLS_",
-                "MISAKAS_DATABASE_",
+                "CHOBITS_BAO",
+                "CHOBITS_MCP",
+                "CHOBITS_TLS_",
+                "CHOBITS_DATABASE_",
             )
         )
         or u
         in (
-            "MISAKAS_CONFIG_FILE",
-            "MISAKAS_WORKER_TOKEN",
-            "MISAKAS_AUTH_PROXY_TOKEN",
+            "CHOBITS_CONFIG_FILE",
+            "CHOBITS_WORKER_TOKEN",
+            "CHOBITS_AUTH_PROXY_TOKEN",
             "DATABASE_URL",
         )
     )
@@ -743,19 +743,19 @@ def build_sandboxed_command(
         [
             "/run/spire",
             "/run/openbao",
-            "/run/misakas",
+            "/run/chobits",
             os.fspath(workspaces_root),
-            os.path.join(cwd_real, ".misakas"),
+            os.path.join(cwd_real, ".chobits"),
         ]
     )
-    runtime_dir = os.environ.get("MISAKAS_RUNTIME_DIR", "").strip()
+    runtime_dir = os.environ.get("CHOBITS_RUNTIME_DIR", "").strip()
     if runtime_dir:
         expanded_rt = os.path.expanduser(runtime_dir)
         if _is_broad_root_mask(expanded_rt):
             raw_masks.append(os.path.join(expanded_rt, "proxy"))
         else:
             raw_masks.append(expanded_rt)
-    proxy_sock = os.environ.get("MISAKAS_PROXY_SOCKET", "").strip()
+    proxy_sock = os.environ.get("CHOBITS_PROXY_SOCKET", "").strip()
     if proxy_sock:
         proxy_parent = os.path.dirname(os.path.expanduser(proxy_sock))
         if proxy_parent and not _is_broad_root_mask(proxy_parent):
@@ -825,7 +825,7 @@ class ProcessSpawner:
         ] = queue.Queue()
         self._thread = threading.Thread(
             target=self._loop,
-            name="misaka-spawner",
+            name="chobits-spawner",
             daemon=True,
         )
         self._thread.start()
@@ -1091,11 +1091,11 @@ def unique_attachments(snap: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def rewrite_blobs_to_http(text: str, server_url: str, allowed_hashes: set[str]) -> str:
-    """Rewrite strictly lowercase 64-hex `misaka-blob://sha256/<hash>/<path>` in `allowed_hashes`."""
+    """Rewrite strictly lowercase 64-hex `chobits-blob://sha256/<hash>/<path>` in `allowed_hashes`."""
     if not text or not allowed_hashes:
         return text
     base = server_url.rstrip("/")
-    min_with_path = len("misaka-blob://sha256/") + 64 + 2  # ensure at least 1 path char remains
+    min_with_path = len("chobits-blob://sha256/") + 64 + 2  # ensure at least 1 path char remains
 
     def _repl(match: re.Match[str]) -> str:
         full = match.group(0)
@@ -1108,7 +1108,7 @@ def rewrite_blobs_to_http(text: str, server_url: str, allowed_hashes: set[str]) 
             full = full[:-1]
         return f"{base}/fed/v1/blobs/{sha}{suffix}"
 
-    return MISAKA_BLOB_URI_RE.sub(_repl, text)
+    return CHOBITS_BLOB_URI_RE.sub(_repl, text)
 
 
 def format_thread_wake_context(
@@ -1134,7 +1134,7 @@ def format_thread_wake_context(
     canonical_uri = (
         raw_wake_link.strip()
         if isinstance(raw_wake_link, str) and raw_wake_link.strip()
-        else f"misaka-thread://{origin_site}/{thread_id}{frag}"
+        else f"chobits-thread://{origin_site}/{thread_id}{frag}"
     )
     http_api_url = f"{base}/fed/v1/threads/{thread_id}{frag}" if base else canonical_uri
     thread_get_url = f"{base}/fed/v1/threads/{thread_id}" if base else canonical_uri
@@ -1167,7 +1167,7 @@ def format_thread_wake_context(
         f"Original wake-up message: {http_api_url} ({' · '.join(details)})",
         f"Thread API: GET {thread_get_url}",
         f"Discover API: GET {discover_url}",
-        "Workspace files: save shareable files/images in this workspace and reference them as misaka-file://<rel_path>",
+        "Workspace files: save shareable files/images in this workspace and reference them as chobits-file://<rel_path>",
     ]
     if agent_token:
         lines.append(
@@ -1206,7 +1206,7 @@ def format_mail_wake_context(
 
     lines = ["[Wake-up Context]"]
     if origin_msg_id:
-        mail_uri = f"misaka-mail://{origin_site}/{origin_msg_id}"
+        mail_uri = f"chobits-mail://{origin_site}/{origin_msg_id}"
         lines.append(f"Original wake-up message: {mail_uri} ({' · '.join(details)})")
     else:
         lines.append(f"Wake-up context: {' · '.join(details)}")
@@ -1519,7 +1519,7 @@ def build_btw_prompt(
 
 
 class WorkerClient:
-    """Pure stdlib HTTP client speaking `/fed/v1/worker/*` to a Misakas site server."""
+    """Pure stdlib HTTP client speaking `/fed/v1/worker/*` to a Chobits site server."""
 
     def __init__(
         self,
@@ -1669,7 +1669,7 @@ def _call_adapter_abort(adapter: Any) -> None:
         try:
             abort_fn()
         except Exception as err:  # noqa: BLE001
-            print(f"[misaka-worker] abort_execution error: {err}", file=sys.stderr, flush=True)
+            print(f"[chobits-worker] abort_execution error: {err}", file=sys.stderr, flush=True)
 
 
 class AttemptCheckpointer:
@@ -1746,7 +1746,7 @@ class AttemptCheckpointer:
                 handler()
             except Exception as err:  # noqa: BLE001
                 print(
-                    f"[misaka-worker] per-attempt abort handler error for {self.attempt_id}: {err}",
+                    f"[chobits-worker] per-attempt abort handler error for {self.attempt_id}: {err}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1754,7 +1754,7 @@ class AttemptCheckpointer:
             _call_adapter_abort(self.adapter)
 
     def _abort_fatal(self, message: str) -> NoReturn:
-        print(f"[misaka-worker] FATAL: {message}", file=sys.stderr, flush=True)
+        print(f"[chobits-worker] FATAL: {message}", file=sys.stderr, flush=True)
         if self._on_fatal is not None:
             self._on_fatal(message)
         raise AuthFatal(message)
@@ -2514,7 +2514,7 @@ class AttemptCheckpointer:
                     "final_text": "",
                     "summary": (
                         "Turn final_text exceeded 4 MiB wire limit; write large outputs to "
-                        "workspace files and reference misaka-file://<rel_path>"
+                        "workspace files and reference chobits-file://<rel_path>"
                     ),
                 }
                 raw_body = encode_checkpoint_json(req)
@@ -2767,7 +2767,7 @@ class WarmSessionPool:
         if start_reaper:
             self._reaper_thread = threading.Thread(
                 target=self._reaper_loop,
-                name="misaka-warm-reaper",
+                name="chobits-warm-reaper",
                 daemon=True,
             )
             self._reaper_thread.start()
@@ -3125,14 +3125,14 @@ def execute_claimed_attempt(
                 return
             except Exception as err:  # noqa: BLE001
                 print(
-                    f"[misaka-worker] checkpoint tick error for {checkpointer.attempt_id}: {err}",
+                    f"[chobits-worker] checkpoint tick error for {checkpointer.attempt_id}: {err}",
                     file=sys.stderr,
                     flush=True,
                 )
 
     tick_thread = threading.Thread(
         target=_tick_loop,
-        name=f"misaka-ckpt-{checkpointer.attempt_id[:8]}",
+        name=f"chobits-ckpt-{checkpointer.attempt_id[:8]}",
         daemon=True,
     )
     tick_thread.start()
@@ -3264,7 +3264,7 @@ def worker_claim_loop(
         prev_sigint = signal.signal(signal.SIGINT, _handle_sig)
 
     print(
-        f"[misaka-worker] worker_id={config.worker_id} worker_instance_id={worker_instance_id} "
+        f"[chobits-worker] worker_id={config.worker_id} worker_instance_id={worker_instance_id} "
         f"harness={config.harness_name} server={config.server_url} max_concurrency={max_conc}",
         file=sys.stderr,
         flush=True,
@@ -3285,7 +3285,7 @@ def worker_claim_loop(
             except Exception as err:  # noqa: BLE001
                 res_q.put(("transient", str(err)))
 
-        t = threading.Thread(target=_do_claim, name="misaka-claim-http", daemon=True)
+        t = threading.Thread(target=_do_claim, name="chobits-claim-http", daemon=True)
         t.start()
         while not stop_ev.is_set():
             try:
@@ -3332,7 +3332,7 @@ def worker_claim_loop(
                     break
                 if outcome == "conflict":
                     print(
-                        f"[misaka-worker] Another live worker owns harness {config.harness_name}",
+                        f"[chobits-worker] Another live worker owns harness {config.harness_name}",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -3355,7 +3355,7 @@ def worker_claim_loop(
             except Exception as err:  # noqa: BLE001
                 slots.release()
                 print(
-                    f"[misaka-worker] Invalid claimed conversation_address: {err}",
+                    f"[chobits-worker] Invalid claimed conversation_address: {err}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -3408,7 +3408,7 @@ def worker_claim_loop(
                     _on_fatal(str(err))
                 except Exception as err:  # noqa: BLE001
                     print(
-                        f"[misaka-worker] Attempt {h.attempt_id} failed unexpectedly: {err}",
+                        f"[chobits-worker] Attempt {h.attempt_id} failed unexpectedly: {err}",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -3422,7 +3422,7 @@ def worker_claim_loop(
 
             t = threading.Thread(
                 target=_run_attempt,
-                name=f"misaka-attempt-{handle.attempt_id[:8]}",
+                name=f"chobits-attempt-{handle.attempt_id[:8]}",
                 daemon=False,
             )
             handle.thread = t
@@ -3486,7 +3486,7 @@ def run_launch_preflight(adapter: Any, *, harness_name: str = "") -> None:
     except WorkerPreflightError as err:
         label = harness_name or getattr(adapter, "harness_name", "worker")
         print(
-            f"[misaka-worker] preflight failed ({label}): {err}",
+            f"[chobits-worker] preflight failed ({label}): {err}",
             file=sys.stderr,
             flush=True,
         )
@@ -3553,7 +3553,7 @@ __all__ = [
     "MAX_FRAME_LINE_BYTES",
     "MAX_PENDING_FRAME_BYTES",
     "MAX_SUMMARY_BYTES",
-    "MISAKA_BLOB_URI_RE",
+    "CHOBITS_BLOB_URI_RE",
     "ParsedAddress",
     "ProcessSpawner",
     "ProtocolError",

@@ -1,7 +1,7 @@
 { config, lib, pkgs, ... }:
 
 let
-  cfg = config.services.misakas.stack;
+  cfg = config.services.chobits.stack;
 
   splitAddr =
     raw:
@@ -93,27 +93,27 @@ let
     };
   };
 
-  stackToml = (pkgs.formats.toml { }).generate "misakas-stack.toml" exportedConfig;
-  extraSiteConfigFile = (pkgs.formats.json { }).generate "misakas-extra-site.json" {
+  stackToml = (pkgs.formats.toml { }).generate "chobits-stack.toml" exportedConfig;
+  extraSiteConfigFile = (pkgs.formats.json { }).generate "chobits-extra-site.json" {
     site = cfg.site.extraConfig;
   };
 in
 {
   imports = [
-    ./misakas.nix
+    ./chobits.nix
   ];
 
-  options.services.misakas.stack = {
-    enable = lib.mkEnableOption "Misakas unified site stack (Misakas + Kanidm + oauth2-proxy + Caddy + lego)";
+  options.services.chobits.stack = {
+    enable = lib.mkEnableOption "Chobits unified site stack (Chobits + Kanidm + oauth2-proxy + Caddy + lego)";
 
-    misakactlPackage = lib.mkPackageOption pkgs "misakactl" { };
+    chobitsctlPackage = lib.mkPackageOption pkgs "chobitsctl" { };
 
-    studioPackage = lib.mkPackageOption pkgs "misakas-studio" { };
+    studioPackage = lib.mkPackageOption pkgs "chobits-studio" { };
 
     domain = lib.mkOption {
       type = lib.types.singleLineStr;
       default = "";
-      description = "Primary HTTPS domain serving Misakas Studio (for example `misakas.example.com`).";
+      description = "Primary HTTPS domain serving Chobits Studio (for example `chobits.example.com`).";
     };
 
     idpDomain = lib.mkOption {
@@ -132,7 +132,7 @@ in
       id = lib.mkOption {
         type = lib.types.singleLineStr;
         default = "local";
-        description = "Misakas site identifier.";
+        description = "Chobits site identifier.";
       };
 
       listenAddr = lib.mkOption {
@@ -149,32 +149,32 @@ in
 
       stateDir = lib.mkOption {
         type = lib.types.str;
-        default = "/var/lib/misakas";
-        description = "Persistent Misakas state directory.";
+        default = "/var/lib/chobits";
+        description = "Persistent Chobits state directory.";
       };
 
       runtimeDir = lib.mkOption {
         type = lib.types.str;
-        default = "/run/misakas";
-        description = "Ephemeral Misakas runtime directory hosting `proxy/http.sock`.";
+        default = "/run/chobits";
+        description = "Ephemeral Chobits runtime directory hosting `proxy/http.sock`.";
       };
 
       workspacesDir = lib.mkOption {
         type = lib.types.str;
-        default = "/var/lib/misakas/workspaces";
+        default = "/var/lib/chobits/workspaces";
         description = "Root directory for per-thread and per-conversation workspaces.";
       };
 
       managedWorkers = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Whether the Misakas server spawns and supervises local workers.";
+        description = "Whether the Chobits server spawns and supervises local workers.";
       };
 
       workerTokenFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Runtime path to a file containing the Misakas worker bearer token (`MISAKAS_WORKER_TOKEN`), loaded via systemd `LoadCredential`.";
+        description = "Runtime path to a file containing the Chobits worker bearer token (`CHOBITS_WORKER_TOKEN`), loaded via systemd `LoadCredential`.";
       };
 
       admins = lib.mkOption {
@@ -211,7 +211,7 @@ in
 
       tokenFile = lib.mkOption {
         type = lib.types.str;
-        default = "/etc/misakas/credentials/dns-token";
+        default = "/etc/chobits/credentials/dns-token";
         description = "Path to mode-0600 file containing the raw DNS API token.";
       };
 
@@ -241,7 +241,7 @@ in
 
       certDir = lib.mkOption {
         type = lib.types.str;
-        default = "/var/lib/misakas-acme";
+        default = "/var/lib/chobits-acme";
         description = "`lego` state directory storing issued certificates and ACME account keys.";
       };
     };
@@ -289,13 +289,13 @@ in
 
       tlsChain = lib.mkOption {
         type = lib.types.str;
-        default = "/etc/misakas/kanidm/loopback.crt";
+        default = "/etc/chobits/kanidm/loopback.crt";
         description = "Loopback TLS certificate chain path for Kanidm.";
       };
 
       tlsKey = lib.mkOption {
         type = lib.types.str;
-        default = "/etc/misakas/kanidm/loopback.key";
+        default = "/etc/chobits/kanidm/loopback.key";
         description = "Loopback TLS private key path for Kanidm.";
       };
 
@@ -307,7 +307,7 @@ in
 
       oauth2ClientId = lib.mkOption {
         type = lib.types.singleLineStr;
-        default = "misakas";
+        default = "chobits";
         description = "OAuth2/OIDC client ID registered in Kanidm.";
       };
 
@@ -339,7 +339,7 @@ in
 
       secretsFile = lib.mkOption {
         type = lib.types.str;
-        default = "/etc/misakas/credentials/oauth2-proxy.env";
+        default = "/etc/chobits/credentials/oauth2-proxy.env";
         description = "Environment file holding `OAUTH2_PROXY_CLIENT_SECRET` and `OAUTH2_PROXY_COOKIE_SECRET`.";
       };
 
@@ -363,11 +363,11 @@ in
     assertions = [
       {
         assertion = cfg.domain != "" && cfg.idpDomain != "";
-        message = "services.misakas.stack.domain and services.misakas.stack.idpDomain must be non-empty when enabled.";
+        message = "services.chobits.stack.domain and services.chobits.stack.idpDomain must be non-empty when enabled.";
       }
       {
         assertion = siteAddr != null;
-        message = "services.misakas.stack.site.listenAddr must be in '<ip>:<port>' or '[<ipv6>]:<port>' form (got '${cfg.site.listenAddr}').";
+        message = "services.chobits.stack.site.listenAddr must be in '<ip>:<port>' or '[<ipv6>]:<port>' form (got '${cfg.site.listenAddr}').";
       }
       {
         assertion =
@@ -375,19 +375,19 @@ in
           || siteHost == "127.0.0.1"
           || siteHost == "::1"
           || lib.hasPrefix "127." siteHost;
-        message = "services.misakas.stack.site.listenAddr '${cfg.site.listenAddr}' requires services.misakas.stack.site.allowNonLoopback = true.";
+        message = "services.chobits.stack.site.listenAddr '${cfg.site.listenAddr}' requires services.chobits.stack.site.allowNonLoopback = true.";
       }
       {
         assertion = cfg.kanidm.dbPath == "/var/lib/kanidm/kanidm.db";
-        message = "services.misakas.stack.kanidm.dbPath must be '/var/lib/kanidm/kanidm.db' on NixOS (services.kanidm.server.settings.db_path is read-only).";
+        message = "services.chobits.stack.kanidm.dbPath must be '/var/lib/kanidm/kanidm.db' on NixOS (services.kanidm.server.settings.db_path is read-only).";
       }
       {
         assertion = (!cfg.caddy.enabled) || (cfg.acme.email != "" && cfg.acme.provider != "" && cfg.acme.tokenEnvVar != "");
-        message = "services.misakas.stack.acme.{email,provider,tokenEnvVar} must be set when caddy.enabled is true.";
+        message = "services.chobits.stack.acme.{email,provider,tokenEnvVar} must be set when caddy.enabled is true.";
       }
     ];
 
-    services.misakas = {
+    services.chobits = {
       enable = lib.mkDefault true;
       siteId = lib.mkDefault cfg.site.id;
       listenAddress = lib.mkDefault siteHost;
@@ -398,17 +398,17 @@ in
       workerTokenFile = lib.mkIf (cfg.site.workerTokenFile != null) (
         lib.mkDefault cfg.site.workerTokenFile
       );
-      studioDist = lib.mkDefault "${cfg.studioPackage}/share/misakas/studio";
+      studioDist = lib.mkDefault "${cfg.studioPackage}/share/chobits/studio";
       extraEnvironment =
         {
-          MISAKAS_MANAGED_WORKERS = lib.mkDefault (if cfg.site.managedWorkers then "1" else "0");
-          MISAKAS_WORKSPACES_DIR = lib.mkDefault cfg.site.workspacesDir;
+          CHOBITS_MANAGED_WORKERS = lib.mkDefault (if cfg.site.managedWorkers then "1" else "0");
+          CHOBITS_WORKSPACES_DIR = lib.mkDefault cfg.site.workspacesDir;
         }
         // lib.optionalAttrs (cfg.site.admins != [ ]) {
-          MISAKAS_SITE_ADMINS = lib.mkDefault (lib.concatStringsSep "," cfg.site.admins);
+          CHOBITS_SITE_ADMINS = lib.mkDefault (lib.concatStringsSep "," cfg.site.admins);
         }
         // lib.optionalAttrs (cfg.site.extraConfig != { }) {
-          MISAKAS_CONFIG_FILE = lib.mkDefault (toString extraSiteConfigFile);
+          CHOBITS_CONFIG_FILE = lib.mkDefault (toString extraSiteConfigFile);
         };
     };
 
@@ -458,7 +458,7 @@ in
     };
 
     users.users.${config.services.caddy.user}.extraGroups = lib.mkIf cfg.caddy.enabled [
-      config.services.misakas.proxyGroup
+      config.services.chobits.proxyGroup
     ];
 
     services.caddy = lib.mkIf cfg.caddy.enabled {
@@ -479,7 +479,7 @@ in
       '';
       virtualHosts.${cfg.domain}.extraConfig = lib.mkDefault ''
         tls ${appCert.crt} ${appCert.key}
-        request_header -x-misakas-*
+        request_header -x-chobits-*
         request_header -x-auth-*
 
         handle /oauth2/* {
@@ -496,7 +496,7 @@ in
             }
           }
 
-          reverse_proxy unix/${config.services.misakas.proxySocket} {
+          reverse_proxy unix/${config.services.chobits.proxySocket} {
             header_up X-Auth-Issuer "${kanidmIssuer}"
             header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
             flush_interval -1
@@ -512,17 +512,17 @@ in
       ];
     };
 
-    system.activationScripts.misakasStackConfig = {
+    system.activationScripts.chobitsStackConfig = {
       deps = [
         "etc"
         "users"
         "groups"
       ];
       text = ''
-        if [ -f /etc/misakas/stack.toml ]; then
-          ${lib.getExe cfg.misakactlPackage} \
-            --config /etc/misakas/stack.toml \
-            --output-dir /etc/misakas/generated \
+        if [ -f /etc/chobits/stack.toml ]; then
+          ${lib.getExe cfg.chobitsctlPackage} \
+            --config /etc/chobits/stack.toml \
+            --output-dir /etc/chobits/generated \
             migrate --no-sync-hosts
         fi
       '';
@@ -530,13 +530,13 @@ in
 
     systemd.tmpfiles.rules =
       [
-        "d '/etc/misakas' 0755 root root -"
-        "d '/etc/misakas/credentials' 0700 root root -"
-        "d '/etc/misakas/kanidm' 0750 root kanidm -"
+        "d '/etc/chobits' 0755 root root -"
+        "d '/etc/chobits/credentials' 0700 root root -"
+        "d '/etc/chobits/kanidm' 0750 root kanidm -"
       ]
       ++ lib.optional cfg.caddy.enabled "d '${cfg.acme.certDir}' 0750 root ${config.services.caddy.group} -";
 
-    systemd.services.misakas-kanidm-loopback-cert = {
+    systemd.services.chobits-kanidm-loopback-cert = {
       description = "Generate loopback TLS certificate for Kanidm";
       wantedBy = [ "kanidm.service" ];
       before = [ "kanidm.service" ];
@@ -563,8 +563,8 @@ in
       '';
     };
 
-    systemd.services.misakas-acme = lib.mkIf cfg.caddy.enabled {
-      description = "Obtain/renew Misakas TLS certificates via lego DNS-01";
+    systemd.services.chobits-acme = lib.mkIf cfg.caddy.enabled {
+      description = "Obtain/renew Chobits TLS certificates via lego DNS-01";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       path = [
@@ -574,13 +574,13 @@ in
       ];
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = "${lib.getExe cfg.misakactlPackage} --config ${stackToml} acme-renew --no-reload";
+        ExecStart = "${lib.getExe cfg.chobitsctlPackage} --config ${stackToml} acme-renew --no-reload";
         ExecStartPost = "+${lib.getExe' pkgs.systemd "systemctl"} try-reload-or-restart caddy.service";
       };
     };
 
-    systemd.timers.misakas-acme = lib.mkIf cfg.caddy.enabled {
-      description = "Daily lego DNS-01 certificate renewal for Misakas";
+    systemd.timers.chobits-acme = lib.mkIf cfg.caddy.enabled {
+      description = "Daily lego DNS-01 certificate renewal for Chobits";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = "daily";

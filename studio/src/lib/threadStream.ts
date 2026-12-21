@@ -77,7 +77,7 @@ export type StreamTimelineUnit =
     };
 
 /**
- * Matches a structured Misakas quote header line inside a markdown blockquote (after stripping `> `):
+ * Matches a structured Chobits quote header line inside a markdown blockquote (after stripping `> `):
  * e.g. `@codex-5.3@laptop (#2) wrote:` or `@codex-5.3@laptop (#2) 写道：` or `@alice (#9): excerpt`
  */
 const QUOTE_HEADER_LINE_RE =

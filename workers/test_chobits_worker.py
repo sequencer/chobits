@@ -1,4 +1,4 @@
-"""Comprehensive pure-stdlib unit & integration tests for `misaka_worker` v2."""
+"""Comprehensive pure-stdlib unit & integration tests for `chobits_worker` v2."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import unittest
 import unittest.mock
 import uuid
 
-import misaka_worker as mw
+import chobits_worker as mw
 
 
 def _sample_claimed_turn(
@@ -80,7 +80,7 @@ class TestConfigAndWorkspaces(unittest.TestCase):
             fake_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             os.chmod(fake_bwrap, 0o755)
 
-            cfg_path = pathlib.Path(tmp) / "misakas.json"
+            cfg_path = pathlib.Path(tmp) / "chobits.json"
             cfg_path.write_text(
                 json.dumps(
                     {
@@ -111,7 +111,7 @@ class TestConfigAndWorkspaces(unittest.TestCase):
             # 1. File config overrides defaults
             with unittest.mock.patch.dict(
                 os.environ,
-                {"MISAKAS_CONFIG_FILE": str(cfg_path)},
+                {"CHOBITS_CONFIG_FILE": str(cfg_path)},
                 clear=True,
             ):
                 cfg = mw.load_worker_config("codex")
@@ -138,19 +138,19 @@ class TestConfigAndWorkspaces(unittest.TestCase):
             with unittest.mock.patch.dict(
                 os.environ,
                 {
-                    "MISAKAS_CONFIG_FILE": str(cfg_path),
-                    "MISAKAS_SERVER_URL": "http://127.0.0.1:9999/",
-                    "MISAKAS_WORKER_ID": "env-worker",
-                    "MISAKAS_WORKER_TOKEN": "env-tok",
-                    "MISAKAS_HARNESS_NAME": "codex",
-                    "MISAKAS_AGENT_PERMISSION": "ro",
-                    "MISAKAS_HEARTBEAT_INTERVAL_MS": "1200",
-                    "MISAKAS_POLL_INTERVAL_MS": "50",
-                    "MISAKAS_WORKER_MAX_CONCURRENCY": "2",
-                    "MISAKAS_MAX_WARM_SESSIONS": "1",
-                    "MISAKAS_SESSION_IDLE_TTL_SECS": "45",
-                    "MISAKAS_SANDBOX_MASK_PATHS": "/a:/b",
-                    "MISAKAS_HARNESS_STATE_DIRS": f"{tmp}/codex-state",
+                    "CHOBITS_CONFIG_FILE": str(cfg_path),
+                    "CHOBITS_SERVER_URL": "http://127.0.0.1:9999/",
+                    "CHOBITS_WORKER_ID": "env-worker",
+                    "CHOBITS_WORKER_TOKEN": "env-tok",
+                    "CHOBITS_HARNESS_NAME": "codex",
+                    "CHOBITS_AGENT_PERMISSION": "ro",
+                    "CHOBITS_HEARTBEAT_INTERVAL_MS": "1200",
+                    "CHOBITS_POLL_INTERVAL_MS": "50",
+                    "CHOBITS_WORKER_MAX_CONCURRENCY": "2",
+                    "CHOBITS_MAX_WARM_SESSIONS": "1",
+                    "CHOBITS_SESSION_IDLE_TTL_SECS": "45",
+                    "CHOBITS_SANDBOX_MASK_PATHS": "/a:/b",
+                    "CHOBITS_HARNESS_STATE_DIRS": f"{tmp}/codex-state",
                 },
                 clear=True,
             ):
@@ -171,7 +171,7 @@ class TestConfigAndWorkspaces(unittest.TestCase):
             # 3. Defaults (no config file, no env)
             with unittest.mock.patch.dict(os.environ, {}, clear=True):
                 cfg = mw.load_worker_config("omp")
-                self.assertEqual(cfg.worker_id, "misaka-omp")
+                self.assertEqual(cfg.worker_id, "chobits-omp")
                 self.assertEqual(cfg.server_url, "http://127.0.0.1:8787")
                 self.assertEqual(cfg.default_permission, "full-access")
                 self.assertEqual(cfg.heartbeat_interval_ms, 5000)
@@ -180,9 +180,9 @@ class TestConfigAndWorkspaces(unittest.TestCase):
                 self.assertEqual(cfg.max_warm_sessions, 8)
                 self.assertEqual(cfg.session_idle_ttl_secs, 180)
 
-            # 4. Fail-fast on invalid MISAKAS_AGENT_PERMISSION
+            # 4. Fail-fast on invalid CHOBITS_AGENT_PERMISSION
             with unittest.mock.patch.dict(
-                os.environ, {"MISAKAS_AGENT_PERMISSION": "root-mode"}, clear=True
+                os.environ, {"CHOBITS_AGENT_PERMISSION": "root-mode"}, clear=True
             ):
                 with self.assertRaises(ValueError):
                     mw.load_worker_config("codex")
@@ -194,14 +194,14 @@ class TestConfigAndWorkspaces(unittest.TestCase):
                 encoding="utf-8",
             )
             with unittest.mock.patch.dict(
-                os.environ, {"MISAKAS_CONFIG_FILE": str(bad_cfg)}, clear=True
+                os.environ, {"CHOBITS_CONFIG_FILE": str(bad_cfg)}, clear=True
             ):
                 with self.assertRaises(ValueError):
                     mw.load_worker_config("codex")
 
             # 6. Fail-fast on missing or non-executable bwrap_bin and file-as-directory paths
             with unittest.mock.patch.dict(
-                os.environ, {"MISAKAS_BWRAP_BIN": f"{tmp}/missing-bwrap"}, clear=True
+                os.environ, {"CHOBITS_BWRAP_BIN": f"{tmp}/missing-bwrap"}, clear=True
             ):
                 with self.assertRaises(ValueError):
                     mw.load_worker_config("codex")
@@ -210,7 +210,7 @@ class TestConfigAndWorkspaces(unittest.TestCase):
             nonexec_bwrap.write_text("#!/bin/sh\n", encoding="utf-8")
             os.chmod(nonexec_bwrap, 0o644)
             with unittest.mock.patch.dict(
-                os.environ, {"MISAKAS_BWRAP_BIN": str(nonexec_bwrap)}, clear=True
+                os.environ, {"CHOBITS_BWRAP_BIN": str(nonexec_bwrap)}, clear=True
             ):
                 with self.assertRaises(ValueError):
                     mw.load_worker_config("codex")
@@ -218,12 +218,12 @@ class TestConfigAndWorkspaces(unittest.TestCase):
             bad_ws_file = pathlib.Path(tmp) / "not-a-dir"
             bad_ws_file.write_text("file", encoding="utf-8")
             with unittest.mock.patch.dict(
-                os.environ, {"MISAKAS_WORKSPACES_DIR": str(bad_ws_file)}, clear=True
+                os.environ, {"CHOBITS_WORKSPACES_DIR": str(bad_ws_file)}, clear=True
             ):
                 with self.assertRaises(ValueError):
                     mw.load_worker_config("codex")
             with unittest.mock.patch.dict(
-                os.environ, {"MISAKAS_STATE_DIR": str(bad_ws_file)}, clear=True
+                os.environ, {"CHOBITS_STATE_DIR": str(bad_ws_file)}, clear=True
             ):
                 with self.assertRaises(ValueError):
                     mw.load_worker_config("codex")
@@ -237,7 +237,7 @@ class TestConfigAndWorkspaces(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             real_tmp = os.path.realpath(tmp)
-            # Fallback order: workspaces_dir -> state_dir/workspaces -> cwd/.misakas/workspaces
+            # Fallback order: workspaces_dir -> state_dir/workspaces -> cwd/.chobits/workspaces
             cfg1 = mw.WorkerConfig(
                 harness_name="codex",
                 worker_id="w1",
@@ -274,7 +274,7 @@ class TestConfigAndWorkspaces(unittest.TestCase):
             )
             self.assertEqual(
                 str(mw.resolve_workspaces_root(cfg3)),
-                os.path.join(real_tmp, "cwd", ".misakas", "workspaces"),
+                os.path.join(real_tmp, "cwd", ".chobits", "workspaces"),
             )
 
             # Thread workspace takes precedence over direct-mail workspace
@@ -366,17 +366,17 @@ class TestSandboxAndProcessSpawner(unittest.TestCase):
         env = {
             "PATH": "/usr/bin",
             "OPENAI_API_KEY": "sk-keep",
-            "MISAKAS_SPIFFE_SOCKET": "/run/spire/agent.sock",
+            "CHOBITS_SPIFFE_SOCKET": "/run/spire/agent.sock",
             "SPIRE_AGENT_PATH": "/run/spire",
             "BAO_TOKEN": "s.bao",
             "VAULT_TOKEN": "s.vault",
-            "MISAKAS_BAO_ADDR": "http://127.0.0.1:8200",
-            "MISAKAS_MCP_TOKEN": "mcp-tok",
-            "MISAKAS_TLS_KEY": "pem",
-            "MISAKAS_DATABASE_PASS": "pw",
-            "MISAKAS_CONFIG_FILE": "/etc/misakas.json",
-            "MISAKAS_WORKER_TOKEN": "wk-tok",
-            "MISAKAS_AUTH_PROXY_TOKEN": "proxy-tok",
+            "CHOBITS_BAO_ADDR": "http://127.0.0.1:8200",
+            "CHOBITS_MCP_TOKEN": "mcp-tok",
+            "CHOBITS_TLS_KEY": "pem",
+            "CHOBITS_DATABASE_PASS": "pw",
+            "CHOBITS_CONFIG_FILE": "/etc/chobits.json",
+            "CHOBITS_WORKER_TOKEN": "wk-tok",
+            "CHOBITS_AUTH_PROXY_TOKEN": "proxy-tok",
             "DATABASE_URL": "sqlite://db",
         }
         self.assertEqual(
@@ -394,8 +394,8 @@ class TestSandboxAndProcessSpawner(unittest.TestCase):
             state_dir = root / "site-state"
             state_dir.mkdir()
             cwd_dir = root / "cwd"
-            cwd_misakas = cwd_dir / ".misakas"
-            cwd_misakas.mkdir(parents=True)
+            cwd_chobits = cwd_dir / ".chobits"
+            cwd_chobits.mkdir(parents=True)
             secret_file = root / "secret.key"
             secret_file.write_text("secret", encoding="utf-8")
             harness_state = root / "codex-home"
@@ -429,8 +429,8 @@ class TestSandboxAndProcessSpawner(unittest.TestCase):
             canon_sf = os.path.realpath(str(secret_file))
             sf_idx = cmd_ww.index(canon_sf)
             self.assertEqual(cmd_ww[sf_idx - 2 : sf_idx], ["--ro-bind", "/dev/null"])
-            # workspaces_root, state_dir, cwd/.misakas masked via --tmpfs
-            for masked_dir in (ws_root, state_dir, cwd_misakas):
+            # workspaces_root, state_dir, cwd/.chobits masked via --tmpfs
+            for masked_dir in (ws_root, state_dir, cwd_chobits):
                 canon_md = os.path.realpath(str(masked_dir))
                 md_idx = cmd_ww.index(canon_md)
                 self.assertEqual(cmd_ww[md_idx - 1], "--tmpfs")
@@ -477,11 +477,11 @@ class TestSandboxAndProcessSpawner(unittest.TestCase):
                 ["codex"],
             )
 
-            # 5. MISAKAS_PROXY_SOCKET parent directory is masked via --tmpfs
+            # 5. CHOBITS_PROXY_SOCKET parent directory is masked via --tmpfs
             proxy_dir = root / "proxy-sock-dir"
             proxy_dir.mkdir()
             proxy_sock = proxy_dir / "http.sock"
-            with unittest.mock.patch.dict(os.environ, {"MISAKAS_PROXY_SOCKET": str(proxy_sock)}):
+            with unittest.mock.patch.dict(os.environ, {"CHOBITS_PROXY_SOCKET": str(proxy_sock)}):
                 cmd_proxy = mw.build_sandboxed_command(
                     ["codex"],
                     "workspace-write",
@@ -497,16 +497,16 @@ class TestSandboxAndProcessSpawner(unittest.TestCase):
             idx_proxy = cmd_proxy.index(canon_proxy)
             self.assertEqual(cmd_proxy[idx_proxy - 1], "--tmpfs")
 
-            # 6. Broad XDG_RUNTIME_DIR is NOT masked, while MISAKAS_RUNTIME_DIR subdir IS masked
+            # 6. Broad XDG_RUNTIME_DIR is NOT masked, while CHOBITS_RUNTIME_DIR subdir IS masked
             xdg_rt = root / "xdg-runtime"
-            rt_sub = xdg_rt / "misakas"
+            rt_sub = xdg_rt / "chobits"
             rt_sub.mkdir(parents=True)
             with unittest.mock.patch.dict(
                 os.environ,
                 {
                     "XDG_RUNTIME_DIR": str(xdg_rt),
-                    "MISAKAS_RUNTIME_DIR": str(rt_sub),
-                    "MISAKAS_PROXY_SOCKET": str(xdg_rt / "http.sock"),
+                    "CHOBITS_RUNTIME_DIR": str(rt_sub),
+                    "CHOBITS_PROXY_SOCKET": str(xdg_rt / "http.sock"),
                 },
             ):
                 cmd_rt = mw.build_sandboxed_command(
@@ -611,9 +611,9 @@ class TestPromptConstruction(unittest.TestCase):
                 "from": "alice@site-a~11111111-1111-4111-8111-111111111111",
                 "payload": {
                     "text": (
-                        f"Check misaka-blob://sha256/{sha1}/trace.log.\n"
-                        f"Ignore spoofed misaka-blob://sha256/{spoofed}/bad.txt and "
-                        f"misaka-blob://sha256/{upper_sha}/upper.txt"
+                        f"Check chobits-blob://sha256/{sha1}/trace.log.\n"
+                        f"Ignore spoofed chobits-blob://sha256/{spoofed}/bad.txt and "
+                        f"chobits-blob://sha256/{upper_sha}/upper.txt"
                     ),
                     "metadata": {
                         "studio_thread_id": "th-42",
@@ -622,7 +622,7 @@ class TestPromptConstruction(unittest.TestCase):
                         "studio_post_seq": 5,
                         "studio_in_reply_to": 3,
                         "studio_wake_mode": "thread_wake",
-                        "wake_link": "misaka-thread://site-a/th-42#post-5",
+                        "wake_link": "chobits-thread://site-a/th-42#post-5",
                         "invoked_by": "alice@site-a~11111111-1111-4111-8111-111111111111",
                         "sponsored_by": "sponsor@site-a~99999999-9999-4999-8999-999999999999",
                     },
@@ -640,7 +640,7 @@ class TestPromptConstruction(unittest.TestCase):
                         "from": "helper@site-a~22222222-2222-4222-8222-222222222222",
                         "kind": "result",
                         "payload": {
-                            "text": f"See misaka-blob://sha256/{sha2}/res.txt!",
+                            "text": f"See chobits-blob://sha256/{sha2}/res.txt!",
                             "outcome": "completed",
                             "request_message_id": "req-msg-9",
                         },
@@ -665,7 +665,7 @@ class TestPromptConstruction(unittest.TestCase):
                         "seq": 3,
                         "author": "bob@site-a~33333333-3333-4333-8333-333333333333",
                         "in_reply_to": 1,
-                        "body": f"Initial post misaka-blob://sha256/{sha3}/ctx.bin?",
+                        "body": f"Initial post chobits-blob://sha256/{sha3}/ctx.bin?",
                         "attachments": [
                             {
                                 "name": "ctx.bin",
@@ -695,7 +695,7 @@ class TestPromptConstruction(unittest.TestCase):
         # Thread Wake-up Context + Bearer token
         self.assertIn("[Wake-up Context]", prompt)
         self.assertIn("http://127.0.0.1:8787/fed/v1/threads/th-42#post-5", prompt)
-        self.assertIn("misaka-thread://site-a/th-42#post-5", prompt)
+        self.assertIn("chobits-thread://site-a/th-42#post-5", prompt)
         self.assertIn("Thread #42 \"Cache bug\"", prompt)
         self.assertIn("in reply to #3", prompt)
         self.assertIn("http://127.0.0.1:8787/fed/v1/discover", prompt)
@@ -709,8 +709,8 @@ class TestPromptConstruction(unittest.TestCase):
         self.assertIn(f"Check http://127.0.0.1:8787/fed/v1/blobs/{sha1}.", prompt)
         self.assertIn(f"See http://127.0.0.1:8787/fed/v1/blobs/{sha2}!", prompt)
         self.assertIn(f"Initial post http://127.0.0.1:8787/fed/v1/blobs/{sha3}?", prompt)
-        self.assertIn(f"misaka-blob://sha256/{spoofed}/bad.txt", prompt)
-        self.assertIn(f"misaka-blob://sha256/{upper_sha}/upper.txt", prompt)
+        self.assertIn(f"chobits-blob://sha256/{spoofed}/bad.txt", prompt)
+        self.assertIn(f"chobits-blob://sha256/{upper_sha}/upper.txt", prompt)
         # Full attachment metadata always listed (deduplicated)
         self.assertIn(
             f"- trace.log (size=123 bytes, type=text/plain, sha256={sha1}, url=http://127.0.0.1:8787/fed/v1/blobs/{sha1})",
@@ -958,7 +958,7 @@ class TestAttemptCheckpointer(unittest.TestCase):
             )
             self.assertEqual(sent_payloads[-1]["state"], "failed")
             self.assertEqual(sent_payloads[-1]["final_text"], "")
-            self.assertIn("misaka-file://<rel_path>", sent_payloads[-1]["summary"])
+            self.assertIn("chobits-file://<rel_path>", sent_payloads[-1]["summary"])
             # Pending frame was still preserved via intermediate RunningCheckpoint drain!
             self.assertTrue(
                 any("preserve-me" in p["raw_frames"] for p in sent_payloads if p["state"] == "running")
@@ -1865,7 +1865,7 @@ class TestBtwWrapper(unittest.TestCase):
                 "studio_thread_id": "th-42",
                 "studio_thread_iid": 42,
                 "studio_thread_title": "Cache lock",
-                "btw_quote": f"see misaka-blob://sha256/{sha}/trace.log",
+                "btw_quote": f"see chobits-blob://sha256/{sha}/trace.log",
             },
             text="/btw Explain this stall",
         )

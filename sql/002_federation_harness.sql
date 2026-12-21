@@ -1,5 +1,5 @@
--- Misakas v2 Site Server Federation & Execution Schema (`docs/server-spec.md`).
--- Intentionally separate from legacy `misakas_prompt_submissions`.
+-- Chobits v2 Site Server Federation & Execution Schema (`docs/server-spec.md`).
+-- Intentionally separate from legacy `chobits_prompt_submissions`.
 
 DROP TABLE IF EXISTS fed_compactions;
 DROP TABLE IF EXISTS fed_canonical_history;

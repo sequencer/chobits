@@ -1,4 +1,4 @@
-//! CLI subcommands for `misakas` (`serve`, `configure`, `peer`, `share`, help, version).
+//! CLI subcommands for `chobits` (`serve`, `configure`, `peer`, `share`, help, version).
 
 use crate::config::{
     ManagedWorkerSpec, Settings, default_config_path, default_state_dir, detect_site_features,
@@ -92,23 +92,23 @@ pub enum CliCommand {
 pub fn help_text() -> &'static str {
     "\
 Usage:
-  misakas [serve] [OPTIONS]
-  misakas configure [OPTIONS]
-  misakas peer <pair|list|approve|reject> [ARGS] [OPTIONS]
-  misakas share <grant|revoke|list> [ARGS] [OPTIONS]
+  chobits [serve] [OPTIONS]
+  chobits configure [OPTIONS]
+  chobits peer <pair|list|approve|reject> [ARGS] [OPTIONS]
+  chobits share <grant|revoke|list> [ARGS] [OPTIONS]
 
 Subcommands:
-  serve                Start the Misakas server, embedded WebUI, and local workers (default)
-  configure            Interactive/scripted wizard to write Misakas config JSON/TOML
+  serve                Start the Chobits server, embedded WebUI, and local workers (default)
+  configure            Interactive/scripted wizard to write Chobits config JSON/TOML
   peer                 Manage SPIFFE federation peer pairing requests
   share                Manage same-site 1-hop resource shares
 
 Serve Options:
-  --config <PATH>        Path to TOML/JSON config file (default: MISAKAS_CONFIG_FILE or XDG config)
+  --config <PATH>        Path to TOML/JSON config file (default: CHOBITS_CONFIG_FILE or XDG config)
   --listen <ADDR>        Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787)
   --proxy-socket <PATH>  Reverse-proxy Unix socket path (default: <runtime_dir>/proxy/http.sock)
-  --state-dir <PATH>     State/database directory (default: ~/.local/share/misakas)
-  --runtime-dir <PATH>   Ephemeral runtime directory (default: $XDG_RUNTIME_DIR/misakas or <state_dir>/run)
+  --state-dir <PATH>     State/database directory (default: ~/.local/share/chobits)
+  --runtime-dir <PATH>   Ephemeral runtime directory (default: $XDG_RUNTIME_DIR/chobits or <state_dir>/run)
   --site-id <ID>         Site identifier (default: local)
   --no-workers           Do not spawn or supervise local worker wrappers
 
@@ -142,7 +142,7 @@ Share Subcommands:
   share list                   List visible resource shares
 
 Control Options (peer, share):
-  --server <URL>             Misakas proxy or server URL (default: http://127.0.0.1:8787)
+  --server <URL>             Chobits proxy or server URL (default: http://127.0.0.1:8787)
 
 General Options:
   -h, --help                 Show this help message
@@ -175,7 +175,7 @@ where
         "peer" => parse_peer(&items[1..]),
         "share" => parse_share(&items[1..]),
         first if first.starts_with('-') => parse_serve(&items),
-        other => bail!("Unknown subcommand '{other}'. Run `misakas --help` for usage."),
+        other => bail!("Unknown subcommand '{other}'. Run `chobits --help` for usage."),
     }
 }
 
@@ -222,10 +222,10 @@ fn parse_serve(items: &[String]) -> Result<CliCommand> {
                     "--state-dir" => parsed.state_dir = Some(PathBuf::from(val)),
                     "--runtime-dir" => parsed.runtime_dir = Some(PathBuf::from(val)),
                     "--site-id" => parsed.site_id = Some(val),
-                    _ => bail!("Unknown option '{flag}'. Run `misakas --help` for usage."),
+                    _ => bail!("Unknown option '{flag}'. Run `chobits --help` for usage."),
                 }
             }
-            other => bail!("Unknown option '{other}' for `misakas serve`."),
+            other => bail!("Unknown option '{other}' for `chobits serve`."),
         }
         idx += 1;
     }
@@ -275,10 +275,10 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
                     "--omp-bin" => parsed.omp_bin = Some(val),
                     "--agy-wrapper" => parsed.agy_wrapper = Some(val),
                     "--agy-bin" => parsed.agy_bin = Some(val),
-                    _ => bail!("Unknown option '{flag}'. Run `misakas --help` for usage."),
+                    _ => bail!("Unknown option '{flag}'. Run `chobits --help` for usage."),
                 }
             }
-            other => bail!("Unknown option '{other}' for `misakas configure`."),
+            other => bail!("Unknown option '{other}' for `chobits configure`."),
         }
         idx += 1;
     }
@@ -287,7 +287,7 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
 
 fn parse_peer(items: &[String]) -> Result<CliCommand> {
     let Some(sub) = items.first() else {
-        bail!("Missing `misakas peer` subcommand (expected `pair`, `list`, `approve`, or `reject`).");
+        bail!("Missing `chobits peer` subcommand (expected `pair`, `list`, `approve`, or `reject`).");
     };
     if matches!(sub.as_str(), "-h" | "--help" | "help") {
         return Ok(CliCommand::Help);
@@ -308,11 +308,11 @@ fn parse_peer(items: &[String]) -> Result<CliCommand> {
                 match flag.as_str() {
                     "--server" => server = Some(val),
                     "--status" => status = Some(val),
-                    _ => bail!("Unknown option '{flag}' for `misakas peer {sub}`."),
+                    _ => bail!("Unknown option '{flag}' for `chobits peer {sub}`."),
                 }
             }
             other if other.starts_with('-') => {
-                bail!("Unknown option '{other}' for `misakas peer {sub}`.");
+                bail!("Unknown option '{other}' for `chobits peer {sub}`.");
             }
             pos => positionals.push(pos.to_owned()),
         }
@@ -322,7 +322,7 @@ fn parse_peer(items: &[String]) -> Result<CliCommand> {
     match sub.as_str() {
         "pair" => {
             if positionals.len() != 1 {
-                bail!("Usage: misakas peer pair <ENDPOINT> [--server <URL>]");
+                bail!("Usage: chobits peer pair <ENDPOINT> [--server <URL>]");
             }
             Ok(CliCommand::Peer(PeerCommand::Pair {
                 endpoint: positionals.remove(0),
@@ -331,13 +331,13 @@ fn parse_peer(items: &[String]) -> Result<CliCommand> {
         }
         "list" => {
             if !positionals.is_empty() {
-                bail!("Usage: misakas peer list [--status <STATUS>] [--server <URL>]");
+                bail!("Usage: chobits peer list [--status <STATUS>] [--server <URL>]");
             }
             Ok(CliCommand::Peer(PeerCommand::List { status, server }))
         }
         "approve" => {
             if positionals.len() != 1 {
-                bail!("Usage: misakas peer approve <ID> [--server <URL>]");
+                bail!("Usage: chobits peer approve <ID> [--server <URL>]");
             }
             Ok(CliCommand::Peer(PeerCommand::Approve {
                 id: positionals.remove(0),
@@ -346,7 +346,7 @@ fn parse_peer(items: &[String]) -> Result<CliCommand> {
         }
         "reject" => {
             if positionals.len() != 1 {
-                bail!("Usage: misakas peer reject <ID> [--server <URL>]");
+                bail!("Usage: chobits peer reject <ID> [--server <URL>]");
             }
             Ok(CliCommand::Peer(PeerCommand::Reject {
                 id: positionals.remove(0),
@@ -354,14 +354,14 @@ fn parse_peer(items: &[String]) -> Result<CliCommand> {
             }))
         }
         other => bail!(
-            "Unknown `misakas peer` subcommand '{other}'. Expected `pair`, `list`, `approve`, or `reject`."
+            "Unknown `chobits peer` subcommand '{other}'. Expected `pair`, `list`, `approve`, or `reject`."
         ),
     }
 }
 
 fn parse_share(items: &[String]) -> Result<CliCommand> {
     let Some(sub) = items.first() else {
-        bail!("Missing `misakas share` subcommand (expected `grant`, `revoke`, or `list`).");
+        bail!("Missing `chobits share` subcommand (expected `grant`, `revoke`, or `list`).");
     };
     if matches!(sub.as_str(), "-h" | "--help" | "help") {
         return Ok(CliCommand::Help);
@@ -380,11 +380,11 @@ fn parse_share(items: &[String]) -> Result<CliCommand> {
                 };
                 match flag.as_str() {
                     "--server" => server = Some(val),
-                    _ => bail!("Unknown option '{flag}' for `misakas share {sub}`."),
+                    _ => bail!("Unknown option '{flag}' for `chobits share {sub}`."),
                 }
             }
             other if other.starts_with('-') => {
-                bail!("Unknown option '{other}' for `misakas share {sub}`.");
+                bail!("Unknown option '{other}' for `chobits share {sub}`.");
             }
             pos => positionals.push(pos.to_owned()),
         }
@@ -394,7 +394,7 @@ fn parse_share(items: &[String]) -> Result<CliCommand> {
     match sub.as_str() {
         "grant" => {
             if positionals.len() != 2 {
-                bail!("Usage: misakas share grant <RESOURCE> <GRANTEE> [--server <URL>]");
+                bail!("Usage: chobits share grant <RESOURCE> <GRANTEE> [--server <URL>]");
             }
             let resource = positionals.remove(0);
             let grantee = positionals.remove(0);
@@ -406,7 +406,7 @@ fn parse_share(items: &[String]) -> Result<CliCommand> {
         }
         "revoke" => {
             if positionals.len() != 1 {
-                bail!("Usage: misakas share revoke <ID> [--server <URL>]");
+                bail!("Usage: chobits share revoke <ID> [--server <URL>]");
             }
             Ok(CliCommand::Share(ShareCommand::Revoke {
                 id: positionals.remove(0),
@@ -415,12 +415,12 @@ fn parse_share(items: &[String]) -> Result<CliCommand> {
         }
         "list" => {
             if !positionals.is_empty() {
-                bail!("Usage: misakas share list [--server <URL>]");
+                bail!("Usage: chobits share list [--server <URL>]");
             }
             Ok(CliCommand::Share(ShareCommand::List { server }))
         }
         other => bail!(
-            "Unknown `misakas share` subcommand '{other}'. Expected `grant`, `revoke`, or `list`."
+            "Unknown `chobits share` subcommand '{other}'. Expected `grant`, `revoke`, or `list`."
         ),
     }
 }
@@ -470,7 +470,7 @@ pub fn run_configure(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
 ) -> Result<PathBuf> {
-    let env_cfg = std::env::var_os("MISAKAS_CONFIG_FILE")
+    let env_cfg = std::env::var_os("CHOBITS_CONFIG_FILE")
         .and_then(|v| v.into_string().ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -480,7 +480,7 @@ pub fn run_configure(
         .clone()
         .or(env_cfg)
         .or_else(default_config_path)
-        .unwrap_or_else(|| PathBuf::from(".misakas/config.json"));
+        .unwrap_or_else(|| PathBuf::from(".chobits/config.json"));
 
     let existing_site = if target_path.is_file() {
         let raw = std::fs::read_to_string(&target_path)
@@ -493,11 +493,11 @@ pub fn run_configure(
     };
 
     let extra_dirs = runtime_wrapper_dirs();
-    let detected_codex_wrapper = find_executable("misaka-worker-codex", &extra_dirs);
+    let detected_codex_wrapper = find_executable("chobits-worker-codex", &extra_dirs);
     let detected_codex_bin = find_executable("codex", &[]);
-    let detected_omp_wrapper = find_executable("misaka-worker-omp", &extra_dirs);
+    let detected_omp_wrapper = find_executable("chobits-worker-omp", &extra_dirs);
     let detected_omp_bin = find_executable("omp", &[]);
-    let detected_agy_wrapper = find_executable("misaka-worker-agy", &extra_dirs);
+    let detected_agy_wrapper = find_executable("chobits-worker-agy", &extra_dirs);
     let detected_agy_bin = find_executable("agy", &[]);
     let detected_bwrap = find_executable("bwrap", &[]);
 
@@ -528,11 +528,11 @@ pub fn run_configure(
     }
     let preview_features = detect_site_features(preview_harnesses);
 
-    writeln!(writer, "Misakas configuration wizard")?;
+    writeln!(writer, "Chobits configuration wizard")?;
     writeln!(writer, "Target config: {}", target_path.display())?;
     writeln!(
         writer,
-        "Detected executables: misaka-worker-codex={}, codex={}, misaka-worker-omp={}, omp={}, misaka-worker-agy={}, agy={}, bwrap={}",
+        "Detected executables: chobits-worker-codex={}, codex={}, chobits-worker-omp={}, omp={}, chobits-worker-agy={}, agy={}, bwrap={}",
         detected_codex_wrapper
             .as_ref()
             .map(|p| p.display().to_string())
@@ -603,7 +603,7 @@ pub fn run_configure(
         .clone()
         .or_else(|| existing_site.as_ref().map(|s| s.state_dir.clone()))
         .or_else(default_state_dir)
-        .unwrap_or_else(|| PathBuf::from(".misakas"));
+        .unwrap_or_else(|| PathBuf::from(".chobits"));
     let existing_codex = existing_site
         .as_ref()
         .and_then(|s| s.worker_entries.iter().find(|e| e.name == "codex"));
@@ -623,7 +623,7 @@ pub fn run_configure(
         .codex_wrapper
         .clone()
         .or_else(|| existing_codex.and_then(|e| e.wrapper.clone()))
-        .unwrap_or_else(|| "misaka-worker-codex".into());
+        .unwrap_or_else(|| "chobits-worker-codex".into());
     let mut codex_bin = args
         .codex_bin
         .clone()
@@ -633,7 +633,7 @@ pub fn run_configure(
         .omp_wrapper
         .clone()
         .or_else(|| existing_omp.and_then(|e| e.wrapper.clone()))
-        .unwrap_or_else(|| "misaka-worker-omp".into());
+        .unwrap_or_else(|| "chobits-worker-omp".into());
     let mut omp_bin = args
         .omp_bin
         .clone()
@@ -643,7 +643,7 @@ pub fn run_configure(
         .agy_wrapper
         .clone()
         .or_else(|| existing_agy.and_then(|e| e.wrapper.clone()))
-        .unwrap_or_else(|| "misaka-worker-agy".into());
+        .unwrap_or_else(|| "chobits-worker-agy".into());
     let mut agy_bin = args
         .agy_bin
         .clone()
@@ -751,7 +751,7 @@ pub fn run_configure(
 
     let mut entries: Vec<ManagedWorkerSpec> = Vec::new();
     let mut configured_harnesses = Vec::new();
-    if codex_bin_opt.is_some() || codex_wrapper != "misaka-worker-codex" {
+    if codex_bin_opt.is_some() || codex_wrapper != "chobits-worker-codex" {
         entries.push(ManagedWorkerSpec {
             name: "codex".into(),
             wrapper: Some(codex_wrapper),
@@ -766,7 +766,7 @@ pub fn run_configure(
     } else if detected_codex_bin.is_some() {
         configured_harnesses.push("codex".to_owned());
     }
-    if omp_bin_opt.is_some() || omp_wrapper != "misaka-worker-omp" {
+    if omp_bin_opt.is_some() || omp_wrapper != "chobits-worker-omp" {
         entries.push(ManagedWorkerSpec {
             name: "omp".into(),
             wrapper: Some(omp_wrapper),
@@ -781,7 +781,7 @@ pub fn run_configure(
     } else if detected_omp_bin.is_some() {
         configured_harnesses.push("omp".to_owned());
     }
-    if agy_bin_opt.is_some() || agy_wrapper != "misaka-worker-agy" {
+    if agy_bin_opt.is_some() || agy_wrapper != "chobits-worker-agy" {
         entries.push(ManagedWorkerSpec {
             name: "agy".into(),
             wrapper: Some(agy_wrapper),
@@ -869,7 +869,7 @@ pub fn run_configure(
     writeln!(writer, "Wrote configuration to {}", target_path.display())?;
     writeln!(
         writer,
-        "Start with: misakas serve --config {}",
+        "Start with: chobits serve --config {}",
         target_path.display()
     )?;
     writeln!(writer, "WebUI URL: http://{parsed_addr}/")?;
@@ -882,7 +882,7 @@ pub fn default_server_url(explicit: Option<&str>) -> String {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            std::env::var("MISAKAS_SERVER_URL")
+            std::env::var("CHOBITS_SERVER_URL")
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
@@ -1016,12 +1016,12 @@ mod tests {
     #[test]
     fn cli_parser_supports_bare_serve_configure_and_rejects_unknown_flags() {
         assert_eq!(
-            parse_args([OsString::from("misakas")]).unwrap(),
+            parse_args([OsString::from("chobits")]).unwrap(),
             CliCommand::Serve(ServeArgs::default())
         );
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("serve"),
                 OsString::from("--listen"),
                 OsString::from("127.0.0.1:9000"),
@@ -1040,7 +1040,7 @@ mod tests {
         );
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("configure"),
                 OsString::from("--non-interactive"),
                 OsString::from("--site-id=solo"),
@@ -1052,8 +1052,8 @@ mod tests {
                 ..ConfigureArgs::default()
             })
         );
-        assert!(parse_args([OsString::from("misakas"), OsString::from("--bogus")]).is_err());
-        assert!(parse_args([OsString::from("misakas"), OsString::from("wat")]).is_err());
+        assert!(parse_args([OsString::from("chobits"), OsString::from("--bogus")]).is_err());
+        assert!(parse_args([OsString::from("chobits"), OsString::from("wat")]).is_err());
     }
 
     #[test]
@@ -1133,7 +1133,7 @@ mod tests {
     fn cli_parser_supports_peer_and_share_subcommands() {
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("peer"),
                 OsString::from("pair"),
                 OsString::from("https://node-2:8788"),
@@ -1148,7 +1148,7 @@ mod tests {
         );
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("peer"),
                 OsString::from("list"),
                 OsString::from("--status"),
@@ -1162,7 +1162,7 @@ mod tests {
         );
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("peer"),
                 OsString::from("approve"),
                 OsString::from("req-42"),
@@ -1175,7 +1175,7 @@ mod tests {
         );
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("peer"),
                 OsString::from("reject"),
                 OsString::from("req-42"),
@@ -1188,7 +1188,7 @@ mod tests {
         );
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("share"),
                 OsString::from("grant"),
                 OsString::from("claude@us-site-01"),
@@ -1203,7 +1203,7 @@ mod tests {
         );
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("share"),
                 OsString::from("revoke"),
                 OsString::from("share-1"),
@@ -1215,7 +1215,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_args([OsString::from("misakas"), OsString::from("share"), OsString::from("list")])
+            parse_args([OsString::from("chobits"), OsString::from("share"), OsString::from("list")])
                 .unwrap(),
             CliCommand::Share(ShareCommand::List { server: None })
         );
@@ -1246,16 +1246,16 @@ mod tests {
     fn configure_wizard_supports_agy_flags_and_entries() {
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("configure"),
                 OsString::from("--non-interactive"),
-                OsString::from("--agy-wrapper=/opt/misaka-worker-agy"),
+                OsString::from("--agy-wrapper=/opt/chobits-worker-agy"),
                 OsString::from("--agy-bin=/opt/agy"),
             ])
             .unwrap(),
             CliCommand::Configure(ConfigureArgs {
                 non_interactive: true,
-                agy_wrapper: Some("/opt/misaka-worker-agy".into()),
+                agy_wrapper: Some("/opt/chobits-worker-agy".into()),
                 agy_bin: Some("/opt/agy".into()),
                 ..ConfigureArgs::default()
             })
@@ -1270,7 +1270,7 @@ mod tests {
                 site_id: Some("agy-box".into()),
                 listen: Some("127.0.0.1:18789".into()),
                 state_dir: Some(dir.path().join("agy-state")),
-                agy_wrapper: Some("/opt/misaka-worker-agy".into()),
+                agy_wrapper: Some("/opt/chobits-worker-agy".into()),
                 agy_bin: Some("/opt/agy".into()),
                 non_interactive: true,
                 ..ConfigureArgs::default()
@@ -1285,7 +1285,7 @@ mod tests {
         assert_eq!(site.worker_entries[0].name, "agy");
         assert_eq!(
             site.worker_entries[0].wrapper.as_deref(),
-            Some("/opt/misaka-worker-agy")
+            Some("/opt/chobits-worker-agy")
         );
         assert_eq!(site.worker_entries[0].harness.as_deref(), Some("agy"));
         assert_eq!(
@@ -1298,16 +1298,16 @@ mod tests {
     fn configure_wizard_supports_omp_flags_and_entries() {
         assert_eq!(
             parse_args([
-                OsString::from("misakas"),
+                OsString::from("chobits"),
                 OsString::from("configure"),
                 OsString::from("--non-interactive"),
-                OsString::from("--omp-wrapper=/opt/misaka-worker-omp"),
+                OsString::from("--omp-wrapper=/opt/chobits-worker-omp"),
                 OsString::from("--omp-bin=/opt/omp"),
             ])
             .unwrap(),
             CliCommand::Configure(ConfigureArgs {
                 non_interactive: true,
-                omp_wrapper: Some("/opt/misaka-worker-omp".into()),
+                omp_wrapper: Some("/opt/chobits-worker-omp".into()),
                 omp_bin: Some("/opt/omp".into()),
                 ..ConfigureArgs::default()
             })
@@ -1322,7 +1322,7 @@ mod tests {
                 site_id: Some("omp-box".into()),
                 listen: Some("127.0.0.1:18790".into()),
                 state_dir: Some(dir.path().join("omp-state")),
-                omp_wrapper: Some("/opt/misaka-worker-omp".into()),
+                omp_wrapper: Some("/opt/chobits-worker-omp".into()),
                 omp_bin: Some("/opt/omp".into()),
                 non_interactive: true,
                 ..ConfigureArgs::default()
@@ -1337,7 +1337,7 @@ mod tests {
         assert_eq!(site.worker_entries[0].name, "omp");
         assert_eq!(
             site.worker_entries[0].wrapper.as_deref(),
-            Some("/opt/misaka-worker-omp")
+            Some("/opt/chobits-worker-omp")
         );
         assert_eq!(site.worker_entries[0].harness.as_deref(), Some("omp"));
         assert_eq!(

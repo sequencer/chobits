@@ -392,7 +392,7 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     tabWrite: 'Write',
     tabPreview: 'Preview',
     btnMention: '@ Mention',
-    btnAttachWorkspaceFile: '+ Attach misaka-file://',
+    btnAttachWorkspaceFile: '+ Attach chobits-file://',
     noWorkspaceFiles: 'No workspace files available.',
     replyingToLabel: 'Replying to',
     addReplyMention: '+ Mention @{name}',

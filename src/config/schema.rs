@@ -493,257 +493,257 @@ impl Settings {
         read: impl Fn(&str) -> Option<OsString>,
     ) -> Result<()> {
         let env = Environment(&read);
-        env.string("MISAKAS_SITE_ID", &mut self.site.id);
-        env.list("MISAKAS_SITE_ADMINS", &mut self.site.admins);
+        env.string("CHOBITS_SITE_ID", &mut self.site.id);
+        env.list("CHOBITS_SITE_ADMINS", &mut self.site.admins);
         env.list(
-            "MISAKAS_OUTBOUND_APPROVERS",
+            "CHOBITS_OUTBOUND_APPROVERS",
             &mut self.site.outbound_approvers,
         );
         env.flag(
-            "MISAKAS_ALLOW_LOOPBACK_PEERS",
+            "CHOBITS_ALLOW_LOOPBACK_PEERS",
             &mut self.site.allow_loopback_peers,
         );
         env.string(
-            "MISAKAS_DEFAULT_WORKER_PERMISSION",
+            "CHOBITS_DEFAULT_WORKER_PERMISSION",
             &mut self.site.default_worker_permission,
         );
-        if let Some(val) = env.text("MISAKAS_MAX_AGENT_HOP_DEPTH") {
+        if let Some(val) = env.text("CHOBITS_MAX_AGENT_HOP_DEPTH") {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 self.site.studio.max_agent_hop_depth = Some(
                     trimmed
                         .parse()
-                        .context("MISAKAS_MAX_AGENT_HOP_DEPTH must be an integer in 1..=256")?,
+                        .context("CHOBITS_MAX_AGENT_HOP_DEPTH must be an integer in 1..=256")?,
                 );
             }
         }
-        env.string("MISAKAS_SITE_DESCRIPTION", &mut self.site.description);
-        env.string("MISAKAS_SITE_ENDPOINT", &mut self.site.http.public_url);
-        env.string("MISAKAS_DATABASE_URL", &mut self.site.database_url);
-        env.string("MISAKAS_DIRECTORY_URL", &mut self.site.directory_url);
-        env.path("MISAKAS_STATE_DIR", &mut self.site.state_dir);
-        env.path("MISAKAS_RUNTIME_DIR", &mut self.site.runtime_dir);
-        env.path("MISAKAS_STUDIO_DIST", &mut self.site.studio_dist);
-        env.string("MISAKAS_STORAGE_BACKEND", &mut self.site.storage.backend);
-        env.path("MISAKAS_STORAGE_ROOT", &mut self.site.storage.root);
-        env.string("MISAKAS_S3_BUCKET", &mut self.site.storage.bucket);
-        env.string("MISAKAS_S3_PREFIX", &mut self.site.storage.prefix);
-        env.string("MISAKAS_S3_REGION", &mut self.site.storage.region);
-        env.string("MISAKAS_S3_ENDPOINT", &mut self.site.storage.endpoint);
+        env.string("CHOBITS_SITE_DESCRIPTION", &mut self.site.description);
+        env.string("CHOBITS_SITE_ENDPOINT", &mut self.site.http.public_url);
+        env.string("CHOBITS_DATABASE_URL", &mut self.site.database_url);
+        env.string("CHOBITS_DIRECTORY_URL", &mut self.site.directory_url);
+        env.path("CHOBITS_STATE_DIR", &mut self.site.state_dir);
+        env.path("CHOBITS_RUNTIME_DIR", &mut self.site.runtime_dir);
+        env.path("CHOBITS_STUDIO_DIST", &mut self.site.studio_dist);
+        env.string("CHOBITS_STORAGE_BACKEND", &mut self.site.storage.backend);
+        env.path("CHOBITS_STORAGE_ROOT", &mut self.site.storage.root);
+        env.string("CHOBITS_S3_BUCKET", &mut self.site.storage.bucket);
+        env.string("CHOBITS_S3_PREFIX", &mut self.site.storage.prefix);
+        env.string("CHOBITS_S3_REGION", &mut self.site.storage.region);
+        env.string("CHOBITS_S3_ENDPOINT", &mut self.site.storage.endpoint);
         env.string(
-            "MISAKAS_S3_ACCESS_KEY_ID",
+            "CHOBITS_S3_ACCESS_KEY_ID",
             &mut self.site.storage.access_key_id,
         );
         env.string(
-            "MISAKAS_S3_SECRET_ACCESS_KEY",
+            "CHOBITS_S3_SECRET_ACCESS_KEY",
             &mut self.site.storage.secret_access_key,
         );
-        if let Some(value) = env.text("MISAKAS_MAX_BLOB_BYTES") {
+        if let Some(value) = env.text("CHOBITS_MAX_BLOB_BYTES") {
             self.site.storage.max_blob_bytes = Some(
                 value
                     .parse()
-                    .context("MISAKAS_MAX_BLOB_BYTES must be a nonnegative byte count")?,
+                    .context("CHOBITS_MAX_BLOB_BYTES must be a nonnegative byte count")?,
             );
         }
-        env.flag("MISAKAS_MANAGED_WORKERS", &mut self.site.workers.managed);
+        env.flag("CHOBITS_MANAGED_WORKERS", &mut self.site.workers.managed);
         env.path(
-            "MISAKAS_WORKSPACES_DIR",
+            "CHOBITS_WORKSPACES_DIR",
             &mut self.site.workers.workspaces_dir,
         );
-        if let Some(raw) = read("MISAKAS_LISTEN_ADDR") {
+        if let Some(raw) = read("CHOBITS_LISTEN_ADDR") {
             self.site.http.listen_addr = Some(raw.into_string().map_err(|_| {
-                anyhow::anyhow!("MISAKAS_LISTEN_ADDR must be an IP address and port")
+                anyhow::anyhow!("CHOBITS_LISTEN_ADDR must be an IP address and port")
             })?);
         }
-        env.path("MISAKAS_PROXY_SOCKET", &mut self.site.http.proxy_socket);
+        env.path("CHOBITS_PROXY_SOCKET", &mut self.site.http.proxy_socket);
         env.string(
-            "MISAKAS_PEER_LISTEN_ADDR",
+            "CHOBITS_PEER_LISTEN_ADDR",
             &mut self.site.http.peer_listen_addr,
         );
         env.flag(
-            "MISAKAS_FEDERATION_ALLOW_NON_LOOPBACK",
+            "CHOBITS_FEDERATION_ALLOW_NON_LOOPBACK",
             &mut self.site.http.allow_non_loopback,
         );
-        if let Some(value) = env.text("MISAKAS_MAX_BODY_BYTES") {
+        if let Some(value) = env.text("CHOBITS_MAX_BODY_BYTES") {
             self.site.http.max_body_bytes = Some(
                 value
                     .parse()
-                    .context("MISAKAS_MAX_BODY_BYTES must be a nonnegative byte count")?,
+                    .context("CHOBITS_MAX_BODY_BYTES must be a nonnegative byte count")?,
             );
         }
         env.number(
-            "MISAKAS_AUTO_COMPACT_MAX_CHARS",
+            "CHOBITS_AUTO_COMPACT_MAX_CHARS",
             &mut self.site.compaction.max_chars,
         );
         env.number(
-            "MISAKAS_AUTO_COMPACT_MAX_TURNS",
+            "CHOBITS_AUTO_COMPACT_MAX_TURNS",
             &mut self.site.compaction.max_turns,
         );
         env.flag(
-            "MISAKAS_REQUIRE_SPIFFE_PEERS",
+            "CHOBITS_REQUIRE_SPIFFE_PEERS",
             &mut self.site.require_spiffe_peers,
         );
         env.string(
-            "MISAKAS_DIRECTORY_SPIFFE_PATH",
+            "CHOBITS_DIRECTORY_SPIFFE_PATH",
             &mut self.site.directory_spiffe_path,
         );
         env.string(
-            "MISAKAS_DIRECTORY_LISTEN_ADDR",
+            "CHOBITS_DIRECTORY_LISTEN_ADDR",
             &mut self.directory.listen_addr,
         );
         env.flag(
-            "MISAKAS_DIRECTORY_REQUIRE_SPIFFE_READ",
+            "CHOBITS_DIRECTORY_REQUIRE_SPIFFE_READ",
             &mut self.directory.require_spiffe_read,
         );
         env.string(
-            "MISAKAS_DIRECTORY_DB_PATH",
+            "CHOBITS_DIRECTORY_DB_PATH",
             &mut self.directory.database_path,
         );
-        env.string("MISAKAS_SERVER_URL", &mut self.worker.server_url);
-        env.string("MISAKAS_WORKER_ID", &mut self.worker.id);
-        env.string("MISAKAS_WORKER_TOKEN", &mut self.worker.token);
-        env.string("MISAKAS_HARNESS_NAME", &mut self.worker.harness_name);
-        env.path("MISAKAS_STATE_DIR", &mut self.worker.state_dir);
-        env.path("MISAKAS_WORKSPACES_DIR", &mut self.worker.workspaces_dir);
+        env.string("CHOBITS_SERVER_URL", &mut self.worker.server_url);
+        env.string("CHOBITS_WORKER_ID", &mut self.worker.id);
+        env.string("CHOBITS_WORKER_TOKEN", &mut self.worker.token);
+        env.string("CHOBITS_HARNESS_NAME", &mut self.worker.harness_name);
+        env.path("CHOBITS_STATE_DIR", &mut self.worker.state_dir);
+        env.path("CHOBITS_WORKSPACES_DIR", &mut self.worker.workspaces_dir);
         env.string(
-            "MISAKAS_CONVERSATION_ADDRESS",
+            "CHOBITS_CONVERSATION_ADDRESS",
             &mut self.worker.conversation_address,
         );
         env.string(
-            "MISAKAS_SERVER_SPIFFE_PATH",
+            "CHOBITS_SERVER_SPIFFE_PATH",
             &mut self.worker.server_spiffe_path,
         );
         env.number(
-            "MISAKAS_RENEW_INTERVAL_MS",
+            "CHOBITS_RENEW_INTERVAL_MS",
             &mut self.worker.renew_interval_ms,
         );
         env.number(
-            "MISAKAS_HEARTBEAT_INTERVAL_MS",
+            "CHOBITS_HEARTBEAT_INTERVAL_MS",
             &mut self.worker.heartbeat_interval_ms,
         );
-        env.number("MISAKAS_POLL_INTERVAL_MS", &mut self.worker.poll_interval_ms);
+        env.number("CHOBITS_POLL_INTERVAL_MS", &mut self.worker.poll_interval_ms);
         env.number(
-            "MISAKAS_WORKER_MAX_CONCURRENCY",
+            "CHOBITS_WORKER_MAX_CONCURRENCY",
             &mut self.worker.max_concurrency,
         );
         env.number(
-            "MISAKAS_MAX_WARM_SESSIONS",
+            "CHOBITS_MAX_WARM_SESSIONS",
             &mut self.worker.max_warm_sessions,
         );
         env.number(
-            "MISAKAS_SESSION_IDLE_TTL_SECS",
+            "CHOBITS_SESSION_IDLE_TTL_SECS",
             &mut self.worker.session_idle_ttl_secs,
         );
-        env.string("MISAKAS_AGENT_PERMISSION", &mut self.worker.permission);
-        env.string("MISAKAS_CODEX_BIN", &mut self.worker.codex.binary);
-        env.string("MISAKAS_CODEX_SANDBOX", &mut self.worker.codex.sandbox);
+        env.string("CHOBITS_AGENT_PERMISSION", &mut self.worker.permission);
+        env.string("CHOBITS_CODEX_BIN", &mut self.worker.codex.binary);
+        env.string("CHOBITS_CODEX_SANDBOX", &mut self.worker.codex.sandbox);
         env.string(
-            "MISAKAS_CODEX_APPROVAL_POLICY",
+            "CHOBITS_CODEX_APPROVAL_POLICY",
             &mut self.worker.codex.approval_policy,
         );
-        env.string("MISAKAS_OMP_BIN", &mut self.worker.omp.binary);
+        env.string("CHOBITS_OMP_BIN", &mut self.worker.omp.binary);
         if self.worker.omp.binary.is_none() {
-            env.string("MISAKAS_OH_MY_PI_BIN", &mut self.worker.omp.binary);
+            env.string("CHOBITS_OH_MY_PI_BIN", &mut self.worker.omp.binary);
         }
-        env.path("MISAKAS_OMP_SESSION_DIR", &mut self.worker.omp.session_dir);
-        env.string("MISAKAS_OMP_PERMISSION", &mut self.worker.omp.permission);
-        self.worker.mcp.env_servers = env.text("MISAKAS_MCP_SERVERS");
-        env.string("MISAKAS_MCP_URL", &mut self.worker.mcp.url);
-        env.string("MISAKAS_MCP_NAME", &mut self.worker.mcp.name);
+        env.path("CHOBITS_OMP_SESSION_DIR", &mut self.worker.omp.session_dir);
+        env.string("CHOBITS_OMP_PERMISSION", &mut self.worker.omp.permission);
+        self.worker.mcp.env_servers = env.text("CHOBITS_MCP_SERVERS");
+        env.string("CHOBITS_MCP_URL", &mut self.worker.mcp.url);
+        env.string("CHOBITS_MCP_NAME", &mut self.worker.mcp.name);
         env.trimmed_number(
-            "MISAKAS_MCP_TOOL_TIMEOUT_SECS",
+            "CHOBITS_MCP_TOOL_TIMEOUT_SECS",
             &mut self.worker.mcp.tool_timeout_secs,
         );
-        env.string("MISAKAS_BAO_MCP_URL", &mut self.openbao.mcp.url);
-        env.string("MISAKAS_BWRAP_BIN", &mut self.sandbox.bwrap_bin);
-        env.paths("MISAKAS_SANDBOX_MASK_PATHS", &mut self.sandbox.mask_paths);
+        env.string("CHOBITS_BAO_MCP_URL", &mut self.openbao.mcp.url);
+        env.string("CHOBITS_BWRAP_BIN", &mut self.sandbox.bwrap_bin);
+        env.paths("CHOBITS_SANDBOX_MASK_PATHS", &mut self.sandbox.mask_paths);
         env.paths(
-            "MISAKAS_HARNESS_STATE_DIRS",
+            "CHOBITS_HARNESS_STATE_DIRS",
             &mut self.sandbox.harness_state_dirs,
         );
         if let Some(socket) = env
-            .text("MISAKAS_SPIFFE_SOCKET")
+            .text("CHOBITS_SPIFFE_SOCKET")
             .or_else(|| env.text("SPIFFE_ENDPOINT_SOCKET"))
         {
             self.spiffe.socket = Some(socket);
         }
         env.list(
-            "MISAKAS_SPIFFE_TRUST_DOMAINS",
+            "CHOBITS_SPIFFE_TRUST_DOMAINS",
             &mut self.spiffe.trust_domains,
         );
         env.list(
-            "MISAKAS_SPIFFE_AUTO_ACCEPT_PEERS",
+            "CHOBITS_SPIFFE_AUTO_ACCEPT_PEERS",
             &mut self.spiffe.auto_accept_peers,
         );
-        env.string("MISAKAS_TLS_CERT", &mut self.spiffe.tls.cert);
-        env.string("MISAKAS_TLS_KEY", &mut self.spiffe.tls.key);
-        env.string("MISAKAS_TLS_BUNDLE", &mut self.spiffe.tls.bundle);
-        env.string("MISAKAS_BAO_URL", &mut self.openbao.url);
-        env.string("MISAKAS_BAO_CERT_ROLE", &mut self.openbao.cert_role);
-        env.string("MISAKAS_BAO_TOKEN", &mut self.openbao.token);
-        env.string("MISAKAS_BAO_CA_CERT", &mut self.openbao.ca_cert);
-        env.string("MISAKAS_BAO_SPIFFE_PATH", &mut self.openbao.spiffe_path);
+        env.string("CHOBITS_TLS_CERT", &mut self.spiffe.tls.cert);
+        env.string("CHOBITS_TLS_KEY", &mut self.spiffe.tls.key);
+        env.string("CHOBITS_TLS_BUNDLE", &mut self.spiffe.tls.bundle);
+        env.string("CHOBITS_BAO_URL", &mut self.openbao.url);
+        env.string("CHOBITS_BAO_CERT_ROLE", &mut self.openbao.cert_role);
+        env.string("CHOBITS_BAO_TOKEN", &mut self.openbao.token);
+        env.string("CHOBITS_BAO_CA_CERT", &mut self.openbao.ca_cert);
+        env.string("CHOBITS_BAO_SPIFFE_PATH", &mut self.openbao.spiffe_path);
         env.number(
-            "MISAKAS_BAO_APPROVAL_TIMEOUT_SECS",
+            "CHOBITS_BAO_APPROVAL_TIMEOUT_SECS",
             &mut self.openbao.approval_timeout_secs,
         );
         env.list(
-            "MISAKAS_BAO_ALLOWED_PREFIXES",
+            "CHOBITS_BAO_ALLOWED_PREFIXES",
             &mut self.openbao.allowed_prefixes,
         );
         env.string(
-            "MISAKAS_BAO_MCP_LISTEN_ADDR",
+            "CHOBITS_BAO_MCP_LISTEN_ADDR",
             &mut self.openbao.mcp.listen_addr,
         );
         env.flag(
-            "MISAKAS_BAO_MCP_ALLOW_NON_LOOPBACK",
+            "CHOBITS_BAO_MCP_ALLOW_NON_LOOPBACK",
             &mut self.openbao.mcp.allow_non_loopback,
         );
         env.number(
-            "MISAKAS_BAO_MCP_COMMAND_TIMEOUT_SECS",
+            "CHOBITS_BAO_MCP_COMMAND_TIMEOUT_SECS",
             &mut self.openbao.mcp.command_timeout_secs,
         );
-        env.string("MISAKAS_BAO_MCP_CALLER_ID", &mut self.openbao.mcp.caller_id);
-        env.string("MISAKAS_BAO_MCP_TOKEN", &mut self.openbao.mcp.token);
-        env.string("MISAKAS_BAO_GATE_URL", &mut self.openbao.gate.url);
+        env.string("CHOBITS_BAO_MCP_CALLER_ID", &mut self.openbao.mcp.caller_id);
+        env.string("CHOBITS_BAO_MCP_TOKEN", &mut self.openbao.mcp.token);
+        env.string("CHOBITS_BAO_GATE_URL", &mut self.openbao.gate.url);
         env.string(
-            "MISAKAS_BAO_GATE_SPIFFE_PATH",
+            "CHOBITS_BAO_GATE_SPIFFE_PATH",
             &mut self.openbao.gate.spiffe_path,
         );
         env.string(
-            "MISAKAS_BAO_GATE_TOKEN",
+            "CHOBITS_BAO_GATE_TOKEN",
             &mut self.openbao.gate.client_token,
         );
         env.string(
-            "MISAKAS_BAO_GATE_LISTEN_ADDR",
+            "CHOBITS_BAO_GATE_LISTEN_ADDR",
             &mut self.openbao.gate.listen_addr,
         );
         env.flag(
-            "MISAKAS_BAO_GATE_PLAINTEXT",
+            "CHOBITS_BAO_GATE_PLAINTEXT",
             &mut self.openbao.gate.plaintext,
         );
         env.string(
-            "MISAKAS_BAO_GATE_PUBLIC_URL",
+            "CHOBITS_BAO_GATE_PUBLIC_URL",
             &mut self.openbao.gate.public_url,
         );
         env.string(
-            "MISAKAS_BAO_GATE_AUDIT_LISTEN_ADDR",
+            "CHOBITS_BAO_GATE_AUDIT_LISTEN_ADDR",
             &mut self.openbao.gate.audit_listen_addr,
         );
         env.string(
-            "MISAKAS_BAO_APPROVER_TOKEN",
+            "CHOBITS_BAO_APPROVER_TOKEN",
             &mut self.openbao.gate.approver_token,
         );
         env.string(
-            "MISAKAS_GATE_DECISION_TOKEN",
+            "CHOBITS_GATE_DECISION_TOKEN",
             &mut self.openbao.gate.decision_token,
         );
         env.string(
-            "MISAKAS_GATE_AUDIT_TOKEN",
+            "CHOBITS_GATE_AUDIT_TOKEN",
             &mut self.openbao.gate.audit_token,
         );
         env.string(
-            "MISAKAS_IM_WEBHOOK_URL",
+            "CHOBITS_IM_WEBHOOK_URL",
             &mut self.openbao.gate.im_webhook_url,
         );
         env.string("RUST_LOG", &mut self.logging.filter);

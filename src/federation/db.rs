@@ -1,7 +1,7 @@
-//! SQLite database connectivity and v2 schema initialization for Misakas.
+//! SQLite database connectivity and v2 schema initialization for Chobits.
 //!
-//! Only the site's Misakas server accesses its SQLite database (`WAL` + `BEGIN IMMEDIATE` + `FKs`).
-//! Legacy `misakas_prompt_submissions` rows are never read or imported as queued work.
+//! Only the site's Chobits server accesses its SQLite database (`WAL` + `BEGIN IMMEDIATE` + `FKs`).
+//! Legacy `chobits_prompt_submissions` rows are never read or imported as queued work.
 
 use crate::federation::types::{FedError, FedResult};
 use anyhow::{Context, Result};
@@ -380,7 +380,7 @@ mod tests {
         let mut tx = db.begin_write().await.unwrap();
         sqlx::query(
             "INSERT INTO fed_harness_worker_leases (site_id, harness, worker_instance_id, worker_id, lease_expires_at)
-             VALUES ('site-a', 'codex', '880e8400-e29b-41d4-a716-446655440003', 'misaka-codex', 9999999999)",
+             VALUES ('site-a', 'codex', '880e8400-e29b-41d4-a716-446655440003', 'chobits-codex', 9999999999)",
         )
         .execute(&mut *tx)
         .await

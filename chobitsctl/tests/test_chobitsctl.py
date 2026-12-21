@@ -1,4 +1,4 @@
-"""Unit tests for misakactl schema, renderer, token writer, and status checks."""
+"""Unit tests for chobitsctl schema, renderer, token writer, and status checks."""
 
 from __future__ import annotations
 
@@ -21,10 +21,10 @@ from unittest import mock
 import click
 from click.testing import CliRunner
 
-from misakactl.cli import _KanidmClient, cli
-from misakactl.migrate import MigrationError, migrate_and_render
-from misakactl.render import HOSTS_BEGIN, HOSTS_END, render_stack, sync_local_hosts
-from misakactl.schema import (
+from chobitsctl.cli import _KanidmClient, cli
+from chobitsctl.migrate import MigrationError, migrate_and_render
+from chobitsctl.render import HOSTS_BEGIN, HOSTS_END, render_stack, sync_local_hosts
+from chobitsctl.schema import (
     default_config,
     get_dotted,
     load_config,
@@ -36,14 +36,14 @@ from misakactl.schema import (
 
 def _populated_config(root: Path) -> dict:
     cfg = default_config()
-    cfg["domain"] = "misakas.example.com"
+    cfg["domain"] = "chobits.example.com"
     cfg["idp_domain"] = "id.example.com"
     cfg["site"]["id"] = "site-a"
     cfg["site"]["state_dir"] = str(root / "state")
     cfg["site"]["runtime_dir"] = str(root / "run")
     cfg["site"]["workspaces_dir"] = str(root / "workspaces")
     cfg["site"]["worker_token"] = "a" * 64
-    cfg["site"]["admins"] = ["oidc:https://id.example.com/oauth2/openid/misakas|uuid-1"]
+    cfg["site"]["admins"] = ["oidc:https://id.example.com/oauth2/openid/chobits|uuid-1"]
     cfg["acme"]["email"] = "admin@example.com"
     cfg["acme"]["provider"] = "cloudflare"
     cfg["acme"]["token_env_var"] = "CF_DNS_API_TOKEN"
@@ -67,7 +67,7 @@ class _UnixServer(socketserver.UnixStreamServer):
     allow_reuse_address = True
 
 
-class MisakactlTests(unittest.TestCase):
+class ChobitsctlTests(unittest.TestCase):
     def test_defaults_validate_non_strict_and_fail_strict(self) -> None:
         cfg = default_config()
         self.assertEqual(validate_config(cfg, strict=False), [])
@@ -109,7 +109,7 @@ class MisakactlTests(unittest.TestCase):
             self.assertEqual(
                 set(written.keys()),
                 {
-                    "misakas.json",
+                    "chobits.json",
                     "kanidm.toml",
                     "kanidm-provision.json",
                     "oauth2-proxy.cfg",
@@ -119,26 +119,26 @@ class MisakactlTests(unittest.TestCase):
             )
 
             prov_doc = json.loads(written["kanidm-provision.json"].read_text(encoding="utf-8"))
-            self.assertFalse(prov_doc["groups"]["misakas_users"]["overwriteMembers"])
-            self.assertTrue(prov_doc["groups"]["misakas_users"]["present"])
+            self.assertFalse(prov_doc["groups"]["chobits_users"]["overwriteMembers"])
+            self.assertTrue(prov_doc["groups"]["chobits_users"]["present"])
             self.assertEqual(
-                prov_doc["systems"]["oauth2"]["misakas"]["basicSecretFile"],
+                prov_doc["systems"]["oauth2"]["chobits"]["basicSecretFile"],
                 str(root / "creds" / "oauth2-client-secret"),
             )
             self.assertEqual(
-                prov_doc["systems"]["oauth2"]["misakas"]["originUrl"],
-                "https://misakas.example.com/oauth2/callback",
+                prov_doc["systems"]["oauth2"]["chobits"]["originUrl"],
+                "https://chobits.example.com/oauth2/callback",
             )
 
-            misakas_doc = json.loads(written["misakas.json"].read_text(encoding="utf-8"))
-            self.assertEqual(misakas_doc["site"]["id"], "site-a")
-            self.assertEqual(misakas_doc["worker"]["token"], "a" * 64)
-            self.assertEqual(written["misakas.json"].stat().st_mode & 0o777, 0o640)
+            chobits_doc = json.loads(written["chobits.json"].read_text(encoding="utf-8"))
+            self.assertEqual(chobits_doc["site"]["id"], "site-a")
+            self.assertEqual(chobits_doc["worker"]["token"], "a" * 64)
+            self.assertEqual(written["chobits.json"].stat().st_mode & 0o777, 0o640)
             self.assertEqual(
-                misakas_doc["site"]["http"]["proxy_socket"],
+                chobits_doc["site"]["http"]["proxy_socket"],
                 str(root / "run" / "proxy" / "http.sock"),
             )
-            self.assertFalse(misakas_doc["site"]["workers"]["managed"])
+            self.assertFalse(chobits_doc["site"]["workers"]["managed"])
 
             kanidm_doc = tomllib.loads(written["kanidm.toml"].read_text(encoding="utf-8"))
             self.assertEqual(kanidm_doc["domain"], "id.example.com")
@@ -149,11 +149,11 @@ class MisakactlTests(unittest.TestCase):
             self.assertIn("cookie_secure = true", o2p_text)
 
             caddy_text = written["Caddyfile"].read_text(encoding="utf-8")
-            self.assertIn("request_header -x-misakas-*", caddy_text)
+            self.assertIn("request_header -x-chobits-*", caddy_text)
             self.assertIn("request_header -x-auth-*", caddy_text)
             self.assertIn("flush_interval -1", caddy_text)
             self.assertIn(f"reverse_proxy unix/{root / 'run' / 'proxy' / 'http.sock'}", caddy_text)
-            self.assertIn(f"tls {root / 'acme' / 'certificates' / 'misakas.example.com.crt'}", caddy_text)
+            self.assertIn(f"tls {root / 'acme' / 'certificates' / 'chobits.example.com.crt'}", caddy_text)
 
             cfg["caddy"]["enabled"] = False
             written_disabled = render_stack(cfg, out_dir)
@@ -203,8 +203,8 @@ class MisakactlTests(unittest.TestCase):
 
                 runner = CliRunner()
                 with (
-                    mock.patch("misakactl.cli._systemd_unit_state", return_value=("active", "running")),
-                    mock.patch("misakactl.cli._check_udp53_interception", return_value=(False, "ok")),
+                    mock.patch("chobitsctl.cli._systemd_unit_state", return_value=("active", "running")),
+                    mock.patch("chobitsctl.cli._check_udp53_interception", return_value=(False, "ok")),
                 ):
                     res = runner.invoke(cli, ["--config", str(cfg_path), "status", "--json"])
                     text_res = runner.invoke(cli, ["--config", str(cfg_path), "status"])
@@ -219,7 +219,7 @@ class MisakactlTests(unittest.TestCase):
                 by_name = {c["name"]: c for c in report["components"]}
                 self.assertTrue(by_name["kanidm"]["healthy"])
                 self.assertTrue(by_name["oauth2-proxy"]["healthy"])
-                self.assertTrue(by_name["misakas"]["healthy"])
+                self.assertTrue(by_name["chobits"]["healthy"])
                 self.assertFalse(by_name["caddy"]["enabled"])
 
                 self.assertEqual(text_res.exit_code, 0, text_res.output)
@@ -247,12 +247,12 @@ class MisakactlTests(unittest.TestCase):
 
             runner = CliRunner()
             with (
-                mock.patch("misakactl.cli.sync_local_hosts", return_value=False),
-                mock.patch("misakactl.cli._prepare_runtime_credentials"),
-                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock,
-                mock.patch("misakactl.cli.socket.getaddrinfo", return_value=[]),
+                mock.patch("chobitsctl.cli.sync_local_hosts", return_value=False),
+                mock.patch("chobitsctl.cli._prepare_runtime_credentials"),
+                mock.patch("chobitsctl.cli._bootstrap_kanidm") as boot_mock,
+                mock.patch("chobitsctl.cli.socket.getaddrinfo", return_value=[]),
                 mock.patch(
-                    "misakactl.cli.subprocess.run",
+                    "chobitsctl.cli.subprocess.run",
                     return_value=mock.Mock(returncode=0),
                 ) as run_mock,
             ):
@@ -266,29 +266,29 @@ class MisakactlTests(unittest.TestCase):
             self.assertEqual(
                 [call.args[0] for call in run_mock.call_args_list],
                 [
-                    ["systemctl", "start", "misakas-acme.service"],
+                    ["systemctl", "start", "chobits-acme.service"],
                     [
                         "systemctl",
                         "start",
-                        "misakas-kanidm.service",
-                        "misakas-caddy.service",
-                        "misakas-acme.timer",
+                        "chobits-kanidm.service",
+                        "chobits-caddy.service",
+                        "chobits-acme.timer",
                     ],
                     [
                         "systemctl",
                         "start",
-                        "misakas-oauth2-proxy.service",
-                        "misakas.service",
+                        "chobits-oauth2-proxy.service",
+                        "chobits.service",
                     ],
                 ],
             )
 
             with (
-                mock.patch("misakactl.cli.sync_local_hosts", return_value=False),
-                mock.patch("misakactl.cli._prepare_runtime_credentials"),
-                mock.patch("misakactl.cli._bootstrap_kanidm"),
+                mock.patch("chobitsctl.cli.sync_local_hosts", return_value=False),
+                mock.patch("chobitsctl.cli._prepare_runtime_credentials"),
+                mock.patch("chobitsctl.cli._bootstrap_kanidm"),
                 mock.patch(
-                    "misakactl.cli.subprocess.run",
+                    "chobitsctl.cli.subprocess.run",
                     return_value=mock.Mock(returncode=1),
                 ) as fail_mock,
             ):
@@ -298,10 +298,10 @@ class MisakactlTests(unittest.TestCase):
                 )
 
             self.assertNotEqual(fail_res.exit_code, 0)
-            self.assertIn("journalctl -u misakas-acme", fail_res.output)
+            self.assertIn("journalctl -u chobits-acme", fail_res.output)
             self.assertEqual(
                 [call.args[0] for call in fail_mock.call_args_list],
-                [["systemctl", "start", "misakas-acme.service"]],
+                [["systemctl", "start", "chobits-acme.service"]],
             )
 
     def test_up_skips_acme_service_when_certs_present(self) -> None:
@@ -314,7 +314,7 @@ class MisakactlTests(unittest.TestCase):
 
             certs_dir = root / "acme" / "certificates"
             certs_dir.mkdir(parents=True, exist_ok=True)
-            for host in ("misakas.example.com", "id.example.com"):
+            for host in ("chobits.example.com", "id.example.com"):
                 (certs_dir / f"{host}.crt").write_text("crt", encoding="utf-8")
                 (certs_dir / f"{host}.key").write_text("key", encoding="utf-8")
 
@@ -327,12 +327,12 @@ class MisakactlTests(unittest.TestCase):
 
             runner = CliRunner()
             with (
-                mock.patch("misakactl.cli.sync_local_hosts", return_value=False),
-                mock.patch("misakactl.cli._prepare_runtime_credentials"),
-                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock,
-                mock.patch("misakactl.cli.socket.getaddrinfo", return_value=[]),
+                mock.patch("chobitsctl.cli.sync_local_hosts", return_value=False),
+                mock.patch("chobitsctl.cli._prepare_runtime_credentials"),
+                mock.patch("chobitsctl.cli._bootstrap_kanidm") as boot_mock,
+                mock.patch("chobitsctl.cli.socket.getaddrinfo", return_value=[]),
                 mock.patch(
-                    "misakactl.cli.subprocess.run",
+                    "chobitsctl.cli.subprocess.run",
                     return_value=mock.Mock(returncode=0),
                 ) as run_mock,
             ):
@@ -349,15 +349,15 @@ class MisakactlTests(unittest.TestCase):
                     [
                         "systemctl",
                         "start",
-                        "misakas-kanidm.service",
-                        "misakas-caddy.service",
-                        "misakas-acme.timer",
+                        "chobits-kanidm.service",
+                        "chobits-caddy.service",
+                        "chobits-acme.timer",
                     ],
                     [
                         "systemctl",
                         "start",
-                        "misakas-oauth2-proxy.service",
-                        "misakas.service",
+                        "chobits-oauth2-proxy.service",
+                        "chobits.service",
                     ],
                 ],
             )
@@ -376,7 +376,7 @@ class MisakactlTests(unittest.TestCase):
             self.assertTrue(sync_local_hosts(cfg, hosts_path=hosts))
             text = hosts.read_text(encoding="utf-8")
             self.assertIn(HOSTS_BEGIN, text)
-            self.assertIn("127.0.0.1 misakas.example.com id.example.com", text)
+            self.assertIn("127.0.0.1 chobits.example.com id.example.com", text)
             self.assertIn(HOSTS_END, text)
 
             # Replacing an existing symlink replaces it atomically with a regular file.
@@ -384,7 +384,7 @@ class MisakactlTests(unittest.TestCase):
             link_hosts.symlink_to(root / "nonexistent-target")
             self.assertTrue(sync_local_hosts(cfg, hosts_path=link_hosts))
             self.assertFalse(link_hosts.is_symlink())
-            self.assertIn("127.0.0.1 misakas.example.com id.example.com", link_hosts.read_text(encoding="utf-8"))
+            self.assertIn("127.0.0.1 chobits.example.com id.example.com", link_hosts.read_text(encoding="utf-8"))
 
             cfg["local_hosts"] = False
             self.assertTrue(sync_local_hosts(cfg, hosts_path=hosts))
@@ -405,7 +405,7 @@ class MisakactlTests(unittest.TestCase):
             token_path.write_text("dns-secret\n", encoding="utf-8")
 
             runner = CliRunner()
-            with mock.patch("misakactl.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as run_mock:
+            with mock.patch("chobitsctl.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as run_mock:
                 res = runner.invoke(
                     cli,
                     ["--config", str(cfg_path), "acme-renew", "--no-reload"],
@@ -435,8 +435,8 @@ class MisakactlTests(unittest.TestCase):
 
             runner = CliRunner()
             with (
-                mock.patch("misakactl.cli._wait_for_tcp", return_value=True),
-                mock.patch("misakactl.cli.subprocess.run", side_effect=fake_run) as run_mock,
+                mock.patch("chobitsctl.cli._wait_for_tcp", return_value=True),
+                mock.patch("chobitsctl.cli.subprocess.run", side_effect=fake_run) as run_mock,
             ):
                 res1 = runner.invoke(
                     cli,
@@ -479,7 +479,7 @@ class MisakactlTests(unittest.TestCase):
             runner = CliRunner()
             first_stdin = "\n".join(
                 [
-                    "misakas.example.com",
+                    "chobits.example.com",
                     "id.example.com",
                     "admin@example.com",
                     "cloudflare",
@@ -492,13 +492,13 @@ class MisakactlTests(unittest.TestCase):
                 ]
             ) + "\n"
             with (
-                mock.patch("misakactl.schema.default_config", return_value=defaults),
-                mock.patch("misakactl.cli._check_udp53_interception", return_value=(True, "intercepted")),
-                mock.patch("misakactl.cli.sync_local_hosts", return_value=True) as hosts_mock,
-                mock.patch("misakactl.cli._prepare_runtime_credentials") as prep_mock,
-                mock.patch("misakactl.cli._probe_tcp", return_value=(True, "ok")),
-                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock,
-                mock.patch("misakactl.cli._acme_renew") as acme_mock,
+                mock.patch("chobitsctl.schema.default_config", return_value=defaults),
+                mock.patch("chobitsctl.cli._check_udp53_interception", return_value=(True, "intercepted")),
+                mock.patch("chobitsctl.cli.sync_local_hosts", return_value=True) as hosts_mock,
+                mock.patch("chobitsctl.cli._prepare_runtime_credentials") as prep_mock,
+                mock.patch("chobitsctl.cli._probe_tcp", return_value=(True, "ok")),
+                mock.patch("chobitsctl.cli._bootstrap_kanidm") as boot_mock,
+                mock.patch("chobitsctl.cli._acme_renew") as acme_mock,
             ):
                 res = runner.invoke(
                     cli,
@@ -524,17 +524,17 @@ class MisakactlTests(unittest.TestCase):
             self.assertEqual(len(worker_tok), 64)
             self.assertTrue(all(c in "0123456789abcdef" for c in worker_tok))
 
-            misakas_doc = json.loads((out_dir / "misakas.json").read_text(encoding="utf-8"))
-            self.assertEqual(misakas_doc["worker"]["token"], worker_tok)
+            chobits_doc = json.loads((out_dir / "chobits.json").read_text(encoding="utf-8"))
+            self.assertEqual(chobits_doc["worker"]["token"], worker_tok)
 
             # Rerun configure: pressing Enter keeps all previous values & tokens, skips
             # bootstrap-kanidm, and runs acme-renew once.
             rerun_stdin = "\n" * 9  # 6 prompts + local_hosts + empty DNS token + render confirm default Y
             with (
-                mock.patch("misakactl.cli.sync_local_hosts", return_value=True) as hosts_mock2,
-                mock.patch("misakactl.cli._prepare_runtime_credentials") as prep_mock2,
-                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock2,
-                mock.patch("misakactl.cli._acme_renew") as acme_mock2,
+                mock.patch("chobitsctl.cli.sync_local_hosts", return_value=True) as hosts_mock2,
+                mock.patch("chobitsctl.cli._prepare_runtime_credentials") as prep_mock2,
+                mock.patch("chobitsctl.cli._bootstrap_kanidm") as boot_mock2,
+                mock.patch("chobitsctl.cli._acme_renew") as acme_mock2,
             ):
                 res2 = runner.invoke(
                     cli,
@@ -549,7 +549,7 @@ class MisakactlTests(unittest.TestCase):
             acme_mock2.assert_called_once()
 
             saved2 = load_config(cfg_path)
-            self.assertEqual(saved2["domain"], "misakas.example.com")
+            self.assertEqual(saved2["domain"], "chobits.example.com")
             self.assertEqual(saved2["site"]["id"], "laptop")
             self.assertEqual(saved2["site"]["worker_token"], worker_tok)
             self.assertEqual(token_path.read_text(encoding="utf-8"), "super-secret-dns-token\n")
@@ -562,7 +562,7 @@ class MisakactlTests(unittest.TestCase):
             runner = CliRunner()
             stdin_data = "\n".join(
                 [
-                    "misakas.example.com",
+                    "chobits.example.com",
                     "id.example.com",
                     "admin@example.com",
                     "cloudflare",
@@ -574,9 +574,9 @@ class MisakactlTests(unittest.TestCase):
                 ]
             ) + "\n"
             with (
-                mock.patch("misakactl.cli._check_udp53_interception", return_value=(False, "ok")),
-                mock.patch("misakactl.cli._bootstrap_kanidm") as boot_mock,
-                mock.patch("misakactl.cli._acme_renew") as acme_mock,
+                mock.patch("chobitsctl.cli._check_udp53_interception", return_value=(False, "ok")),
+                mock.patch("chobitsctl.cli._bootstrap_kanidm") as boot_mock,
+                mock.patch("chobitsctl.cli._acme_renew") as acme_mock,
             ):
                 res = runner.invoke(
                     cli,
@@ -603,7 +603,7 @@ class MisakactlTests(unittest.TestCase):
             token_path.write_text("dns-secret\n", encoding="utf-8")
 
             runner = CliRunner()
-            with mock.patch("misakactl.cli._acme_renew") as acme_mock:
+            with mock.patch("chobitsctl.cli._acme_renew") as acme_mock:
                 # Changing ACME setting triggers acme-renew once and re-renders.
                 r1 = runner.invoke(
                     cli,
@@ -649,7 +649,7 @@ class MisakactlTests(unittest.TestCase):
                 sys.executable,
                 "-c",
                 (
-                    "import json; from misakactl.cli import _prompt_secret_masked; "
+                    "import json; from chobitsctl.cli import _prompt_secret_masked; "
                     "val = _prompt_secret_masked('Token: '); "
                     "print('RESULT=' + json.dumps(val))"
                 ),
@@ -750,7 +750,7 @@ class MisakactlTests(unittest.TestCase):
             def close(self):
                 pass
 
-        with mock.patch("misakactl.cli.http.client.HTTPSConnection", _FakeConn):
+        with mock.patch("chobitsctl.cli.http.client.HTTPSConnection", _FakeConn):
             client = _KanidmClient("127.0.0.1", 8443)
             tok = client.authenticate_password("idm_admin", "secret-pass")
             self.assertEqual(tok, "bearer-tok-999")
@@ -803,12 +803,12 @@ class MisakactlTests(unittest.TestCase):
                         return 200, {}, {}
                     if method == "PUT" and path.startswith("/v1/person/alice/_attr/"):
                         return 200, {}, {}
-                    if method == "GET" and path == "/v1/group/misakas_users":
-                        attrs = {"name": ["misakas_users"]}
+                    if method == "GET" and path == "/v1/group/chobits_users":
+                        attrs = {"name": ["chobits_users"]}
                         if state["members"]:
                             attrs["member"] = list(state["members"])
                         return 200, {}, {"attrs": attrs}
-                    if method == "POST" and path == "/v1/group/misakas_users/_attr/member":
+                    if method == "POST" and path == "/v1/group/chobits_users/_attr/member":
                         state["members"].extend(body)
                         return 200, {}, {}
                     if method == "GET" and path == "/v1/person/alice/_credential/_update_intent/3600":
@@ -817,10 +817,10 @@ class MisakactlTests(unittest.TestCase):
 
             runner = CliRunner()
             with (
-                mock.patch("misakactl.cli._open_kanidm_client", return_value=_FakeClient()),
-                mock.patch("misakactl.cli.shutil.which", return_value="/bin/systemctl"),
-                mock.patch("misakactl.cli._systemd_unit_state", return_value=("active", "running")),
-                mock.patch("misakactl.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as sub_mock,
+                mock.patch("chobitsctl.cli._open_kanidm_client", return_value=_FakeClient()),
+                mock.patch("chobitsctl.cli.shutil.which", return_value="/bin/systemctl"),
+                mock.patch("chobitsctl.cli._systemd_unit_state", return_value=("active", "running")),
+                mock.patch("chobitsctl.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as sub_mock,
             ):
                 res1 = runner.invoke(
                     cli,
@@ -842,19 +842,19 @@ class MisakactlTests(unittest.TestCase):
                 self.assertEqual(res1.exit_code, 0, res1.output)
                 self.assertIn("Created user 'alice'.", res1.output)
                 self.assertIn(
-                    "Granted admin role: oidc:https://id.example.com/oauth2/openid/misakas|11111111-2222-3333-4444-555555555555",
+                    "Granted admin role: oidc:https://id.example.com/oauth2/openid/chobits|11111111-2222-3333-4444-555555555555",
                     res1.output,
                 )
                 self.assertIn("https://id.example.com/ui/reset?token=reset-tok-123", res1.output)
-                sub_mock.assert_called_once_with(["systemctl", "restart", "misakas.service"], check=True)
+                sub_mock.assert_called_once_with(["systemctl", "restart", "chobits.service"], check=True)
 
                 saved = load_config(cfg_path)
                 self.assertEqual(
                     saved["site"]["admins"],
-                    ["oidc:https://id.example.com/oauth2/openid/misakas|11111111-2222-3333-4444-555555555555"],
+                    ["oidc:https://id.example.com/oauth2/openid/chobits|11111111-2222-3333-4444-555555555555"],
                 )
-                misakas_json = json.loads((out_dir / "misakas.json").read_text(encoding="utf-8"))
-                self.assertEqual(misakas_json["site"]["admins"], saved["site"]["admins"])
+                chobits_json = json.loads((out_dir / "chobits.json").read_text(encoding="utf-8"))
+                self.assertEqual(chobits_json["site"]["admins"], saved["site"]["admins"])
 
                 state["calls"].clear()
                 res2 = runner.invoke(
@@ -880,7 +880,7 @@ class MisakactlTests(unittest.TestCase):
                 sub_mock.assert_called_once()
                 call_pairs = [(m, p) for m, p, _ in state["calls"]]
                 self.assertNotIn(("POST", "/v1/person"), call_pairs)
-                self.assertNotIn(("POST", "/v1/group/misakas_users/_attr/member"), call_pairs)
+                self.assertNotIn(("POST", "/v1/group/chobits_users/_attr/member"), call_pairs)
 
     def test_user_reset_existing_and_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -901,7 +901,7 @@ class MisakactlTests(unittest.TestCase):
                     raise AssertionError(f"Unexpected call: {method} {path}")
 
             runner = CliRunner()
-            with mock.patch("misakactl.cli._open_kanidm_client", return_value=_FakeClient()):
+            with mock.patch("chobitsctl.cli._open_kanidm_client", return_value=_FakeClient()):
                 ok_res = runner.invoke(
                     cli,
                     ["--config", str(cfg_path), "--output-dir", str(out_dir), "user", "reset", "alice", "--ttl", "600"],
@@ -949,7 +949,7 @@ class MisakactlTests(unittest.TestCase):
             # Simulate an older pre-worker_token / pre-propagation_wait stack.toml with
             # loose permissions (0644), an obsolete top-level + section key, and custom extra_config.
             old_toml = f"""\
-domain = "misakas.example.com"
+domain = "chobits.example.com"
 idp_domain = "id.example.com"
 legacy_top_key = "drop-me"
 
@@ -1001,14 +1001,14 @@ secrets_file = "{root / 'creds' / 'oauth2-proxy.env'}"
             self.assertEqual(migrated["site"]["extra_config"], {"custom_nested": "keep-me"})
             self.assertEqual(validate_config(migrated, strict=True), [])
 
-            misakas_json_path = out_dir / "misakas.json"
-            self.assertEqual(misakas_json_path.stat().st_mode & 0o777, 0o640)
-            misakas_doc = json.loads(misakas_json_path.read_text(encoding="utf-8"))
-            self.assertEqual(misakas_doc["worker"]["token"], legacy_tok)
+            chobits_json_path = out_dir / "chobits.json"
+            self.assertEqual(chobits_json_path.stat().st_mode & 0o777, 0o640)
+            chobits_doc = json.loads(chobits_json_path.read_text(encoding="utf-8"))
+            self.assertEqual(chobits_doc["worker"]["token"], legacy_tok)
             self.assertEqual(len(res.rendered_files), 6)
 
             # Second run must be completely idempotent: zero writes, zero new backups.
-            inode_before = misakas_json_path.stat().st_ino
+            inode_before = chobits_json_path.stat().st_ino
             cfg_inode_before = cfg_path.stat().st_ino
             backups_before = sorted(root.glob("stack.toml.bak.*"))
 
@@ -1018,7 +1018,7 @@ secrets_file = "{root / 'creds' / 'oauth2-proxy.env'}"
             self.assertIsNone(res2.backup_path)
             self.assertEqual(res2.rendered_files, [])
             self.assertFalse(res2.hosts_updated)
-            self.assertEqual(misakas_json_path.stat().st_ino, inode_before)
+            self.assertEqual(chobits_json_path.stat().st_ino, inode_before)
             self.assertEqual(cfg_path.stat().st_ino, cfg_inode_before)
             self.assertEqual(sorted(root.glob("stack.toml.bak.*")), backups_before)
 
@@ -1043,7 +1043,7 @@ secrets_file = "{root / 'creds' / 'oauth2-proxy.env'}"
             tok = migrated["site"]["worker_token"]
             self.assertEqual(len(tok), 64)
             self.assertTrue(all(c in "0123456789abcdef" for c in tok))
-            self.assertIn("127.0.0.1 misakas.example.com id.example.com", hosts_path.read_text(encoding="utf-8"))
+            self.assertIn("127.0.0.1 chobits.example.com id.example.com", hosts_path.read_text(encoding="utf-8"))
 
             # Idempotent hosts sync on second call.
             res2 = migrate_and_render(cfg_path, out_dir, hosts_path=hosts_path)
@@ -1056,7 +1056,7 @@ secrets_file = "{root / 'creds' / 'oauth2-proxy.env'}"
             cfg_path = root / "stack.toml"
             out_dir = root / "generated"
             out_dir.mkdir(parents=True)
-            sentinel = out_dir / "misakas.json"
+            sentinel = out_dir / "chobits.json"
             sentinel.write_text('{"keep":"me"}\n', encoding="utf-8")
 
             cfg_path.write_text('domain = ""\nidp_domain = ""\n', encoding="utf-8")
@@ -1168,7 +1168,7 @@ secrets_file = "{root / 'creds' / 'oauth2-proxy.env'}"
             self.assertNotIn("obsolete_key", cfg_target.read_text(encoding="utf-8"))
             self.assertNotIn("obsolete_key", load_config(cfg_target))
             self.assertEqual(len(list(persist_dir.glob("stack.toml.bak.*"))), 1)
-            self.assertTrue((out_dir / "misakas.json").is_file())
+            self.assertTrue((out_dir / "chobits.json").is_file())
 
             # 2. Read-only symlink (declarative /nix/store-style)
             store_dir = root / "store"
@@ -1191,7 +1191,7 @@ secrets_file = "{root / 'creds' / 'oauth2-proxy.env'}"
             self.assertTrue(any("read-only" in w for w in ro_res.warnings), ro_res.warnings)
             self.assertTrue(ro_link.is_symlink())
             self.assertEqual(ro_target.read_text(encoding="utf-8"), ro_text)
-            self.assertTrue((out_dir_ro / "misakas.json").is_file())
+            self.assertTrue((out_dir_ro / "chobits.json").is_file())
 
             ro_res2 = migrate_and_render(ro_link, out_dir_ro, sync_hosts=False)
             self.assertEqual(ro_res2.status, "unchanged")

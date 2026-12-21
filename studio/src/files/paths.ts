@@ -1,5 +1,5 @@
 /**
- * Paths across POSIX (`/`), Windows (`C:\` / `\\server\share\`), and `misaka-file://` URIs.
+ * Paths across POSIX (`/`), Windows (`C:\` / `\\server\share\`), and `chobits-file://` URIs.
  */
 export function isWindows(path: string): boolean {
   return /^[A-Za-z]:[\\/]/.test(path) || /^\\\\[^\\]/.test(path);

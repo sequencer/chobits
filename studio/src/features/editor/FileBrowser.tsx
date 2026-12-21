@@ -394,7 +394,7 @@ export function FileBrowser({
         {single && relPath && canTalk && (
           <Item
             className="menu-item"
-            onSelect={() => insertTextIntoComposer(thread.id, `misaka-file://${relPath} `)}
+            onSelect={() => insertTextIntoComposer(thread.id, `chobits-file://${relPath} `)}
           >
             <AtSign size={14} aria-hidden="true" />
             {t('ctxMention')}

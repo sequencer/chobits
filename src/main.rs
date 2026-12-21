@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
-use misakas::cli::{
+use chobits::cli::{
     CliCommand, help_text, parse_args, run_configure, run_peer_command, run_share_command,
     runtime_wrapper_dirs,
 };
-use misakas::config::Settings;
-use misakas::spiffe::SpiffeTransport;
-use misakas::supervisor::WorkerSupervisor;
+use chobits::config::Settings;
+use chobits::spiffe::SpiffeTransport;
+use chobits::supervisor::WorkerSupervisor;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use tower_http::services::{ServeDir, ServeFile};
@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         CliCommand::Version => {
-            println!("misakas {}", env!("CARGO_PKG_VERSION"));
+            println!("chobits {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         CliCommand::Configure(args) => {
@@ -88,7 +88,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
+async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     let mut config = Settings::load_from_path(serve_args.config.as_deref())?;
     config.apply_cli_serve_overrides(
         serve_args.listen.as_deref(),
@@ -99,7 +99,7 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
         serve_args.no_workers,
     );
 
-    misakas::init_logging(config.log_filter())?;
+    chobits::init_logging(config.log_filter())?;
 
     let site = config.site()?;
     site.validate_worker_token()?;
@@ -134,8 +134,8 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
     };
 
     let endpoint_addr = peer_local_addr.unwrap_or(local_addr);
-    let engine = misakas::federation::FederationEngine::open(
-        misakas::federation::SiteConfig::from_settings(&site, endpoint_addr, &transport),
+    let engine = chobits::federation::FederationEngine::open(
+        chobits::federation::SiteConfig::from_settings(&site, endpoint_addr, &transport),
     )
     .await?;
     let _bg = engine.spawn_background_tasks();
@@ -165,14 +165,14 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
         .or_else(|| resolve_studio_dist(Some(Path::new("studio/dist"))));
     // Split local authority: reverse-proxy Unix socket for human/Studio traffic,
     // loopback TCP listener strictly for workers & per-turn agent tokens (§2.3).
-    let mut proxy_app = misakas::federation::http::proxy_routes(engine.clone())
+    let mut proxy_app = chobits::federation::http::proxy_routes(engine.clone())
         .merge(local_ui_support_routes(explicit_studio_dist.is_none()))
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
     if let Some((studio_dist, studio_index)) = explicit_studio_dist {
         proxy_app = proxy_app
             .fallback_service(ServeDir::new(&studio_dist).fallback(ServeFile::new(studio_index)));
     }
-    let worker_agent_app = misakas::federation::http::worker_agent_routes(engine.clone())
+    let worker_agent_app = chobits::federation::http::worker_agent_routes(engine.clone())
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
 
     #[cfg(unix)]
@@ -180,7 +180,7 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
 
     match (peer_listener, peer_local_addr, transport.svid) {
         (Some(peer_listener), Some(peer_addr), Some(svid)) => {
-            let peer_app = misakas::federation::http::peer_routes(engine)
+            let peer_app = chobits::federation::http::peer_routes(engine)
                 .layer(DefaultBodyLimit::max(site.max_body_bytes));
             tracing::info!(
                 worker_address = %local_addr,
@@ -196,7 +196,7 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
                 serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
                 async move {
                     tokio::select! {
-                        res = misakas::spiffe::serve_axum_with_spiffe_mtls(
+                        res = chobits::spiffe::serve_axum_with_spiffe_mtls(
                             peer_listener,
                             peer_app,
                             svid,
@@ -214,7 +214,7 @@ async fn run_serve(serve_args: misakas::cli::ServeArgs) -> Result<()> {
                     serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
                     async move {
                         tokio::select! {
-                            res = misakas::spiffe::serve_axum_with_spiffe_mtls(
+                            res = chobits::spiffe::serve_axum_with_spiffe_mtls(
                                 peer_listener,
                                 peer_app,
                                 svid,
@@ -335,7 +335,7 @@ fn local_ui_support_routes(serve_unmounted_placeholder: bool) -> axum::Router {
         (
             StatusCode::OK,
             [(CONTENT_TYPE, "text/html; charset=utf-8")],
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Misakas Studio — Misakas Console</title></head><body>Misakas Studio bundle not mounted; build studio/dist.</body></html>",
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Chobits Studio — Chobits Console</title></head><body>Chobits Studio bundle not mounted; build studio/dist.</body></html>",
         )
     }
     let mut router = Router::new();
@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn studio_dist_resolution_checks_index_html() {
-        let root = std::env::temp_dir().join(format!("misakas-studio-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("chobits-studio-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 

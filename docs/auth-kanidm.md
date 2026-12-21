@@ -1,19 +1,19 @@
 # WebAuthn Authentication with Kanidm, oauth2-proxy, and Caddy (NixOS)
 
-Misakas delegates human login and passkey management (iPhone Face ID, YubiKey) to an external OIDC
+Chobits delegates human login and passkey management (iPhone Face ID, YubiKey) to an external OIDC
 Identity Provider behind a reverse auth proxy on a Unix domain socket:
 
 ```text
 Browser (Face ID / YubiKey)
   └─HTTPS─► Caddy (TLS + header stripping + forward_auth)
               ├─subrequest─► oauth2-proxy ──OIDC──► Kanidm (passkey-only)
-              └─unix socket─► /run/misakas/proxy/http.sock (x-auth-issuer, x-auth-subject)
+              └─unix socket─► /run/chobits/proxy/http.sock (x-auth-issuer, x-auth-subject)
 ```
 
-- `misakas` listens on `/run/misakas/proxy/http.sock` (`2750 misakas:misakas-proxy`) for human/Studio
-  requests and `127.0.0.1:8787` strictly for workers (`MISAKAS_WORKER_TOKEN`) and per-turn `agent_token`s.
-- No shared `MISAKAS_AUTH_PROXY_TOKEN` is needed on the Unix socket because the kernel restricts socket
-  access to `misakas-proxy`, and `bubblewrap` masks `/run/misakas` from agent turns.
+- `chobits` listens on `/run/chobits/proxy/http.sock` (`2750 chobits:chobits-proxy`) for human/Studio
+  requests and `127.0.0.1:8787` strictly for workers (`CHOBITS_WORKER_TOKEN`) and per-turn `agent_token`s.
+- No shared `CHOBITS_AUTH_PROXY_TOKEN` is needed on the Unix socket because the kernel restricts socket
+  access to `chobits-proxy`, and `bubblewrap` masks `/run/chobits` from agent turns.
 
 ---
 
@@ -25,9 +25,9 @@ Replace `team.example.com`, `id.team.example.com`, and the admin Kanidm UUID wit
 { config, pkgs, ... }:
 
 let
-  domain = "misakas.team.example.com";
+  domain = "chobits.team.example.com";
   idpDomain = "id.team.example.com";
-  kanidmIssuer = "https://${idpDomain}/oauth2/openid/misakas";
+  kanidmIssuer = "https://${idpDomain}/oauth2/openid/chobits";
 in
 {
   # 1. Kanidm (passkey-first OIDC IdP)
@@ -43,26 +43,26 @@ in
     enableClient = false;
     provision = {
       enable = true;
-      groups.misakas_users = { };
+      groups.chobits_users = { };
       persons.alice = {
         displayName = "Alice";
         mail = "alice@team.example.com";
-        groups = [ "misakas_users" ];
+        groups = [ "chobits_users" ];
       };
-      systems.oauth2.misakas = {
-        displayName = "Misakas Studio";
+      systems.oauth2.chobits = {
+        displayName = "Chobits Studio";
         originUrl = "https://${domain}/oauth2/callback";
         originLanding = "https://${domain}/";
-        scopeMaps.misakas_users = [ "openid" "profile" "email" ];
-        # Obtain the generated secret with `kanidm system oauth2 show-basic-secret misakas`
+        scopeMaps.chobits_users = [ "openid" "profile" "email" ];
+        # Obtain the generated secret with `kanidm system oauth2 show-basic-secret chobits`
         # or configure basicSecretFile from sops-nix/agenix.
       };
     };
   };
 
   # Enforce passkey-only login in Kanidm (run once as idm_admin or automate):
-  #   kanidm group account-policy enable misakas_users
-  #   kanidm group account-policy credential-type-minimum misakas_users passkey
+  #   kanidm group account-policy enable chobits_users
+  #   kanidm group account-policy credential-type-minimum chobits_users passkey
   # Create invite/recovery links for Face ID + backup YubiKey enrollment:
   #   kanidm person credential create-reset-token alice
 
@@ -71,7 +71,7 @@ in
     enable = true;
     provider = "oidc";
     oidcIssuerUrl = kanidmIssuer;
-    clientID = "misakas";
+    clientID = "chobits";
     # Environment file with OAUTH2_PROXY_CLIENT_SECRET and OAUTH2_PROXY_COOKIE_SECRET:
     keyFile = "/run/secrets/oauth2-proxy.env";
     httpAddress = "http://127.0.0.1:4180";
@@ -88,7 +88,7 @@ in
   };
 
   # 3. Caddy (TLS + header sanitization + forward_auth -> Unix socket)
-  users.users.caddy.extraGroups = [ config.services.misakas.proxyGroup ];
+  users.users.caddy.extraGroups = [ config.services.chobits.proxyGroup ];
 
   services.caddy = {
     enable = true;
@@ -102,7 +102,7 @@ in
 
     virtualHosts.${domain}.extraConfig = ''
       # Never let clients spoof internal proxy/actor headers.
-      request_header -x-misakas-*
+      request_header -x-chobits-*
       request_header -x-auth-*
 
       handle /oauth2/* {
@@ -119,7 +119,7 @@ in
           }
         }
 
-        reverse_proxy unix/${config.services.misakas.proxySocket} {
+        reverse_proxy unix/${config.services.chobits.proxySocket} {
           header_up X-Auth-Issuer "${kanidmIssuer}"
           header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
           flush_interval -1
@@ -128,13 +128,13 @@ in
     '';
   };
 
-  # 4. Misakas site server (SPIFFE peering optional; independent of human login)
-  services.misakas = {
+  # 4. Chobits site server (SPIFFE peering optional; independent of human login)
+  services.chobits = {
     enable = true;
     siteId = "team-a";
-    workerTokenFile = "/run/secrets/misakas-worker-token";
+    workerTokenFile = "/run/secrets/chobits-worker-token";
     # Replace <kanidm-sub-uuid> with Alice's OIDC `sub` UUID from Kanidm:
-    extraEnvironment.MISAKAS_SITE_ADMINS = "oidc:${kanidmIssuer}|<kanidm-sub-uuid>";
+    extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:${kanidmIssuer}|<kanidm-sub-uuid>";
   };
 }
 ```
@@ -145,18 +145,18 @@ in
 
 If you are upgrading an existing state database that previously ran with the implicit `local` / `local-owner` row and want to keep ownership of all existing projects, threads, and agents:
 
-1. Stop `misakas`.
+1. Stop `chobits`.
 2. Back up `<state_dir>/site.db`.
 3. Rebind the `local-owner` row in `fed_users` to your Kanidm `(issuer, subject)`:
 
 ```sh
-sqlite3 /var/lib/misakas/site.db <<'SQL'
+sqlite3 /var/lib/chobits/site.db <<'SQL'
 UPDATE fed_users
-SET issuer = 'https://id.team.example.com/oauth2/openid/misakas',
+SET issuer = 'https://id.team.example.com/oauth2/openid/chobits',
     subject = '<kanidm-sub-uuid>'
 WHERE issuer = 'local' AND subject = 'local-owner';
 SQL
 ```
 
-4. Add `"oidc:https://id.team.example.com/oauth2/openid/misakas|<kanidm-sub-uuid>"` (or your `<name>@<site>~<id>` address) to `MISAKAS_SITE_ADMINS` / `site.admins`.
-5. Start `misakas`.
+4. Add `"oidc:https://id.team.example.com/oauth2/openid/chobits|<kanidm-sub-uuid>"` (or your `<name>@<site>~<id>` address) to `CHOBITS_SITE_ADMINS` / `site.admins`.
+5. Start `chobits`.

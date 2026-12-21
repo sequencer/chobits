@@ -19,7 +19,7 @@ import tomli_w
 def load_schema() -> dict[str, Any]:
     """Load the canonical stack JSON Schema from package data or repo fallback."""
     try:
-        pkg_file = importlib.resources.files("misakactl").joinpath("stack.schema.json")
+        pkg_file = importlib.resources.files("chobitsctl").joinpath("stack.schema.json")
         if pkg_file.is_file():
             return json.loads(pkg_file.read_text(encoding="utf-8"))
     except (FileNotFoundError, ModuleNotFoundError):

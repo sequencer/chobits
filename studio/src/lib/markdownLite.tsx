@@ -5,7 +5,7 @@ import { Avatar } from '../components/Avatar';
 import { IdentityBadge } from '../components/IdentityBadge';
 import { ShikiCodeBlock } from '../components/ShikiCodeBlock';
 import type { Attachment, Identity } from '../types/models';
-import { parseMisakaBlobUri, resolveBlobHttpUrl, resolveMarkdownImageSrc } from './blobUri';
+import { parseChobitsBlobUri, resolveBlobHttpUrl, resolveMarkdownImageSrc } from './blobUri';
 import {
   DELETED_ACCOUNT_LABEL,
   formatVisibleName,
@@ -53,9 +53,9 @@ function buildInlinePattern(flags: InlineFlags): RegExp {
   }
   parts.push(
     '!\\[(?<imgAlt>[^\\]]*)\\]\\((?<imgSrc>[^\\s)]+)(?:\\s+"(?<imgTitle>[^"]*)")?\\)',
-    '\\[(?<linkText>[^\\]]+)\\]\\((?<linkUrl>(?:https?:\\/\\/|mailto:|misaka-blob:\\/\\/)[^\\s)]+)\\)',
-    'misaka-blob:\\/\\/sha256\\/(?<blobBareSha>[0-9a-f]{64})\\/(?<blobBareName>[^\\s)]+)',
-    'misaka-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
+    '\\[(?<linkText>[^\\]]+)\\]\\((?<linkUrl>(?:https?:\\/\\/|mailto:|chobits-blob:\\/\\/)[^\\s)]+)\\)',
+    'chobits-blob:\\/\\/sha256\\/(?<blobBareSha>[0-9a-f]{64})\\/(?<blobBareName>[^\\s)]+)',
+    'chobits-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
     `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART}(?:~[A-Za-z0-9._-]+)?)`,
     `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${MENTION_LOCAL_PART}~${HEX_UUID_PART})(?![A-Za-z0-9_~@-])`,
     `(?<![A-Za-z0-9._~@-])@(?<bareMention>${MENTION_LOCAL_PART})(?![A-Za-z0-9_~@-])`,
@@ -199,7 +199,7 @@ function renderInline(
         nodes.push(stripAddressUuids(match[0]));
       }
     } else if (groups.linkText !== undefined && groups.linkUrl !== undefined) {
-      if (groups.linkUrl.startsWith('misaka-blob://')) {
+      if (groups.linkUrl.startsWith('chobits-blob://')) {
         const blobUrl = resolveBlobHttpUrl(groups.linkUrl, allowedBlobShas);
         if (blobUrl) {
           nodes.push(
@@ -220,7 +220,7 @@ function renderInline(
     } else if (groups.blobBareSha !== undefined && groups.blobBareName !== undefined) {
       const blobName = groups.blobBareName.replace(/[.,:;]+$/, '');
       const trailing = groups.blobBareName.slice(blobName.length);
-      const rawUri = `misaka-blob://sha256/${groups.blobBareSha}/${blobName}`;
+      const rawUri = `chobits-blob://sha256/${groups.blobBareSha}/${blobName}`;
       const blobUrl = blobName ? resolveBlobHttpUrl(rawUri, allowedBlobShas) : null;
       if (blobUrl) {
         nodes.push(
@@ -253,11 +253,11 @@ function renderInline(
             onClick={() => onOpenFile?.(filePath)}
             title={`Open ${filePath} in Studio Editor`}
           >
-            <code className="mono">misaka-file://{filePath}</code>
+            <code className="mono">chobits-file://{filePath}</code>
           </button>,
         );
       } else {
-        nodes.push(`misaka-file://${groups.fileRaw}`);
+        nodes.push(`chobits-file://${groups.fileRaw}`);
       }
       if (trailing) {
         nodes.push(trailing);
@@ -693,7 +693,7 @@ export function InlineMentionText({ text }: { text: string }) {
 
 /**
  * Interactive GFM Markdown renderer for thread notes, summaries, and Composer preview,
- * preserving Misakas `@identity`, `misaka-file://`, and `#seq` links plus Shiki code blocks.
+ * preserving Chobits `@identity`, `chobits-file://`, and `#seq` links plus Shiki code blocks.
  */
 export function MarkdownBody({
   text,
@@ -710,7 +710,7 @@ export function MarkdownBody({
     attachments !== undefined
       ? new Set(
           attachments
-            .map((att) => parseMisakaBlobUri(att.uri)?.sha256)
+            .map((att) => parseChobitsBlobUri(att.uri)?.sha256)
             .filter((sha): sha is string => Boolean(sha)),
         )
       : undefined;

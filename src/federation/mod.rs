@@ -1,4 +1,4 @@
-//! Misakas v2 Site Server Federation Engine (`docs/server-spec.md`).
+//! Chobits v2 Site Server Federation Engine (`docs/server-spec.md`).
 //!
 //! One message model, one execution queue per conversation, SQLite-backed durable state,
 //! signed ML-DSA-44 v2 JSON envelopes over HTTP/SPIFFE mTLS, Mail Gate controls, fenced
@@ -42,7 +42,7 @@ use types::{
 };
 use uuid::Uuid;
 
-/// Configuration for a Misakas federation site server.
+/// Configuration for a Chobits federation site server.
 #[derive(Debug, Clone, TypedBuilder)]
 pub struct SiteConfig {
     #[builder(setter(into))]
@@ -59,7 +59,7 @@ pub struct SiteConfig {
     /// SQLite database path or connection string owned exclusively by this site server.
     #[builder(setter(into))]
     pub database_url: String,
-    /// Site state directory (default `.misakas`).
+    /// Site state directory (default `.chobits`).
     #[builder(default, setter(into))]
     pub state_dir: Option<PathBuf>,
     /// Optional OpenDAL blob storage configuration (defaults to Fs under state/db dir, or Memory for `:memory:`).
@@ -220,7 +220,7 @@ impl SiteConfig {
                 return parent.to_path_buf();
             }
         }
-        PathBuf::from(".misakas")
+        PathBuf::from(".chobits")
     }
 
     pub fn effective_workspaces_dir(&self) -> PathBuf {
@@ -237,7 +237,7 @@ impl SiteConfig {
             .is_some_and(|s| !s.is_empty());
         anyhow::ensure!(
             has_worker,
-            "non-empty worker_token (MISAKAS_WORKER_TOKEN) is required"
+            "non-empty worker_token (CHOBITS_WORKER_TOKEN) is required"
         );
         Ok(())
     }
@@ -1209,7 +1209,7 @@ impl SharedDirectoryService {
                 get(|| async {
                     Json(json!({
                         "ok": true,
-                        "service": "misaka-directory",
+                        "service": "chobits-directory",
                         "version": env!("CARGO_PKG_VERSION"),
                     }))
                 }),

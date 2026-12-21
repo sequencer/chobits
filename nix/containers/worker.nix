@@ -5,10 +5,10 @@
     ./common.nix
   ];
 
-  networking.hostName = lib.mkDefault "misakas-worker";
+  networking.hostName = lib.mkDefault "chobits-worker";
 
   environment.systemPackages = [
-    pkgs.misakas-workers
+    pkgs.chobits-workers
     pkgs.git
     pkgs.python3
     pkgs.curl
@@ -16,36 +16,36 @@
     pkgs.openssh
   ];
 
-  users.groups.misakas-worker = { };
-  users.users.misakas-worker = {
+  users.groups.chobits-worker = { };
+  users.users.chobits-worker = {
     isSystemUser = true;
-    group = "misakas-worker";
-    home = "/var/lib/misakas";
+    group = "chobits-worker";
+    home = "/var/lib/chobits";
   };
 
   systemd.tmpfiles.rules = [
-    "d /etc/misakas 0755 root root -"
-    "d /var/lib/misakas 0750 misakas-worker misakas-worker -"
-    "d /var/lib/misakas/workspaces 0750 misakas-worker misakas-worker -"
+    "d /etc/chobits 0755 root root -"
+    "d /var/lib/chobits 0750 chobits-worker chobits-worker -"
+    "d /var/lib/chobits/workspaces 0750 chobits-worker chobits-worker -"
   ];
 
-  systemd.services."misaka-worker@" = {
-    description = "Misakas external %i worker adapter";
+  systemd.services."chobits-worker@" = {
+    description = "Chobits external %i worker adapter";
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
     path = [ pkgs.git pkgs.python3 pkgs.openssh ];
     unitConfig = {
-      ConditionPathExists = "/etc/misakas/worker.env";
+      ConditionPathExists = "/etc/chobits/worker.env";
     };
     environment = {
-      MISAKAS_WORKSPACES_DIR = "/var/lib/misakas/workspaces";
+      CHOBITS_WORKSPACES_DIR = "/var/lib/chobits/workspaces";
     };
     serviceConfig = {
-      User = "misakas-worker";
-      Group = "misakas-worker";
-      WorkingDirectory = "/var/lib/misakas/workspaces";
-      EnvironmentFile = "/etc/misakas/worker.env";
-      ExecStart = "${pkgs.misakas-workers}/bin/misaka-worker-%i";
+      User = "chobits-worker";
+      Group = "chobits-worker";
+      WorkingDirectory = "/var/lib/chobits/workspaces";
+      EnvironmentFile = "/etc/chobits/worker.env";
+      ExecStart = "${pkgs.chobits-workers}/bin/chobits-worker-%i";
       Restart = "on-failure";
       RestartSec = 5;
     };

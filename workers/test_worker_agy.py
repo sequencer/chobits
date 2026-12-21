@@ -1,4 +1,4 @@
-"""Comprehensive unit and subprocess integration tests for `workers/misaka-worker-agy`."""
+"""Comprehensive unit and subprocess integration tests for `workers/chobits-worker-agy`."""
 
 from __future__ import annotations
 
@@ -22,16 +22,16 @@ WORKERS_DIR = pathlib.Path(__file__).resolve().parent
 if str(WORKERS_DIR) not in sys.path:
     sys.path.insert(0, str(WORKERS_DIR))
 
-import misaka_worker as mw
+import chobits_worker as mw
 
 
 def _load_agy_module():
-    script_path = WORKERS_DIR / "misaka-worker-agy"
-    loader = importlib.machinery.SourceFileLoader("misaka_worker_agy", str(script_path))
-    spec = importlib.util.spec_from_loader("misaka_worker_agy", loader)
+    script_path = WORKERS_DIR / "chobits-worker-agy"
+    loader = importlib.machinery.SourceFileLoader("chobits_worker_agy", str(script_path))
+    spec = importlib.util.spec_from_loader("chobits_worker_agy", loader)
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["misaka_worker_agy"] = mod
+    sys.modules["chobits_worker_agy"] = mod
     loader.exec_module(mod)
     return mod
 
@@ -188,7 +188,7 @@ class TestAgyWorkerAdapter(unittest.TestCase):
     def _make_cfg(self, *, bwrap_bin: str | None = None) -> mw.WorkerConfig:
         return mw.WorkerConfig(
             harness_name="agy",
-            worker_id="misaka-agy-test",
+            worker_id="chobits-agy-test",
             server_url=self.server.url,
             state_dir=str(self.state_dir),
             workspaces_dir=str(self.ws_root),
@@ -206,7 +206,7 @@ class TestAgyWorkerAdapter(unittest.TestCase):
                 default_harness_state_dirs=[os.path.expanduser("~/.gemini/antigravity-cli")],
             )
             self.assertEqual(cfg.harness_name, "agy")
-            self.assertEqual(cfg.worker_id, "misaka-agy")
+            self.assertEqual(cfg.worker_id, "chobits-agy")
             self.assertEqual(
                 cfg.harness_state_dirs,
                 [os.path.expanduser("~/.gemini/antigravity-cli")],
@@ -566,10 +566,10 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
             {
                 "PATH": "/usr/bin",
                 "GEMINI_API_KEY": "gem-keep",
-                "MISAKAS_WORKER_TOKEN": "secret-wk",
-                "MISAKAS_AUTH_PROXY_TOKEN": "secret-proxy",
+                "CHOBITS_WORKER_TOKEN": "secret-wk",
+                "CHOBITS_AUTH_PROXY_TOKEN": "secret-proxy",
                 "BAO_TOKEN": "secret-bao",
-                "MISAKAS_SPIFFE_SOCKET": "/run/spire/sock",
+                "CHOBITS_SPIFFE_SOCKET": "/run/spire/sock",
             },
             clear=True,
         ):

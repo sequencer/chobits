@@ -1,4 +1,4 @@
--- Misakas Studio, Collaborative Threads, Projects, Wiki, Workspace UI,
+-- Chobits Studio, Collaborative Threads, Projects, Wiki, Workspace UI,
 -- Same-Site Resource Sharing & SPIFFE Peer Pairing v2 schema (`docs/server-spec.md`).
 
 CREATE TABLE IF NOT EXISTS studio_user_preferences (

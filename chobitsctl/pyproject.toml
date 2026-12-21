@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "misakactl"
+name = "chobitsctl"
 version = "0.1.0"
-description = "Unified stack configuration and service control CLI for Misakas"
+description = "Unified stack configuration and service control CLI for Chobits"
 requires-python = ">=3.11"
 dependencies = [
   "click>=8.1",
@@ -14,10 +14,10 @@ dependencies = [
 ]
 
 [project.scripts]
-misakactl = "misakactl.cli:main"
+chobitsctl = "chobitsctl.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["misakactl*"]
+include = ["chobitsctl*"]
 
 [tool.setuptools.package-data]
-misakactl = ["stack.schema.json"]
+chobitsctl = ["stack.schema.json"]

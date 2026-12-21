@@ -16,20 +16,20 @@ function makeFile(path: string, content = ''): WorkspaceFile {
 }
 
 describe('normalizeWorkspacePath', () => {
-  it('strips misaka-file:// prefix and leading slashes or ./', () => {
-    expect(normalizeWorkspacePath('misaka-file://rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
-    expect(normalizeWorkspacePath('misaka-file:///rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
-    expect(normalizeWorkspacePath('misaka-file://./src/lib.rs')).toBe('src/lib.rs');
+  it('strips chobits-file:// prefix and leading slashes or ./', () => {
+    expect(normalizeWorkspacePath('chobits-file://rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
+    expect(normalizeWorkspacePath('chobits-file:///rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
+    expect(normalizeWorkspacePath('chobits-file://./src/lib.rs')).toBe('src/lib.rs');
     expect(normalizeWorkspacePath('./rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
     expect(normalizeWorkspacePath('/rtl/cache_ctrl.sv')).toBe('rtl/cache_ctrl.sv');
     expect(normalizeWorkspacePath('///././src//main.ts')).toBe('src/main.ts');
   });
 
   it('preserves dot-directories and handles empty or whitespace inputs', () => {
-    expect(normalizeWorkspacePath('.misakas/thread.json')).toBe('.misakas/thread.json');
-    expect(normalizeWorkspacePath('  misaka-file://.misakas/thread.json  ')).toBe('.misakas/thread.json');
+    expect(normalizeWorkspacePath('.chobits/thread.json')).toBe('.chobits/thread.json');
+    expect(normalizeWorkspacePath('  chobits-file://.chobits/thread.json  ')).toBe('.chobits/thread.json');
     expect(normalizeWorkspacePath('   ')).toBe('');
-    expect(normalizeWorkspacePath('misaka-file://')).toBe('');
+    expect(normalizeWorkspacePath('chobits-file://')).toBe('');
     expect(normalizeWorkspacePath('./')).toBe('');
   });
 
@@ -50,7 +50,7 @@ describe('detectMonacoLanguage', () => {
     expect(detectMonacoLanguage('rtl/cache_ctrl.sv')).toBe('systemverilog');
     expect(detectMonacoLanguage('rtl/legacy_fifo.v')).toBe('systemverilog');
     expect(detectMonacoLanguage('rtl/defs.svh')).toBe('systemverilog');
-    expect(detectMonacoLanguage('.misakas/thread.json')).toBe('json');
+    expect(detectMonacoLanguage('.chobits/thread.json')).toBe('json');
     expect(detectMonacoLanguage('README.md')).toBe('markdown');
     expect(detectMonacoLanguage('ci/pipeline.yaml')).toBe('yaml');
     expect(detectMonacoLanguage('ci/pipeline.yml')).toBe('yaml');
@@ -64,8 +64,8 @@ describe('detectMonacoLanguage', () => {
     expect(detectMonacoLanguage('web/styles.css')).toBe('css');
   });
 
-  it('handles misaka-file:// prefixes, uppercase extensions, dotfiles, and unknown extensions', () => {
-    expect(detectMonacoLanguage('misaka-file://RTL/CACHE.SV')).toBe('systemverilog');
+  it('handles chobits-file:// prefixes, uppercase extensions, dotfiles, and unknown extensions', () => {
+    expect(detectMonacoLanguage('chobits-file://RTL/CACHE.SV')).toBe('systemverilog');
     expect(detectMonacoLanguage('Dockerfile')).toBe('dockerfile');
     expect(detectMonacoLanguage('.gitignore')).toBe('plaintext');
     expect(detectMonacoLanguage('data/archive.bin')).toBe('plaintext');
@@ -85,23 +85,23 @@ describe('buildWorkspaceTree', () => {
       makeFile('src/lib.rs', 'pub mod federation;'),
       makeFile('rtl/cache_tb.sv', 'module tb; endmodule'),
       makeFile('rtl/cache_ctrl.sv', 'module ctrl; endmodule'),
-      makeFile('.misakas/thread.json', '{}'),
+      makeFile('.chobits/thread.json', '{}'),
       makeFile('Cargo.toml', '[package]'),
     ];
 
     const tree = buildWorkspaceTree(files);
 
     expect(tree.map((node) => `${node.type}:${node.name}`)).toEqual([
-      'dir:.misakas',
+      'dir:.chobits',
       'dir:rtl',
       'dir:src',
       'file:Cargo.toml',
       'file:README.md',
     ]);
 
-    const misakasDir = tree[0];
-    expect(misakasDir?.depth).toBe(0);
-    expect(misakasDir?.children?.map((n) => `${n.type}:${n.name}:${n.depth}`)).toEqual([
+    const chobitsDir = tree[0];
+    expect(chobitsDir?.depth).toBe(0);
+    expect(chobitsDir?.children?.map((n) => `${n.type}:${n.name}:${n.depth}`)).toEqual([
       'file:thread.json:1',
     ]);
 
@@ -126,7 +126,7 @@ describe('buildWorkspaceTree', () => {
 
   it('normalizes dirty input paths when building the tree', () => {
     const files: WorkspaceFile[] = [
-      makeFile('misaka-file:///src/main.ts', 'export {};'),
+      makeFile('chobits-file:///src/main.ts', 'export {};'),
       makeFile('./NOTES.md', '# Notes'),
       makeFile('   ', 'ignored'),
     ];

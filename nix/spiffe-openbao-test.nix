@@ -1,14 +1,14 @@
-# Multi-VM NixOS Zero-Trust integration test for Misakas + decoupled `misaka-bao-mcp` / `misaka-bao-gate`:
+# Multi-VM NixOS Zero-Trust integration test for Chobits + decoupled `chobits-bao-mcp` / `chobits-bao-gate`:
 #   - SPIRE 1.16.0 `sshpop` node attestation + `systemd:id:` kernel workload attestation
 #   - OpenBao 2.7.3 (test-local override fixing openbao#4499 / PR #4510 single-use unwrap)
-#   - SPIFFE mTLS across `misaka-directory`, `misakas` peering, workers (no static tokens), & `misaka-bao-gate`
-#   - Standalone `misaka-bao-mcp` daemon holding the OpenBao identity (`siteB` worker configures MCP URL only)
+#   - SPIFFE mTLS across `chobits-directory`, `chobits` peering, workers (no static tokens), & `chobits-bao-gate`
+#   - Standalone `chobits-bao-mcp` daemon holding the OpenBao identity (`siteB` worker configures MCP URL only)
 #   - `bubblewrap` sandbox isolation (`/run/spire` & `/run/openbao` masked; secret env vars scrubbed)
-#   - Dual human approval gates: Misakas `fed_holds` (Gate 1) + OpenBao `control_group` -> IM (Gate 2)
-{ pkgs, misakasPkg, misakasModule ? ./modules/misakas.nix, baoModule ? ./modules/bao.nix }:
+#   - Dual human approval gates: Chobits `fed_holds` (Gate 1) + OpenBao `control_group` -> IM (Gate 2)
+{ pkgs, chobitsPkg, chobitsModule ? ./modules/chobits.nix, baoModule ? ./modules/bao.nix }:
 
 let
-  trustDomain = "misakas.internal";
+  trustDomain = "chobits.internal";
 
   # Upgrade OpenBao strictly within this VM test to pick up [GH-4510] (openbao/openbao#4499).
   upgradeOpenbao =
@@ -27,13 +27,13 @@ let
       };
     });
 
-  testCerts = pkgs.runCommand "misakas-spiffe-bao-test-certs" {
+  testCerts = pkgs.runCommand "chobits-spiffe-bao-test-certs" {
     nativeBuildInputs = [ pkgs.openssh pkgs.openssl ];
   } ''
     mkdir -p "$out"
 
     # 1. OpenSSH Host CA + per-VM host certificates for SPIRE `sshpop` node attestation
-    ssh-keygen -t ed25519 -N "" -C "misakas-ssh-ca" -f "$out/ssh-ca"
+    ssh-keygen -t ed25519 -N "" -C "chobits-ssh-ca" -f "$out/ssh-ca"
     chmod 0644 "$out/ssh-ca.pub"
 
     for host in control siteA siteB; do
@@ -44,7 +44,7 @@ let
     # 2. TLS CA & server cert for OpenBao HTTPS listener (`https://control:8200`)
     openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
       -keyout "$out/bao-ca.key" -out "$out/bao-ca.crt" \
-      -subj "/CN=Misakas Bao Test CA" \
+      -subj "/CN=Chobits Bao Test CA" \
       -addext "basicConstraints=critical,CA:TRUE" \
       -addext "keyUsage=critical,keyCertSign,cRLSign"
 
@@ -76,12 +76,12 @@ EOF
 
     codex_home = os.environ.get("CODEX_HOME") or "/tmp"
     state_path = pathlib.Path(codex_home) / "mock-codex-state.json"
-    harness_name = os.environ.get("MISAKAS_HARNESS_NAME", "codex")
+    harness_name = os.environ.get("CHOBITS_HARNESS_NAME", "codex")
 
     def parse_mcp_url():
         args = sys.argv[1:]
         for i, a in enumerate(args):
-            if a == "-c" and i + 1 < len(args) and args[i + 1].startswith("mcp_servers.misakas_bao.url="):
+            if a == "-c" and i + 1 < len(args) and args[i + 1].startswith("mcp_servers.chobits_bao.url="):
                 raw = args[i + 1].split("=", 1)[1].strip()
                 if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
                     return raw[1:-1]
@@ -131,7 +131,7 @@ EOF
             bao_entries = os.listdir("/run/openbao") if os.path.exists("/run/openbao") else []
             leaked = [
                 k for k in sorted(os.environ.keys())
-                if any(tok in k for tok in ("SPIFFE", "BAO_TOKEN", "MISAKAS_BAO", "MISAKAS_MCP", "MISAKAS_WORKER_TOKEN"))
+                if any(tok in k for tok in ("SPIFFE", "BAO_TOKEN", "CHOBITS_BAO", "CHOBITS_MCP", "CHOBITS_WORKER_TOKEN"))
             ]
             spiffe_rc = -1
             try:
@@ -311,8 +311,8 @@ EOF
     };
   };
 
-  mkMisakasSite = { siteId, hostName, codexWorkers }: { ... }: {
-    imports = [ misakasModule (sshAgentModule hostName) ];
+  mkChobitsSite = { siteId, hostName, codexWorkers }: { ... }: {
+    imports = [ chobitsModule (sshAgentModule hostName) ];
 
     environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 pkgs.spire.agent ];
 
@@ -349,15 +349,15 @@ EOF
       group = "users";
     };
 
-    environment.etc."misakas/bao-ca.crt".source = "${testCerts}/bao-ca.crt";
-    environment.etc."misakas/worker-token" = {
+    environment.etc."chobits/bao-ca.crt".source = "${testCerts}/bao-ca.crt";
+    environment.etc."chobits/worker-token" = {
       text = "spiffe-vm-worker-secret-${siteId}\n";
       mode = "0400";
     };
 
-    services.misakas = {
+    services.chobits = {
       enable = true;
-      package = misakasPkg;
+      package = chobitsPkg;
       listenAddress = "127.0.0.1";
       port = 8787;
       peerListenAddress = "0.0.0.0";
@@ -366,8 +366,8 @@ EOF
       inherit siteId;
       siteEndpoint = "https://${hostName}:8788";
       directoryUrl = "https://control:8700";
-      workerTokenFile = "/etc/misakas/worker-token";
-      extraEnvironment.MISAKAS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/ops|ops-a,oidc:https://keycloak.demo/realms/ops|sec-admin";
+      workerTokenFile = "/etc/chobits/worker-token";
+      extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/ops|ops-a,oidc:https://keycloak.demo/realms/ops|sec-admin";
 
       spiffe = {
         enable = true;
@@ -389,11 +389,11 @@ EOF
   };
 in
 pkgs.testers.runNixOSTest {
-  name = "misakas-spiffe-openbao";
+  name = "chobits-spiffe-openbao";
 
   nodes = {
     control = { config, ... }: {
-      imports = [ misakasModule baoModule (sshAgentModule "control") ];
+      imports = [ chobitsModule baoModule (sshAgentModule "control") ];
 
       environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 pkgs.spire.server pkgs.spire.agent ];
       security.pki.certificateFiles = [ "${testCerts}/bao-ca.crt" ];
@@ -471,15 +471,15 @@ pkgs.testers.runNixOSTest {
         BAO_ADDR = "https://control:8200";
       };
 
-      environment.etc."misakas/bao-ca.crt".source = "${testCerts}/bao-ca.crt";
-      environment.etc."misakas/gate-decision-token" = {
+      environment.etc."chobits/bao-ca.crt".source = "${testCerts}/bao-ca.crt";
+      environment.etc."chobits/gate-decision-token" = {
         text = "human-im-decision-secret\n";
         mode = "0400";
       };
 
-      services.misaka-directory = {
+      services.chobits-directory = {
         enable = true;
-        package = misakasPkg;
+        package = chobitsPkg;
         listenAddress = "0.0.0.0";
         port = 8700;
         openFirewall = true;
@@ -489,19 +489,19 @@ pkgs.testers.runNixOSTest {
         };
       };
 
-      services.misaka-bao-gate = {
+      services.chobits-bao-gate = {
         enable = true;
-        package = misakasPkg;
+        package = chobitsPkg;
         listenAddress = "0.0.0.0";
         port = 8790;
         auditListenAddress = "127.0.0.1:8791";
         openFirewall = true;
         openbaoUrl = "https://control:8200";
         openbaoCertRole = "bao-gate";
-        openbaoCaCertFile = "/etc/misakas/bao-ca.crt";
+        openbaoCaCertFile = "/etc/chobits/bao-ca.crt";
         imWebhookUrl = "http://127.0.0.1:8795/webhook";
         publicUrl = "https://control:8790";
-        decisionTokenFile = "/etc/misakas/gate-decision-token";
+        decisionTokenFile = "/etc/chobits/gate-decision-token";
         spiffe = {
           enable = true;
           trustDomains = [ trustDomain ];
@@ -520,7 +520,7 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-    siteA = mkMisakasSite {
+    siteA = mkChobitsSite {
       siteId = "site-a";
       hostName = "siteA";
       codexWorkers = {
@@ -534,26 +534,26 @@ pkgs.testers.runNixOSTest {
     siteB = { ... }: {
       imports = [
         baoModule
-        (mkMisakasSite {
+        (mkChobitsSite {
           siteId = "site-b";
           hostName = "siteB";
           codexWorkers = {
             deploy = {
               harnessName = "codex-deploy";
               sandboxIsolateSpire = true;
-              mcpServers.misakas_bao.url = "http://127.0.0.1:8792/mcp";
+              mcpServers.chobits_bao.url = "http://127.0.0.1:8792/mcp";
             };
           };
         })
       ];
 
-      services.misaka-bao-mcp = {
+      services.chobits-bao-mcp = {
         enable = true;
-        package = misakasPkg;
+        package = chobitsPkg;
         port = 8792;
         openbaoUrl = "https://control:8200";
         openbaoCertRole = "site-b-bao-mcp";
-        openbaoCaCertFile = "/etc/misakas/bao-ca.crt";
+        openbaoCaCertFile = "/etc/chobits/bao-ca.crt";
         gateUrl = "https://control:8790";
         allowedPrefixes = [ "secret/data/prod/" ];
         approvalTimeoutSecs = 60;
@@ -638,7 +638,7 @@ pkgs.testers.runNixOSTest {
           for k, v in merged.items():
               hdrs += ["-H", f"{k}: {v}"]
           cmd = [
-              "curl", "-sS", "--unix-socket", "/run/misakas/proxy/http.sock",
+              "curl", "-sS", "--unix-socket", "/run/chobits/proxy/http.sock",
               "-w", "\n%{http_code}", "-X", method
           ]
           if body is not None:
@@ -747,17 +747,17 @@ pkgs.testers.runNixOSTest {
               f"spire-server entry create -socketPath ${adminSocket} -parentID '{parent_id}' {sel_args} {dns_args} -spiffeID '{spiffe_id}'"
           )
 
-      register_entry(control_agent_id, ["systemd:id:misaka-directory.service"], "spiffe://${trustDomain}/directory", ["directory.control", "control", "localhost"])
-      register_entry(control_agent_id, ["systemd:id:misaka-bao-gate.service"], "spiffe://${trustDomain}/bao-gate", ["bao-gate.control", "control", "localhost"])
+      register_entry(control_agent_id, ["systemd:id:chobits-directory.service"], "spiffe://${trustDomain}/directory", ["directory.control", "control", "localhost"])
+      register_entry(control_agent_id, ["systemd:id:chobits-bao-gate.service"], "spiffe://${trustDomain}/bao-gate", ["bao-gate.control", "control", "localhost"])
 
-      register_entry(sitea_agent_id, ["systemd:id:misakas.service"], "spiffe://${trustDomain}/site/site-a", ["site-a.internal", "siteA", "localhost"])
+      register_entry(sitea_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-a", ["site-a.internal", "siteA", "localhost"])
       # Probe identity for real-SVID zero-trust negative tests:
       register_entry(sitea_agent_id, ["unix:user:roguesite"], "spiffe://${trustDomain}/site/site-a", ["roguesite.site-a"])
 
-      register_entry(siteb_agent_id, ["systemd:id:misakas.service"], "spiffe://${trustDomain}/site/site-b", ["site-b.internal", "siteB", "localhost"])
-      register_entry(siteb_agent_id, ["systemd:id:misaka-bao-mcp.service"], "spiffe://${trustDomain}/bao-mcp/site-b", ["bao-mcp.site-b"])
+      register_entry(siteb_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-b", ["site-b.internal", "siteB", "localhost"])
+      register_entry(siteb_agent_id, ["systemd:id:chobits-bao-mcp.service"], "spiffe://${trustDomain}/bao-mcp/site-b", ["bao-mcp.site-b"])
 
-      # Unseal OpenBao 2.7.3 and configure auth/cert + control_group policies BEFORE starting misaka-bao-gate!
+      # Unseal OpenBao 2.7.3 and configure auth/cert + control_group policies BEFORE starting chobits-bao-gate!
       init_out = json.loads(control.succeed("bao operator init -format=json -key-shares=1 -key-threshold=1"))
       control.succeed(f"bao operator unseal {init_out['unseal_keys_b64'][0]}")
       control.succeed(f"bao login {init_out['root_token']}")
@@ -795,20 +795,20 @@ pkgs.testers.runNixOSTest {
       control.succeed(f"bao write identity/group name=human-approvers member_entity_ids={gate_entity_id}")
 
       # Restart SPIFFE-dependent services now that registration entries exist.
-      control.succeed("systemctl reset-failed misaka-directory.service misaka-bao-gate.service || true")
-      control.succeed("systemctl restart misaka-directory.service misaka-bao-gate.service")
-      control.wait_for_unit("misaka-directory.service")
+      control.succeed("systemctl reset-failed chobits-directory.service chobits-bao-gate.service || true")
+      control.succeed("systemctl restart chobits-directory.service chobits-bao-gate.service")
+      control.wait_for_unit("chobits-directory.service")
       control.wait_for_open_port(8700)
-      control.wait_for_unit("misaka-bao-gate.service")
+      control.wait_for_unit("chobits-bao-gate.service")
       control.wait_for_open_port(8790)
       control.wait_for_open_port(8791)
 
-      # Enable synchronous OpenBao HTTP audit device AFTER misaka-bao-gate is listening on :8791.
+      # Enable synchronous OpenBao HTTP audit device AFTER chobits-bao-gate is listening on :8791.
       control.succeed("bao audit enable http uri=http://127.0.0.1:8791/bao/audit hmac_accessor=false")
 
       for vm, units in [
-          (siteA, ["misakas.service", "misaka-codex-planner.service"]),
-          (siteB, ["misakas.service", "misaka-bao-mcp.service", "misaka-codex-deploy.service"]),
+          (siteA, ["chobits.service", "chobits-codex-planner.service"]),
+          (siteB, ["chobits.service", "chobits-bao-mcp.service", "chobits-codex-deploy.service"]),
       ]:
           vm.succeed(f"systemctl reset-failed {' '.join(units)} || true")
           vm.succeed(f"systemctl restart {' '.join(units)}")
@@ -824,10 +824,10 @@ pkgs.testers.runNixOSTest {
       siteA.succeed("mkdir -p /tmp/roguesite && chmod 0755 /tmp/roguesite && chown roguesite /tmp/roguesite")
       siteA.succeed("su -s /bin/sh roguesite -c 'spire-agent api fetch x509 -socketPath ${agentSocket} -write /tmp/roguesite'")
 
-      # 2a. Unauthenticated client fails TLS handshake against misaka-directory (:8700).
+      # 2a. Unauthenticated client fails TLS handshake against chobits-directory (:8700).
       siteA.fail("curl -sS --cacert /tmp/spire-bundle.pem https://control:8700/fed/v1/directory/resources")
 
-      # 2b. `site-a` SVID trying to spoof-publish `deploy@site-b` into misaka-directory -> 403!
+      # 2b. `site-a` SVID trying to spoof-publish `deploy@site-b` into chobits-directory -> 403!
       st_dir, _ = https_api(
           siteA,
           "POST",
@@ -852,13 +852,13 @@ pkgs.testers.runNixOSTest {
       st_unauth, _ = https_api(siteA, "POST", "https://siteB:8788/fed/v1/inbox", {}, expect_ok=False)
       assert st_unauth == 403, f"Expected 403 for unauthenticated peer inbox, got {st_unauth}"
 
-      # 2d. `site-a` SVID claiming x-misakas-peer-site: site-c -> 403!
+      # 2d. `site-a` SVID claiming x-chobits-peer-site: site-c -> 403!
       st_hdr, _ = https_api(
           siteA,
           "POST",
           "https://siteB:8788/fed/v1/inbox",
           {},
-          headers={"x-misakas-peer-site": "site-c"},
+          headers={"x-chobits-peer-site": "site-c"},
           cert="/tmp/roguesite/svid.0.pem",
           key="/tmp/roguesite/svid.0.key",
           expect_ok=False,
@@ -940,7 +940,7 @@ pkgs.testers.runNixOSTest {
       assert probe_json["spiffe_fetch_rc"] != 0, f"Sandbox should not reach spire-agent socket: {probe_json}"
       print(f"  [ok] bwrap sandbox isolated `/run/spire`, `/run/openbao`, and secret envs: {probe_json}")
 
-      print("=== Scene 4: Dual Gate + Embedded MCP (Misakas hold_inbound -> bao_list + bao_exec -> OpenBao 2.7.3 control_group -> IM Gate) ===")
+      print("=== Scene 4: Dual Gate + Embedded MCP (Chobits hold_inbound -> bao_list + bao_exec -> OpenBao 2.7.3 control_group -> IM Gate) ===")
       # 4a. Test DENY at Gate 2 (OpenBao IM gate) with MCP bao_list discovery + bao_exec argv telemetry.
       _, m_deny = local_api(
           siteA,
@@ -1049,7 +1049,7 @@ pkgs.testers.runNixOSTest {
           "POST",
           "https://control:8200/v1/auth/cert/login",
           {"name": "site-b-bao-mcp"},
-          cacert="/etc/misakas/bao-ca.crt",
+          cacert="/etc/chobits/bao-ca.crt",
           cert="/tmp/deploytest/svid.0.pem",
           key="/tmp/deploytest/svid.0.key",
       )
@@ -1059,7 +1059,7 @@ pkgs.testers.runNixOSTest {
           "GET",
           "https://control:8200/v1/secret/data/prod/deploy-token",
           headers={"X-Vault-Token": deploy_tok},
-          cacert="/etc/misakas/bao-ca.crt",
+          cacert="/etc/chobits/bao-ca.crt",
       )
       wrap_tok = wrap_resp["wrap_info"]["token"]
       wrap_acc = wrap_resp["wrap_info"]["accessor"]
@@ -1077,7 +1077,7 @@ pkgs.testers.runNixOSTest {
           "https://control:8200/v1/sys/wrapping/unwrap",
           {},
           headers={"X-Vault-Token": wrap_tok},
-          cacert="/etc/misakas/bao-ca.crt",
+          cacert="/etc/chobits/bao-ca.crt",
       )
       assert u1_status == 200 and u1_body["data"]["data"]["token"] == "super-secret-prod-deploy-273", (u1_status, u1_body)
       u2_status, _ = https_api(
@@ -1086,7 +1086,7 @@ pkgs.testers.runNixOSTest {
           "https://control:8200/v1/sys/wrapping/unwrap",
           {},
           headers={"X-Vault-Token": wrap_tok},
-          cacert="/etc/misakas/bao-ca.crt",
+          cacert="/etc/chobits/bao-ca.crt",
           expect_ok=False,
       )
       assert u2_status == 400, f"Expected 400 on replay unwrap (openbao#4499 fix), got {u2_status}"

@@ -1,16 +1,16 @@
-//! Standalone `misaka-bao-mcp` Streamable HTTP MCP daemon bridging sandboxed coding harnesses
+//! Standalone `chobits-bao-mcp` Streamable HTTP MCP daemon bridging sandboxed coding harnesses
 //! (`codex`, `omp`, `agy`, etc.) to SPIFFE + OpenBao without exposing raw credentials or SPIRE sockets.
 
 use anyhow::{Context, Result};
-use misakas::config::Settings;
-use misakas::openbao::BaoMcpService;
-use misakas::spiffe::SpiffeTransport;
+use chobits::config::Settings;
+use chobits::openbao::BaoMcpService;
+use chobits::spiffe::SpiffeTransport;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Settings::load()?;
-    misakas::init_logging(config.log_filter())?;
+    chobits::init_logging(config.log_filter())?;
     let mcp = config.bao_mcp()?;
     let transport = SpiffeTransport::initialize(&config).await?;
     let addr = mcp.listen_addr;
@@ -18,7 +18,7 @@ async fn main() -> Result<()> {
 
     let listener = TcpListener::bind(addr)
         .await
-        .with_context(|| format!("Binding misaka-bao-mcp on {addr}"))?;
+        .with_context(|| format!("Binding chobits-bao-mcp on {addr}"))?;
     let local = listener.local_addr()?;
     if let Some(svid) = &transport.svid {
         tracing::info!(address = %local, protocol = "http", spiffe_id = %svid.current_spiffe_id(), "OpenBao MCP listening");

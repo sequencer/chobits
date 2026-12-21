@@ -59,7 +59,7 @@ impl SiteSettings {
         self.state_dir.join("credentials")
     }
 
-    /// Enforce non-empty `worker_token` (`worker.token` / `MISAKAS_WORKER_TOKEN`) at startup.
+    /// Enforce non-empty `worker_token` (`worker.token` / `CHOBITS_WORKER_TOKEN`) at startup.
     pub fn validate_worker_token(&self) -> Result<()> {
         let has_worker = self
             .worker_token
@@ -68,7 +68,7 @@ impl SiteSettings {
             .is_some_and(|s| !s.is_empty());
         anyhow::ensure!(
             has_worker,
-            "non-empty worker_token (worker.token or MISAKAS_WORKER_TOKEN) is required"
+            "non-empty worker_token (worker.token or CHOBITS_WORKER_TOKEN) is required"
         );
         Ok(())
     }
@@ -124,10 +124,10 @@ impl Settings {
             .site
             .http
             .listen_addr
-            .addr("127.0.0.1:8787", "MISAKAS_LISTEN_ADDR")?;
+            .addr("127.0.0.1:8787", "CHOBITS_LISTEN_ADDR")?;
         anyhow::ensure!(
             listen_addr.ip().is_loopback() || self.site.http.allow_non_loopback.unwrap_or(false),
-            "MISAKAS_LISTEN_ADDR requires a loopback address"
+            "CHOBITS_LISTEN_ADDR requires a loopback address"
         );
         let peer_listen_addr = self
             .site
@@ -136,14 +136,14 @@ impl Settings {
             .trimmed()
             .map(|raw| {
                 raw.parse::<SocketAddr>()
-                    .with_context(|| "MISAKAS_PEER_LISTEN_ADDR must be an IP address and port")
+                    .with_context(|| "CHOBITS_PEER_LISTEN_ADDR must be an IP address and port")
             })
             .transpose()?;
         let state_dir: PathBuf = self
             .site
             .state_dir
             .clone()
-            .unwrap_or_else(|| ".misakas".into());
+            .unwrap_or_else(|| ".chobits".into());
         let runtime_dir: PathBuf = self
             .site
             .runtime_dir

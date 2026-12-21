@@ -1,4 +1,4 @@
-//! Core domain types for the Misakas v2 Site Server specification (`docs/server-spec.md`).
+//! Core domain types for the Chobits v2 Site Server specification (`docs/server-spec.md`).
 
 use crate::config::AutoPublishSpec;
 use chrono::{DateTime, Utc};
@@ -68,17 +68,17 @@ pub fn derive_uuid_v8(domain: &str, site_pubkey_b64: &str, parts: &[&str]) -> Uu
 
 /// Derive the permanent `site_uuid` singleton for a site (§1.3).
 pub fn derive_site_uuid(site_pubkey_b64: &str) -> Uuid {
-    derive_uuid_v8("misakas/site/v1", site_pubkey_b64, &[])
+    derive_uuid_v8("chobits/site/v1", site_pubkey_b64, &[])
 }
 
 /// Derive the permanent `local-owner` human UUIDv8 singleton for `local` mode (§1.3).
 pub fn derive_local_owner_uuid(site_pubkey_b64: &str) -> Uuid {
-    derive_uuid_v8("misakas/id/v1", site_pubkey_b64, &["human", "local-owner"])
+    derive_uuid_v8("chobits/id/v1", site_pubkey_b64, &["human", "local-owner"])
 }
 
 /// Derive the permanent `deleted@<site>~<deleted_uuid>` sentinel UUIDv8 (§1.3).
 pub fn derive_deleted_uuid(site_pubkey_b64: &str) -> Uuid {
-    derive_uuid_v8("misakas/id/v1", site_pubkey_b64, &["system", "deleted"])
+    derive_uuid_v8("chobits/id/v1", site_pubkey_b64, &["system", "deleted"])
 }
 
 /// Construct the canonical `deleted@<site>~<deleted_uuid>` sentinel address (§1.3, §1.5.1).
@@ -134,7 +134,7 @@ pub fn min_perm(a: &'static str, b: &'static str) -> &'static str {
     if ra <= rb { a } else { b }
 }
 
-/// An addressable v2 Misakas identity (§1.2):
+/// An addressable v2 Chobits identity (§1.2):
 /// - Account form (humans, agent conversations, deleted sentinel): `<name>@<site>~<id>`
 ///   where `<id>` is a 36-char lowercase hyphenated RFC 9562 UUID.
 /// - Non-account Worker Resource form: bare `<worker>@<site>` (`id == None`).
@@ -1139,7 +1139,7 @@ pub enum PeerControlActionKind {
     Withdraw,
 }
 
-/// Unsigned peer control payload signed under `"misakas/control/v2"` (all 11 fields explicit, §4.1).
+/// Unsigned peer control payload signed under `"chobits/control/v2"` (all 11 fields explicit, §4.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerControlPayload {
     pub version: u32,
@@ -1214,7 +1214,7 @@ pub struct SiteDirectoryEntry {
     pub refreshed_at: DateTime<Utc>,
 }
 
-/// Unsigned peer pair request payload signed under `"misakas/pair/v2"` (§3.1).
+/// Unsigned peer pair request payload signed under `"chobits/pair/v2"` (§3.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPairRequestPayload {
     pub site_id: String,
@@ -1239,7 +1239,7 @@ pub struct SignedPeerPair {
     pub signature_b64: String,
 }
 
-/// Unsigned peer pair acknowledgement payload signed under `"misakas/pair/v2"` (§3.1).
+/// Unsigned peer pair acknowledgement payload signed under `"chobits/pair/v2"` (§3.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPairAckPayload {
     pub peer_site_id: String,
@@ -1312,7 +1312,7 @@ pub struct AncestorHoldWarningDetails {
     pub ancestor_holds: Vec<AncestorHoldSummary>,
 }
 
-/// Reachability probe result for a destination Misakas site server (`/fed/v1/health`).
+/// Reachability probe result for a destination Chobits site server (`/fed/v1/health`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteConnectivity {
     pub site_id: String,
@@ -1344,7 +1344,7 @@ pub struct DirectoryResource {
     pub refreshed_at: DateTime<Utc>,
 }
 
-/// Authenticated actor calling the Misakas API.
+/// Authenticated actor calling the Chobits API.
 #[derive(Debug, Clone)]
 pub struct Actor {
     pub address: Address,
@@ -1627,7 +1627,7 @@ mod tests {
             harness_binding: HarnessBinding {
                 session_id: "sid-1".into(),
                 harness: "codex".into(),
-                worker_id: "misaka-codex".into(),
+                worker_id: "chobits-codex".into(),
                 permission: "full-access".into(),
             },
             raw_frames: vec!["{}".into()],

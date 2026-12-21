@@ -66,11 +66,11 @@ const EXTENSION_LANGUAGE_MAP: Record<string, string> = {
   '.log': 'plaintext',
 };
 
-/** Normalize a workspace path by stripping `misaka-file://`, leading `./` or `/`, and redundant slashes. */
+/** Normalize a workspace path by stripping `chobits-file://`, leading `./` or `/`, and redundant slashes. */
 export function normalizeWorkspacePath(raw: string): string {
   let next = raw.trim().replace(/\\/g, '/');
-  if (next.toLowerCase().startsWith('misaka-file://')) {
-    next = next.slice('misaka-file://'.length);
+  if (next.toLowerCase().startsWith('chobits-file://')) {
+    next = next.slice('chobits-file://'.length);
   }
   while (next.startsWith('./') || next.startsWith('/')) {
     if (next.startsWith('./')) {

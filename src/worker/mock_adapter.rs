@@ -1,4 +1,4 @@
-//! Deterministic programmable harness adapter for testing the v2 Misakas worker contract
+//! Deterministic programmable harness adapter for testing the v2 Chobits worker contract
 //! (`docs/worker-spec.md`).
 
 use crate::federation::types::HarnessBinding;
@@ -30,7 +30,7 @@ pub struct RecordedExecution {
 type ResponseFn =
     Arc<dyn Fn(&TurnExecutionContext, &[String]) -> String + Send + Sync>;
 
-/// Configurable harness adapter that speaks the real Misakas v2 HTTP worker contract.
+/// Configurable harness adapter that speaks the real Chobits v2 HTTP worker contract.
 #[derive(Clone)]
 pub struct ProgrammableAdapter {
     pub name: String,
@@ -391,7 +391,7 @@ mod tests {
             harness_binding: HarnessBinding {
                 session_id: session_id.into(),
                 harness: "mock".into(),
-                worker_id: "misaka-mock".into(),
+                worker_id: "chobits-mock".into(),
                 permission: "workspace-write".into(),
             },
             agent_token: String::new(),
@@ -423,7 +423,7 @@ mod tests {
 
         let client = WorkerClient::new(format!("http://{addr}"), None).unwrap();
         let adapter = ProgrammableAdapter::new("mock", true).with_delay(Duration::from_millis(60));
-        let runner = WorkerRunner::new("misaka-mock", client, adapter.clone());
+        let runner = WorkerRunner::new("chobits-mock", client, adapter.clone());
         let resp = runner.run_once().await.unwrap().unwrap();
         assert_eq!(resp.state, "completed");
 
@@ -474,7 +474,7 @@ mod tests {
         let client = WorkerClient::new(format!("http://{addr}"), None).unwrap();
         let adapter = ProgrammableAdapter::new("mock", false);
         adapter.mark_session_lost("missing-sess-42");
-        let runner = WorkerRunner::new("misaka-mock", client, adapter);
+        let runner = WorkerRunner::new("chobits-mock", client, adapter);
         let resp = runner.run_once().await.unwrap().unwrap();
         assert_eq!(resp.state, "session_lost");
 

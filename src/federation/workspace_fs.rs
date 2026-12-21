@@ -556,7 +556,7 @@ fn is_binary_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Ensure `<workspaces_dir>/<slugify_workspace_key(thread_id)>` exists (`0700`), seeding
-/// `NOTES.md` and `.misakas/thread.json` if the directory is currently empty.
+/// `NOTES.md` and `.chobits/thread.json` if the directory is currently empty.
 pub async fn ensure_thread_workspace_dir(
     workspaces_dir: &Path,
     thread_id: &str,
@@ -611,9 +611,9 @@ pub async fn ensure_thread_workspace_dir(
                 FedError::Internal(anyhow::anyhow!("Failed to serialize thread.json: {e}"))
             })?;
             let mut meta_file =
-                open_contained_fd_write(root_fd.as_raw_fd(), ".misakas/thread.json")?;
+                open_contained_fd_write(root_fd.as_raw_fd(), ".chobits/thread.json")?;
             meta_file.write_all(meta_json.as_bytes()).map_err(|e| {
-                FedError::Internal(anyhow::anyhow!("Failed to seed .misakas/thread.json: {e}"))
+                FedError::Internal(anyhow::anyhow!("Failed to seed .chobits/thread.json: {e}"))
             })?;
         }
         Ok(())
@@ -1538,8 +1538,8 @@ mod tests {
             "rtl/cache_ctrl.sv"
         );
         assert_eq!(
-            sanitize_rel_path(" .misakas/thread.json ").unwrap(),
-            ".misakas/thread.json"
+            sanitize_rel_path(" .chobits/thread.json ").unwrap(),
+            ".chobits/thread.json"
         );
     }
 
@@ -1576,7 +1576,7 @@ mod tests {
             .unwrap();
         assert!(ws.ends_with("thread_at_site-a"));
         assert!(ws.join("NOTES.md").is_file());
-        assert!(ws.join(".misakas/thread.json").is_file());
+        assert!(ws.join(".chobits/thread.json").is_file());
 
         write_workspace_file(root, tid, "NOTES.md", "edited notes")
             .await
@@ -1604,7 +1604,7 @@ mod tests {
         let tree = list_workspace_tree(root, tid).await.unwrap();
         let file_paths: Vec<&str> = tree.files.iter().map(|f| f.path.as_str()).collect();
         assert!(file_paths.contains(&"NOTES.md"));
-        assert!(file_paths.contains(&".misakas/thread.json"));
+        assert!(file_paths.contains(&".chobits/thread.json"));
         assert!(file_paths.contains(&"src/lib.rs"));
         assert!(!file_paths.iter().any(|p| p.contains("node_modules")));
         assert!(!file_paths.contains(&"blob.bin"));
@@ -1648,7 +1648,7 @@ mod tests {
         .unwrap();
         let tree_after = list_workspace_tree(root, tid).await.unwrap();
         let after_paths: Vec<&str> = tree_after.files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(after_paths, vec![".misakas/thread.json", "NOTES.md"]);
+        assert_eq!(after_paths, vec![".chobits/thread.json", "NOTES.md"]);
         assert!(tree_after.folders.is_empty());
     }
 
@@ -1702,10 +1702,10 @@ mod tests {
             .unwrap();
 
         git_sync(&ws, &["init", "-b", "main"]);
-        git_sync(&ws, &["config", "user.email", "test@misakas.local"]);
-        git_sync(&ws, &["config", "user.name", "Misaka Test"]);
+        git_sync(&ws, &["config", "user.email", "test@chobits.local"]);
+        git_sync(&ws, &["config", "user.name", "Chobits Test"]);
 
-        tokio::fs::write(ws.join(".gitignore"), ".misakas/\n*.log\n")
+        tokio::fs::write(ws.join(".gitignore"), ".chobits/\n*.log\n")
             .await
             .unwrap();
         tokio::fs::write(ws.join("keep.txt"), "v1 keep\n").await.unwrap();
@@ -1747,7 +1747,7 @@ mod tests {
             Some("old_name.txt")
         );
         assert_eq!(repo.staged_added, vec!["added.txt".to_string()]);
-        assert!(repo.ignored_paths.contains(&".misakas/".to_string()));
+        assert!(repo.ignored_paths.contains(&".chobits/".to_string()));
         assert!(repo.ignored_paths.contains(&"run.log".to_string()));
 
         let head_keep = read_workspace_git_head_file(root, tid, "keep.txt")

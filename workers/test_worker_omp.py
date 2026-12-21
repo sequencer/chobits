@@ -1,4 +1,4 @@
-"""Unit and integration tests for `workers/misaka-worker-omp` (Oh My Pi `--mode rpc`)."""
+"""Unit and integration tests for `workers/chobits-worker-omp` (Oh My Pi `--mode rpc`)."""
 
 from __future__ import annotations
 
@@ -16,19 +16,19 @@ import unittest
 import unittest.mock
 from typing import Any
 
-import misaka_worker as mw
+import chobits_worker as mw
 
 
 WORKERS_DIR = pathlib.Path(__file__).resolve().parent
 
 
 def _load_omp_module():
-    path = WORKERS_DIR / "misaka-worker-omp"
-    loader = importlib.machinery.SourceFileLoader("misaka_worker_omp", str(path))
-    spec = importlib.util.spec_from_loader("misaka_worker_omp", loader)
+    path = WORKERS_DIR / "chobits-worker-omp"
+    loader = importlib.machinery.SourceFileLoader("chobits_worker_omp", str(path))
+    spec = importlib.util.spec_from_loader("chobits_worker_omp", loader)
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["misaka_worker_omp"] = mod
+    sys.modules["chobits_worker_omp"] = mod
     loader.exec_module(mod)
     return mod
 
@@ -188,7 +188,7 @@ for raw in sys.stdin:
     msg = json.loads(line)
     cmd = msg.get("type")
     req_id = msg.get("id")
-    record({"cmd": cmd, "msg": msg, "env_proxy_tok": os.environ.get("MISAKAS_AUTH_PROXY_TOKEN")})
+    record({"cmd": cmd, "msg": msg, "env_proxy_tok": os.environ.get("CHOBITS_AUTH_PROXY_TOKEN")})
 
     if cmd == "extension_ui_response":
         continue
@@ -283,7 +283,7 @@ class TestOmpAdapter(unittest.TestCase):
             with unittest.mock.patch.dict(os.environ, {}, clear=True):
                 cfg = mw.load_worker_config("omp")
                 self.assertEqual(cfg.harness_name, "omp")
-                self.assertEqual(cfg.worker_id, "misaka-omp")
+                self.assertEqual(cfg.worker_id, "chobits-omp")
                 self.assertEqual(cfg.harness_state_dirs, [os.path.expanduser("~/.omp")])
             adapter = omp_mod.OmpWorkerAdapter(cfg, str(fake_bin), session_dir=f"{tmp}/sess")
             self.assertTrue(adapter.supports_steer)
@@ -317,7 +317,7 @@ class TestOmpAdapter(unittest.TestCase):
                     {
                         "FAKE_OMP_LOG": str(log_path),
                         "FAKE_OMP_MODE": "ui_request",
-                        "MISAKAS_AUTH_PROXY_TOKEN": "secret-tok",
+                        "CHOBITS_AUTH_PROXY_TOKEN": "secret-tok",
                     },
                 ):
                     mw.execute_claimed_attempt(

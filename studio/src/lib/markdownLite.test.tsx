@@ -52,9 +52,9 @@ describe('MarkdownBody GFM rendering', () => {
     expect(html).toContain('<strong>Ready</strong>');
   });
 
-  it('renders fenced code blocks, italic, strikethrough, and misaka-file chips', () => {
+  it('renders fenced code blocks, italic, strikethrough, and chobits-file chips', () => {
     const md = [
-      'Inspect misaka-file://rtl/cache_ctrl.sv for ~~old~~ *new* logic:',
+      'Inspect chobits-file://rtl/cache_ctrl.sv for ~~old~~ *new* logic:',
       '',
       '```systemverilog',
       'module top; endmodule',
@@ -62,7 +62,7 @@ describe('MarkdownBody GFM rendering', () => {
     ].join('\n');
 
     const html = renderBody(md);
-    expect(html).toContain('misaka-file://rtl/cache_ctrl.sv');
+    expect(html).toContain('chobits-file://rtl/cache_ctrl.sv');
     expect(html).toContain('<del>old</del>');
     expect(html).toContain('<em>new</em>');
     expect(html).toContain('class="shiki-code-block"');
@@ -92,13 +92,13 @@ describe('MarkdownBody GFM rendering', () => {
     expect(html).toContain('<code class="md-inline-code">alice@laptop</code>');
   });
 
-  it('renders misaka-blob:// and https:// images while blocking unsafe schemes and unattached blobs', () => {
+  it('renders chobits-blob:// and https:// images while blocking unsafe schemes and unattached blobs', () => {
     const allowedSha = 'a'.repeat(64);
     const spoofedSha = 'b'.repeat(64);
     const attachments: Attachment[] = [
       {
         name: 'chart.png',
-        uri: `misaka-blob://sha256/${allowedSha}/chart.png`,
+        uri: `chobits-blob://sha256/${allowedSha}/chart.png`,
         path: 'chart.png',
         size: '12 KB',
         kind: 'image',
@@ -107,16 +107,16 @@ describe('MarkdownBody GFM rendering', () => {
     ];
 
     const md = [
-      `BlobImg: ![Chart](misaka-blob://sha256/${allowedSha}/chart.png "Quarterly")`,
-      `Spoofed: ![Spoof](misaka-blob://sha256/${spoofedSha}/evil.png)`,
+      `BlobImg: ![Chart](chobits-blob://sha256/${allowedSha}/chart.png "Quarterly")`,
+      `Spoofed: ![Spoof](chobits-blob://sha256/${spoofedSha}/evil.png)`,
       'ExternalHttps: ![Ext](https://cdn.example.com/pic.png)',
       'BlockedHttp: ![Http](http://cdn.example.com/pic.png)',
       'BlockedFile: ![Local](file:///tmp/secret.png)',
       'BlockedAbs: ![Abs](/home/user/secret.png)',
       'BlockedJs: ![Js](javascript:alert(1))',
-      `BlobLink: [Download chart](misaka-blob://sha256/${allowedSha}/chart.png)`,
-      `BareBlob: misaka-blob://sha256/${allowedSha}/chart.png.`,
-      `CodeImg: \`![NotRendered](misaka-blob://sha256/${allowedSha}/chart.png)\``,
+      `BlobLink: [Download chart](chobits-blob://sha256/${allowedSha}/chart.png)`,
+      `BareBlob: chobits-blob://sha256/${allowedSha}/chart.png.`,
+      `CodeImg: \`![NotRendered](chobits-blob://sha256/${allowedSha}/chart.png)\``,
     ].join('\n');
 
     const html = renderBody(md, attachments);
@@ -132,7 +132,7 @@ describe('MarkdownBody GFM rendering', () => {
     expect(html).not.toContain('src="javascript:');
     expect(html).toContain(`href="/fed/v1/blobs/${allowedSha}"`);
     expect(html).toContain('Download chart');
-    expect(html).toContain(`<code class="md-inline-code">![NotRendered](misaka-blob://sha256/${allowedSha}/chart.png)</code>`);
+    expect(html).toContain(`<code class="md-inline-code">![NotRendered](chobits-blob://sha256/${allowedSha}/chart.png)</code>`);
   });
 
   it('extractEmbeddedBlobShas skips code blocks and inline code', () => {
@@ -140,10 +140,10 @@ describe('MarkdownBody GFM rendering', () => {
     const shaB = 'b'.repeat(64);
     const shaC = 'c'.repeat(64);
     const md = [
-      `![ok](misaka-blob://sha256/${shaA}/a.png)`,
-      `\`![inline](misaka-blob://sha256/${shaB}/b.png)\``,
+      `![ok](chobits-blob://sha256/${shaA}/a.png)`,
+      `\`![inline](chobits-blob://sha256/${shaB}/b.png)\``,
       '```md',
-      `![fenced](misaka-blob://sha256/${shaC}/c.png)`,
+      `![fenced](chobits-blob://sha256/${shaC}/c.png)`,
       '```',
     ].join('\n');
     const embedded = extractEmbeddedBlobShas(md);

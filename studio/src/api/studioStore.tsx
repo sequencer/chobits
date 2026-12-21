@@ -2084,7 +2084,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             time: nowTime(),
             kind: 'tool',
             label: 'materialize_inbox',
-            detail: '已将工作区附件同步至 .misakas/inbox/',
+            detail: '已将工作区附件同步至 .chobits/inbox/',
           },
           {
             time: nowTime(),
@@ -2188,7 +2188,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
         const policy = mailGatePolicyRef.current;
         const senderInfo = identities.find((id) => id.address === agentAddr);
-        const senderHarness = senderInfo?.harness ?? 'misaka';
+        const senderHarness = senderInfo?.harness ?? 'chobits';
         const senderSite = senderInfo?.site ?? 'laptop';
 
         const crossPeer = snapshot.participants
@@ -2209,7 +2209,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
         let pendingFollowupHold: MailGateHold | null = null;
         if (crossPeer) {
-          const recipHarness = crossPeer.harness ?? 'misaka';
+          const recipHarness = crossPeer.harness ?? 'chobits';
           const recipSite = crossPeer.site;
           const crossHarness = senderHarness !== recipHarness;
           const crossSite = senderSite !== recipSite;
@@ -2254,7 +2254,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }
 
         const replyBody = pendingFollowupHold
-          ? `已通过 \`${harnessLabel}\` 完成对 #${triggerSeq} 的检查。尝试通过 \`misaka_send\` 将后续验证委派给 ${formatMentionHandle(pendingFollowupHold.recipient)}，该跨端邮件已被门禁策略拦截并等待人工审批。`
+          ? `已通过 \`${harnessLabel}\` 完成对 #${triggerSeq} 的检查。尝试通过 \`chobits_send\` 将后续验证委派给 ${formatMentionHandle(pendingFollowupHold.recipient)}，该跨端邮件已被门禁策略拦截并等待人工审批。`
           : `已通过 \`${harnessLabel}\` 完成对 #${triggerSeq} 的验证。工作区 \`workspaces/${getThreadWorkspaceSlugHelper(snapshot)}/\` 各项检查均已顺利通过。`;
 
         setThreads((prev) =>
@@ -2293,7 +2293,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                   {
                     time: nowTime(),
                     kind: 'mail' as const,
-                    label: pendingFollowupHold ? 'misaka_send (held)' : 'finish_turn',
+                    label: pendingFollowupHold ? 'chobits_send (held)' : 'finish_turn',
                     detail: pendingFollowupHold
                       ? `已发布 #${replySeq}；发往 ${formatMentionHandle(pendingFollowupHold.recipient)} 的邮件待审批`
                       : `已发布回复 #${replySeq}`,
@@ -3649,7 +3649,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             updatedAt: createdAt,
           },
           {
-            path: '.misakas/thread.json',
+            path: '.chobits/thread.json',
             content: metaBody,
             savedContent: metaBody,
             updatedAt: createdAt,
@@ -3665,7 +3665,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           ahead: 0,
           behind: 0,
           headFiles: { 'NOTES.md': notesBody },
-          ignoredPaths: ['.misakas/'],
+          ignoredPaths: ['.chobits/'],
         },
       }));
       userNavigatedRef.current = true;
@@ -4713,7 +4713,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               senderHarness: 'studio-web',
               senderSite: identities.find((id) => id.address === viewer)?.site ?? 'laptop',
               recipient: agent.address,
-              recipientHarness: info?.harness ?? 'misaka',
+              recipientHarness: info?.harness ?? 'chobits',
               recipientSite: info?.site ?? 'laptop',
               scope: needsOwnerGate
                 ? 'resource-owner'
@@ -5238,7 +5238,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
       if (existingTabs.length === 0 || !existingActive) {
         const preferred =
-          threadFiles.find((f) => !f.path.startsWith('.misakas/')) ?? threadFiles[0];
+          threadFiles.find((f) => !f.path.startsWith('.chobits/')) ?? threadFiles[0];
         if (preferred) {
           setOpenTabsByThread((prev) => {
             const cur = prev[threadId] ?? [];
@@ -5276,7 +5276,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     ) => {
       const parsed = parseFileLink(filePath);
       const cleanPath = parsed.path
-        .replace(/^misaka-file:\/\//i, '')
+        .replace(/^chobits-file:\/\//i, '')
         .replace(/^\/+/, '')
         .replace(/\/+$/, '');
       if (!cleanPath) return;
@@ -5344,7 +5344,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     (threadId: string, filePath: string) => {
       const parsed = parseFileLink(filePath);
       const cleanPath = parsed.path
-        .replace(/^misaka-file:\/\//i, '')
+        .replace(/^chobits-file:\/\//i, '')
         .replace(/^\/+/, '');
       if (!cleanPath) return;
 

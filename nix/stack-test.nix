@@ -1,18 +1,18 @@
-# Offline NixOS VM integration test for `services.misakas.stack` (`nix/modules/stack.nix`)
-# and `misakactl`:
+# Offline NixOS VM integration test for `services.chobits.stack` (`nix/modules/stack.nix`)
+# and `chobitsctl`:
 #   - Uses nixpkgs' `pebble` ACME server + `pebble-challtestsrv` DNS-01 challenge responder
-#   - Exercises `misakactl configure` (0700 dir, 0600 DNS token, worker token generation, config
-#     rendering, ACME renewal), `misakas-acme.service` (`lego` DNS-01 issuance + idempotent renewal
+#   - Exercises `chobitsctl configure` (0700 dir, 0600 DNS token, worker token generation, config
+#     rendering, ACME renewal), `chobits-acme.service` (`lego` DNS-01 issuance + idempotent renewal
 #     + Caddy reload), Kanidm provisioning, oauth2-proxy `/ping` + `forward_auth` gating, Caddy
-#     header stripping, Misakas Unix-socket vs. TCP listener isolation, and a full Chromium CDP
+#     header stripping, Chobits Unix-socket vs. TCP listener isolation, and a full Chromium CDP
 #     authenticator WebAuthn passkey enrollment + OIDC login round-trip.
 { pkgs, stackModule }:
 
 let
-  domain = "misakas.example.test";
+  domain = "chobits.example.test";
   idpDomain = "id.example.test";
 
-  dnsHook = pkgs.writeShellScript "misakas-pebble-dns-hook" ''
+  dnsHook = pkgs.writeShellScript "chobits-pebble-dns-hook" ''
     set -euo pipefail
     if [ "$1" = "present" ]; then
       ${pkgs.curl}/bin/curl -sf --data @- http://acme.test:8055/set-txt << EOF
@@ -120,7 +120,7 @@ EOF
             dump_debug(page, "ENROLL_FAIL")
             raise
 
-        # 2. Clear cookies and authenticate through oauth2-proxy -> Kanidm -> Misakas
+        # 2. Clear cookies and authenticate through oauth2-proxy -> Kanidm -> Chobits
         try:
             context.clear_cookies()
             page.goto("https://${domain}/", wait_until="domcontentloaded", timeout=30000)
@@ -175,7 +175,7 @@ EOF
                 "() => fetch('/fed/v1/studio/bootstrap').then(r => r.text().then(t => [r.status, t]))"
             )
             if status not in (200, 401):
-                raise RuntimeError(f"Expected 200 or 401 unmapped_user from Misakas via Caddy+oauth2-proxy, got {status}: {body}")
+                raise RuntimeError(f"Expected 200 or 401 unmapped_user from Chobits via Caddy+oauth2-proxy, got {status}: {body}")
             if status == 401:
                 parsed = json.loads(body)
                 details = parsed.get("details") or {}
@@ -193,7 +193,7 @@ EOF
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "misakas-stack-integration";
+  name = "chobits-stack-integration";
   meta.timeout = 420;
 
   nodes = {
@@ -268,28 +268,28 @@ pkgs.testers.runNixOSTest {
           pkgs.kanidmWithSecretProvisioning_1_12
           pkgs.kanidm-provision
           pkgs.lego
-          pkgs.misakactl
+          pkgs.chobitsctl
           pkgs.nssTools
           pkgs.openssl
           pkgs.util-linux
           (pkgs.python3.withPackages (p: [ p.playwright ]))
         ];
 
-        environment.etc."misakas/worker-token" = {
+        environment.etc."chobits/worker-token" = {
           mode = "0600";
           text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         };
 
-        environment.etc."misakas/stack-test-base.toml".source =
-          (pkgs.formats.toml { }).generate "misakas-stack.toml" config.services.misakas.stack._exportedConfig;
+        environment.etc."chobits/stack-test-base.toml".source =
+          (pkgs.formats.toml { }).generate "chobits-stack.toml" config.services.chobits.stack._exportedConfig;
 
-        services.misakas.stack = {
+        services.chobits.stack = {
           enable = true;
           inherit domain idpDomain;
           site = {
             id = "test-site";
-            workerTokenFile = "/etc/misakas/worker-token";
-            admins = [ "oidc:https://${idpDomain}/oauth2/openid/misakas|test-admin" ];
+            workerTokenFile = "/etc/chobits/worker-token";
+            admins = [ "oidc:https://${idpDomain}/oauth2/openid/chobits|test-admin" ];
           };
           acme = {
             email = "admin@example.test";
@@ -309,7 +309,7 @@ pkgs.testers.runNixOSTest {
             wantedBy = lib.mkForce [ ];
             environment.SSL_CERT_FILE = "/run/pebble-root.pem";
           };
-          misakas-acme.environment = {
+          chobits-acme.environment = {
             LEGO_CA_CERTIFICATES = "${nodes.acme.test-support.acme.caCert}";
             LEGO_DNS_PROPAGATION_DISABLE_ANS = "true";
             LEGO_DNS_PROPAGATION_DISABLE_RNS = "true";
@@ -331,93 +331,93 @@ pkgs.testers.runNixOSTest {
 
     site.wait_for_unit("multi-user.target")
 
-    # 1. Configure stack via `misakactl configure` (using stack-test-base.toml defaults, storing
+    # 1. Configure stack via `chobitsctl configure` (using stack-test-base.toml defaults, storing
     #    DNS hook token with 0700/0600 permissions, generating worker_token, rendering configs, and
     #    issuing real DNS-01 certificates via lego + Pebble + pebble-challtestsrv).
-    site.succeed("install -m 0600 /etc/misakas/stack-test-base.toml /etc/misakas/stack.toml")
+    site.succeed("install -m 0600 /etc/chobits/stack-test-base.toml /etc/chobits/stack.toml")
     out = site.succeed(
         "printf '\\n\\n\\n\\n\\n\\nn\\n${dnsHook}\\ny\\n' | "
         "LEGO_CA_CERTIFICATES='${nodes.acme.test-support.acme.caCert}' "
         "LEGO_DNS_PROPAGATION_DISABLE_ANS=true "
         "LEGO_DNS_PROPAGATION_DISABLE_RNS=true "
         "EXEC_POLLING_INTERVAL=1 EXEC_PROPAGATION_TIMEOUT=10 EXEC_SEQUENCE_INTERVAL=1 "
-        "misakactl configure"
+        "chobitsctl configure"
     )
     assert "${dnsHook}" not in out
-    assert site.succeed("stat -c '%a' /etc/misakas/credentials").strip() == "700"
-    assert site.succeed("stat -c '%a' /etc/misakas/credentials/dns-token").strip() == "600"
-    gen_worker_tok = site.succeed("misakactl get site.worker_token").strip()
+    assert site.succeed("stat -c '%a' /etc/chobits/credentials").strip() == "700"
+    assert site.succeed("stat -c '%a' /etc/chobits/credentials/dns-token").strip() == "600"
+    gen_worker_tok = site.succeed("chobitsctl get site.worker_token").strip()
     assert len(gen_worker_tok) == 64 and all(c in "0123456789abcdef" for c in gen_worker_tok)
-    assert site.succeed("jq -r '.worker.token' /etc/misakas/generated/misakas.json").strip() == gen_worker_tok
+    assert site.succeed("jq -r '.worker.token' /etc/chobits/generated/chobits.json").strip() == gen_worker_tok
 
-    # 2. Verify issued DNS-01 certificates & permissions (also exercise misakas-acme.service).
-    site.succeed("systemctl start misakas-acme.service")
+    # 2. Verify issued DNS-01 certificates & permissions (also exercise chobits-acme.service).
+    site.succeed("systemctl start chobits-acme.service")
     for host in ("${domain}", "${idpDomain}"):
-        site.succeed(f"test -s /var/lib/misakas-acme/certificates/{host}.crt")
-        site.succeed(f"test -s /var/lib/misakas-acme/certificates/{host}.key")
-        assert site.succeed(f"stat -c '%a' /var/lib/misakas-acme/certificates/{host}.crt").strip() == "644"
-        assert site.succeed(f"stat -c '%a %G' /var/lib/misakas-acme/certificates/{host}.key").strip() == "640 caddy"
+        site.succeed(f"test -s /var/lib/chobits-acme/certificates/{host}.crt")
+        site.succeed(f"test -s /var/lib/chobits-acme/certificates/{host}.key")
+        assert site.succeed(f"stat -c '%a' /var/lib/chobits-acme/certificates/{host}.crt").strip() == "644"
+        assert site.succeed(f"stat -c '%a %G' /var/lib/chobits-acme/certificates/{host}.key").strip() == "640 caddy"
 
     # Fetch Pebble's issued root CA so curl, Chromium, and oauth2-proxy trust the issued certs.
     site.succeed("curl -sf https://acme.test:15000/roots/0 -o /run/pebble-root.pem && chmod 0644 /run/pebble-root.pem")
 
-    # 3. Verify Kanidm + Misakas units & credentials layout (no auto-generated worker-token file).
+    # 3. Verify Kanidm + Chobits units & credentials layout (no auto-generated worker-token file).
     site.wait_for_unit("kanidm.service")
     site.wait_for_open_port(8443, timeout=30)
-    site.wait_for_unit("misakas.service")
+    site.wait_for_unit("chobits.service")
     site.wait_for_open_port(8787, timeout=30)
 
-    assert site.succeed("stat -c '%a' /var/lib/misakas/credentials").strip() == "700"
-    assert site.succeed("stat -c '%a' /var/lib/misakas/credentials/site-ml-dsa-44.key").strip() == "600"
-    site.fail("test -e /var/lib/misakas/credentials/worker-token")
+    assert site.succeed("stat -c '%a' /var/lib/chobits/credentials").strip() == "700"
+    assert site.succeed("stat -c '%a' /var/lib/chobits/credentials/site-ml-dsa-44.key").strip() == "600"
+    site.fail("test -e /var/lib/chobits/credentials/worker-token")
 
     # 4. Start Caddy and verify Kanidm TLS termination.
     site.succeed("systemctl start caddy.service")
     site.wait_for_open_port(443, timeout=30)
     assert site.succeed("curl -s --cacert /run/pebble-root.pem -o /dev/null -w '%{http_code}' https://${idpDomain}/status").strip() == "200"
 
-    # 5. Provision OAuth2 client declaratively via misakactl (kanidm-provision) and start oauth2-proxy.
-    site.succeed("misakactl bootstrap-kanidm")
-    assert site.succeed("stat -c '%a' /etc/misakas/credentials/oauth2-client-secret").strip() == "600"
-    assert site.succeed("stat -c '%a' /etc/misakas/credentials/oauth2-proxy.env").strip() == "600"
-    secret1 = site.succeed("cat /etc/misakas/credentials/oauth2-client-secret").strip()
+    # 5. Provision OAuth2 client declaratively via chobitsctl (kanidm-provision) and start oauth2-proxy.
+    site.succeed("chobitsctl bootstrap-kanidm")
+    assert site.succeed("stat -c '%a' /etc/chobits/credentials/oauth2-client-secret").strip() == "600"
+    assert site.succeed("stat -c '%a' /etc/chobits/credentials/oauth2-proxy.env").strip() == "600"
+    secret1 = site.succeed("cat /etc/chobits/credentials/oauth2-client-secret").strip()
     assert len(secret1) > 0
-    env_text = site.succeed("cat /etc/misakas/credentials/oauth2-proxy.env")
+    env_text = site.succeed("cat /etc/chobits/credentials/oauth2-proxy.env")
     assert "OAUTH2_PROXY_COOKIE_SECRET=" in env_text
     assert f"OAUTH2_PROXY_CLIENT_SECRET={secret1}" in env_text
-    # Verify idempotency (same client secret preserved, alice stays in misakas_users)
-    site.succeed("misakactl bootstrap-kanidm")
-    assert site.succeed("cat /etc/misakas/credentials/oauth2-client-secret").strip() == secret1
+    # Verify idempotency (same client secret preserved, alice stays in chobits_users)
+    site.succeed("chobitsctl bootstrap-kanidm")
+    assert site.succeed("cat /etc/chobits/credentials/oauth2-client-secret").strip() == secret1
     site.succeed("systemctl start oauth2-proxy.service")
     site.wait_for_unit("oauth2-proxy.service")
     site.wait_for_open_port(4180, timeout=30)
     assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:4180/ping").strip() == "200"
 
-    # 6. Verify Misakas listener isolation (TCP vs. Unix proxy socket).
+    # 6. Verify Chobits listener isolation (TCP vs. Unix proxy socket).
     assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/health").strip() == "200"
     tcp_studio = site.succeed("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/studio/bootstrap").strip()
     assert tcp_studio != "200", f"Expected non-200 on worker TCP listener, got {tcp_studio}"
 
-    assert site.succeed("stat -c '%a %U:%G' /run/misakas/proxy").strip() == "2750 misakas:misakas-proxy"
-    assert site.succeed("stat -c '%a' /run/misakas/proxy/http.sock").strip() == "660"
-    assert site.succeed("curl -sf --unix-socket /run/misakas/proxy/http.sock -o /dev/null -w '%{http_code}' http://localhost/fed/v1/health").strip() == "200"
+    assert site.succeed("stat -c '%a %U:%G' /run/chobits/proxy").strip() == "2750 chobits:chobits-proxy"
+    assert site.succeed("stat -c '%a' /run/chobits/proxy/http.sock").strip() == "660"
+    assert site.succeed("curl -sf --unix-socket /run/chobits/proxy/http.sock -o /dev/null -w '%{http_code}' http://localhost/fed/v1/health").strip() == "200"
 
     # 7. Verify Caddy forward_auth gating & anti-spoofing header stripping.
     unauth_code = site.succeed("curl -s --cacert /run/pebble-root.pem -o /dev/null -w '%{http_code}' https://${domain}/").strip()
     assert unauth_code == "302", f"Expected 302 redirect to oauth2/start, got {unauth_code}"
     spoof_headers = site.succeed(
         "curl -s -D - --cacert /run/pebble-root.pem -o /dev/null "
-        "-H 'X-Auth-Issuer: https://${idpDomain}/oauth2/openid/misakas' "
+        "-H 'X-Auth-Issuer: https://${idpDomain}/oauth2/openid/chobits' "
         "-H 'X-Auth-Subject: test-admin' "
-        "-H 'X-Misakas-Actor: alice@test-site' "
+        "-H 'X-Chobits-Actor: alice@test-site' "
         "https://${domain}/fed/v1/studio/bootstrap"
     )
     assert "302" in spoof_headers.splitlines()[0], spoof_headers
 
-    # 8. Verify Misakas Unix-socket proxy auth contract directly.
+    # 8. Verify Chobits Unix-socket proxy auth contract directly.
     unmapped_resp = site.succeed(
-        "curl -s --unix-socket /run/misakas/proxy/http.sock -w '\\n%{http_code}' "
-        "-H 'X-Auth-Issuer: https://${idpDomain}/oauth2/openid/misakas' "
+        "curl -s --unix-socket /run/chobits/proxy/http.sock -w '\\n%{http_code}' "
+        "-H 'X-Auth-Issuer: https://${idpDomain}/oauth2/openid/chobits' "
         "-H 'X-Auth-Subject: alice-sub' "
         "http://localhost/fed/v1/studio/bootstrap"
     )
@@ -425,34 +425,34 @@ pkgs.testers.runNixOSTest {
     assert code.strip() == "401" and "unmapped_user" in body, unmapped_resp
 
     smuggle_code = site.succeed(
-        "curl -s --unix-socket /run/misakas/proxy/http.sock -o /dev/null -w '%{http_code}' "
-        "-H 'X-Misakas-Actor: spoof@test-site' "
+        "curl -s --unix-socket /run/chobits/proxy/http.sock -o /dev/null -w '%{http_code}' "
+        "-H 'X-Chobits-Actor: spoof@test-site' "
         "http://localhost/fed/v1/studio/bootstrap"
     ).strip()
     assert smuggle_code == "400", f"Expected 400 on legacy actor smuggling, got {smuggle_code}"
 
-    # 9. Create alice via misakactl REST API and run Chromium CDP WebAuthn enrollment + OIDC login.
+    # 9. Create alice via chobitsctl REST API and run Chromium CDP WebAuthn enrollment + OIDC login.
     site.succeed(
         "mkdir -p /root/.pki/nssdb && "
         "certutil -d sql:/root/.pki/nssdb -N --empty-password && "
         "certutil -d sql:/root/.pki/nssdb -A -t 'C,,' -n pebble -i /run/pebble-root.pem"
     )
     create_out = site.succeed(
-        "misakactl user create alice --display-name Alice --email alice@example.test --admin"
+        "chobitsctl user create alice --display-name Alice --email alice@example.test --admin"
     )
     assert "Created user 'alice'." in create_out, create_out
-    assert "Granted admin role: oidc:https://${idpDomain}/oauth2/openid/misakas|" in create_out, create_out
+    assert "Granted admin role: oidc:https://${idpDomain}/oauth2/openid/chobits|" in create_out, create_out
     site.wait_for_open_port(8787, timeout=30)
     create_out2 = site.succeed(
-        "misakactl user create alice --display-name Alice --email alice@example.test --admin"
+        "chobitsctl user create alice --display-name Alice --email alice@example.test --admin"
     )
     assert "User 'alice' already exists." in create_out2, create_out2
-    reset_url = site.succeed("misakactl user reset alice --ttl 600").strip().splitlines()[-1]
+    reset_url = site.succeed("chobitsctl user reset alice --ttl 600").strip().splitlines()[-1]
     assert reset_url.startswith("https://${idpDomain}/ui/reset?token="), reset_url
     site.succeed(f"HOME=/root PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 python3 ${webauthnScript} '{reset_url}'")
 
     # 10. Verify idempotent ACME renewal + ExecStartPost reload of caddy.service.
-    site.succeed("systemctl start misakas-acme.service")
+    site.succeed("systemctl start chobits-acme.service")
     assert site.succeed("systemctl is-active caddy.service").strip() == "active"
   '';
 }

@@ -1,28 +1,28 @@
 [package]
-name = "misakas"
+name = "chobits"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
 [lib]
-name = "misakas"
+name = "chobits"
 path = "src/lib.rs"
 
 [[bin]]
-name = "misakas"
+name = "chobits"
 path = "src/main.rs"
 
 [[bin]]
-name = "misaka-directory"
-path = "src/bin/misaka-directory.rs"
+name = "chobits-directory"
+path = "src/bin/chobits-directory.rs"
 
 [[bin]]
-name = "misaka-bao-mcp"
-path = "src/bin/misaka-bao-mcp.rs"
+name = "chobits-bao-mcp"
+path = "src/bin/chobits-bao-mcp.rs"
 
 [[bin]]
-name = "misaka-bao-gate"
-path = "src/bin/misaka-bao-gate.rs"
+name = "chobits-bao-gate"
+path = "src/bin/chobits-bao-gate.rs"
 
 [dependencies]
 anyhow = "1"

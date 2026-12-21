@@ -41,7 +41,7 @@ export const DEFAULT_PANEL_SIZES: PanelSizesState = {
   wikiSplitPct: PANEL_SIZE_BOUNDS.wikiSplitPct.defaultValue,
 };
 
-export const PANEL_SIZES_STORAGE_KEY = 'misakas.panelSizes.v1';
+export const PANEL_SIZES_STORAGE_KEY = 'chobits.panelSizes.v1';
 export const MOBILE_BREAKPOINT_PX = 920;
 
 export function isMobileViewport(viewportWidth: number): boolean {

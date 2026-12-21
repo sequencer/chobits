@@ -3,7 +3,7 @@
 
 use crate::federation::FederationEngine;
 use crate::federation::blobs::{
-    MISAKA_FILE_PREFIX, publish_staged_blobs, purge_staging_dir, stage_workspace_files_privately,
+    CHOBITS_FILE_PREFIX, publish_staged_blobs, purge_staging_dir, stage_workspace_files_privately,
 };
 use crate::federation::crypto::{checkpoint_hash, sha256_hex};
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_uuid, to_json};
@@ -2561,7 +2561,7 @@ impl FederationEngine {
             final_text,
             ..
         } = &req
-            && final_text.contains(MISAKA_FILE_PREFIX)
+            && final_text.contains(CHOBITS_FILE_PREFIX)
         {
             let peek = sqlx::query(
                 "SELECT a.status, a.last_checkpoint_seq,
@@ -5292,7 +5292,7 @@ pub(crate) async fn parse_studio_post_attachments_tx(
             .to_owned();
         let uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
         let blob_sha = uri
-            .strip_prefix("misaka-blob://sha256/")
+            .strip_prefix("chobits-blob://sha256/")
             .and_then(|rest| rest.split_once('/').map(|(sha, _)| sha))
             .or_else(|| {
                 uri.strip_prefix("/fed/v1/blobs/")

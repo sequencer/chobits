@@ -30,7 +30,7 @@ const WINDOW_FROM = 300;
 const OVERSCAN = 20;
 const HOVER_OPEN_MS = 700;
 const TYPE_AHEAD_MS = 700;
-export const DRAGGED_PATHS = 'application/x-misakas-paths';
+export const DRAGGED_PATHS = 'application/x-chobits-paths';
 
 function indentStyle(depth: number): CSSProperties {
   return { '--depth': depth } as CSSProperties;

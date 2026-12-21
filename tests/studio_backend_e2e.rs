@@ -2,25 +2,25 @@
 //! - Projects, Wikis, member eviction cascade, unassigned Thread privacy, closed Thread guard,
 //!   local-only ThreadParticipant / summary_agent enforcement, and personal sidebar RBAC.
 //! - `openat2` workspace containment, non-executing `git/status` (symlink `.git` rejection),
-//!   and `misaka-file://` ingestion on Studio posts + completed `/checkpoint`.
+//!   and `chobits-file://` ingestion on Studio posts + completed `/checkpoint`.
 //! - Admission-time `select_and_consume_thread_context` (`<= 50` posts / `<= 64 KiB` cap),
 //!   lazy unseen context holds (`unapproved_ancestor_holds` batch release), gate-filtered
 //!   `agent_token` Thread `GET`, `ParticipantEvicted` cancellation, `[NO_REPLY]` opt-out,
 //!   and `max_agent_hop_depth` autonomous cycle termination.
 //! - Live Studio SSE (`/fed/v1/studio/events` `hello`, `run_updated`, `run_frames`, and
-//!   per-subscriber `"read"` filter) + fenced `/fed/v1/mcp/{attempt_id}` `misaka_thread_context`.
+//!   per-subscriber `"read"` filter) + fenced `/fed/v1/mcp/{attempt_id}` `chobits_thread_context`.
 
 use ed25519_dalek::{Signer, SigningKey};
-use misakas::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
-use misakas::federation::peering::AgentAccessDecision;
-use misakas::federation::types::{
+use chobits::federation::gate::{HoldDecisionAction, HoldDecisionRequest};
+use chobits::federation::peering::AgentAccessDecision;
+use chobits::federation::types::{
     Address, AgentPolicyRule, CheckpointRequest, ClaimTurnRequest, ClaimedTurn, CorrespondentKind,
     FedError, HarnessBinding, HoldHashBinding, WorkerStatusEvent,
 };
-use misakas::federation::worker_api::TurnFramesResponse;
-use misakas::federation::{FederationEngine, SiteConfig};
-use misakas::spiffe::SpiffeSvidSource;
-use misakas::worker::{WorkerClient, build_turn_prompt};
+use chobits::federation::worker_api::TurnFramesResponse;
+use chobits::federation::{FederationEngine, SiteConfig};
+use chobits::spiffe::SpiffeSvidSource;
+use chobits::worker::{WorkerClient, build_turn_prompt};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -69,10 +69,10 @@ fn write_test_spiffe_pem(dir: &Path, site_id: &str, serial: u8) -> Arc<SpiffeSvi
     let mut leaf_seed = [21u8; 32];
     leaf_seed[0] = serial;
     let leaf_key = SigningKey::from_bytes(&leaf_seed);
-    let spiffe_uri = format!("spiffe://misakas.test/site/{site_id}");
+    let spiffe_uri = format!("spiffe://chobits.test/site/{site_id}");
 
     let alg_ed25519 = der_seq(&[&der_tlv(0x06, &[0x2b, 0x65, 0x70])]);
-    let ca_name = rdn_cn("misakas-e2e-ca");
+    let ca_name = rdn_cn("chobits-e2e-ca");
     let validity = der_seq(&[
         &der_tlv(0x17, b"250101000000Z"),
         &der_tlv(0x17, b"350101000000Z"),
@@ -192,7 +192,7 @@ async fn spawn_local_site(
     mutate(&mut cfg);
     let engine = FederationEngine::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let router = misakas::federation::http::routes(engine.clone());
+    let router = chobits::federation::http::routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     }));
@@ -218,13 +218,13 @@ async fn spawn_fed_site(
         .workspaces_dir(Some(state_dir.join("workspaces")))
         .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
         .spiffe_svid(Some(svid))
-        .spiffe_trust_domains(vec!["misakas.test".into()])
+        .spiffe_trust_domains(vec!["chobits.test".into()])
         .worker_token(Some("worker-secret".into()))
         .build();
     mutate(&mut cfg);
     let engine = FederationEngine::open(cfg).await.unwrap();
     let mut handles = engine.spawn_background_tasks();
-    let router = misakas::federation::http::routes(engine.clone());
+    let router = chobits::federation::http::routes(engine.clone());
     handles.push(tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     }));
@@ -481,11 +481,11 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
 }
 
 // ============================================================================
-// Test 2: Workspace `openat2`, Non-Executing Git Status & `misaka-file://` Posts
+// Test 2: Workspace `openat2`, Non-Executing Git Status & `chobits-file://` Posts
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() {
+async fn e2e_studio_workspace_openat2_non_executing_git_and_chobits_file_posts() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_local_site(tmp.path(), "laptop", |_| {}).await;
     let _owner = engine
@@ -606,9 +606,9 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
         assert_eq!(git_sym["isGitRepo"], false);
     }
 
-    // `misaka-file://` on Studio post: rewrites valid workspace file, skips code spans/blocks, preserves Idempotency-Key!
+    // `chobits-file://` on Studio post: rewrites valid workspace file, skips code spans/blocks, preserves Idempotency-Key!
     let post_body = json!({
-        "body": "Check misaka-file://src/lib.rs and skip `misaka-file://src/lib.rs` in code"
+        "body": "Check chobits-file://src/lib.rs and skip `chobits-file://src/lib.rs` in code"
     });
     let p1: Value = http
         .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
@@ -635,17 +635,17 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_misaka_file_posts() 
         p1_post["body"]
             .as_str()
             .unwrap()
-            .contains("misaka-blob://sha256/")
+            .contains("chobits-blob://sha256/")
     );
     assert!(
         p1_post["body"]
             .as_str()
             .unwrap()
-            .contains("`misaka-file://src/lib.rs`")
+            .contains("`chobits-file://src/lib.rs`")
     );
     assert_eq!(p1_post["attachments"].as_array().unwrap().len(), 1);
 
-    // Same Idempotency-Key + raw body replays cleanly even after misaka-file:// rewriting!
+    // Same Idempotency-Key + raw body replays cleanly even after chobits-file:// rewriting!
     let p1_replay: Value = http
         .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
         .header("x-auth-issuer", "idp")
@@ -719,7 +719,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     let agent_dto = engine
         .spawn_studio_agent(
             &admin,
-            misakas::federation::studio_store::SpawnAgentReq {
+            chobits::federation::studio_store::SpawnAgentReq {
                 name: Some("helper".into()),
                 display_name: Some("Helper".into()),
                 worker_address: worker_addr.as_canonical(),
@@ -1116,7 +1116,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     let a1 = engine
         .spawn_studio_agent(
             &admin,
-            misakas::federation::studio_store::SpawnAgentReq {
+            chobits::federation::studio_store::SpawnAgentReq {
                 name: Some("hop-a".into()),
                 display_name: Some("Hop A".into()),
                 worker_address: worker_addr.as_canonical(),
@@ -1142,7 +1142,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
     let a2 = engine
         .spawn_studio_agent(
             &admin,
-            misakas::federation::studio_store::SpawnAgentReq {
+            chobits::federation::studio_store::SpawnAgentReq {
                 name: Some("hop-b".into()),
                 display_name: Some("Hop B".into()),
                 worker_address: worker_addr.as_canonical(),
@@ -1361,7 +1361,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
     let agent = engine
         .spawn_studio_agent(
             &admin,
-            misakas::federation::studio_store::SpawnAgentReq {
+            chobits::federation::studio_store::SpawnAgentReq {
                 name: Some("planner".into()),
                 display_name: Some("Planner".into()),
                 worker_address: worker_addr.as_canonical(),
@@ -1470,7 +1470,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
     // Verify `build_turn_prompt` includes `[Wake-up Context]` & `wake_link`, legacy unauthenticated
     // `/fed/v1/mcp/{attempt_id}` is unmounted (404), and `claimed.agent_token` reads the Thread.
     let prompt = build_turn_prompt(&url, &claimed);
-    let expected_wake_link = format!("misaka-thread://sse-site/{thread_id}#post-1");
+    let expected_wake_link = format!("chobits-thread://sse-site/{thread_id}#post-1");
     assert!(prompt.contains("[Wake-up Context]"), "{prompt}");
     assert!(prompt.contains(&expected_wake_link), "{prompt}");
     let mcp_status = http
@@ -1480,7 +1480,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "misaka_thread_context",
+                "name": "chobits_thread_context",
                 "arguments": { "link": expected_wake_link }
             }
         }))
@@ -1635,7 +1635,7 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
     let agent = engine
         .spawn_studio_agent(
             &owner,
-            misakas::federation::studio_store::SpawnAgentReq {
+            chobits::federation::studio_store::SpawnAgentReq {
                 name: Some("agy-delta-302".into()),
                 display_name: Some("Delta".into()),
                 worker_address: worker_addr.as_canonical(),
@@ -1737,7 +1737,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     let agent = engine
         .spawn_studio_agent(
             &owner,
-            misakas::federation::studio_store::SpawnAgentReq {
+            chobits::federation::studio_store::SpawnAgentReq {
                 name: Some("agy-status".into()),
                 display_name: Some("Agy Status".into()),
                 worker_address: worker_addr.as_canonical(),

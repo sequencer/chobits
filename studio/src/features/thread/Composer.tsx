@@ -418,7 +418,7 @@ export function Composer({ thread }: ComposerProps) {
   };
 
   const handleAttachWorkspaceFile = (wf: WorkspaceFile) => {
-    const uri = `misaka-file://${wf.path}`;
+    const uri = `chobits-file://${wf.path}`;
     const existing = attachments.find((a) => a.uri === uri || a.path === wf.path);
     if (existing) {
       removeComposerAttachment(thread.id, existing.uri);
@@ -823,7 +823,7 @@ export function Composer({ thread }: ComposerProps) {
                                   textOverflow: 'ellipsis',
                                 }}
                               >
-                                misaka-file://{wf.path}
+                                chobits-file://{wf.path}
                               </code>
                             </button>
                           );

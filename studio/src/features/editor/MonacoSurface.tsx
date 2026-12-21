@@ -255,7 +255,7 @@ export function MonacoSurface({
       made.trigger('keyboard', 'editor.action.quickCommand', null);
     });
     made.addAction({
-      id: 'misakas.toggleWordWrap',
+      id: 'chobits.toggleWordWrap',
       label: 'View: Toggle Word Wrap',
       keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.KeyZ],
       run: () => callbacksRef.current.onWrapToggle(),

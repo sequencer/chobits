@@ -72,8 +72,8 @@ const VDIR_COLOR_OPTIONS: readonly (string | null)[] = [
 
 const DRAFTS_FOLDER_ID = '__drafts__';
 const DEFAULT_FOLDER_ID = '__default__';
-const VDIR_DRAG_MIME = 'application/x-misakas-vdir-drag';
-const VDIR_DRAG_PREFIX = 'misakas-vdir:';
+const VDIR_DRAG_MIME = 'application/x-chobits-vdir-drag';
+const VDIR_DRAG_PREFIX = 'chobits-vdir:';
 
 interface DragItemPayload {
   kind: 'thread' | 'dir';

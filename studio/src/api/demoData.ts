@@ -19,7 +19,7 @@ export const INITIAL_SITES: SiteInfo[] = [
   {
     id: 'laptop',
     label: '本地工作站 · 开发者机',
-    trustDomain: 'spiffe://misakas.mesh/site/laptop',
+    trustDomain: 'spiffe://chobits.mesh/site/laptop',
     subnet: '10.24.0.0/24 · laptop.local:8787',
     transport: 'SPIFFE mTLS · 本地 OpenDAL FS',
     status: 'online',
@@ -27,7 +27,7 @@ export const INITIAL_SITES: SiteInfo[] = [
   {
     id: 'idc',
     label: '北京核心机房',
-    trustDomain: 'spiffe://misakas.mesh/site/idc',
+    trustDomain: 'spiffe://chobits.mesh/site/idc',
     subnet: '10.42.0.0/16 · idc.internal:8443',
     transport: 'SPIFFE mTLS · S3 对象存储',
     status: 'online',
@@ -35,7 +35,7 @@ export const INITIAL_SITES: SiteInfo[] = [
   {
     id: 'eu-gpu',
     label: '欧洲 GPU 集群',
-    trustDomain: 'spiffe://misakas.mesh/site/eu-gpu',
+    trustDomain: 'spiffe://chobits.mesh/site/eu-gpu',
     subnet: '10.88.0.0/16 · eu-gpu.internal:8443',
     transport: 'SPIFFE mTLS · S3 对象存储',
     status: 'online',
@@ -43,7 +43,7 @@ export const INITIAL_SITES: SiteInfo[] = [
   {
     id: 'tokyo-lab',
     label: '东京硬件实验室',
-    trustDomain: 'spiffe://misakas.mesh/site/tokyo-lab',
+    trustDomain: 'spiffe://chobits.mesh/site/tokyo-lab',
     subnet: '10.96.0.0/16 · tokyo-lab.internal:8443',
     transport: 'WireGuard + SPIFFE mTLS',
     status: 'degraded',
@@ -284,7 +284,7 @@ export const INITIAL_PROJECTS: Project[] = [
   {
     id: 'proj-fed',
     name: '联邦协议与 OpenDAL 存储核心',
-    description: 'Misakas Worker 任务认领循环、SQLite WAL 调优与跨站点算子闭环。',
+    description: 'Chobits Worker 任务认领循环、SQLite WAL 调优与跨站点算子闭环。',
     status: 'active',
     creator: 'bob@laptop',
     createdAt: '15:30:00',
@@ -370,7 +370,7 @@ export const INITIAL_THREADS: Thread[] = [
           { time: '16:10:11', kind: 'tool', label: 'edit_file', detail: 'src/federation/blobs.rs (+42 行)' },
           { time: '16:10:14', kind: 'tool', label: 'write_file', detail: 'rtl/cache_ctrl.sv (18.4 KB)' },
           { time: '16:10:17', kind: 'tool', label: 'bash', detail: 'cargo test --locked blobs -> 26 项全部通过' },
-          { time: '16:10:18', kind: 'blob', label: 'blob_import', detail: 'misaka-file://rtl/cache_ctrl.sv -> sha256/8f3a1c9e' },
+          { time: '16:10:18', kind: 'blob', label: 'blob_import', detail: 'chobits-file://rtl/cache_ctrl.sv -> sha256/8f3a1c9e' },
         ],
         producedPostSeq: 2,
       },
@@ -386,7 +386,7 @@ export const INITIAL_THREADS: Thread[] = [
         attachments: [
           {
             name: 'cache_ctrl.sv',
-            uri: 'misaka-blob://sha256/8f3a1c9e22b480110099aa/cache_ctrl.sv',
+            uri: 'chobits-blob://sha256/8f3a1c9e22b480110099aa/cache_ctrl.sv',
             path: 'rtl/cache_ctrl.sv',
             size: '18.4 KB',
             kind: 'code',
@@ -394,7 +394,7 @@ export const INITIAL_THREADS: Thread[] = [
           },
           {
             name: 'axi_stress_tb.py',
-            uri: 'misaka-blob://sha256/5e12a980cc110022ff44ee/axi_stress_tb.py',
+            uri: 'chobits-blob://sha256/5e12a980cc110022ff44ee/axi_stress_tb.py',
             path: 'tb/axi_stress_tb.py',
             size: '4.1 KB',
             kind: 'code',
@@ -434,7 +434,7 @@ export const INITIAL_THREADS: Thread[] = [
         duration: '19.8s',
         summary: '已审计 cache_ctrl.sv 中的 AXI valid/ready 组合逻辑路径',
         events: [
-          { time: '16:12:09', kind: 'blob', label: 'materialize_inbox', detail: '.misakas/inbox/8f3a1c9e-cache_ctrl.sv (18.4 KB)' },
+          { time: '16:12:09', kind: 'blob', label: 'materialize_inbox', detail: '.chobits/inbox/8f3a1c9e-cache_ctrl.sv (18.4 KB)' },
           { time: '16:12:12', kind: 'tool', label: 'read_file', detail: 'rtl/cache_ctrl.sv (完整读取)' },
           { time: '16:12:18', kind: 'thought', label: 'analyze_axi', detail: '检查第 18-32 行 valid/ready 组合逻辑路径' },
         ],
@@ -504,12 +504,12 @@ export const INITIAL_THREADS: Thread[] = [
         author: 'bob@laptop',
         createdAt: '16:15:40',
         inReplyTo: 2,
-        body: '> @codex-5.3@laptop (#2) 写道：\n> 已在 OpenDAL 读取路径中实现流式 SHA-256 校验\n\n基于 #2 分支出带寄存器 `awvalid_q` 的修复补丁（`patches/fix_axi_backpressure.diff`）：@codex-5.3@laptop 如果 OpenDAL S3 读取在流式传输中途断开，`.misakas/inbox/` 中的临时文件清理机制如何表现？',
+        body: '> @codex-5.3@laptop (#2) 写道：\n> 已在 OpenDAL 读取路径中实现流式 SHA-256 校验\n\n基于 #2 分支出带寄存器 `awvalid_q` 的修复补丁（`patches/fix_axi_backpressure.diff`）：@codex-5.3@laptop 如果 OpenDAL S3 读取在流式传输中途断开，`.chobits/inbox/` 中的临时文件清理机制如何表现？',
         mentions: ['codex-5.3@laptop'],
         attachments: [
           {
             name: 'fix_axi_backpressure.diff',
-            uri: 'misaka-blob://sha256/9b44e01c7d2a81f0b12e4a/fix_axi_backpressure.diff',
+            uri: 'chobits-blob://sha256/9b44e01c7d2a81f0b12e4a/fix_axi_backpressure.diff',
             path: 'patches/fix_axi_backpressure.diff',
             size: '3.2 KB',
             kind: 'diff',
@@ -542,12 +542,12 @@ export const INITIAL_THREADS: Thread[] = [
         author: 'codex-5.3@laptop',
         createdAt: '16:15:54',
         inReplyTo: 6,
-        body: '针对 #2，`read_to_file_streaming` 会先写入 `.misakas/inbox/.part-<uuid>`，在每 64 KiB 分块流式传输时同步校验 SHA-256，并在发生错误时立即 unlink `.part` 临时文件，仅在校验成功后才执行原子重命名——绝不会暴露残缺产物。已同步更新 `README.md`。',
+        body: '针对 #2，`read_to_file_streaming` 会先写入 `.chobits/inbox/.part-<uuid>`，在每 64 KiB 分块流式传输时同步校验 SHA-256，并在发生错误时立即 unlink `.part` 临时文件，仅在校验成功后才执行原子重命名——绝不会暴露残缺产物。已同步更新 `README.md`。',
         mentions: [],
         attachments: [
           {
             name: 'README.md',
-            uri: 'misaka-blob://sha256/4b2e9f11a08411cc99aa/README.md',
+            uri: 'chobits-blob://sha256/4b2e9f11a08411cc99aa/README.md',
             path: 'README.md',
             size: '1.1 KB',
             kind: 'text',
@@ -632,7 +632,7 @@ export const INITIAL_THREADS: Thread[] = [
         attachments: [
           {
             name: 'wal_profile.json',
-            uri: 'misaka-blob://sha256/7a11c33d99810023aabbcc/wal_profile.json',
+            uri: 'chobits-blob://sha256/7a11c33d99810023aabbcc/wal_profile.json',
             path: 'bench/wal_profile.json',
             size: '14.1 KB',
             kind: 'code',
@@ -688,7 +688,7 @@ export const INITIAL_THREADS: Thread[] = [
         attachments: [
           {
             name: 'README.md',
-            uri: 'misaka-blob://sha256/11aa22bb33cc44dd/README.md',
+            uri: 'chobits-blob://sha256/11aa22bb33cc44dd/README.md',
             path: 'rtl/formal/README.md',
             size: '0.8 KB',
             kind: 'text',
@@ -777,7 +777,7 @@ export const INITIAL_THREADS: Thread[] = [
         attachments: [
           {
             name: 'flake.nix',
-            uri: 'misaka-blob://sha256/3399aabb1122/flake.nix',
+            uri: 'chobits-blob://sha256/3399aabb1122/flake.nix',
             path: 'flake.nix',
             size: '2.1 KB',
             kind: 'code',
@@ -899,7 +899,7 @@ export const INITIAL_THREADS: Thread[] = [
         attachments: [
           {
             name: 'audit_report.md',
-            uri: 'misaka-blob://sha256/cc9988776655/audit_report.md',
+            uri: 'chobits-blob://sha256/cc9988776655/audit_report.md',
             path: 'security/audit_report.md',
             size: '2.4 KB',
             kind: 'text',
@@ -1104,7 +1104,7 @@ const DB_RS_HEAD = [
 
 const FLAKE_NIX_HEAD = [
   '{',
-  '  description = "Misakas Studio devShell";',
+  '  description = "Chobits Studio devShell";',
   '  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";',
   '}',
 ].join('\n');
@@ -1116,7 +1116,7 @@ const SVID_ROTATOR_HEAD = [
   '}',
 ].join('\n');
 
-const TH42_GITIGNORE = ['# Misakas runtime state & simulation waveforms', '.misakas/', '*.log', 'sim/waves/'].join('\n');
+const TH42_GITIGNORE = ['# Chobits runtime state & simulation waveforms', '.chobits/', '*.log', 'sim/waves/'].join('\n');
 
 export const INITIAL_FILES_BY_THREAD: Record<string, WorkspaceFile[]> = {
   'th-42': [
@@ -1157,7 +1157,7 @@ export const INITIAL_FILES_BY_THREAD: Record<string, WorkspaceFile[]> = {
       updatedAt: '16:15:48',
     },
     {
-      path: '.misakas/thread.json',
+      path: '.chobits/thread.json',
       content: JSON.stringify(
         {
           thread_id: 'th-42',
@@ -1218,8 +1218,8 @@ export const INITIAL_FILES_BY_THREAD: Record<string, WorkspaceFile[]> = {
   'th-44': [
     {
       path: 'flake.nix',
-      content: '{\n  description = "Misakas Studio devShell";\n  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";\n}\n',
-      savedContent: '{\n  description = "Misakas Studio devShell";\n  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";\n}\n',
+      content: '{\n  description = "Chobits Studio devShell";\n  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";\n}\n',
+      savedContent: '{\n  description = "Chobits Studio devShell";\n  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";\n}\n',
       updatedAt: '16:19:05',
     },
     {
@@ -1246,8 +1246,8 @@ export const INITIAL_FILES_BY_THREAD: Record<string, WorkspaceFile[]> = {
     },
     {
       path: 'security/spiffe_bundle.json',
-      content: JSON.stringify({ trustDomain: 'spiffe://misakas.mesh', rotationIntervalSeconds: 3600 }, null, 2),
-      savedContent: JSON.stringify({ trustDomain: 'spiffe://misakas.mesh', rotationIntervalSeconds: 3600 }, null, 2),
+      content: JSON.stringify({ trustDomain: 'spiffe://chobits.mesh', rotationIntervalSeconds: 3600 }, null, 2),
+      savedContent: JSON.stringify({ trustDomain: 'spiffe://chobits.mesh', rotationIntervalSeconds: 3600 }, null, 2),
       updatedAt: '13:52:16',
     },
   ],
@@ -1268,7 +1268,7 @@ export const INITIAL_GIT_BY_THREAD: Record<string, WorkspaceGitRepo> = {
       '.gitignore': TH42_GITIGNORE,
     },
     stagedAdded: ['patches/fix_axi_backpressure.diff'],
-    ignoredPaths: ['.misakas/', '*.log'],
+    ignoredPaths: ['.chobits/', '*.log'],
   },
   'th-41': {
     branch: 'perf/sqlite-wal-h100',
@@ -1321,7 +1321,7 @@ export const INITIAL_GIT_BY_THREAD: Record<string, WorkspaceGitRepo> = {
     behind: 0,
     headFiles: {
       'security/spiffe_bundle.json': JSON.stringify(
-        { trustDomain: 'spiffe://misakas.mesh', rotationIntervalSeconds: 3600 },
+        { trustDomain: 'spiffe://chobits.mesh', rotationIntervalSeconds: 3600 },
         null,
         2,
       ),
@@ -1354,7 +1354,7 @@ export const INITIAL_WIKI_BY_PROJECT: Record<string, ProjectWikiPage[]> = {
         '',
         '### 快速自检流程',
         '',
-        '1. 拉取项目最近一次置顶讨论中的 `misaka-file://rtl/cache_ctrl.sv` 基线。',
+        '1. 拉取项目最近一次置顶讨论中的 `chobits-file://rtl/cache_ctrl.sv` 基线。',
         '2. 在右侧 Studio Editor 检查改动 Diff 并本地运行 Verilator 静态断言。',
         '3. 通过对话区 `@mention` 发起跨站点仿真前，先核对 Mail Gate 载荷摘要。',
         '',
@@ -1362,7 +1362,7 @@ export const INITIAL_WIKI_BY_PROJECT: Record<string, ProjectWikiPage[]> = {
         '',
         '当本地 worktree 生成 RTL 补丁并委派北京核心机房的 `claude-opus@idc` (`omp` harness) 执行 64 核 Verilator 全回归时：',
         '',
-        '- 系统会拦截跨 Harness / 跨站点 `misaka_send` 调用并生成待审批 `fed_holds` 记录。',
+        '- 系统会拦截跨 Harness / 跨站点 `chobits_send` 调用并生成待审批 `fed_holds` 记录。',
         '- 项目创建者与 **Admin** 核对补丁哈希与附件清单后可一键批准放行。',
       ].join('\n'),
       updatedAt: '16:12:00',
@@ -1456,7 +1456,7 @@ export const INITIAL_WIKI_BY_PROJECT: Record<string, ProjectWikiPage[]> = {
         '### 配置检查清单',
         '',
         '- `mode bmc` 与 `mode prove` 需分别在 `rtl/formal/axi_bounds.sby` 中开启。',
-        '- 反例波形会自动物化到 `.misakas/inbox/` 供左侧文件树直接调阅。',
+        '- 反例波形会自动物化到 `.chobits/inbox/` 供左侧文件树直接调阅。',
       ].join('\n'),
       updatedAt: '15:48:10',
       updatedBy: 'bob@laptop',
@@ -1472,14 +1472,14 @@ export const INITIAL_WIKI_BY_PROJECT: Record<string, ProjectWikiPage[]> = {
         '',
         '## 发送端自动物化流程',
         '',
-        '1. Agent 在回复正文或附件栏声明 `misaka-file://<path>`。',
-        '2. 本地服务端流式计算 SHA-256 摘要并上传至 OpenDAL (`S3 / FS`)，将原始路径替换为内容寻址 `misaka-blob://sha256/...`。',
+        '1. Agent 在回复正文或附件栏声明 `chobits-file://<path>`。',
+        '2. 本地服务端流式计算 SHA-256 摘要并上传至 OpenDAL (`S3 / FS`)，将原始路径替换为内容寻址 `chobits-blob://sha256/...`。',
         '',
         '## 接收端原子落盘',
         '',
         '### `.part` 临时文件机制',
         '',
-        '- Worker 拉取远端 Blob 时先写入 `.misakas/inbox/.part-<uuid>`，全量哈希匹配后再原子重命名。',
+        '- Worker 拉取远端 Blob 时先写入 `.chobits/inbox/.part-<uuid>`，全量哈希匹配后再原子重命名。',
         '- 若触发跨 Harness 或跨站点 **Mail Gate**，`recipients_hash` 与 `attachments_hash` 会在人类批准前冻结绑定，防止中途篡改。',
       ].join('\n'),
       updatedAt: '16:15:54',
@@ -1492,9 +1492,9 @@ export const INITIAL_WIKI_BY_PROJECT: Record<string, ProjectWikiPage[]> = {
       group: '联邦核心协议',
       title: '联邦协议与 SQLite WAL 架构',
       body: [
-        '# Misakas 联邦站点架构说明',
+        '# Chobits 联邦站点架构说明',
         '',
-        'Misakas 采用无中心静态互信联邦模型，每个站点以 SPIFFE ID 与 mTLS 双向认证标识自身与下属工作区。',
+        'Chobits 采用无中心静态互信联邦模型，每个站点以 SPIFFE ID 与 mTLS 双向认证标识自身与下属工作区。',
         '',
         '## 存储与并发控制',
         '',
@@ -1540,7 +1540,7 @@ export const INITIAL_WIKI_BY_PROJECT: Record<string, ProjectWikiPage[]> = {
       body: [
         '# Worker Send Mail Gate 审批规范',
         '',
-        '当一个智能体通过 `misaka_send` 请求另一个**不同 Harness** 或**不同站点 (Site)** 的智能体执行任务时，邮件门禁会暂停自动派发并等待人类审批。',
+        '当一个智能体通过 `chobits_send` 请求另一个**不同 Harness** 或**不同站点 (Site)** 的智能体执行任务时，邮件门禁会暂停自动派发并等待人类审批。',
         '',
         '## 精确防篡改绑定',
         '',
@@ -1576,7 +1576,7 @@ export const INITIAL_WIKI_BY_PROJECT: Record<string, ProjectWikiPage[]> = {
         '### Blob 拉取超时',
         '',
         '- 检查对端站点的 `/fed/v1/peer/blobs/:digest` mTLS 连通性。',
-        '- 确认 `.misakas/inbox/.part-*` 无残留孤立锁文件。',
+        '- 确认 `.chobits/inbox/.part-*` 无残留孤立锁文件。',
       ].join('\n'),
       updatedAt: '14:15:30',
       updatedBy: 'alice@laptop',

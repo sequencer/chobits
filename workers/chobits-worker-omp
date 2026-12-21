@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure Python stdlib Misakas worker adapter for Oh My Pi (`omp --mode rpc`)."""
+"""Pure Python stdlib Chobits worker adapter for Oh My Pi (`omp --mode rpc`)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from misaka_worker import (
+from chobits_worker import (
     BtwRequest,
     BtwWorkerWrapper,
     ControlEvent,
@@ -394,8 +394,8 @@ def resolve_omp_binary(cfg: WorkerConfig) -> str:
     omp_cfg = wcfg.get("omp") or {}
     oh_cfg = wcfg.get("oh_my_pi") or {}
     return str(
-        os.environ.get("MISAKAS_OMP_BIN")
-        or os.environ.get("MISAKAS_OH_MY_PI_BIN")
+        os.environ.get("CHOBITS_OMP_BIN")
+        or os.environ.get("CHOBITS_OH_MY_PI_BIN")
         or (omp_cfg.get("binary") if isinstance(omp_cfg, dict) else None)
         or (oh_cfg.get("binary") if isinstance(oh_cfg, dict) else None)
         or shutil.which("omp")
@@ -407,7 +407,7 @@ def resolve_omp_session_dir(cfg: WorkerConfig) -> str:
     wcfg = cfg.file_cfg.get("worker") or {}
     omp_cfg = wcfg.get("omp") or {}
     env_dir = (
-        os.environ.get("MISAKAS_OMP_SESSION_DIR")
+        os.environ.get("CHOBITS_OMP_SESSION_DIR")
         or (omp_cfg.get("session_dir") if isinstance(omp_cfg, dict) else None)
     )
     if env_dir and str(env_dir).strip():
@@ -417,7 +417,7 @@ def resolve_omp_session_dir(cfg: WorkerConfig) -> str:
         or os.environ.get("PI_CODING_AGENT_DIR")
         or "~/.omp/agent"
     )
-    return os.path.join(os.path.expanduser(agent_dir), "misakas-sessions")
+    return os.path.join(os.path.expanduser(agent_dir), "chobits-sessions")
 
 
 def _default_omp_state_dirs(session_dir: str) -> list[str]:
@@ -520,7 +520,7 @@ class OmpWorkerAdapter:
                 fn()
             except Exception as err:  # noqa: BLE001
                 print(
-                    f"[misaka-worker-omp] abort callback error: {err}",
+                    f"[chobits-worker-omp] abort callback error: {err}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -589,7 +589,7 @@ class OmpWorkerAdapter:
                 raw_cmd,
                 effective_perm,
                 working_dir,
-                self.cfg.workspaces_dir or os.path.join(self.cfg.working_dir, ".misakas", "workspaces"),
+                self.cfg.workspaces_dir or os.path.join(self.cfg.working_dir, ".chobits", "workspaces"),
                 self.cfg.state_dir,
                 self.cfg.bwrap_bin,
                 self.cfg.sandbox_mask_paths,
@@ -1256,7 +1256,7 @@ def main() -> None:
     omp_cfg = (cfg.file_cfg.get("worker") or {}).get("omp") or {}
     omp_bin = resolve_omp_binary(cfg)
 
-    raw_perm = os.environ.get("MISAKAS_OMP_PERMISSION") or (
+    raw_perm = os.environ.get("CHOBITS_OMP_PERMISSION") or (
         omp_cfg.get("permission") if isinstance(omp_cfg, dict) else None
     )
     if raw_perm is not None and str(raw_perm).strip():

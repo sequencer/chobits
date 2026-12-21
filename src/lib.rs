@@ -1,4 +1,4 @@
-//! Misakas federation agent framework library.
+//! Chobits federation agent framework library.
 
 pub mod cli;
 pub mod config;

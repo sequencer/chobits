@@ -1,6 +1,6 @@
 //! SPIFFE Workload Identity (X.509-SVID) parsing, native Workload API streaming, and rustls mTLS wiring.
 //!
-//! Connects directly to the SPIFFE Workload API Unix domain socket (`MISAKAS_SPIFFE_SOCKET` or
+//! Connects directly to the SPIFFE Workload API Unix domain socket (`CHOBITS_SPIFFE_SOCKET` or
 //! `SPIFFE_ENDPOINT_SOCKET`) over gRPC using the `spiffe` crate (keeping private keys strictly in
 //! memory and inheriting the calling process's systemd/UNIX kernel attestation identity), or loads
 //! PEM files in static/test configurations.
@@ -189,7 +189,7 @@ impl SpiffeId {
     }
 
     /// Returns true if this SPIFFE ID belongs to `allowed_trust_domains` and has an allowed
-    /// caller identity for `misaka-bao-gate` (`/gate/v1/context`) — either a standalone
+    /// caller identity for `chobits-bao-gate` (`/gate/v1/context`) — either a standalone
     /// `/bao-mcp[/<id>]` daemon or a `/worker/<site>/<name>` workload.
     pub fn is_bao_context_caller_in(&self, allowed_trust_domains: &[String]) -> bool {
         if !trust_domain_allowed(&self.trust_domain, allowed_trust_domains) {
@@ -358,7 +358,7 @@ impl Drop for SpiffeSvidSource {
     }
 }
 
-/// Normalize a raw socket path or URI (`MISAKAS_SPIFFE_SOCKET` / `SPIFFE_ENDPOINT_SOCKET`)
+/// Normalize a raw socket path or URI (`CHOBITS_SPIFFE_SOCKET` / `SPIFFE_ENDPOINT_SOCKET`)
 /// into a valid SPIFFE Workload API endpoint URI (`unix:///abs/path` or `tcp://ip:port`).
 pub fn normalize_workload_endpoint(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
@@ -1113,43 +1113,43 @@ mod tests {
 
     #[test]
     fn spiffe_id_parses_sites_and_workers_strictly() {
-        let site = SpiffeId::parse("spiffe://misakas.internal/site/site-a").unwrap();
-        assert_eq!(site.trust_domain(), "misakas.internal");
+        let site = SpiffeId::parse("spiffe://chobits.internal/site/site-a").unwrap();
+        assert_eq!(site.trust_domain(), "chobits.internal");
         assert_eq!(site.path(), "/site/site-a");
         assert_eq!(
-            site.site_id_in(&["misakas.internal".into()]),
+            site.site_id_in(&["chobits.internal".into()]),
             Some("site-a")
         );
         assert_eq!(site.site_id_in(&["other.internal".into()]), None);
         assert_eq!(site.site_id_in(&[]), None);
 
         let worker =
-            SpiffeId::parse("spiffe://misakas.internal/worker/site-a/codex-deploy").unwrap();
+            SpiffeId::parse("spiffe://chobits.internal/worker/site-a/codex-deploy").unwrap();
         assert_eq!(
-            worker.worker_in(&["misakas.internal".into()], "site-a"),
+            worker.worker_in(&["chobits.internal".into()], "site-a"),
             Some("codex-deploy")
         );
         assert_eq!(
-            worker.worker_in(&["misakas.internal".into()], "site-b"),
+            worker.worker_in(&["chobits.internal".into()], "site-b"),
             None
         );
-        assert!(SpiffeId::parse("https://misakas.internal/site/site-a").is_err());
-        assert!(SpiffeId::parse("spiffe://misakas.internal/site/site-a/extra").is_ok());
+        assert!(SpiffeId::parse("https://chobits.internal/site/site-a").is_err());
+        assert!(SpiffeId::parse("spiffe://chobits.internal/site/site-a/extra").is_ok());
         assert_eq!(
-            SpiffeId::parse("spiffe://misakas.internal/site/site-a/extra")
+            SpiffeId::parse("spiffe://chobits.internal/site/site-a/extra")
                 .unwrap()
-                .site_id_in(&["misakas.internal".into()]),
+                .site_id_in(&["chobits.internal".into()]),
             None
         );
 
-        let tds = vec!["misakas.internal".into()];
+        let tds = vec!["chobits.internal".into()];
         assert!(
-            SpiffeId::parse("spiffe://misakas.internal/bao-mcp")
+            SpiffeId::parse("spiffe://chobits.internal/bao-mcp")
                 .unwrap()
                 .is_bao_context_caller_in(&tds)
         );
         assert!(
-            SpiffeId::parse("spiffe://misakas.internal/bao-mcp/site-b")
+            SpiffeId::parse("spiffe://chobits.internal/bao-mcp/site-b")
                 .unwrap()
                 .is_bao_context_caller_in(&tds)
         );
@@ -1170,11 +1170,11 @@ mod tests {
             &ca,
             "TestCA",
             &leaf,
-            "spiffe://misakas.internal/site/site-a",
+            "spiffe://chobits.internal/site/site-a",
             2,
         );
         let parsed = extract_spiffe_id_from_der(snap.certified_key.cert[0].as_ref()).unwrap();
-        assert_eq!(parsed.as_str(), "spiffe://misakas.internal/site/site-a");
+        assert_eq!(parsed.as_str(), "spiffe://chobits.internal/site/site-a");
     }
 
     #[tokio::test]
@@ -1184,14 +1184,14 @@ mod tests {
             &ca,
             "TestCA",
             &SigningKey::from_bytes(&[12u8; 32]),
-            "spiffe://misakas.internal/site/site-b",
+            "spiffe://chobits.internal/site/site-b",
             2,
         );
         let cli_snap = make_test_ca_and_svid(
             &ca,
             "TestCA",
             &SigningKey::from_bytes(&[13u8; 32]),
-            "spiffe://misakas.internal/site/site-a",
+            "spiffe://chobits.internal/site/site-a",
             3,
         );
         let srv_source = SpiffeSvidSource::from_snapshot(srv_snap);
@@ -1209,7 +1209,7 @@ mod tests {
             listener,
             router,
             srv_source,
-            vec!["misakas.internal".into()],
+            vec!["chobits.internal".into()],
             true,
         )
         .unwrap();
@@ -1217,7 +1217,7 @@ mod tests {
         // Pinned server path matches: succeeds and server sees client SPIFFE ID.
         let good_client = build_reqwest_client(
             &cli_source,
-            vec!["misakas.internal".into()],
+            vec!["chobits.internal".into()],
             Some("/site/site-b".into()),
             Duration::from_secs(5),
         )
@@ -1230,12 +1230,12 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(resp["peer"], "spiffe://misakas.internal/site/site-a");
+        assert_eq!(resp["peer"], "spiffe://chobits.internal/site/site-a");
 
         // Wrong pinned server path: TLS handshake MUST fail!
         let wrong_path_client = build_reqwest_client(
             &cli_source,
-            vec!["misakas.internal".into()],
+            vec!["chobits.internal".into()],
             Some("/site/site-c".into()),
             Duration::from_secs(5),
         )
@@ -1274,12 +1274,12 @@ mod tests {
             &ca,
             "TestCA",
             &leaf,
-            "spiffe://misakas.internal/site/site-a",
+            "spiffe://chobits.internal/site/site-a",
             2,
         );
 
         let svid = spiffe::X509Svid::parse_from_der(&mat.leaf_der, &mat.pkcs8_key_der).unwrap();
-        let td = spiffe::TrustDomain::try_from("misakas.internal").unwrap();
+        let td = spiffe::TrustDomain::try_from("chobits.internal").unwrap();
         let bundle = spiffe::X509Bundle::parse_from_der(td, &mat.ca_der).unwrap();
         let mut bundle_set = spiffe::X509BundleSet::new();
         bundle_set.add_bundle(bundle);
@@ -1287,7 +1287,7 @@ mod tests {
         let converted = snapshot_from_spiffe_materials(&svid, &bundle_set).unwrap();
         assert_eq!(
             converted.spiffe_id.as_str(),
-            "spiffe://misakas.internal/site/site-a"
+            "spiffe://chobits.internal/site/site-a"
         );
         assert!(!converted.roots.is_empty());
     }

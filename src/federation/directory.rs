@@ -889,7 +889,7 @@ impl FederationEngine {
         )))
     }
 
-    /// Probe a target Misakas server's public `/fed/v1/health` endpoint.
+    /// Probe a target Chobits server's public `/fed/v1/health` endpoint.
     pub async fn check_site_health(&self, target_site: &str) -> SiteConnectivity {
         if target_site == self.site_id() {
             return SiteConnectivity {

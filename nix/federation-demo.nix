@@ -1,16 +1,16 @@
-# Multi-VM NixOS demonstration and integration test for the Misakas Federation Agent Framework
+# Multi-VM NixOS demonstration and integration test for the Chobits Federation Agent Framework
 # (`docs/server-spec.md`).
 #
 # Spins up four isolated NixOS VMs:
-#   - `directory`: Shared federation directory (`misaka-directory` on :8700)
-#   - `siteA`:     SQLite + `misakas` (`site-a`) + `misaka-codex` + `misaka-omp`
-#   - `siteB`:     SQLite + `misakas` (`site-b`) + `misaka-codex`
-#   - `siteC`:     SQLite + `misakas` (`site-c`) + `misaka-omp` (joins dynamically!)
+#   - `directory`: Shared federation directory (`chobits-directory` on :8700)
+#   - `siteA`:     SQLite + `chobits` (`site-a`) + `chobits-codex` + `chobits-omp`
+#   - `siteB`:     SQLite + `chobits` (`site-b`) + `chobits-codex`
+#   - `siteC`:     SQLite + `chobits` (`site-c`) + `chobits-omp` (joins dynamically!)
 #
-# Both `misaka-codex` and `misaka-omp` are the REAL worker binaries speaking their
+# Both `chobits-codex` and `chobits-omp` are the REAL worker binaries speaking their
 # real native protocols (Codex app-server stdio JSON-RPC and Oh My Pi `--mode rpc` JSONL)
 # against offline deterministic harness emulators inside the NixOS VM sandbox.
-{ pkgs, misakasPkg, misakasModule ? ./modules/misakas.nix }:
+{ pkgs, chobitsPkg, chobitsModule ? ./modules/chobits.nix }:
 
 let
   # Offline Codex app-server stdio JSON-RPC emulator for the NixOS VM sandbox.
@@ -27,7 +27,7 @@ let
 
     codex_home = os.environ.get("CODEX_HOME") or "/tmp"
     state_path = pathlib.Path(codex_home) / "mock-codex-state.json"
-    harness_name = os.environ.get("MISAKAS_HARNESS_NAME", "codex")
+    harness_name = os.environ.get("CHOBITS_HARNESS_NAME", "codex")
 
     def load_state():
         if state_path.exists():
@@ -225,21 +225,21 @@ let
             send({"id": req_id, "type": "response", "command": cmd or "", "success": True, "data": {}})
   '';
 
-  # Helper constructing a Misakas site NixOS VM using the reusable Misakas NixOS module
-  # with isolated SQLite, systemd `misakas` server, and dedicated worker services.
+  # Helper constructing a Chobits site NixOS VM using the reusable Chobits NixOS module
+  # with isolated SQLite, systemd `chobits` server, and dedicated worker services.
   mkSiteNode = { siteId, hostName, codexWorkers ? { }, enableOmp ? false }: { ... }: {
-    imports = [ misakasModule ];
+    imports = [ chobitsModule ];
 
     environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 ];
 
-    environment.etc."misakas/worker-token" = {
+    environment.etc."chobits/worker-token" = {
       text = "demo-worker-secret-${siteId}\n";
       mode = "0400";
     };
 
-    services.misakas = {
+    services.chobits = {
       enable = true;
-      package = misakasPkg;
+      package = chobitsPkg;
       listenAddress = "0.0.0.0";
       port = 8787;
       allowNonLoopback = true;
@@ -247,8 +247,8 @@ let
       inherit siteId;
       siteEndpoint = "http://${hostName}:8787";
       directoryUrl = "http://directory:8700";
-      workerTokenFile = "/etc/misakas/worker-token";
-      extraEnvironment.MISAKAS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/team|alice-sub,oidc:https://keycloak.demo/realms/team|admin-b-sub,oidc:https://keycloak.demo/realms/team|admin-c-sub";
+      workerTokenFile = "/etc/chobits/worker-token";
+      extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/team|alice-sub,oidc:https://keycloak.demo/realms/team|admin-b-sub,oidc:https://keycloak.demo/realms/team|admin-c-sub";
 
       codexWorkers = pkgs.lib.mapAttrs (
         _: w:
@@ -275,15 +275,15 @@ let
   };
 in
 pkgs.testers.runNixOSTest {
-  name = "misakas-federation-demo";
+  name = "chobits-federation-demo";
 
   nodes = {
     directory = { ... }: {
-      imports = [ misakasModule ];
+      imports = [ chobitsModule ];
 
-      services.misaka-directory = {
+      services.chobits-directory = {
         enable = true;
-        package = misakasPkg;
+        package = chobitsPkg;
         listenAddress = "0.0.0.0";
         port = 8700;
         openFirewall = true;
@@ -346,7 +346,7 @@ pkgs.testers.runNixOSTest {
             raw = json.dumps(body)
             data_args = ["-d", raw]
         cmd = [
-            "curl", "-sS", "--unix-socket", "/run/misakas/proxy/http.sock",
+            "curl", "-sS", "--unix-socket", "/run/chobits/proxy/http.sock",
             "-w", "\n%{http_code}", "-X", method,
             *hdrs, *data_args, f"http://localhost{path}"
         ]
@@ -374,12 +374,12 @@ pkgs.testers.runNixOSTest {
     siteA.start()
     siteB.start()
 
-    directory.wait_for_unit("misaka-directory.service")
+    directory.wait_for_unit("chobits-directory.service")
     directory.wait_for_open_port(8700)
 
     for node, units in [
-        (siteA, ["misakas.service", "misaka-codex-work.service", "misaka-codex-personal.service", "misaka-omp-default.service"]),
-        (siteB, ["misakas.service", "misaka-codex-review.service"]),
+        (siteA, ["chobits.service", "chobits-codex-work.service", "chobits-codex-personal.service", "chobits-omp-default.service"]),
+        (siteB, ["chobits.service", "chobits-codex-review.service"]),
     ]:
         for u in units:
             node.wait_for_unit(u)
@@ -446,7 +446,7 @@ pkgs.testers.runNixOSTest {
     )
     m1_id = m1["message_id"]
 
-    # Wait for Site A outbox -> Site B inbox -> misaka-codex -> Site B Reply-All Result -> Site A!
+    # Wait for Site A outbox -> Site B inbox -> chobits-codex -> Site B Reply-All Result -> Site A!
     def m1_finished():
         _, st = api(siteA, "GET", f"/fed/v1/messages/{m1_id}")
         for d in st["deliveries"]:
@@ -559,7 +559,7 @@ pkgs.testers.runNixOSTest {
     pre_scene4_assistant_count = len([m for m in snap_pre4["canonical_history"] if m["role"] == "assistant"])
     print("  [ok] Hold blocked execution until exact-hash human release; ordinary mail kept flowing; planner woke on results")
 
-    print("=== Scene 4: Dedicated Codex accounts, Option B /compact, and misaka-omp handoff on siteA ===")
+    print("=== Scene 4: Dedicated Codex accounts, Option B /compact, and chobits-omp handoff on siteA ===")
     alice_a_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/team", "x-auth-subject": "alice-sub"}
     _, t1 = api(
         siteA,
@@ -576,7 +576,7 @@ pkgs.testers.runNixOSTest {
     turn1_id = t1["deliveries"][0]["admitted_turn_id"]
 
     # Wait until `codex-work` has marked Turn 1 `running`, then send a turn-bound steer!
-    wait_for("Turn 1 running on misaka-codex-work", lambda: (
+    wait_for("Turn 1 running on chobits-codex-work", lambda: (
         api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")[1].get("active_turn_status") == "running"
     ))
     api(siteA, "POST", f"/fed/v1/turns/{turn1_id}/steer", {
@@ -662,7 +662,7 @@ pkgs.testers.runNixOSTest {
         },
         headers=alice_a_hdrs,
     )
-    wait_for("Turn 4 finished on misaka-omp", lambda: (
+    wait_for("Turn 4 finished on chobits-omp", lambda: (
         api(siteA, "GET", f"/fed/v1/messages/{t4['message_id']}")[1]["deliveries"][0]["state"] == "finished"
     ))
 
@@ -688,7 +688,7 @@ pkgs.testers.runNixOSTest {
 
     print("=== Scene 5: Dynamic 101st site (siteC) joins fleet with zero edits to siteA/siteB ===")
     siteC.start()
-    for u in ["misakas.service", "misaka-omp-default.service"]:
+    for u in ["chobits.service", "chobits-omp-default.service"]:
         siteC.wait_for_unit(u)
     siteC.wait_for_open_port(8787)
 
@@ -728,14 +728,14 @@ pkgs.testers.runNixOSTest {
     )(api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")[1]))
     print(f"  [ok] siteA discovered and completed job on {del_c['bound_child_address']} without config edits")
 
-    print("=== Scene 6: Restart misakas.service on siteA and verify durable recovery ===")
-    siteA.succeed("systemctl restart misakas.service")
-    siteA.wait_for_unit("misakas.service")
+    print("=== Scene 6: Restart chobits.service on siteA and verify durable recovery ===")
+    siteA.succeed("systemctl restart chobits.service")
+    siteA.wait_for_unit("chobits.service")
     siteA.wait_for_open_port(8787)
     _, snap_after = api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")
     assert snap_after["watermark"] == snap_before_restart["watermark"]
     assert len(snap_after["canonical_history"]) == len(snap_before_restart["canonical_history"])
     print("  [ok] Snapshot, canonical history, and watermark survived full systemd restart")
-    print("=== Misakas NixOS multi-VM federation demo passed! ===")
+    print("=== Chobits NixOS multi-VM federation demo passed! ===")
   '';
 }

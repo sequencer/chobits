@@ -6,17 +6,17 @@
 }:
 
 stdenvNoCC.mkDerivation {
-  pname = "misakas-workers";
+  pname = "chobits-workers";
   version = "0.1.0";
 
   src = lib.fileset.toSource {
     root = ../../workers;
     fileset = lib.fileset.unions [
-      ../../workers/misaka_worker.py
-      ../../workers/misaka-worker-codex
-      ../../workers/misaka-worker-agy
-      ../../workers/misaka-worker-omp
-      ../../workers/test_misaka_worker.py
+      ../../workers/chobits_worker.py
+      ../../workers/chobits-worker-codex
+      ../../workers/chobits-worker-agy
+      ../../workers/chobits-worker-omp
+      ../../workers/test_chobits_worker.py
       ../../workers/test_worker_codex.py
       ../../workers/test_worker_agy.py
       ../../workers/test_worker_omp.py
@@ -37,20 +37,20 @@ stdenvNoCC.mkDerivation {
 
   installPhase = ''
     runHook preInstall
-    mkdir -p "$out/lib/misakas" "$out/bin"
-    cp misaka_worker.py "$out/lib/misakas/misaka_worker.py"
-    for script in misaka-worker-codex misaka-worker-agy misaka-worker-omp; do
+    mkdir -p "$out/lib/chobits" "$out/bin"
+    cp chobits_worker.py "$out/lib/chobits/chobits_worker.py"
+    for script in chobits-worker-codex chobits-worker-agy chobits-worker-omp; do
       install -m 0755 "$script" "$out/bin/$script"
       substituteInPlace "$out/bin/$script" \
         --replace-fail "#!/usr/bin/env python3" "#!${python3.interpreter}"
       wrapProgram "$out/bin/$script" \
-        --prefix PYTHONPATH : "$out/lib/misakas"
+        --prefix PYTHONPATH : "$out/lib/chobits"
     done
     runHook postInstall
   '';
 
   meta = {
-    description = "Python stdlib worker adapters for Misakas";
+    description = "Python stdlib worker adapters for Chobits";
     license = lib.licenses.agpl3Plus;
     platforms = lib.platforms.linux;
   };

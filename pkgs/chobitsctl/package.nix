@@ -10,7 +10,7 @@
 }:
 
 buildPythonApplication {
-  pname = "misakactl";
+  pname = "chobitsctl";
   version = "0.1.0";
   pyproject = true;
   strictDeps = true;
@@ -18,14 +18,14 @@ buildPythonApplication {
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [
-      ../../misakactl
+      ../../chobitsctl
       ../../schema/stack.schema.json
     ];
   };
 
   postUnpack = ''
-    cp "$sourceRoot/schema/stack.schema.json" "$sourceRoot/misakactl/misakactl/stack.schema.json"
-    sourceRoot="$sourceRoot/misakactl"
+    cp "$sourceRoot/schema/stack.schema.json" "$sourceRoot/chobitsctl/chobitsctl/stack.schema.json"
+    sourceRoot="$sourceRoot/chobitsctl"
   '';
 
   build-system = [ setuptools ];
@@ -45,12 +45,12 @@ buildPythonApplication {
     "tests"
   ];
 
-  pythonImportsCheck = [ "misakactl" ];
+  pythonImportsCheck = [ "chobitsctl" ];
 
   meta = {
-    description = "Unified stack configuration and service control CLI for Misakas";
+    description = "Unified stack configuration and service control CLI for Chobits";
     license = lib.licenses.agpl3Plus;
-    mainProgram = "misakactl";
+    mainProgram = "chobitsctl";
     platforms = lib.platforms.linux;
   };
 }

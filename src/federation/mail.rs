@@ -3,7 +3,7 @@
 
 use crate::federation::FederationEngine;
 use crate::federation::blobs::{
-    BlobStore, INLINE_ATTACHMENT_THRESHOLD_BYTES, extract_misaka_file_refs, guess_media_type,
+    BlobStore, INLINE_ATTACHMENT_THRESHOLD_BYTES, extract_chobits_file_refs, guess_media_type,
     sanitize_attachment_name,
 };
 use crate::federation::crypto::{
@@ -557,13 +557,13 @@ impl FederationEngine {
         Ok(manifest)
     }
 
-    /// Rewrite `misaka-file://` references for MCP/Studio callers (NEVER for human `POST /fed/v1/messages`).
+    /// Rewrite `chobits-file://` references for MCP/Studio callers (NEVER for human `POST /fed/v1/messages`).
     pub async fn rewrite_outbound_file_refs(
         &self,
         workspace_key: &str,
         text: &str,
     ) -> FedResult<(String, Vec<AttachmentManifest>)> {
-        let refs = extract_misaka_file_refs(text);
+        let refs = extract_chobits_file_refs(text);
         if refs.is_empty() {
             return Ok((text.to_string(), Vec::new()));
         }
@@ -889,7 +889,7 @@ impl FederationEngine {
     }
 
     /// Submit a message (`POST /fed/v1/messages`, §2.2, §4.1):
-    /// - Forbids `misaka-file://` on human `/messages` (§6).
+    /// - Forbids `chobits-file://` on human `/messages` (§6).
     /// - Enforces `Idempotency-Key` with 24h TTL (`fed_idempotency_keys`) and pre-rewrite `intent_hash`.
     /// - Ignores any client-supplied `from`, `invoked_by`, `sponsored_by`.
     /// - Rejects unpaired cross-site targets (`403 Forbidden`).
@@ -909,9 +909,9 @@ impl FederationEngine {
                 self.site_id()
             )));
         }
-        if actor.is_human && !extract_misaka_file_refs(&req.payload.text).is_empty() {
+        if actor.is_human && !extract_chobits_file_refs(&req.payload.text).is_empty() {
             return Err(FedError::BadRequest(
-                "Server-side misaka-file:// ingestion is forbidden on /fed/v1/messages; upload blobs via POST /fed/v1/blobs".into(),
+                "Server-side chobits-file:// ingestion is forbidden on /fed/v1/messages; upload blobs via POST /fed/v1/blobs".into(),
             ));
         }
         if let Some(exp) = req.expires_at
@@ -1482,7 +1482,7 @@ impl FederationEngine {
     }
 
     /// Receive a raw JSON envelope on `POST /fed/v1/inbox` (§2.2, §4.1):
-    /// - Verifies verbatim JSON ML-DSA-44 signature (`"misakas/envelope/v2"`) against pinned peer key.
+    /// - Verifies verbatim JSON ML-DSA-44 signature (`"chobits/envelope/v2"`) against pinned peer key.
     /// - Returns `"rejected"` `DeliveryReceipt` for non-UUID account addresses or policy rejections.
     pub async fn receive_peer_envelope_raw(
         &self,

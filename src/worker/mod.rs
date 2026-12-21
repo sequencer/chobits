@@ -1,7 +1,7 @@
-//! Misakas v2 HTTP worker contract and harness adapter framework (`docs/worker-spec.md`).
+//! Chobits v2 HTTP worker contract and harness adapter framework (`docs/worker-spec.md`).
 //!
-//! Adapters (`misaka-worker-codex`, `misaka-worker-omp`, `misaka-worker-agy`, or test harnesses)
-//! communicate with their site's Misakas server exclusively over HTTP — never SQL.
+//! Adapters (`chobits-worker-codex`, `chobits-worker-omp`, `chobits-worker-agy`, or test harnesses)
+//! communicate with their site's Chobits server exclusively over HTTP — never SQL.
 
 pub mod mock_adapter;
 
@@ -32,7 +32,7 @@ pub const MAX_PENDING_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
 /// Maximum raw frame lines flushed per intermediate checkpoint batch.
 pub const MAX_FRAME_BATCH_LINES: usize = 64;
-/// Default idle heartbeat interval (`MISAKAS_HEARTBEAT_INTERVAL_MS`).
+/// Default idle heartbeat interval (`CHOBITS_HEARTBEAT_INTERVAL_MS`).
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// Default worker lease duration requested on `/claim` and `/checkpoint`.
 pub const DEFAULT_LEASE_SECONDS: i64 = 30;
@@ -48,7 +48,7 @@ pub struct WorkerMcpServer {
     pub tool_timeout_secs: Option<u64>,
 }
 
-/// Typed HTTP contract errors for Misakas worker operations (`worker-spec.md` §3.1 & §3.2).
+/// Typed HTTP contract errors for Chobits worker operations (`worker-spec.md` §3.1 & §3.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerClientError {
     /// `401 Unauthorized` or `403 Forbidden`: worker credential failure; caller must exit fatally.
@@ -77,7 +77,7 @@ impl fmt::Display for WorkerClientError {
 
 impl std::error::Error for WorkerClientError {}
 
-/// Pure HTTP client speaking the Misakas v2 worker contract to a single site server.
+/// Pure HTTP client speaking the Chobits v2 worker contract to a single site server.
 #[derive(Clone)]
 pub struct WorkerClient {
     base_url: String,
@@ -1057,7 +1057,7 @@ impl AttemptCheckpointer {
                     binding,
                     vec![],
                     String::new(),
-                    "Turn final_text exceeded 4 MiB wire limit; write large outputs to workspace files and reference misaka-file://<rel_path>".into(),
+                    "Turn final_text exceeded 4 MiB wire limit; write large outputs to workspace files and reference chobits-file://<rel_path>".into(),
                 );
             }
             st.sealed_inflight = Some(candidate.clone());
@@ -1256,7 +1256,7 @@ pub fn unique_attachments(snap: &InputSnapshot) -> Vec<AttachmentManifest> {
     out
 }
 
-/// Rewrite authorized `misaka-blob://sha256/<64-lower-hex>/<path>` links into HTTP download URLs
+/// Rewrite authorized `chobits-blob://sha256/<64-lower-hex>/<path>` links into HTTP download URLs
 /// `{server_url}/fed/v1/blobs/<64-lower-hex>`, preserving trailing sentence punctuation and leaving
 /// unattached or malformed tokens untouched (`worker-spec.md` §4.3).
 pub fn rewrite_blobs_to_http(
@@ -1264,7 +1264,7 @@ pub fn rewrite_blobs_to_http(
     server_url: &str,
     allowed_hashes: &HashSet<String>,
 ) -> String {
-    const PREFIX: &str = "misaka-blob://sha256/";
+    const PREFIX: &str = "chobits-blob://sha256/";
     let base = server_url.trim_end_matches('/');
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -1471,7 +1471,7 @@ fn format_thread_wake_context(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("misaka-thread://{}/{thread_id}{anchor}", snap.origin_site));
+        .unwrap_or_else(|| format!("chobits-thread://{}/{thread_id}{anchor}", snap.origin_site));
 
     let mut details = Vec::new();
     if let Some(iid) = meta.get("studio_thread_iid").and_then(Value::as_u64) {
@@ -1501,7 +1501,7 @@ fn format_thread_wake_context(
         "[Wake-up Context]\nOriginal wake-up message: {api_link} ({canonical_uri}; {})\n\
          Thread API: GET {api_link}\n\
          Discover API: GET {server_url}/fed/v1/discover\n\
-         Workspace files: save shareable files/images in this workspace and reference them as misaka-file://<rel_path>",
+         Workspace files: save shareable files/images in this workspace and reference them as chobits-file://<rel_path>",
         details.join(" · ")
     );
     let tok = agent_token.trim();
@@ -1525,7 +1525,7 @@ fn format_mail_wake_context(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| snap.from.as_canonical());
     let mail_uri = format!(
-        "misaka-mail://{}/{}",
+        "chobits-mail://{}/{}",
         snap.origin_site, snap.origin_message_id
     );
     let mut out = format!(
@@ -1540,7 +1540,7 @@ fn format_mail_wake_context(
     out
 }
 
-/// Trait implemented by every Misakas harness adapter (`misaka-codex`, `misaka-omp`, `misaka-agy`, etc.).
+/// Trait implemented by every Chobits harness adapter (`chobits-codex`, `chobits-omp`, `chobits-agy`, etc.).
 pub trait HarnessAdapter: Send + Sync + 'static {
     fn harness_name(&self) -> &str;
 
@@ -1558,7 +1558,7 @@ pub trait HarnessAdapter: Send + Sync + 'static {
     fn abort_execution(&self, _attempt_id: Uuid) {}
 }
 
-/// Generic worker loop executing the Misakas v2 HTTP worker contract for any `HarnessAdapter`.
+/// Generic worker loop executing the Chobits v2 HTTP worker contract for any `HarnessAdapter`.
 pub struct WorkerRunner<A: HarnessAdapter> {
     pub worker_id: String,
     pub worker_instance_id: Uuid,
@@ -1870,7 +1870,7 @@ mod tests {
                 content_hash: sha.clone(),
                 payload: Payload {
                     text: format!(
-                        "See misaka-blob://sha256/{sha}/report.txt. Also misaka-blob://sha256/{}/evil.txt",
+                        "See chobits-blob://sha256/{sha}/report.txt. Also chobits-blob://sha256/{}/evil.txt",
                         "b".repeat(64)
                     ),
                     model: Some("gemini-2.5-pro".into()),
@@ -1940,7 +1940,7 @@ mod tests {
             harness_binding: HarnessBinding {
                 session_id: session_id.into(),
                 harness: "agy".into(),
-                worker_id: "misaka-agy".into(),
+                worker_id: "chobits-agy".into(),
                 permission: "workspace-write".into(),
             },
             agent_token: "agent-secret-tok".into(),
@@ -1955,7 +1955,7 @@ mod tests {
         let allowed_sha = "a".repeat(64);
         let disallowed_sha = "b".repeat(64);
         assert!(prompt.contains(&format!("http://127.0.0.1:8080/fed/v1/blobs/{allowed_sha}.")));
-        assert!(prompt.contains(&format!("misaka-blob://sha256/{disallowed_sha}/evil.txt")));
+        assert!(prompt.contains(&format!("chobits-blob://sha256/{disallowed_sha}/evil.txt")));
         assert!(prompt.contains("[Wake-up Context]"));
         assert!(prompt.contains("Authorization: Bearer agent-secret-tok"));
         assert!(prompt.contains("3 older unseen post(s) omitted due to context cap"));

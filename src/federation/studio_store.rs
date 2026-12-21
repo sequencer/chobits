@@ -1,12 +1,12 @@
-//! Misakas Studio backend domain, lifecycle, RBAC, Thread execution & SSE service (`docs/server-spec.md` §1.5, §7).
+//! Chobits Studio backend domain, lifecycle, RBAC, Thread execution & SSE service (`docs/server-spec.md` §1.5, §7).
 //!
 //! Owns unified human/agent account lifecycle (`Active`/`Archived`/`Deleted`), agent spawn/edit/rename/teardown,
 //! remote peer agent proxies, Projects, Wikis, Unassigned Thread privacy, post submission with `Idempotency-Key`
-//! and `openat2`-contained `misaka-file://` ingestion, causal `hop_depth` wakes, and live ACL-filtered SSE events.
+//! and `openat2`-contained `chobits-file://` ingestion, causal `hop_depth` wakes, and live ACL-filtered SSE events.
 
 use crate::federation::FederationEngine;
 use crate::federation::blobs::{
-    extract_misaka_file_refs, format_blob_uri, guess_media_type, markdown_code_ranges,
+    extract_chobits_file_refs, format_blob_uri, guess_media_type, markdown_code_ranges,
     sanitize_attachment_name,
 };
 use crate::federation::crypto::{canonical_hash, sha256_hex};
@@ -188,7 +188,7 @@ fn parse_thread_wake_link(raw: &str) -> (Option<String>, Option<i64>) {
             .ok()
     });
     let no_query = base_part.split('?').next().unwrap_or(base_part).trim();
-    let raw_tid = if let Some(rest) = no_query.strip_prefix("misaka-thread://") {
+    let raw_tid = if let Some(rest) = no_query.strip_prefix("chobits-thread://") {
         rest.split_once('/').map(|(_, tid)| tid).unwrap_or("")
     } else if let Some(idx) = no_query.find("/fed/v1/threads/") {
         let after = &no_query[idx + "/fed/v1/threads/".len()..];
@@ -2398,7 +2398,7 @@ impl FederationEngine {
                 },
                 trust_domain: trust_domain
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("spiffe://misakas.mesh/site/{id}")),
+                    .unwrap_or_else(|| format!("spiffe://chobits.mesh/site/{id}")),
                 subnet: endpoint,
                 transport: if self.config.require_spiffe_peers {
                     "SPIFFE mTLS".into()
@@ -2420,7 +2420,7 @@ impl FederationEngine {
                 .spiffe_svid
                 .as_ref()
                 .map(|s| s.current_spiffe_id().as_str().to_owned())
-                .unwrap_or_else(|| format!("spiffe://misakas.mesh/site/{local_id}"));
+                .unwrap_or_else(|| format!("spiffe://chobits.mesh/site/{local_id}"));
             sites.insert(
                 0,
                 StudioSiteDto {
@@ -2710,7 +2710,7 @@ impl FederationEngine {
                     },
                     role: format!(
                         "{} agent{}",
-                        if harness.is_empty() { "misaka" } else { &harness },
+                        if harness.is_empty() { "chobits" } else { &harness },
                         if model.is_empty() {
                             String::new()
                         } else {
@@ -2900,7 +2900,7 @@ impl FederationEngine {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or(last_harness)
-                .unwrap_or_else(|| "misaka".into());
+                .unwrap_or_else(|| "chobits".into());
             let default_model = caps
                 .get("model")
                 .and_then(Value::as_str)
@@ -2956,7 +2956,7 @@ impl FederationEngine {
                 if let Some(ref addr_key) = matched_addr {
                     if let Some(entry) = out_map.get_mut(addr_key) {
                         entry.status = status.into();
-                        if entry.harness == "misaka" || entry.harness.is_empty() {
+                        if entry.harness == "chobits" || entry.harness.is_empty() {
                             entry.harness = w.harness.clone();
                         }
                     }
@@ -3023,7 +3023,7 @@ impl FederationEngine {
             let harness = caps
                 .get("harness")
                 .and_then(Value::as_str)
-                .unwrap_or("misaka")
+                .unwrap_or("chobits")
                 .to_owned();
             let default_model = caps
                 .get("model")
@@ -3586,7 +3586,7 @@ impl FederationEngine {
             display_name: display_name.clone(),
             role: format!(
                 "{} agent{}",
-                if harness.is_empty() { "misaka" } else { &harness },
+                if harness.is_empty() { "chobits" } else { &harness },
                 if model.is_empty() {
                     String::new()
                 } else {
@@ -3712,7 +3712,7 @@ impl FederationEngine {
             actor: actor.address.clone(),
             payload: body.cloned().unwrap_or_else(|| json!({})),
         });
-        builder = builder.header("x-misakas-forwarded-actor", actor.address.as_canonical());
+        builder = builder.header("x-chobits-forwarded-actor", actor.address.as_canonical());
         let resp = builder
             .send()
             .await
@@ -6386,7 +6386,7 @@ impl FederationEngine {
         let frag = focus_seq
             .map(|seq| format!("#post-{seq}"))
             .unwrap_or_default();
-        let wake_link = format!("misaka-thread://{}/{}{}", self.site_id(), thread.id, frag);
+        let wake_link = format!("chobits-thread://{}/{}{}", self.site_id(), thread.id, frag);
         let thread_path = format!("/threads/{}{}", thread.id, frag);
 
         Ok(json!({
@@ -6854,7 +6854,7 @@ impl FederationEngine {
     }
 
     // ========================================================================
-    // Post Submission, `misaka-file://` Ingestion, Wakes & HopGuard (§6, §7.3)
+    // Post Submission, `chobits-file://` Ingestion, Wakes & HopGuard (§6, §7.3)
     // ========================================================================
 
     async fn ingest_human_post_file_refs(
@@ -6862,13 +6862,13 @@ impl FederationEngine {
         thread_id: &str,
         raw_body: &str,
     ) -> FedResult<(String, Vec<AttachmentManifest>)> {
-        let refs = extract_misaka_file_refs(raw_body);
+        let refs = extract_chobits_file_refs(raw_body);
         if refs.is_empty() {
             return Ok((raw_body.to_owned(), Vec::new()));
         }
         let ws_root = self.config.workspaces_dir.as_deref().ok_or_else(|| {
             FedError::BadRequest(
-                "Conversation workspaces are not configured; cannot ingest misaka-file://".into(),
+                "Conversation workspaces are not configured; cannot ingest chobits-file://".into(),
             )
         })?;
         let mut cache: HashMap<String, AttachmentManifest> = HashMap::new();
@@ -7001,7 +7001,7 @@ impl FederationEngine {
             ));
         }
 
-        // Ingest any `misaka-file://` references strictly via openat2 BEFORE acquiring the write lock.
+        // Ingest any `chobits-file://` references strictly via openat2 BEFORE acquiring the write lock.
         let (rewritten_body, ingested_manifests) =
             self.ingest_human_post_file_refs(thread_id, &raw_body).await?;
 
@@ -7496,7 +7496,7 @@ impl FederationEngine {
     ) -> Vec<AttachmentManifest> {
         let mut out = Vec::new();
         for att in attachments {
-            if let Some(rest) = att.uri.strip_prefix("misaka-blob://sha256/")
+            if let Some(rest) = att.uri.strip_prefix("chobits-blob://sha256/")
                 && let Some((sha, _)) = rest.split_once('/')
                 && let Ok(Some((mt, size_bytes))) = self.stat_blob(sha).await
             {
@@ -7579,7 +7579,7 @@ impl FederationEngine {
                 in_reply_to,
                 wake_mode: "thread_wake".into(),
                 wake_link: format!(
-                    "misaka-thread://{}/{}#post-{}",
+                    "chobits-thread://{}/{}#post-{}",
                     self.site_id(),
                     thread.id,
                     post_seq
@@ -7621,7 +7621,7 @@ impl FederationEngine {
                     let summary = format!(
                         "Running {} ({}) for #{}",
                         agent_identity.display_name,
-                        agent_identity.harness.as_deref().unwrap_or("misaka"),
+                        agent_identity.harness.as_deref().unwrap_or("chobits"),
                         post_seq
                     );
                     let preview = if res.hold_id.is_some() {
@@ -8505,7 +8505,7 @@ impl FederationEngine {
                     in_reply_to: None,
                     wake_mode: "summary_refresh".into(),
                     wake_link: format!(
-                        "misaka-thread://{}/{}",
+                        "chobits-thread://{}/{}",
                         self.site_id(),
                         thread.id
                     ),
@@ -10648,9 +10648,9 @@ mod tests {
         let leaf_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let snap = crate::spiffe::test_support::make_test_ca_and_svid(
             &ca_key,
-            "misakas-test-ca",
+            "chobits-test-ca",
             &leaf_key,
-            "spiffe://misakas.test/site/alpha",
+            "spiffe://chobits.test/site/alpha",
             1,
         );
         let spiffe_svid = Some(crate::spiffe::SpiffeSvidSource::from_snapshot(snap));

@@ -1,5 +1,5 @@
 /target/
-/.misakas/
+/.chobits/
 /result
 __pycache__/
 *.py[cod]

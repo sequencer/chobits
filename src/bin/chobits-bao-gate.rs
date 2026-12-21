@@ -1,16 +1,16 @@
-//! Standalone `misaka-bao-gate` daemon bridging OpenBao HTTP audit events and
+//! Standalone `chobits-bao-gate` daemon bridging OpenBao HTTP audit events and
 //! Control Group authorization endpoints (`/v1/sys/control-group/*`) to human IM tools.
 
 use anyhow::Result;
-use misakas::config::Settings;
-use misakas::openbao::BaoGateService;
-use misakas::spiffe::SpiffeTransport;
+use chobits::config::Settings;
+use chobits::openbao::BaoGateService;
+use chobits::spiffe::SpiffeTransport;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Settings::load()?;
-    misakas::init_logging(config.log_filter())?;
+    chobits::init_logging(config.log_filter())?;
     let gate = config.bao_gate()?;
     let transport = SpiffeTransport::initialize(&config).await?;
     let listener = TcpListener::bind(gate.listen_addr).await?;
@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
     let router = svc.router();
     if let (Some(svid), false) = (transport.svid, serve_plaintext) {
         tracing::info!(address = %local, protocol = "https", spiffe_id = %svid.current_spiffe_id(), "OpenBao gate listening");
-        misakas::spiffe::serve_axum_with_spiffe_mtls(
+        chobits::spiffe::serve_axum_with_spiffe_mtls(
             listener,
             router,
             svid,
