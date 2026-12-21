@@ -321,7 +321,7 @@ pkgs.testers.runNixOSTest {
       };
   };
 
-  testScript = ''
+  testScript = { nodes, ... }: ''
     start_all()
 
     acme.wait_for_unit("pebble.service")
