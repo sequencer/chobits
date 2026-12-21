@@ -10357,6 +10357,8 @@ impl FederationEngine {
         };
 
         let is_admin = self.is_site_admin_async(viewer).await?;
+        // A thread may have hundreds of holds. Check its visibility once per request.
+        let mut readable_threads = HashMap::new();
         let mut out = Vec::new();
         for r in rows {
             let thread_id_opt: Option<String> = r.get(13);
@@ -10369,17 +10371,24 @@ impl FederationEngine {
                 Address::from_str(app)
                     .is_ok_and(|a| same_account_id(&a, &viewer.address) || viewer.address.matches_acl_pattern(app))
             });
-            if let Some(ref tid) = thread_id_opt {
-                if let Ok(thread) = self.hydrate_thread(tid).await {
-                    let (can_read, _, _) = self.check_thread_access(&thread, viewer).await?;
-                    if !can_read && !is_approver && !is_admin {
-                        continue;
+            if !is_admin && !is_approver {
+                let Some(tid) = thread_id_opt.as_ref() else {
+                    continue;
+                };
+                let can_read = match readable_threads.get(tid) {
+                    Some(&allowed) => allowed,
+                    None => {
+                        let Ok(thread) = self.hydrate_thread(tid).await else {
+                            continue;
+                        };
+                        let allowed = self.check_thread_access(&thread, viewer).await?.0;
+                        readable_threads.insert(tid.clone(), allowed);
+                        allowed
                     }
-                } else if !is_approver && !is_admin {
+                };
+                if !can_read {
                     continue;
                 }
-            } else if !is_approver && !is_admin {
-                continue;
             }
 
             let target_addr: String = r.get(3);
@@ -10855,6 +10864,70 @@ mod tests {
             .unwrap();
         assert_ne!(bob2.address, bob.address);
         assert_ne!(bob2.user_id, bob.user_id);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_keeps_approver_access_specific_to_each_hold() {
+        let tmp = TempDir::new().unwrap();
+        let engine = test_federation_engine(&tmp, vec!["admin@alpha~*".into()]).await;
+        let admin = engine
+            .ensure_human_user("idp", "sub-admin", "admin", "Admin")
+            .await
+            .unwrap();
+        let alice = engine
+            .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+            .await
+            .unwrap();
+        let bob = engine
+            .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+            .await
+            .unwrap();
+        let thread = engine
+            .create_studio_thread(
+                &alice,
+                serde_json::from_value(json!({ "prompt": "Private thread" })).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Only the middle hold names Bob. He cannot read the thread itself.
+        for (i, id) in ["first", "second", "third"].into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO fed_holds
+                    (id, site_id, direction, message_id, target_address, revision,
+                     authorized_content_hash, recipients_hash, attachments_hash,
+                     thread_id, status, created_at)
+                 VALUES ($1, 'alpha', 'inbound', $1, 'helper@alpha', 1, '', '', '',
+                         $2, 'pending', $3)",
+            )
+            .bind(id)
+            .bind(&thread.id)
+            .bind(i as i64)
+            .execute(engine.db.pool())
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO studio_hold_meta (hold_id, thread_id, sender, recipient, approvers_json)
+             VALUES ('second', $1, 'alice@alpha', 'helper@alpha', $2)",
+        )
+        .bind(&thread.id)
+        .bind(json!([bob.address.as_canonical()]).to_string())
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+
+        let snapshot = engine.studio_bootstrap(&bob, None).await.unwrap();
+        assert!(snapshot.threads.is_empty());
+        assert_eq!(snapshot.mail_holds.len(), 1);
+        assert_eq!(snapshot.mail_holds[0].id, "second");
+        for viewer in [&admin, &alice] {
+            let holds = engine
+                .list_studio_holds(viewer, Some("pending"))
+                .await
+                .unwrap();
+            assert_eq!(holds.len(), 3);
+        }
     }
 
     #[tokio::test]

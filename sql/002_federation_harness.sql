@@ -397,6 +397,10 @@ CREATE INDEX IF NOT EXISTS fed_turn_attempts_token_idx
     ON fed_turn_attempts (site_id, agent_token_hash)
     WHERE agent_token_hash IS NOT NULL;
 
+-- Completed turns clear current_attempt_id. Look up their latest attempt by turn.
+CREATE INDEX IF NOT EXISTS fed_turn_attempts_latest_idx
+    ON fed_turn_attempts (site_id, turn_id, created_at DESC);
+
 -- Opaque verbatim UTF-8 CLI frames streamed by /checkpoint with contiguous 1-based frame_seq (§5.2).
 CREATE TABLE IF NOT EXISTS fed_turn_frames (
     attempt_id TEXT NOT NULL REFERENCES fed_turn_attempts(id) ON DELETE CASCADE,

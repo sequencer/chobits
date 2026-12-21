@@ -128,6 +128,9 @@ CREATE TABLE IF NOT EXISTS studio_thread_runs (
     usage_json TEXT
 );
 
+CREATE INDEX IF NOT EXISTS studio_thread_runs_thread_started_idx
+    ON studio_thread_runs (thread_id, started_at);
+
 CREATE TABLE IF NOT EXISTS studio_user_pins (
     site_id TEXT NOT NULL,
     viewer_address TEXT NOT NULL,
