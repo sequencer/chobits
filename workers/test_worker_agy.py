@@ -913,6 +913,64 @@ print(json.dumps({"event": "result", "result": {"status": "COMPLETED", "response
         ]
         self.assertTrue(any(ev.get("label") == "run_command" and ev.get("status") == "done" for ev in all_status))
 
+    def test_btw_runs_plan_mode_without_conversation_and_preserves_session(self) -> None:
+        cfg = self._make_cfg()
+        log_path = self.root / "agy-btw-invocations.jsonl"
+        fake_agy_btw = _write_fake_agy(
+            self.root / "fake-agy-btw",
+            f"""
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["conversations", "clean"]:
+    with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"clean_args": args}}) + "\\n")
+    sys.exit(0)
+prompt = sys.stdin.read()
+with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"args": args, "prompt": prompt}}) + "\\n")
+print(json.dumps({{"event": "init", "conversation_id": "ephem-agy-999"}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conversation_id": "ephem-agy-999", "response": "AGY BTW ANSWER"}}}}), flush=True)
+""",
+        )
+        adapter = mw.BtwWorkerWrapper(agy_mod.AgyWorkerAdapter(cfg, str(fake_agy_btw)))
+        for label, meta, text in (
+            ("summary", {"studio_wake_mode": "summary_refresh"}, ""),
+            ("next_prompt", {"studio_wake_mode": "next_prompt"}, ""),
+            ("quote_ask", {"btw_quote": "deadlock here"}, "@coder /btw Why?"),
+        ):
+            with self.subTest(case=label):
+                self.server.checkpoints.clear()
+                log_path.unlink(missing_ok=True)
+                claimed = _sample_claimed_turn(
+                    attempt_id=f"a-btw-{label}",
+                    session_id="main-agy-sid-1",
+                    permission="full-access",
+                    metadata=meta,
+                    text=text,
+                )
+                res = mw.execute_claimed_attempt(
+                    cfg,
+                    mw.WorkerClient(self.server.url),
+                    claimed,
+                    adapter,
+                    spawner=self.spawner,
+                    tick_interval_secs=0.02,
+                )
+                assert res is not None
+                self.assertEqual(res["state"], "completed")
+                terminal = self.server.checkpoints[-1]
+                self.assertEqual(terminal["final_text"], "AGY BTW ANSWER")
+                self.assertEqual(terminal["harness_binding"]["session_id"], "main-agy-sid-1")
+                self.assertEqual(terminal["harness_binding"]["permission"], "full-access")
+                inv = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                run_ev = next(x for x in inv if "args" in x)
+                self.assertIn("plan", run_ev["args"])
+                self.assertNotIn("--dangerously-skip-permissions", run_ev["args"])
+                self.assertNotIn("--conversation", run_ev["args"])
+                self.assertIn("[BTW Side Request]", run_ev["prompt"])
+                clean_ev = next(x for x in inv if "clean_args" in x)
+                self.assertEqual(clean_ev["clean_args"], ["conversations", "clean", "--yes", "ephem-agy-999"])
+
 
 if __name__ == "__main__":
     unittest.main()

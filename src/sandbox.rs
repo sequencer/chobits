@@ -200,7 +200,6 @@ pub fn is_sensitive_sandbox_env(key: &str) -> bool {
             upper.as_str(),
             "MISAKAS_CONFIG_FILE"
                 | "MISAKAS_WORKER_TOKEN"
-                | "MISAKAS_MEKA_TOKEN"
                 | "MISAKAS_AUTH_PROXY_TOKEN"
                 | "DATABASE_URL"
         )
@@ -227,7 +226,6 @@ mod tests {
             "MISAKAS_BAO_URL",
             "MISAKAS_MCP_SERVERS",
             "MISAKAS_WORKER_TOKEN",
-            "MISAKAS_MEKA_TOKEN",
             "MISAKAS_AUTH_PROXY_TOKEN",
             "misakas_auth_proxy_token",
             "MISAKAS_TLS_KEY",

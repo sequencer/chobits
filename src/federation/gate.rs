@@ -661,7 +661,12 @@ impl FederationEngine {
         );
 
         let (requested_override, escalation_authorized, effective_perm) =
-            if local_studio_ctx.is_some_and(|ctx| ctx.wake_mode == "summary_refresh") {
+            if local_studio_ctx.is_some_and(|ctx| {
+                matches!(
+                    ctx.wake_mode.as_str(),
+                    "summary_refresh" | "btw" | "next_prompt" | "quote_ask"
+                )
+            }) {
                 (Some(PERM_READ_ONLY.to_owned()), false, PERM_READ_ONLY)
             } else {
                 match extract_permission_hint(&raw_payload.metadata)? {

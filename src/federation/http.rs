@@ -1,7 +1,7 @@
 //! HTTP API router for the Misakas Federation Agent Framework (`/fed/v1/*`, `docs/server-spec.md` §2.1, §2.3, §9).
 //!
 //! All external actors (Studio browser, approval bridge, peer Misakas sites, and worker
-//! adapters `misaka-codex` / `misaka-meka`) interact exclusively over HTTP APIs — never SQL.
+//! adapters `misaka-codex` / `misaka-omp` / `misaka-agy`) interact exclusively over HTTP APIs — never SQL.
 
 use crate::federation::FederationEngine;
 use crate::federation::blobs::is_blob_authorized_for_peer;

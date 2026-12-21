@@ -715,7 +715,6 @@ fn build_worker_env(
     harness: &str,
     wrapper_path: &Path,
     harness_bin: Option<&str>,
-    meka_url: Option<&str>,
     permission: Option<&str>,
     extra_env: &BTreeMap<String, String>,
     current_pythonpath: Option<&str>,
@@ -751,12 +750,15 @@ fn build_worker_env(
         let lower_h = harness.to_ascii_lowercase();
         if lower_h == "agy" || lower_h.starts_with("agy-") {
             env.insert("MISAKAS_AGY_BIN".into(), bin.to_owned());
+        } else if lower_h == "omp"
+            || lower_h.starts_with("omp-")
+            || lower_h == "oh-my-pi"
+            || lower_h.starts_with("oh-my-pi-")
+        {
+            env.insert("MISAKAS_OMP_BIN".into(), bin.to_owned());
         } else {
             env.insert("MISAKAS_CODEX_BIN".into(), bin.to_owned());
         }
-    }
-    if let Some(url) = meka_url {
-        env.insert("MISAKAS_MEKA_URL".into(), url.to_owned());
     }
     if let Some(perm) = permission.or(site.default_worker_permission.as_deref()) {
         env.insert("MISAKAS_AGENT_PERMISSION".into(), perm.to_owned());
@@ -767,8 +769,14 @@ fn build_worker_env(
     if let Some(policy) = site.default_codex_approval_policy.as_deref() {
         env.insert("MISAKAS_CODEX_APPROVAL_POLICY".into(), policy.to_owned());
     }
-    if let Some(mperm) = site.default_meka_permission.as_deref() {
-        env.insert("MISAKAS_MEKA_PERMISSION".into(), mperm.to_owned());
+    if let Some(dir) = site.default_omp_session_dir.as_deref() {
+        env.insert(
+            "MISAKAS_OMP_SESSION_DIR".into(),
+            dir.to_string_lossy().into_owned(),
+        );
+    }
+    if let Some(operm) = site.default_omp_permission.as_deref() {
+        env.insert("MISAKAS_OMP_PERMISSION".into(), operm.to_owned());
     }
     if let Some(bwrap_bin) = site
         .sandbox
@@ -875,16 +883,17 @@ pub fn discover_workers_with_env(
         };
 
         let harness_bin = entry.harness_bin.as_deref().or_else(|| {
-            harness
-                .starts_with("codex")
-                .then_some(site.default_codex_bin.as_deref())
-                .flatten()
-        });
-        let meka_url = entry.meka_url.as_deref().or_else(|| {
-            harness
-                .starts_with("meka")
-                .then_some(site.default_meka_url.as_deref())
-                .flatten()
+            if harness_lower == "codex" || harness_lower.starts_with("codex-") {
+                site.default_codex_bin.as_deref()
+            } else if harness_lower == "omp"
+                || harness_lower.starts_with("omp-")
+                || harness_lower == "oh-my-pi"
+                || harness_lower.starts_with("oh-my-pi-")
+            {
+                site.default_omp_bin.as_deref()
+            } else {
+                None
+            }
         });
 
         let env = build_worker_env(
@@ -894,7 +903,6 @@ pub fn discover_workers_with_env(
             &harness,
             &wrapper_path,
             harness_bin,
-            meka_url,
             entry.permission.as_deref(),
             &entry.env,
             current_pythonpath,
@@ -930,7 +938,6 @@ pub fn discover_workers_with_env(
                     &wrapper_path,
                     Some(&codex_bin_str),
                     None,
-                    None,
                     &BTreeMap::new(),
                     current_pythonpath,
                     current_mask_paths.as_deref(),
@@ -950,36 +957,44 @@ pub fn discover_workers_with_env(
             }
         }
 
-        let has_meka = seen_harnesses.contains("meka")
-            || site
-                .worker_entries
-                .iter()
-                .any(|e| e.name == "meka" || e.harness.as_deref() == Some("meka"));
-        if !has_meka
-            && let Some(meka_url) = site.default_meka_url.as_deref()
-            && let Some(wrapper_path) =
-                find_executable_with_path("misaka-worker-meka", path_var, extra_wrapper_dirs)
-        {
-            let env = build_worker_env(
-                site,
-                server_url,
-                "meka",
-                "meka",
-                &wrapper_path,
-                None,
-                Some(meka_url),
-                None,
-                &BTreeMap::new(),
-                current_pythonpath,
-                current_mask_paths.as_deref(),
-            );
-            seen_harnesses.insert("meka".into());
-            resolved.push(ResolvedWorker {
-                name: "meka".into(),
-                harness: "meka".into(),
-                wrapper_path,
-                env,
+        let has_omp = seen_harnesses.contains("omp")
+            || seen_harnesses.contains("oh-my-pi")
+            || site.worker_entries.iter().any(|e| {
+                matches!(e.name.as_str(), "omp" | "oh-my-pi")
+                    || matches!(e.harness.as_deref(), Some("omp" | "oh-my-pi"))
             });
+        if !has_omp
+            && let Some(wrapper_path) =
+                find_executable_with_path("misaka-worker-omp", path_var, extra_wrapper_dirs)
+        {
+            let omp_query = site.default_omp_bin.as_deref().unwrap_or("omp");
+            if let Some(omp_bin) = find_executable_with_path(omp_query, path_var, &[]) {
+                let omp_bin_str = omp_bin.to_string_lossy().into_owned();
+                let env = build_worker_env(
+                    site,
+                    server_url,
+                    "omp",
+                    "omp",
+                    &wrapper_path,
+                    Some(&omp_bin_str),
+                    None,
+                    &BTreeMap::new(),
+                    current_pythonpath,
+                    current_mask_paths.as_deref(),
+                );
+                seen_harnesses.insert("omp".into());
+                resolved.push(ResolvedWorker {
+                    name: "omp".into(),
+                    harness: "omp".into(),
+                    wrapper_path,
+                    env,
+                });
+            } else {
+                tracing::info!(
+                    harness_bin = %omp_query,
+                    "Found misaka-worker-omp wrapper, but `omp` binary was not found; skipping auto-start"
+                );
+            }
         }
 
         let has_agy = seen_harnesses.contains("agy")
@@ -1000,7 +1015,6 @@ pub fn discover_workers_with_env(
                     "agy",
                     &wrapper_path,
                     Some(&agy_bin_str),
-                    None,
                     None,
                     &BTreeMap::new(),
                     current_pythonpath,
@@ -1140,7 +1154,6 @@ mod tests {
             wrapper: Some("misaka-worker-codex".into()),
             harness: Some("codex-review".into()),
             harness_bin: Some(codex_bin.to_string_lossy().into_owned()),
-            meka_url: None,
             permission: None,
             default_agent_policy: None,
             enabled: Some(true),
@@ -1320,7 +1333,6 @@ mod tests {
             &wrapper,
             None,
             None,
-            None,
             &BTreeMap::new(),
             None,
             None,
@@ -1336,6 +1348,56 @@ mod tests {
             .split(':')
             .collect();
         assert!(masks.contains(&"/etc/secrets"), "{masks:?}");
+    }
+
+    #[test]
+    fn supervisor_discovers_omp_and_exports_bin_and_session_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let workers_dir = dir.path().join("workers");
+        let session_dir = dir.path().join("omp-sessions");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&workers_dir).unwrap();
+
+        let wrapper_omp = workers_dir.join("misaka-worker-omp");
+        make_exec(&wrapper_omp, "#!/bin/sh\nexit 0\n");
+        let omp_bin = bin_dir.join("omp");
+        make_exec(&omp_bin, "#!/bin/sh\nexit 0\n");
+        std::fs::write(workers_dir.join("misaka_worker.py"), "# lib\n").unwrap();
+
+        let settings: Settings = serde_json::from_value(json!({
+            "site": { "state_dir": dir.path().join("state") },
+            "worker": {
+                "omp": {
+                    "session_dir": session_dir,
+                    "permission": "workspace-write"
+                }
+            }
+        }))
+        .unwrap();
+        let site = settings.site().unwrap();
+        let found = discover_workers_with_env(
+            &site,
+            "http://127.0.0.1:8787",
+            std::slice::from_ref(&workers_dir),
+            Some(bin_dir.as_os_str()),
+            None,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "omp");
+        assert_eq!(found[0].harness, "omp");
+        assert_eq!(
+            found[0].env.get("MISAKAS_OMP_BIN").map(String::as_str),
+            Some(omp_bin.to_str().unwrap())
+        );
+        assert_eq!(
+            found[0].env.get("MISAKAS_OMP_SESSION_DIR").map(String::as_str),
+            Some(session_dir.to_str().unwrap())
+        );
+        assert_eq!(
+            found[0].env.get("MISAKAS_OMP_PERMISSION").map(String::as_str),
+            Some("workspace-write")
+        );
     }
 
     #[tokio::test]

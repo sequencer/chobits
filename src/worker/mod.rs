@@ -1,6 +1,6 @@
 //! Misakas v2 HTTP worker contract and harness adapter framework (`docs/worker-spec.md`).
 //!
-//! Adapters (`misaka-worker-codex`, `misaka-worker-meka`, `misaka-worker-agy`, or test harnesses)
+//! Adapters (`misaka-worker-codex`, `misaka-worker-omp`, `misaka-worker-agy`, or test harnesses)
 //! communicate with their site's Misakas server exclusively over HTTP — never SQL.
 
 pub mod mock_adapter;
@@ -1540,7 +1540,7 @@ fn format_mail_wake_context(
     out
 }
 
-/// Trait implemented by every Misakas harness adapter (`misaka-codex`, `misaka-meka`, `misaka-agy`, etc.).
+/// Trait implemented by every Misakas harness adapter (`misaka-codex`, `misaka-omp`, `misaka-agy`, etc.).
 pub trait HarnessAdapter: Send + Sync + 'static {
     fn harness_name(&self) -> &str;
 

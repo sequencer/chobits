@@ -15,6 +15,8 @@ import time
 from typing import Any, Callable
 
 from misaka_worker import (
+    BtwRequest,
+    BtwWorkerWrapper,
     ControlEvent,
     HarnessAdapter,
     HarnessBinding,
@@ -864,6 +866,260 @@ class CodexWorkerAdapter:
                 else:
                     child.close()
 
+    def _start_ephemeral_thread(
+        self,
+        child: CodexAppServerProcess,
+        thread_opts: dict[str, Any],
+        bound_sid: str,
+    ) -> str:
+        """Fork `bound_sid` ephemerally or start a fresh ephemeral thread without mutating main state."""
+        if bound_sid:
+            try:
+                res = child.rpc(
+                    "thread/fork",
+                    {**thread_opts, "threadId": bound_sid, "ephemeral": True},
+                )
+                forked_tid = (res.get("thread") or {}).get("id") or res.get("threadId")
+                if isinstance(forked_tid, str) and forked_tid.strip():
+                    return forked_tid.strip()
+            except Exception:  # noqa: BLE001
+                # Missing thread or unsupported `thread/fork`: fall back to ephemeral `thread/start`.
+                pass
+
+        try:
+            res = child.rpc("thread/start", {**thread_opts, "ephemeral": True})
+        except CodexRpcError:
+            res = child.rpc("thread/start", thread_opts)
+        started_tid = (res.get("thread") or {}).get("id") or res.get("threadId")
+        if not isinstance(started_tid, str) or not started_tid.strip():
+            raise RuntimeError("Codex ephemeral thread/start response missing thread id")
+        return started_tid.strip()
+
+    def execute_btw(self, ctx: TurnContext, btw: BtwRequest) -> TurnResult:  # noqa: ARG002
+        """Execute an ephemeral read-only `/btw` request via `thread/fork` (never pooled, never rebinds)."""
+        resolved_bin = self._resolve_binary()
+        if not resolved_bin:
+            return TurnResult(
+                state="failed",
+                final_text="",
+                summary=f"Codex binary not found: {self.codex_bin}",
+                harness_binding=ctx.make_binding(),
+            )
+
+        bound_sid = ctx.bound_session_id()
+        working_dir = ctx.working_dir
+        model_hint = ctx.model_hint()
+        effort_hint = ctx.reasoning_effort_hint()
+
+        aborted_event = threading.Event()
+        child: CodexAppServerProcess | None = None
+        abort_key = f"btw-{ctx.attempt_id or threading.get_ident()}"
+
+        try:
+            child = self._spawn_app_server(ctx, working_dir)
+
+            def _abort_btw() -> None:
+                aborted_event.set()
+                if child is not None:
+                    child.close()
+
+            self._register_abort(abort_key, _abort_btw)
+            if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
+                ctx.set_abort_handler(_abort_btw)
+
+            child.set_frame_callback(lambda line: ctx.emit_frames([line]))
+
+            child.rpc(
+                "initialize",
+                {"clientInfo": {"name": "misaka-worker-codex", "version": "2.0.0"}},
+            )
+            child.send({"method": "initialized"})
+            child.initialized = True
+
+            thread_opts: dict[str, Any] = {
+                "cwd": os.fspath(working_dir),
+                "sandbox": "read-only",
+                "approvalPolicy": self.approval_policy,
+            }
+            ephemeral_tid = self._start_ephemeral_thread(child, thread_opts, bound_sid)
+            child.active_thread_id = ephemeral_tid
+
+            if aborted_event.is_set():
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary="BTW execution aborted during pre-flight",
+                    harness_binding=ctx.make_binding(),
+                )
+
+            if not ctx.enter_running():
+                return TurnResult(
+                    state="cancelled",
+                    final_text="",
+                    summary="BTW cancelled or aborted before execution",
+                    harness_binding=ctx.make_binding(),
+                )
+
+            prompt = ctx.build_btw_prompt()
+            turn_params: dict[str, Any] = {
+                "threadId": ephemeral_tid,
+                "input": [{"type": "text", "text": prompt}],
+            }
+            if model_hint:
+                turn_params["model"] = model_hint
+            if effort_hint:
+                turn_params["effort"] = effort_hint
+
+            turn_rpc_id = child.next_rpc_id()
+            child.send({"id": turn_rpc_id, "method": "turn/start", "params": turn_params})
+
+            native_turn_id: str | None = None
+            cancel_requested = False
+            cancel_reason = ""
+            cancel_deadline: float | None = None
+            accumulated_text = ""
+            outcome = "completed"
+            summary = ""
+            item_started_at: dict[str, float] = {}
+
+            while True:
+                while True:
+                    ctrl = ctx.poll_control()
+                    if ctrl is None:
+                        break
+                    if ctrl.kind == "cancel" and not cancel_requested:
+                        cancel_requested = True
+                        cancel_reason = ctrl.instruction or "Cancelled by server"
+                        cancel_deadline = time.monotonic() + CANCEL_GRACE_SECS
+                        interrupt_params: dict[str, Any] = {"threadId": ephemeral_tid}
+                        if native_turn_id is not None:
+                            interrupt_params["turnId"] = native_turn_id
+                        try:
+                            child.send(
+                                {
+                                    "id": child.next_rpc_id(),
+                                    "method": "turn/interrupt",
+                                    "params": interrupt_params,
+                                }
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                if aborted_event.is_set():
+                    outcome = "cancelled" if cancel_requested else "failed"
+                    summary = cancel_reason if cancel_requested else "BTW execution aborted"
+                    break
+
+                if cancel_requested and cancel_deadline is not None and time.monotonic() >= cancel_deadline:
+                    terminate_process_group(child.proc)
+                    outcome = "cancelled"
+                    summary = cancel_reason
+                    break
+
+                try:
+                    msg = child.read_next(timeout=0.05)
+                except queue.Empty:
+                    if child.proc.poll() is not None and child.msg_queue.empty():
+                        if cancel_requested:
+                            outcome = "cancelled"
+                            summary = cancel_reason
+                        else:
+                            outcome = "failed"
+                            detail = child.stderr_summary()
+                            summary = (
+                                f"Codex app-server exited unexpectedly ({detail})"
+                                if detail
+                                else "Codex app-server exited unexpectedly"
+                            )
+                        break
+                    continue
+                except Exception as err:  # noqa: BLE001
+                    if cancel_requested:
+                        outcome = "cancelled"
+                        summary = cancel_reason
+                    else:
+                        outcome = "failed"
+                        summary = str(err)
+                    break
+
+                method = msg.get("method")
+                if isinstance(method, str):
+                    if "id" in msg:
+                        child.send(
+                            {
+                                "id": msg["id"],
+                                "error": {"code": -32601, "message": "Unsupported client request"},
+                            }
+                        )
+                        continue
+                    params = msg.get("params") or {}
+                    if params.get("threadId") is not None and params.get("threadId") != ephemeral_tid:
+                        continue
+                    if method == "turn/started":
+                        tid = (params.get("turn") or {}).get("id") or params.get("turnId")
+                        if isinstance(tid, str) and tid:
+                            native_turn_id = tid
+                    elif method == "item/agentMessage/delta":
+                        delta = params.get("delta")
+                        if isinstance(delta, str):
+                            accumulated_text += delta
+                    elif method in ("item/started", "item/completed"):
+                        if method == "item/completed":
+                            item = params.get("item") or {}
+                            if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                                accumulated_text = item["text"]
+                        status_ev = _translate_codex_notification(method, params, item_started_at)
+                        if (
+                            status_ev is not None
+                            and hasattr(ctx, "emit_status_event")
+                            and callable(ctx.emit_status_event)
+                        ):
+                            ctx.emit_status_event(status_ev)
+                    elif method == "turn/completed":
+                        turn_obj = params.get("turn") or {}
+                        status = turn_obj.get("status") or "completed"
+                        if status == "failed":
+                            outcome = "failed"
+                            summary = (
+                                (turn_obj.get("error") or {}).get("message")
+                                or "Codex BTW turn failed"
+                            )
+                        elif status in ("interrupted", "cancelled") or cancel_requested:
+                            outcome = "cancelled"
+                            summary = cancel_reason or "Codex BTW turn cancelled"
+                        else:
+                            outcome = "completed"
+                        break
+                elif msg.get("id") == turn_rpc_id and msg.get("error") is not None:
+                    err = msg.get("error")
+                    err_msg = (
+                        err.get("message") if isinstance(err, dict) else str(err)
+                    ) or "Codex rejected BTW turn/start"
+                    outcome = "cancelled" if cancel_requested else "failed"
+                    summary = str(err_msg)
+                    break
+
+            return TurnResult(
+                state=outcome,
+                final_text="" if outcome == "cancelled" else accumulated_text,
+                summary=summary,
+                harness_binding=ctx.make_binding(),
+            )
+        except Exception as err:  # noqa: BLE001
+            return TurnResult(
+                state="failed",
+                final_text="",
+                summary=f"Codex BTW error: {err}",
+                harness_binding=ctx.make_binding(),
+            )
+        finally:
+            self._unregister_abort(abort_key)
+            if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
+                ctx.set_abort_handler(None)
+            if child is not None:
+                child.set_frame_callback(None)
+                child.close()
+
 
 def main() -> None:
     cfg = load_worker_config(
@@ -889,10 +1145,12 @@ def main() -> None:
         or "never"
     )
 
-    adapter = CodexWorkerAdapter(
-        cfg,
-        str(codex_bin),
-        approval_policy=str(approval_policy),
+    adapter = BtwWorkerWrapper(
+        CodexWorkerAdapter(
+            cfg,
+            str(codex_bin),
+            approval_policy=str(approval_policy),
+        )
     )
     run_launch_preflight(adapter, harness_name=cfg.harness_name)
     client = WorkerClient(cfg.server_url, cfg.token)

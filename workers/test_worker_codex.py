@@ -1,4 +1,4 @@
-"""Unit and integration tests for `misaka-worker-codex` and `misaka-worker-meka` (v2)."""
+"""Unit and integration tests for `misaka-worker-codex` (v2)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ def _load_script_module(script_name: str, module_name: str):
 
 
 codex_mod = _load_script_module("misaka-worker-codex", "misaka_worker_codex")
-meka_mod = _load_script_module("misaka-worker-meka", "misaka_worker_meka")
 
 
 def _sample_claimed_turn(
@@ -207,6 +206,12 @@ for line in sys.stdin:
     elif method == "thread/start":
         tid = f"thr-{pid}"
         send({"id": rpc_id, "result": {"thread": {"id": tid}}})
+    elif method == "thread/fork":
+        tid = params.get("threadId", "")
+        if mode == "fork_fail":
+            send({"id": rpc_id, "error": {"code": -32601, "message": "thread/fork unsupported"}})
+        else:
+            send({"id": rpc_id, "result": {"thread": {"id": f"fork-{tid}"}}})
     elif method == "thread/resume":
         tid = params.get("threadId", "")
         if mode == "missing_session":
@@ -889,318 +894,89 @@ class TestCodexAdapter(unittest.TestCase):
         self.assertEqual(ev_reason["label"], "thinking")
         self.assertEqual(ev_reason["detail"], "Planning edit")
 
-
-class _FakeMekaDaemon:
-    """Fake external Meka HTTP daemon (`/v1/sessions*`)."""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
-        self.sessions: dict[str, dict[str, Any]] = {}
-        self.support_get_session = True
-        self.turn_block_event = threading.Event()
-        self.block_turns = False
-        self.cancel_called = threading.Event()
-        self._server: http.server.ThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
-        self.base_url = ""
-        self._seq = 0
-
-    def start(self) -> "_FakeMekaDaemon":
-        parent = self
-
-        class _Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, fmt: str, *args: Any) -> None:  # noqa: ARG002
-                return
-
-            def _reply(self, code: int, body: dict[str, Any]) -> None:
-                data = json.dumps(body).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def do_GET(self) -> None:  # noqa: N802
-                with parent.lock:
-                    parent.requests.append(("GET", self.path, None))
-                    if not parent.support_get_session:
-                        self._reply(501, {"error": {"message": "Not implemented"}})
-                        return
-                    if self.path.startswith("/v1/sessions/"):
-                        sid = self.path.split("/v1/sessions/", 1)[1]
-                        sess = parent.sessions.get(sid)
-                        if sess is None:
-                            self._reply(404, {"error": {"message": f"Session {sid} not found"}})
-                            return
-                        self._reply(200, sess)
-                        return
-                self._reply(404, {"error": {"message": "Not found"}})
-
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length > 0 else b""
-                body = json.loads(raw.decode("utf-8")) if raw else {}
-                with parent.lock:
-                    parent.requests.append(("POST", self.path, body))
-                    if self.path == "/v1/sessions":
-                        parent._seq += 1
-                        sid = f"meka-sess-{parent._seq}"
-                        parent.sessions[sid] = {"id": sid, **body}
-                        self._reply(201, {"id": sid})
-                        return
-                    if self.path.endswith("/cancel"):
-                        sid = self.path.split("/")[3]
-                        parent.cancel_called.set()
-                        parent.turn_block_event.set()
-                        self._reply(200, {"id": sid, "cancelled": True})
-                        return
-                    if self.path.endswith("/turns"):
-                        sid = self.path.split("/")[3]
-                        if sid not in parent.sessions:
-                            self._reply(404, {"error": {"message": f"Session {sid} not found"}})
-                            return
-                        should_block = parent.block_turns
-                if should_block:
-                    parent.turn_block_event.wait(timeout=10.0)
-                    self._reply(
-                        200,
-                        {
-                            "status": "cancelled",
-                            "messages": [],
-                        },
-                    )
-                    return
-                self._reply(
-                    200,
-                    {
-                        "status": "completed",
-                        "messages": [
-                            {
-                                "role": "assistant",
-                                "content": [{"type": "text", "text": f"Meka reply for {sid}"}],
-                            }
-                        ],
-                    },
-                )
-
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        port = self._server.server_address[1]
-        self.base_url = f"http://127.0.0.1:{port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-        return self
-
-    def stop(self) -> None:
-        self.turn_block_event.set()
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-
-
-class TestMekaAdapter(unittest.TestCase):
-    def test_meka_zero_subprocesses_barrier_permissions_hints_and_frames(self) -> None:
+    def test_codex_btw_uses_ephemeral_fork_and_falls_back_to_thread_start(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            site = _RecordingSiteServer().start()
-            meka = _FakeMekaDaemon().start()
+            tmp_path = pathlib.Path(tmp)
+            fake_bin = self._make_fake_codex(tmp_path)
+            log_path = tmp_path / "codex-btw.jsonl"
+            server = _RecordingSiteServer().start()
+            pool = mw.WarmSessionPool(max_warm_sessions=4, start_reaper=False)
             try:
                 cfg = mw.WorkerConfig(
-                    harness_name="meka",
-                    worker_id="w-meka",
-                    server_url=site.base_url,
+                    harness_name="codex",
+                    worker_id="w-codex",
+                    server_url=server.base_url,
                     workspaces_dir=f"{tmp}/ws",
                 )
-                client = mw.WorkerClient(site.base_url)
-                adapter = meka_mod.MekaWorkerAdapter(
-                    cfg,
-                    meka_url=meka.base_url,
-                    bearer_token="meka-tok",
-                    profile="default-prof",
-                )
-                self.assertFalse(adapter.supports_steer)
+                client = mw.WorkerClient(server.base_url)
+                adapter = mw.BtwWorkerWrapper(codex_mod.CodexWorkerAdapter(cfg, str(fake_bin)))
 
-                for perm, expected_meka_perm in (
-                    ("full-access", "full"),
-                    ("workspace-write", "write"),
-                    ("read-only", "read"),
+                # 1. summary_refresh with bound session -> thread/fork ephemeral=True, sandbox=read-only, pool untouched
+                with unittest.mock.patch.dict(
+                    os.environ,
+                    {"FAKE_CODEX_LOG": str(log_path), "FAKE_CODEX_MODE": "normal"},
                 ):
-                    with self.subTest(perm=perm):
-                        site.checkpoints.clear()
-                        meka.requests.clear()
-                        claimed = _sample_claimed_turn(
-                            attempt_id=f"meka-att-{perm}",
-                            harness="meka",
-                            metadata={"permission": perm, "reasoning_effort": "xhigh"},
-                            model="claude-sonnet",
-                        )
-                        with unittest.mock.patch.object(
-                            subprocess, "Popen", side_effect=AssertionError("Meka must not spawn subprocesses")
+                    mw.execute_claimed_attempt(
+                        cfg,
+                        client,
+                        _sample_claimed_turn(
+                            attempt_id="att-btw-sum",
+                            session_id="thr-main-1",
+                            permission="full-access",
+                            metadata={"studio_wake_mode": "summary_refresh"},
+                            text="",
+                        ),
+                        adapter,
+                        warm_pool=pool,
+                    )
+                terminal = server.checkpoints[-1]
+                self.assertEqual(terminal["state"], "completed")
+                self.assertEqual(terminal["harness_binding"]["session_id"], "thr-main-1")
+                self.assertEqual(terminal["harness_binding"]["permission"], "full-access")
+                self.assertEqual(len(pool.slots), 0)
+                evs = self._read_log(log_path)
+                fork_ev = next(e for e in evs if e["method"] == "thread/fork")
+                self.assertEqual(fork_ev["params"]["threadId"], "thr-main-1")
+                self.assertTrue(fork_ev["params"]["ephemeral"])
+                self.assertEqual(fork_ev["params"]["sandbox"], "read-only")
+                turn_ev = next(e for e in evs if e["method"] == "turn/start")
+                self.assertEqual(turn_ev["params"]["threadId"], "fork-thr-main-1")
+                self.assertIn("[BTW Side Request]", turn_ev["params"]["input"][0]["text"])
+
+                # 2. thread/fork failure falls back to ephemeral thread/start (never session_lost)
+                for label, meta, text in (
+                    ("next_prompt", {"studio_wake_mode": "next_prompt"}, ""),
+                    ("quote_ask", {"btw_quote": "lock order"}, "/btw Check deadlock"),
+                ):
+                    with self.subTest(case=label):
+                        server.checkpoints.clear()
+                        log_path.unlink(missing_ok=True)
+                        with unittest.mock.patch.dict(
+                            os.environ,
+                            {"FAKE_CODEX_LOG": str(log_path), "FAKE_CODEX_MODE": "fork_fail"},
                         ):
-                            mw.execute_claimed_attempt(cfg, client, claimed, adapter)
-
-                        self.assertGreaterEqual(len(site.checkpoints), 3)
-                        self.assertEqual(site.checkpoints[0]["checkpoint_seq"], 0)
-                        self.assertEqual(site.checkpoints[0]["state"], "running")
-                        self.assertEqual(site.checkpoints[1]["checkpoint_seq"], 1)
-                        sid = site.checkpoints[1]["session_id"]
-                        self.assertTrue(sid.startswith("meka-sess-"))
-
-                        terminal = site.checkpoints[-1]
-                        self.assertEqual(terminal["state"], "completed")
-                        self.assertEqual(terminal["final_text"], f"Meka reply for {sid}")
-                        self.assertEqual(terminal["harness_binding"]["permission"], perm)
-                        self.assertTrue(any("Meka reply for" in f for f in terminal.get("raw_frames") or []))
-
-                        create_req = next(b for m, p, b in meka.requests if p == "/v1/sessions")
-                        self.assertEqual(create_req["permission"], expected_meka_perm)
-                        self.assertFalse(create_req["approvals"])
-                        self.assertEqual(create_req["profile"], "default-prof")
-                        self.assertEqual(create_req["model"], "claude-sonnet")
-                        self.assertEqual(create_req["reasoning_effort"], "xhigh")
-
-                        turn_req = next(b for m, p, b in meka.requests if p.endswith("/turns"))
-                        self.assertEqual(turn_req["permission"], expected_meka_perm)
-                        self.assertFalse(turn_req["approvals"])
-                        self.assertEqual(turn_req["model"], "claude-sonnet")
-                        self.assertEqual(turn_req["reasoning_effort"], "xhigh")
+                            mw.execute_claimed_attempt(
+                                cfg,
+                                client,
+                                _sample_claimed_turn(
+                                    attempt_id=f"att-btw-{label}",
+                                    session_id="thr-main-1",
+                                    permission="workspace-write",
+                                    metadata=meta,
+                                    text=text,
+                                ),
+                                adapter,
+                                warm_pool=pool,
+                            )
+                        self.assertEqual(server.checkpoints[-1]["state"], "completed")
+                        self.assertEqual(server.checkpoints[-1]["harness_binding"]["session_id"], "thr-main-1")
+                        evs2 = self._read_log(log_path)
+                        start_ev = next(e for e in evs2 if e["method"] == "thread/start")
+                        self.assertTrue(start_ev["params"]["ephemeral"])
+                        self.assertEqual(start_ev["params"]["sandbox"], "read-only")
             finally:
-                meka.stop()
-                site.stop()
-
-    def test_meka_session_lost_preflight_and_fallback_and_worker_id_change(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            site = _RecordingSiteServer().start()
-            meka = _FakeMekaDaemon().start()
-            try:
-                cfg = mw.WorkerConfig(
-                    harness_name="meka",
-                    worker_id="new-meka-worker",
-                    server_url=site.base_url,
-                    workspaces_dir=f"{tmp}/ws",
-                )
-                client = mw.WorkerClient(site.base_url)
-                adapter = meka_mod.MekaWorkerAdapter(cfg, meka_url=meka.base_url)
-
-                # 1. Missing session detected on GET /v1/sessions/{id} strictly BEFORE enter_running / turns
-                claimed_lost = _sample_claimed_turn(
-                    attempt_id="meka-lost-1",
-                    harness="meka",
-                    session_id="meka-missing",
-                    worker_id="old-meka-worker",
-                )
-                mw.execute_claimed_attempt(cfg, client, claimed_lost, adapter)
-                self.assertEqual(len(site.checkpoints), 1)
-                self.assertEqual(site.checkpoints[0]["state"], "session_lost")
-                self.assertEqual(site.checkpoints[0]["checkpoint_seq"], 1)
-                self.assertEqual(site.checkpoints[0]["lost_session_id"], "meka-missing")
-                self.assertFalse(any(p.endswith("/turns") for _, p, _ in meka.requests))
-
-                # 2. Fallback when GET returns 501 and POST /v1/sessions/{id}/turns returns 404 (acked_seq == 0)
-                site.checkpoints.clear()
-                meka.requests.clear()
-                meka.support_get_session = False
-                mw.execute_claimed_attempt(cfg, client, claimed_lost, adapter)
-                self.assertEqual(site.checkpoints[-1]["state"], "session_lost")
-                self.assertEqual(site.checkpoints[-1]["checkpoint_seq"], 1)
-                self.assertEqual(site.checkpoints[-1]["lost_session_id"], "meka-missing")
-
-                # 3. Existing session resumes across worker_id change & permission change (same session_id)
-                site.checkpoints.clear()
-                meka.support_get_session = True
-                meka.sessions["meka-alive"] = {"id": "meka-alive", "permission": "read"}
-                claimed_ok = _sample_claimed_turn(
-                    attempt_id="meka-resume-ok",
-                    harness="meka",
-                    session_id="meka-alive",
-                    worker_id="old-meka-worker",
-                    permission="read-only",
-                    metadata={"permission": "workspace-write"},
-                )
-                mw.execute_claimed_attempt(cfg, client, claimed_ok, adapter)
-                self.assertEqual(site.checkpoints[-1]["state"], "completed")
-                self.assertEqual(site.checkpoints[-1]["harness_binding"]["session_id"], "meka-alive")
-                self.assertEqual(site.checkpoints[-1]["harness_binding"]["permission"], "workspace-write")
-            finally:
-                meka.stop()
-                site.stop()
-
-    def test_meka_cancel_and_abort_execution(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            site = _RecordingSiteServer().start()
-            meka = _FakeMekaDaemon().start()
-            try:
-                meka.sessions["meka-run"] = {"id": "meka-run"}
-                meka.block_turns = True
-                site.cancel_on_seq = 0
-                cfg = mw.WorkerConfig(
-                    harness_name="meka",
-                    worker_id="w-meka",
-                    server_url=site.base_url,
-                    workspaces_dir=f"{tmp}/ws",
-                    heartbeat_interval_ms=80,
-                )
-                client = mw.WorkerClient(site.base_url)
-                adapter = meka_mod.MekaWorkerAdapter(cfg, meka_url=meka.base_url)
-
-                # Wait: seq=0 cancel_requested cancels before prompt delivery!
-                # Now test mid-turn cancel when cancel arrives on seq=1 (heartbeat)
-                site.cancel_on_seq = None
-                claimed = _sample_claimed_turn(
-                    attempt_id="meka-cancel-mid",
-                    harness="meka",
-                    session_id="meka-run",
-                )
-
-                def _trigger_cancel() -> None:
-                    time.sleep(0.15)
-                    with site.lock:
-                        site.cancel_on_seq = 0
-
-                t = threading.Thread(target=_trigger_cancel, daemon=True)
-                t.start()
-                mw.execute_claimed_attempt(
-                    cfg,
-                    client,
-                    claimed,
-                    adapter,
-                    tick_interval_secs=0.02,
-                )
-                t.join(timeout=2.0)
-                self.assertTrue(meka.cancel_called.is_set())
-                self.assertEqual(site.checkpoints[-1]["state"], "cancelled")
-
-                # Test abort_execution() directly on LeaseTerminated
-                meka.cancel_called.clear()
-                meka.turn_block_event.clear()
-                site.checkpoints.clear()
-                site.cancel_on_seq = None
-                site.terminate_lease_on_seq = 0
-                # Trigger terminate_lease_on_seq=0 after seq=0 succeeds:
-                site.terminate_lease_on_seq = None
-
-                def _trigger_lease_term() -> None:
-                    time.sleep(0.15)
-                    with site.lock:
-                        site.terminate_lease_on_seq = 0
-
-                t2 = threading.Thread(target=_trigger_lease_term, daemon=True)
-                t2.start()
-                mw.execute_claimed_attempt(
-                    cfg,
-                    client,
-                    _sample_claimed_turn(
-                        attempt_id="meka-abort",
-                        harness="meka",
-                        session_id="meka-run",
-                    ),
-                    adapter,
-                    tick_interval_secs=0.02,
-                )
-                t2.join(timeout=2.0)
-                self.assertTrue(meka.cancel_called.is_set())
-            finally:
-                meka.stop()
-                site.stop()
+                pool.close()
+                server.stop()
 
 
 if __name__ == "__main__":

@@ -260,8 +260,6 @@ pub struct ManagedWorkerSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harness_bin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub meka_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent_policy: Option<DefaultAgentPolicySpec>,
@@ -316,7 +314,7 @@ pub(super) struct WorkerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) permission: Option<String>,
     pub(super) codex: WorkerCodexOptions,
-    pub(super) meka: WorkerMekaOptions,
+    pub(super) omp: WorkerOmpOptions,
     pub(super) mcp: WorkerMcpOptions,
 }
 
@@ -333,15 +331,13 @@ pub(super) struct WorkerCodexOptions {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WorkerMekaOptions {
+pub(super) struct WorkerOmpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) url: Option<String>,
+    pub(super) binary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) profile: Option<String>,
+    pub(super) session_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) permission: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) token: Option<String>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -645,10 +641,12 @@ impl Settings {
             "MISAKAS_CODEX_APPROVAL_POLICY",
             &mut self.worker.codex.approval_policy,
         );
-        env.string("MISAKAS_MEKA_URL", &mut self.worker.meka.url);
-        env.string("MISAKAS_MEKA_PROFILE", &mut self.worker.meka.profile);
-        env.string("MISAKAS_MEKA_PERMISSION", &mut self.worker.meka.permission);
-        env.string("MISAKAS_MEKA_TOKEN", &mut self.worker.meka.token);
+        env.string("MISAKAS_OMP_BIN", &mut self.worker.omp.binary);
+        if self.worker.omp.binary.is_none() {
+            env.string("MISAKAS_OH_MY_PI_BIN", &mut self.worker.omp.binary);
+        }
+        env.path("MISAKAS_OMP_SESSION_DIR", &mut self.worker.omp.session_dir);
+        env.string("MISAKAS_OMP_PERMISSION", &mut self.worker.omp.permission);
         self.worker.mcp.env_servers = env.text("MISAKAS_MCP_SERVERS");
         env.string("MISAKAS_MCP_URL", &mut self.worker.mcp.url);
         env.string("MISAKAS_MCP_NAME", &mut self.worker.mcp.name);

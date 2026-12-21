@@ -15,7 +15,7 @@ A **Misakas worker** is a supervised OS process that executes queued AI agent tu
 | Term | Definition |
 |---|---|
 | **Site Server** | The local Misakas HTTP daemon (`misakas`) that owns persistent turn queues, leases, blob storage, federated mail routing, Mail Gate enforcement, and authoritative execution metadata derivation. |
-| **Worker** | Strictly **1** long-running, pooled worker process per `harness` type on a site (`1 Worker Process : 1 harness`, for example `codex`, `meka`, `agy`). It claims and executes turns concurrently on demand for any Conversation across any Thread using its harness. |
+| **Worker** | Strictly **1** long-running, pooled worker process per `harness` type on a site (`1 Worker Process : 1 harness`, for example `codex`, `omp`, `agy`). It claims and executes turns concurrently on demand for any Conversation across any Thread using its harness. |
 | **Harness** | The underlying model runtime or CLI invoked by the worker to execute reasoning steps, tool calls, and shell commands. |
 | **Thread** | A Misakas WebUI multi-party discussion and collaboration container (`studio_thread_id`, numeric `#iid`, shared filesystem workspace) in which humans and multiple agent conversations participate. |
 | **Conversation** | A harness-side agent session instance addressed as `<name>@<site>~<id>` (with immutable `(<site>, <id>)` identity and mutable `<name>`), mapped **1:1** to a single native harness session on an immutable `harness`, and tracked via a concrete 4-field `HarnessBinding` record (`session_id`, `harness`, `worker_id`, `permission`). |
@@ -50,8 +50,7 @@ A **Misakas worker** is a supervised OS process that executes queued AI agent tu
 1. **OS Process Roles:**
    - **Site Server Process:** `1` OS process per site.
    - **Worker Process (`misaka-worker-<harness>`):** Strictly `1` long-lived OS process per `harness` on the site (`1 Worker Process : 1 harness`).
-   - **Harness Child Process *(subprocess adapters: `codex`, `agy`)*:** Child OS processes spawned on demand by the Worker Process (inside `bwrap` when configured), executing one Turn at a time over stdio/RPC.
-   - **External Harness Daemon *(daemon-client adapters: `meka`)*:** `1` external harness server accessed over HTTP/RPC (`0` child OS processes spawned by the worker).
+   - **Harness Child Process *(subprocess adapters: `codex`, `omp`, `agy`)*:** Child OS processes spawned on demand by the Worker Process (inside `bwrap` when configured), executing one Turn at a time over stdio/RPC.
 2. **Bounded Live Children:** `live_children <= max_concurrency + max_warm_sessions`.
 3. **Conversation Runtime States:** Each Conversation is **`Active`** (executing a leased Attempt), **`Warm-Idle`** (holding an idle pooled child process up to `max_warm_sessions` and `session_idle_ttl_secs`), or **`Sleeping`** (`0` OS processes, `0` bytes harness RAM).
 
@@ -97,7 +96,7 @@ Configuration resolves in order: environment variables -> JSON document at `MISA
 | `MISAKAS_SESSION_IDLE_TTL_SECS` | `worker.session_idle_ttl_secs` | integer | `180` | Idle TTL after which a `Warm-Idle` child process MUST be terminated by the pool reaper. |
 | `MISAKAS_BWRAP_BIN` | `sandbox.bwrap_bin` | string \| null | `null` | Path to `bwrap` binary for mount/PID isolation. |
 | `MISAKAS_SANDBOX_MASK_PATHS` | `sandbox.mask_paths` | colon list \| string[] | `"/run/spire:/run/openbao"` *(plus `workspaces_root`, `<state_dir>`, `<cwd>/.misakas`)* | Host paths overlaid with empty `--tmpfs` (dirs) or `--ro-bind /dev/null` (regular files) inside child processes. |
-| `MISAKAS_HARNESS_STATE_DIRS` | `sandbox.harness_state_dirs` | colon list \| string[] | Harness-specific session state dirs *(e.g. `~/.codex`, `~/.gemini/antigravity-cli`)* | Host directories bind-mounted writable inside `bwrap` under `"workspace-write"` and `"read-only"` tiers so harnesses can persist native session state without `EROFS`. |
+| `MISAKAS_HARNESS_STATE_DIRS` | `sandbox.harness_state_dirs` | colon list \| string[] | Harness-specific session state dirs *(e.g. `~/.codex`, `~/.omp`, `~/.gemini/antigravity-cli`)* | Host directories bind-mounted writable inside `bwrap` under `"workspace-write"` and `"read-only"` tiers so harnesses can persist native session state without `EROFS`. |
 
 ---
 
@@ -738,7 +737,7 @@ function is_sensitive_sandbox_env(key: string) -> bool:
     u = uppercase(key)
     return ("SPIFFE" in u) or ("SPIRE" in u)
         or (u starts_with any of {"BAO_", "VAULT_", "MISAKAS_BAO", "MISAKAS_MCP", "MISAKAS_TLS_", "MISAKAS_DATABASE_"})
-        or (u in {"MISAKAS_CONFIG_FILE", "MISAKAS_WORKER_TOKEN", "MISAKAS_MEKA_TOKEN", "MISAKAS_AUTH_PROXY_TOKEN", "DATABASE_URL"})
+        or (u in {"MISAKAS_CONFIG_FILE", "MISAKAS_WORKER_TOKEN", "MISAKAS_AUTH_PROXY_TOKEN", "DATABASE_URL"})
 
 function scrub_child_environment(parent_env: map<string, string>) -> map<string, string>:
     return { k: v for (k, v) in parent_env if not is_sensitive_sandbox_env(k) }
@@ -801,7 +800,6 @@ function build_sandboxed_command(
 ```
 
 - **Parent-death & process-group cleanup (Linux):** Even without `bwrap`, subprocess workers MUST spawn harness children from a **dedicated process-lifetime spawner OS thread** (never an ephemeral thread-pool worker whose thread exit would prematurely trigger `PDEATHSIG`), call `prctl(PR_SET_PDEATHSIG, SIGTERM)` in the child followed immediately by verifying `getppid() == expected_parent_pid` (exiting if the parent already died), isolate every child in its own process group (`setpgid(0, 0)`), and terminate cancelled/aborted children via `kill(-pgid, SIGTERM)` followed by `kill(-pgid, SIGKILL)` after a bounded grace timeout.
-- **External daemon isolation (`meka`):** Because `meka` runs as a separate external HTTP daemon rather than a worker-spawned child process, OS mount/secret isolation is enforced by the `meka` daemon deployment itself; worker-side cancellation and `LeaseTerminated` teardown invoke `adapter.abort_execution()` (`POST /v1/sessions/{id}/cancel`).
 
 ### 5.3 Server-Authoritative Permission Normalization & Harness Flags
 
@@ -830,11 +828,22 @@ function resolve_effective_permission(config: WorkerConfig, claimed: ClaimedTurn
         ?? "full-access"
 ```
 
-| Canonical Tier | Codex (`app-server`) | Meka (`HTTP`) | Antigravity CLI (`agy`) |
+| Canonical Tier | Codex (`app-server`) | Oh My Pi (`omp --mode rpc`) | Antigravity CLI (`agy`) |
 |---|---|---|---|
-| `full-access` *(default)* | `sandbox="danger-full-access"`, `approvalPolicy="never"` | `permission="full"`, `approvals=false` | `--input-format text --output-format stream-json --disable-slash-commands --mode auto --dangerously-skip-permissions` |
-| `workspace-write` | `sandbox="workspace-write"`, `approvalPolicy="never"` | `permission="write"`, `approvals=false` | `--input-format text --output-format stream-json --disable-slash-commands --mode accept-edits --dangerously-skip-permissions` |
-| `read-only` | `sandbox="read-only"`, `approvalPolicy="never"` | `permission="read"`, `approvals=false` | `--input-format text --output-format stream-json --disable-slash-commands --mode plan` |
+| `full-access` *(default)* | `sandbox="danger-full-access"`, `approvalPolicy="never"` | `--mode rpc` | `--input-format text --output-format stream-json --disable-slash-commands --mode auto --dangerously-skip-permissions` |
+| `workspace-write` | `sandbox="workspace-write"`, `approvalPolicy="never"` | `--mode rpc` | `--input-format text --output-format stream-json --disable-slash-commands --mode accept-edits --dangerously-skip-permissions` |
+| `read-only` | `sandbox="read-only"`, `approvalPolicy="never"` | `--mode rpc --tools read,grep,find,ls` | `--input-format text --output-format stream-json --disable-slash-commands --mode plan` |
+
+### 5.4 `/btw` Ephemeral Side-Query Wrapper
+
+All workers wrap execution with `BtwWorkerWrapper` (`workers/misaka_worker.py`) to handle Studio UI ephemeral side queries without mutating the Conversation's bound native session or warm pool:
+
+- **Detection:** Triggered when `metadata.studio_wake_mode` is one of `summary_refresh`, `btw`, `next_prompt`, `suggest_next_prompt`, `prompt_guess`, `quote_ask`, `btw_quote`; when `metadata.btw == true`, `metadata.turn_mode == "btw"`, or `metadata.ephemeral == true`; or when the prompt text starts with `/btw` (optionally preceded by `@mention` tokens).
+- **Invariants:** Forces `effective_permission = "read-only"`, sets `AttemptCheckpointer(preserve_session=True)` (suppressing `bind_session()` updates and pinning terminal `harness_binding.session_id` / `permission` to `ClaimedTurn.harness_binding`), never acquires or releases `WarmSessionPool` entries, and never commits `"session_lost"` (converting unavailable sessions to `"failed"`).
+- **Per-harness execution:**
+  - **`codex`:** Calls `thread/fork` with `ephemeral: true` and `sandbox: "read-only"` on a dedicated short-lived child (falling back to ephemeral `thread/start` if `thread/fork` is unavailable or the thread is missing).
+  - **`omp`:** Loads `bound_session_id` via `switch_session` with `--tools read,grep,find,ls` and sends native `{"type": "btw", "question": ...}` (falling back to `fork` + temp `.jsonl` cleanup, or `--no-session` `prompt` if unsupported or missing).
+  - **`agy`:** Runs `--mode plan` without `--conversation <bound_sid>` and best-effort cleans up the ephemeral conversation via `agy conversations clean --yes <ephemeral_sid>`.
 
 *(For `agy`, resume turns append `--conversation <session_id>`, and the rendered prompt is always written to `stdin` followed by EOF. Bare `--print` is omitted because `agy` 1.5.29 parses `--print` as `--print="<prompt>"`, which consumes `--output-format` and rejects stdin when empty; `--input-format text --output-format stream-json` enters headless print mode cleanly. Harnesses MUST NOT pass internal network-blocking flags such as `agy --sandbox` by default, because agent `bash` tools require HTTP access to the local Site Server and external tooling inside the outer worker `bwrap` sandbox.)*
 

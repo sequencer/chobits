@@ -139,12 +139,13 @@ let
 
   anySiteUnitEnabled =
     cfg.enable
-    || cfg.mekaWorker.enable
     || (enabledCodexWorkers != { })
-    || (enabledAgyWorkers != { });
+    || (enabledAgyWorkers != { })
+    || (enabledOmpWorkers != { });
 
   enabledCodexWorkers = lib.filterAttrs (_: w: w.enable) cfg.codexWorkers;
   enabledAgyWorkers = lib.filterAttrs (_: w: w.enable) cfg.agyWorkers;
+  enabledOmpWorkers = lib.filterAttrs (_: w: w.enable) cfg.ompWorkers;
 
   anyUsesDefaultCodexDir = lib.any (
     w: lib.hasPrefix "${cfg.stateDir}/codex/" w.codexHome
@@ -154,15 +155,21 @@ let
     w: lib.hasPrefix "${cfg.stateDir}/agy/" w.agyHome
   ) (lib.attrValues enabledAgyWorkers);
 
+  anyUsesDefaultOmpDir = lib.any (
+    w: lib.hasPrefix "${cfg.stateDir}/omp/" w.ompHome
+  ) (lib.attrValues enabledOmpWorkers);
+
   usesDefaultMisakasUser =
     (anySiteUnitEnabled && cfg.user == "misakas")
     || lib.any (w: w.user == "misakas") (lib.attrValues enabledCodexWorkers)
-    || lib.any (w: w.user == "misakas") (lib.attrValues enabledAgyWorkers);
+    || lib.any (w: w.user == "misakas") (lib.attrValues enabledAgyWorkers)
+    || lib.any (w: w.user == "misakas") (lib.attrValues enabledOmpWorkers);
 
   usesDefaultMisakasGroup =
     (anySiteUnitEnabled && cfg.group == "misakas")
     || lib.any (w: w.group == "misakas") (lib.attrValues enabledCodexWorkers)
-    || lib.any (w: w.group == "misakas") (lib.attrValues enabledAgyWorkers);
+    || lib.any (w: w.group == "misakas") (lib.attrValues enabledAgyWorkers)
+    || lib.any (w: w.group == "misakas") (lib.attrValues enabledOmpWorkers);
 
   effectivePeerListenAddress =
     if cfg.peerListenAddress != null then
@@ -464,6 +471,174 @@ let
         };
       } // sandboxWorkerOptions;
     };
+
+  ompWorkerSubmodule =
+    { name, config, ... }:
+    let
+      wcfg = config;
+    in
+    {
+      options = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Whether to enable this Oh My Pi CLI worker instance (`misaka-omp-${name}.service`).";
+        };
+
+        harnessName = lib.mkOption {
+          type = lib.types.str;
+          default = "omp-${name}";
+          description = ''
+            Explicit harness / account queue name advertised by this worker (`MISAKAS_HARNESS_NAME`).
+            Distinct names isolate dedicated accounts so work never silently crosses accounts.
+          '';
+        };
+
+        workerId = lib.mkOption {
+          type = lib.types.str;
+          default = "omp-${name}-${cfg.siteId}";
+          defaultText = lib.literalExpression ''"omp-<name>-''${config.services.misakas.siteId}"'';
+          description = "Worker identifier reported to the Misakas server (`MISAKAS_WORKER_ID`).";
+        };
+
+        conversationAddress = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional `local@site` filter restricting this worker to one conversation (`MISAKAS_CONVERSATION_ADDRESS`).";
+        };
+
+        serverUrl = lib.mkOption {
+          type = lib.types.str;
+          default = "http://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
+          defaultText = lib.literalExpression ''"http://<listenAddress>:<port>"'';
+          description = "Misakas local HTTP base URL polled by this worker (`MISAKAS_SERVER_URL`).";
+        };
+
+        ompPackage = lib.mkOption {
+          type = lib.types.nullOr lib.types.package;
+          default = null;
+          description = "Oh My Pi (`omp`) package added to `PATH` and used as default `ompBin`. Set to `null` if `omp` is provided on `PATH` or via `ompBin`.";
+        };
+
+        ompBin = lib.mkOption {
+          type = lib.types.str;
+          default =
+            if wcfg.ompPackage != null then
+              "${wcfg.ompPackage}/bin/omp"
+            else
+              "omp";
+          defaultText = lib.literalExpression ''if ompPackage != null then "''${ompPackage}/bin/omp" else "omp"'';
+          description = "Executable invoked by `misaka-worker-omp` (`MISAKAS_OMP_BIN`).";
+        };
+
+        ompHome = lib.mkOption {
+          type = lib.types.str;
+          default = "${cfg.stateDir}/omp/${name}";
+          defaultText = lib.literalExpression ''"''${config.services.misakas.stateDir}/omp/<name>"'';
+          description = "Isolated Oh My Pi state directory (`PI_CODING_AGENT_DIR` / `OMP_CODING_AGENT_DIR`).";
+        };
+
+        ompSessionDir = lib.mkOption {
+          type = lib.types.str;
+          default = "${wcfg.ompHome}/sessions";
+          defaultText = lib.literalExpression ''"''${ompHome}/sessions"'';
+          description = "Isolated Oh My Pi session transcript directory (`MISAKAS_OMP_SESSION_DIR`).";
+        };
+
+        workingDirectory = lib.mkOption {
+          type = lib.types.str;
+          default = cfg.workingDirectory;
+          defaultText = lib.literalExpression "config.services.misakas.workingDirectory";
+          description = "Working directory passed to `misaka-worker-omp`.";
+        };
+
+        workspacesDir = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional root directory for isolated per-conversation workspace directories (`MISAKAS_WORKSPACES_DIR`).";
+        };
+
+        user = lib.mkOption {
+          type = lib.types.str;
+          default = cfg.user;
+          defaultText = lib.literalExpression "config.services.misakas.user";
+          description = "Unix user running this Oh My Pi worker instance.";
+        };
+
+        group = lib.mkOption {
+          type = lib.types.str;
+          default = cfg.group;
+          defaultText = lib.literalExpression "config.services.misakas.group";
+          description = "Unix group running this Oh My Pi worker instance.";
+        };
+
+        permission = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional fallback permission tier (`MISAKAS_OMP_PERMISSION` / `MISAKAS_AGENT_PERMISSION`).";
+        };
+
+        heartbeatIntervalMs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Optional worker heartbeat interval in milliseconds (`MISAKAS_HEARTBEAT_INTERVAL_MS`).";
+        };
+
+        pollIntervalMs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Optional worker claim poll interval in milliseconds (`MISAKAS_POLL_INTERVAL_MS`).";
+        };
+
+        maxConcurrency = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Optional maximum concurrent active turns (`MISAKAS_WORKER_MAX_CONCURRENCY`).";
+        };
+
+        maxWarmSessions = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.unsigned;
+          default = null;
+          description = "Optional maximum warm-idle `omp` child processes (`MISAKAS_MAX_WARM_SESSIONS`).";
+        };
+
+        sessionIdleTtlSecs = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = "Optional idle TTL in seconds for warm-idle `omp` child processes (`MISAKAS_SESSION_IDLE_TTL_SECS`).";
+        };
+
+        workerTokenFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = cfg.workerTokenFile;
+          defaultText = lib.literalExpression "config.services.misakas.workerTokenFile";
+          description = "Bearer token file path for this worker (defaults to `services.misakas.workerTokenFile`).";
+        };
+
+        environmentFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = cfg.environmentFile;
+          defaultText = lib.literalExpression "config.services.misakas.environmentFile";
+          description = "EnvironmentFile for this worker (defaults to `services.misakas.environmentFile`).";
+        };
+
+        extraPackages = lib.mkOption {
+          type = lib.types.listOf lib.types.package;
+          default = [
+            pkgs.bubblewrap
+            pkgs.git
+          ];
+          defaultText = lib.literalExpression "[ pkgs.bubblewrap pkgs.git ]";
+          description = "Runtime helper packages exposed on `PATH` to this Oh My Pi worker.";
+        };
+
+        extraEnvironment = lib.mkOption {
+          type = lib.types.attrsOf lib.types.str;
+          default = { };
+          description = "Additional environment variables passed to `misaka-omp-${name}.service`.";
+        };
+      } // sandboxWorkerOptions;
+    };
 in
 {
   options.services.misakas = {
@@ -474,7 +649,7 @@ in
     };
 
     workersPackage = lib.mkPackageOption pkgs "misakas-workers" {
-      extraDescription = "Must provide `misaka-worker-codex`, `misaka-worker-meka`, and `misaka-worker-agy`.";
+      extraDescription = "Must provide `misaka-worker-codex`, `misaka-worker-agy`, and `misaka-worker-omp`.";
     };
 
     listenAddress = lib.mkOption {
@@ -620,7 +795,7 @@ in
       default = null;
       description = ''
         Runtime path to a systemd `EnvironmentFile` (`KEY=VALUE` lines) for passing secrets such as
-        `MISAKAS_WORKER_TOKEN`, `MISAKAS_DATABASE_URL`, `MISAKAS_MEKA_TOKEN`, or provider keys.
+        `MISAKAS_WORKER_TOKEN`, `MISAKAS_DATABASE_URL`, or provider keys.
       '';
     };
 
@@ -685,109 +860,13 @@ in
       '';
     };
 
-    mekaWorker = {
-      enable = lib.mkEnableOption "Misakas Meka worker adapter (`misaka-meka`)";
-
-      harnessName = lib.mkOption {
-        type = lib.types.str;
-        default = "meka";
-        description = "Harness name advertised to the Misakas server (`MISAKAS_HARNESS_NAME`).";
-      };
-
-      workerId = lib.mkOption {
-        type = lib.types.str;
-        default = "meka-${cfg.siteId}";
-        defaultText = lib.literalExpression ''"meka-''${config.services.misakas.siteId}"'';
-        description = "Worker identifier reported to the Misakas server (`MISAKAS_WORKER_ID`).";
-      };
-
-      conversationAddress = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Optional `local@site` filter restricting `misaka-meka` to one conversation (`MISAKAS_CONVERSATION_ADDRESS`).";
-      };
-
-      serverUrl = lib.mkOption {
-        type = lib.types.str;
-        default = "http://${localConnectHost cfg.listenAddress}:${toString cfg.port}";
-        defaultText = lib.literalExpression ''"http://<listenAddress>:<port>"'';
-        description = "Misakas local HTTP base URL polled by `misaka-worker-meka` (`MISAKAS_SERVER_URL`).";
-      };
-
-      mekaUrl = lib.mkOption {
-        type = lib.types.str;
-        default = "http://127.0.0.1:4100";
-        description = "Meka HTTP service base URL (`MISAKAS_MEKA_URL`).";
-      };
-
-      profile = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Optional Meka profile name (`MISAKAS_MEKA_PROFILE`).";
-      };
-
-      permission = lib.mkOption {
-        type = lib.types.str;
-        default = "read";
-        description = "Default Meka permission mode (`MISAKAS_MEKA_PERMISSION`).";
-      };
-
-      workingDirectory = lib.mkOption {
-        type = lib.types.str;
-        default = cfg.workingDirectory;
-        defaultText = lib.literalExpression "config.services.misakas.workingDirectory";
-        description = "Working directory passed to `misaka-worker-meka`.";
-      };
-
-      workspacesDir = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Optional root directory for isolated per-conversation workspace directories (`MISAKAS_WORKSPACES_DIR`).";
-      };
-
-      renewIntervalMs = lib.mkOption {
-        type = lib.types.nullOr lib.types.ints.positive;
-        default = null;
-        description = "Optional lease renewal interval in milliseconds (`MISAKAS_RENEW_INTERVAL_MS`).";
-      };
-
-      pollIntervalMs = lib.mkOption {
-        type = lib.types.nullOr lib.types.ints.positive;
-        default = null;
-        description = "Optional worker claim poll interval in milliseconds (`MISAKAS_POLL_INTERVAL_MS`).";
-      };
-
-      workerTokenFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = cfg.workerTokenFile;
-        defaultText = lib.literalExpression "config.services.misakas.workerTokenFile";
-        description = "Bearer token file path for `misaka-meka` (defaults to `services.misakas.workerTokenFile`).";
-      };
-
-      environmentFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = cfg.environmentFile;
-        defaultText = lib.literalExpression "config.services.misakas.environmentFile";
-        description = "EnvironmentFile for `misaka-meka` (defaults to `services.misakas.environmentFile`).";
-      };
-
-      afterServices = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        default = [ ];
-        description = "Additional systemd units that `misaka-meka.service` should order after and want.";
-      };
-
-      extraEnvironment = lib.mkOption {
-        type = lib.types.attrsOf lib.types.str;
-        default = { };
-        description = "Additional environment variables passed to `misaka-meka.service`.";
-      };
-
-      mcpServers = lib.mkOption {
-        type = lib.types.attrsOf (lib.types.submodule mcpServerSubmodule);
-        default = { };
-        description = "External Streamable HTTP MCP servers wired into Meka turns (`MISAKAS_MCP_SERVERS`).";
-      };
+    ompWorkers = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule ompWorkerSubmodule);
+      default = { };
+      description = ''
+        Dedicated `misaka-omp-<name>` worker instances, each isolated with its own `PI_CODING_AGENT_DIR` /
+        `OMP_CODING_AGENT_DIR`, session directory, explicit `harnessName`, and optional Unix user/bwrap wrapper.
+      '';
     };
   };
 
@@ -871,6 +950,18 @@ in
             message = "services.misakas.agyWorkers.${name}.harnessName must not be empty.";
           }
         ]) enabledAgyWorkers
+      )
+      ++ lib.flatten (
+        lib.mapAttrsToList (name: wcfg: [
+          {
+            assertion = wcfg.ompBin != "";
+            message = "services.misakas.ompWorkers.${name}.ompBin must not be empty.";
+          }
+          {
+            assertion = wcfg.harnessName != "";
+            message = "services.misakas.ompWorkers.${name}.harnessName must not be empty.";
+          }
+        ]) enabledOmpWorkers
       );
 
     users.users.misakas = lib.mkIf usesDefaultMisakasUser {
@@ -900,7 +991,15 @@ in
         "d '${cfg.stateDir}/agy' 0755 ${cfg.user} ${cfg.group} -"
       ++ lib.mapAttrsToList (
         _: wcfg: "d '${wcfg.agyHome}' 0700 ${wcfg.user} ${wcfg.group} -"
-      ) enabledAgyWorkers;
+      ) enabledAgyWorkers
+      ++ lib.optional anyUsesDefaultOmpDir
+        "d '${cfg.stateDir}/omp' 0755 ${cfg.user} ${cfg.group} -"
+      ++ lib.mapAttrsToList (
+        _: wcfg: "d '${wcfg.ompHome}' 0700 ${wcfg.user} ${wcfg.group} -"
+      ) enabledOmpWorkers
+      ++ lib.mapAttrsToList (
+        _: wcfg: "d '${wcfg.ompSessionDir}' 0700 ${wcfg.user} ${wcfg.group} -"
+      ) enabledOmpWorkers;
 
     systemd.services = lib.mkMerge [
       {
@@ -978,66 +1077,6 @@ in
             }
             // lib.optionalAttrs (cfg.environmentFile != null) {
               EnvironmentFile = cfg.environmentFile;
-            };
-        };
-
-        misaka-meka = lib.mkIf cfg.mekaWorker.enable {
-          description = "Misakas Meka worker adapter (${cfg.siteId})";
-          after =
-            [ "network-online.target" ]
-            ++ lib.optional cfg.enable "misakas.service"
-            ++ cfg.mekaWorker.afterServices;
-          wants =
-            [ "network-online.target" ]
-            ++ lib.optional cfg.enable "misakas.service"
-            ++ cfg.mekaWorker.afterServices;
-          wantedBy = [ "multi-user.target" ];
-          environment =
-            {
-              MISAKAS_SITE_ID = cfg.siteId;
-              MISAKAS_SERVER_URL = cfg.mekaWorker.serverUrl;
-              MISAKAS_HARNESS_NAME = cfg.mekaWorker.harnessName;
-              MISAKAS_MEKA_URL = cfg.mekaWorker.mekaUrl;
-              MISAKAS_WORKER_ID = cfg.mekaWorker.workerId;
-              MISAKAS_MEKA_PERMISSION = cfg.mekaWorker.permission;
-            }
-            // lib.optionalAttrs (cfg.mekaWorker.conversationAddress != null) {
-              MISAKAS_CONVERSATION_ADDRESS = cfg.mekaWorker.conversationAddress;
-            }
-            // lib.optionalAttrs (cfg.mekaWorker.profile != null) {
-              MISAKAS_MEKA_PROFILE = cfg.mekaWorker.profile;
-            }
-            // lib.optionalAttrs (cfg.mekaWorker.renewIntervalMs != null) {
-              MISAKAS_RENEW_INTERVAL_MS = toString cfg.mekaWorker.renewIntervalMs;
-            }
-            // lib.optionalAttrs (cfg.mekaWorker.pollIntervalMs != null) {
-              MISAKAS_POLL_INTERVAL_MS = toString cfg.mekaWorker.pollIntervalMs;
-            }
-            // lib.optionalAttrs (cfg.mekaWorker.workspacesDir != null) {
-              MISAKAS_WORKSPACES_DIR = cfg.mekaWorker.workspacesDir;
-            }
-            // mcpServersEnv cfg.mekaWorker.mcpServers
-            // cfg.mekaWorker.extraEnvironment;
-          serviceConfig =
-            {
-              User = cfg.user;
-              Group = cfg.group;
-              WorkingDirectory = cfg.mekaWorker.workingDirectory;
-              ExecStart = mkExecStart {
-                name = "misaka-meka-start";
-                bin = lib.getExe' cfg.workersPackage "misaka-worker-meka";
-                tokenFile = cfg.mekaWorker.workerTokenFile;
-              };
-              Restart = "on-failure";
-              RestartSec = "1s";
-              NoNewPrivileges = true;
-              PrivateTmp = true;
-            }
-            // lib.optionalAttrs (cfg.mekaWorker.workerTokenFile != null) {
-              LoadCredential = "worker-token:${cfg.mekaWorker.workerTokenFile}";
-            }
-            // lib.optionalAttrs (cfg.mekaWorker.environmentFile != null) {
-              EnvironmentFile = cfg.mekaWorker.environmentFile;
             };
         };
 
@@ -1210,6 +1249,81 @@ in
             };
         }
       ) enabledAgyWorkers)
+      (lib.mapAttrs' (
+        name: wcfg:
+        lib.nameValuePair "misaka-omp-${name}" {
+          description = "Misakas Oh My Pi CLI worker adapter (${name} / ${cfg.siteId})";
+          after =
+            [ "network-online.target" ]
+            ++ lib.optional cfg.enable "misakas.service";
+          wants =
+            [ "network-online.target" ]
+            ++ lib.optional cfg.enable "misakas.service";
+          wantedBy = [ "multi-user.target" ];
+          path =
+            lib.optional (wcfg.ompPackage != null) wcfg.ompPackage
+            ++ lib.optional wcfg.sandboxIsolateSpire wcfg.bwrapPackage
+            ++ wcfg.extraPackages;
+          environment =
+            {
+              MISAKAS_SITE_ID = cfg.siteId;
+              MISAKAS_SERVER_URL = wcfg.serverUrl;
+              MISAKAS_HARNESS_NAME = wcfg.harnessName;
+              MISAKAS_WORKER_ID = wcfg.workerId;
+              MISAKAS_OMP_BIN = wcfg.ompBin;
+              MISAKAS_OMP_SESSION_DIR = wcfg.ompSessionDir;
+              PI_CODING_AGENT_DIR = wcfg.ompHome;
+              OMP_CODING_AGENT_DIR = wcfg.ompHome;
+              MISAKAS_HARNESS_STATE_DIRS = "${wcfg.ompHome}:${wcfg.ompSessionDir}";
+            }
+            // lib.optionalAttrs (wcfg.conversationAddress != null) {
+              MISAKAS_CONVERSATION_ADDRESS = wcfg.conversationAddress;
+            }
+            // lib.optionalAttrs (wcfg.permission != null) {
+              MISAKAS_AGENT_PERMISSION = wcfg.permission;
+              MISAKAS_OMP_PERMISSION = wcfg.permission;
+            }
+            // lib.optionalAttrs (wcfg.heartbeatIntervalMs != null) {
+              MISAKAS_HEARTBEAT_INTERVAL_MS = toString wcfg.heartbeatIntervalMs;
+            }
+            // lib.optionalAttrs (wcfg.pollIntervalMs != null) {
+              MISAKAS_POLL_INTERVAL_MS = toString wcfg.pollIntervalMs;
+            }
+            // lib.optionalAttrs (wcfg.maxConcurrency != null) {
+              MISAKAS_WORKER_MAX_CONCURRENCY = toString wcfg.maxConcurrency;
+            }
+            // lib.optionalAttrs (wcfg.maxWarmSessions != null) {
+              MISAKAS_MAX_WARM_SESSIONS = toString wcfg.maxWarmSessions;
+            }
+            // lib.optionalAttrs (wcfg.sessionIdleTtlSecs != null) {
+              MISAKAS_SESSION_IDLE_TTL_SECS = toString wcfg.sessionIdleTtlSecs;
+            }
+            // lib.optionalAttrs (wcfg.workspacesDir != null) {
+              MISAKAS_WORKSPACES_DIR = wcfg.workspacesDir;
+            }
+            // sandboxWorkerEnv wcfg
+            // wcfg.extraEnvironment;
+          serviceConfig =
+            {
+              User = wcfg.user;
+              Group = wcfg.group;
+              WorkingDirectory = wcfg.workingDirectory;
+              ExecStart = mkExecStart {
+                name = "misaka-omp-${name}-start";
+                bin = lib.getExe' cfg.workersPackage "misaka-worker-omp";
+                tokenFile = wcfg.workerTokenFile;
+              };
+              Restart = "on-failure";
+              RestartSec = "1s";
+            }
+            // lib.optionalAttrs (wcfg.workerTokenFile != null) {
+              LoadCredential = "worker-token:${wcfg.workerTokenFile}";
+            }
+            // lib.optionalAttrs (wcfg.environmentFile != null) {
+              EnvironmentFile = wcfg.environmentFile;
+            };
+        }
+      ) enabledOmpWorkers)
     ];
 
     networking.firewall.allowedTCPPorts =

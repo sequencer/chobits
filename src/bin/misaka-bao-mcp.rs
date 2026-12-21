@@ -1,5 +1,5 @@
 //! Standalone `misaka-bao-mcp` Streamable HTTP MCP daemon bridging sandboxed coding harnesses
-//! (`codex`, `meka`, `agy`, etc.) to SPIFFE + OpenBao without exposing raw credentials or SPIRE sockets.
+//! (`codex`, `omp`, `agy`, etc.) to SPIFFE + OpenBao without exposing raw credentials or SPIRE sockets.
 
 use anyhow::{Context, Result};
 use misakas::config::Settings;

@@ -1,0 +1,1280 @@
+#!/usr/bin/env python3
+"""Pure Python stdlib Misakas worker adapter for Oh My Pi (`omp --mode rpc`)."""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import pathlib
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable
+
+from misaka_worker import (
+    BtwRequest,
+    BtwWorkerWrapper,
+    ControlEvent,
+    HarnessAdapter,
+    HarnessBinding,
+    ProcessSpawner,
+    TurnContext,
+    TurnResult,
+    WarmPoolKey,
+    WarmSessionPool,
+    WorkerClient,
+    WorkerConfig,
+    WorkerPreflightError,
+    build_sandboxed_command,
+    get_default_spawner,
+    load_worker_config,
+    make_status_event,
+    normalize_permission,
+    omp_flags_for_permission,
+    run_launch_preflight,
+    scrub_child_environment,
+    stream_process_pipes,
+    terminate_process_group,
+    worker_claim_loop,
+)
+
+
+HANDSHAKE_TIMEOUT_SECS = 30.0
+CANCEL_GRACE_SECS = 2.0
+
+VALID_OMP_EFFORTS = frozenset(
+    {"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"}
+)
+
+_MISSING_SESSION_PHRASES = (
+    "not found",
+    "no such",
+    "unknown session",
+    "does not exist",
+    "session_not_found",
+    "missing session",
+    "cannot find session",
+    "could not find session",
+    "enoent",
+)
+
+_UNSUPPORTED_CMD_PHRASES = (
+    "unknown command",
+    "unsupported command",
+    "unrecognized command",
+    "not supported",
+    "invalid command",
+    "unknown type",
+    "unsupported",
+)
+
+
+def is_missing_session_error(err: BaseException | str) -> bool:
+    """Return True strictly when a session lookup/switch error reports a missing session."""
+    msg = str(err).lower()
+    if any(
+        non_lost in msg
+        for non_lost in (
+            "timed out",
+            "disconnected",
+            "permission denied",
+            "unauthorized",
+            "authentication",
+        )
+    ):
+        return False
+    return any(phrase in msg for phrase in _MISSING_SESSION_PHRASES)
+
+
+def is_unsupported_command_error(err: BaseException | str) -> bool:
+    msg = str(err).lower()
+    return any(phrase in msg for phrase in _UNSUPPORTED_CMD_PHRASES)
+
+
+def _normalize_omp_effort(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if not norm:
+        return None
+    if norm == "none":
+        return "off"
+    if norm in VALID_OMP_EFFORTS:
+        return norm
+    return None
+
+
+def _summarize_omp_args(args: Any) -> str:
+    if isinstance(args, str):
+        return args.strip()
+    if not isinstance(args, dict) or not args:
+        return ""
+    for key in ("command", "cmd", "path", "file_path", "filePath", "query", "pattern", "url"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for val in args.values():
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict):
+                btype = str(block.get("type") or "").lower()
+                if btype in ("thinking", "thought", "reasoning"):
+                    continue
+                txt = block.get("text")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+            elif isinstance(block, str) and block:
+                parts.append(block)
+        return "".join(parts)
+    return ""
+
+
+def _extract_assistant_text_from_message(msg: Any) -> str:
+    if not isinstance(msg, dict):
+        return ""
+    if msg.get("role") not in (None, "assistant"):
+        return ""
+    if "content" in msg:
+        return _extract_content_text(msg.get("content"))
+    for key in ("text", "response", "answer", "message"):
+        val = msg.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _translate_omp_event(
+    msg: dict[str, Any],
+    tool_started_at: dict[str, float],
+    tool_meta: dict[str, tuple[str, str]],
+) -> dict[str, Any] | None:
+    """Translate `omp --mode rpc` events into the common v1 working-status ABI."""
+    ev_type = str(msg.get("type") or "").strip()
+    if not ev_type:
+        return None
+
+    if ev_type == "tool_execution_start":
+        call_id = str(msg.get("toolCallId") or msg.get("callId") or msg.get("id") or "").strip()
+        ev_id = f"omp-{call_id}" if call_id else None
+        tool_name = str(msg.get("toolName") or msg.get("name") or "tool").strip()
+        detail = _summarize_omp_args(msg.get("args") or msg.get("arguments") or msg.get("input"))
+        if call_id:
+            tool_started_at[call_id] = time.monotonic()
+            tool_meta[call_id] = (tool_name, detail)
+        return make_status_event(ev_id, "tool", "running", tool_name, detail)
+
+    if ev_type == "tool_execution_end":
+        call_id = str(msg.get("toolCallId") or msg.get("callId") or msg.get("id") or "").strip()
+        ev_id = f"omp-{call_id}" if call_id else None
+        prev_name, prev_detail = tool_meta.pop(call_id, ("tool", "")) if call_id else ("tool", "")
+        tool_name = str(msg.get("toolName") or msg.get("name") or prev_name or "tool").strip()
+        detail = (
+            _summarize_omp_args(msg.get("args") or msg.get("arguments"))
+            or prev_detail
+        )
+        is_err = bool(msg.get("isError")) or str(msg.get("status") or "").lower() in (
+            "error",
+            "failed",
+        )
+        dur_raw = msg.get("durationMs")
+        if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool):
+            duration_ms: int | None = max(0, int(dur_raw))
+        elif call_id and call_id in tool_started_at:
+            duration_ms = max(0, int(round((time.monotonic() - tool_started_at.pop(call_id)) * 1000)))
+        else:
+            duration_ms = None
+        return make_status_event(
+            ev_id,
+            "tool",
+            "error" if is_err else "done",
+            tool_name,
+            detail,
+            duration_ms=duration_ms,
+        )
+
+    if ev_type == "message_update":
+        ame = msg.get("assistantMessageEvent")
+        if isinstance(ame, dict):
+            sub_type = str(ame.get("type") or "").strip()
+            if sub_type in ("thinking_start", "thinking_delta", "thinking_end"):
+                status = "done" if sub_type == "thinking_end" else "running"
+                detail = str(ame.get("delta") or ame.get("content") or ame.get("text") or "").strip()
+                return make_status_event("omp-thinking", "thought", status, "thinking", detail)
+        return None
+
+    if ev_type == "message_end":
+        m = msg.get("message")
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            preview = _extract_assistant_text_from_message(m).strip()
+            return make_status_event("omp-response", "response", "done", "responding", preview)
+        return None
+
+    return None
+
+
+class OmpRpcError(RuntimeError):
+    """Error returned by `omp --mode rpc` response frame."""
+
+    def __init__(self, command: str, message: str, code: str | None = None) -> None:
+        self.command = command
+        self.code = code
+        self.rpc_message = message
+        prefix = f"{command} ({code}): " if code else f"{command}: "
+        super().__init__(f"{prefix}{message}")
+
+
+class OmpRpcProcess:
+    """Managed `omp --mode rpc` child with concurrent non-blocking stdout/stderr streaming."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self.proc = proc
+        self.msg_queue: "queue.Queue[dict[str, Any] | Exception | None]" = queue.Queue()
+        self.active_session_id: str | None = None
+        self.active_session_file: str | None = None
+
+        self._lock = threading.Lock()
+        self._closed = False
+        self._rpc_seq = 0
+        self._frame_cb: Callable[[str], None] | None = None
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=32)
+
+        self._stdout_thread, self._stderr_thread = stream_process_pipes(
+            proc,
+            on_stdout_line=self._on_stdout_line,
+            on_stderr_line=self._on_stderr_line,
+        )
+
+    def next_rpc_id(self) -> str:
+        with self._lock:
+            self._rpc_seq += 1
+            return f"omp-rpc-{self._rpc_seq}"
+
+    def set_frame_callback(self, cb: Callable[[str], None] | None) -> None:
+        with self._lock:
+            self._frame_cb = cb
+
+    def _emit_raw_frame(self, line: str) -> None:
+        with self._lock:
+            cb = self._frame_cb
+        if cb is not None:
+            try:
+                cb(line)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _handle_extension_ui_request(self, parsed: dict[str, Any]) -> None:
+        req_id = parsed.get("id")
+        if req_id is None:
+            return
+        try:
+            self.send(
+                {
+                    "type": "extension_ui_response",
+                    "id": req_id,
+                    "cancelled": True,
+                }
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_stdout_line(self, line: str) -> None:
+        self._emit_raw_frame(line)
+        if not line.strip():
+            return
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(parsed, dict):
+            return
+        if parsed.get("type") == "extension_ui_request":
+            self._handle_extension_ui_request(parsed)
+            return
+        self.msg_queue.put(parsed)
+
+    def _on_stderr_line(self, line: str) -> None:
+        with self._lock:
+            self._stderr_tail.append(line)
+        self._emit_raw_frame(line)
+
+    def stderr_summary(self) -> str:
+        with self._lock:
+            return "\n".join(self._stderr_tail).strip()
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            closed = self._closed
+        return (not closed) and (self.proc.poll() is None)
+
+    def send(self, obj: dict[str, Any]) -> None:
+        stdin = self.proc.stdin
+        if stdin is None:
+            raise RuntimeError("omp RPC stdin is closed")
+        payload = (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("omp RPC process is closed")
+            stdin.write(payload)
+            stdin.flush()
+
+    def read_next(self, timeout: float | None = None) -> dict[str, Any]:
+        item = self.msg_queue.get(timeout=timeout)
+        if item is None:
+            detail = self.stderr_summary()
+            suffix = f" ({detail})" if detail else ""
+            raise RuntimeError(f"omp RPC disconnected{suffix}")
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def rpc(
+        self,
+        cmd_type: str,
+        payload: dict[str, Any] | None = None,
+        timeout: float = HANDSHAKE_TIMEOUT_SECS,
+    ) -> dict[str, Any]:
+        rpc_id = self.next_rpc_id()
+        req: dict[str, Any] = {"id": rpc_id, "type": cmd_type}
+        if payload:
+            req.update(payload)
+        self.send(req)
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"omp RPC '{cmd_type}' timed out")
+            try:
+                msg = self.read_next(timeout=min(0.2, remaining))
+            except queue.Empty:
+                if self.proc.poll() is not None:
+                    detail = self.stderr_summary()
+                    suffix = f" ({detail})" if detail else ""
+                    raise RuntimeError(f"omp RPC exited during '{cmd_type}'{suffix}")
+                continue
+
+            if msg.get("type") == "response" and msg.get("id") == rpc_id:
+                if msg.get("success") is False:
+                    raise OmpRpcError(
+                        cmd_type,
+                        str(msg.get("error") or "RPC command failed"),
+                        code=str(msg["code"]) if msg.get("code") is not None else None,
+                    )
+                data = msg.get("data")
+                return data if isinstance(data, dict) else {}
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._frame_cb = None
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        terminate_process_group(self.proc)
+        self.msg_queue.put(None)
+
+
+def resolve_omp_binary(cfg: WorkerConfig) -> str:
+    wcfg = cfg.file_cfg.get("worker") or {}
+    omp_cfg = wcfg.get("omp") or {}
+    oh_cfg = wcfg.get("oh_my_pi") or {}
+    return str(
+        os.environ.get("MISAKAS_OMP_BIN")
+        or os.environ.get("MISAKAS_OH_MY_PI_BIN")
+        or (omp_cfg.get("binary") if isinstance(omp_cfg, dict) else None)
+        or (oh_cfg.get("binary") if isinstance(oh_cfg, dict) else None)
+        or shutil.which("omp")
+        or "omp"
+    )
+
+
+def resolve_omp_session_dir(cfg: WorkerConfig) -> str:
+    wcfg = cfg.file_cfg.get("worker") or {}
+    omp_cfg = wcfg.get("omp") or {}
+    env_dir = (
+        os.environ.get("MISAKAS_OMP_SESSION_DIR")
+        or (omp_cfg.get("session_dir") if isinstance(omp_cfg, dict) else None)
+    )
+    if env_dir and str(env_dir).strip():
+        return os.path.expanduser(str(env_dir).strip())
+    agent_dir = (
+        os.environ.get("OMP_CODING_AGENT_DIR")
+        or os.environ.get("PI_CODING_AGENT_DIR")
+        or "~/.omp/agent"
+    )
+    return os.path.join(os.path.expanduser(agent_dir), "misakas-sessions")
+
+
+def _default_omp_state_dirs(session_dir: str) -> list[str]:
+    dirs: list[str] = [os.path.expanduser("~/.omp")]
+    for env_key in ("OMP_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            dirs.append(os.path.expanduser(val))
+    if session_dir:
+        dirs.append(os.path.expanduser(session_dir))
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for d in dirs:
+        norm = os.path.normpath(d)
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+    return deduped
+
+
+def _find_session_file_in_dir(session_dir: str, session_id: str) -> str | None:
+    if not session_dir or not session_id or not os.path.isdir(session_dir):
+        return None
+    for root, _, files in os.walk(session_dir):
+        for fname in files:
+            if not fname.endswith(".jsonl"):
+                continue
+            if session_id in fname:
+                return os.path.join(root, fname)
+    return None
+
+
+def _extract_btw_response_text(data: dict[str, Any]) -> str:
+    for key in ("answer", "text", "response", "final_text"):
+        val = data.get(key)
+        if isinstance(val, str) and val:
+            return val
+    msg = data.get("message")
+    if isinstance(msg, str) and msg:
+        return msg
+    if isinstance(msg, dict):
+        return _extract_assistant_text_from_message(msg)
+    return ""
+
+
+def _extract_session_identity(data: dict[str, Any]) -> tuple[str, str]:
+    sid = ""
+    sfile = ""
+    for key in ("sessionId", "session_id", "id"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            sid = val.strip()
+            break
+    for key in ("sessionFile", "session_file", "sessionPath", "path"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            sfile = val.strip()
+            break
+    return sid, sfile
+
+
+class OmpWorkerAdapter:
+    """v2 HarnessAdapter for `omp --mode rpc` (Oh My Pi)."""
+
+    def __init__(
+        self,
+        cfg: WorkerConfig,
+        omp_bin: str,
+        *,
+        session_dir: str | None = None,
+        warm_pool: WarmSessionPool | None = None,
+        spawner: ProcessSpawner | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.harness_name = cfg.harness_name
+        self.omp_bin = omp_bin
+        self.session_dir = session_dir if session_dir is not None else resolve_omp_session_dir(cfg)
+        self.supports_steer = True
+        self.supports_per_attempt_abort = True
+        self.warm_pool = warm_pool
+        self.spawner = spawner
+
+        self._active_mu = threading.Lock()
+        self._active_aborts: dict[str, Callable[[], None]] = {}
+
+    def _register_abort(self, key: str, fn: Callable[[], None]) -> None:
+        with self._active_mu:
+            self._active_aborts[key] = fn
+
+    def _unregister_abort(self, key: str) -> None:
+        with self._active_mu:
+            self._active_aborts.pop(key, None)
+
+    def abort_execution(self) -> None:
+        """Terminate all active `omp --mode rpc` child process groups immediately."""
+        with self._active_mu:
+            callbacks = list(self._active_aborts.values())
+        for fn in callbacks:
+            try:
+                fn()
+            except Exception as err:  # noqa: BLE001
+                print(
+                    f"[misaka-worker-omp] abort callback error: {err}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    def _resolve_binary(self) -> str | None:
+        if os.path.isabs(self.omp_bin) or os.sep in self.omp_bin:
+            return self.omp_bin if (os.path.isfile(self.omp_bin) and os.access(self.omp_bin, os.X_OK)) else None
+        return shutil.which(self.omp_bin)
+
+    def check_launch_preflight(self) -> None:
+        """Fail fast at worker startup if `omp` binary is missing or fails `--version`."""
+        resolved_bin = self._resolve_binary()
+        if not resolved_bin:
+            raise WorkerPreflightError(f"omp binary not found: {self.omp_bin}")
+
+        env = scrub_child_environment()
+        try:
+            proc = subprocess.run(
+                [resolved_bin, "--version"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10.0,
+                start_new_session=True,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as err:
+            raise WorkerPreflightError("omp --version timed out after 10s") from err
+        except OSError as err:
+            raise WorkerPreflightError(f"failed to invoke omp --version: {err}") from err
+
+        if proc.returncode != 0:
+            err_txt = proc.stderr.decode("utf-8", errors="replace").strip()
+            out_txt = proc.stdout.decode("utf-8", errors="replace").strip()
+            detail = (err_txt or out_txt).splitlines()[-1] if (err_txt or out_txt) else f"exit code {proc.returncode}"
+            raise WorkerPreflightError(f"omp --version failed: {detail}")
+
+    def _spawn_rpc(
+        self,
+        ctx: TurnContext,
+        working_dir: os.PathLike[str] | str,
+        *,
+        effective_perm: str,
+        model_hint: str | None = None,
+        effort_hint: str | None = None,
+        no_session: bool = False,
+    ) -> OmpRpcProcess:
+        resolved_bin = self._resolve_binary() or self.omp_bin
+        raw_cmd = [resolved_bin] + omp_flags_for_permission(effective_perm)
+        if no_session:
+            raw_cmd.append("--no-session")
+        elif self.session_dir:
+            os.makedirs(self.session_dir, exist_ok=True)
+            raw_cmd.extend(["--session-dir", self.session_dir])
+        if model_hint:
+            raw_cmd.extend(["--model", model_hint])
+        norm_effort = _normalize_omp_effort(effort_hint)
+        if norm_effort:
+            raw_cmd.extend(["--thinking", norm_effort])
+
+        if hasattr(ctx, "build_sandboxed_command") and callable(ctx.build_sandboxed_command):
+            cmd = ctx.build_sandboxed_command(raw_cmd)
+        else:
+            cmd = build_sandboxed_command(
+                raw_cmd,
+                effective_perm,
+                working_dir,
+                self.cfg.workspaces_dir or os.path.join(self.cfg.working_dir, ".misakas", "workspaces"),
+                self.cfg.state_dir,
+                self.cfg.bwrap_bin,
+                self.cfg.sandbox_mask_paths,
+                self.cfg.harness_state_dirs,
+                process_cwd=self.cfg.working_dir,
+            )
+
+        if hasattr(ctx, "scrubbed_env") and callable(ctx.scrubbed_env):
+            env = ctx.scrubbed_env()
+        else:
+            env = scrub_child_environment()
+
+        spawner = getattr(ctx, "spawner", None) or self.spawner or get_default_spawner()
+        proc = spawner.spawn(
+            cmd,
+            cwd=working_dir,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        return OmpRpcProcess(proc)
+
+    def _switch_to_session(self, child: OmpRpcProcess, bound_sid: str) -> tuple[str, str]:
+        if bound_sid.endswith(".jsonl") or os.sep in bound_sid:
+            payload: dict[str, Any] = {"sessionPath": bound_sid}
+        else:
+            payload = {"sessionId": bound_sid}
+        try:
+            data = child.rpc("switch_session", payload)
+        except OmpRpcError as err:
+            # If server requires sessionPath rather than sessionId, try matching file in session_dir.
+            if "sessionId" in payload and not is_missing_session_error(err):
+                candidate = _find_session_file_in_dir(self.session_dir, bound_sid)
+                if candidate:
+                    data = child.rpc("switch_session", {"sessionPath": candidate})
+                else:
+                    raise
+            else:
+                raise
+        sid, sfile = _extract_session_identity(data)
+        return (sid or bound_sid, sfile)
+
+    def _run_prompt_loop(
+        self,
+        child: OmpRpcProcess,
+        ctx: TurnContext,
+        prompt: str,
+        aborted_event: threading.Event,
+        *,
+        allow_steer: bool = True,
+        initial_rpc_id: str | None = None,
+        initial_cmd_type: str = "prompt",
+    ) -> tuple[str, str, str, bool]:
+        """Run a prompt (or btw) RPC turn and return (outcome, final_text, summary, cancelled_or_aborted)."""
+        rpc_id = initial_rpc_id or child.next_rpc_id()
+        if initial_cmd_type == "prompt":
+            child.send({"id": rpc_id, "type": "prompt", "message": prompt})
+        elif initial_cmd_type == "btw":
+            child.send({"id": rpc_id, "type": "btw", "question": prompt})
+        else:
+            raise ValueError(f"Unsupported initial_cmd_type: {initial_cmd_type!r}")
+
+        streamed_deltas: list[str] = []
+        last_assistant_text = ""
+        outcome = "completed"
+        summary = ""
+        cancelled_or_aborted = False
+        cancel_requested = False
+        cancel_deadline: float | None = None
+        tool_started_at: dict[str, float] = {}
+        tool_meta: dict[str, tuple[str, str]] = {}
+
+        while True:
+            while True:
+                ctrl = ctx.poll_control()
+                if ctrl is None:
+                    break
+                if ctrl.kind == "steer" and allow_steer:
+                    try:
+                        child.send(
+                            {
+                                "id": child.next_rpc_id(),
+                                "type": "steer",
+                                "message": ctrl.instruction,
+                            }
+                        )
+                        if ctrl.steer_seq > 0:
+                            ctx.ack_steer(ctrl.steer_seq)
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif ctrl.kind == "cancel" and not cancel_requested:
+                    cancel_requested = True
+                    cancelled_or_aborted = True
+                    summary = ctrl.instruction or "Cancelled by server"
+                    cancel_deadline = time.monotonic() + CANCEL_GRACE_SECS
+                    try:
+                        child.send({"id": child.next_rpc_id(), "type": "abort"})
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            if aborted_event.is_set():
+                cancelled_or_aborted = True
+                outcome = "cancelled" if cancel_requested else "failed"
+                if not summary:
+                    summary = "Cancelled" if cancel_requested else "Execution aborted"
+                break
+
+            if cancel_requested and cancel_deadline is not None and time.monotonic() >= cancel_deadline:
+                cancelled_or_aborted = True
+                terminate_process_group(child.proc)
+                outcome = "cancelled"
+                break
+
+            try:
+                msg = child.read_next(timeout=0.05)
+            except queue.Empty:
+                if child.proc.poll() is not None and child.msg_queue.empty():
+                    cancelled_or_aborted = True
+                    if cancel_requested:
+                        outcome = "cancelled"
+                    else:
+                        outcome = "failed"
+                        detail = child.stderr_summary()
+                        summary = (
+                            f"omp RPC exited unexpectedly ({detail})"
+                            if detail
+                            else "omp RPC exited unexpectedly"
+                        )
+                    break
+                continue
+            except Exception as err:  # noqa: BLE001
+                cancelled_or_aborted = True
+                if cancel_requested:
+                    outcome = "cancelled"
+                else:
+                    outcome = "failed"
+                    summary = str(err)
+                break
+
+            ev_type = str(msg.get("type") or "").strip()
+
+            if ev_type == "response" and msg.get("id") == rpc_id:
+                if msg.get("success") is False:
+                    err_msg = str(msg.get("error") or f"omp rejected {initial_cmd_type}")
+                    if initial_cmd_type == "btw" and is_unsupported_command_error(err_msg):
+                        raise OmpRpcError("btw", err_msg, code="UNSUPPORTED")
+                    outcome = "cancelled" if cancel_requested else "failed"
+                    summary = err_msg
+                    cancelled_or_aborted = True
+                    break
+                if initial_cmd_type == "btw":
+                    data = msg.get("data")
+                    if isinstance(data, dict):
+                        txt = _extract_btw_response_text(data)
+                        if txt:
+                            last_assistant_text = txt
+                            if data.get("done") is True or data.get("final") is True:
+                                outcome = "cancelled" if cancel_requested else "completed"
+                                break
+                continue
+
+            if ev_type == "btw_delta":
+                delta = msg.get("delta")
+                if isinstance(delta, str) and delta:
+                    streamed_deltas.append(delta)
+                continue
+
+            if ev_type == "btw_update":
+                delta = msg.get("delta") or msg.get("text")
+                if isinstance(delta, str) and delta:
+                    streamed_deltas.append(delta)
+                continue
+
+            if ev_type == "btw_end":
+                txt = _extract_btw_response_text(msg)
+                if txt:
+                    last_assistant_text = txt
+                if msg.get("error"):
+                    outcome = "cancelled" if cancel_requested else "failed"
+                    summary = str(msg["error"])
+                    cancelled_or_aborted = True
+                elif cancel_requested:
+                    outcome = "cancelled"
+                else:
+                    outcome = "completed"
+                break
+
+            if ev_type == "message_update":
+                ame = msg.get("assistantMessageEvent")
+                if isinstance(ame, dict) and ame.get("type") == "text_delta":
+                    delta = ame.get("delta")
+                    if isinstance(delta, str) and delta:
+                        streamed_deltas.append(delta)
+                status_ev = _translate_omp_event(msg, tool_started_at, tool_meta)
+                if (
+                    status_ev is not None
+                    and hasattr(ctx, "emit_status_event")
+                    and callable(ctx.emit_status_event)
+                ):
+                    ctx.emit_status_event(status_ev)
+                continue
+
+            if ev_type == "message_end":
+                txt = _extract_assistant_text_from_message(msg.get("message"))
+                if txt:
+                    last_assistant_text = txt
+                status_ev = _translate_omp_event(msg, tool_started_at, tool_meta)
+                if (
+                    status_ev is not None
+                    and hasattr(ctx, "emit_status_event")
+                    and callable(ctx.emit_status_event)
+                ):
+                    ctx.emit_status_event(status_ev)
+                continue
+
+            if ev_type in ("tool_execution_start", "tool_execution_end"):
+                status_ev = _translate_omp_event(msg, tool_started_at, tool_meta)
+                if (
+                    status_ev is not None
+                    and hasattr(ctx, "emit_status_event")
+                    and callable(ctx.emit_status_event)
+                ):
+                    ctx.emit_status_event(status_ev)
+                continue
+
+            if ev_type == "agent_end":
+                msgs = msg.get("messages")
+                if isinstance(msgs, list):
+                    for m in reversed(msgs):
+                        if isinstance(m, dict) and m.get("role") == "assistant":
+                            txt = _extract_assistant_text_from_message(m)
+                            if txt:
+                                last_assistant_text = txt
+                                break
+                err_val = msg.get("error")
+                if err_val:
+                    outcome = "cancelled" if cancel_requested else "failed"
+                    summary = str(err_val)
+                    cancelled_or_aborted = True
+                elif cancel_requested or str(msg.get("status") or "").lower() in (
+                    "aborted",
+                    "cancelled",
+                    "canceled",
+                    "interrupted",
+                ):
+                    outcome = "cancelled"
+                    if not summary:
+                        summary = "omp turn cancelled"
+                    cancelled_or_aborted = True
+                else:
+                    outcome = "completed"
+                break
+
+        final_text = "" if outcome == "cancelled" else (last_assistant_text or "".join(streamed_deltas))
+        return outcome, final_text, summary, cancelled_or_aborted
+
+    def execute_turn(self, ctx: TurnContext) -> TurnResult:
+        resolved_bin = self._resolve_binary()
+        if not resolved_bin:
+            return TurnResult(
+                state="failed",
+                final_text="",
+                summary=f"omp binary not found: {self.omp_bin}",
+                harness_binding=ctx.make_binding(),
+            )
+
+        bound_sid = ctx.bound_session_id()
+        effective_perm = ctx.effective_permission
+        working_dir = ctx.working_dir
+        model_hint = ctx.model_hint()
+        effort_hint = ctx.reasoning_effort_hint()
+        pool = ctx.warm_pool if getattr(ctx, "warm_pool", None) is not None else self.warm_pool
+
+        aborted_event = threading.Event()
+        child: OmpRpcProcess | None = None
+        session_id = bound_sid
+        outcome = "failed"
+        final_text = ""
+        summary = ""
+        cancelled_or_aborted = False
+        abort_key = ctx.attempt_id or f"attempt-{threading.get_ident()}"
+
+        def _spawn_for_pool(
+            _sid: str,
+            perm: str,
+            wdir: os.PathLike[str] | str,
+            model: str | None,
+            effort: str | None,
+        ) -> OmpRpcProcess:
+            return self._spawn_rpc(
+                ctx,
+                wdir,
+                effective_perm=perm,
+                model_hint=model,
+                effort_hint=effort,
+                no_session=False,
+            )
+
+        pool_key: WarmPoolKey | None = None
+        try:
+            if pool is not None:
+                pool_key = WarmSessionPool.make_key(
+                    ctx.parsed_address,
+                    bound_sid,
+                    effective_perm,
+                    working_dir,
+                    model_hint,
+                    effort_hint,
+                )
+                child = pool.acquire(
+                    ctx.parsed_address,
+                    bound_sid,
+                    effective_perm,
+                    working_dir,
+                    model_hint,
+                    effort_hint,
+                    _spawn_for_pool,
+                )
+            else:
+                child = self._spawn_rpc(
+                    ctx,
+                    working_dir,
+                    effective_perm=effective_perm,
+                    model_hint=model_hint,
+                    effort_hint=effort_hint,
+                    no_session=False,
+                )
+
+            def _abort_attempt() -> None:
+                aborted_event.set()
+                if child is not None:
+                    child.close()
+
+            self._register_abort(abort_key, _abort_attempt)
+            if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
+                ctx.set_abort_handler(_abort_attempt)
+
+            child.set_frame_callback(lambda line: ctx.emit_frames([line]))
+
+            # -----------------------------------------------------------------
+            # Pre-flight (strictly BEFORE enter_running() and prompt delivery)
+            # -----------------------------------------------------------------
+            if bound_sid:
+                if child.active_session_id == bound_sid:
+                    session_id = bound_sid
+                else:
+                    try:
+                        resumed_sid, resumed_file = self._switch_to_session(child, bound_sid)
+                    except OmpRpcError as err:
+                        cancelled_or_aborted = True
+                        if is_missing_session_error(err):
+                            return TurnResult(
+                                state="session_lost",
+                                final_text="",
+                                summary=str(err),
+                                harness_binding=ctx.make_binding(bound_sid),
+                            )
+                        return TurnResult(
+                            state="failed",
+                            final_text="",
+                            summary=f"omp switch_session failed: {err}",
+                            harness_binding=ctx.make_binding(bound_sid),
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        cancelled_or_aborted = True
+                        return TurnResult(
+                            state="failed",
+                            final_text="",
+                            summary=f"omp switch_session error: {err}",
+                            harness_binding=ctx.make_binding(bound_sid),
+                        )
+                    session_id = resumed_sid
+                    child.active_session_id = session_id
+                    if resumed_file:
+                        child.active_session_file = resumed_file
+            else:
+                if child.active_session_id:
+                    data = child.rpc("new_session")
+                else:
+                    data = child.rpc("get_state")
+                sid, sfile = _extract_session_identity(data)
+                chosen_sid = sid or sfile
+                if not chosen_sid:
+                    cancelled_or_aborted = True
+                    return TurnResult(
+                        state="failed",
+                        final_text="",
+                        summary="omp get_state/new_session response missing sessionId",
+                        harness_binding=ctx.make_binding(),
+                    )
+                session_id = chosen_sid
+                child.active_session_id = session_id
+                if sfile:
+                    child.active_session_file = sfile
+                ctx.bind_session(session_id)
+
+            if aborted_event.is_set():
+                cancelled_or_aborted = True
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary="Execution aborted during pre-flight",
+                    harness_binding=ctx.make_binding(session_id),
+                )
+
+            # -----------------------------------------------------------------
+            # Mandatory seq=0 barrier BEFORE delivering any turn prompt
+            # -----------------------------------------------------------------
+            if not ctx.enter_running():
+                cancelled_or_aborted = True
+                return TurnResult(
+                    state="cancelled",
+                    final_text="",
+                    summary="Turn cancelled or aborted before execution",
+                    harness_binding=ctx.make_binding(session_id),
+                )
+
+            prompt = ctx.build_prompt()
+            outcome, final_text, summary, cancelled_or_aborted = self._run_prompt_loop(
+                child,
+                ctx,
+                prompt,
+                aborted_event,
+                allow_steer=True,
+                initial_cmd_type="prompt",
+            )
+            return TurnResult(
+                state=outcome,
+                final_text=final_text,
+                summary=summary,
+                harness_binding=ctx.make_binding(session_id),
+            )
+        except Exception as err:  # noqa: BLE001
+            cancelled_or_aborted = True
+            return TurnResult(
+                state="failed",
+                final_text="",
+                summary=f"omp adapter error: {err}",
+                harness_binding=ctx.make_binding(session_id),
+            )
+        finally:
+            self._unregister_abort(abort_key)
+            if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
+                ctx.set_abort_handler(None)
+            if child is not None:
+                child.set_frame_callback(None)
+                clean_completed = (
+                    outcome == "completed"
+                    and not cancelled_or_aborted
+                    and not aborted_event.is_set()
+                )
+                if pool is not None:
+                    final_key = WarmSessionPool.make_key(
+                        ctx.parsed_address,
+                        session_id,
+                        effective_perm,
+                        working_dir,
+                        model_hint,
+                        effort_hint,
+                    )
+                    pool.release(
+                        final_key if clean_completed else (pool_key or final_key),
+                        child,
+                        outcome=outcome,
+                        cancelled_or_aborted=(not clean_completed),
+                    )
+                else:
+                    child.close()
+
+    def execute_btw(self, ctx: TurnContext, btw: BtwRequest) -> TurnResult:  # noqa: ARG002
+        """Execute an ephemeral read-only `/btw` request without mutating session or warm pool."""
+        resolved_bin = self._resolve_binary()
+        if not resolved_bin:
+            return TurnResult(
+                state="failed",
+                final_text="",
+                summary=f"omp binary not found: {self.omp_bin}",
+                harness_binding=ctx.make_binding(),
+            )
+
+        bound_sid = ctx.bound_session_id()
+        working_dir = ctx.working_dir
+        model_hint = ctx.model_hint()
+        effort_hint = ctx.reasoning_effort_hint()
+        btw_prompt = ctx.build_btw_prompt()
+
+        aborted_event = threading.Event()
+        child_ref: list[OmpRpcProcess | None] = [None]
+        temp_session_files: list[str] = []
+        parent_session_file: str | None = None
+        abort_key = f"btw-{ctx.attempt_id or threading.get_ident()}"
+
+        def _abort_btw() -> None:
+            aborted_event.set()
+            c = child_ref[0]
+            if c is not None:
+                c.close()
+
+        def _replace_child(new_child: OmpRpcProcess | None) -> None:
+            old = child_ref[0]
+            child_ref[0] = new_child
+            if old is not None:
+                old.set_frame_callback(None)
+                old.close()
+            if new_child is not None:
+                new_child.set_frame_callback(lambda line: ctx.emit_frames([line]))
+
+        self._register_abort(abort_key, _abort_btw)
+        if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
+            ctx.set_abort_handler(_abort_btw)
+
+        try:
+            loaded_parent = False
+            if bound_sid:
+                cand = self._spawn_rpc(
+                    ctx,
+                    working_dir,
+                    effective_perm="read-only",
+                    model_hint=model_hint,
+                    effort_hint=effort_hint,
+                    no_session=False,
+                )
+                _replace_child(cand)
+                try:
+                    _, parent_sfile = self._switch_to_session(cand, bound_sid)
+                    parent_session_file = parent_sfile or None
+                    loaded_parent = True
+                except Exception:  # noqa: BLE001
+                    # Never trigger session_lost on /btw; fall back to stateless --no-session.
+                    _replace_child(None)
+                    loaded_parent = False
+
+            if not loaded_parent:
+                ephem = self._spawn_rpc(
+                    ctx,
+                    working_dir,
+                    effective_perm="read-only",
+                    model_hint=model_hint,
+                    effort_hint=effort_hint,
+                    no_session=True,
+                )
+                _replace_child(ephem)
+
+            if aborted_event.is_set():
+                return TurnResult(
+                    state="failed",
+                    final_text="",
+                    summary="BTW execution aborted during pre-flight",
+                    harness_binding=ctx.make_binding(),
+                )
+
+            if not ctx.enter_running():
+                return TurnResult(
+                    state="cancelled",
+                    final_text="",
+                    summary="BTW cancelled or aborted before execution",
+                    harness_binding=ctx.make_binding(),
+                )
+
+            cur_child = child_ref[0]
+            assert cur_child is not None
+
+            if loaded_parent:
+                try:
+                    outcome, final_text, summary, _ = self._run_prompt_loop(
+                        cur_child,
+                        ctx,
+                        btw_prompt,
+                        aborted_event,
+                        allow_steer=False,
+                        initial_cmd_type="btw",
+                    )
+                    return TurnResult(
+                        state=outcome,
+                        final_text=final_text,
+                        summary=summary,
+                        harness_binding=ctx.make_binding(),
+                    )
+                except OmpRpcError as err:
+                    if not (err.command == "btw" and err.code == "UNSUPPORTED"):
+                        return TurnResult(
+                            state="failed",
+                            final_text="",
+                            summary=f"omp btw failed: {err}",
+                            harness_binding=ctx.make_binding(),
+                        )
+
+                # Fallback 1: fork the loaded session into a temporary file, run prompt, delete on exit.
+                try:
+                    fork_data = cur_child.rpc("fork")
+                    _, fork_file = _extract_session_identity(fork_data)
+                    if fork_file and fork_file != parent_session_file:
+                        temp_session_files.append(fork_file)
+                    outcome, final_text, summary, _ = self._run_prompt_loop(
+                        cur_child,
+                        ctx,
+                        btw_prompt,
+                        aborted_event,
+                        allow_steer=False,
+                        initial_cmd_type="prompt",
+                    )
+                    return TurnResult(
+                        state=outcome,
+                        final_text=final_text,
+                        summary=summary,
+                        harness_binding=ctx.make_binding(),
+                    )
+                except Exception:  # noqa: BLE001
+                    # Fallback 2: spawn stateless --no-session child.
+                    ephem = self._spawn_rpc(
+                        ctx,
+                        working_dir,
+                        effective_perm="read-only",
+                        model_hint=model_hint,
+                        effort_hint=effort_hint,
+                        no_session=True,
+                    )
+                    _replace_child(ephem)
+                    cur_child = ephem
+
+            outcome, final_text, summary, _ = self._run_prompt_loop(
+                cur_child,
+                ctx,
+                btw_prompt,
+                aborted_event,
+                allow_steer=False,
+                initial_cmd_type="prompt",
+            )
+            return TurnResult(
+                state=outcome,
+                final_text=final_text,
+                summary=summary,
+                harness_binding=ctx.make_binding(),
+            )
+        except Exception as err:  # noqa: BLE001
+            return TurnResult(
+                state="failed",
+                final_text="",
+                summary=f"omp btw error: {err}",
+                harness_binding=ctx.make_binding(),
+            )
+        finally:
+            self._unregister_abort(abort_key)
+            if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
+                ctx.set_abort_handler(None)
+            _replace_child(None)
+            for tmp_file in temp_session_files:
+                try:
+                    p = pathlib.Path(tmp_file)
+                    if p.is_file() and str(p) != str(parent_session_file):
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def main() -> None:
+    prelim_cfg = load_worker_config("omp", default_harness_state_dirs=[])
+    session_dir = resolve_omp_session_dir(prelim_cfg)
+    cfg = load_worker_config(
+        "omp",
+        default_harness_state_dirs=_default_omp_state_dirs(session_dir),
+    )
+    omp_cfg = (cfg.file_cfg.get("worker") or {}).get("omp") or {}
+    omp_bin = resolve_omp_binary(cfg)
+
+    raw_perm = os.environ.get("MISAKAS_OMP_PERMISSION") or (
+        omp_cfg.get("permission") if isinstance(omp_cfg, dict) else None
+    )
+    if raw_perm is not None and str(raw_perm).strip():
+        norm_perm = normalize_permission(str(raw_perm))
+        if norm_perm is not None:
+            cfg.harness_permission = norm_perm
+
+    adapter = BtwWorkerWrapper(
+        OmpWorkerAdapter(
+            cfg,
+            omp_bin,
+            session_dir=resolve_omp_session_dir(cfg),
+        )
+    )
+    run_launch_preflight(adapter, harness_name=cfg.harness_name)
+    client = WorkerClient(cfg.server_url, cfg.token)
+    worker_claim_loop(cfg, client, adapter)
+
+
+if __name__ == "__main__":
+    main()

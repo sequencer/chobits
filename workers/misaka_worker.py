@@ -12,6 +12,7 @@ import pathlib
 import queue
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -273,13 +274,12 @@ def codex_sandbox_for_permission(permission: str | None) -> str:
     return "read-only"
 
 
-def meka_permission_for_permission(permission: str | None) -> str:
-    norm = normalize_permission(permission)
-    if norm == "workspace-write":
-        return "write"
-    if norm == "full-access":
-        return "full"
-    return "read"
+def omp_flags_for_permission(permission: str | None) -> list[str]:
+    norm = normalize_permission(permission) or "full-access"
+    base = ["--mode", "rpc"]
+    if norm == "read-only":
+        return base + ["--tools", "read,grep,find,ls"]
+    return base
 
 
 def agy_flags_for_permission(permission: str | None) -> list[str]:
@@ -499,6 +499,8 @@ def load_worker_config(
         state_dir_defaults = {
             "codex": ["~/.codex"],
             "agy": ["~/.gemini/antigravity-cli"],
+            "omp": ["~/.omp"],
+            "oh-my-pi": ["~/.omp"],
         }.get(harness_name, [])
 
     harness_state_dirs = _parse_path_list(
@@ -668,7 +670,6 @@ def is_sensitive_sandbox_env(key: str) -> bool:
         in (
             "MISAKAS_CONFIG_FILE",
             "MISAKAS_WORKER_TOKEN",
-            "MISAKAS_MEKA_TOKEN",
             "MISAKAS_AUTH_PROXY_TOKEN",
             "DATABASE_URL",
         )
@@ -1310,6 +1311,209 @@ def build_turn_prompt(server_url: str, claimed: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# /btw Ephemeral Side-Query Wrapper Contract
+# ---------------------------------------------------------------------------
+
+BTW_WAKE_MODES = frozenset(
+    {
+        "summary_refresh",
+        "btw",
+        "next_prompt",
+        "suggest_next_prompt",
+        "prompt_guess",
+        "quote_ask",
+        "btw_quote",
+    }
+)
+BTW_PURPOSES = ("summary", "next_prompt", "quote_ask", "question")
+_LEADING_MENTIONS_BTW_RE = re.compile(
+    r"^\s*(?:@[^\s]+\s+)*/btw(?:\s+(.*))?$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+@dataclass(frozen=True)
+class BtwRequest:
+    purpose: str  # "summary" | "next_prompt" | "quote_ask" | "question"
+    question: str
+    quote: str = ""
+    preserve_session: bool = True
+    read_only: bool = True
+
+
+def normalize_btw_purpose(raw: Any, *, has_quote: bool = False) -> str:
+    """Normalize a raw `/btw` purpose string into one of `BTW_PURPOSES`."""
+    norm = str(raw or "").strip().lower().replace("-", "_")
+    if norm in ("summary", "summary_refresh", "summarize"):
+        return "summary"
+    if norm in ("next_prompt", "suggest_next_prompt", "prompt_guess", "auto_guess", "suggest"):
+        return "next_prompt"
+    if norm in ("quote_ask", "btw_quote", "quote"):
+        return "quote_ask"
+    return "quote_ask" if has_quote else "question"
+
+
+def parse_btw_request(claimed: dict[str, Any]) -> BtwRequest | None:
+    """Detect and parse a `/btw` side request from a ClaimedTurn dict, or return None."""
+    snap = claimed.get("input_snapshot") or {}
+    payload = snap.get("payload") or {}
+    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    raw_text = payload.get("text") if isinstance(payload.get("text"), str) else ""
+
+    quote = str(meta.get("btw_quote") or meta.get("quote") or "").strip()
+    wake_mode = str(meta.get("studio_wake_mode") or "").strip().lower()
+    meta_btw = (
+        (meta.get("btw") is True)
+        or (str(meta.get("turn_mode") or "").strip().lower() == "btw")
+        or (meta.get("ephemeral") is True)
+    )
+    match = _LEADING_MENTIONS_BTW_RE.match(raw_text)
+
+    if wake_mode not in BTW_WAKE_MODES and not meta_btw and match is None:
+        return None
+
+    if match is not None:
+        question = (match.group(1) or "").strip()
+    else:
+        question = raw_text.strip()
+
+    raw_purpose = (
+        meta.get("btw_purpose")
+        or meta.get("purpose")
+        or (wake_mode if wake_mode in BTW_WAKE_MODES else "")
+    )
+    purpose = normalize_btw_purpose(raw_purpose, has_quote=bool(quote))
+
+    if not question:
+        if purpose == "summary":
+            question = "Summarize this conversation concisely."
+        elif purpose == "next_prompt":
+            question = "Suggest concise, likely next prompt(s) for this conversation."
+        elif purpose == "quote_ask":
+            question = "Answer based on the quoted excerpt and conversation context."
+
+    return BtwRequest(purpose=purpose, question=question, quote=quote)
+
+
+def _btw_purpose_instruction(purpose: str) -> str:
+    if purpose == "summary":
+        return "Provide a concise, factual summary of the conversation, decisions, current status, and open items."
+    if purpose == "next_prompt":
+        return "Suggest concise, practical next prompt(s) the user could send next based on the conversation context."
+    if purpose == "quote_ask":
+        return "Answer the side question focused directly on the quoted excerpt and conversation context."
+    return "Answer the side question directly and concisely."
+
+
+def build_btw_prompt(
+    server_url: str,
+    claimed: dict[str, Any],
+    btw: BtwRequest | None = None,
+) -> str:
+    """Build an ephemeral read-only `/btw` side-query prompt from `ClaimedTurn`."""
+    req = btw if btw is not None else parse_btw_request(claimed)
+    if req is None:
+        return build_turn_prompt(server_url, claimed)
+
+    base = server_url.rstrip("/")
+    sections: list[str] = []
+    snap = claimed.get("input_snapshot") or {}
+    payload = snap.get("payload") or {}
+    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    agent_token = str(claimed.get("agent_token") or "")
+
+    all_attachments = unique_attachments(snap)
+    allowed_hashes = {att["sha256"] for att in all_attachments}
+
+    # 1. [BTW Side Request] header
+    sections.append(
+        "\n".join(
+            [
+                f"[BTW Side Request] (purpose={req.purpose}, ephemeral, read-only)",
+                "This is an ephemeral read-only side question. Do NOT modify workspace files, "
+                "run mutating commands, or derail the main task.",
+                _btw_purpose_instruction(req.purpose),
+            ]
+        )
+    )
+
+    # 2. Server-filtered correspondence
+    corrs = snap.get("correspondence") or []
+    if corrs:
+        lines = ["Mailbox correspondence context:"]
+        for c in corrs:
+            c_payload = c.get("payload") or {}
+            c_raw_text = c_payload.get("text") if isinstance(c_payload.get("text"), str) else ""
+            c_text = rewrite_blobs_to_http(c_raw_text, base, allowed_hashes)
+            c_from = str(c.get("from") or "unknown")
+            c_kind = str(c.get("kind") or "message")
+            if c_kind == "result":
+                outcome = c_payload.get("outcome")
+                outcome_tag = f" outcome={outcome if outcome is not None else 'unknown'}"
+                req_msg_id = c_payload.get("request_message_id")
+                req_tag = f" request_message_id={req_msg_id}" if req_msg_id is not None else ""
+                lines.append(f"- [result{outcome_tag}{req_tag}] from {c_from}: {c_text}")
+            else:
+                lines.append(f"- [{c_kind}] from {c_from}: {c_text}")
+        sections.append("\n".join(lines))
+
+    # 3. [Wake-up Context] header
+    thread_id = str(meta.get("studio_thread_id") or "").strip()
+    origin_msg_id = str(snap.get("origin_message_id") or "").strip()
+    if thread_id:
+        sections.append(format_thread_wake_context(base, snap, agent_token))
+    elif origin_msg_id or agent_token:
+        sections.append(format_mail_wake_context(base, snap, agent_token))
+
+    # 4. Chronological unseen thread_context + omitted count
+    thread_ctx = snap.get("thread_context") or []
+    omitted_cnt = int(snap.get("omitted_thread_context_count") or 0)
+    if thread_ctx or omitted_cnt > 0:
+        iid = meta.get("studio_thread_iid")
+        iid_str = str(iid) if iid is not None else "?"
+        title_str = str(meta.get("studio_thread_title") or "")
+        tc_lines = [
+            f"Thread #{iid_str} ({title_str}) — thread context (chronological):"
+        ]
+        if omitted_cnt > 0:
+            tc_lines.append(
+                f"[{omitted_cnt} older unseen post(s) omitted due to context cap; "
+                f"GET {base}/fed/v1/threads/{thread_id} for full history]"
+            )
+        for p in thread_ctx:
+            in_reply_to = p.get("in_reply_to")
+            reply_tag = f" (reply to #{in_reply_to})" if in_reply_to is not None else ""
+            p_raw = p.get("body") if isinstance(p.get("body"), str) else ""
+            p_text = rewrite_blobs_to_http(p_raw, base, allowed_hashes)
+            tc_lines.append(f"[#{p.get('seq')}{reply_tag} @{p.get('author')}]: {p_text.strip()}")
+        tc_lines.append("---")
+        sections.append("\n".join(tc_lines))
+
+    # 5. Quoted excerpt (if provided)
+    if req.quote:
+        quote_text = rewrite_blobs_to_http(req.quote, base, allowed_hashes)
+        quoted_lines = "\n".join(f"> {ln}" for ln in quote_text.splitlines())
+        sections.append(f"Quoted excerpt:\n{quoted_lines}")
+
+    # 6. Side question
+    question_text = rewrite_blobs_to_http(req.question, base, allowed_hashes)
+    if question_text:
+        sections.append(f"Side question:\n{question_text}")
+
+    # 7. Attachments listing (never pre-downloaded to disk)
+    if all_attachments:
+        att_lines = ["Attachments (download via curl from url if needed):"]
+        for att in all_attachments:
+            att_lines.append(
+                f"- {att['name']} (size={att['size_bytes']} bytes, type={att['media_type']}, "
+                f"sha256={att['sha256']}, url={base}/fed/v1/blobs/{att['sha256']})"
+            )
+        sections.append("\n".join(att_lines))
+
+    return "\n\n".join(s for s in sections if s)
+
+
+# ---------------------------------------------------------------------------
 # HTTP WorkerClient (Section 3)
 # ---------------------------------------------------------------------------
 
@@ -1481,6 +1685,7 @@ class AttemptCheckpointer:
         effective_permission: str,
         controls: "queue.Queue[ControlEvent] | None" = None,
         on_fatal: Callable[[str], None] | None = None,
+        preserve_session: bool = False,
         retry_base_delay_secs: float = 0.2,
         retry_max_delay_secs: float = 2.0,
         retry_timeout_secs: float = DEFAULT_RETRY_TIMEOUT_SECS,
@@ -1493,6 +1698,7 @@ class AttemptCheckpointer:
         self.claimed_turn = claimed_turn
         self.adapter = adapter
         self.effective_permission = effective_permission
+        self.preserve_session = bool(preserve_session)
         self.controls: "queue.Queue[ControlEvent]" = (
             controls if controls is not None else queue.Queue()
         )
@@ -1558,6 +1764,13 @@ class AttemptCheckpointer:
             return self.pending_session_id or self.session_id
 
     def current_binding(self, session_id_override: str = "") -> HarnessBinding:
+        if self.preserve_session:
+            return HarnessBinding(
+                session_id=self.claimed_binding.session_id,
+                harness=self.claimed_binding.harness or self.config.harness_name,
+                worker_id=self.config.worker_id,
+                permission=self.claimed_binding.permission or self.effective_permission,
+            )
         sid = session_id_override.strip() or self.current_session_id()
         return HarnessBinding(
             session_id=sid,
@@ -1572,6 +1785,8 @@ class AttemptCheckpointer:
                 self.acked_steer_seq = steer_seq
 
     def bind_session(self, new_sid: str) -> None:
+        if self.preserve_session:
+            return
         s = new_sid.strip()
         with self._state_cond:
             if self.phase == "terminated":
@@ -2181,12 +2396,20 @@ class AttemptCheckpointer:
         while was_running and outcome != "cancelled":
             with self.state_mu:
                 safe_sum_probe = truncate_valid_utf8(summary, MAX_SUMMARY_BYTES)
-                binding_probe = HarnessBinding(
-                    session_id=binding.session_id or self.pending_session_id or self.session_id,
-                    harness=binding.harness or self.claimed_binding.harness or self.config.harness_name,
-                    worker_id=binding.worker_id or self.config.worker_id,
-                    permission=binding.permission or self.effective_permission,
-                ).to_dict()
+                if self.preserve_session:
+                    binding_probe = HarnessBinding(
+                        session_id=self.claimed_binding.session_id,
+                        harness=self.claimed_binding.harness or self.config.harness_name,
+                        worker_id=binding.worker_id or self.config.worker_id,
+                        permission=self.claimed_binding.permission or self.effective_permission,
+                    ).to_dict()
+                else:
+                    binding_probe = HarnessBinding(
+                        session_id=binding.session_id or self.pending_session_id or self.session_id,
+                        harness=binding.harness or self.claimed_binding.harness or self.config.harness_name,
+                        worker_id=binding.worker_id or self.config.worker_id,
+                        permission=binding.permission or self.effective_permission,
+                    ).to_dict()
                 probe_terminal: dict[str, Any] = {
                     "state": outcome,
                     "checkpoint_seq": self.acked_seq + 1,
@@ -2228,12 +2451,20 @@ class AttemptCheckpointer:
 
         with self._state_cond:
             safe_summary = truncate_valid_utf8(summary, MAX_SUMMARY_BYTES)
-            final_binding = HarnessBinding(
-                session_id=binding.session_id or self.session_id,
-                harness=binding.harness or self.claimed_binding.harness or self.config.harness_name,
-                worker_id=binding.worker_id or self.config.worker_id,
-                permission=binding.permission or self.effective_permission,
-            ).to_dict()
+            if self.preserve_session:
+                final_binding = HarnessBinding(
+                    session_id=self.claimed_binding.session_id,
+                    harness=self.claimed_binding.harness or self.config.harness_name,
+                    worker_id=binding.worker_id or self.config.worker_id,
+                    permission=self.claimed_binding.permission or self.effective_permission,
+                ).to_dict()
+            else:
+                final_binding = HarnessBinding(
+                    session_id=binding.session_id or self.session_id,
+                    harness=binding.harness or self.claimed_binding.harness or self.config.harness_name,
+                    worker_id=binding.worker_id or self.config.worker_id,
+                    permission=binding.permission or self.effective_permission,
+                ).to_dict()
 
             if (not was_running or outcome == "cancelled") and (
                 self.pending_frames or self.pending_status_events
@@ -2364,6 +2595,7 @@ class TurnContext:
         *,
         spawner: ProcessSpawner | None = None,
         warm_pool: "WarmSessionPool | None" = None,
+        btw: BtwRequest | None = None,
     ) -> None:
         self.config = config
         self.claimed = claimed
@@ -2374,6 +2606,7 @@ class TurnContext:
         self.effective_permission = effective_permission
         self.spawner = spawner if spawner is not None else get_default_spawner()
         self.warm_pool = warm_pool
+        self._btw = btw
 
         self.turn_id = str(claimed.get("turn_id") or "")
         self.attempt_id = str(claimed.get("attempt_id") or "")
@@ -2389,8 +2622,17 @@ class TurnContext:
     def bound_session_id(self) -> str:
         return self.checkpointer.current_session_id()
 
+    def btw_request(self) -> BtwRequest | None:
+        return self._btw
+
+    def is_btw(self) -> bool:
+        return self._btw is not None
+
     def build_prompt(self) -> str:
         return build_turn_prompt(self.server_url, self.claimed)
+
+    def build_btw_prompt(self) -> str:
+        return build_btw_prompt(self.server_url, self.claimed, self._btw)
 
     def model_hint(self) -> str | None:
         payload = (self.claimed.get("input_snapshot") or {}).get("payload") or {}
@@ -2700,6 +2942,115 @@ def _normalize_turn_result(raw: Any, ctx: TurnContext) -> TurnResult:
     raise TypeError(f"Unsupported TurnResult from adapter: {type(raw)!r}")
 
 
+class _BtwFallbackContext:
+    """Thin TurnContext proxy forcing stateless ephemeral execution when adapter lacks execute_btw."""
+
+    def __init__(self, inner: TurnContext, btw: BtwRequest) -> None:
+        self._inner = inner
+        self._btw = btw
+        self.warm_pool = None
+        self.effective_permission = "read-only"
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def bound_session_id(self) -> str:
+        return ""
+
+    def btw_request(self) -> BtwRequest:
+        return self._btw
+
+    def is_btw(self) -> bool:
+        return True
+
+    def build_prompt(self) -> str:
+        return self._inner.build_btw_prompt()
+
+    def build_btw_prompt(self) -> str:
+        return self._inner.build_btw_prompt()
+
+    def bind_session(self, session_id: str) -> None:  # noqa: ARG002
+        return
+
+    def make_binding(self, session_id: str = "") -> HarnessBinding:  # noqa: ARG002
+        return self._inner.make_binding()
+
+    def build_sandboxed_command(self, cmd: list[str]) -> list[str]:
+        return build_sandboxed_command(
+            cmd=cmd,
+            effective_permission="read-only",
+            turn_working_dir=self._inner.working_dir,
+            workspaces_root=resolve_workspaces_root(self._inner.config),
+            state_dir=self._inner.config.state_dir,
+            bwrap_bin=self._inner.config.bwrap_bin,
+            configured_mask_paths=self._inner.config.sandbox_mask_paths,
+            harness_state_dirs=self._inner.config.harness_state_dirs,
+            process_cwd=self._inner.config.working_dir,
+        )
+
+
+class BtwWorkerWrapper:
+    """Wraps any HarnessAdapter to route `/btw` side requests cleanly without mutating session state."""
+
+    def __init__(self, adapter: HarnessAdapter) -> None:
+        self.inner = adapter
+
+    @property
+    def harness_name(self) -> str:
+        return self.inner.harness_name
+
+    @property
+    def supports_steer(self) -> bool:
+        return bool(getattr(self.inner, "supports_steer", False))
+
+    @property
+    def supports_per_attempt_abort(self) -> bool:
+        return bool(getattr(self.inner, "supports_per_attempt_abort", False))
+
+    @property
+    def warm_pool(self) -> WarmSessionPool | None:
+        return getattr(self.inner, "warm_pool", None)
+
+    @warm_pool.setter
+    def warm_pool(self, pool: WarmSessionPool | None) -> None:
+        if hasattr(self.inner, "warm_pool"):
+            setattr(self.inner, "warm_pool", pool)
+
+    def abort_execution(self) -> None:
+        self.inner.abort_execution()
+
+    def check_launch_preflight(self) -> None:
+        fn = getattr(self.inner, "check_launch_preflight", None)
+        if callable(fn):
+            fn()
+
+    def execute_turn(self, ctx: TurnContext) -> TurnResult:
+        btw = ctx.btw_request() if hasattr(ctx, "btw_request") and callable(ctx.btw_request) else None
+        if btw is None:
+            return self.inner.execute_turn(ctx)
+
+        exec_btw = getattr(self.inner, "execute_btw", None)
+        if callable(exec_btw):
+            raw_res = exec_btw(ctx, btw)
+        else:
+            raw_res = self.inner.execute_turn(_BtwFallbackContext(ctx, btw))  # type: ignore[arg-type]
+
+        res = _normalize_turn_result(raw_res, ctx)
+        pinned_binding = ctx.make_binding()
+        state = res.state
+        summary = res.summary
+        if state == "session_lost":
+            state = "failed"
+            if not summary:
+                summary = "BTW side request failed (session unavailable; main session preserved)"
+        return TurnResult(
+            state=state,
+            final_text=res.final_text,
+            summary=summary,
+            harness_binding=pinned_binding,
+        )
+
+
 def execute_claimed_attempt(
     config: WorkerConfig,
     client: WorkerClient,
@@ -2718,7 +3069,9 @@ def execute_claimed_attempt(
     """Execute one ClaimedTurn with AttemptCheckpointer, background ticks, and terminal commit."""
     if stop_ev is not None and stop_ev.is_set():
         return None
-    effective_perm = resolve_effective_permission(config, claimed)
+    btw_req = parse_btw_request(claimed)
+    is_btw = btw_req is not None
+    effective_perm = "read-only" if is_btw else resolve_effective_permission(config, claimed)
     working_dir = resolve_turn_workspace(config, claimed)
     wake_event = threading.Event()
     cp_kwargs = dict(checkpointer_kwargs or {})
@@ -2730,6 +3083,7 @@ def execute_claimed_attempt(
         adapter=adapter,
         effective_permission=effective_perm,
         on_fatal=on_fatal,
+        preserve_session=is_btw,
         wake_event=wake_event,
         **cp_kwargs,
     )
@@ -2753,6 +3107,7 @@ def execute_claimed_attempt(
         effective_permission=effective_perm,
         spawner=spawner,
         warm_pool=warm_pool,
+        btw=btw_req,
     )
 
     stop_ticks = threading.Event()
@@ -2785,7 +3140,8 @@ def execute_claimed_attempt(
     result: TurnResult | None = None
     exec_err: BaseException | None = None
     try:
-        raw_out = adapter.execute_turn(ctx)
+        runner = adapter if (not is_btw or isinstance(adapter, BtwWorkerWrapper)) else BtwWorkerWrapper(adapter)
+        raw_out = runner.execute_turn(ctx)
         result = _normalize_turn_result(raw_out, ctx)
     except AuthFatal:
         raise
@@ -2809,6 +3165,13 @@ def execute_claimed_attempt(
 
     assert result is not None
     if result.state == "session_lost":
+        if is_btw:
+            return checkpointer.commit_terminal(
+                "failed",
+                checkpointer.current_binding(),
+                "",
+                result.summary or "BTW side request failed (session unavailable; main session preserved)",
+            )
         claimed_sid = str((claimed.get("harness_binding") or {}).get("session_id") or "")
         if claimed_sid and checkpointer.acked_seq == 0:
             return checkpointer.commit_session_lost(
@@ -2822,12 +3185,15 @@ def execute_claimed_attempt(
             result.summary or "session_lost reported after checkpoint_seq > 0 or without claimed session",
         )
 
-    binding = HarnessBinding(
-        session_id=result.harness_binding.session_id or checkpointer.current_session_id(),
-        harness=checkpointer.claimed_binding.harness or config.harness_name,
-        worker_id=config.worker_id,
-        permission=effective_perm,
-    )
+    if is_btw:
+        binding = checkpointer.current_binding()
+    else:
+        binding = HarnessBinding(
+            session_id=result.harness_binding.session_id or checkpointer.current_session_id(),
+            harness=checkpointer.claimed_binding.harness or config.harness_name,
+            worker_id=config.worker_id,
+            permission=effective_perm,
+        )
     return checkpointer.commit_terminal(
         result.state,
         binding,
@@ -3164,6 +3530,10 @@ def run_forever(
 __all__ = [
     "AttemptCheckpointer",
     "AuthFatal",
+    "BTW_PURPOSES",
+    "BTW_WAKE_MODES",
+    "BtwRequest",
+    "BtwWorkerWrapper",
     "ClaimConflict",
     "ControlEvent",
     "DEFAULT_HEARTBEAT_INTERVAL_MS",
@@ -3197,6 +3567,7 @@ __all__ = [
     "WorkerConfig",
     "WorkerPreflightError",
     "agy_flags_for_permission",
+    "build_btw_prompt",
     "build_sandboxed_command",
     "build_turn_prompt",
     "codex_sandbox_for_permission",
@@ -3210,10 +3581,12 @@ __all__ = [
     "is_sensitive_sandbox_env",
     "load_file_settings",
     "load_worker_config",
-    "meka_permission_for_permission",
     "normalize_agent_permission",
+    "normalize_btw_purpose",
     "normalize_permission",
+    "omp_flags_for_permission",
     "parse_address",
+    "parse_btw_request",
     "read_stream_lines",
     "resolve_effective_permission",
     "resolve_turn_workspace",

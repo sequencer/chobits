@@ -35,8 +35,10 @@ Python stdlib worker adapters (`workers/`, packaged separately as `packages.<sys
 [`workers/misaka_worker.py`](workers/misaka_worker.py)):
 
 - [`misaka-worker-codex`](workers/misaka-worker-codex) — drives `codex app-server --listen stdio://`.
-- [`misaka-worker-meka`](workers/misaka-worker-meka) — drives an external Meka HTTP server (`/v1/sessions`).
+- [`misaka-worker-omp`](workers/misaka-worker-omp) — drives Oh My Pi (`omp --mode rpc`).
 - [`misaka-worker-agy`](workers/misaka-worker-agy) — drives Antigravity CLI (`agy`).
+
+All workers wrap execution with the shared `/btw` side-query wrapper ([`workers/misaka_worker.py`](workers/misaka_worker.py)) for ephemeral read-only Studio summary refreshes, next-prompt suggestions, and quote-and-ask turns without mutating the bound session.
 
 ## Configuration
 
@@ -133,7 +135,7 @@ services.misakas = {
 };
 ```
 
-See [nix/modules/misakas.nix](nix/modules/misakas.nix), [nix/modules/stack.nix](nix/modules/stack.nix), and [nix/modules/bao.nix](nix/modules/bao.nix) for `agyWorkers`, `mekaWorker`,
+See [nix/modules/misakas.nix](nix/modules/misakas.nix), [nix/modules/stack.nix](nix/modules/stack.nix), and [nix/modules/bao.nix](nix/modules/bao.nix) for `agyWorkers`, `ompWorkers`,
 external `mcpServers`, `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxChars}`.
 
 ## Verify

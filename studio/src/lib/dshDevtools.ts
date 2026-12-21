@@ -303,27 +303,53 @@ export function parseHarnessFrame(frame: ThreadRunFrame): ParsedHarnessFrame {
       obj.params && typeof obj.params === 'object'
         ? (obj.params as Record<string, unknown>)
         : obj;
-    if (lower === 'turn/started' || lower === 'thread/started') {
+    if (lower === 'turn/started' || lower === 'thread/started' || lower === 'agent_start' || lower === 'turn_start') {
       return {
         type: 'harness/init',
         summary: compactPreview(`${methodOrType}`),
         parsed: obj,
       };
     }
-    if (lower === 'turn/completed') {
+    if (lower === 'turn/completed' || lower === 'agent_end' || lower === 'turn_end' || lower === 'btw_end') {
       return {
         type: 'harness/result',
         summary: compactPreview(`${methodOrType}`),
         parsed: obj,
       };
     }
-    if (lower.endsWith('/delta') || lower.includes('delta')) {
+    if (lower === 'tool_execution_start' || lower === 'tool_execution_end') {
+      const toolName =
+        typeof obj.toolName === 'string' && obj.toolName
+          ? obj.toolName
+          : typeof obj.name === 'string' && obj.name
+            ? obj.name
+            : 'tool';
+      return {
+        type: 'harness/tool',
+        summary: compactPreview(`${methodOrType} (${toolName})`),
+        parsed: obj,
+      };
+    }
+    if (lower === 'message_start' || lower === 'message_end') {
+      return {
+        type: 'harness/response',
+        summary: compactPreview(`${methodOrType}`),
+        parsed: obj,
+      };
+    }
+    if (lower === 'message_update' || lower === 'btw_delta' || lower.endsWith('/delta') || lower.includes('delta')) {
+      const ame =
+        obj.assistantMessageEvent && typeof obj.assistantMessageEvent === 'object'
+          ? (obj.assistantMessageEvent as Record<string, unknown>)
+          : null;
       const deltaText =
         typeof params.delta === 'string'
           ? params.delta
           : typeof obj.delta === 'string'
             ? obj.delta
-            : '';
+            : ame && typeof ame.delta === 'string'
+              ? ame.delta
+              : '';
       return {
         type: 'harness/delta',
         summary: compactPreview(

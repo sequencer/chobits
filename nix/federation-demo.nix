@@ -3,12 +3,12 @@
 #
 # Spins up four isolated NixOS VMs:
 #   - `directory`: Shared federation directory (`misaka-directory` on :8700)
-#   - `siteA`:     SQLite + `misakas` (`site-a`) + `misaka-codex` + `misaka-meka`
+#   - `siteA`:     SQLite + `misakas` (`site-a`) + `misaka-codex` + `misaka-omp`
 #   - `siteB`:     SQLite + `misakas` (`site-b`) + `misaka-codex`
-#   - `siteC`:     SQLite + `misakas` (`site-c`) + `misaka-meka` (joins dynamically!)
+#   - `siteC`:     SQLite + `misakas` (`site-c`) + `misaka-omp` (joins dynamically!)
 #
-# Both `misaka-codex` and `misaka-meka` are the REAL compiled worker binaries speaking their
-# real native protocols (Codex app-server stdio JSON-RPC and Meka `/v1/sessions` HTTP API)
+# Both `misaka-codex` and `misaka-omp` are the REAL worker binaries speaking their
+# real native protocols (Codex app-server stdio JSON-RPC and Oh My Pi `--mode rpc` JSONL)
 # against offline deterministic harness emulators inside the NixOS VM sandbox.
 { pkgs, misakasPkg, misakasModule ? ./modules/misakas.nix }:
 
@@ -169,79 +169,65 @@ let
             send({"id": req_id, "result": {}})
   '';
 
-  # Offline Meka HTTP service emulator speaking `/v1/sessions`, `/v1/sessions/{id}/turns`,
-  # `/v1/sessions/{id}/compact`, and `/v1/sessions/{id}/cancel`.
-  mockMekaServer = pkgs.writers.writePython3Bin "mock-meka-server" { flakeIgnore = [ "E501" "E302" "E305" ]; } ''
-    import http.server
+  # Offline Oh My Pi (`omp --mode rpc`) JSONL emulator for the NixOS VM sandbox.
+  mockOmp = pkgs.writers.writePython3Bin "mock-omp" { flakeIgnore = [ "E501" "E302" "E305" ]; } ''
     import json
     import sys
     import uuid
 
+    args = sys.argv[1:]
+    if args == ["--version"]:
+        print("mock-omp 0.1.0", flush=True)
+        sys.exit(0)
+
     sessions = {}
+    active_sid = f"omp-sess-{uuid.uuid4().hex[:8]}"
+    sessions[active_sid] = []
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):
-            sys.stderr.write(f"[mock-meka] {fmt % args}\n")
+    def send(obj):
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
 
-        def send_json(self, code, payload):
-            raw = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length) or b"{}")
-            if self.path == "/v1/sessions":
-                sid = f"meka-sess-{uuid.uuid4().hex[:8]}"
-                sessions[sid] = []
-                self.send_json(201, {"id": sid, "permission": "read"})
-                return
-            if self.path.startswith("/v1/sessions/") and self.path.endswith("/turns"):
-                sid = self.path.split("/")[3]
-                if sid not in sessions:
-                    self.send_json(404, {"error": "unknown session"})
-                    return
-                prompt = body.get("message", "")
-                reply = f"[meka-harness] handled: {prompt}"
-                sessions[sid].append(prompt)
-                self.send_json(200, {
-                    "id": str(uuid.uuid4()),
-                    "status": "completed",
-                    "messages": [
-                        {"role": "assistant", "content": [{"type": "text", "text": reply}]}
-                    ],
-                })
-                return
-            if self.path.startswith("/v1/sessions/") and self.path.endswith("/compact"):
-                sid = self.path.split("/")[3]
-                if sid not in sessions:
-                    self.send_json(404, {"error": "unknown session"})
-                    return
-                count = len(sessions[sid])
-                summary = f"[meka-native-compact] compacted {count} Meka turns"
-                sessions[sid] = [summary]
-                self.send_json(200, {
-                    "id": str(uuid.uuid4()),
-                    "kind": "compaction",
-                    "summary": summary,
-                })
-                return
-            if self.path.startswith("/v1/sessions/") and self.path.endswith("/cancel"):
-                self.send_json(204, {})
-                return
-            self.send_json(404, {"error": "not found"})
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 4100), Handler)
-    sys.stderr.write("[mock-meka] listening on http://127.0.0.1:4100\n")
-    server.serve_forever()
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        cmd = msg.get("type")
+        req_id = msg.get("id")
+        if cmd == "get_state":
+            send({"id": req_id, "type": "response", "command": "get_state", "success": True, "data": {"sessionId": active_sid}})
+        elif cmd == "new_session":
+            active_sid = f"omp-sess-{uuid.uuid4().hex[:8]}"
+            sessions[active_sid] = []
+            send({"id": req_id, "type": "response", "command": "new_session", "success": True, "data": {"sessionId": active_sid}})
+        elif cmd == "switch_session":
+            sid = msg.get("sessionId") or msg.get("sessionPath") or ""
+            if sid not in sessions:
+                send({"id": req_id, "type": "response", "command": "switch_session", "success": False, "error": f"session {sid} not found"})
+            else:
+                active_sid = sid
+                send({"id": req_id, "type": "response", "command": "switch_session", "success": True, "data": {"sessionId": active_sid}})
+        elif cmd == "prompt":
+            text = msg.get("message", "")
+            reply = f"[omp-harness] handled: {text}"
+            sessions.setdefault(active_sid, []).append(text)
+            send({"id": req_id, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+            send({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})
+            send({"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": reply}]}]})
+        elif cmd == "btw":
+            q = msg.get("question", "")
+            reply = f"[omp-btw] {q}"
+            send({"id": req_id, "type": "response", "command": "btw", "success": True, "data": {"answer": reply, "done": True}})
+        elif cmd == "abort":
+            send({"id": req_id, "type": "response", "command": "abort", "success": True, "data": {}})
+        elif req_id is not None:
+            send({"id": req_id, "type": "response", "command": cmd or "", "success": True, "data": {}})
   '';
 
   # Helper constructing a Misakas site NixOS VM using the reusable Misakas NixOS module
-  # with isolated PostgreSQL, systemd `misakas` server, and dedicated worker services.
-  mkSiteNode = { siteId, hostName, codexWorkers ? { }, enableMeka ? false }: { ... }: {
+  # with isolated SQLite, systemd `misakas` server, and dedicated worker services.
+  mkSiteNode = { siteId, hostName, codexWorkers ? { }, enableOmp ? false }: { ... }: {
     imports = [ misakasModule ];
 
     environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 ];
@@ -276,24 +262,14 @@ let
         // w
       ) codexWorkers;
 
-      mekaWorker = {
-        enable = enableMeka;
-        mekaUrl = "http://127.0.0.1:4100";
-        renewIntervalMs = 200;
-        pollIntervalMs = 150;
-        afterServices = [ "mock-meka.service" ];
-      };
-    };
-
-    systemd.services.mock-meka = pkgs.lib.mkIf enableMeka {
-      description = "Offline Meka HTTP API emulator (${siteId})";
-      after = [ "network.target" ];
-      wantedBy = [ "multi-user.target" ];
-      serviceConfig = {
-        User = "misakas";
-        Group = "misakas";
-        ExecStart = "${mockMekaServer}/bin/mock-meka-server";
-        Restart = "on-failure";
+      ompWorkers = pkgs.lib.optionalAttrs enableOmp {
+        default = {
+          harnessName = "omp";
+          ompPackage = null;
+          ompBin = "${mockOmp}/bin/mock-omp";
+          extraPackages = [ ];
+          pollIntervalMs = 150;
+        };
       };
     };
   };
@@ -325,7 +301,7 @@ pkgs.testers.runNixOSTest {
           harnessName = "codex-personal";
         };
       };
-      enableMeka = true;
+      enableOmp = true;
     };
 
     siteB = mkSiteNode {
@@ -336,7 +312,7 @@ pkgs.testers.runNixOSTest {
           harnessName = "codex";
         };
       };
-      enableMeka = false;
+      enableOmp = false;
     };
 
     # Site C represents the "101st site": booted dynamically later with zero edits to siteA/siteB!
@@ -344,7 +320,7 @@ pkgs.testers.runNixOSTest {
       siteId = "site-c";
       hostName = "siteC";
       codexWorkers = { };
-      enableMeka = true;
+      enableOmp = true;
     };
   };
 
@@ -402,7 +378,7 @@ pkgs.testers.runNixOSTest {
     directory.wait_for_open_port(8700)
 
     for node, units in [
-        (siteA, ["misakas.service", "misaka-codex-work.service", "misaka-codex-personal.service", "mock-meka.service", "misaka-meka.service"]),
+        (siteA, ["misakas.service", "misaka-codex-work.service", "misaka-codex-personal.service", "misaka-omp-default.service"]),
         (siteB, ["misakas.service", "misaka-codex-review.service"]),
     ]:
         for u in units:
@@ -583,7 +559,7 @@ pkgs.testers.runNixOSTest {
     pre_scene4_assistant_count = len([m for m in snap_pre4["canonical_history"] if m["role"] == "assistant"])
     print("  [ok] Hold blocked execution until exact-hash human release; ordinary mail kept flowing; planner woke on results")
 
-    print("=== Scene 4: Dedicated Codex accounts, Option B /compact, and misaka-meka handoff on siteA ===")
+    print("=== Scene 4: Dedicated Codex accounts, Option B /compact, and misaka-omp handoff on siteA ===")
     alice_a_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/team", "x-auth-subject": "alice-sub"}
     _, t1 = api(
         siteA,
@@ -673,39 +649,25 @@ pkgs.testers.runNixOSTest {
         api(siteA, "GET", f"/fed/v1/messages/{t3['message_id']}")[1]["deliveries"][0]["state"] == "finished"
     ))
 
-    # Turn 4 switches harness to `meka` on the SAME conversation!
+    # Turn 4 switches harness to `omp` on the SAME conversation!
     _, t4 = api(
         siteA,
         "POST",
         "/fed/v1/messages",
         {
-            "idempotency_key": "handoff-meka-4",
+            "idempotency_key": "handoff-omp-4",
             "to": ["planner@site-a"],
             "kind": "job_request",
-            "payload": {"text": "Continue with rollout checklist", "harness": "meka"},
+            "payload": {"text": "Continue with rollout checklist", "harness": "omp"},
         },
         headers=alice_a_hdrs,
     )
-    wait_for("Turn 4 finished on misaka-meka", lambda: (
+    wait_for("Turn 4 finished on misaka-omp", lambda: (
         api(siteA, "GET", f"/fed/v1/messages/{t4['message_id']}")[1]["deliveries"][0]["state"] == "finished"
     ))
 
-    # Trigger native Meka compaction via HTTP API (`POST /fed/v1/conversations/{addr}/compact`).
-    _, m_comp = api(
-        siteA,
-        "POST",
-        "/fed/v1/conversations/planner@site-a/compact",
-        {"instructions": "Preserve rollout checklist"},
-        headers=alice_a_hdrs,
-    )
-    assert m_comp["status"] == "queued" and m_comp["turn_id"], m_comp
-    wait_for("Meka native compaction completed", lambda: (
-        api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")[1].get("latest_compaction", {}).get("created_by_harness") == "meka"
-    ))
-
     _, snap = api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")
-    assert snap["last_harness"] == "meka", snap
-    assert snap["latest_compaction"]["summary"].startswith("[meka-native-compact]"), snap
+    assert snap["last_harness"] == "omp", snap
     assistant_msgs = [m for m in snap["canonical_history"] if m["role"] == "assistant"][pre_scene4_assistant_count:]
     assert len(assistant_msgs) == 4, assistant_msgs
     assert "steered: Highlight PostgreSQL fencing" in assistant_msgs[0]["content"], assistant_msgs[0]
@@ -717,16 +679,16 @@ pkgs.testers.runNixOSTest {
     assert "[codex-work-plaintext-summary]" in assistant_msgs[2]["content"], assistant_msgs[2]
     assert "Follow up after native compact" in assistant_msgs[2]["content"], assistant_msgs[2]
     assert "Draft architecture notes" not in assistant_msgs[2]["content"], assistant_msgs[2]
-    # Switched to meka: portable handoff from compacted checkpoint!
-    assert "[meka-harness] handled:" in assistant_msgs[3]["content"], assistant_msgs[3]
+    # Switched to omp: portable handoff from compacted checkpoint!
+    assert "[omp-harness] handled:" in assistant_msgs[3]["content"], assistant_msgs[3]
     assert "Compacted conversation summary" in assistant_msgs[3]["content"], assistant_msgs[3]
     assert "Continue on personal account" in assistant_msgs[3]["content"], assistant_msgs[3]
     assert "Draft architecture notes" not in assistant_msgs[3]["content"], assistant_msgs[3]
-    print("  [ok] Dedicated Codex accounts, Option B /compact (native + plaintext), and Meka compact all succeeded")
+    print("  [ok] Dedicated Codex accounts, Option B /compact (native + plaintext), and OMP handoff all succeeded")
 
     print("=== Scene 5: Dynamic 101st site (siteC) joins fleet with zero edits to siteA/siteB ===")
     siteC.start()
-    for u in ["misakas.service", "mock-meka.service", "misaka-meka.service"]:
+    for u in ["misakas.service", "misaka-omp-default.service"]:
         siteC.wait_for_unit(u)
     siteC.wait_for_open_port(8787)
 
@@ -734,7 +696,7 @@ pkgs.testers.runNixOSTest {
         "address": "analyze@site-c",
         "kind": "service",
         "description": "Newly published benchmark analyzer on Site C",
-        "capabilities": {"harness": "meka", "gpu": "h100"},
+        "capabilities": {"harness": "omp", "gpu": "h100"},
     })
 
     # Site A discovers Site C dynamically without restarting or changing config!

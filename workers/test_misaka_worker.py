@@ -170,8 +170,8 @@ class TestConfigAndWorkspaces(unittest.TestCase):
 
             # 3. Defaults (no config file, no env)
             with unittest.mock.patch.dict(os.environ, {}, clear=True):
-                cfg = mw.load_worker_config("meka")
-                self.assertEqual(cfg.worker_id, "misaka-meka")
+                cfg = mw.load_worker_config("omp")
+                self.assertEqual(cfg.worker_id, "misaka-omp")
                 self.assertEqual(cfg.server_url, "http://127.0.0.1:8787")
                 self.assertEqual(cfg.default_permission, "full-access")
                 self.assertEqual(cfg.heartbeat_interval_ms, 5000)
@@ -376,7 +376,6 @@ class TestSandboxAndProcessSpawner(unittest.TestCase):
             "MISAKAS_DATABASE_PASS": "pw",
             "MISAKAS_CONFIG_FILE": "/etc/misakas.json",
             "MISAKAS_WORKER_TOKEN": "wk-tok",
-            "MISAKAS_MEKA_TOKEN": "mk-tok",
             "MISAKAS_AUTH_PROXY_TOKEN": "proxy-tok",
             "DATABASE_URL": "sqlite://db",
         }
@@ -1810,6 +1809,176 @@ class TestWorkerClaimLoopIntegration(unittest.TestCase):
             )
             self.assertIsNone(res)
             self.assertIsNone(handle.checkpointer)
+
+
+class TestBtwWrapper(unittest.TestCase):
+    def test_parse_btw_request_triggers_and_purposes(self) -> None:
+        # 1. Normal turn is not /btw
+        normal = _sample_claimed_turn(text="Implement feature X")
+        self.assertIsNone(mw.parse_btw_request(normal))
+
+        # 2. studio_wake_mode: summary_refresh
+        sum_turn = _sample_claimed_turn(
+            metadata={"studio_wake_mode": "summary_refresh"},
+            text="",
+        )
+        req = mw.parse_btw_request(sum_turn)
+        assert req is not None
+        self.assertEqual(req.purpose, "summary")
+        self.assertIn("Summarize", req.question)
+
+        # 3. next_prompt suggestion via metadata
+        guess_turn = _sample_claimed_turn(
+            metadata={"studio_wake_mode": "next_prompt"},
+            text="",
+        )
+        req_guess = mw.parse_btw_request(guess_turn)
+        assert req_guess is not None
+        self.assertEqual(req_guess.purpose, "next_prompt")
+        self.assertIn("next prompt", req_guess.question.lower())
+
+        # 4. Quote and ask with @mention /btw prefix
+        quote_turn = _sample_claimed_turn(
+            metadata={"btw_quote": "line 1\nline 2"},
+            text="@planner@laptop~1234 /btw Why does this deadlock?",
+        )
+        req_quote = mw.parse_btw_request(quote_turn)
+        assert req_quote is not None
+        self.assertEqual(req_quote.purpose, "quote_ask")
+        self.assertEqual(req_quote.quote, "line 1\nline 2")
+        self.assertEqual(req_quote.question, "Why does this deadlock?")
+
+        # 5. Ephemeral / btw boolean flags
+        flag_turn = _sample_claimed_turn(
+            metadata={"btw": True, "btw_purpose": "prompt_guess"},
+            text="Give me 3 follow-ups",
+        )
+        req_flag = mw.parse_btw_request(flag_turn)
+        assert req_flag is not None
+        self.assertEqual(req_flag.purpose, "next_prompt")
+        self.assertEqual(req_flag.question, "Give me 3 follow-ups")
+
+    def test_build_btw_prompt_omits_no_reply_and_includes_quote(self) -> None:
+        sha = "b" * 64
+        claimed = _sample_claimed_turn(
+            metadata={
+                "studio_thread_id": "th-42",
+                "studio_thread_iid": 42,
+                "studio_thread_title": "Cache lock",
+                "btw_quote": f"see misaka-blob://sha256/{sha}/trace.log",
+            },
+            text="/btw Explain this stall",
+        )
+        claimed["input_snapshot"]["studio_collaboration_note"] = True
+        claimed["input_snapshot"]["attachments"] = [
+            {
+                "name": "trace.log",
+                "media_type": "text/plain",
+                "size_bytes": 128,
+                "sha256": sha,
+            }
+        ]
+        prompt = mw.build_btw_prompt("http://127.0.0.1:8787", claimed)
+        self.assertIn("[BTW Side Request] (purpose=quote_ask, ephemeral, read-only)", prompt)
+        self.assertIn("Quoted excerpt:", prompt)
+        self.assertIn(f"> see http://127.0.0.1:8787/fed/v1/blobs/{sha}", prompt)
+        self.assertIn("Side question:\nExplain this stall", prompt)
+        self.assertNotIn("[NO_REPLY]", prompt)
+
+    def test_btw_wrapper_preserves_session_permission_and_blocks_session_lost(self) -> None:
+        sent_checkpoints: list[dict] = []
+
+        class RecordingClient(mw.WorkerClient):
+            def __init__(self) -> None:
+                super().__init__("http://127.0.0.1:0")
+
+            def checkpoint(self, attempt_id, req=None, *, raw_body=None):
+                body = json.loads(raw_body.decode("utf-8")) if raw_body is not None else dict(req or {})
+                sent_checkpoints.append(body)
+                return {
+                    "attempt_id": attempt_id,
+                    "turn_id": "t-btw",
+                    "state": body.get("state", "running"),
+                    "last_checkpoint_seq": body.get("checkpoint_seq", 0),
+                    "lease_expires_at": "2026-12-17T12:05:00Z",
+                    "cancel_requested": False,
+                    "cancel_reason": None,
+                    "steers": [],
+                }
+
+        class FakeAdapter:
+            harness_name = "codex"
+            supports_steer = False
+            supports_per_attempt_abort = True
+            seen_perm: str | None = None
+            seen_prompt: str | None = None
+            seen_sid: str | None = None
+
+            def execute_turn(self, ctx: mw.TurnContext) -> mw.TurnResult:
+                self.seen_perm = ctx.effective_permission
+                self.seen_prompt = ctx.build_prompt()
+                self.seen_sid = ctx.bound_session_id()
+                ctx.bind_session("ephemeral-sid-999")
+                assert ctx.enter_running()
+                return mw.TurnResult(
+                    state="completed",
+                    final_text="btw answer",
+                    summary="",
+                    harness_binding=mw.HarnessBinding(
+                        session_id="ephemeral-sid-999",
+                        harness="codex",
+                        worker_id="w-btw",
+                        permission="read-only",
+                    ),
+                )
+
+            def abort_execution(self) -> None:
+                return
+
+        class LostAdapter:
+            harness_name = "codex"
+            supports_steer = False
+            supports_per_attempt_abort = True
+
+            def execute_turn(self, ctx: mw.TurnContext) -> mw.TurnResult:
+                return mw.TurnResult(state="session_lost", summary="missing")
+
+            def abort_execution(self) -> None:
+                return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = mw.WorkerConfig(
+                harness_name="codex",
+                worker_id="w-btw",
+                server_url="http://127.0.0.1:0",
+                workspaces_dir=tmp,
+            )
+            claimed = _sample_claimed_turn(
+                attempt_id="att-btw-1",
+                session_id="main-sid-1",
+                permission="workspace-write",
+                metadata={"studio_wake_mode": "summary_refresh", "permission": "full-access"},
+                text="",
+            )
+            adapter = FakeAdapter()
+            wrapped = mw.BtwWorkerWrapper(adapter)
+            mw.execute_claimed_attempt(cfg, RecordingClient(), claimed, wrapped)
+
+            self.assertEqual(adapter.seen_perm, "read-only")
+            self.assertEqual(adapter.seen_sid, "")
+            assert adapter.seen_prompt is not None
+            self.assertIn("[BTW Side Request]", adapter.seen_prompt)
+            terminal = sent_checkpoints[-1]
+            self.assertEqual(terminal["state"], "completed")
+            self.assertEqual(terminal["final_text"], "btw answer")
+            self.assertEqual(terminal["harness_binding"]["session_id"], "main-sid-1")
+            self.assertEqual(terminal["harness_binding"]["permission"], "workspace-write")
+
+            # session_lost must be downgraded to failed on /btw turns
+            sent_checkpoints.clear()
+            mw.execute_claimed_attempt(cfg, RecordingClient(), claimed, mw.BtwWorkerWrapper(LostAdapter()))
+            self.assertEqual(sent_checkpoints[-1]["state"], "failed")
+            self.assertNotIn("lost_session_id", sent_checkpoints[-1])
 
 
 if __name__ == "__main__":
