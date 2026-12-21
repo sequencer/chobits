@@ -46,24 +46,6 @@ import type {
 import { normalizeTriggerPolicy } from '../types/models';
 import { formatStructuredQuoteBlock } from '../lib/threadStream';
 import {
-  INITIAL_APPROVAL_HISTORY,
-  INITIAL_FILES_BY_THREAD,
-  INITIAL_GIT_BY_THREAD,
-  INITIAL_IDENTITIES,
-  INITIAL_MAIL_GATE_POLICY,
-  INITIAL_MAIL_HOLDS,
-  INITIAL_PROJECTS,
-  INITIAL_RESOURCE_SHARES,
-  INITIAL_SITES,
-  INITIAL_THREADS,
-  INITIAL_USER_PINNED_THREADS,
-  INITIAL_USER_THREAD_DIRS,
-  INITIAL_USER_THREAD_DRAFTS,
-  INITIAL_USER_VIRTUAL_DIRS,
-  INITIAL_WIKI_BY_PROJECT,
-  INITIAL_WORKER_RESOURCES,
-} from './demoData';
-import {
   ApiError,
   apiAddProjectMember,
   apiArchiveStudioAgent,
@@ -844,6 +826,19 @@ function buildThreadSummaryMarkdown(thread: Thread): string {
   return lines.join('\n');
 }
 
+type DemoDataModule = typeof import('./demoData');
+
+// Strictly dev-only (`npm run dev` / `vitest`): Vite replaces `import.meta.env.DEV`
+// with `false` during `vite build`, completely eliminating `demoData.ts` from production bundles.
+const DEV_DEMO: DemoDataModule | null = import.meta.env.DEV
+  ? await import('./demoData')
+  : null;
+
+const EMPTY_MAIL_GATE_POLICY: MailGatePolicy = {
+  pausedSenders: {},
+  inboundHoldTargets: {},
+};
+
 export function StudioProvider({ children }: { children: ReactNode }) {
   const initialRoute = useMemo(
     () =>
@@ -854,8 +849,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
   const initialRouteRef = useRef(initialRoute);
   const resolvedInitialThreadId = useMemo(() => {
-    if (!initialRoute.threadRef) return 'th-42';
-    return resolveThreadFromRef(INITIAL_THREADS, initialRoute.threadRef)?.id ?? initialRoute.threadRef;
+    if (!initialRoute.threadRef) return DEV_DEMO ? 'th-42' : '';
+    return DEV_DEMO
+      ? (resolveThreadFromRef(DEV_DEMO.INITIAL_THREADS, initialRoute.threadRef)?.id ??
+        initialRoute.threadRef)
+      : initialRoute.threadRef;
   }, [initialRoute]);
 
   const [bootstrapSettled, setBootstrapSettled] = useState<boolean>(
@@ -867,21 +865,25 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [authState, setAuthState] = useState<StudioAuthState>({ kind: 'ok' });
   const [sessionEpoch, setSessionEpoch] = useState<number>(0);
   const [isSiteAdmin, setIsSiteAdmin] = useState<boolean>(false);
-  const [resourceShares, setResourceShares] = useState<ResourceShare[]>(INITIAL_RESOURCE_SHARES);
+  const [resourceShares, setResourceShares] = useState<ResourceShare[]>(
+    () => DEV_DEMO?.INITIAL_RESOURCE_SHARES ?? [],
+  );
   const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>(
-    INITIAL_APPROVAL_HISTORY,
+    () => DEV_DEMO?.INITIAL_APPROVAL_HISTORY ?? [],
   );
   const [workerResources, setWorkerResources] = useState<WorkerResource[]>(
-    INITIAL_WORKER_RESOURCES,
+    () => DEV_DEMO?.INITIAL_WORKER_RESOURCES ?? [],
   );
   const [peerRequests, setPeerRequests] = useState<PeerPairingRequest[]>([]);
 
   const [theme, setThemeState] = useState<ThemeMode>('light');
-  const [viewer, setViewerState] = useState<string>('alice@laptop');
-  const [sites, setSites] = useState<SiteInfo[]>(INITIAL_SITES);
-  const [identities, setIdentities] = useState<Identity[]>(INITIAL_IDENTITIES);
-  const [projects, setProjects] = useState<Project[]>(INITIAL_PROJECTS);
-  const [threads, setThreads] = useState<Thread[]>(INITIAL_THREADS);
+  const [viewer, setViewerState] = useState<string>(() => (DEV_DEMO ? 'alice@laptop' : ''));
+  const [sites, setSites] = useState<SiteInfo[]>(() => DEV_DEMO?.INITIAL_SITES ?? []);
+  const [identities, setIdentities] = useState<Identity[]>(
+    () => DEV_DEMO?.INITIAL_IDENTITIES ?? [],
+  );
+  const [projects, setProjects] = useState<Project[]>(() => DEV_DEMO?.INITIAL_PROJECTS ?? []);
+  const [threads, setThreads] = useState<Thread[]>(() => DEV_DEMO?.INITIAL_THREADS ?? []);
 
   const [centerView, setCenterView] = useState<CenterViewMode>(initialRoute.centerView);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
@@ -917,18 +919,22 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
 
   const [openTabsByThread, setOpenTabsByThread] = useState<Record<string, string[]>>(() =>
-    initialRoute.editorFile ? { [resolvedInitialThreadId]: [initialRoute.editorFile] } : {},
+    initialRoute.editorFile && resolvedInitialThreadId
+      ? { [resolvedInitialThreadId]: [initialRoute.editorFile] }
+      : {},
   );
   const [previewTabByThread, setPreviewTabByThread] = useState<Record<string, string | null>>({});
   const [activeFileByThread, setActiveFileByThread] = useState<Record<string, string | null>>(() =>
-    initialRoute.editorFile ? { [resolvedInitialThreadId]: initialRoute.editorFile } : {},
+    initialRoute.editorFile && resolvedInitialThreadId
+      ? { [resolvedInitialThreadId]: initialRoute.editorFile }
+      : {},
   );
   const [filesByThread, setFilesByThread] = useState<Record<string, WorkspaceFile[]>>(
-    INITIAL_FILES_BY_THREAD,
+    () => DEV_DEMO?.INITIAL_FILES_BY_THREAD ?? {},
   );
   const [foldersByThread, setFoldersByThread] = useState<Record<string, string[]>>({});
   const [gitByThread, setGitByThread] = useState<Record<string, WorkspaceGitRepo>>(
-    INITIAL_GIT_BY_THREAD,
+    () => DEV_DEMO?.INITIAL_GIT_BY_THREAD ?? {},
   );
   const [compareFileByThread, setCompareFileByThread] = useState<
     Record<string, Record<string, boolean>>
@@ -973,7 +979,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     Record<string, Record<string, number>>
   >({});
   const [wikiByProject, setWikiByProject] = useState<Record<string, ProjectWikiPage[]>>(
-    INITIAL_WIKI_BY_PROJECT,
+    () => DEV_DEMO?.INITIAL_WIKI_BY_PROJECT ?? {},
   );
   const [activeWikiSlugByProject, setActiveWikiSlugByProject] = useState<Record<string, string>>(
     () =>
@@ -986,23 +992,29 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [wikiDraftTitle, setWikiDraftTitle] = useState('');
   const [wikiDraftBody, setWikiDraftBody] = useState('');
   const [userPinnedByViewer, setUserPinnedByViewer] = useState<Record<string, string[]>>(
-    INITIAL_USER_PINNED_THREADS,
+    () => DEV_DEMO?.INITIAL_USER_PINNED_THREADS ?? {},
   );
   const [userArchivedByViewer, setUserArchivedByViewer] = useState<Record<string, string[]>>({});
   const [archivedThreadsOpen, setArchivedThreadsOpenState] = useState<boolean>(false);
   const [userVirtualDirsByViewer, setUserVirtualDirsByViewer] = useState<
     Record<string, VirtualThreadDirectory[]>
-  >(INITIAL_USER_VIRTUAL_DIRS);
+  >(() => DEV_DEMO?.INITIAL_USER_VIRTUAL_DIRS ?? {});
   const [userThreadDirByViewer, setUserThreadDirByViewer] = useState<
     Record<string, Record<string, string>>
-  >(INITIAL_USER_THREAD_DIRS);
+  >(() => DEV_DEMO?.INITIAL_USER_THREAD_DIRS ?? {});
   const [userThreadDraftsByViewer, setUserThreadDraftsByViewer] = useState<
     Record<string, NewThreadDraft[]>
-  >(INITIAL_USER_THREAD_DRAFTS);
+  >(() => DEV_DEMO?.INITIAL_USER_THREAD_DRAFTS ?? {});
   const [editingThreadDraftId, setEditingThreadDraftId] = useState<string | null>(null);
-  const [mailHolds, setMailHolds] = useState<MailGateHold[]>(INITIAL_MAIL_HOLDS);
-  const [mailGatePolicy, setMailGatePolicy] = useState<MailGatePolicy>(INITIAL_MAIL_GATE_POLICY);
-  const mailGatePolicyRef = useRef<MailGatePolicy>(INITIAL_MAIL_GATE_POLICY);
+  const [mailHolds, setMailHolds] = useState<MailGateHold[]>(
+    () => DEV_DEMO?.INITIAL_MAIL_HOLDS ?? [],
+  );
+  const [mailGatePolicy, setMailGatePolicy] = useState<MailGatePolicy>(
+    () => DEV_DEMO?.INITIAL_MAIL_GATE_POLICY ?? EMPTY_MAIL_GATE_POLICY,
+  );
+  const mailGatePolicyRef = useRef<MailGatePolicy>(
+    DEV_DEMO?.INITIAL_MAIL_GATE_POLICY ?? EMPTY_MAIL_GATE_POLICY,
+  );
   useEffect(() => {
     mailGatePolicyRef.current = mailGatePolicy;
   }, [mailGatePolicy]);
@@ -1104,7 +1116,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         );
       });
       const nextProjects = Array.isArray(data.projects) ? data.projects : [];
-      const nextViewer = data.viewer || 'alice@laptop';
+      const nextViewer = data.viewer || (DEV_DEMO ? 'alice@laptop' : '');
       setActiveThreadId((prevId) => {
         const matched = resolveThreadFromRef(normalizedThreads, prevId);
         if (matched) {
@@ -1301,7 +1313,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         reconcileInitialRoute(
           bootstrap.threads ?? [],
           bootstrap.projects ?? [],
-          bootstrap.viewer || 'alice@laptop',
+          bootstrap.viewer || (DEV_DEMO ? 'alice@laptop' : ''),
           Boolean(bootstrap.isSiteAdmin),
         );
 
@@ -1602,9 +1614,27 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           }
           return;
         }
-        // Offline / pure Vite preview / unit test mode: keep demoData silently
+        if (DEV_DEMO) {
+          // Offline Vite dev / unit test mode ONLY: keep demoData silently
+          if (!cancelled) {
+            reconcileInitialRoute(
+              DEV_DEMO.INITIAL_THREADS,
+              DEV_DEMO.INITIAL_PROJECTS,
+              'alice@laptop',
+            );
+          }
+          return;
+        }
+        // Production builds never fall back to demo fixtures on bootstrap failures
         if (!cancelled) {
-          reconcileInitialRoute(INITIAL_THREADS, INITIAL_PROJECTS, 'alice@laptop');
+          setAuthState({
+            kind: 'unauthorized',
+            message:
+              err instanceof Error && err.message
+                ? err.message
+                : 'Unable to connect to Chobits Studio backend.',
+          });
+          setBootstrapSettled(true);
         }
       }
     })();
@@ -2057,6 +2087,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const scheduleSimulatedRun = useCallback(
     (threadId: string, agentAddr: string, triggerSeq: number) => {
+      if (!import.meta.env.DEV) return;
       const agentInfo = identities.find((i) => i.address === agentAddr);
       if (agentInfo?.archived || agentInfo?.status === 'archived') {
         return;

@@ -57,10 +57,11 @@ describe('demoData integrity', () => {
     ]);
   });
 
-  it('provides the 3 projects and 6 threads with expected invariants', () => {
+  it('provides the 3 projects and 7 threads with expected invariants', () => {
     expect(INITIAL_PROJECTS.map((p) => p.id)).toEqual(['proj-axi', 'proj-fed', 'proj-sec']);
     expect(INITIAL_THREADS.map((t) => t.id)).toEqual([
       'th-42',
+      'th-58',
       'th-41',
       'th-19',
       'th-44',

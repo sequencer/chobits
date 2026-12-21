@@ -32,4 +32,22 @@ describe('ThreadTimeline & Composer chromeless UX', () => {
     expect(html).toContain('dl-composer-wrap sc-dock-outer');
     expect(html).toContain('class="sc-capsule"');
   });
+
+  it('renders Thread #58 high-fan-out and 14-level chain demo with middle fold, collapsed-origin elbows, downstream refs, and coalescing', () => {
+    const thread58 = INITIAL_THREADS.find((t) => t.id === 'th-58')!;
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider>
+          <ThreadTimeline thread={thread58} />
+          <Composer thread={thread58} />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    expect(html).toContain('dl-collapsed-break');
+    expect(html).toContain('is-collapsed-origin');
+    expect(html).toContain('is-same-speaker');
+    expect(html).toContain('dl-downstream');
+    expect(html).toContain('is-mid-ref');
+  });
 });

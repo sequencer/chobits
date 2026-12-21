@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { INITIAL_MAIL_HOLDS, INITIAL_THREADS } from '../api/demoData';
 import type { Thread, ThreadPostItem } from '../types/models';
 import {
   buildStreamUnits,
@@ -215,5 +216,40 @@ describe('threadStream helpers', () => {
     expect(postUnits[6]?.hasAdjacentReplyBelow).toBe(false);
     expect(postUnits[7]?.isDirectSend).toBe(true);
     expect(postUnits[7]?.isDirectBeat).toBe(true);
+  });
+
+  it('exercises 4-way and 3-way fan-out, middle fold, 14-turn isolated chain, and 3-quote fan-in on demo Thread #58', () => {
+    const th58 = INITIAL_THREADS.find((t) => t.id === 'th-58');
+    expect(th58).toBeDefined();
+
+    const stream = buildThreadStreamData(th58!, INITIAL_MAIL_HOLDS);
+    expect(stream.entries).toHaveLength(24);
+
+    // #2 is a 4-way fan-out hub; #17 is a visible-tail 3-way fan-out hub
+    expect(stream.entryBySeq.get(2)?.causalChildSeqs).toEqual([3, 4, 5, 6]);
+    expect(stream.entryBySeq.get(17)?.causalChildSeqs).toEqual([18, 20, 21]);
+
+    // Default folded view shows #1, middle fold (#2..#16), and tail #17..#24
+    const units = buildStreamUnits(stream, { viewer: 'alice@laptop' });
+    expect(units[0]?.kind).toBe('post');
+    expect(units[1]?.kind).toBe('fold');
+    if (units[1]?.kind === 'fold') {
+      expect(units[1].startSeq).toBe(2);
+      expect(units[1].endSeq).toBe(16);
+    }
+
+    // Isolating from #22 (or #3) yields the exact 14-turn Branch A deep reply chain
+    expect(computeIsolatedChainEntries(stream, 22).map((e) => e.post.seq)).toEqual([
+      1, 2, 3, 7, 8, 9, 11, 12, 14, 15, 16, 22, 23, 24,
+    ]);
+
+    // #19 coalesces under #18; #21 keeps point-by-point quotes inline; #24 stacks 3 quote elbows
+    const u19 = units.find((u) => u.kind === 'post' && u.entry.post.seq === 19);
+    expect(u19?.kind === 'post' && u19.isSameSpeakerContinuation).toBe(true);
+    expect(stream.entryBySeq.get(21)?.extracted.stackedQuotes).toHaveLength(0);
+    expect(stream.entryBySeq.get(21)?.extracted.allQuotedSeqs).toEqual([5, 13]);
+    expect(stream.entryBySeq.get(24)?.extracted.stackedQuotes.map((q) => q.seq)).toEqual([
+      19, 20, 21,
+    ]);
   });
 });

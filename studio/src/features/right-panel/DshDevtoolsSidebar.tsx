@@ -533,7 +533,7 @@ export function DshDevtoolsSidebar({
   // --- Tab 3 Network Data ---
   const networkEntries: DevtoolsNetworkEntry[] = useMemo(() => {
     const base =
-      capture.entries.length > 0 || backendConnected
+      capture.entries.length > 0 || backendConnected || !import.meta.env.DEV
         ? [...capture.entries]
         : buildDemoCaptureFallback(thread, viewer);
     const needle = networkQuery.trim().toLowerCase();
