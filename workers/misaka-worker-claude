@@ -22,8 +22,26 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+import harness_control
 import misaka_worker as mw
 
+
+CLAUDE_SETTINGS = """
+        agent maxEffortLevel promptCacheTtl subagentPromptCacheTtl idleCompaction
+        precomputeCompactionEnabled bashOutputMaxChars autoContinueAtUsageLimit
+        workflowKeywordTriggerEnabled permissions.blockReadsOutsideWorkingDirectories
+        permissions.blockWritesOutsideWorkingDirectories permissions.denyInsteadOfPrompting
+        sandbox.enabled sandbox.failIfUnavailable sandbox.allowUnsandboxedCommands
+        sandbox.filesystem.denyRead sandbox.filesystem.denyWrite sandbox.network.deniedDomains
+        timeZone timeFormat maxProseWidth promptSuggestionEnabled bashEditDiffEnabled
+        language outputStyle fallbackModel teammateDefaultModel alwaysThinkingEnabled
+        showThinkingSummaries fastMode autoCompactEnabled autoMemoryEnabled fileCheckpointingEnabled
+        respectGitignore claudeMdExcludes permissions.deny disableBundledSkills
+        disableSkillShellExecution disableWorkflows skillListingMaxDescChars includeGitInstructions
+        attribution.commit attribution.pr attribution.sessionUrl verbose prefersReducedMotion
+        showTurnDuration showClearContextOnPlanAccept syntaxHighlightingDisabled
+        terminalProgressBarEnabled autoScrollEnabled awaySummaryEnabled spinnerTipsEnabled
+    """.split()
 
 MOD = Path(mw.__file__).resolve().parent / "claude-mod"
 START_TIMEOUT = 30
@@ -134,11 +152,43 @@ def claude_command(ctx, binary, socket_dir):
         tools += ["Edit", "Write", "NotebookEdit"]
         if ctx.config.bwrap_bin or ctx.effective_permission == "full-access":
             tools.append("Bash")
+    options = ctx.agent_config
+    tools = [t for t in tools if t not in options.get("disabledTools", [])]
     argv = [
         binary, "--no-chrome", "--strict-mcp-config", "--restricted",
         "--permission-mode", "dontAsk", "--tools", ",".join(tools),
-        "--allowedTools", ",".join(tools), "--plugin-dir", str(MOD),
+        "--plugin-dir", str(MOD),
     ]
+    if tools:
+        argv += ["--allowedTools", ",".join(tools)]
+    if options.get("disableSkills"):
+        argv.append("--disable-slash-commands")
+    advanced = options.get("advanced", {})
+    # Keep instructions out of argv and the process list. This per-child
+    # directory already has a read-only bind inside the worker sandbox.
+    for key, flag in (("systemPrompt", "--system-prompt-file"),
+                      ("appendSystemPrompt", "--append-system-prompt-file")):
+        if key in advanced:
+            path = Path(socket_dir) / (key + ".txt")
+            path.write_text(advanced[key], encoding="utf-8")
+            argv.append(f"{flag}={path}")
+    if advanced or options.get("kind") == "claude":
+        argv.append("--system-prompt-snapshot=" + advanced.get("systemPromptSnapshot", "off"))
+    if advanced.get("excludeDynamicSystemPromptSections"):
+        argv.append("--exclude-dynamic-system-prompt-sections")
+    if "autocompact" in advanced:
+        argv.append("--autocompact=" + str(advanced["autocompact"]))
+    settings = harness_control.native_settings(
+        advanced, CLAUDE_SETTINGS, ("fallbackModel", "permissions.deny", "claudeMdExcludes",
+                                    "sandbox.filesystem.denyRead", "sandbox.filesystem.denyWrite",
+                                    "sandbox.network.deniedDomains")
+    )
+    if "skillBudgetPercent" in advanced:
+        settings["skillListingBudgetFraction"] = advanced["skillBudgetPercent"] / 100
+    if settings:
+        path = Path(socket_dir) / "settings.json"
+        path.write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
+        argv.append(f"--settings={path}")
     sid = ctx.bound_session_id()
     if sid:
         if str(uuid.UUID(sid)) != sid:
@@ -348,7 +398,7 @@ class ClaudeWorkerAdapter:
             )
             info = json.loads(status.stdout) if status.returncode == 0 else {}
             if not isinstance(info, dict) or info.get("loggedIn") is not True:
-                raise mw.WorkerPreflightError("Log in to Claude Code under the worker account")
+                raise mw.LoginRequired("Log in to Claude Code under the worker account")
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             raise mw.WorkerPreflightError("Cannot check Claude Code login. Check MISAKAS_CLAUDE_BIN.") from exc
 
@@ -374,6 +424,7 @@ class ClaudeWorkerAdapter:
             else:
                 child = pool.acquire(
                     ctx.parsed_address, ctx.bound_session_id(), *key, lambda *_: ClaudeSession(ctx, self.binary),
+                    agent_config=ctx.agent_config,
                 )
             result = drive(ctx, child, aborted)
             outcome = result.state
@@ -387,8 +438,8 @@ class ClaudeWorkerAdapter:
                     child.close()
                 else:
                     pool.release(
-                        pool.make_key(ctx.parsed_address, child.session, *key),
-                        child, outcome, cancelled_or_aborted=aborted.is_set(),
+                        pool.make_key(ctx.parsed_address, child.session, *key, agent_config=ctx.agent_config),
+                        child, outcome, cancelled_or_aborted=aborted.is_set() or ctx.agent_config.get("coldStart", False),
                     )
 
 
@@ -397,8 +448,8 @@ def main():
     cfg = mw.load_worker_config("claude-code", default_harness_state_dirs=[os.path.expanduser(profile)])
     settings = (cfg.file_cfg.get("worker") or {}).get("claude") or {}
     adapter = ClaudeWorkerAdapter(os.environ.get("MISAKAS_CLAUDE_BIN") or settings.get("binary") or "claude")
-    mw.run_launch_preflight(adapter, harness_name=cfg.harness_name)
-    mw.run_forever(cfg, mw.WorkerClient(cfg.server_url, cfg.token), adapter)
+    client = mw.WorkerClient(cfg.server_url, cfg.token)
+    harness_control.run(cfg, client, adapter, "claude", adapter.binary)
 
 
 if __name__ == "__main__":

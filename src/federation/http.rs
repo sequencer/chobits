@@ -188,6 +188,8 @@ pub fn local_routes(engine: FederationEngine) -> Router {
             put(upsert_thread_participant).delete(remove_thread_participant),
         )
         .route("/fed/v1/studio/workers", get(list_studio_workers))
+        .route("/fed/v1/studio/harnesses", get(list_harnesses))
+        .route("/fed/v1/studio/harnesses/{harness}", post(harness_action).layer(DefaultBodyLimit::max(8192)))
         .route("/fed/v1/studio/agents", post(spawn_studio_agent))
         .route(
             "/fed/v1/studio/agents/{addr}",
@@ -296,6 +298,7 @@ pub fn local_routes(engine: FederationEngine) -> Router {
     // Worker routes authenticate via configured worker bearer token (claim & checkpoint only; v1 /dispatch, /renew, /finish removed).
     let worker_routes = Router::new()
         .route("/fed/v1/worker/claim", post(worker_claim))
+        .route("/fed/v1/worker/harness", post(harness_pulse).layer(DefaultBodyLimit::max(16384)))
         .route(
             "/fed/v1/worker/attempts/{attempt_id}/checkpoint",
             post(worker_checkpoint).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
@@ -1487,6 +1490,44 @@ async fn get_turn_frames(
         .get_turn_frames(&actor, turn_id, query.attempt_id, query.after_seq)
         .await?;
     Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+}
+
+fn private_json(body: Value) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
+}
+
+async fn harness_pulse(
+    State(engine): State<FederationEngine>,
+    Json(pulse): Json<super::harness_control::Pulse>,
+) -> FedResult<Response> {
+    Ok(private_json(engine.harness_pulse(pulse).await?))
+}
+
+async fn list_harnesses(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Response> {
+    require_site_admin(&engine, &actor).await?;
+    Ok(private_json(engine.harness_list(&actor).await))
+}
+
+async fn harness_action(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(harness): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> FedResult<Response> {
+    require_site_admin(&engine, &actor).await?;
+    if headers.get("x-studio-action").and_then(|v| v.to_str().ok()) != Some("1")
+        || headers.get("sec-fetch-site").is_some_and(|v| v != "same-origin")
+    {
+        return Err(FedError::Forbidden("Expected same-origin Studio action".into()));
+    }
+    // Do not reflect input (including authorization codes) in deserialization errors.
+    let action = serde_json::from_slice(&body)
+        .map_err(|_| FedError::BadRequest("Invalid harness action".into()))?;
+    Ok(private_json(engine.harness_action(&actor, &harness, action).await?))
 }
 
 async fn list_local_workers(

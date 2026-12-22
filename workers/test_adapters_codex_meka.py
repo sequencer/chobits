@@ -38,6 +38,26 @@ codex_mod = _load_script_module("misaka-worker-codex", "misaka_worker_codex")
 meka_mod = _load_script_module("misaka-worker-meka", "misaka_worker_meka")
 
 
+class TestAgentCatalog(unittest.TestCase):
+    def test_worker_routes_cover_the_editable_catalog(self):
+        catalog = json.loads((WORKERS_DIR.parent / "studio/src/lib/harnessFields.json").read_text())
+        claude = _load_script_module("misaka-worker-claude", "catalog_claude")
+        agy = _load_script_module("misaka-worker-agy", "catalog_agy")
+        routes = {
+            "codex": set(codex_mod.CODEX_SETTINGS) | {
+                "systemPrompt", "developerInstructions", "serviceTier", "outputSchema", "disabledPluginIds",
+            },
+            "claude": set(claude.CLAUDE_SETTINGS) | {
+                "systemPrompt", "appendSystemPrompt", "excludeDynamicSystemPromptSections",
+                "systemPromptSnapshot", "autocompact", "skillBudgetPercent",
+            },
+            "agy": set(agy.AGY_SETTINGS) | {"jsonSchema", "requireApproval", "serverMode"},
+            "meka": {"pinned", "title", "clearProject", "preflightTimeoutSeconds", "cancelTimeoutSeconds"},
+        }
+        for adapter, registered in routes.items():
+            self.assertEqual(set(catalog[adapter]), registered | {"promptPrefix", "promptSuffix"}, adapter)
+
+
 def _sample_claimed_turn(
     *,
     turn_id: str = "t-1",
@@ -219,6 +239,8 @@ for line in sys.stdin:
             send({"id": rpc_id, "result": {"thread": {"id": tid, "historyBlob": "H" * (400 * 1024)}}})
         else:
             send({"id": rpc_id, "result": {"thread": {"id": tid}}})
+    elif method == "thread/inject_items":
+        send({"id": rpc_id, "result": {}})
     elif method == "turn/start":
         tid = params.get("threadId", "")
         turn_id = f"turn-{pid}-{int(time.time() * 1000)}"
@@ -648,6 +670,37 @@ class TestCodexAdapter(unittest.TestCase):
                     ev6 = self._read_log(log_path)
                     pid5 = ev6[0]["pid"]
                     self.assertNotEqual(pid5, pid4)
+
+                    # Same session and model. Agent settings alone retire the cached child.
+                    log_path.unlink()
+                    c7 = dict(c6, attempt_id="a7", harness_config={
+                        "kind": "codex", "webSearch": "disabled", "verbosity": "low",
+                        "summary": "concise", "coldStart": True, "advanced":{
+                            "systemPrompt":"Review carefully", "developerInstructions":"Use Chinese",
+                            "disabledPluginIds":"one\ntwo", "serviceTier":"flex",
+                            "tools.web_search.allowed_domains":"example.org\nexample.net",
+                            "agents.max_depth":2,"allow_login_shell":False,
+                        },
+                    })
+                    mw.execute_claimed_attempt(cfg, client, c7, adapter, warm_pool=pool)
+                    ev7 = self._read_log(log_path)
+                    self.assertNotEqual(ev7[0]["pid"], pid5)
+                    resume = next(e["params"] for e in ev7 if e["method"] == "thread/resume")
+                    self.assertEqual(resume["baseInstructions"], "Review carefully")
+                    self.assertEqual(resume["developerInstructions"], "Use Chinese")
+                    inject = next(e["params"] for e in ev7 if e["method"] == "thread/inject_items")
+                    self.assertEqual(inject["items"][0]["role"], "developer")
+                    self.assertEqual(inject["items"][0]["content"][0]["text"], "Use Chinese")
+                    methods = [e["method"] for e in ev7]
+                    self.assertLess(methods.index("thread/inject_items"), methods.index("turn/start"))
+                    self.assertEqual(resume["config"], {"web_search": "disabled", "model_verbosity": "low",
+                        "tools":{"web_search":{"allowed_domains":["example.org","example.net"]}},
+                        "agents":{"max_depth":2}, "allow_login_shell":False})
+                    turn = next(e["params"] for e in ev7 if e["method"] == "turn/start")
+                    self.assertEqual(turn["summary"], "concise")
+                    self.assertEqual(turn["serviceTierForTurn"], "flex")
+                    self.assertEqual(turn["disabledPluginIds"], ["one","two"])
+                    self.assertFalse(pool.slots)
             finally:
                 pool.close()
                 server.stop()
@@ -739,7 +792,12 @@ class TestCodexAdapter(unittest.TestCase):
                 claimed = _sample_claimed_turn(attempt_id="att-cancel-mid")
 
                 def _trigger_mid_cancel() -> None:
-                    time.sleep(0.15)
+                    # Slow child startup must not turn this into a pre-flight cancellation.
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if log_path.exists() and '"turn/start"' in log_path.read_text(encoding="utf-8"):
+                            break
+                        time.sleep(0.01)
                     with server.lock:
                         server.cancel_on_seq = 0
 
@@ -1004,6 +1062,14 @@ class _FakeMekaDaemon:
                         return
                 self._reply(404, {"error": {"message": "Not found"}})
 
+            def do_PATCH(self) -> None:  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with parent.lock:
+                    parent.requests.append(("PATCH", self.path, body))
+                    session = parent.sessions[self.path.split("/")[-1]]
+                    session.update(body)
+                    self._reply(200, session)
+
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b""
@@ -1066,6 +1132,48 @@ class _FakeMekaDaemon:
 
 
 class TestMekaAdapter(unittest.TestCase):
+    def test_agent_profiles_are_scoped_checked_and_applied_before_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {
+            "MISAKAS_MEKA_AGENT_PROFILES": "one,two", "MISAKAS_MEKA_AGENT_PROJECTS": "docs",
+        }):
+            site = _RecordingSiteServer().start()
+            meka = _FakeMekaDaemon().start()
+            try:
+                cfg = mw.WorkerConfig("meka", "w-meka", site.base_url, workspaces_dir=f"{tmp}/ws")
+                client = mw.WorkerClient(site.base_url)
+                adapter = meka_mod.MekaWorkerAdapter(cfg, meka_url=meka.base_url, profile="base")
+
+                def attempt(name, sid=""):
+                    claimed = _sample_claimed_turn(attempt_id=name, harness="meka", session_id=sid,
+                        metadata={"permission": "workspace-write", "harness_config": {"profile":"spoof"}})
+                    claimed["harness_config"] = {"kind":"meka","profile":name,"project":"docs","timeoutSeconds":30,
+                        "advanced":{"promptPrefix":"In Chinese", "promptSuffix":"End note", "title":"Demo", "pinned":True}}
+                    mw.execute_claimed_attempt(cfg, client, claimed, adapter)
+
+                attempt("one")
+                create = meka.requests[0][2]
+                self.assertEqual(create["profile"], "one")
+                self.assertEqual(meka.requests[1][0], "PATCH")
+                self.assertEqual(meka.requests[1][2], {"title":"Demo", "pinned":True})
+                self.assertTrue(meka.requests[-1][2]["message"].startswith("In Chinese\n\n"))
+                self.assertTrue(meka.requests[-1][2]["message"].endswith("End note"))
+                self.assertEqual(create["project"], "docs")
+                self.assertEqual(create["permission"], "workspace")
+                self.assertNotIn("model", create)
+                self.assertEqual(set(meka.requests[-1][2]), {"message", "stream", "detach"})
+                sid = next(iter(meka.sessions))
+                attempt("two", sid)
+                self.assertEqual(meka.requests[-2], ("PATCH", "/v1/sessions/"+sid, {"profile":"two"}))
+                self.assertEqual(meka.requests[-1][0], "POST")
+                count = len(meka.requests)
+                attempt("forbidden", sid)
+                self.assertEqual(len(meka.requests), count)
+                self.assertEqual(site.checkpoints[-1]["state"], "failed")
+                self.assertEqual(adapter.profile, "base")
+            finally:
+                meka.stop()
+                site.stop()
+
     def test_meka_zero_subprocesses_barrier_permissions_hints_and_frames(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             site = _RecordingSiteServer().start()

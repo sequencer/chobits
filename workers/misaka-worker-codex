@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable
 
+import harness_control
 from misaka_worker import (
     ControlEvent,
     HarnessAdapter,
@@ -26,19 +27,35 @@ from misaka_worker import (
     WorkerClient,
     WorkerConfig,
     WorkerPreflightError,
+    LoginRequired,
     build_sandboxed_command,
     codex_sandbox_for_permission,
     get_default_spawner,
     load_worker_config,
     make_status_event,
     normalize_permission,
-    run_launch_preflight,
     scrub_child_environment,
     stream_process_pipes,
     terminate_process_group,
-    worker_claim_loop,
 )
 
+
+CODEX_SETTINGS = """
+        compact_prompt plan_mode_reasoning_effort review_model model_context_window
+        model_auto_compact_token_limit model_auto_compact_token_limit_scope
+        model_post_turn_compact_threshold_percent tool_output_token_limit project_doc_max_bytes
+        project_doc_fallback_filenames include_environment_context include_environment_context_time
+        include_apps_instructions include_collaboration_mode_instructions memories.use_memories
+        memories.generate_memories memories.disable_on_external_context
+        tools.web_search.context_size tools.web_search.allowed_domains
+        tools.web_search.location.country tools.web_search.location.region
+        tools.web_search.location.city tools.web_search.location.timezone
+        background_terminal_max_timeout allow_login_shell tools.update_plan.enabled
+        features.shell_tool features.view_image features.image_generation features.apps
+        features.plugins features.apply_patch_preserve_line_endings features.image_detail_original
+        agents.enabled agents.default_subagent_model agents.default_subagent_reasoning_effort
+        agents.max_depth agents.max_concurrent_threads_per_session agents.interrupt_message
+    """.split()
 
 HANDSHAKE_TIMEOUT_SECS = 20.0
 CANCEL_GRACE_SECS = 2.0
@@ -459,7 +476,7 @@ class CodexWorkerAdapter:
                 if picked
                 else f"codex login status exited with code {proc.returncode}"
             )
-            raise WorkerPreflightError(
+            raise LoginRequired(
                 f"codex login check failed: {detail} (run 'codex login' or set OPENAI_API_KEY)"
             )
 
@@ -516,6 +533,7 @@ class CodexWorkerAdapter:
         working_dir = ctx.working_dir
         model_hint = ctx.model_hint()
         effort_hint = ctx.reasoning_effort_hint()
+        options = ctx.agent_config
         pool = ctx.warm_pool if getattr(ctx, "warm_pool", None) is not None else self.warm_pool
 
         aborted_event = threading.Event()
@@ -546,6 +564,7 @@ class CodexWorkerAdapter:
                     working_dir,
                     model_hint,
                     effort_hint,
+                    options,
                 )
                 child = pool.acquire(
                     ctx.parsed_address,
@@ -555,6 +574,7 @@ class CodexWorkerAdapter:
                     model_hint,
                     effort_hint,
                     _spawn_for_pool,
+                    options,
                 )
             else:
                 child = self._spawn_app_server(ctx, working_dir)
@@ -587,6 +607,20 @@ class CodexWorkerAdapter:
                 "approvalPolicy": self.approval_policy,
             }
 
+            advanced = options.get("advanced", {})
+            if "systemPrompt" in advanced:
+                thread_opts["baseInstructions"] = advanced["systemPrompt"]
+            if "developerInstructions" in advanced:
+                thread_opts["developerInstructions"] = advanced["developerInstructions"]
+            config = harness_control.native_settings(advanced, CODEX_SETTINGS, ("project_doc_fallback_filenames", "tools.web_search.allowed_domains"))
+
+            if options.get("webSearch"):
+                config["web_search"] = options["webSearch"]
+            if options.get("verbosity"):
+                config["model_verbosity"] = options["verbosity"]
+            if config:
+                thread_opts["config"] = config
+            resuming = bool(bound_sid and child.active_thread_id != bound_sid)
             if bound_sid:
                 if child.active_thread_id == bound_sid:
                     thread_id = bound_sid
@@ -667,6 +701,19 @@ class CodexWorkerAdapter:
                     harness_binding=ctx.make_binding(thread_id),
                 )
 
+            # On resume the initial developer message is already in history.
+            # The native resume parameter alone does not update that message.
+            # Append the current instructions once on cold resume, after the
+            # checkpoint barrier. Warm turns keep this thread's context.
+            if resuming and advanced.get("developerInstructions"):
+                child.rpc("thread/inject_items", {
+                    "threadId": thread_id,
+                    "items": [{
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": advanced["developerInstructions"]}],
+                    }],
+                })
             prompt = ctx.build_prompt()
             turn_params: dict[str, Any] = {
                 "threadId": thread_id,
@@ -676,6 +723,15 @@ class CodexWorkerAdapter:
                 turn_params["model"] = model_hint
             if effort_hint:
                 turn_params["effort"] = effort_hint
+            if options.get("summary"):
+                turn_params["summary"] = options["summary"]
+
+            if "serviceTier" in advanced:
+                turn_params["serviceTierForTurn"] = advanced["serviceTier"]
+            if "outputSchema" in advanced:
+                turn_params["outputSchema"] = json.loads(advanced["outputSchema"])
+            if "disabledPluginIds" in advanced:
+                turn_params["disabledPluginIds"] = harness_control.setting_lines(advanced["disabledPluginIds"])
 
             turn_rpc_id = child.next_rpc_id()
             child.send({"id": turn_rpc_id, "method": "turn/start", "params": turn_params})
@@ -872,12 +928,13 @@ class CodexWorkerAdapter:
                         working_dir,
                         model_hint,
                         effort_hint,
+                        options,
                     )
                     pool.release(
                         final_key if clean_completed else (pool_key or final_key),
                         child,
                         outcome=outcome,
-                        cancelled_or_aborted=(not clean_completed),
+                        cancelled_or_aborted=(not clean_completed or options.get("coldStart", False)),
                     )
                 elif not clean_completed:
                     child.close()
@@ -888,7 +945,7 @@ class CodexWorkerAdapter:
 def main() -> None:
     cfg = load_worker_config(
         "codex",
-        default_harness_state_dirs=[os.path.expanduser("~/.codex")],
+        default_harness_state_dirs=[os.path.expanduser(os.getenv("CODEX_HOME") or "~/.codex")],
     )
     codex_cfg = (cfg.file_cfg.get("worker") or {}).get("codex") or {}
     codex_bin = (
@@ -914,9 +971,8 @@ def main() -> None:
         str(codex_bin),
         approval_policy=str(approval_policy),
     )
-    run_launch_preflight(adapter, harness_name=cfg.harness_name)
     client = WorkerClient(cfg.server_url, cfg.token)
-    worker_claim_loop(cfg, client, adapter)
+    harness_control.run(cfg, client, adapter, "codex", str(codex_bin))
 
 
 if __name__ == "__main__":

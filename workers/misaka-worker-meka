@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
+import harness_control
 from misaka_worker import (
     HarnessAdapter,
     HarnessBinding,
@@ -23,7 +24,6 @@ from misaka_worker import (
     load_worker_config,
     meka_permission_for_permission,
     normalize_permission,
-    worker_claim_loop,
 )
 
 
@@ -166,7 +166,23 @@ class MekaWorkerAdapter:
     def execute_turn(self, ctx: TurnContext) -> TurnResult:
         bound_sid = ctx.bound_session_id()
         effective_perm = ctx.effective_permission
+        options = ctx.agent_config
+        # Existing agents use the original compatibility API until explicitly
+        # configured for Meka's profile-based HTTP API.
+        managed = options.get("kind") == "meka"
         meka_perm = meka_permission_for_permission(effective_perm)
+        advanced = options.get("advanced", {}) if managed else {}
+        preflight_timeout = advanced.get("preflightTimeoutSeconds", PREFLIGHT_TIMEOUT_SECS)
+        session_settings = {}
+        if managed:
+            meka_perm = {"full": "unrestricted", "write": "workspace"}.get(meka_perm, "read")
+            session_settings = {"permission": meka_perm, "approvals": False}
+            for field in ("profile", "project"):
+                if name := options.get(field):
+                    if name not in harness_control.meka_choices(field + "s"):
+                        return TurnResult(state="failed", summary=f"Meka {field} is no longer available",
+                                          harness_binding=ctx.make_binding(bound_sid))
+                    session_settings[field] = name
         working_dir = os.fspath(ctx.working_dir) if ctx.working_dir else ""
         model_hint = ctx.model_hint()
         effort_hint = ctx.reasoning_effort_hint()
@@ -183,7 +199,7 @@ class MekaWorkerAdapter:
                 status, parsed, raw = self._request_json(
                     f"/v1/sessions/{bound_sid}",
                     method="GET",
-                    timeout=PREFLIGHT_TIMEOUT_SECS,
+                    timeout=preflight_timeout,
                 )
             except Exception as err:  # noqa: BLE001
                 return TurnResult(
@@ -206,6 +222,10 @@ class MekaWorkerAdapter:
                     summary=self._extract_error_summary(status, parsed, raw),
                     harness_binding=ctx.make_binding(bound_sid),
                 )
+            if managed:
+                if not 200 <= status < 300:
+                    return TurnResult(state="failed", summary="Meka session lookup unavailable",
+                                      harness_binding=ctx.make_binding(bound_sid))
         else:
             create_body: dict[str, Any] = {
                 "permission": meka_perm,
@@ -213,11 +233,12 @@ class MekaWorkerAdapter:
             }
             if self.profile:
                 create_body["profile"] = self.profile
+            create_body.update(session_settings)
             if working_dir:
                 create_body["working_directory"] = working_dir
-            if model_hint:
+            if model_hint and not managed:
                 create_body["model"] = model_hint
-            if effort_hint:
+            if effort_hint and not managed:
                 create_body["reasoning_effort"] = effort_hint
 
             try:
@@ -225,7 +246,7 @@ class MekaWorkerAdapter:
                     "/v1/sessions",
                     create_body,
                     method="POST",
-                    timeout=PREFLIGHT_TIMEOUT_SECS,
+                    timeout=preflight_timeout,
                 )
             except Exception as err:  # noqa: BLE001
                 return TurnResult(
@@ -252,9 +273,30 @@ class MekaWorkerAdapter:
             session_id = created_sid.strip()
             ctx.bind_session(session_id)
 
+        if managed:
+            # Title and pin are PATCH-only. On resume, update only differences
+            # so pin timestamps and retention state are preserved.
+            changes = {}
+            if bound_sid:
+                changes.update({k: v for k, v in session_settings.items() if parsed.get(k) != v})
+                if advanced.get("clearProject") and parsed.get("project"):
+                    changes["project"] = ""
+            for key in ("title", "pinned"):
+                if key in advanced and parsed.get(key) != advanced[key]:
+                    changes[key] = advanced[key]
+            if changes:
+                try:
+                    status, _, _ = self._request_json(
+                        f"/v1/sessions/{session_id}", changes, method="PATCH", timeout=preflight_timeout)
+                except Exception:
+                    status = 503
+                if not 200 <= status < 300:
+                    return TurnResult(state="failed", summary=f"Meka session update failed ({status})",
+                                      harness_binding=ctx.make_binding(session_id))
+
         def _abort_attempt() -> None:
             aborted_event.set()
-            self._cancel_session(session_id, timeout=5.0)
+            self._cancel_session(session_id, timeout=advanced.get("cancelTimeoutSeconds", 5.0))
 
         self._register_abort(abort_key, _abort_attempt)
         if hasattr(ctx, "set_abort_handler") and callable(ctx.set_abort_handler):
@@ -282,10 +324,14 @@ class MekaWorkerAdapter:
             }
             if working_dir:
                 turn_body["working_directory"] = working_dir
-            if model_hint:
+            if model_hint and not managed:
                 turn_body["model"] = model_hint
-            if effort_hint:
+            if effort_hint and not managed:
                 turn_body["reasoning_effort"] = effort_hint
+
+            if managed:
+                # The session owns permission, approvals, profile and directory.
+                turn_body = {"message": prompt, "stream": False, "detach": False}
 
             result_box: "queue.Queue[tuple[int, dict[str, Any], str] | Exception]" = queue.Queue(maxsize=1)
 
@@ -296,7 +342,7 @@ class MekaWorkerAdapter:
                             f"/v1/sessions/{session_id}/turns",
                             turn_body,
                             method="POST",
-                            timeout=MEKA_TIMEOUT_SECS,
+                            timeout=options.get("timeoutSeconds") or MEKA_TIMEOUT_SECS,
                         )
                     )
                 except Exception as err:  # noqa: BLE001
@@ -323,7 +369,7 @@ class MekaWorkerAdapter:
                         cancelled = True
                         cancel_reason = ctrl.instruction or "Cancelled by server"
                         cancel_deadline = time.monotonic() + CANCEL_GRACE_SECS
-                        self._cancel_session(session_id, timeout=CANCEL_HTTP_TIMEOUT_SECS)
+                        self._cancel_session(session_id, timeout=advanced.get("cancelTimeoutSeconds", CANCEL_HTTP_TIMEOUT_SECS))
 
                 if aborted_event.is_set():
                     try:
@@ -438,7 +484,7 @@ def main() -> None:
         profile=profile,
     )
     client = WorkerClient(cfg.server_url, cfg.token)
-    worker_claim_loop(cfg, client, adapter)
+    harness_control.run(cfg, client, adapter, "meka", None)
 
 
 if __name__ == "__main__":

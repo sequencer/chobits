@@ -355,6 +355,7 @@ async fn spawn_agent_via_engine(
                 reasoning_effort: None,
                 sandbox_mode: sandbox_mode.map(str::to_owned),
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: None,
             },
             None,
@@ -1711,6 +1712,7 @@ async fn e2e_execution_metadata_authority_revalidation_and_policy_versions() {
                 reasoning_effort: None,
                 sandbox_mode: Some("read-only".into()),
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "guarded@meta-site".into(),
                     access_mode: "mesh".into(),
@@ -2343,6 +2345,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
+                harness_config: None,
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "reviewer@gate-site".into(),
                     access_mode: "mesh".into(),

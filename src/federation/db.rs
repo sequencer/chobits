@@ -290,6 +290,7 @@ impl FedDb {
             ),
             ("studio_agents", "agent_id", "TEXT NOT NULL DEFAULT ''"),
             ("studio_agents", "workspace_id", "TEXT NOT NULL DEFAULT ''"),
+            ("studio_agents", "harness_config", "TEXT"),
             ("studio_agents", "sandbox_mode", "TEXT NOT NULL DEFAULT ''"),
             (
                 "studio_agents",

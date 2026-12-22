@@ -57,6 +57,16 @@ function formatLocalHmsMs(date = new Date()): string {
   return formatLocalTime(date.toISOString(), { includeMs: true });
 }
 
+// Do not keep a second copy of agent instructions in diagnostic exports.
+function forCapture(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(forCapture);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    key,
+    key === 'harnessConfig' || key === 'harness_config' ? '[redacted]' : forCapture(item),
+  ]));
+}
+
 function estimateBytes(value: unknown): number {
   if (value === undefined || value === null) return 0;
   if (typeof value === 'string') return value.length;
@@ -146,7 +156,7 @@ export function recordHttpStart(input: RecordHttpStartInput): number {
     startedAtIso: now.toISOString(),
     timeShort: formatLocalHmsMs(now),
     requestHeaders: input.requestHeaders,
-    requestBody: input.requestBody,
+    requestBody: forCapture(input.requestBody),
   };
 
   entriesState = trimEntries([entry, ...entriesState]);
@@ -172,7 +182,7 @@ export function recordHttpSuccess(id: number, status: number, responseBody: unkn
       ok: status >= 200 && status < 400,
       durationMs,
       sizeBytes: estimateBytes(responseBody),
-      responseBody,
+      responseBody: forCapture(responseBody),
     };
   });
   if (found) {
@@ -224,7 +234,9 @@ export function recordSseFrame(eventType: string, rawData: string, parsedPayload
     sizeBytes: rawData.length,
     startedAtIso: now.toISOString(),
     timeShort: formatLocalHmsMs(now),
-    responseBody: parsedPayload ?? rawData,
+    responseBody: parsedPayload == null
+      ? (/harness_?[cC]onfig/.test(rawData) ? '[redacted]' : rawData)
+      : forCapture(parsedPayload),
   };
 
   entriesState = trimEntries([entry, ...entriesState]);

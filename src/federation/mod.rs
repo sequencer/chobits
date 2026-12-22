@@ -9,6 +9,8 @@ pub mod crypto;
 pub mod db;
 pub mod directory;
 pub mod gate;
+pub mod agent_config;
+mod harness_control;
 pub mod http;
 pub mod mail;
 pub mod outbox;
@@ -314,6 +316,7 @@ pub struct FederationEngine {
     studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
     studio_event_seq: Arc<std::sync::atomic::AtomicI64>,
     workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
+    harnesses: Arc<tokio::sync::Mutex<harness_control::Registry>>,
 }
 
 impl FederationEngine {
@@ -406,6 +409,7 @@ impl FederationEngine {
             studio_events,
             studio_event_seq: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             workers: Arc::new(Mutex::new(None)),
+            harnesses: Default::default(),
         };
 
         let site_uuid = engine.identity.site_uuid().hyphenated().to_string();
@@ -731,7 +735,14 @@ impl FederationEngine {
             }
         });
 
-        let mut handles = vec![outbox_handle, deadline_handle];
+        let harnesses = self.harnesses.clone();
+        let prune_logins = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                harnesses.lock().await.prune();
+            }
+        });
+        let mut handles = vec![outbox_handle, deadline_handle, prune_logins];
         if self.config.shared_directory_url.is_some() {
             let dir_engine = self.clone();
             let dir_handle = tokio::spawn(async move {

@@ -112,6 +112,11 @@ async fn e2e_python_worker_agy_against_live_server() {
                 reasoning_effort: Some("medium".into()),
                 sandbox_mode: Some("full-access".into()),
                 origin_thread_id: None,
+                harness_config: Some(serde_json::from_value(json!({"kind":"agy","agent":"review","timeoutSeconds":45,
+                    "advanced":{"promptPrefix":"Check changes","serverMode":"embedded",
+                        "orchestrator.planner":"test-planner","useG1Credits":false,
+                        "jsonSchema":"{\"type\":\"object\"}"}
+                })).unwrap()),
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "antigrav@py-agy-site".into(),
                     access_mode: "local".into(),
@@ -152,6 +157,12 @@ with open({log_path:?}, "a", encoding="utf-8") as fh:
 assert "--input-format" in args and "text" in args, args
 assert "--output-format" in args and "stream-json" in args, args
 assert "--mode" in args and "auto" in args, args
+assert prompt.startswith("Check changes\n\n")
+assert "--no-server" in args
+settings = json.loads(next(a.split("=",1)[1] for a in args if a.startswith("--settings=")))
+assert settings["orchestrator"]["planner"] == "test-planner" and settings["useG1Credits"] is False
+assert json.loads(next(a.split("=",1)[1] for a in args if a.startswith("--json-schema=")))["type"] == "object"
+assert "--agent=review" in args and "--print-timeout=45s" in args, args
 assert "--dangerously-skip-permissions" in args, args
 
 conv = None
@@ -341,6 +352,13 @@ async fn e2e_python_worker_codex_against_live_server() {
                 reasoning_effort: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
+                harness_config: Some(serde_json::from_value(json!({
+                    "kind":"codex", "advanced":{
+                        "systemPrompt":"Custom base", "developerInstructions":"Custom developer",
+                        "compact_prompt":"Compact it","tools.web_search.context_size":"medium",
+                        "outputSchema":"{\"type\":\"object\"}", "promptSuffix":"Final note"
+                    }
+                })).unwrap()),
                 initial_policy: Some(AgentPolicyRule {
                     agent_address: "codexer@py-codex-site".into(),
                     access_mode: "local".into(),
@@ -378,6 +396,11 @@ for raw in sys.stdin:
     method = msg.get("method")
     req_id = msg.get("id")
     params = msg.get("params") or {}
+    if method in ("thread/start", "thread/resume"):
+        assert params["baseInstructions"] == "Custom base"
+        assert params["developerInstructions"] == "Custom developer"
+        assert params["config"]["compact_prompt"] == "Compact it"
+        assert params["config"]["tools"]["web_search"]["context_size"] == "medium"
     if method == "initialize":
         print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"userAgent": "fake-codex/1.0"}}), flush=True)
     elif method == "initialized":
@@ -388,7 +411,12 @@ for raw in sys.stdin:
     elif method == "thread/resume":
         active_tid = params.get("threadId") or "codex-th-001"
         print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"thread": {"id": active_tid}}}), flush=True)
+    elif method == "thread/inject_items":
+        assert params["items"][0]["role"] == "developer"
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}), flush=True)
     elif method == "turn/start":
+        assert params["outputSchema"] == {"type":"object"}
+        assert params["input"][0]["text"].endswith("Final note")
         tid = params.get("threadId") or active_tid
         print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"turn": {"id": "t-1"}}}), flush=True)
         print(json.dumps({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": tid, "turn": {"id": "t-1"}}}), flush=True)

@@ -11,7 +11,7 @@ export function normalizeTriggerPolicy(raw?: string | null): AgentTriggerPolicy 
   const norm = raw?.trim().toLowerCase();
   return norm === 'auto' || norm === 'free' ? 'auto' : 'mention';
 }
-export type SettingsSection = 'general' | 'resources' | 'resources-history';
+export type SettingsSection = 'general' | 'harnesses' | 'resources' | 'resources-history';
 export type ResourceSharePolicy =
   | 'always_ask'
   | '1d'
@@ -36,6 +36,25 @@ export interface SiteInfo {
   status: 'online' | 'degraded' | 'offline';
 }
 
+export type AgentOption = string | number | boolean;
+export type AgentHarnessConfig = { advanced?: Record<string, AgentOption> } & (
+  | { kind: 'codex'; webSearch?: string | null; verbosity?: string | null; summary?: string | null; coldStart?: boolean }
+  | { kind: 'claude'; disabledTools?: string[]; disableSkills?: boolean; coldStart?: boolean }
+  | { kind: 'agy'; agent?: string | null; mode?: string | null; timeoutSeconds?: number | null; sandbox?: boolean }
+  | { kind: 'meka'; profile?: string | null; project?: string | null; timeoutSeconds?: number | null }
+);
+
+export interface AgentDefaults {
+  kind: AgentHarnessConfig['kind'];
+  model: string | null;
+  effort: string | null;
+  permissionCap: string | null;
+  agyAgent: string | null;
+  profile: string | null;
+  profiles: string[];
+  projects: string[];
+}
+
 export interface Identity {
   address: string;
   name: string;
@@ -47,7 +66,8 @@ export interface Identity {
   model?: string;
   contextWindow?: number;
   sandboxMode?: string;
-  reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
+  reasoningEffort?: string;
+  harnessConfig?: AgentHarnessConfig;
   status: 'online' | 'idle' | 'busy' | 'archived';
   workerAddress?: string;
   workspaceId?: string;
@@ -68,6 +88,7 @@ export interface WorkerResource {
   site: string;
   harness: string;
   defaultModel?: string;
+  agentDefaults?: AgentDefaults;
   permission?: string;
   status: 'online' | 'idle';
   description: string;
@@ -96,6 +117,7 @@ export interface SpawnAgentInput {
   workerAddress: string;
   model?: string;
   reasoningEffort?: string;
+  harnessConfig?: AgentHarnessConfig;
   sandboxMode?: string;
   originThreadId?: string;
 }
@@ -106,6 +128,7 @@ export interface UpdateAgentInput {
   workerAddress?: string;
   model?: string;
   reasoningEffort?: string;
+  harnessConfig?: AgentHarnessConfig;
   sandboxMode?: string;
 }
 

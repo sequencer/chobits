@@ -137,6 +137,8 @@ class TestClaudeWorker(unittest.TestCase):
             harness="claude-code", session_id=session, permission="read-only",
             text="prompt-secret", metadata={"reasoning_effort": "high"},
         )
+        if hasattr(self, "advanced"):
+            claim["harness_config"] = {"kind":"claude","advanced":self.advanced}
         claim["input_snapshot"]["payload"]["model"] = "sonnet"
         with patch.dict(os.environ, TEST_ROOT=str(self.root), TEST_CASE=case, MISAKAS_WORKER_TOKEN="secret"):
             mw.execute_claimed_attempt(self.cfg, self, claim, self.adapter, warm_pool=self.pool)
@@ -152,6 +154,7 @@ class TestClaudeWorker(unittest.TestCase):
 
     def test_permission_tool_sets(self):
         ctx = Mock()
+        ctx.agent_config = {}
         ctx.bound_session_id.return_value = ""
         ctx.model_hint.return_value = ctx.reasoning_effort_hint.return_value = None
         for permission, sandbox, edit, shell in [
@@ -172,6 +175,47 @@ class TestClaudeWorker(unittest.TestCase):
                 self.assertEqual("Bash" in tools, shell)
                 if sandbox:
                     self.assertLess(cmd.index("--ro-bind"), cmd.index("--chdir"))
+
+    def test_agent_tools_are_subtractive(self):
+        ctx = Mock()
+        ctx.config.bwrap_bin = None
+        ctx.effective_permission = "full-access"
+        ctx.bound_session_id.return_value = ""
+        ctx.model_hint.return_value = ctx.reasoning_effort_hint.return_value = None
+        ctx.build_sandboxed_command.side_effect = lambda cmd: cmd
+        ctx.agent_config = {"kind": "claude", "disableSkills": True, "disabledTools": ["Bash", "Edit"]}
+        cmd = claude.claude_command(ctx, "claude", self.root)
+        self.assertIn("--disable-slash-commands", cmd)
+        for switch in ("--tools", "--allowedTools"):
+            self.assertEqual(cmd[cmd.index(switch)+1], "Read,Glob,Grep,Write,NotebookEdit")
+        ctx.effective_permission = "read-only"
+        ctx.agent_config = {"kind": "claude", "disabledTools": ["Read", "Glob", "Grep"]}
+        cmd = claude.claude_command(ctx, "claude", self.root)
+        self.assertEqual(cmd[cmd.index("--tools")+1], "")
+        self.assertNotIn("--allowedTools", cmd)
+
+    def test_private_prompt_and_scoped_settings(self):
+        ctx = Mock()
+        ctx.config.bwrap_bin = None
+        ctx.effective_permission = "read-only"
+        ctx.bound_session_id.return_value = ""
+        ctx.model_hint.return_value = ctx.reasoning_effort_hint.return_value = None
+        ctx.build_sandboxed_command.side_effect = lambda cmd: cmd
+        ctx.agent_config = {"kind":"claude", "advanced":{
+            "systemPrompt":"--test-only\n第二行", "appendSystemPrompt":"append here",
+            "autocompact":120000,"excludeDynamicSystemPromptSections":True,
+            "language":"Chinese","fallbackModel":"opus\nsonnet", "autoMemoryEnabled":False,
+            "permissions.deny":"Read(.env)","skillBudgetPercent":5, "hooks":{"x":"bad"},
+        }}
+        cmd = claude.claude_command(ctx, "claude", self.root)
+        self.assertNotIn("--test-only", str(cmd))
+        self.assertIn("--system-prompt-snapshot=off", cmd)
+        self.assertIn("--autocompact=120000", cmd)
+        self.assertEqual((self.root / "systemPrompt.txt").read_text(), "--test-only\n第二行")
+        self.assertEqual(json.loads((self.root / "settings.json").read_text()), {
+            "language":"Chinese", "autoMemoryEnabled":False, "fallbackModel":["opus","sonnet"],
+            "permissions":{"deny":["Read(.env)"]}, "skillListingBudgetFraction":0.05,
+        })
 
     def test_interactive_steers_and_warm_reuse(self):
         self.adapter.check_launch_preflight()
@@ -223,6 +267,7 @@ class TestClaudeWorker(unittest.TestCase):
         """Exercise the bundled JS in Claude Code using a throwaway profile and fixed SSE reply."""
         binary = os.environ["MISAKAS_TEST_CLAUDE_BIN"]
         requests = []
+        systems = []
 
         class Model(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -233,6 +278,7 @@ class TestClaudeWorker(unittest.TestCase):
                     return self.send_error(404)
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append(payload["messages"])
+                systems.append(payload.get("system"))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -275,13 +321,23 @@ class TestClaudeWorker(unittest.TestCase):
         self.enterContext(patch.object(claude, "MOD", mod))
         self.adapter = claude.ClaudeWorkerAdapter(binary)
         self.adapter.check_launch_preflight()
+        self.advanced = {"systemPrompt":"Custom initial instructions", "appendSystemPrompt":"Append this note",
+                         "language":"Chinese", "autoMemoryEnabled":False,"promptPrefix":"Turn preamble"}
         first = self.attempt()
         self.assertEqual(first["final_text"], "loopback reply", first)
+        self.assertIn("Custom initial instructions", str(systems))
+        self.assertIn("Append this note", str(systems))
+        self.assertIn("Turn preamble", str(requests))
+        self.assertNotIn("Custom initial instructions", str(requests))
         sid = first["harness_binding"]["session_id"]
         self.assertTrue(sid)
         next(iter(self.pool.slots.values())).child.close()
         requests.clear()
+        systems.clear()
+        self.advanced = {"appendSystemPrompt":"Revised instructions"}
         resumed = self.attempt(session=sid)
         self.assertEqual(resumed["final_text"], "loopback reply", resumed)
         self.assertEqual(resumed["harness_binding"]["session_id"], sid)
         self.assertIn("loopback reply", str(requests))
+        self.assertIn("Revised instructions", str(systems))
+        self.assertNotIn("Custom initial instructions", str(systems))

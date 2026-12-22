@@ -5,6 +5,7 @@
 //! and `openat2`-contained `misaka-file://` ingestion, causal `hop_depth` wakes, and live ACL-filtered SSE events.
 
 use crate::federation::FederationEngine;
+use crate::federation::agent_config::{self, AgentDefaults, AgentHarnessConfig};
 use crate::federation::blobs::{
     extract_misaka_file_refs, format_blob_uri, guess_media_type, markdown_code_ranges,
     sanitize_attachment_name,
@@ -620,6 +621,8 @@ pub struct StudioIdentityDto {
     pub sandbox_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<AgentHarnessConfig>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_address: Option<String>,
@@ -653,6 +656,8 @@ pub struct WorkerResourceDto {
     pub harness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_defaults: Option<AgentDefaults>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
     pub status: String,
@@ -1268,6 +1273,8 @@ pub struct SpawnAgentReq {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<AgentHarnessConfig>,
     #[serde(default, alias = "permission", alias = "sandbox_mode")]
     pub sandbox_mode: Option<String>,
     #[serde(default)]
@@ -1293,6 +1300,8 @@ pub struct UpdateAgentReq {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<AgentHarnessConfig>,
     #[serde(default, alias = "permission", alias = "sandbox_mode")]
     pub sandbox_mode: Option<String>,
 }
@@ -2409,6 +2418,7 @@ impl FederationEngine {
         let preferences = self.get_user_preferences(viewer).await?;
         let sites = self.list_studio_sites().await?;
         let mut identities = self.list_studio_identities(workers).await?;
+        self.redact_agent_settings(viewer, &mut identities).await?;
         let worker_resources = self.list_studio_worker_resources(workers).await?;
         let projects = self.list_visible_projects(viewer).await?;
         let threads = self.list_visible_threads(viewer).await?;
@@ -2485,6 +2495,39 @@ impl FederationEngine {
         })
     }
 
+    // Agent instructions can contain project details. Apply the edit ACL to
+    // the config on bootstrap, directory refresh and live identity events.
+    async fn redact_agent_settings(&self, viewer: &Actor, identities: &mut [StudioIdentityDto]) -> FedResult<()> {
+        if !identities.iter().any(|id| id.harness_config.is_some()) {
+            return Ok(());
+        }
+        let mut conn = self.db.pool().acquire().await?;
+        if viewer.is_human && self.is_site_admin_tx(&mut conn, viewer).await? {
+            return Ok(());
+        }
+        let mut ownership = HashMap::new();
+        for id in identities.iter_mut().filter(|id| id.harness_config.is_some()) {
+            if viewer.is_human && id.creator.as_deref().and_then(|s| Address::from_str(s).ok())
+                .is_some_and(|creator| same_account_id(&viewer.address, &creator)) {
+                continue;
+            }
+            let addr = id.worker_address.as_deref().unwrap_or_default();
+            let owns = match ownership.get(addr) {
+                Some(&found) => found,
+                None => {
+                    let found = match Address::from_str(addr) {
+                        Ok(worker) if viewer.is_human => self.is_worker_owner_or_admin_tx(&mut conn, &viewer.address, &worker).await?,
+                        _ => false,
+                    };
+                    ownership.insert(addr.to_owned(), found);
+                    found
+                }
+            };
+            if !owns { id.harness_config = None; }
+        }
+        Ok(())
+    }
+
     fn redact_identities_for_threads(
         &self,
         identities: &mut [StudioIdentityDto],
@@ -2509,6 +2552,7 @@ impl FederationEngine {
         workers: Option<&WorkerSupervisorSnapshot>,
     ) -> FedResult<Vec<StudioIdentityDto>> {
         let mut identities = self.list_studio_identities(workers).await?;
+        self.redact_agent_settings(viewer, &mut identities).await?;
         let threads = self.list_visible_threads(viewer).await?;
         let visible_ids: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
         self.redact_identities_for_threads(&mut identities, &visible_ids);
@@ -2534,6 +2578,7 @@ impl FederationEngine {
                 visible_ids.insert(tid);
             }
         }
+        self.redact_agent_settings(viewer, std::slice::from_mut(&mut identity)).await?;
         self.redact_identities_for_threads(std::slice::from_mut(&mut identity), &visible_ids);
         Ok(identity)
     }
@@ -2736,6 +2781,7 @@ impl FederationEngine {
                         context_window: None,
                         sandbox_mode: None,
                         reasoning_effort: None,
+                        harness_config: None,
                         status: if archived { "archived".into() } else { "online".into() },
                         worker_address: None,
                         creator: None,
@@ -2787,6 +2833,7 @@ impl FederationEngine {
                 context_window: None,
                 sandbox_mode: None,
                 reasoning_effort: None,
+                harness_config: None,
                 status: if archived { "archived".into() } else { "online".into() },
                 worker_address: None,
                 creator: None,
@@ -2861,7 +2908,7 @@ impl FederationEngine {
             "SELECT a.address, a.name, a.display_name, a.worker_address, a.harness,
                     a.workspace_id, a.model, a.reasoning_effort, a.sandbox_mode,
                     a.permission_policy_version, a.creator_address, a.origin_thread_id,
-                    a.archived, a.archived_at, t.iid, t.title
+                    a.archived, a.archived_at, t.iid, t.title, a.harness_config
              FROM studio_agents a
              LEFT JOIN studio_threads t ON t.id = a.origin_thread_id
              WHERE a.site_id = $1
@@ -2937,6 +2984,10 @@ impl FederationEngine {
                     context_window: None,
                     sandbox_mode: (!sandbox_mode.is_empty()).then_some(sandbox_mode),
                     reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
+                    harness_config: row.get::<Option<&str>, _>(16)
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(anyhow::Error::from)?,
                     status: status.into(),
                     worker_address: (!worker_address.is_empty()).then_some(worker_address),
                     creator: (!creator_address.is_empty()).then_some(creator_address),
@@ -3025,6 +3076,7 @@ impl FederationEngine {
                     context_window,
                     sandbox_mode,
                     reasoning_effort,
+                    harness_config: None,
                     status: "online".into(),
                     worker_address: caps
                         .get("workerAddress")
@@ -3141,6 +3193,7 @@ impl FederationEngine {
             out_map.insert(
                 addr_str.clone(),
                 WorkerResourceDto {
+                    agent_defaults: None,
                     id,
                     address: addr_str,
                     name: addr.short_name().to_owned(),
@@ -3195,6 +3248,7 @@ impl FederationEngine {
                 out_map.insert(
                     addr_str.clone(),
                     WorkerResourceDto {
+                        agent_defaults: None,
                         id: format!("worker-{clean_name}"),
                         address: addr_str,
                         name: clean_name,
@@ -3264,6 +3318,7 @@ impl FederationEngine {
             out_map.insert(
                 addr_str.clone(),
                 WorkerResourceDto {
+                    agent_defaults: None,
                     id: format!("dir-{}", short_hex(8)),
                     address: addr_str,
                     name: addr.short_name().to_owned(),
@@ -3279,6 +3334,10 @@ impl FederationEngine {
             );
         }
 
+        let defaults = self.harnesses.lock().await.agent_defaults();
+        for res in out_map.values_mut().filter(|r| r.site == self.site_id()) {
+            res.agent_defaults = defaults.get(&res.harness).cloned();
+        }
         Ok(out_map.into_values().collect())
     }
 
@@ -3438,7 +3497,7 @@ impl FederationEngine {
         let now_ms = dt_to_ms(now_dt);
         let now_str = dt_to_iso(now_dt);
 
-        let intent_hash = canonical_hash(&json!({
+        let mut intent = json!({
             "actor": actor.address.as_canonical(),
             "display_name": req.display_name,
             "initial_policy": req.initial_policy,
@@ -3448,8 +3507,12 @@ impl FederationEngine {
             "reasoning_effort": req.reasoning_effort,
             "sandbox_mode": req.sandbox_mode,
             "worker_address": req.worker_address,
-        }))
-        .map_err(FedError::Internal)?;
+        });
+        // Preserve replay of requests made before per-agent options were added.
+        if let Some(config) = &req.harness_config {
+            intent["harness_config"] = json!(config);
+        }
+        let intent_hash = canonical_hash(&intent).map_err(FedError::Internal)?;
         let actor_key = actor_idempotency_key(actor);
 
         if let Some(key) = idempotency_key {
@@ -3485,6 +3548,10 @@ impl FederationEngine {
         let worker_addr_parsed = Address::from_str(&worker_address)
             .map_err(|e| FedError::BadRequest(format!("Invalid worker address: {e}")))?;
         let harness = worker_res.harness.clone();
+        agent_config::validate(
+            &harness, worker_res.agent_defaults.as_ref(), req.model.as_deref(),
+            req.reasoning_effort.as_deref(), req.harness_config.as_ref(),
+        )?;
         let default_model = worker_res.default_model.clone();
 
         let sandbox_mode = normalize_agent_permission_opt(req.sandbox_mode.as_deref())?
@@ -3612,8 +3679,8 @@ impl FederationEngine {
                  workspace_id, model, reasoning_effort, sandbox_mode,
                  permission_policy_version, permission_updated_at,
                  creator_address, origin_thread_id, archived, archived_at, archived_by,
-                 created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, 0, NULL, NULL, $15, $15)",
+                 created_at, updated_at, harness_config)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, 0, NULL, NULL, $15, $15, $16)",
         )
         .bind(&canonical)
         .bind(self.site_id())
@@ -3630,6 +3697,7 @@ impl FederationEngine {
         .bind(&creator_addr)
         .bind(&origin_thread_id)
         .bind(&now_str)
+        .bind(req.harness_config.as_ref().map(to_json).transpose()?)
         .execute(&mut *tx)
         .await?;
 
@@ -3815,6 +3883,7 @@ impl FederationEngine {
             context_window: None,
             sandbox_mode: (!sandbox_mode.is_empty()).then_some(sandbox_mode.clone()),
             reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort.clone()),
+            harness_config: req.harness_config.clone(),
             status: "online".into(),
             worker_address: Some(worker_address.clone()),
             creator: Some(creator_addr.clone()),
@@ -4078,6 +4147,8 @@ impl FederationEngine {
         let now_dt = Utc::now();
         let now_ms = dt_to_ms(now_dt);
         let now_str = dt_to_iso(now_dt);
+        // Snapshot before taking the SQLite writer lock. Worker pulses may need the database.
+        let defaults = self.harnesses.lock().await.agent_defaults();
         let mut tx = self.db.begin_write().await?;
 
         let (
@@ -4237,6 +4308,10 @@ impl FederationEngine {
             }
             None => old_display_name,
         };
+        agent_config::validate(
+            &old_harness, defaults.get(&old_harness), req.model.as_deref(),
+            req.reasoning_effort.as_deref(), req.harness_config.as_ref(),
+        )?;
         let next_model = match req.model.as_deref().map(str::trim) {
             Some(m) => m.to_owned(),
             None => old_model,
@@ -4262,7 +4337,8 @@ impl FederationEngine {
                  sandbox_mode = $6,
                  permission_policy_version = $7,
                  permission_updated_at = COALESCE($8, permission_updated_at),
-                 updated_at = $9
+                 updated_at = $9,
+                 harness_config = COALESCE($12, harness_config)
              WHERE site_id = $10 AND address = $11",
         )
         .bind(&new_canonical)
@@ -4276,6 +4352,7 @@ impl FederationEngine {
         .bind(&now_str)
         .bind(self.site_id())
         .bind(&old_canonical)
+        .bind(req.harness_config.as_ref().map(to_json).transpose()?)
         .execute(&mut *tx)
         .await?;
 
@@ -8328,6 +8405,7 @@ impl FederationEngine {
                         context_window: None,
                         sandbox_mode: None,
                         reasoning_effort: None,
+                        harness_config: None,
                         status: "online".into(),
                         worker_address: None,
                         creator: None,
@@ -10913,6 +10991,7 @@ mod tests {
             context_window: None,
             sandbox_mode: None,
             reasoning_effort: None,
+            harness_config: None,
             status: "active".to_owned(),
             worker_address: None,
             creator: None,
@@ -11174,6 +11253,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_instruction_visibility_follows_management_access() {
+        let tmp = TempDir::new().unwrap();
+        let engine = test_federation_engine(&tmp, vec!["admin@alpha~*".into()]).await;
+        let owner = engine.ensure_human_user("idp", "creator", "creator", "Creator").await.unwrap();
+        let other = engine.ensure_human_user("idp", "other", "other", "Other").await.unwrap();
+        let admin = engine.ensure_human_user("idp", "admin", "admin", "Admin").await.unwrap();
+        let mut id = test_identity("helper@alpha", "helper");
+        id.creator = Some(owner.address.as_canonical());
+        id.worker_address = Some("codex@alpha".into());
+        id.harness_config = Some(serde_json::from_value(json!({
+            "kind":"codex","advanced":{"systemPrompt":"private"}
+        })).unwrap());
+        for (actor, visible) in [(&owner,true), (&admin,true), (&other,false)] {
+            let redacted = engine.redact_identity_for_viewer(actor, id.clone()).await.unwrap();
+            assert_eq!(redacted.harness_config.is_some(), visible);
+            let event = StudioLiveEvent {
+                seq: 1, kind: "agent_updated".into(), thread_id: None, project_id: None,
+                payload: json!(&id), emitted_at: Utc::now(),
+            };
+            let live = engine.redact_studio_event_for_viewer(actor, event).await.unwrap();
+            assert_eq!(live.payload.get("harnessConfig").is_some(), visible);
+        }
+    }
+
+    #[tokio::test]
     async fn agent_spawn_rename_cascade_and_explicit_delete_teardown() {
         let tmp = TempDir::new().unwrap();
         let engine = test_engine(&tmp).await;
@@ -11198,6 +11302,10 @@ mod tests {
             worker_address: "codex@alpha".into(),
             model: Some("gpt-5".into()),
             reasoning_effort: Some("high".into()),
+            harness_config: Some(serde_json::from_value(json!({
+                "kind":"codex", "webSearch":"cached", "summary":"concise",
+                "advanced":{"systemPrompt":"Only for this agent.\n中文","developerInstructions":"Review code"}
+            })).unwrap()),
             sandbox_mode: Some("read-only".into()),
             origin_thread_id: None,
             initial_policy: None,
@@ -11233,6 +11341,25 @@ mod tests {
             .unwrap_err();
         assert_eq!(mismatch_err.status_code(), 409);
 
+        // Two agents on the same queue can be configured independently.
+        let sibling = engine.spawn_studio_agent(&owner, SpawnAgentReq {
+            worker_address: "codex@alpha".into(), name: Some("sibling".into()),
+            ..Default::default()
+        }, None).await.unwrap();
+        let cfg = serde_json::from_value(json!({"kind":"codex","webSearch":"disabled","verbosity":"low"})).unwrap();
+        let edited = engine.update_studio_agent(&owner, &sibling.address, UpdateAgentReq {
+            harness_config: Some(cfg), ..Default::default()
+        }, None).await.unwrap();
+        assert_ne!(edited.harness_config, spawned.harness_config);
+        let cleared = engine.update_studio_agent(&owner, &sibling.address, UpdateAgentReq {
+            harness_config: Some(serde_json::from_value(json!({"kind":"codex"})).unwrap()), ..Default::default()
+        }, None).await.unwrap();
+        assert!(json!(cleared.harness_config)["webSearch"].is_null());
+        let mismatch = engine.update_studio_agent(&owner, &sibling.address, UpdateAgentReq {
+            harness_config: Some(serde_json::from_value(json!({"kind":"claude"})).unwrap()), ..Default::default()
+        }, None).await.unwrap_err();
+        assert_eq!(mismatch.status_code(), 400);
+
         // Editing immutable harness returns 400 Bad Request.
         let bad_edit = engine
             .update_studio_agent(
@@ -11264,6 +11391,7 @@ mod tests {
             .unwrap();
         let updated_addr = Address::from_str(&updated.address).unwrap();
         assert_eq!(updated_addr.short_name(), "coder-v2");
+        assert_eq!(updated.harness_config, spawned.harness_config);
         assert_eq!(
             updated_addr.discriminator_id(),
             spawned_addr.discriminator_id()

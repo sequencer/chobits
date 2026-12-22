@@ -70,6 +70,7 @@ export function IdentityPopover(): JSX.Element | null {
   const [editOpen, setEditOpen] = useState(false);
   const [editWorker, setEditWorker] = useState('');
   const [editName, setEditName] = useState('');
+  const [editHarness, setEditHarness] = useState<Identity['harnessConfig']>();
   const [editModel, setEditModel] = useState('');
   const [editEffort, setEditEffort] = useState('');
   const [editSandboxMode, setEditSandboxMode] = useState('');
@@ -256,6 +257,7 @@ export function IdentityPopover(): JSX.Element | null {
     if (!editOpen && info?.kind === 'agent') {
       setEditWorker(info.workerAddress ?? workerResources[0]?.address ?? '');
       setEditName(info.name || parsed.name);
+      setEditHarness(info.harnessConfig);
       setEditModel(info.model ?? '');
       setEditEffort(info.reasoningEffort ?? '');
       setEditSandboxMode(info.sandboxMode ?? '');
@@ -275,9 +277,10 @@ export function IdentityPopover(): JSX.Element | null {
     setEditError(null);
     const res = await updateAgent(info.address, {
       name: cleanName,
+      harnessConfig: editHarness,
       model: editModel.trim(),
       reasoningEffort: editEffort,
-      sandboxMode: editSandboxMode,
+      ...(editSandboxMode === (info.sandboxMode ?? '') ? {} : { sandboxMode: editSandboxMode }),
     });
     setEditSaving(false);
     if (res.error) {
@@ -573,6 +576,8 @@ export function IdentityPopover(): JSX.Element | null {
                       workerReadOnly
                       name={editName}
                       onNameChange={setEditName}
+                      harnessConfig={editHarness}
+                      onHarnessConfigChange={setEditHarness}
                       model={editModel}
                       onModelChange={setEditModel}
                       reasoningEffort={editEffort}
