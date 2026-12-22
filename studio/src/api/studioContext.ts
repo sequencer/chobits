@@ -3,6 +3,7 @@ import type {
   AncestorHoldWarningDetails,
   HoldHashBinding,
 } from './httpClient';
+import type { BackendConnectionStatus } from './studioRuntime';
 import type {
   AgentTriggerPolicy,
   ApprovalHistoryItem,
@@ -233,11 +234,16 @@ export interface StudioApi {
   revokeResourceShare(shareId: string): void;
   requestPeerPairing(peerEndpoint: string, peerSiteId?: string): void;
   decidePeerRequest(requestId: string, action: 'approve' | 'reject'): void;
+  retryBootstrap(): void;
+  reloadStudio(): void;
 }
 
 export interface StudioContextValue extends StudioApi {
   bootstrapSettled: boolean;
   backendConnected: boolean;
+  backendStatus: BackendConnectionStatus;
+  backendError: string | null;
+  studioUpdateAvailable: boolean;
   deploymentMode: DeploymentMode;
   isSiteAdmin: boolean;
   resourceShares: ResourceShare[];

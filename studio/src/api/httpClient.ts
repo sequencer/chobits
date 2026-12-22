@@ -55,6 +55,7 @@ export interface StudioBootstrapResponse {
   deploymentMode?: DeploymentMode;
   viewer: string;
   isSiteAdmin?: boolean;
+  studioAssetVersion?: string;
   sites: SiteInfo[];
   identities: Identity[];
   workerResources?: WorkerResource[];
@@ -188,7 +189,7 @@ export function fetchStudioBootstrap(): Promise<StudioBootstrapResponse> {
 
 export function openStudioEventStream(
   onEvent: (event: StudioStreamEvent) => void,
-  onError?: (err: Event) => void,
+  onError?: (err: Event, closed: boolean) => void,
 ): () => void {
   if (typeof EventSource === 'undefined') {
     return () => {};
@@ -247,7 +248,9 @@ export function openStudioEventStream(
   }
 
   if (onError) {
-    es.onerror = onError;
+    es.onerror = (err: Event) => {
+      onError(err, es.readyState === EventSource.CLOSED);
+    };
   }
 
   return () => {

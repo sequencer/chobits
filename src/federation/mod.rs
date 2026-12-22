@@ -29,6 +29,7 @@ use chrono::Utc;
 use crypto::SiteIdentity;
 use db::FedDb;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -315,6 +316,7 @@ pub struct FederationEngine {
     deadline_notify: Arc<Notify>,
     studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
     studio_event_seq: Arc<std::sync::atomic::AtomicI64>,
+    studio_index_path: Arc<Mutex<Option<PathBuf>>>,
     workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
     harnesses: Arc<tokio::sync::Mutex<harness_control::Registry>>,
 }
@@ -408,6 +410,7 @@ impl FederationEngine {
             deadline_notify: Arc::new(Notify::new()),
             studio_events,
             studio_event_seq: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            studio_index_path: Arc::new(Mutex::new(None)),
             workers: Arc::new(Mutex::new(None)),
             harnesses: Default::default(),
         };
@@ -522,6 +525,19 @@ impl FederationEngine {
 
     pub fn boot_id(&self) -> Uuid {
         self.boot_id
+    }
+
+    pub fn set_studio_index_path(&self, path: PathBuf) {
+        let mut guard = self.studio_index_path.lock().unwrap();
+        *guard = Some(path);
+    }
+
+    /// Return a content-derived fingerprint (first 16 hex chars of SHA-256) of the mounted
+    /// Studio `index.html`, or `None` if no Studio bundle is mounted.
+    pub fn studio_asset_version(&self) -> Option<String> {
+        let path = self.studio_index_path.lock().unwrap().clone()?;
+        let bytes = std::fs::read(path).ok()?;
+        Some(hash_asset_bytes(&bytes))
     }
 
     pub fn current_studio_event_seq(&self) -> i64 {
@@ -1431,4 +1447,10 @@ impl SharedDirectoryService {
             )
             .with_state(self)
     }
+}
+
+/// Compute a stable 16-hex-char SHA-256 content fingerprint for a Studio asset (such as `index.html`).
+pub fn hash_asset_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(&digest[..8])
 }

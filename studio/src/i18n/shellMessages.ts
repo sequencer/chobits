@@ -39,6 +39,13 @@ export const SHELL_MESSAGES = defineSliceCatalog(
     topbarClosePanel: '关闭面板',
     topbarProjectMembersTitle: '项目成员与权限',
     topbarWikiTocTitle: '页面大纲',
+    shellConnectingTitle: '正在连接 Misakas Studio...',
+    shellConnectingDesc: '正在从后端加载工作区与身份信息。',
+    shellReconnectingTitle: '正在重新连接 Misakas 后端...',
+    shellReconnectingDesc: '服务可能正在重启或热替换，页面将自动重连，无需切换为演示数据。',
+    shellRetryNow: '立即重试',
+    shellUpdateBannerText: '检测到新版前端已部署。当前存在未保存的草稿，请发送或保存后刷新页面以应用更新。',
+    shellUpdateReloadBtn: '立即刷新',
 
     // UserSettingsPage
     settingsBackToDashboard: '← 返回控制台',
@@ -354,6 +361,15 @@ export const SHELL_MESSAGES = defineSliceCatalog(
     topbarClosePanel: 'Close panel',
     topbarProjectMembersTitle: 'Project members',
     topbarWikiTocTitle: 'On this page',
+    shellConnectingTitle: 'Connecting to Misakas Studio...',
+    shellConnectingDesc: 'Loading workspace and identity state from the backend.',
+    shellReconnectingTitle: 'Reconnecting to Misakas backend...',
+    shellReconnectingDesc:
+      'The server may be restarting or hot-swapping. Reconnecting automatically.',
+    shellRetryNow: 'Retry now',
+    shellUpdateBannerText:
+      'A new Studio frontend version is ready. Reload to apply (unsaved drafts will be cleared).',
+    shellUpdateReloadBtn: 'Reload now',
 
     // UserSettingsPage
     settingsBackToDashboard: '← Back to Dashboard',

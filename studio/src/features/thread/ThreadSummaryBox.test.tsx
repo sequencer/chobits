@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { INITIAL_THREADS } from '../../api/demoData';
+import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_THREADS } from '../../api/demoData';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import type { Thread } from '../../types/models';
@@ -18,7 +18,14 @@ describe('ThreadSummaryBox inline summary agent configurator', () => {
 
     const html = renderToStaticMarkup(
       <I18nProvider>
-        <StudioProvider>
+        <StudioProvider
+          initialBootstrap={{
+            viewer: 'alice@laptop',
+            identities: INITIAL_IDENTITIES,
+            projects: INITIAL_PROJECTS,
+            threads: INITIAL_THREADS,
+          }}
+        >
           <ThreadSummaryBox thread={unconfigured} />
         </StudioProvider>
       </I18nProvider>,
@@ -38,7 +45,14 @@ describe('ThreadSummaryBox inline summary agent configurator', () => {
 
     const html = renderToStaticMarkup(
       <I18nProvider>
-        <StudioProvider>
+        <StudioProvider
+          initialBootstrap={{
+            viewer: 'alice@laptop',
+            identities: INITIAL_IDENTITIES,
+            projects: INITIAL_PROJECTS,
+            threads: INITIAL_THREADS,
+          }}
+        >
           <ThreadSummaryBox thread={configured} />
         </StudioProvider>
       </I18nProvider>,

@@ -42,6 +42,11 @@ import {
 function StudioShell(): JSX.Element {
   const {
     bootstrapSettled,
+    backendStatus,
+    backendError,
+    studioUpdateAvailable,
+    retryBootstrap,
+    reloadStudio,
     centerView,
     activeProjectId,
     activeThreadId,
@@ -253,8 +258,59 @@ function StudioShell(): JSX.Element {
     }
   };
 
+  if (!bootstrapSettled) {
+    const isReconnecting = backendStatus === 'reconnecting';
+    return (
+      <div
+        className="gl-auth-screen"
+        data-studio-settled="false"
+        data-backend-status={backendStatus}
+      >
+        <div className="gl-boot-card">
+          <div className="gl-boot-head">
+            <span className="gl-tanuki" aria-hidden="true">
+              M
+            </span>
+            <h2 style={{ margin: 0, fontSize: '16px' }}>
+              {isReconnecting ? ts('shellReconnectingTitle') : ts('shellConnectingTitle')}
+            </h2>
+          </div>
+          <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+            {isReconnecting ? ts('shellReconnectingDesc') : ts('shellConnectingDesc')}
+          </p>
+          {isReconnecting && backendError && (
+            <div className="gl-boot-error">{backendError}</div>
+          )}
+          {isReconnecting && (
+            <div>
+              <button
+                type="button"
+                className="btn-sm btn-confirm"
+                onClick={retryBootstrap}
+              >
+                {ts('shellRetryNow')}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <>
+      {studioUpdateAvailable && (
+        <div className="gl-update-banner" role="status" aria-live="polite">
+          <span>{ts('shellUpdateBannerText')}</span>
+          <button
+            type="button"
+            className="btn-sm btn-confirm"
+            onClick={reloadStudio}
+          >
+            {ts('shellUpdateReloadBtn')}
+          </button>
+        </div>
+      )}
       <Topbar
         mobileNavAvailable={isMobile}
         mobileNavOpen={isMobile && mobileNavOpen}

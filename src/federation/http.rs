@@ -39,9 +39,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::path::{Component, Path as FsPath, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tower::ServiceExt;
+use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 impl IntoResponse for FedError {
@@ -1629,10 +1633,13 @@ async fn studio_events_sse(
     // Subscribe BEFORE snapshotting current_seq so no live event is missed around hello.
     let mut rx = engine.subscribe_studio_events();
     let current_seq = engine.current_studio_event_seq();
-    let hello_payload = json!({
-        "bootId": engine.boot_id,
-        "currentSeq": current_seq,
-    });
+    let mut hello_obj = serde_json::Map::new();
+    hello_obj.insert("bootId".into(), json!(engine.boot_id));
+    hello_obj.insert("currentSeq".into(), json!(current_seq));
+    if let Some(asset_version) = engine.studio_asset_version() {
+        hello_obj.insert("studioAssetVersion".into(), json!(asset_version));
+    }
+    let hello_payload = Value::Object(hello_obj);
     let (tx, stream_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let _ = tx
         .send(Ok(Event::default()
@@ -2689,4 +2696,309 @@ async fn get_thread_git_status(
     let root = studio_workspaces_root(&engine);
     let git = workspace_fs::get_workspace_git_repo(&root, &thread_id).await?;
     Ok(Json(serde_json::to_value(git).map_err(anyhow::Error::from)?))
+}
+
+#[derive(Clone)]
+struct StudioDistState {
+    dist_dir: PathBuf,
+    index_path: PathBuf,
+}
+
+fn is_safe_relative_asset_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') {
+        return false;
+    }
+    let mut saw_normal = false;
+    for comp in FsPath::new(rel).components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            _ => return false,
+        }
+    }
+    saw_normal
+}
+
+/// Mountable fallback router serving Vite-built Studio static assets and SPA `index.html`.
+///
+/// Crucially, this strips `Last-Modified` / `If-Modified-Since` and sets
+/// `Cache-Control: no-cache, no-store, must-revalidate` + content `ETag` on `index.html`
+/// (and unhashed files). On NixOS, `/nix/store` files all share `mtime = 1970-01-01 00:00:01 GMT`,
+/// which caused raw `ServeDir` to reply `304 Not Modified` to stale browsers even after
+/// deploying a new Studio bundle.
+pub fn studio_dist_router(studio_dist: PathBuf, studio_index: PathBuf) -> Router {
+    let state = Arc::new(StudioDistState {
+        dist_dir: studio_dist,
+        index_path: studio_index,
+    });
+    Router::new()
+        .fallback(serve_studio_dist_request)
+        .with_state(state)
+}
+
+async fn serve_studio_index(index_path: &FsPath, head_only: bool) -> Response {
+    let bytes = match tokio::fs::read(index_path).await {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(
+                path = %index_path.display(),
+                error = %err,
+                "Failed to read Studio index.html"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CACHE_CONTROL, "no-store")],
+                "Misakas Studio index.html unavailable",
+            )
+                .into_response();
+        }
+    };
+    let etag = format!("\"{}\"", crate::federation::hash_asset_bytes(&bytes));
+    let mut resp = if head_only {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    };
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+    );
+    headers.insert(header::PRAGMA, header::HeaderValue::from_static("no-cache"));
+    if let Ok(val) = header::HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, val);
+    }
+    resp
+}
+
+async fn serve_studio_dist_request(
+    State(state): State<Arc<StudioDistState>>,
+    mut req: Request,
+) -> Response {
+    let method = req.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
+    let raw_path = req.uri().path().to_string();
+    if raw_path == "/fed" || raw_path.starts_with("/fed/") {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    }
+
+    let rel = raw_path.trim_start_matches('/');
+    if rel.is_empty() || rel == "index.html" {
+        return serve_studio_index(&state.index_path, method == Method::HEAD).await;
+    }
+
+    let is_hashed_asset = rel.starts_with("assets/");
+    if is_safe_relative_asset_path(rel) {
+        let candidate = state.dist_dir.join(rel);
+        let is_file = tokio::fs::metadata(&candidate)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if is_file {
+            // Strip mtime-based conditional headers so fixed Nix store timestamps
+            // (`1970-01-01 00:00:01 GMT`) never yield false 304 Not Modified responses.
+            req.headers_mut().remove(header::IF_MODIFIED_SINCE);
+            req.headers_mut().remove(header::IF_UNMODIFIED_SINCE);
+            let mut resp = match ServeDir::new(&state.dist_dir).oneshot(req).await {
+                Ok(r) => r.into_response(),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            resp.headers_mut().remove(header::LAST_MODIFIED);
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                if is_hashed_asset {
+                    header::HeaderValue::from_static("public, max-age=31536000, immutable")
+                } else {
+                    header::HeaderValue::from_static("no-cache, no-store, must-revalidate")
+                },
+            );
+            if !is_hashed_asset {
+                resp.headers_mut()
+                    .insert(header::PRAGMA, header::HeaderValue::from_static("no-cache"));
+            }
+            return resp;
+        }
+    }
+
+    if is_hashed_asset {
+        // Missing hashed JS/CSS chunks must 404 rather than returning index.html with text/html.
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    }
+
+    serve_studio_index(&state.index_path, method == Method::HEAD).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn studio_dist_router_prevents_stale_nix_304_and_separates_hashed_assets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dist = tmp.path().join("dist");
+        let assets = dist.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let index_path = dist.join("index.html");
+        let index_v1 = b"<!doctype html><script src=\"/assets/index-aaa111.js\"></script>";
+        std::fs::write(&index_path, index_v1).unwrap();
+        std::fs::write(assets.join("index-aaa111.js"), b"console.log('v1');").unwrap();
+        std::fs::write(dist.join("favicon.svg"), b"<svg/>").unwrap();
+
+        let app = studio_dist_router(dist.clone(), index_path.clone());
+
+        // 1. Root index.html ignores If-Modified-Since (Nix epoch mtime trap) and emits no-store + ETag.
+        let root_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::IF_MODIFIED_SINCE, "Thu, 01 Jan 1970 00:00:01 GMT")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        assert_eq!(
+            root_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache, no-store, must-revalidate"
+        );
+        assert!(root_resp.headers().get(header::LAST_MODIFIED).is_none());
+        let etag_v1 = root_resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body_v1 = axum::body::to_bytes(root_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(body_v1.as_ref(), index_v1);
+
+        // 2. SPA deep link falls back to index.html with the same no-cache headers.
+        let spa_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/threads/th-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spa_resp.status(), StatusCode::OK);
+        assert_eq!(
+            spa_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            spa_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache, no-store, must-revalidate"
+        );
+
+        // 3. Hashed /assets/* file gets immutable caching and no Last-Modified.
+        let asset_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/index-aaa111.js")
+                    .header(header::IF_MODIFIED_SINCE, "Thu, 01 Jan 1970 00:00:01 GMT")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert!(asset_resp.headers().get(header::LAST_MODIFIED).is_none());
+
+        // 4. Unhashed static file gets no-store and strips Last-Modified.
+        let icon_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/favicon.svg")
+                    .header(header::IF_MODIFIED_SINCE, "Thu, 01 Jan 1970 00:00:01 GMT")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(icon_resp.status(), StatusCode::OK);
+        assert_eq!(
+            icon_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache, no-store, must-revalidate"
+        );
+        assert!(icon_resp.headers().get(header::LAST_MODIFIED).is_none());
+
+        // 5. Missing hashed asset and unknown /fed/* route return 404 (not index.html).
+        let missing_asset = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/index-old.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
+
+        let missing_api = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/fed/v1/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_api.status(), StatusCode::NOT_FOUND);
+
+        // 6. Updating index.html immediately changes ETag and body.
+        let index_v2 = b"<!doctype html><script src=\"/assets/index-bbb222.js\"></script>";
+        std::fs::write(&index_path, index_v2).unwrap();
+        let root_resp_v2 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::IF_MODIFIED_SINCE, "Thu, 01 Jan 1970 00:00:01 GMT")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_resp_v2.status(), StatusCode::OK);
+        let etag_v2 = root_resp_v2
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(etag_v1, etag_v2);
+        let body_v2 = axum::body::to_bytes(root_resp_v2.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(body_v2.as_ref(), index_v2);
+    }
 }

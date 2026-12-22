@@ -1119,6 +1119,8 @@ pub struct StudioBootstrapDto {
     pub viewer: String,
     pub deployment_mode: String,
     pub is_site_admin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_asset_version: Option<String>,
     pub preferences: UserPreferencesDto,
     pub sites: Vec<StudioSiteDto>,
     pub identities: Vec<StudioIdentityDto>,
@@ -2475,6 +2477,7 @@ impl FederationEngine {
                 "federation".into()
             },
             is_site_admin: is_admin,
+            studio_asset_version: self.studio_asset_version(),
             preferences,
             sites,
             identities,

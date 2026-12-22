@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { INITIAL_IDENTITIES } from '../api/demoData';
 import { StudioProvider } from '../api/studioStore';
 import { I18nProvider } from '../i18n';
 import { MarkdownBody } from './markdownLite';
@@ -7,7 +8,7 @@ import { MarkdownBody } from './markdownLite';
 function renderBody(text: string): string {
   return renderToStaticMarkup(
     <I18nProvider>
-      <StudioProvider>
+      <StudioProvider initialBootstrap={{ viewer: 'alice@laptop', identities: INITIAL_IDENTITIES }}>
         <MarkdownBody text={text} onOpenFile={vi.fn()} onJumpSeq={vi.fn()} />
       </StudioProvider>
     </I18nProvider>,
