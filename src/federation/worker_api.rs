@@ -649,10 +649,13 @@ impl FederationEngine {
         if all_states.iter().any(|s| matches!(*s, "pending" | "held")) {
             return Ok("held");
         }
-        if all_states
-            .iter()
-            .any(|s| matches!(*s, "rejected" | "withdrawn" | "expired"))
-            || (pr_statuses.is_empty() && hold_statuses.iter().any(|s| s == "invalidated"))
+        // Only explicit ACL/hold rejection or an unapproved invalidated hold blocks
+        // downstream visibility. Pure scheduling cancellation (`withdrawn`/`expired`)
+        // without an unapproved hold falls through to normal inbound ACL evaluation
+        // so cancelling/retiring a wake never poisons descendant replies.
+        if all_states.iter().any(|s| *s == "rejected")
+            || (hold_statuses.iter().any(|s| s == "invalidated")
+                && !hold_statuses.iter().any(|s| s == "released"))
         {
             return Ok("finalized_non_admitted");
         }
@@ -872,9 +875,10 @@ impl FederationEngine {
                 .into_iter()
                 .collect();
 
-        // A human request or explicit mention gets its own primary input. Do not also
-        // invite the current Turn to act on it as background. Only untouched passive
-        // peer notifications may share a Turn, with their original text and no files.
+        // A human request or non-batchable wake (e.g. edited, attachment, or remote)
+        // gets its own primary input. Do not also invite the current Turn to act on it
+        // as background. Batchable local plain-text peer wakes share a Turn so busy
+        // agents see the latest state instead of accumulating stale serial backlogs.
         let post_rows = sqlx::query(
             "SELECT p.seq, p.author, p.in_reply_to, p.body, p.attachments_json, p.created_at,
                     EXISTS(SELECT 1 FROM studio_waiting_wakes w
@@ -1211,7 +1215,18 @@ impl FederationEngine {
                     THEN CASE WHEN json_extract(pr.local_studio_ctx, '$.trigger_is_mention') = 1
                               THEN 1 ELSE 2 END
                     ELSE 0 END,
-                    pr.created_at ASC, pr.delivery_seq ASC",
+                    CASE
+                        WHEN json_extract(pr.local_studio_ctx, '$.wake_mode') = 'thread_wake'
+                         AND json_extract(pr.local_studio_ctx, '$.triggered_by_agent') = 1
+                        THEN -pr.created_at
+                        ELSE pr.created_at
+                    END ASC,
+                    CASE
+                        WHEN json_extract(pr.local_studio_ctx, '$.wake_mode') = 'thread_wake'
+                         AND json_extract(pr.local_studio_ctx, '$.triggered_by_agent') = 1
+                        THEN -pr.delivery_seq
+                        ELSE pr.delivery_seq
+                    END ASC",
             )
             .bind(self.site_id())
             .bind(&conv_str)
@@ -1483,11 +1498,12 @@ impl FederationEngine {
             if studio_ctx.is_some() {
                 sqlx::query(
                     "UPDATE studio_thread_runs
-                     SET turn_id = $2
+                     SET turn_id = $2, started_at = $3
                      WHERE pending_request_id = $1 AND status = 'running'",
                 )
                 .bind(&pr_id_str)
                 .bind(&turn_id_str)
+                .bind(now.to_rfc3339())
                 .execute(&mut *tx)
                 .await?;
             }
@@ -4211,7 +4227,8 @@ impl FederationEngine {
         }
         let seqs: Vec<_> = snap.thread_context.iter().map(|p| p.seq).collect();
         let rows = sqlx::query(
-            "SELECT id, delivery_seq, seq FROM studio_waiting_wakes
+            "SELECT id, delivery_seq, seq, studio_peer_waived, original_from
+             FROM studio_waiting_wakes
              WHERE thread_id = $1 AND agent = $2 AND batchable
                AND seq IN (SELECT value FROM json_each($3)) ORDER BY seq",
         )
@@ -4226,8 +4243,18 @@ impl FederationEngine {
         let blocked = self.blocked_studio_posts_tx(tx, thread_id, agent).await?;
         let summary = format!("Delivered as context in turn {turn_id}");
         for row in rows {
-            if blocked.contains(&row.get::<i64, _>(2)) {
+            let seq: i64 = row.get(2);
+            if blocked.contains(&seq) {
                 continue;
+            }
+            if row.get::<bool, _>(3) {
+                let sender = Address::from_str(row.get::<&str, _>(4))?;
+                if !self
+                    .trusted_project_peer_tx(tx, thread_id, seq, agent, Some(&sender))
+                    .await?
+                {
+                    continue;
+                }
             }
             let id = parse_uuid(row.get::<&str, _>(0))?;
             let delivery_seq: i64 = row.get(1);

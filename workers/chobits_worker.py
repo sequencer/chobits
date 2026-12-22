@@ -1294,9 +1294,10 @@ def build_turn_prompt(server_url: str, claimed: dict[str, Any]) -> str:
         sections.append(
             "[Studio Collaboration Note: You share this thread workspace and context with other "
             "participants. Post new evidence, a decision, a correction, or a request for action. "
-            "Keep routine progress in run status. Check the requested acceptance criteria before "
-            "claiming completion. If you have nothing substantive or new to add to this turn, respond "
-            "with exact `[NO_REPLY]` and nothing else.]"
+            "Only @mention another agent when you need them to act (avoid @mentioning agents just "
+            "for thanks or passive FYI). Keep routine progress in run status. Check the requested "
+            "acceptance criteria before claiming completion. If you have nothing substantive or new "
+            "to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]"
         )
 
     # 6. Full attachment metadata listing (never pre-downloaded to disk)

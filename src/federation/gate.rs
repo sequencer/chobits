@@ -1347,7 +1347,7 @@ impl FederationEngine {
                 SELECT r.triggered_by_seq FROM studio_thread_runs r
                 JOIN fed_pending_requests pr ON pr.id = r.pending_request_id
                 WHERE r.thread_id = $2 AND r.agent = $3 AND r.kind = 'thread_wake'
-                  AND pr.status IN ('held', 'withdrawn', 'expired', 'rejected')
+                  AND pr.status IN ('held', 'rejected')
                 UNION
                 SELECT p.seq FROM studio_thread_posts p JOIN blocked b ON p.in_reply_to = b.seq
                 WHERE p.thread_id = $2
@@ -3149,12 +3149,23 @@ impl FederationEngine {
         post_seq: i64,
         target_conv: &Address,
     ) -> FedResult<bool> {
+        // Batchable waiting peer wakes will be delivered in context and settled
+        // alongside the admitted Turn, so they must not head-of-line block newer
+        // or higher-priority replies (such as human overrides).
         Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM fed_pending_requests
-              WHERE site_id = $1 AND status IN ('held', 'waiting')
-                AND COALESCE(conversation_address, target_address) = $2
-                AND json_extract(local_studio_ctx, '$.thread_id') = $3
-                AND json_extract(local_studio_ctx, '$.post_seq') = $4)",
+            "SELECT EXISTS(SELECT 1 FROM fed_pending_requests pr
+              WHERE pr.site_id = $1
+                AND COALESCE(pr.conversation_address, pr.target_address) = $2
+                AND json_extract(pr.local_studio_ctx, '$.thread_id') = $3
+                AND json_extract(pr.local_studio_ctx, '$.post_seq') = $4
+                AND (
+                    pr.status = 'held'
+                    OR (pr.status = 'waiting'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM studio_waiting_wakes w
+                            WHERE w.id = pr.id AND w.batchable = 1
+                        ))
+                ))",
         )
         .bind(self.site_id())
         .bind(target_conv.as_canonical())
