@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStudio } from '../../api/studioContext';
+import { extractMentions, parseIdentityAddress } from '../../api/wakePlan';
+import type { WorkerResource } from '../../types/models';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
@@ -10,6 +12,25 @@ import {
   prettifyComposerChange,
   replaceAgentMentionHandles,
 } from '../../lib/identityPrettifier';
+
+/**
+ * Picks the default local worker resource for auto-spawning a thread's initial agent.
+ * Prefers online workers on `viewerSite` that `viewerAddress` is allowed to spawn from.
+ */
+export function pickDefaultThreadWorker(
+  workers: readonly WorkerResource[],
+  viewerSite: string,
+  viewerAddress: string,
+): WorkerResource | null {
+  if (!viewerSite) return null;
+  const localUsable = workers.filter(
+    (w) =>
+      w.site === viewerSite &&
+      (w.sharable || w.owners.length === 0 || w.owners.includes(viewerAddress)),
+  );
+  if (localUsable.length === 0) return null;
+  return localUsable.find((w) => w.status === 'online') ?? localUsable[0] ?? null;
+}
 
 function deriveThreadTitleFromPrompt(prompt: string, defaultTitle: string): string {
   const lines = prompt
@@ -236,11 +257,23 @@ export function NewThreadModal() {
     const effectiveTitle =
       title.trim() || deriveThreadTitleFromPrompt(effectivePrompt, t('newThreadDefaultTitle'));
 
+    const mentionedAddrs = extractMentions(effectivePrompt, identities);
+    const hasMentionedAgent = mentionedAddrs.some((addr) => {
+      const id = identities.find((item) => item.address === addr);
+      return Boolean(id && id.kind === 'agent' && !id.archived && id.status !== 'archived');
+    });
+    const viewerSite =
+      identities.find((item) => item.address === viewer)?.site ?? parseIdentityAddress(viewer).site;
+    const defaultWorker = hasMentionedAgent
+      ? null
+      : pickDefaultThreadWorker(workerResources, viewerSite, viewer);
+
     const createdId = createThread({
       title: effectiveTitle,
       prompt: effectivePrompt,
       projectId: projectId || null,
       summaryAgent: summaryAgent || null,
+      spawnAgent: defaultWorker ? { workerAddress: defaultWorker.address } : undefined,
     });
 
     if (createdId && editingDraft) {

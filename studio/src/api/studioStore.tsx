@@ -2494,7 +2494,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                   ...t,
                   participants: [
                     ...t.participants,
-                    { address: newAgent.address, subscribed: true, triggerPolicy: 'mention' },
+                    { address: newAgent.address, subscribed: true, triggerPolicy: 'auto' },
                   ],
                 }
               : t,
@@ -3553,7 +3553,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                 {
                   address: offlineSpawned.address,
                   subscribed: true,
-                  triggerPolicy: 'mention' as const,
+                  triggerPolicy: 'auto' as const,
                 },
               ]
             : []),
@@ -4432,6 +4432,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setComposerAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
       setReplyTargetByThread((prev) => ({ ...prev, [threadId]: null }));
       setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: {} }));
+      if (threadId === activeThreadId) {
+        scrollNonceRef.current += 1;
+        setScrollTargetSeq({ seq: nextSeq, nonce: scrollNonceRef.current });
+      }
 
       if (backendConnectedRef.current) {
         void apiCreatePost(
@@ -4533,6 +4537,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       return true;
     },
     [
+      activeThreadId,
       composerAttachmentsByThread,
       composerDraftByThread,
       getThreadAccess,

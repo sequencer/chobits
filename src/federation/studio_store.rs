@@ -3764,7 +3764,7 @@ impl FederationEngine {
                 sqlx::query(
                     "INSERT INTO studio_thread_participants
                         (thread_id, address, subscribed, trigger_policy, last_seen_post_seq, consumed_post_seqs)
-                     VALUES ($1, $2, 1, 'mention', $3, '[]')
+                     VALUES ($1, $2, 1, 'auto', $3, '[]')
                      ON CONFLICT (thread_id, address) DO UPDATE SET subscribed = 1",
                 )
                 .bind(tid)
@@ -6812,7 +6812,11 @@ impl FederationEngine {
         let mut post_body = prompt;
         if let Some(mut spawn_req) = req.spawn_agent {
             spawn_req.origin_thread_id = Some(thread_id.clone());
-            match self.spawn_studio_agent(actor, spawn_req, None).await {
+            let workers = self.worker_supervisor_snapshot().await;
+            match self
+                .spawn_studio_agent(actor, spawn_req, workers.as_ref())
+                .await
+            {
                 Ok(spawned) => {
                     let already_mentioned =
                         parse_studio_mentions_v2(&post_body, std::slice::from_ref(&spawned), std::slice::from_ref(&spawned))
@@ -11362,5 +11366,218 @@ mod tests {
         events.last_mut().unwrap().status = Some("running".into());
         settle_terminal_status_events(&mut events, "failed");
         assert_eq!(events.last().unwrap().status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn thread_spawn_defaults_to_auto_and_reply_respects_trigger_policy() {
+        let tmp = TempDir::new().unwrap();
+        let engine = test_engine(&tmp).await;
+        let owner = engine
+            .ensure_human_user("https://idp.example", "sub-owner", "owner", "Owner")
+            .await
+            .unwrap();
+
+        let worker_addr = Address::from_str("codex@alpha").unwrap();
+        engine
+            .register_correspondent(
+                &worker_addr,
+                CorrespondentKind::Service,
+                "Codex worker",
+                json!({ "harness": "codex", "permission": "workspace-write" }),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. Creating a thread with `spawn_agent` enrolls it with `trigger_policy = "auto"`.
+        let thread = engine
+            .create_studio_thread(
+                &owner,
+                CreateThreadReq {
+                    title: "Default auto agent".into(),
+                    prompt: "Initial prompt".into(),
+                    project_id: None,
+                    summary_agent: None,
+                    labels: vec![],
+                    spawn_agent: Some(SpawnAgentReq {
+                        worker_address: "codex@alpha".into(),
+                        name: Some("lead".into()),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let lead = thread
+            .participants
+            .iter()
+            .find(|p| p.address.starts_with("lead@alpha~"))
+            .expect("spawned thread agent should be enrolled");
+        assert!(lead.subscribed);
+        assert_eq!(lead.trigger_policy.as_deref(), Some("auto"));
+
+        // 2. Spawn two mention-only agents (one subscribed, one unsubscribed).
+        let helper = engine
+            .spawn_studio_agent(
+                &owner,
+                SpawnAgentReq {
+                    worker_address: "codex@alpha".into(),
+                    name: Some("helper".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let unsub = engine
+            .spawn_studio_agent(
+                &owner,
+                SpawnAgentReq {
+                    worker_address: "codex@alpha".into(),
+                    name: Some("unsub".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        engine
+            .update_studio_participant(
+                &owner,
+                &thread.id,
+                UpdateParticipantReq {
+                    address: helper.address.clone(),
+                    subscribed: Some(true),
+                    trigger_policy: Some("mention".into()),
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .update_studio_participant(
+                &owner,
+                &thread.id,
+                UpdateParticipantReq {
+                    address: unsub.address.clone(),
+                    subscribed: Some(false),
+                    trigger_policy: Some("mention".into()),
+                },
+            )
+            .await
+            .unwrap();
+
+        // 3. Top-level post (in_reply_to: None) wakes `auto` `lead` and does NOT wake mention-only `helper`.
+        let top_dto = engine
+            .submit_studio_post(
+                &owner,
+                &thread.id,
+                SubmitPostReq {
+                    body: "Top-level update without mention".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let top_runs: Vec<String> = top_dto
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                ThreadTimelineItemDto::Run(r) if r.triggered_by_seq == 2 => Some(r.agent.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(top_runs.contains(&lead.address));
+        assert!(!top_runs.contains(&helper.address));
+        assert!(!top_runs.contains(&unsub.address));
+
+        // 4. Reply post (in_reply_to: Some(1)) without @mention does NOT wake mention-only `helper`;
+        // it still wakes `auto` `lead` unless skipped.
+        let reply_dto = engine
+            .submit_studio_post(
+                &owner,
+                &thread.id,
+                SubmitPostReq {
+                    body: "Replying to post 1 without mention".into(),
+                    in_reply_to: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let reply_runs: Vec<String> = reply_dto
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                ThreadTimelineItemDto::Run(r) if r.triggered_by_seq == 3 => Some(r.agent.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(reply_runs.contains(&lead.address));
+        assert!(!reply_runs.contains(&helper.address));
+        assert!(!reply_runs.contains(&unsub.address));
+
+        // 5. Reply post skipping `lead` wakes no agents at all.
+        let skipped_reply_dto = engine
+            .submit_studio_post(
+                &owner,
+                &thread.id,
+                SubmitPostReq {
+                    body: "Quiet note replying to post 1".into(),
+                    in_reply_to: Some(1),
+                    skipped_targets: vec![lead.address.clone()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let skipped_reply_runs: Vec<String> = skipped_reply_dto
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                ThreadTimelineItemDto::Run(r) if r.triggered_by_seq == 4 => Some(r.agent.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(skipped_reply_runs.is_empty());
+
+        // 6. Reply post explicitly mentioning `helper` wakes `helper` (with `trigger_is_mention = true`) and `lead`.
+        let mention_reply_dto = engine
+            .submit_studio_post(
+                &owner,
+                &thread.id,
+                SubmitPostReq {
+                    body: format!("@{} please take a look", helper.address),
+                    in_reply_to: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mention_reply_runs: Vec<String> = mention_reply_dto
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                ThreadTimelineItemDto::Run(r) if r.triggered_by_seq == 5 => Some(r.agent.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(mention_reply_runs.contains(&lead.address));
+        assert!(mention_reply_runs.contains(&helper.address));
+        assert!(!mention_reply_runs.contains(&unsub.address));
+
+        let helper_ctx_raw: String = sqlx::query_scalar(
+            "SELECT local_studio_ctx FROM fed_pending_requests
+             WHERE site_id = $1 AND target_address = $2 AND local_studio_ctx LIKE '%\"post_seq\":5%'",
+        )
+        .bind(engine.site_id())
+        .bind(&helper.address)
+        .fetch_one(engine.db.pool())
+        .await
+        .unwrap();
+        let helper_ctx: Value = serde_json::from_str(&helper_ctx_raw).unwrap();
+        assert_eq!(helper_ctx["trigger_is_mention"], json!(true));
     }
 }
