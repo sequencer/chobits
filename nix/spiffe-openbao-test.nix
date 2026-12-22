@@ -150,8 +150,8 @@ EOF
                 "spiffe_fetch_rc": spiffe_rc,
             })
 
-        if prompt_text.startswith("[MCP_EXEC:"):
-            reason = prompt_text[len("[MCP_EXEC:"):-1] if prompt_text.endswith("]") else prompt_text[len("[MCP_EXEC:"):]
+        if "[MCP_EXEC:" in prompt_text:
+            reason = prompt_text.split("[MCP_EXEC:", 1)[1].split("]", 1)[0]
             if not mcp_url:
                 return f"[{harness_name}] [mcp-error:missing-mcp-url]"
             try:
@@ -316,8 +316,6 @@ EOF
 
     environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 pkgs.spire.agent ];
 
-    systemd.services.spire-agent.unitConfig.ConditionPathExists = "/var/lib/spire/trust_bundle.pem";
-
     services.spire.agent = {
       enable = true;
       settings = {
@@ -355,6 +353,13 @@ EOF
       mode = "0400";
     };
 
+    # Start workers once, after the test has registered the SPIRE identities.
+    systemd.services = pkgs.lib.mapAttrs' (name: _: pkgs.lib.nameValuePair "chobits-codex-${name}" {
+      wantedBy = pkgs.lib.mkForce [ ];
+    }) codexWorkers // {
+      spire-agent.unitConfig.ConditionPathExists = "/var/lib/spire/trust_bundle.pem";
+    };
+
     services.chobits = {
       enable = true;
       package = chobitsPkg;
@@ -369,6 +374,7 @@ EOF
       workerTokenFile = "/etc/chobits/worker-token";
       extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/ops|ops-a,oidc:https://keycloak.demo/realms/ops|sec-admin";
 
+      extraEnvironment.CHOBITS_SPIFFE_AUTO_ACCEPT_PEERS = "spiffe://${trustDomain}/site/site-a";
       spiffe = {
         enable = true;
         trustDomains = [ trustDomain ];
@@ -817,7 +823,7 @@ pkgs.testers.runNixOSTest {
           vm.wait_for_open_port(8787)
           vm.wait_for_open_port(8788)
       siteB.wait_for_open_port(8792)
-      print("  [ok] All SPIFFE-authenticated services came up with zero static worker or OpenBao tokens")
+      print("  [ok] All SPIFFE-authenticated services came up")
 
       print("=== Scene 2: Verify SPIFFE mTLS rejects spoofed directory publish, peer inbox, & exposed worker/local routes ===")
       # Fetch a real client SVID on siteA as `roguesite` (/site/site-a).
@@ -880,7 +886,7 @@ pkgs.testers.runNixOSTest {
       print("  [ok] Split-listener SPIFFE rejections passed (directory spoof=403, inbox unauth/forged=403, worker on peer=404, local loopback-only)")
 
       print("=== Scene 3: Publish resources & prove bwrap sandbox blocks SPIRE socket + secret env vars ===")
-      local_api(siteA, "POST", "/fed/v1/users/map", {
+      _, ops = local_api(siteA, "POST", "/fed/v1/users/map", {
           "issuer": "https://keycloak.demo/realms/ops",
           "subject": "ops-a",
           "local_name": "ops",
@@ -906,6 +912,18 @@ pkgs.testers.runNixOSTest {
           "hold_inbound": True,
       })
 
+      _, pairing = local_api(siteA, "POST", "/fed/v1/peers/pair", {"peerEndpoint": "https://siteB:8788"})
+      assert pairing["status"] == "approved", pairing
+      _, deploy = local_api(siteB, "POST", "/fed/v1/studio/agents", {
+          "name": "deployer", "workerAddress": "deploy@site-b", "sandboxMode": "workspace-write",
+          "initialPolicy": {
+              "agent_address": "deployer", "access_mode": "mesh",
+              "allow": [ops["address"]], "unmatched_action": "reject",
+          },
+      })
+      local_api(siteB, "POST", "/fed/v1/gate/inbound-policy", {
+          "target": deploy["address"], "hold_inbound": True,
+      })
       admin_b_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/ops", "x-auth-subject": "sec-admin"}
       _, m_probe = local_api(
           siteA,
@@ -913,7 +931,7 @@ pkgs.testers.runNixOSTest {
           "/fed/v1/messages",
           {
               "idempotency_key": "probe-sandbox-1",
-              "to": ["deploy@site-b"],
+              "to": [deploy["address"]],
               "kind": "job_request",
               "payload": {"text": "[PROBE_SANDBOX]", "harness": "codex-deploy"},
           },
@@ -927,13 +945,20 @@ pkgs.testers.runNixOSTest {
           "attachments_hash": hold_p["attachments_hash"],
       }, headers=admin_b_hdrs)
 
-      del_probe = wait_for("sandbox probe result", lambda: next(
-          (d for d in local_api(siteA, "GET", f"/fed/v1/messages/{m_probe['message_id']}")[1]["deliveries"]
-           if d["result_verified"]),
-          None,
-      ))
-      _, mb_probe = local_api(siteA, "GET", "/fed/v1/conversations/planner@site-a/mailbox")
-      probe_json = json.loads(mb_probe["entries"][-1]["payload"]["text"])
+      def result_text(message):
+          mid = message["message_id"]
+          def verified():
+              deliveries = local_api(siteA, "GET", f"/fed/v1/messages/{mid}")[1]["deliveries"]
+              delivery = next(d for d in deliveries if d["recipient"] == deploy["address"])
+              assert delivery["state"] not in ("failed", "rejected"), delivery
+              return delivery["result_verified"] and delivery["state"] == "finished"
+
+          wait_for(f"verified deployer result for {mid}", verified)
+          _, mailbox = local_api(siteA, "GET", f"/fed/v1/conversations/{ops['address']}/mailbox")
+          return next(m["payload"]["text"] for m in mailbox["entries"]
+                      if m["kind"] == "result" and m["from"] == deploy["address"] and m["in_reply_to"] == mid)
+
+      probe_json = json.loads(result_text(m_probe))
       assert probe_json["spire_entries"] == [], f"SPIRE sockets leaked inside bwrap sandbox: {probe_json}"
       assert probe_json["bao_entries"] == [], f"OpenBao dir leaked inside bwrap sandbox: {probe_json}"
       assert probe_json["leaked_envs"] == [], f"Secret env vars leaked inside bwrap sandbox: {probe_json}"
@@ -948,7 +973,7 @@ pkgs.testers.runNixOSTest {
           "/fed/v1/messages",
           {
               "idempotency_key": "deploy-deny-1",
-              "to": ["deploy@site-b"],
+              "to": [deploy["address"]],
               "kind": "job_request",
               "payload": {"text": "[MCP_EXEC:Unauthorized dry-run]", "harness": "codex-deploy"},
           },
@@ -980,13 +1005,8 @@ pkgs.testers.runNixOSTest {
           headers=gate_hdrs,
           cacert="/tmp/spire-bundle.pem",
       )
-      wait_for("denied deploy job result", lambda: next(
-          (d for d in local_api(siteA, "GET", f"/fed/v1/messages/{m_deny['message_id']}")[1]["deliveries"]
-           if d["result_verified"]),
-          None,
-      ))
-      _, mb_deny = local_api(siteA, "GET", "/fed/v1/conversations/planner@site-a/mailbox")
-      assert "[mcp-error:" in mb_deny["entries"][-1]["payload"]["text"], mb_deny["entries"][-1]
+      denied_reply = result_text(m_deny)
+      assert "[mcp-error:" in denied_reply, denied_reply
       print("  [ok] Denied credential request revoked accessor and failed MCP bao_exec immediately")
 
       # 4b. Test APPROVE at Gate 2 -> worker runs subprocess via bao_exec and redacts secret from output.
@@ -996,7 +1016,7 @@ pkgs.testers.runNixOSTest {
           "/fed/v1/messages",
           {
               "idempotency_key": "deploy-ok-2",
-              "to": ["deploy@site-b"],
+              "to": [deploy["address"]],
               "kind": "job_request",
               "payload": {"text": "[MCP_EXEC:Production rollout]", "harness": "codex-deploy"},
           },
@@ -1024,17 +1044,11 @@ pkgs.testers.runNixOSTest {
           headers=gate_hdrs,
           cacert="/tmp/spire-bundle.pem",
       )
-      wait_for("approved deploy job result", lambda: next(
-          (d for d in local_api(siteA, "GET", f"/fed/v1/messages/{m_ok['message_id']}")[1]["deliveries"]
-           if d["result_verified"]),
-          None,
-      ))
-      _, mb_ok = local_api(siteA, "GET", "/fed/v1/conversations/planner@site-a/mailbox")
-      ok_reply = mb_ok["entries"][-1]["payload"]["text"]
+      ok_reply = result_text(m_ok)
       expected_hash_prefix = hashlib.sha256(b"super-secret-prod-deploy-273").hexdigest()[:16]
-      assert f"sha256={expected_hash_prefix}" in ok_reply, mb_ok["entries"][-1]
-      assert "leak=[REDACTED]" in ok_reply, mb_ok["entries"][-1]
-      assert "super-secret-prod-deploy-273" not in ok_reply, mb_ok["entries"][-1]
+      assert f"sha256={expected_hash_prefix}" in ok_reply, ok_reply
+      assert "leak=[REDACTED]" in ok_reply, ok_reply
+      assert "super-secret-prod-deploy-273" not in ok_reply, ok_reply
       print("  [ok] Approved MCP bao_exec ran with real secret and redacted raw value from agent output")
 
       print("=== Scene 5: Verify OpenBao 2.7.3 fixes openbao#4499 (control_group wrapping token is strictly single-use) ===")

@@ -87,7 +87,14 @@ pkgs.testers.runNixOSTest {
     assert status == 200 and site["site_id"] == "workstation", (status, site)
 
     # Confirm runtime EnvironmentFile enforced CHOBITS_WORKER_TOKEN.
-    claim_body = {"worker_id": "probe", "harness": "codex"}
+    claim_body = {
+        "worker_id": "probe",
+        "worker_instance_id": "11111111-1111-4111-8111-111111111111",
+        "harness": "codex",
+        "supports_steer": False,
+        "lease_seconds": 30,
+        "wait_ms": 0,
+    }
     status_no_auth, _ = http_call("POST", "http://127.0.0.1:8787/fed/v1/worker/claim", claim_body)
     assert status_no_auth == 401, status_no_auth
 
@@ -227,7 +234,8 @@ pkgs.testers.runNixOSTest {
     workstation.succeed(
         "${chobitsPkg}/bin/chobits configure --non-interactive "
         "--config /tmp/solo.json --site-id solo --listen 127.0.0.1:18787 "
-        "--state-dir /tmp/solo-state --codex-bin /tmp/mock-codex"
+        "--state-dir /tmp/solo-state --codex-bin /tmp/mock-codex "
+        "--codex-wrapper ${pkgs.chobits-workers}/bin/chobits-worker-codex"
     )
     workstation.succeed("test -f /tmp/solo.json")
 
@@ -243,9 +251,24 @@ pkgs.testers.runNixOSTest {
     )
     solo_pid = int(workstation.succeed("cat /tmp/solo.pid").strip())
     workstation.wait_for_open_port(18787)
+    workstation.wait_until_succeeds(f"test -S {SOLO_SOCK}", timeout=15)
 
     solo_html = workstation.succeed(f"curl -fsS --unix-socket {SOLO_SOCK} http://localhost/")
     assert "Chobits Console" in solo_html, solo_html[:200]
+
+    _, mapped_owner = http_call(
+        "POST",
+        "http://localhost/fed/v1/users/map",
+        {
+            "issuer": "chobits://local",
+            "subject": "owner",
+            "local_name": "owner",
+            "display_name": "Local Owner",
+        },
+        headers=OWNER_HDRS,
+        unix_socket=SOLO_SOCK,
+    )
+    owner_addr = mapped_owner["address"]
 
     worker_pid = None
     snap = None
@@ -263,37 +286,33 @@ pkgs.testers.runNixOSTest {
         time.sleep(0.1)
     assert worker_pid is not None, f"Managed codex worker did not become running: {snap}"
 
-    _, mapped_owner = http_call(
-        "POST",
-        "http://localhost/fed/v1/users/map",
-        {
-            "issuer": "chobits://local",
-            "subject": "owner",
-            "local_name": "owner",
-            "display_name": "Local Owner",
-        },
-        headers=OWNER_HDRS,
-        unix_socket=SOLO_SOCK,
-    )
-    owner_addr = mapped_owner["address"]
-    http_call(
+    st_worker, worker = http_call(
         "POST",
         "http://localhost/fed/v1/directory/publish",
         {
-            "address": "assistant@solo",
-            "kind": "conversation",
+            "address": "codex@solo",
+            "kind": "service",
             "description": "Solo Assistant",
             "capabilities": {"harness": "codex"},
         },
         headers=OWNER_HDRS,
         unix_socket=SOLO_SOCK,
     )
+    assert st_worker == 200, worker
+    st_agent, agent = http_call(
+        "POST",
+        "http://localhost/fed/v1/studio/agents",
+        {"name": "assistant", "workerAddress": worker["address"], "sandboxMode": "workspace-write"},
+        headers=OWNER_HDRS,
+        unix_socket=SOLO_SOCK,
+    )
+    assert st_agent in (200, 201), agent
     st_msg, msg_res = http_call(
         "POST",
         "http://localhost/fed/v1/messages",
         {
             "idempotency_key": "solo-msg-1",
-            "to": ["assistant@solo"],
+            "to": [agent["address"]],
             "kind": "job_request",
             "payload": {"text": "hello solo workspace", "harness": "codex"},
         },
@@ -314,7 +333,7 @@ pkgs.testers.runNixOSTest {
             done = True
             break
         time.sleep(0.15)
-    assert done, "Timed out waiting for solo standalone turn result"
+    assert done, (st_body, workstation.succeed("tail -30 /tmp/solo.log"))
 
     _, owner_mb = http_call(
         "GET",
@@ -323,14 +342,10 @@ pkgs.testers.runNixOSTest {
         unix_socket=SOLO_SOCK,
     )
     assert owner_mb["entries"], owner_mb
-    _, snap_conv = http_call(
-        "GET",
-        "http://localhost/fed/v1/conversations/assistant@solo/snapshot",
-        headers=OWNER_HDRS,
-        unix_socket=SOLO_SOCK,
-    )
-    reply_text = snap_conv["canonical_history"][-1]["content"]
-    assert "/tmp/solo-state/workspaces/assistant_at_solo" in reply_text, reply_text
+    result = next(entry for entry in owner_mb["entries"] if entry["kind"] == "result")
+    assert result["from"] == agent["address"], result
+    reply_text = result["payload"]["text"]
+    assert f"cwd=/tmp/solo-state/workspaces/conv-solo-{agent['workspaceId']}|" in reply_text, reply_text
 
     workstation.succeed(f"kill -TERM {solo_pid}")
     exited = False

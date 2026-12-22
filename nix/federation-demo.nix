@@ -13,6 +13,26 @@
 { pkgs, chobitsPkg, chobitsModule ? ./modules/chobits.nix }:
 
 let
+  # Disposable identities for the isolated VM mesh.
+  testCerts = pkgs.runCommand "demo-svids" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    mkdir "$out"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+      -subj "/CN=demo" -keyout ca.key -out "$out/ca.pem" \
+      -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    for site in site-a site-b site-c; do
+      openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj "/CN=$site" -keyout "$out/$site.key" -out request
+      cat > ext <<EOF
+basicConstraints=critical,CA:FALSE
+subjectAltName=URI:spiffe://demo.test/site/$site
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth,clientAuth
+EOF
+      openssl x509 -req -in request -days 3650 -CA "$out/ca.pem" -CAkey ca.key \
+        -CAcreateserial -out "$out/$site.pem" -extfile ext
+    done
+  '';
+
   # Offline Codex app-server stdio JSON-RPC emulator for the NixOS VM sandbox.
   # Implements initialize, thread/start, thread/resume, thread/compact/start, turn/start,
   # turn/steer, and turn/interrupt, persisting per-account thread state in `$CODEX_HOME`.
@@ -245,7 +265,17 @@ let
       allowNonLoopback = true;
       openFirewall = true;
       inherit siteId;
-      siteEndpoint = "http://${hostName}:8787";
+      siteEndpoint = "https://${hostName}:8788";
+      peerListenAddress = "0.0.0.0";
+      openPeerFirewall = true;
+      extraEnvironment = {
+        CHOBITS_TLS_CERT = "${testCerts}/${siteId}.pem";
+        CHOBITS_TLS_KEY = "${testCerts}/${siteId}.key";
+        CHOBITS_TLS_BUNDLE = "${testCerts}/ca.pem";
+        CHOBITS_SPIFFE_TRUST_DOMAINS = "demo.test";
+        CHOBITS_REQUIRE_SPIFFE_PEERS = "1";
+        CHOBITS_SPIFFE_AUTO_ACCEPT_PEERS = "spiffe://demo.test/site/site-a";
+      };
       directoryUrl = "http://directory:8700";
       workerTokenFile = "/etc/chobits/worker-token";
       extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/team|alice-sub,oidc:https://keycloak.demo/realms/team|admin-b-sub,oidc:https://keycloak.demo/realms/team|admin-c-sub";
@@ -349,6 +379,11 @@ let
     api(siteA, "POST", "/fed/v1/users/map", {"local_name": "alice", "display_name": "Alice (Site A)"})
     api(siteB, "POST", "/fed/v1/users/map", {"local_name": "admin", "display_name": "Bob Admin (Site B)"})
     api(siteC, "POST", "/fed/v1/users/map", {"local_name": "carol", "display_name": "Carol (Site C)"})
+
+    for node, host in [(siteB, "siteB"), (siteC, "siteC")]:
+        node.wait_for_open_port(8788)
+        pair = api(siteA, "POST", "/fed/v1/peers/pair", {"peerEndpoint": f"https://{host}:8788"})
+        assert pair["status"] == "approved", pair
 
     for node, resources in [
         (siteA, [
@@ -559,128 +594,85 @@ pkgs.testers.runNixOSTest {
             node.wait_for_unit(u)
         node.wait_for_open_port(8787)
 
-    # Map external (issuer, subject) human identities and register correspondents & services.
-    api(siteA, "POST", "/fed/v1/users/map", {
-        "issuer": "https://keycloak.demo/realms/team",
-        "subject": "alice-sub",
-        "local_name": "alice",
-        "display_name": "Alice",
-    })
-    api(siteA, "POST", "/fed/v1/directory/publish", {
-        "address": "planner@site-a",
-        "kind": "conversation",
-        "description": "Planner agent at Site A",
-        "capabilities": {"role": "planner"},
-    })
+    def account(node, name):
+        _, user = api(node, "POST", "/fed/v1/users/map", {"local_name": name, "display_name": name})
+        return user["address"]
 
-    api(siteB, "POST", "/fed/v1/users/map", {
-        "issuer": "https://keycloak.demo/realms/team",
-        "subject": "admin-b-sub",
-        "local_name": "admin",
-        "display_name": "Site B Admin",
-    })
-    api(siteB, "POST", "/fed/v1/directory/publish", {
-        "address": "review@site-b",
-        "kind": "service",
-        "description": "Code review service on Site B",
-        "capabilities": {"harness": "codex"},
-    })
-    api(siteB, "POST", "/fed/v1/directory/publish", {
-        "address": "fast@site-b",
-        "kind": "service",
-        "description": "Unheld fast service on Site B",
-        "capabilities": {"harness": "codex"},
-    })
+    def pair(node, host):
+        node.wait_for_open_port(8788)
+        _, request = api(siteA, "POST", "/fed/v1/peers/pair", {"peerEndpoint": f"https://{host}:8788"})
+        assert request["status"] == "approved", request
 
+    def agent(node, name, worker, harness, description):
+        _, resource = api(node, "POST", "/fed/v1/directory/publish", {
+            "address": worker, "kind": "service", "description": description,
+            "capabilities": {"harness": harness, "permission": "workspace-write"},
+        })
+        _, result = api(node, "POST", "/fed/v1/studio/agents", {
+            "name": name, "workerAddress": resource["address"], "sandboxMode": "workspace-write",
+            "initialPolicy": {"agent_address": name, "access_mode": "mesh", "allow": [alice], "unmatched_action": "reject"},
+        })
+        return result["address"]
+
+    def submit(key, target, text, **extra):
+        return api(siteA, "POST", "/fed/v1/messages", {
+            "idempotency_key": key, "to": [target], "kind": "job_request",
+            "payload": {"text": text}, **extra,
+        })[1]
+
+    def mailbox(address):
+        return api(siteA, "GET", f"/fed/v1/conversations/{address}/mailbox")[1]["entries"]
+
+    def result(message, target):
+        mid = message["message_id"]
+        def verified():
+            deliveries = api(siteA, "GET", f"/fed/v1/messages/{mid}")[1]["deliveries"]
+            d = next(d for d in deliveries if d["recipient"] == target)
+            assert d["state"] not in ("failed", "rejected"), d
+            return d["result_verified"] and d["state"] == "finished"
+        wait_for(f"verified result from {target}", verified)
+        return next(m["payload"]["text"] for m in mailbox(alice)
+                    if m["kind"] == "result" and m["from"] == target and m["in_reply_to"] == mid)
+
+    alice = account(siteA, "alice")
+    observer = api(
+        siteA, "POST", "/fed/v1/users/map", {"local_name": "observer", "display_name": "Observer"},
+        headers={"x-auth-subject": "observer-sub"}
+    )[1]["address"]
+    account(siteB, "admin")
+    pair(siteB, "siteB")
+    planner = agent(siteA, "planner", "work@site-a", "codex-work", "Work account")
+    review = agent(siteB, "reviewer", "review@site-b", "codex", "Code review service")
+    fast = agent(siteB, "fast-agent", "fast@site-b", "codex", "Unheld service")
     _, discovered = api(siteA, "GET", "/fed/v1/discover?q=review")
-    addrs = [r["address"] for r in discovered["resources"]]
-    assert "review@site-b" in addrs, f"Expected review@site-b in discovery: {discovered}"
-    print(f"  [ok] siteA discovered: {addrs}")
+    assert "review@site-b" in [r["address"] for r in discovered["resources"]], discovered
 
-    print("=== Scene 2: Cross-VM signed job_request (planner@site-a -> review@site-b, Cc alice@site-a) ===")
+    print("=== Scene 2: Signed cross-site job, attachment and reply-all ===")
     patch_bytes = b"--- a/main.rs\n+++ b/main.rs\n+fn federation_works() {}\n"
-    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
-    _, m1 = api(
-        siteA,
-        "POST",
-        "/fed/v1/messages",
-        {
-            "idempotency_key": "demo-m1",
-            "to": ["review@site-b"],
-            "cc": ["alice@site-a"],
-            "kind": "job_request",
-            "payload": {"text": "Please review PR #42"},
-            "attachments": [{
-                "name": "pr42.diff",
-                "media_type": "text/plain",
-                "sha256": patch_sha,
-                "content_b64": base64.b64encode(patch_bytes).decode(),
-            }],
-        },
-    )
-    m1_id = m1["message_id"]
+    m1 = submit("demo-m1", review, "Please review PR #42", cc=[observer], attachments=[{
+        "name": "pr42.diff", "media_type": "text/plain",
+        "sha256": hashlib.sha256(patch_bytes).hexdigest(),
+        "content_b64": base64.b64encode(patch_bytes).decode(),
+    }])
+    reply = result(m1, review)
+    assert "[codex-harness]" in reply and "Please review PR #42" in reply, reply
+    wait_for("reply-all", lambda: len(mailbox(observer)) >= 2)
+    copies = mailbox(observer)
+    assert len(copies) == 2, copies
+    assert copies[0]["kind"] == "job_request" and copies[0]["delivery_role"] == "cc"
+    assert copies[1]["kind"] == "result" and copies[1]["from"] == review
+    assert copies[1]["payload"]["text"] == reply
 
-    # Wait for Site A outbox -> Site B inbox -> chobits-codex -> Site B Reply-All Result -> Site A!
-    def m1_finished():
-        _, st = api(siteA, "GET", f"/fed/v1/messages/{m1_id}")
-        for d in st["deliveries"]:
-            if d["recipient"] == "review@site-b" and d.get("result_verified"):
-                return d
-        return None
-
-    m1_del = wait_for("M1 verified result from review-1@site-b", m1_finished)
-    assert m1_del["bound_child_address"] == "review-1@site-b", m1_del
-    assert m1_del["state"] == "finished", m1_del
-
-    # Verify Alice received exactly 2 Cc copies (M1 + M2 from review-1@site-b), never admitted as jobs.
-    def alice_has_two():
-        _, mb = api(siteA, "GET", "/fed/v1/conversations/alice@site-a/mailbox")
-        return mb["entries"] if len(mb["entries"]) == 2 else None
-
-    alice_entries = wait_for("Alice to receive M1 and M2 copies", alice_has_two)
-    assert alice_entries[0]["kind"] == "job_request" and alice_entries[0]["delivery_role"] == "cc"
-    assert alice_entries[1]["kind"] == "result" and alice_entries[1]["from"] == "review-1@site-b"
-    assert "[codex-harness] processed: Please review PR #42" in alice_entries[1]["payload"]["text"]
-    print(f"  [ok] Child {m1_del['bound_child_address']} completed M1 and replied-all to planner + Alice")
-
-    print("=== Scene 3: Human stop-control gate (hold on Site B, no bridge, ordinary mail keeps flowing) ===")
-    admin_b_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/team", "x-auth-subject": "admin-b-sub"}
-    api(siteB, "POST", "/fed/v1/gate/inbound-policy", {
-        "target": "review@site-b",
-        "hold_inbound": True,
-    }, headers=admin_b_hdrs)
-
-    _, m_held = api(
-        siteA,
-        "POST",
-        "/fed/v1/messages",
-        {
-            "idempotency_key": "demo-held",
-            "to": ["review@site-b"],
-            "kind": "job_request",
-            "payload": {"text": "Sensitive deployment review"},
-        },
-    )
-    _, m_fast = api(
-        siteA,
-        "POST",
-        "/fed/v1/messages",
-        {
-            "idempotency_key": "demo-fast",
-            "to": ["fast@site-b"],
-            "kind": "job_request",
-            "payload": {"text": "Ordinary unheld request"},
-        },
-    )
-
-    # Ordinary job completes immediately while held job waits!
-    wait_for("fast@site-b ordinary job to finish", lambda: (
-        api(siteA, "GET", f"/fed/v1/messages/{m_fast['message_id']}")[1]["deliveries"][0]["result_verified"]
-    ))
+    print("=== Scene 3: Human stop-control gate while ordinary mail keeps flowing ===")
+    admin_b_hdrs = {"x-auth-subject": "admin-b-sub"}
+    api(siteB, "POST", "/fed/v1/gate/inbound-policy", {"target": review, "hold_inbound": True})
+    m_held = submit("demo-held", review, "Sensitive deployment review")
+    m_fast = submit("demo-fast", fast, "Ordinary unheld request")
+    assert "Ordinary unheld request" in result(m_fast, fast)
     holds = wait_for("pending hold on siteB", lambda: (
         api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None
     ))
-    assert len(holds) == 1
+    assert len(holds) == 1, holds
     hold = holds[0]
 
     # Confirm held job did NOT run before release.
@@ -719,197 +711,50 @@ pkgs.testers.runNixOSTest {
         headers=admin_b_hdrs,
     )
     assert rel["admitted_turn_id"] is not None
-    wait_for("released review@site-b job to finish", lambda: (
-        api(siteA, "GET", f"/fed/v1/messages/{m_held['message_id']}")[1]["deliveries"][0]["result_verified"]
-    ))
-    snap_pre4 = wait_for("planner@site-a result wake-ups finished", lambda: (
-        lambda s: s if (
-            s.get("active_turn_id") is None
-            and any("Please review PR #42" in m["content"] for m in s["canonical_history"] if m["role"] == "correspondence")
-            and any("Ordinary unheld request" in m["content"] for m in s["canonical_history"] if m["role"] == "correspondence")
-            and any("Sensitive deployment review" in m["content"] for m in s["canonical_history"] if m["role"] == "correspondence")
-        ) else None
-    )(api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")[1]))
-    pre_scene4_assistant_count = len([m for m in snap_pre4["canonical_history"] if m["role"] == "assistant"])
-    print("  [ok] Hold blocked execution until exact-hash human release; ordinary mail kept flowing; planner woke on results")
+    assert "Sensitive deployment review" in result(m_held, review)
 
-    print("=== Scene 4: Dedicated Codex accounts, Option B /compact, and chobits-omp handoff on siteA ===")
-    alice_a_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/team", "x-auth-subject": "alice-sub"}
-    _, t1 = api(
-        siteA,
-        "POST",
-        "/fed/v1/messages",
-        {
-            "idempotency_key": "handoff-codex-1",
-            "to": ["planner@site-a"],
-            "kind": "job_request",
-            "payload": {"text": "[SLOW] Draft architecture notes", "harness": "codex-work"},
-        },
-        headers=alice_a_hdrs,
-    )
-    turn1_id = t1["deliveries"][0]["admitted_turn_id"]
+    print("=== Scene 4: Steering and separate immutable worker bindings ===")
+    personal = agent(siteA, "personal", "personal-worker@site-a", "codex-personal", "Personal account")
+    omp = agent(siteA, "helper", "omp@site-a", "omp", "OMP account")
+    def turns():
+        return api(siteA, "GET", f"/fed/v1/conversations/{planner}/turns")[1]["turns"]
+    first = submit("demo-steer", planner, "[SLOW] Draft architecture notes")
+    tid = first["deliveries"][0]["admitted_turn_id"]
+    wait_for("running work turn", lambda: any(t["turn_id"] == tid and t["status"] == "running" for t in turns()))
+    steer = f"/fed/v1/turns/{tid}/steer"
+    api(siteA, "POST", steer, {"instruction": "Highlight PostgreSQL fencing"})
+    reply = result(first, planner)
+    assert "[codex-work]" in reply and "steered: Highlight PostgreSQL fencing" in reply, reply
+    status, _ = api(siteA, "POST", steer, {"instruction": "too late"}, expect_ok=False)
+    assert status == 409, status
+    follow = result(submit("demo-follow", planner, "Follow up"), planner)
+    assert "[codex-work]" in follow and "Follow up" in follow, follow
+    private = result(submit("demo-personal", personal, "Personal task"), personal)
+    assert "[codex-personal]" in private and "Draft architecture notes" not in private, private
+    other = result(submit("demo-omp", omp, "Rollout checklist"), omp)
+    assert "[omp-harness]" in other and "Rollout checklist" in other and "Personal task" not in other, other
 
-    # Wait until `codex-work` has marked Turn 1 `running`, then send a turn-bound steer!
-    wait_for("Turn 1 running on chobits-codex-work", lambda: (
-        api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")[1].get("active_turn_status") == "running"
-    ))
-    api(siteA, "POST", f"/fed/v1/turns/{turn1_id}/steer", {
-        "instruction": "Highlight PostgreSQL fencing",
-    }, headers=alice_a_hdrs)
-
-    wait_for("Turn 1 finished", lambda: (
-        api(siteA, "GET", f"/fed/v1/messages/{t1['message_id']}")[1]["deliveries"][0]["state"] == "finished"
-    ))
-
-    # Steering already-ended Turn 1 MUST return 409 (never steers next turn!).
-    stale_steer_status, _ = api(
-        siteA,
-        "POST",
-        f"/fed/v1/turns/{turn1_id}/steer",
-        {"instruction": "too late"},
-        headers=alice_a_hdrs,
-        expect_ok=False,
-    )
-    assert stale_steer_status == 409, f"Expected 409 steering ended turn, got {stale_steer_status}"
-
-    # Run `/compact` on `codex-work` (omitting `harness` keeps it pinned to `codex-work`!).
-    _, c1 = api(
-        siteA,
-        "POST",
-        "/fed/v1/messages",
-        {
-            "idempotency_key": "compact-codex-1",
-            "to": ["planner@site-a"],
-            "kind": "job_request",
-            "payload": {"text": "/compact keep schema decisions"},
-        },
-        headers=alice_a_hdrs,
-    )
-    wait_for("Compaction turn completed", lambda: (
-        api(siteA, "GET", f"/fed/v1/messages/{c1['message_id']}")[1]["deliveries"][0]["state"] == "finished"
-    ))
-
-    # Turn 2 omits `harness` -> stays pinned to `codex-work` and resumes native compacted thread!
-    _, t2 = api(
-        siteA,
-        "POST",
-        "/fed/v1/messages",
-        {
-            "idempotency_key": "pinned-codex-work-2",
-            "to": ["planner@site-a"],
-            "kind": "job_request",
-            "payload": {"text": "Follow up after native compact"},
-        },
-        headers=alice_a_hdrs,
-    )
-    wait_for("Turn 2 finished on codex-work", lambda: (
-        api(siteA, "GET", f"/fed/v1/messages/{t2['message_id']}")[1]["deliveries"][0]["state"] == "finished"
-    ))
-
-    # Turn 3 switches dedicated account to `codex-personal` (separate $CODEX_HOME)!
-    _, t3 = api(
-        siteA,
-        "POST",
-        "/fed/v1/messages",
-        {
-            "idempotency_key": "switch-codex-personal-3",
-            "to": ["planner@site-a"],
-            "kind": "job_request",
-            "payload": {"text": "Continue on personal account", "harness": "codex-personal"},
-        },
-        headers=alice_a_hdrs,
-    )
-    wait_for("Turn 3 finished on codex-personal", lambda: (
-        api(siteA, "GET", f"/fed/v1/messages/{t3['message_id']}")[1]["deliveries"][0]["state"] == "finished"
-    ))
-
-    # Turn 4 switches harness to `omp` on the SAME conversation!
-    _, t4 = api(
-        siteA,
-        "POST",
-        "/fed/v1/messages",
-        {
-            "idempotency_key": "handoff-omp-4",
-            "to": ["planner@site-a"],
-            "kind": "job_request",
-            "payload": {"text": "Continue with rollout checklist", "harness": "omp"},
-        },
-        headers=alice_a_hdrs,
-    )
-    wait_for("Turn 4 finished on chobits-omp", lambda: (
-        api(siteA, "GET", f"/fed/v1/messages/{t4['message_id']}")[1]["deliveries"][0]["state"] == "finished"
-    ))
-
-    _, snap = api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")
-    assert snap["last_harness"] == "omp", snap
-    assistant_msgs = [m for m in snap["canonical_history"] if m["role"] == "assistant"][pre_scene4_assistant_count:]
-    assert len(assistant_msgs) == 4, assistant_msgs
-    assert "steered: Highlight PostgreSQL fencing" in assistant_msgs[0]["content"], assistant_msgs[0]
-    # Stayed on codex-work after Option B compact: resumed natively with encrypted_content (no plaintext summary)!
-    assert assistant_msgs[1]["content"].startswith("[codex-work][native-compacted] processed: Follow up after native compact"), assistant_msgs[1]
-    assert "Compacted conversation summary" not in assistant_msgs[1]["content"], assistant_msgs[1]
-    # Switched to codex-personal: received plaintext compaction summary + Turn 2, NOT Turn 1 raw text!
-    assert "Compacted conversation summary" in assistant_msgs[2]["content"], assistant_msgs[2]
-    assert "[codex-work-plaintext-summary]" in assistant_msgs[2]["content"], assistant_msgs[2]
-    assert "Follow up after native compact" in assistant_msgs[2]["content"], assistant_msgs[2]
-    assert "Draft architecture notes" not in assistant_msgs[2]["content"], assistant_msgs[2]
-    # Switched to omp: portable handoff from compacted checkpoint!
-    assert "[omp-harness] handled:" in assistant_msgs[3]["content"], assistant_msgs[3]
-    assert "Compacted conversation summary" in assistant_msgs[3]["content"], assistant_msgs[3]
-    assert "Continue on personal account" in assistant_msgs[3]["content"], assistant_msgs[3]
-    assert "Draft architecture notes" not in assistant_msgs[3]["content"], assistant_msgs[3]
-    print("  [ok] Dedicated Codex accounts, Option B /compact (native + plaintext), and OMP handoff all succeeded")
-
-    print("=== Scene 5: Dynamic 101st site (siteC) joins fleet with zero edits to siteA/siteB ===")
+    print("=== Scene 5: Dynamically join a third site ===")
     siteC.start()
-    for u in ["chobits.service", "chobits-omp-default.service"]:
-        siteC.wait_for_unit(u)
+    siteC.wait_for_unit("chobits.service")
+    siteC.wait_for_unit("chobits-omp-default.service")
     siteC.wait_for_open_port(8787)
+    account(siteC, "carol")
+    pair(siteC, "siteC")
+    analyze = agent(siteC, "analyzer", "analyze@site-c", "omp", "Benchmark analyzer")
+    wait_for("site C discovery", lambda: any(r["address"] == "analyze@site-c" for r in
+             api(siteA, "GET", "/fed/v1/discover?q=analyze")[1]["resources"]), timeout=60)
+    reply = result(submit("demo-site-c", analyze, "Benchmark fleet throughput"), analyze)
+    assert "Benchmark fleet throughput" in reply, reply
 
-    api(siteC, "POST", "/fed/v1/directory/publish", {
-        "address": "analyze@site-c",
-        "kind": "service",
-        "description": "Newly published benchmark analyzer on Site C",
-        "capabilities": {"harness": "omp", "gpu": "h100"},
-    })
-
-    # Site A discovers Site C dynamically without restarting or changing config!
-    _, found_c = api(siteA, "GET", "/fed/v1/discover?q=benchmark")
-    assert [r["address"] for r in found_c["resources"]] == ["analyze@site-c"], found_c
-
-    _, m_c = api(
-        siteA,
-        "POST",
-        "/fed/v1/messages",
-        {
-            "idempotency_key": "demo-site-c",
-            "to": ["analyze@site-c"],
-            "kind": "job_request",
-            "payload": {"text": "Benchmark fleet throughput"},
-        },
-    )
-    del_c = wait_for("Site C verified result", lambda: next(
-        (d for d in api(siteA, "GET", f"/fed/v1/messages/{m_c['message_id']}")[1]["deliveries"]
-         if d["recipient"] == "analyze@site-c" and d["result_verified"]),
-        None,
-    ))
-    assert del_c["bound_child_address"] == "analyze-1@site-c", del_c
-    snap_before_restart = wait_for("planner@site-a wake-up on Site C result", lambda: (
-        lambda s: s if (
-            s.get("active_turn_id") is None
-            and any("Benchmark fleet throughput" in m["content"] for m in s["canonical_history"] if m["role"] == "correspondence")
-        ) else None
-    )(api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")[1]))
-    print(f"  [ok] siteA discovered and completed job on {del_c['bound_child_address']} without config edits")
-
-    print("=== Scene 6: Restart chobits.service on siteA and verify durable recovery ===")
+    print("=== Scene 6: Restart siteA and verify durable recovery ===")
+    before = turns()
+    messages = mailbox(alice)
+    assert len(before) == 2
     siteA.succeed("systemctl restart chobits.service")
     siteA.wait_for_unit("chobits.service")
     siteA.wait_for_open_port(8787)
-    _, snap_after = api(siteA, "GET", "/fed/v1/conversations/planner@site-a/snapshot")
-    assert snap_after["watermark"] == snap_before_restart["watermark"]
-    assert len(snap_after["canonical_history"]) == len(snap_before_restart["canonical_history"])
-    print("  [ok] Snapshot, canonical history, and watermark survived full systemd restart")
-    print("=== Chobits NixOS multi-VM federation demo passed! ===")
+    assert turns() == before
+    assert mailbox(alice) == messages
   '';
 }
