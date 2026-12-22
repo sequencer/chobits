@@ -250,7 +250,7 @@ Claims the oldest eligible `queued` Turn whose Conversation's immutable `harness
   "lease_expires_at": "2026-12-15T07:15:30Z"
 }
 ```
-(`ClaimedTurn.agent_token` is `""` in `local` mode or an attempt-scoped read-only bearer token in `federation` mode. `thread_context[]` carries bounded server-filtered unseen `ThreadContextPost` records in chronological ascending `seq` order, including approved unseen posts before or after `studio_post_seq`, capped at `<= 50` posts / `<= 64 KiB` with `omitted_thread_context_count` recording any truncated older posts.)
+(`ClaimedTurn.agent_token` is `""` in `local` mode or an attempt-scoped read-only bearer token in `federation` mode. `thread_context[]` carries bounded server-filtered unseen `ThreadContextPost` records in chronological ascending `seq` order, including approved unseen posts before or after `studio_post_seq`, capped at `<= 50` posts / `<= 64 KiB` with `omitted_thread_context_count` recording posts omitted by the cap.)
 
 ```pseudocode
 function worker_claim_loop(config: WorkerConfig, adapter: HarnessAdapter):
@@ -690,7 +690,7 @@ function build_turn_prompt(server_url: string, claimed: ClaimedTurn) -> string:
     if snap.thread_context is non-empty or snap.omitted_thread_context_count > 0:
         tc_lines = ["Thread #" + meta["studio_thread_iid"] + " (" + meta["studio_thread_title"] + ") — unseen thread context since your last turn (chronological):"]
         if snap.omitted_thread_context_count > 0:
-            tc_lines.append("[" + snap.omitted_thread_context_count + " older unseen post(s) omitted due to context cap; GET {server_url}/fed/v1/threads/" + meta["studio_thread_id"] + " for full history]")
+            tc_lines.append("[" + snap.omitted_thread_context_count + " unseen post(s) omitted due to context cap; GET {server_url}/fed/v1/threads/" + meta["studio_thread_id"] + " for full history]")
         for p in snap.thread_context:
             // Includes approved unseen posts both before and after studio_post_seq in ascending seq order.
             reply_tag = (" (reply to #" + p.in_reply_to + ")" if p.in_reply_to is not null else "")
@@ -703,7 +703,7 @@ function build_turn_prompt(server_url: string, claimed: ClaimedTurn) -> string:
     sections.append(body_text)
 
     if snap.studio_collaboration_note:
-        sections.append("[Studio Collaboration Note: You share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]")
+        sections.append("[Studio Collaboration Note: You share this thread workspace and context with other participants. Post new evidence, a decision, a correction, or a request for action. Keep routine progress in run status. Check the requested acceptance criteria before claiming completion. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]")
 
     // Always list full attachment metadata (name, size_bytes, media_type, sha256, url) even when also referenced inline.
     if all_attachments is non-empty:

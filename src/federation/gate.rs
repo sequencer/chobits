@@ -70,6 +70,13 @@ pub struct StudioWakeContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StudioDependency {
+    Ready,
+    Waiting,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevalidateMetadataResult {
     Ok(InputSnapshot),
     ParticipantEvicted(String),
@@ -1205,118 +1212,220 @@ impl FederationEngine {
         Ok(hold_id)
     }
 
-    /// Materialize lazy context holds for unseen `Hold`-tier posts in `thread_id` for `target_conv` (§4.2, §7.3).
-    pub(crate) async fn materialize_lazy_context_holds_for_wake_tx(
+    /// Studio transports peer replies on behalf of their creator. A creator's
+    /// allow rule cannot override a restriction naming the actual post author.
+    pub(crate) async fn explicit_peer_hold_tx(
         &self,
         tx: &mut SqliteConnection,
-        thread_id: &str,
-        target_conv: &Address,
-        triggered_by_seq: Option<i64>,
-        now: DateTime<Utc>,
-    ) -> FedResult<Vec<HoldRecord>> {
-        let part_rows = sqlx::query(
-            "SELECT address, last_seen_post_seq, consumed_post_seqs
-             FROM studio_thread_participants
-             WHERE thread_id = $1",
+        ctx: Option<&StudioWakeContext>,
+        target: &Address,
+    ) -> FedResult<bool> {
+        use crate::federation::peering::{AgentAccessDecision, evaluate_policy_rule};
+
+        let Some(ctx) = ctx.filter(|c| c.triggered_by_agent && c.wake_mode == "thread_wake") else {
+            return Ok(false);
+        };
+        let author: String = sqlx::query_scalar(
+            "SELECT author FROM studio_thread_posts WHERE thread_id = $1 AND seq = $2",
         )
-        .bind(thread_id)
-        .fetch_all(&mut *tx)
+        .bind(&ctx.thread_id)
+        .bind(ctx.post_seq)
+        .fetch_one(&mut *tx)
         .await?;
-
-        let mut last_seen = 0i64;
-        let mut consumed: HashSet<i64> = HashSet::new();
-        let mut found_part = false;
-        for pr in part_rows {
-            if let Ok(addr) = Address::from_str(pr.get::<&str, _>(0))
-                && same_account_id(&addr, target_conv)
-            {
-                found_part = true;
-                last_seen = pr.get(1);
-                let arr: Vec<i64> =
-                    serde_json::from_str(pr.get::<&str, _>(2)).unwrap_or_default();
-                consumed.extend(arr);
-                break;
-            }
-        }
-        if !found_part {
-            return Ok(Vec::new());
-        }
-
-        let unseen_posts = sqlx::query(
-            "SELECT seq, author FROM studio_thread_posts
-             WHERE thread_id = $1 AND seq > $2
-             ORDER BY seq ASC",
-        )
-        .bind(thread_id)
-        .bind(last_seen)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut pending_holds = Vec::new();
-        for post in unseen_posts {
-            let p_seq: i64 = post.get(0);
-            if Some(p_seq) == triggered_by_seq || consumed.contains(&p_seq) {
-                continue;
-            }
-            let Ok(author) = Address::from_str(post.get::<&str, _>(1)) else {
-                continue;
-            };
-            if same_account_id(&author, target_conv) {
-                continue;
-            }
-
-            // Check existing holds / pending requests for (thread_id, p_seq, target_conv).
-            let existing_holds = self
-                .list_holds_for_thread_post_tx(tx, thread_id, p_seq, target_conv)
-                .await?;
-            if let Some(pending) = existing_holds.iter().find(|h| h.status == "pending") {
-                pending_holds.push(pending.clone());
-                continue;
-            }
-            if existing_holds
-                .iter()
-                .any(|h| matches!(h.status.as_str(), "released" | "rejected" | "invalidated"))
-            {
-                continue;
-            }
-            if self
-                .has_any_pending_request_for_thread_post_tx(tx, thread_id, p_seq, target_conv)
-                .await?
-            {
-                continue;
-            }
-
-            let decision = self
-                .evaluate_inbound_access_tx(tx, target_conv, &author, None, None, now)
-                .await?;
-            if matches!(decision, crate::federation::peering::AgentAccessDecision::Hold { .. }) {
-                let local_share = author.site == self.site_id()
-                    && target_conv.site == self.site_id()
-                    && self
-                        .has_active_local_gate_share_tx(tx, target_conv, &author, now)
-                        .await?;
-                if !local_share {
-                    let hid = self
-                        .create_lazy_context_hold_tx(tx, thread_id, p_seq, target_conv, &author, now)
-                        .await?;
-                    if let Some(loaded) = self.load_hold_record_tx(tx, &hid.to_string()).await? {
-                        pending_holds.push(loaded);
+        let author = Address::from_str(&author)?;
+        let Some(conv) = self.load_agent_config_tx(tx, target).await? else {
+            return Err(FedError::Forbidden("Unknown peer target".into()));
+        };
+        let mut hold = false;
+        for resource in [&conv.worker_address, target] {
+            if let Some(policy) = self.load_agent_policy_tx(tx, resource).await? {
+                match evaluate_policy_rule(&policy, self.site_id(), target, &author, None, None) {
+                    AgentAccessDecision::Reject { reason } => {
+                        return Err(FedError::Forbidden(reason));
                     }
+                    AgentAccessDecision::Hold { .. } => {
+                        hold |= address_matches_any(&author, &policy.hold);
+                    }
+                    AgentAccessDecision::Allow { .. } => {}
                 }
             }
         }
-        Ok(pending_holds)
+        Ok(hold)
     }
 
-    /// Check whether `pr_id` has any pending causal ancestor holds or held/waiting ancestor requests (§4.2, §4.3).
+    /// A project owner may opt their own local agents into routine text exchange.
+    /// Check the actual post author separately from Studio's transport principal.
+    /// This grant never overrides a worker rule or an explicit agent hold.
+    pub(crate) async fn trusted_project_peer_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &str,
+        seq: i64,
+        target: &Address,
+        transport: Option<&Address>,
+    ) -> FedResult<bool> {
+        use crate::federation::peering::{AgentAccessDecision, evaluate_policy_rule};
+
+        if target.site != self.site_id() {
+            return Ok(false);
+        }
+        let row = sqlx::query(
+            "SELECT p.author, j.creator, dst.worker_address
+             FROM studio_thread_posts p
+             JOIN studio_threads t ON t.id = p.thread_id
+             JOIN studio_projects j ON j.id = t.project_id AND j.site_id = t.site_id
+             JOIN studio_agents src ON src.address = p.author AND src.site_id = j.site_id
+             JOIN studio_agents dst ON dst.address = $4 AND dst.site_id = j.site_id
+             JOIN studio_thread_participants a ON a.thread_id = t.id AND a.address = src.address
+             JOIN studio_thread_participants b ON b.thread_id = t.id AND b.address = dst.address
+             JOIN fed_correspondents c ON c.site_id = j.site_id AND c.address = dst.address
+             WHERE t.site_id = $1 AND t.host_site = $1 AND t.id = $2 AND p.seq = $3
+               AND j.status = 'active' AND j.trust_local_peers = 1 AND t.status = 'open'
+               AND src.creator_address = j.creator AND dst.creator_address = j.creator
+               AND src.archived = 0 AND dst.archived = 0 AND src.agent_id <> dst.agent_id
+               AND COALESCE(a.trigger_policy, '') <> 'read' AND c.hold_inbound = 0
+               AND json_array_length(p.attachments_json) = 0",
+        )
+        .bind(self.site_id())
+        .bind(thread)
+        .bind(seq)
+        .bind(target.as_canonical())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let author = Address::from_str(row.get::<&str, _>(0))?;
+        let owner = Address::from_str(row.get::<&str, _>(1))?;
+        let worker = Address::from_str(row.get::<&str, _>(2))?;
+        if author.site != self.site_id()
+            || owner.site != self.site_id()
+            || transport.is_some_and(|t| !same_account_id(t, &owner))
+        {
+            return Ok(false);
+        }
+        let worker_policy = self.load_agent_policy_tx(tx, &worker).await?;
+        let agent_policy = self.load_agent_policy_tx(tx, target).await?;
+        for sender in [&author, &owner] {
+            if let Some(policy) = &worker_policy
+                && !matches!(
+                    evaluate_policy_rule(policy, self.site_id(), target, sender, None, None),
+                    AgentAccessDecision::Allow { .. }
+                )
+            {
+                return Ok(false);
+            }
+            if let Some(policy) = &agent_policy {
+                match evaluate_policy_rule(policy, self.site_id(), target, sender, None, None) {
+                    AgentAccessDecision::Allow { .. } => {}
+                    AgentAccessDecision::Hold { .. }
+                        if !address_matches_any(sender, &policy.hold)
+                            && address_matches_any(&owner, &policy.approvers) => {}
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Suppress unresolved branches from both passive delivery and Studio reads.
+    /// Recursive traversal includes descendants even below the participant cursor.
+    pub(crate) async fn blocked_studio_posts_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread_id: &str,
+        target: &Address,
+    ) -> FedResult<HashSet<i64>> {
+        let blocked: Vec<i64> = sqlx::query_scalar(
+            "WITH RECURSIVE blocked(seq) AS (
+                SELECT thread_post_seq FROM fed_holds
+                WHERE site_id = $1 AND thread_id = $2 AND target_address = $3
+                  AND direction = 'inbound' AND status IN ('pending', 'rejected')
+                UNION
+                SELECT r.triggered_by_seq FROM studio_thread_runs r
+                JOIN fed_pending_requests pr ON pr.id = r.pending_request_id
+                WHERE r.thread_id = $2 AND r.agent = $3 AND r.kind = 'thread_wake'
+                  AND pr.status IN ('held', 'withdrawn', 'expired', 'rejected')
+                UNION
+                SELECT p.seq FROM studio_thread_posts p JOIN blocked b ON p.in_reply_to = b.seq
+                WHERE p.thread_id = $2
+             ) SELECT seq FROM blocked WHERE seq IS NOT NULL",
+        )
+        .bind(self.site_id())
+        .bind(thread_id)
+        .bind(target.as_canonical())
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok(blocked.into_iter().collect())
+    }
+
+    /// Studio permission dependencies follow the actual reply path only. Unrelated
+    /// unseen posts are independently filtered when assembling the input.
+    pub(crate) async fn studio_reply_dependency_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        ctx: &StudioWakeContext,
+        target: &Address,
+        now: DateTime<Utc>,
+    ) -> FedResult<StudioDependency> {
+        let mut parent = ctx.in_reply_to;
+        let mut child = ctx.post_seq;
+        while let Some(seq) = parent {
+            if seq >= child {
+                return Ok(StudioDependency::Unavailable);
+            }
+            let row = sqlx::query(
+                "SELECT in_reply_to, author FROM studio_thread_posts WHERE thread_id = $1 AND seq = $2",
+            )
+            .bind(&ctx.thread_id)
+            .bind(seq)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                return Ok(StudioDependency::Unavailable);
+            };
+            let author = Address::from_str(row.get::<&str, _>(1))?;
+            if !same_account_id(&author, target) {
+                match self
+                    .evaluate_unseen_post_for_agent_tx(
+                        tx,
+                        &ctx.thread_id,
+                        target,
+                        seq,
+                        &author,
+                        None,
+                        now,
+                    )
+                    .await?
+                {
+                    "held" => return Ok(StudioDependency::Waiting),
+                    "eligible" => {}
+                    _ => return Ok(StudioDependency::Unavailable),
+                }
+                // A queued parent imposes ordering only. It never creates a hold.
+                if self
+                    .has_open_pending_request_for_thread_post_tx(tx, &ctx.thread_id, seq, target)
+                    .await?
+                {
+                    return Ok(StudioDependency::Waiting);
+                }
+            }
+            child = seq;
+            parent = row.get(0);
+        }
+        Ok(StudioDependency::Ready)
+    }
+
+    /// For ordinary mail, queued ancestors affect admission order only.
     pub(crate) async fn pending_causal_ancestors_for_request_tx(
         &self,
         tx: &mut SqliteConnection,
         pr_id: Uuid,
         conv_addr: &Address,
+        include_waiting: bool,
     ) -> FedResult<bool> {
         let pr_row = sqlx::query(
-            "SELECT origin_site, message_id, local_studio_ctx
+            "SELECT origin_site, message_id
              FROM fed_pending_requests WHERE id = $1",
         )
         .bind(pr_id.to_string())
@@ -1327,65 +1436,6 @@ impl FederationEngine {
         };
         let origin_site: String = pr_row.get(0);
         let message_id: String = pr_row.get(1);
-        let studio_ctx_raw: Option<String> = pr_row.get(2);
-        let studio_ctx: Option<StudioWakeContext> = studio_ctx_raw
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|s| serde_json::from_str(s).ok());
-
-        // 1. Studio Thread reply ancestry + lazy unseen context holds.
-        if let Some(ref ctx) = studio_ctx {
-            let mut cur_seq = ctx.in_reply_to;
-            let mut steps = 0usize;
-            while let Some(parent_seq) = cur_seq
-                && steps < MAX_REPLY_ANCESTOR_WALK
-            {
-                let holds = self
-                    .list_holds_for_thread_post_tx(tx, &ctx.thread_id, parent_seq, conv_addr)
-                    .await?;
-                if holds.iter().any(|h| h.status == "pending") {
-                    return Ok(true);
-                }
-                if self
-                    .has_open_pending_request_for_thread_post_tx(
-                        tx,
-                        &ctx.thread_id,
-                        parent_seq,
-                        conv_addr,
-                        Some(pr_id),
-                    )
-                    .await?
-                {
-                    return Ok(true);
-                }
-                let next_parent: Option<Option<i64>> = sqlx::query_scalar(
-                    "SELECT in_reply_to FROM studio_thread_posts
-                     WHERE thread_id = $1 AND seq = $2",
-                )
-                .bind(&ctx.thread_id)
-                .bind(parent_seq)
-                .fetch_optional(&mut *tx)
-                .await?;
-                cur_seq = match next_parent {
-                    Some(Some(p)) if p < parent_seq => Some(p),
-                    _ => None,
-                };
-                steps += 1;
-            }
-
-            let lazy = self
-                .materialize_lazy_context_holds_for_wake_tx(
-                    tx,
-                    &ctx.thread_id,
-                    conv_addr,
-                    Some(ctx.post_seq),
-                    Utc::now(),
-                )
-                .await?;
-            if !lazy.is_empty() {
-                return Ok(true);
-            }
-        }
 
         // 2. Envelope reply-chain ancestry (`in_reply_to` and `references`).
         if let Some(start_env) = self.load_envelope_tx(tx, &origin_site, &message_id).await? {
@@ -1414,7 +1464,13 @@ impl FederationEngine {
                     return Ok(true);
                 }
                 if self
-                    .has_open_pending_request_for_message_tx(tx, &msg_id, conv_addr, Some(pr_id))
+                    .has_open_pending_request_for_message_tx(
+                        tx,
+                        &msg_id,
+                        conv_addr,
+                        Some(pr_id),
+                        include_waiting,
+                    )
                     .await?
                 {
                     return Ok(true);
@@ -1490,7 +1546,7 @@ impl FederationEngine {
                     break;
                 }
                 let parent_row = sqlx::query(
-                    "SELECT in_reply_to FROM studio_thread_posts WHERE thread_id = $1 AND seq = $2",
+                    "SELECT in_reply_to, author FROM studio_thread_posts WHERE thread_id = $1 AND seq = $2",
                 )
                 .bind(tid)
                 .bind(parent_seq)
@@ -1499,6 +1555,18 @@ impl FederationEngine {
                 let Some(parent_row) = parent_row else {
                     break;
                 };
+                // Only materialize lazy holds for ancestors of this specific reply.
+                let author = Address::from_str(parent_row.get::<&str, _>(1))?;
+                self.evaluate_unseen_post_for_agent_tx(
+                    tx,
+                    tid,
+                    &target_conv,
+                    parent_seq,
+                    &author,
+                    None,
+                    now,
+                )
+                .await?;
                 if let Some(cur_hold) = self
                     .latest_inbound_hold_for_thread_post_tx(tx, tid, parent_seq, &target_conv)
                     .await?
@@ -1524,14 +1592,6 @@ impl FederationEngine {
                 steps += 1;
             }
 
-            for ch in self
-                .materialize_lazy_context_holds_for_wake_tx(tx, tid, &target_conv, Some(seq), now)
-                .await?
-            {
-                if seen_hold_ids.insert(ch.id) {
-                    pending_ancestors.push(ch);
-                }
-            }
         }
 
         // 2. Envelope reply-chain ancestry (`in_reply_to` before `references`).
@@ -1601,23 +1661,20 @@ impl FederationEngine {
         Ok((pending_ancestors, rejected_ancestors))
     }
 
-    /// Cascade causal hold downward to any already-`'waiting'` reply-chain descendants (§4.2).
+    /// Cascade actual holds through ordinary mail only. Studio waits on the original hold.
     pub(crate) async fn cascade_causal_hold_to_waiting_descendants_tx(
         &self,
         tx: &mut SqliteConnection,
-        origin_site: &str,
         message_id: &str,
-        thread_id: Option<&str>,
-        thread_post_seq: Option<i64>,
         target_conv: &Address,
         now: DateTime<Utc>,
     ) -> FedResult<()> {
         let waiting_rows = sqlx::query(
             "SELECT id, delivery_seq, origin_site, message_id, target_address,
-                    conversation_address, local_studio_ctx, current_revision,
+                    conversation_address, current_revision,
                     authorized_content_hash, recipients_hash, effective_attachments_hash, expires_at
              FROM fed_pending_requests
-             WHERE site_id = $1 AND status = 'waiting'",
+             WHERE site_id = $1 AND status = 'waiting' AND local_studio_ctx IS NULL",
         )
         .bind(self.site_id())
         .fetch_all(&mut *tx)
@@ -1636,43 +1693,8 @@ impl FederationEngine {
             let pr_id_str: String = r.get(0);
             let pr_origin: String = r.get(2);
             let pr_msg: String = r.get(3);
-            let studio_ctx_raw: Option<String> = r.get(6);
-            let studio_ctx: Option<StudioWakeContext> = studio_ctx_raw
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .and_then(|s| serde_json::from_str(s).ok());
-
             let mut is_descendant = false;
-            if let (Some(tid), Some(anc_seq), Some(ctx)) = (thread_id, thread_post_seq, &studio_ctx)
-                && ctx.thread_id == tid
-            {
-                let mut cur = ctx.in_reply_to;
-                let mut steps = 0usize;
-                while let Some(p_seq) = cur
-                    && steps < MAX_REPLY_ANCESTOR_WALK
-                {
-                    if p_seq == anc_seq {
-                        is_descendant = true;
-                        break;
-                    }
-                    let next: Option<Option<i64>> = sqlx::query_scalar(
-                        "SELECT in_reply_to FROM studio_thread_posts WHERE thread_id = $1 AND seq = $2",
-                    )
-                    .bind(tid)
-                    .bind(p_seq)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    cur = match next {
-                        Some(Some(n)) if n < p_seq => Some(n),
-                        _ => None,
-                    };
-                    steps += 1;
-                }
-            }
-
-            if !is_descendant
-                && let Some(env) = self.load_envelope_tx(tx, &pr_origin, &pr_msg).await?
-            {
+            if let Some(env) = self.load_envelope_tx(tx, &pr_origin, &pr_msg).await? {
                 let mut queue: VecDeque<String> = VecDeque::new();
                 if let Some(ref ir) = env.in_reply_to {
                     queue.push_back(ir.clone());
@@ -1718,11 +1740,11 @@ impl FederationEngine {
             }
 
             let delivery_seq: i64 = r.get(1);
-            let rev: i64 = r.get(7);
-            let auth_hash: String = r.get(8);
-            let recip_hash: String = r.get(9);
-            let att_hash: String = r.get(10);
-            let expires_at: Option<i64> = r.get(11);
+            let rev: i64 = r.get(6);
+            let auth_hash: String = r.get(7);
+            let recip_hash: String = r.get(8);
+            let att_hash: String = r.get(9);
+            let expires_at: Option<i64> = r.get(10);
 
             sqlx::query(
                 "UPDATE fed_pending_requests
@@ -1735,16 +1757,14 @@ impl FederationEngine {
             .await?;
 
             let new_hold_id = Uuid::new_v4().to_string();
-            let tid_opt = studio_ctx.as_ref().map(|c| c.thread_id.clone());
-            let tseq_opt = studio_ctx.as_ref().map(|c| c.post_seq);
             sqlx::query(
                 "INSERT INTO fed_holds
                     (id, site_id, direction, origin_site, message_id, delivery_seq,
                      pending_request_id, target_address, revision, authorized_content_hash,
-                     recipients_hash, attachments_hash, manual_hold, thread_id, thread_post_seq,
+                     recipients_hash, attachments_hash, manual_hold,
                      expires_at, reason, status, created_at)
-                 VALUES ($1, $2, 'inbound', $3, $4, $5, $6, $7, $8, $9, $10, $11, 0, $12, $13, $14,
-                         'Ancestor correspondence in reply chain awaits approval', 'pending', $15)",
+                 VALUES ($1, $2, 'inbound', $3, $4, $5, $6, $7, $8, $9, $10, $11, 0, $12,
+                         'Ancestor correspondence in reply chain awaits approval', 'pending', $13)",
             )
             .bind(&new_hold_id)
             .bind(self.site_id())
@@ -1757,8 +1777,6 @@ impl FederationEngine {
             .bind(&auth_hash)
             .bind(&recip_hash)
             .bind(&att_hash)
-            .bind(tid_opt.as_deref())
-            .bind(tseq_opt)
             .bind(expires_at)
             .bind(dt_to_ms(now))
             .execute(&mut *tx)
@@ -1780,7 +1798,6 @@ impl FederationEngine {
                     now,
                 )
                 .await?;
-            let _ = origin_site;
         }
         Ok(())
     }
@@ -1953,10 +1970,7 @@ impl FederationEngine {
 
                 self.cascade_causal_hold_to_waiting_descendants_tx(
                     &mut *tx,
-                    &origin_site,
                     &message_id,
-                    candidate_hold.thread_id.as_deref(),
-                    candidate_hold.thread_post_seq,
                     &target_conv,
                     now,
                 )
@@ -2115,10 +2129,7 @@ impl FederationEngine {
 
                 self.cascade_causal_hold_to_waiting_descendants_tx(
                     &mut *tx,
-                    &origin_site,
                     &message_id,
-                    None,
-                    None,
                     &target_conv,
                     now,
                 )
@@ -2440,7 +2451,15 @@ impl FederationEngine {
             )
             .await?;
 
+            let next = if target_hold.thread_id.is_some() {
+                self.admit_next_turn_tx(&mut *tx, &target_conv, now).await?
+            } else {
+                None
+            };
             tx.commit().await?;
+            if next.is_some() {
+                self.notify_turn_queued();
+            }
             if pushed_receipt {
                 self.notify_outbox();
             }
@@ -2450,7 +2469,7 @@ impl FederationEngine {
                 hold_id,
                 status: "rejected".into(),
                 released_hold_ids: Vec::new(),
-                admitted_turn_id: None,
+                admitted_turn_id: next,
                 dispatched_remote: false,
             });
         }
@@ -3121,84 +3140,26 @@ impl FederationEngine {
         Ok(out)
     }
 
-    async fn has_any_pending_request_for_thread_post_tx(
-        &self,
-        conn: &mut SqliteConnection,
-        thread_id: &str,
-        post_seq: i64,
-        target_conv: &Address,
-    ) -> FedResult<bool> {
-        let rows = sqlx::query(
-            "SELECT conversation_address, target_address, local_studio_ctx
-             FROM fed_pending_requests
-             WHERE site_id = $1 AND local_studio_ctx IS NOT NULL",
-        )
-        .bind(self.site_id())
-        .fetch_all(&mut *conn)
-        .await?;
-        for r in rows {
-            let Some(ctx_s) = r.get::<Option<String>, _>(2) else {
-                continue;
-            };
-            let Ok(ctx) = serde_json::from_str::<StudioWakeContext>(&ctx_s) else {
-                continue;
-            };
-            if ctx.thread_id != thread_id || ctx.post_seq != post_seq {
-                continue;
-            }
-            let eff = r
-                .get::<Option<String>, _>(0)
-                .unwrap_or_else(|| r.get::<String, _>(1));
-            if let Ok(addr) = Address::from_str(&eff)
-                && same_account_id(&addr, target_conv)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     async fn has_open_pending_request_for_thread_post_tx(
         &self,
         conn: &mut SqliteConnection,
         thread_id: &str,
         post_seq: i64,
         target_conv: &Address,
-        exclude_pr: Option<Uuid>,
     ) -> FedResult<bool> {
-        let rows = sqlx::query(
-            "SELECT id, conversation_address, target_address, local_studio_ctx
-             FROM fed_pending_requests
-             WHERE site_id = $1 AND status IN ('held', 'waiting') AND local_studio_ctx IS NOT NULL",
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM fed_pending_requests
+              WHERE site_id = $1 AND status IN ('held', 'waiting')
+                AND COALESCE(conversation_address, target_address) = $2
+                AND json_extract(local_studio_ctx, '$.thread_id') = $3
+                AND json_extract(local_studio_ctx, '$.post_seq') = $4)",
         )
         .bind(self.site_id())
-        .fetch_all(&mut *conn)
-        .await?;
-        for r in rows {
-            if let Some(ex) = exclude_pr
-                && r.get::<String, _>(0) == ex.to_string()
-            {
-                continue;
-            }
-            let Some(ctx_s) = r.get::<Option<String>, _>(3) else {
-                continue;
-            };
-            let Ok(ctx) = serde_json::from_str::<StudioWakeContext>(&ctx_s) else {
-                continue;
-            };
-            if ctx.thread_id != thread_id || ctx.post_seq != post_seq {
-                continue;
-            }
-            let eff = r
-                .get::<Option<String>, _>(1)
-                .unwrap_or_else(|| r.get::<String, _>(2));
-            if let Ok(addr) = Address::from_str(&eff)
-                && same_account_id(&addr, target_conv)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        .bind(target_conv.as_canonical())
+        .bind(thread_id)
+        .bind(post_seq)
+        .fetch_one(&mut *conn)
+        .await?)
     }
 
     async fn post_request_is_terminal_non_admitted_tx(
@@ -3249,14 +3210,16 @@ impl FederationEngine {
         message_id: &str,
         target_conv: &Address,
         exclude_pr: Option<Uuid>,
+        include_waiting: bool,
     ) -> FedResult<bool> {
         let rows = sqlx::query(
             "SELECT id, conversation_address, target_address
              FROM fed_pending_requests
-             WHERE site_id = $1 AND message_id = $2 AND status IN ('held', 'waiting')",
+             WHERE site_id = $1 AND message_id = $2 AND (status = 'held' OR ($3 AND status = 'waiting'))",
         )
         .bind(self.site_id())
         .bind(message_id)
+        .bind(include_waiting)
         .fetch_all(&mut *conn)
         .await?;
         for r in rows {

@@ -147,6 +147,7 @@ pub struct RemoteControlBody {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioWakeSubmitResult {
+    pub status: String,
     pub message_id: String,
     pub delivery_seq: i64,
     pub pending_request_id: Uuid,
@@ -1439,6 +1440,7 @@ impl FederationEngine {
         })?;
 
         Ok(StudioWakeSubmitResult {
+            status: receipt.status,
             message_id,
             delivery_seq,
             pending_request_id,
@@ -2011,6 +2013,11 @@ impl FederationEngine {
             return Err(FedError::Forbidden(reason.clone()));
         }
 
+        let force_hold = force_hold
+            || self
+                .explicit_peer_hold_tx(tx, local_studio_ctx, effective_recipient)
+                .await?;
+
         // 5. Persist verbatim signed envelope and CommittedBlobs metadata.
         if let Some(existing_hash) = sqlx::query_scalar::<_, String>(
             "SELECT content_hash FROM fed_envelopes
@@ -2208,13 +2215,52 @@ impl FederationEngine {
             .execute(&mut *tx)
             .await?;
 
-            let has_causal_ancestors = self
-                .pending_causal_ancestors_for_request_tx(&mut *tx, request_id, effective_recipient)
-                .await?;
+            let has_causal_ancestors = local_studio_ctx.is_none()
+                && self
+                    .pending_causal_ancestors_for_request_tx(
+                        tx,
+                        request_id,
+                        effective_recipient,
+                        false,
+                    )
+                    .await?;
             let routine_hold =
                 matches!(access_decision, AgentAccessDecision::Hold { .. }) || hold_inbound;
-            let needs_approval =
-                force_hold || (routine_hold && !local_gate_share_active) || has_causal_ancestors;
+            // Project trust can waive only an unmatched, text-only local peer hold.
+            // Edits always go through normal authorization on their new revision.
+            let peer_waived = routine_hold
+                && !local_gate_share_active
+                && !hold_inbound
+                && !force_hold
+                && perm_auth.requested_override.is_none()
+                && env.origin_site == self.site_id()
+                && env.attachments.is_empty()
+                && env.invoked_by.is_none()
+                && env.sponsored_by.is_none()
+                && if let Some(ctx) = local_studio_ctx
+                    && ctx.triggered_by_agent
+                    && ctx.wake_mode == "thread_wake"
+                {
+                    self.trusted_project_peer_tx(
+                        tx,
+                        &ctx.thread_id,
+                        ctx.post_seq,
+                        effective_recipient,
+                        Some(&env.from),
+                    )
+                    .await?
+                } else {
+                    false
+                };
+            if peer_waived {
+                sqlx::query("UPDATE fed_pending_requests SET studio_peer_waived = 1 WHERE id = $1")
+                    .bind(&req_id_str)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let needs_approval = force_hold
+                || has_causal_ancestors
+                || (routine_hold && !local_gate_share_active && !peer_waived);
 
             let mut hold_id_out = None;
             if needs_approval {
@@ -2272,10 +2318,7 @@ impl FederationEngine {
 
                 self.cascade_causal_hold_to_waiting_descendants_tx(
                     &mut *tx,
-                    &env.origin_site,
                     &env.message_id,
-                    tid_opt,
-                    tseq_opt,
                     effective_recipient,
                     now,
                 )
@@ -3196,6 +3239,9 @@ impl FederationEngine {
             return Err(FedError::Forbidden(reason.clone()));
         }
 
+        let peer_hold = self
+            .explicit_peer_hold_tx(tx, local_studio_ctx.as_ref(), &conv_addr)
+            .await?;
         let next_rev = current_rev + 1;
         let new_wire_hash = wire_content_hash_edited(new_attachments, new_payload, next_rev)
             .map_err(FedError::Internal)?;
@@ -3236,6 +3282,7 @@ impl FederationEngine {
             "UPDATE fed_pending_requests
              SET current_revision = $2,
                  conversation_address = $3,
+                 studio_peer_waived = 0,
                  effective_payload = $4,
                  permission_auth = $5,
                  sponsored_by = $6,
@@ -3299,13 +3346,16 @@ impl FederationEngine {
             && self
                 .has_active_local_gate_share_tx(&mut *tx, &conv_addr, effective_caller, now)
                 .await?;
-        let has_causal_ancestors = self
-            .pending_causal_ancestors_for_request_tx(&mut *tx, request_id, &conv_addr)
-            .await?;
+        let has_causal_ancestors = local_studio_ctx.is_none()
+            && self
+                .pending_causal_ancestors_for_request_tx(&mut *tx, request_id, &conv_addr, false)
+                .await?;
         let routine_hold =
             matches!(decision, AgentAccessDecision::Hold { .. }) || conv.hold_inbound;
-        let needs_approval =
-            (routine_hold && !local_gate_share_active) || had_manual_hold || has_causal_ancestors;
+        let needs_approval = (routine_hold && !local_gate_share_active)
+            || had_manual_hold
+            || peer_hold
+            || has_causal_ancestors;
 
         if needs_approval {
             sqlx::query(
@@ -3390,10 +3440,7 @@ impl FederationEngine {
 
             self.cascade_causal_hold_to_waiting_descendants_tx(
                 &mut *tx,
-                &origin_site,
                 &message_id,
-                tid_opt,
-                tseq_opt,
                 &conv_addr,
                 now,
             )
@@ -3492,7 +3539,7 @@ impl FederationEngine {
         .await?;
 
         let row = sqlx::query(
-            "SELECT status, admitted_turn_id, origin_site, message_id
+            "SELECT status, admitted_turn_id, origin_site, message_id, local_studio_ctx IS NOT NULL
              FROM fed_pending_requests WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
@@ -3573,6 +3620,9 @@ impl FederationEngine {
             )
             .await?;
 
+        if row.get::<bool, _>(4) {
+            self.admit_next_turn_tx(tx, &conv_addr, now).await?;
+        }
         Ok(WithdrawPendingResponse {
             status: "withdrawn".into(),
             request_id: Some(request_id),

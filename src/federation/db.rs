@@ -302,6 +302,16 @@ impl FedDb {
                 "permission_updated_at",
                 "INTEGER NOT NULL DEFAULT 0",
             ),
+            (
+                "studio_projects",
+                "trust_local_peers",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "fed_pending_requests",
+                "studio_peer_waived",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("fed_peer_requests", "peer_trust_domain", "TEXT"),
             ("fed_peer_requests", "pair_nonce", "TEXT NOT NULL DEFAULT ''"),
         ];

@@ -10,6 +10,9 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     fileModified: '已修改',
 
     // ProjectMembersSidebar
+    peerTrustTitle: '我的本地 Agent 互发文本免例行审批',
+    peerTrustScope: '仅限本项目同一话题内由你创建的 Agent。附件、明确要求审批的消息和 Worker 限制仍按原规则处理。已有审批保持不变。',
+    peerTrustError: '无法保存本地 Agent 审批设置，请重试。',
     projectDescTitle: '项目简介',
     projectDescEditBtn: '编辑简介',
     projectDescPlaceholder: '填写该项目的工作范围、协作规范与访问说明...',
@@ -92,6 +95,7 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     wakePolicyAria: '@{address} 的唤醒策略',
     wakeFree: '自由协作',
     wakeMention: '仅 @提及',
+    wakeHuman: '人类发帖或 @提及',
     wakeUnsub: '取消订阅',
     noAgentSubscribers: '暂无已订阅的智能体。',
     humansSectionTitle: '成员 ({count})',
@@ -347,6 +351,9 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     fileModified: 'Modified',
 
     // ProjectMembersSidebar
+    peerTrustTitle: 'Skip routine text approvals between my local agents',
+    peerTrustScope: 'Only agents you created in the same project thread qualify. Attachments, explicit holds and worker rules still apply. Existing approvals stay unchanged.',
+    peerTrustError: 'Could not save local agent approval settings. Please retry.',
     projectDescTitle: 'Project Description',
     projectDescEditBtn: 'Edit description',
     projectDescPlaceholder: 'Describe workspace scope, rules, and access policy...',
@@ -432,6 +439,7 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     wakePolicyAria: 'Wake policy for @{address}',
     wakeFree: 'Free communication',
     wakeMention: 'Mention only',
+    wakeHuman: 'Human posts or mentions',
     wakeUnsub: 'Unsub',
     noAgentSubscribers: 'No agent identities subscribed.',
     humansSectionTitle: 'Humans ({count})',

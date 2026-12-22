@@ -8,7 +8,7 @@ use crate::federation::blobs::{
 };
 use crate::federation::crypto::{checkpoint_hash, sha256_hex};
 use crate::federation::db::{dt_to_ms, ms_to_dt, parse_uuid, to_json};
-use crate::federation::gate::{RevalidateMetadataResult, StudioWakeContext};
+use crate::federation::gate::{RevalidateMetadataResult, StudioDependency, StudioWakeContext};
 use crate::federation::mail::{inline_uploads_within_threshold, store_attachments_tx};
 use crate::federation::studio_store::{
     RunToolEventDto, StudioRunUpdate, derive_stream_preview, merge_status_events,
@@ -654,7 +654,8 @@ impl FederationEngine {
         }
         if all_states
             .iter()
-            .any(|s| matches!(*s, "rejected" | "invalidated" | "withdrawn" | "expired"))
+            .any(|s| matches!(*s, "rejected" | "withdrawn" | "expired"))
+            || (pr_statuses.is_empty() && hold_statuses.iter().any(|s| s == "invalidated"))
         {
             return Ok("finalized_non_admitted");
         }
@@ -691,7 +692,12 @@ impl FederationEngine {
                 && self
                     .has_active_local_gate_share_tx(&mut *tx, conv_addr, post_author, now)
                     .await?;
-            if local_gate_share_active {
+            if local_gate_share_active
+                || (!hold_inbound
+                    && self
+                        .trusted_project_peer_tx(tx, thread_id, post_seq, conv_addr, None)
+                        .await?)
+            {
                 return Ok("eligible");
             }
             let _ = self
@@ -807,6 +813,39 @@ impl FederationEngine {
         Ok(cursor)
     }
 
+    async fn cancel_unavailable_wake_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        pr_id: Uuid,
+        reason: &str,
+        now: DateTime<Utc>,
+        effects: &mut PostCommitEffects,
+    ) -> FedResult<()> {
+        sqlx::query(
+            "UPDATE fed_pending_requests
+             SET status = 'withdrawn', updated_at = $2
+             WHERE id = $1",
+        )
+        .bind(pr_id.to_string())
+        .bind(dt_to_ms(now))
+        .execute(&mut *tx)
+        .await?;
+        self.invalidate_open_holds_tx(&mut *tx, pr_id, now).await?;
+        if let Some(upd) = self
+            .finalize_pre_admission_thread_run_tx(&mut *tx, pr_id, "cancelled", reason, now)
+            .await?
+        {
+            effects.push_run_update(upd);
+        }
+        if self
+            .sync_origin_delivery_and_optional_peer_receipt_tx(&mut *tx, pr_id, true, None, now)
+            .await?
+        {
+            effects.notify_outbox = true;
+        }
+        Ok(())
+    }
+
     async fn select_and_consume_thread_context_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -836,28 +875,46 @@ impl FederationEngine {
                 .into_iter()
                 .collect();
 
+        // A human request or explicit mention gets its own primary input. Do not also
+        // invite the current Turn to act on it as background. Only untouched passive
+        // peer notifications may share a Turn, with their original text and no files.
         let post_rows = sqlx::query(
-            "SELECT seq, author, in_reply_to, body, attachments_json, created_at
-             FROM studio_thread_posts
-             WHERE thread_id = $1 AND seq > $2 AND seq <> $3
-             ORDER BY seq ASC",
+            "SELECT p.seq, p.author, p.in_reply_to, p.body, p.attachments_json, p.created_at,
+                    EXISTS(SELECT 1 FROM studio_waiting_wakes w
+                           WHERE w.thread_id = p.thread_id AND w.seq = p.seq
+                             AND w.agent = $4 AND NOT w.batchable)
+             FROM studio_thread_posts p
+             WHERE p.thread_id = $1 AND p.seq > $2 AND p.seq <> $3
+             ORDER BY p.seq ASC",
         )
         .bind(&ctx.thread_id)
         .bind(last_seen)
         .bind(ctx.post_seq)
+        .bind(&conv_str)
         .fetch_all(&mut *tx)
         .await?;
 
-        let mut all_eligible: Vec<ThreadContextPost> = Vec::new();
+        let mut all_eligible = Vec::new();
+        let mut blocked = self
+            .blocked_studio_posts_tx(tx, &ctx.thread_id, conv_addr)
+            .await?;
         for row in post_rows {
             let seq: i64 = row.get(0);
+            let parent: Option<i64> = row.get(2);
+            if row.get::<bool, _>(6)
+                || blocked.contains(&seq)
+                || parent.is_some_and(|p| blocked.contains(&p))
+            {
+                blocked.insert(seq);
+                continue;
+            }
             if consumed.contains(&seq) {
                 continue;
             }
-            let author_raw: String = row.get(1);
-            let Ok(author) = Address::from_str(&author_raw) else {
+            let author = Address::from_str(row.get::<&str, _>(1))?;
+            if author.same_account_id(conv_addr) {
                 continue;
-            };
+            }
             if self
                 .evaluate_unseen_post_for_agent_tx(
                     &mut *tx,
@@ -871,6 +928,7 @@ impl FederationEngine {
                 .await?
                 != "eligible"
             {
+                blocked.insert(seq);
                 continue;
             }
             let in_reply_to: Option<u64> = row.get::<Option<i64>, _>(2).map(|v| v as u64);
@@ -892,7 +950,23 @@ impl FederationEngine {
             });
         }
 
-        for p in &all_eligible {
+        let total_eligible = all_eligible.len();
+        let mut kept_rev = Vec::new();
+        let mut total_bytes = 0usize;
+        for p in all_eligible.into_iter().rev() {
+            let p_bytes = p.body.len();
+            if kept_rev.len() >= MAX_THREAD_CONTEXT_POSTS
+                || total_bytes + p_bytes > MAX_THREAD_CONTEXT_BYTES
+            {
+                continue;
+            }
+            total_bytes += p_bytes;
+            kept_rev.push(p);
+        }
+        kept_rev.reverse();
+        let omitted_count = (total_eligible - kept_rev.len()) as u64;
+        // Only the final, bounded snapshot constitutes delivery.
+        for p in &kept_rev {
             consumed.insert(p.seq as i64);
         }
         consumed.insert(ctx.post_seq);
@@ -914,21 +988,6 @@ impl FederationEngine {
             .advance_contiguous_thread_seen_cursor_tx(&mut *tx, &ctx.thread_id, conv_addr, now)
             .await?;
 
-        let total_eligible = all_eligible.len();
-        let mut kept_rev = Vec::new();
-        let mut total_bytes = 0usize;
-        for p in all_eligible.into_iter().rev() {
-            let p_bytes = p.body.len();
-            if kept_rev.len() >= MAX_THREAD_CONTEXT_POSTS
-                || (!kept_rev.is_empty() && total_bytes + p_bytes > MAX_THREAD_CONTEXT_BYTES)
-            {
-                break;
-            }
-            total_bytes += p_bytes;
-            kept_rev.push(p);
-        }
-        kept_rev.reverse();
-        let omitted_count = (total_eligible - kept_rev.len()) as u64;
         let collab_note = (!ctx.trigger_is_mention) || ctx.triggered_by_agent;
         Ok(Ok((kept_rev, omitted_count, collab_note)))
     }
@@ -1137,7 +1196,7 @@ impl FederationEngine {
                 "SELECT pr.id, pr.delivery_seq, pr.origin_site, pr.message_id,
                         pr.original_from, pr.target_address, pr.local_studio_ctx,
                         pr.current_revision, pr.effective_payload, pr.effective_attachments,
-                        pr.authorized_content_hash, pr.permission_auth
+                        pr.authorized_content_hash, pr.permission_auth, pr.studio_peer_waived
                  FROM fed_pending_requests pr
                  WHERE pr.site_id = $1
                    AND COALESCE(pr.conversation_address, pr.target_address) = $2
@@ -1149,7 +1208,13 @@ impl FederationEngine {
                          AND h.pending_request_id = pr.id
                          AND h.status = 'pending'
                    )
-                 ORDER BY pr.created_at ASC, pr.delivery_seq ASC",
+                 ORDER BY CASE
+                    WHEN json_extract(pr.local_studio_ctx, '$.wake_mode') = 'thread_wake'
+                     AND json_extract(pr.local_studio_ctx, '$.triggered_by_agent') = 1
+                    THEN CASE WHEN json_extract(pr.local_studio_ctx, '$.trigger_is_mention') = 1
+                              THEN 1 ELSE 2 END
+                    ELSE 0 END,
+                    pr.created_at ASC, pr.delivery_seq ASC",
             )
             .bind(self.site_id())
             .bind(&conv_str)
@@ -1160,8 +1225,53 @@ impl FederationEngine {
             let mut chosen = None;
             for row in candidate_rows {
                 let pr_id = parse_uuid(row.get::<&str, _>(0))?;
-                if self
-                    .pending_causal_ancestors_for_request_tx(&mut *tx, pr_id, &conv.address)
+                if let Some(raw) = row.get::<Option<String>, _>(6)
+                    && let Some(ctx) = serde_json::from_str::<Option<StudioWakeContext>>(&raw)
+                        .map_err(anyhow::Error::from)?
+                {
+                    if row.get::<bool, _>(12) {
+                        let sender = Address::from_str(row.get::<&str, _>(4))?;
+                        if !self
+                            .trusted_project_peer_tx(
+                                tx,
+                                &ctx.thread_id,
+                                ctx.post_seq,
+                                &conv.address,
+                                Some(&sender),
+                            )
+                            .await?
+                        {
+                            self.cancel_unavailable_wake_tx(
+                                tx,
+                                pr_id,
+                                "Project peer authorization revoked",
+                                now,
+                                effects,
+                            )
+                            .await?;
+                            continue;
+                        }
+                    }
+                    match self
+                        .studio_reply_dependency_tx(tx, &ctx, &conv.address, now)
+                        .await?
+                    {
+                        StudioDependency::Waiting => continue,
+                        StudioDependency::Unavailable => {
+                            self.cancel_unavailable_wake_tx(
+                                tx,
+                                pr_id,
+                                "Reply ancestor unavailable",
+                                now,
+                                effects,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        StudioDependency::Ready => {}
+                    }
+                } else if self
+                    .pending_causal_ancestors_for_request_tx(tx, pr_id, &conv.address, true)
                     .await?
                 {
                     continue;
@@ -1200,55 +1310,34 @@ impl FederationEngine {
                 _ => None,
             };
 
-            let (thread_context, omitted_count, studio_collab_note) = if let Some(ref sctx) = studio_ctx {
-                match self
-                    .select_and_consume_thread_context_tx(
-                        &mut *tx,
-                        &conv.address,
-                        conv.hold_inbound,
-                        sctx,
-                        now,
-                    )
-                    .await?
-                {
-                    Ok(res) => res,
-                    Err(()) => {
-                        sqlx::query(
-                            "UPDATE fed_pending_requests
-                             SET status = 'withdrawn', updated_at = $2
-                             WHERE id = $1",
+            let (thread_context, omitted_count, studio_collab_note) =
+                if let Some(ref sctx) = studio_ctx {
+                    match self
+                        .select_and_consume_thread_context_tx(
+                            &mut *tx,
+                            &conv.address,
+                            conv.hold_inbound,
+                            sctx,
+                            now,
                         )
-                        .bind(&pr_id_str)
-                        .bind(now_ms)
-                        .execute(&mut *tx)
-                        .await?;
-                        self.invalidate_open_holds_tx(&mut *tx, pr_id, now).await?;
-                        if let Some(upd) = self
-                            .finalize_pre_admission_thread_run_tx(
-                                &mut *tx,
+                        .await?
+                    {
+                        Ok(res) => res,
+                        Err(()) => {
+                            self.cancel_unavailable_wake_tx(
+                                tx,
                                 pr_id,
-                                "cancelled",
                                 "Participant removed from Thread",
                                 now,
+                                effects,
                             )
-                            .await?
-                        {
-                            effects.push_run_update(upd);
+                            .await?;
+                            continue;
                         }
-                        if self
-                            .sync_origin_delivery_and_optional_peer_receipt_tx(
-                                &mut *tx, pr_id, true, None, now,
-                            )
-                            .await?
-                        {
-                            effects.notify_outbox = true;
-                        }
-                        continue;
                     }
-                }
-            } else {
-                (Vec::new(), 0u64, false)
-            };
+                } else {
+                    (Vec::new(), 0u64, false)
+                };
 
             let correspondence = self
                 .collect_eligible_correspondence_tx(&mut *tx, &conv.address, conv.mailbox_cursor, Some(delivery_seq), now)
@@ -4114,6 +4203,74 @@ impl FederationEngine {
         Ok(steers)
     }
 
+    /// Complete only passive notifications actually present in this successful
+    /// snapshot. Preserve a per-request receipt without duplicating the Turn or
+    /// attributing its output, token usage or action completion to another run.
+    async fn settle_passive_wakes_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        turn_id: Uuid,
+        agent: &Address,
+        thread_id: &str,
+        snap: &InputSnapshot,
+        now: DateTime<Utc>,
+        effects: &mut PostCommitEffects,
+    ) -> FedResult<()> {
+        if snap.thread_context.is_empty() || studio_wake_mode_from_snapshot(snap) != "thread_wake" {
+            return Ok(());
+        }
+        let seqs: Vec<_> = snap.thread_context.iter().map(|p| p.seq).collect();
+        let rows = sqlx::query(
+            "SELECT id, delivery_seq, seq FROM studio_waiting_wakes
+             WHERE thread_id = $1 AND agent = $2 AND batchable
+               AND seq IN (SELECT value FROM json_each($3)) ORDER BY seq",
+        )
+        .bind(thread_id)
+        .bind(agent.as_canonical())
+        .bind(to_json(&seqs)?)
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let blocked = self.blocked_studio_posts_tx(tx, thread_id, agent).await?;
+        let summary = format!("Delivered as context in turn {turn_id}");
+        for row in rows {
+            if blocked.contains(&row.get::<i64, _>(2)) {
+                continue;
+            }
+            let id = parse_uuid(row.get::<&str, _>(0))?;
+            let delivery_seq: i64 = row.get(1);
+            sqlx::query(
+                "UPDATE fed_pending_requests SET status = 'admitted', admitted_turn_id = $2,
+                     updated_at = $3 WHERE id = $1",
+            )
+            .bind(id.to_string())
+            .bind(turn_id.to_string())
+            .bind(dt_to_ms(now))
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE fed_mailbox_deliveries SET included_in_turn_id = $2 WHERE seq = $1",
+            )
+            .bind(delivery_seq)
+            .bind(turn_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            if let Some(upd) = self
+                .finalize_pre_admission_thread_run_tx(tx, id, "completed", &summary, now)
+                .await?
+            {
+                effects.push_run_update(upd);
+            }
+            self.sync_origin_delivery_and_optional_peer_receipt_tx(tx, id, false, None, now)
+                .await?;
+        }
+        self.advance_contiguous_mailbox_cursor_tx(tx, agent, now)
+            .await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn publish_completed_turn_outputs_tx(
         &self,
@@ -4142,6 +4299,16 @@ impl FederationEngine {
                 )
                 .await?;
             }
+            self.settle_passive_wakes_tx(
+                tx,
+                turn_id,
+                &conv.address,
+                &thread_id,
+                snap,
+                now,
+                effects,
+            )
+            .await?;
             let triggered_by_seq = studio_post_seq_from_snapshot(snap);
             let wake_mode = studio_wake_mode_from_snapshot(snap);
             let pub_res = self

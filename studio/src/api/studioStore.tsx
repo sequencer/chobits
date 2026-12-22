@@ -207,6 +207,8 @@ const DELIVERY_STAGE_RANK: Record<
   NonNullable<ThreadRunItem['deliveryStage']>,
   number
 > = {
+  held: 0,
+  waiting: 0,
   queued: 1,
   claimed: 2,
   running: 3,
@@ -3370,6 +3372,12 @@ export function StudioProvider({
     [isSiteAdmin, projects, viewer],
   );
 
+  const setProjectPeerTrust = useCallback(async (projectId: string, enabled: boolean) => {
+    const updated = await apiUpdateProject(projectId, { trustLocalPeers: enabled });
+    if (updated.trustLocalPeers !== enabled) throw new Error('Peer trust update failed');
+    setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));
+  }, []);
+
   const updateProjectDescription = useCallback(
     (projectId: string, description: string) => {
       const proj = projects.find((p) => p.id === projectId);
@@ -5954,6 +5962,7 @@ export function StudioProvider({
       updateProjectMemberPermission,
       removeProjectMember,
       updateProjectDescription,
+      setProjectPeerTrust,
       selectProjectWikiPage,
       startNewWikiPage,
       startEditWikiPage,
@@ -6161,6 +6170,7 @@ export function StudioProvider({
       updateProjectMemberPermission,
       removeProjectMember,
       updateProjectDescription,
+      setProjectPeerTrust,
       selectProjectWikiPage,
       startNewWikiPage,
       startEditWikiPage,

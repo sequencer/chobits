@@ -1367,7 +1367,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         )];
         if snap.omitted_thread_context_count > 0 {
             tc_lines.push(format!(
-                "[{} older unseen post(s) omitted due to context cap; GET {base}/fed/v1/threads/{studio_thread_id} for full history]",
+                "[{} unseen post(s) omitted due to context cap; GET {base}/fed/v1/threads/{studio_thread_id} for full history]",
                 snap.omitted_thread_context_count
             ));
         }
@@ -1396,7 +1396,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
 
     if snap.studio_collaboration_note {
         sections.push(
-            "[Studio Collaboration Note: You share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]".to_owned(),
+            "[Studio Collaboration Note: You share this thread workspace and context with other participants. Post new evidence, a decision, a correction, or a request for action. Keep routine progress in run status. Check the requested acceptance criteria before claiming completion. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]".to_owned(),
         );
     }
 
@@ -1958,7 +1958,7 @@ mod tests {
         assert!(prompt.contains(&format!("misaka-blob://sha256/{disallowed_sha}/evil.txt")));
         assert!(prompt.contains("[Wake-up Context]"));
         assert!(prompt.contains("Authorization: Bearer agent-secret-tok"));
-        assert!(prompt.contains("3 older unseen post(s) omitted due to context cap"));
+        assert!(prompt.contains("3 unseen post(s) omitted due to context cap"));
         assert!(prompt.contains("[#2 (reply to #1) @alice@site-a~11111111-2222-4333-8444-555555555555]: prior context"));
         assert!(prompt.contains("[Studio Collaboration Note:"));
         assert!(prompt.contains("report.txt (size=42 bytes, type=text/plain"));

@@ -55,6 +55,18 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+// Some adapters concatenate multiple stream completions. Only leading,
+// standalone control lines have protocol meaning. Preserve quoted markers.
+fn strip_silent_prefix(mut body: &str) -> &str {
+    while let Some((line, rest)) = body.split_once('\n') {
+        if line.trim() != "[NO_REPLY]" {
+            break;
+        }
+        body = rest;
+    }
+    body
+}
+
 fn normalize_trigger_policy(raw: Option<String>) -> Option<String> {
     raw.map(|p| match p.trim().to_ascii_lowercase().as_str() {
         "auto" | "free" => "auto".to_owned(),
@@ -701,6 +713,8 @@ pub struct ProjectMemberDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDto {
+    #[serde(default)]
+    pub trust_local_peers: bool,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -1243,6 +1257,8 @@ pub struct CreateProjectReq {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProjectReq {
     #[serde(default)]
+    pub trust_local_peers: Option<bool>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
@@ -1537,7 +1553,8 @@ fn project_delivery_stage(
         }
         Some("queued") => Some("queued".into()),
         None => match pr_status {
-            Some("waiting") => Some("queued".into()),
+            Some("held") => Some("held".into()),
+            Some("waiting") => Some("waiting".into()),
             _ => Some("queued".into()),
         },
         _ => Some("queued".into()),
@@ -5403,7 +5420,7 @@ impl FederationEngine {
 
     async fn load_project_by_id(&self, project_id: &str) -> FedResult<ProjectDto> {
         let row = sqlx::query(
-            "SELECT id, name, description, status, creator, created_at
+            "SELECT id, name, description, status, creator, created_at, trust_local_peers
              FROM studio_projects
              WHERE site_id = $1 AND id = $2",
         )
@@ -5433,6 +5450,7 @@ impl FederationEngine {
             .collect();
 
         Ok(ProjectDto {
+            trust_local_peers: row.get(6),
             id: row.get(0),
             name: row.get(1),
             description: row.get(2),
@@ -5463,7 +5481,7 @@ impl FederationEngine {
         let is_admin = self.is_site_admin_async(viewer).await?;
         let rows = if is_admin {
             sqlx::query(
-                "SELECT id, name, description, status, creator, created_at
+                "SELECT id, name, description, status, creator, created_at, trust_local_peers
                  FROM studio_projects p
                  WHERE p.site_id = $1
                  ORDER BY p.created_at DESC, p.id ASC",
@@ -5473,7 +5491,7 @@ impl FederationEngine {
             .await?
         } else {
             sqlx::query(
-                "SELECT id, name, description, status, creator, created_at
+                "SELECT id, name, description, status, creator, created_at, trust_local_peers
                  FROM studio_projects p
                  WHERE p.site_id = $1
                    AND (
@@ -5512,6 +5530,7 @@ impl FederationEngine {
                 })
                 .collect();
             out.push(ProjectDto {
+                trust_local_peers: row.get(6),
                 id: pid,
                 name: row.get(1),
                 description: row.get(2),
@@ -5628,6 +5647,13 @@ impl FederationEngine {
                 "Only project creator, admin, or site_admin may update project settings".into(),
             ));
         }
+        if req.trust_local_peers.is_some()
+            && (!actor.is_human || project.creator != actor.address.as_canonical())
+        {
+            return Err(FedError::Forbidden(
+                "Only the human project creator can change local peer trust".into(),
+            ));
+        }
         let next_name = match req.name {
             Some(n) => {
                 let t = n.trim();
@@ -5658,6 +5684,7 @@ impl FederationEngine {
         sqlx::query(
             "UPDATE studio_projects
              SET name = $3, description = $4, status = $5,
+                 trust_local_peers = COALESCE($6, trust_local_peers),
                  updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE site_id = $1 AND id = $2",
         )
@@ -5666,6 +5693,7 @@ impl FederationEngine {
         .bind(&next_name)
         .bind(&next_desc)
         .bind(&next_status)
+        .bind(req.trust_local_peers)
         .execute(self.db.pool())
         .await?;
 
@@ -6491,9 +6519,15 @@ impl FederationEngine {
     ) -> FedResult<()> {
         let now_dt = Utc::now();
         let mut conn = self.db.pool().acquire().await?;
+        let blocked = self
+            .blocked_studio_posts_tx(&mut conn, &thread.id, agent_addr)
+            .await?;
         let mut allowed_seqs: HashSet<i64> = HashSet::new();
         for item in &thread.items {
             if let ThreadTimelineItemDto::Post(p) = item {
+                if blocked.contains(&p.seq) {
+                    continue;
+                }
                 let Ok(author_addr) = Address::from_str(&p.author) else {
                     continue;
                 };
@@ -6560,10 +6594,12 @@ impl FederationEngine {
                 if matches!(decision, AgentAccessDecision::Allow { .. }) {
                     allowed_seqs.insert(p.seq);
                 } else if matches!(decision, AgentAccessDecision::Hold { .. })
-                    && self
+                    && (self
                         .has_active_local_gate_share_tx(&mut *conn, agent_addr, &author_addr, now_dt)
-                        .await
-                        .unwrap_or(false)
+                        .await?
+                        || self
+                            .trusted_project_peer_tx(&mut conn, &thread.id, p.seq, agent_addr, None)
+                            .await?)
                 {
                     allowed_seqs.insert(p.seq);
                 }
@@ -7396,7 +7432,8 @@ impl FederationEngine {
             if id.kind == "agent" {
                 if !id.archived
                     && id.site == self.site_id()
-                    && matches!(p.trigger_policy.as_deref(), Some("auto") | Some("free"))
+                    && (matches!(p.trigger_policy.as_deref(), Some("auto") | Some("free"))
+                        || (actor.is_human && p.trigger_policy.as_deref() == Some("human")))
                     && seen_agents.insert(p.address.clone())
                 {
                     wake_agents.push((p.address.clone(), false));
@@ -7727,34 +7764,26 @@ impl FederationEngine {
             .await?;
         }
 
+        // No other Turn may consume this post before its directed wakes exist.
+        let (wake_harnesses, sse_list) = self
+            .dispatch_studio_wakes_tx(
+                &mut tx,
+                actor,
+                &thread,
+                next_seq,
+                req.in_reply_to,
+                &rewritten_body,
+                !actor.is_human,
+                0,
+                &active_agents,
+                &id_by_addr,
+                &attachment_refs,
+                now_dt,
+            )
+            .await?;
         tx.commit().await?;
-
-        // Dispatch wakes for active agents (human posts start at hop_depth = 0).
-        let mut wake_harnesses: Vec<String> = Vec::new();
-        if !active_agents.is_empty() {
-            let mut wake_tx = self.db.begin_write().await?;
-            let res = self
-                .dispatch_studio_wakes_tx(
-                    &mut *wake_tx,
-                    actor,
-                    &thread,
-                    next_seq,
-                    req.in_reply_to,
-                    &rewritten_body,
-                    false,
-                    0,
-                    &active_agents,
-                    &id_by_addr,
-                    &attachment_refs,
-                    now_dt,
-                )
-                .await?;
-            wake_harnesses = res.0;
-            let sse_list = res.1;
-            wake_tx.commit().await?;
-            for (kind, tid_opt, pid_opt, payload) in sse_list {
-                self.publish_studio_event(&kind, tid_opt.as_deref(), pid_opt.as_deref(), &payload);
-            }
+        for (kind, tid_opt, pid_opt, payload) in sse_list {
+            self.publish_studio_event(&kind, tid_opt.as_deref(), pid_opt.as_deref(), &payload);
         }
 
         let dto = self.hydrate_thread(thread_id).await?;
@@ -7980,6 +8009,28 @@ impl FederationEngine {
                         }
                     }
 
+                    if res.status == "withdrawn" {
+                        // Admission can reject an unavailable ancestor before this
+                        // run was inserted. Do not display an orphaned live run.
+                        if let Some(update) = self
+                            .finalize_pre_admission_thread_run_tx(
+                                tx,
+                                res.pending_request_id,
+                                "cancelled",
+                                "Reply ancestor unavailable",
+                                now_dt,
+                            )
+                            .await?
+                        {
+                            sse_events.push((
+                                "run_updated".into(),
+                                Some(thread.id.clone()),
+                                thread.project_id.clone(),
+                                update.payload,
+                            ));
+                        }
+                        continue;
+                    }
                     if let Some(hid) = res.hold_id {
                         let hid_str = hid.to_string();
                         sqlx::query(
@@ -8012,8 +8063,8 @@ impl FederationEngine {
                             "triggeredBySeq": post_seq,
                             "turnId": turn_id_str,
                             "status": "running",
-                            "deliveryStage": "queued",
-                            "turnStatus": if res.admitted_turn_id.is_some() { "queued" } else { "waiting" },
+                            "deliveryStage": if res.admitted_turn_id.is_some() { "queued" } else { &res.status },
+                            "turnStatus": if res.admitted_turn_id.is_some() { "queued" } else { &res.status },
                         }),
                     ));
                 }
@@ -8300,6 +8351,7 @@ impl FederationEngine {
         .await?
         .flatten();
 
+        let body = strip_silent_prefix(body);
         if wake_mode == "summary_refresh" {
             let trimmed = body.trim();
             if !trimmed.is_empty() && trimmed != "[NO_REPLY]" {
@@ -8945,10 +8997,13 @@ impl FederationEngine {
         }
 
         if let Some(ref pol) = req.trigger_policy
-            && !matches!(pol.as_str(), "mention" | "free" | "auto" | "read" | "talk")
+            && !matches!(
+                pol.as_str(),
+                "mention" | "human" | "free" | "auto" | "read" | "talk"
+            )
         {
             return Err(FedError::BadRequest(format!(
-                "Invalid triggerPolicy '{pol}' (expected 'mention' or 'auto')"
+                "Invalid triggerPolicy '{pol}' (expected 'mention', 'human' or 'auto')"
             )));
         }
 
@@ -11015,6 +11070,22 @@ mod tests {
             origin_thread_iid: None,
             origin_thread_title: None,
             working_threads: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn silence_is_a_control_line_only_at_the_start() {
+        assert_eq!(
+            strip_silent_prefix("[NO_REPLY]\r\n[NO_REPLY]\nProof"),
+            "Proof"
+        );
+        assert_eq!(strip_silent_prefix("[NO_REPLY]\n[NO_REPLY]"), "[NO_REPLY]");
+        for text in [
+            "[NO_REPLY] explained",
+            "> [NO_REPLY]\nProof",
+            "Proof\n[NO_REPLY]",
+        ] {
+            assert_eq!(strip_silent_prefix(text), text);
         }
     }
 

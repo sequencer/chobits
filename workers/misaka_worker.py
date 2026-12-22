@@ -1248,7 +1248,7 @@ def build_turn_prompt(server_url: str, claimed: dict[str, Any]) -> str:
         ]
         if omitted_cnt > 0:
             tc_lines.append(
-                f"[{omitted_cnt} older unseen post(s) omitted due to context cap; "
+                f"[{omitted_cnt} unseen post(s) omitted due to context cap; "
                 f"GET {base}/fed/v1/threads/{thread_id} for full history]"
             )
         for p in thread_ctx:
@@ -1270,7 +1270,9 @@ def build_turn_prompt(server_url: str, claimed: dict[str, Any]) -> str:
     if snap.get("studio_collaboration_note"):
         sections.append(
             "[Studio Collaboration Note: You share this thread workspace and context with other "
-            "participants. If you have nothing substantive or new to add to this turn, respond "
+            "participants. Post new evidence, a decision, a correction, or a request for action. "
+            "Keep routine progress in run status. Check the requested acceptance criteria before "
+            "claiming completion. If you have nothing substantive or new to add to this turn, respond "
             "with exact `[NO_REPLY]` and nothing else.]"
         )
 

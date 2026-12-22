@@ -284,7 +284,7 @@ export function apiCreateProject(input: {
 
 export function apiUpdateProject(
   projectId: string,
-  patch: Partial<Pick<Project, 'name' | 'description' | 'status'>>,
+  patch: Partial<Pick<Project, 'name' | 'description' | 'status' | 'trustLocalPeers'>>,
 ): Promise<Project> {
   return requestJson<Project>(`/fed/v1/projects/${enc(projectId)}`, {
     method: 'PATCH',

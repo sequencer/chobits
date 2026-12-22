@@ -257,6 +257,7 @@ CREATE TABLE IF NOT EXISTS fed_pending_requests (
     invoked_by TEXT,
     sponsored_by TEXT,
     local_studio_ctx TEXT,
+    studio_peer_waived INTEGER NOT NULL DEFAULT 0,
     current_revision INTEGER NOT NULL DEFAULT 1,
     effective_payload TEXT NOT NULL,
     effective_attachments TEXT NOT NULL DEFAULT '[]',
@@ -334,6 +335,9 @@ CREATE TABLE IF NOT EXISTS fed_holds (
     decided_at INTEGER,
     created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER))
 );
+
+CREATE INDEX IF NOT EXISTS fed_holds_request_idx
+    ON fed_holds (pending_request_id, status);
 
 CREATE INDEX IF NOT EXISTS fed_holds_status_idx
     ON fed_holds (site_id, status, created_at);

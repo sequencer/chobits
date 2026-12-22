@@ -48,6 +48,8 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
     openProjectWiki,
     openProjectDashboard,
     updateProjectDescription,
+    backendConnected,
+    setProjectPeerTrust,
     addProjectMember,
     updateProjectMemberPermission,
     removeProjectMember,
@@ -56,11 +58,14 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
   const [expanded, setExpanded] = useState(false);
   const [selectedCandidate, setSelectedCandidate] = useState('');
   const [selectedPerm, setSelectedPerm] = useState<ProjectPermission>('talk');
+  const [savingTrust, setSavingTrust] = useState(false);
+  const [trustError, setTrustError] = useState(false);
   const [editingDesc, setEditingDesc] = useState(false);
   const [descDraft, setDescDraft] = useState(project.description);
 
   useEffect(() => {
     setEditingDesc(false);
+    setTrustError(false);
     setDescDraft(project.description);
   }, [project.id, project.description]);
 
@@ -98,6 +103,31 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
 
   return (
     <>
+      {isCreator && backendConnected && typeof project.trustLocalPeers === 'boolean' && (
+        <div className="gl-side-block">
+          <label className="gl-side-head">
+            <span>{t('peerTrustTitle')}</span>
+            <input
+              type="checkbox"
+              checked={project.trustLocalPeers}
+              disabled={savingTrust}
+              onChange={async (event) => {
+                setSavingTrust(true);
+                setTrustError(false);
+                try {
+                  await setProjectPeerTrust(project.id, event.target.checked);
+                } catch {
+                  setTrustError(true);
+                } finally {
+                  setSavingTrust(false);
+                }
+              }}
+            />
+          </label>
+          <p className="gl-side-desc-body">{t('peerTrustScope')}</p>
+          {trustError && <p role="alert">{t('peerTrustError')}</p>}
+        </div>
+      )}
       <div className="gl-side-block">
         <div className="gl-side-head">
           <span>{t('projectDescTitle')}</span>

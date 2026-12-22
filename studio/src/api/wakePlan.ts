@@ -268,7 +268,8 @@ export function computeWakePlan(
 
     if (id.kind === 'agent') {
       const policy = participant.triggerPolicy as string | undefined;
-      if ((policy === 'auto' || policy === 'free') && !seenAgents.has(participant.address)) {
+      const humanPost = policy === 'human' && byAddr.get(authorAddress)?.kind === 'human';
+      if ((policy === 'auto' || policy === 'free' || humanPost) && !seenAgents.has(participant.address)) {
         seenAgents.add(participant.address);
         agents.push({ address: participant.address, reason: 'auto-subscribe', skipped });
       }
