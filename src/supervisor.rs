@@ -741,6 +741,8 @@ fn build_worker_env(
         let lower_h = harness.to_ascii_lowercase();
         if lower_h == "agy" || lower_h.starts_with("agy-") {
             env.insert("MISAKAS_AGY_BIN".into(), bin.to_owned());
+        } else if lower_h == "claude" || lower_h.starts_with("claude-") {
+            env.insert("MISAKAS_CLAUDE_BIN".into(), bin.to_owned());
         } else {
             env.insert("MISAKAS_CODEX_BIN".into(), bin.to_owned());
         }
@@ -822,6 +824,15 @@ fn build_worker_env(
     env
 }
 
+// Even disabled entries reserve the default worker and queue names.
+pub(crate) fn overrides_worker(entry: &ManagedWorkerSpec, name: &str, harness: &str) -> bool {
+    let matches = |value: &str| {
+        let value = value.trim();
+        value.eq_ignore_ascii_case(name) || value.eq_ignore_ascii_case(harness)
+    };
+    matches(&entry.name) || entry.harness.as_deref().is_some_and(matches)
+}
+
 pub fn discover_workers_with_env(
     site: &SiteSettings,
     server_url: &str,
@@ -840,7 +851,6 @@ pub fn discover_workers_with_env(
 
     let current_mask_paths = std::env::var("MISAKAS_SANDBOX_MASK_PATHS").ok();
     let mut resolved = Vec::new();
-    let mut seen_harnesses = HashSet::new();
 
     for entry in &site.worker_entries {
         if entry.enabled == Some(false) {
@@ -850,7 +860,6 @@ pub fn discover_workers_with_env(
             .harness
             .clone()
             .unwrap_or_else(|| entry.name.clone());
-        let harness_lower = harness.trim().to_ascii_lowercase();
         let default_wrapper = format!("misaka-worker-{}", entry.name);
         let wrapper_name = entry.wrapper.as_deref().unwrap_or(&default_wrapper);
         let Some(wrapper_path) =
@@ -890,7 +899,6 @@ pub fn discover_workers_with_env(
             current_pythonpath,
             current_mask_paths.as_deref(),
         );
-        seen_harnesses.insert(harness_lower);
         resolved.push(ResolvedWorker {
             name: entry.name.clone(),
             harness,
@@ -899,115 +907,66 @@ pub fn discover_workers_with_env(
         });
     }
 
-    if site.auto_discover_workers {
-        let has_codex = seen_harnesses.contains("codex")
-            || site
-                .worker_entries
-                .iter()
-                .any(|e| e.name == "codex" || e.harness.as_deref() == Some("codex"));
-        if !has_codex
-            && let Some(wrapper_path) =
-                find_executable_with_path("misaka-worker-codex", path_var, extra_wrapper_dirs)
-        {
-            let codex_query = site.default_codex_bin.as_deref().unwrap_or("codex");
-            if let Some(codex_bin) = find_executable_with_path(codex_query, path_var, &[]) {
-                let codex_bin_str = codex_bin.to_string_lossy().into_owned();
-                let env = build_worker_env(
-                    site,
-                    server_url,
-                    "codex",
-                    "codex",
-                    &wrapper_path,
-                    Some(&codex_bin_str),
-                    None,
-                    None,
-                    &BTreeMap::new(),
-                    current_pythonpath,
-                    current_mask_paths.as_deref(),
-                );
-                seen_harnesses.insert("codex".into());
-                resolved.push(ResolvedWorker {
-                    name: "codex".into(),
-                    harness: "codex".into(),
-                    wrapper_path,
-                    env,
-                });
-            } else {
-                tracing::info!(
-                    harness_bin = %codex_query,
-                    "Found misaka-worker-codex wrapper, but Codex binary was not found; skipping auto-start"
-                );
-            }
-        }
+    if !site.auto_discover_workers {
+        return resolved;
+    }
 
-        let has_meka = seen_harnesses.contains("meka")
-            || site
-                .worker_entries
-                .iter()
-                .any(|e| e.name == "meka" || e.harness.as_deref() == Some("meka"));
-        if !has_meka
-            && let Some(meka_url) = site.default_meka_url.as_deref()
-            && let Some(wrapper_path) =
-                find_executable_with_path("misaka-worker-meka", path_var, extra_wrapper_dirs)
+    for (name, harness) in [
+        ("codex", "codex"),
+        ("meka", "meka"),
+        ("agy", "agy"),
+        ("claude", "claude-code"),
+    ] {
+        if site
+            .worker_entries
+            .iter()
+            .any(|entry| overrides_worker(entry, name, harness))
         {
-            let env = build_worker_env(
-                site,
-                server_url,
-                "meka",
-                "meka",
-                &wrapper_path,
-                None,
-                Some(meka_url),
-                None,
-                &BTreeMap::new(),
-                current_pythonpath,
-                current_mask_paths.as_deref(),
-            );
-            seen_harnesses.insert("meka".into());
-            resolved.push(ResolvedWorker {
-                name: "meka".into(),
-                harness: "meka".into(),
-                wrapper_path,
-                env,
-            });
+            continue;
         }
-
-        let has_agy = seen_harnesses.contains("agy")
-            || site
-                .worker_entries
-                .iter()
-                .any(|e| e.name == "agy" || e.harness.as_deref() == Some("agy"));
-        if !has_agy
-            && let Some(wrapper_path) =
-                find_executable_with_path("misaka-worker-agy", path_var, extra_wrapper_dirs)
-        {
-            if let Some(agy_bin) = find_executable_with_path("agy", path_var, &[]) {
-                let agy_bin_str = agy_bin.to_string_lossy().into_owned();
-                let env = build_worker_env(
-                    site,
-                    server_url,
-                    "agy",
-                    "agy",
-                    &wrapper_path,
-                    Some(&agy_bin_str),
-                    None,
-                    None,
-                    &BTreeMap::new(),
-                    current_pythonpath,
-                    current_mask_paths.as_deref(),
-                );
-                resolved.push(ResolvedWorker {
-                    name: "agy".into(),
-                    harness: "agy".into(),
-                    wrapper_path,
-                    env,
-                });
-            } else {
+        let wrapper = format!("misaka-worker-{name}");
+        let Some(wrapper_path) = find_executable_with_path(&wrapper, path_var, extra_wrapper_dirs)
+        else {
+            continue;
+        };
+        let (harness_bin, meka_url) = if name == "meka" {
+            let Some(url) = site.default_meka_url.as_deref() else {
+                continue;
+            };
+            (None, Some(url))
+        } else {
+            let query = match name {
+                "codex" => site.default_codex_bin.as_deref().unwrap_or(name),
+                _ => name,
+            };
+            let Some(bin) = find_executable_with_path(query, path_var, &[]) else {
                 tracing::info!(
-                    "Found misaka-worker-agy wrapper, but `agy` binary was not found; skipping auto-start"
+                    %wrapper, harness_bin = %query,
+                    "Worker wrapper found but CLI is missing; skipping auto-start"
                 );
-            }
-        }
+                continue;
+            };
+            (Some(bin.to_string_lossy().into_owned()), None)
+        };
+        let env = build_worker_env(
+            site,
+            server_url,
+            name,
+            harness,
+            &wrapper_path,
+            harness_bin.as_deref(),
+            meka_url,
+            None,
+            &BTreeMap::new(),
+            current_pythonpath,
+            current_mask_paths.as_deref(),
+        );
+        resolved.push(ResolvedWorker {
+            name: name.into(),
+            harness: harness.into(),
+            wrapper_path,
+            env,
+        });
     }
 
     resolved
@@ -1150,6 +1109,24 @@ mod tests {
             Some("1")
         );
 
+        let wrapper_claude = workers_dir.join("misaka-worker-claude");
+        make_exec(&wrapper_claude, "#!/bin/sh\nexit 0\n");
+        let entry = &mut custom_site.worker_entries[0];
+        entry.harness = Some("claude-code".into());
+        entry.wrapper = Some("misaka-worker-claude".into());
+        entry.harness_bin = Some("/opt/bin/claude".into());
+        let claude = discover_workers_with_env(
+            &custom_site,
+            "http://127.0.0.1:8787",
+            std::slice::from_ref(&workers_dir),
+            Some(bin_dir.as_os_str()),
+            None,
+        );
+        assert_eq!(claude.len(), 1);
+        assert_eq!(claude[0].wrapper_path, wrapper_claude);
+        assert_eq!(claude[0].env["MISAKAS_CLAUDE_BIN"], "/opt/bin/claude");
+        assert!(!claude[0].env.contains_key("MISAKAS_CODEX_BIN"));
+
         custom_site.managed_workers = false;
         assert!(
             discover_workers_with_env(
@@ -1161,6 +1138,99 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn auto_discovery_keeps_cli_and_http_workers_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut site = Settings::default().site().unwrap();
+        site.default_codex_bin = Some("custom-codex".into());
+        site.default_meka_url = Some("http://127.0.0.1:4100".into());
+        for name in ["codex", "meka", "agy", "claude"] {
+            make_exec(
+                &dir.path().join(format!("misaka-worker-{name}")),
+                "#!/bin/sh\nexit 0\n",
+            );
+        }
+        for bin in ["custom-codex", "agy", "claude"] {
+            make_exec(&dir.path().join(bin), "#!/bin/sh\nexit 0\n");
+        }
+        let workers = discover_workers_with_env(
+            &site,
+            "http://127.0.0.1:8787",
+            &[],
+            Some(dir.path().as_os_str()),
+            None,
+        );
+        assert_eq!(
+            workers
+                .iter()
+                .map(|w| w.harness.as_str())
+                .collect::<Vec<_>>(),
+            ["codex", "meka", "agy", "claude-code"]
+        );
+        assert_eq!(
+            workers[0].env["MISAKAS_CODEX_BIN"],
+            dir.path().join("custom-codex").to_str().unwrap()
+        );
+        assert_eq!(workers[1].env["MISAKAS_MEKA_URL"], "http://127.0.0.1:4100");
+        assert!(!workers[1].env.contains_key("MISAKAS_CODEX_BIN"));
+    }
+
+    #[test]
+    fn claude_auto_discovery_requires_both_executables_and_respects_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        let wrapper = dir.path().join("misaka-worker-claude");
+        let mut site = Settings::default().site().unwrap();
+        let discover = |site: &SiteSettings| {
+            discover_workers_with_env(
+                site,
+                "http://127.0.0.1:8787",
+                &[],
+                Some(dir.path().as_os_str()),
+                None,
+            )
+        };
+        make_exec(&bin, "#!/bin/sh\nexit 0\n");
+        assert!(discover(&site).is_empty());
+        make_exec(&wrapper, "#!/bin/sh\nexit 0\n");
+        let workers = discover(&site);
+        assert_eq!(workers.len(), 1);
+        let worker = &workers[0];
+        assert_eq!(worker.name, "claude");
+        assert_eq!(worker.harness, "claude-code");
+        assert_eq!(worker.wrapper_path, wrapper);
+        assert_eq!(worker.env["MISAKAS_WORKER_ID"], "local-claude");
+        assert_eq!(worker.env["MISAKAS_HARNESS_NAME"], "claude-code");
+        assert_eq!(worker.env["MISAKAS_CLAUDE_BIN"], bin.to_str().unwrap());
+        assert!(!worker.env.contains_key("MISAKAS_CODEX_BIN"));
+
+        site.auto_discover_workers = false;
+        assert!(discover(&site).is_empty());
+        site.auto_discover_workers = true;
+        site.worker_entries.push(ManagedWorkerSpec {
+            name: "review".into(),
+            harness: Some("claude-code".into()),
+            wrapper: Some("misaka-worker-claude".into()),
+            harness_bin: Some("/opt/bin/claude".into()),
+            ..Default::default()
+        });
+        let explicit = discover(&site);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].name, "review");
+        assert_eq!(explicit[0].env["MISAKAS_CLAUDE_BIN"], "/opt/bin/claude");
+        site.worker_entries[0].enabled = Some(false);
+        assert!(discover(&site).is_empty());
+        site.worker_entries[0] = ManagedWorkerSpec {
+            name: "claude".into(),
+            enabled: Some(false),
+            ..Default::default()
+        };
+        assert!(discover(&site).is_empty());
+        site.worker_entries.clear();
+        std::fs::remove_file(bin).unwrap();
+        assert!(discover(&site).is_empty());
     }
 
     #[tokio::test]

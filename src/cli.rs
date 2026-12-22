@@ -4,7 +4,7 @@ use crate::config::{
     ManagedWorkerSpec, Settings, default_config_path, default_state_dir, detect_site_features,
     json_to_toml, parse_settings_str,
 };
-use crate::supervisor::find_executable;
+use crate::supervisor::{find_executable, overrides_worker};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
@@ -37,6 +37,8 @@ pub struct ConfigureArgs {
     pub meka_url: Option<String>,
     pub agy_wrapper: Option<String>,
     pub agy_bin: Option<String>,
+    pub claude_wrapper: Option<String>,
+    pub claude_bin: Option<String>,
     pub non_interactive: bool,
     pub print: bool,
 }
@@ -139,6 +141,8 @@ Configure Options:
   --meka-url <URL>           Optional Meka daemon URL
   --agy-wrapper <PATH>       Antigravity worker wrapper executable or name
   --agy-bin <PATH>           Antigravity CLI (`agy`) binary path or name
+  --claude-wrapper <PATH>    Claude Code worker wrapper executable or name
+  --claude-bin <PATH>        Claude Code CLI (`claude`) binary path or name
   --non-interactive          Write configuration without interactive prompts
   --print                    Print generated config to stdout
 
@@ -265,7 +269,9 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
                 || arg.starts_with("--meka-wrapper")
                 || arg.starts_with("--meka-url")
                 || arg.starts_with("--agy-wrapper")
-                || arg.starts_with("--agy-bin") =>
+                || arg.starts_with("--agy-bin")
+                || arg.starts_with("--claude-wrapper")
+                || arg.starts_with("--claude-bin") =>
             {
                 let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
                     unreachable!();
@@ -285,6 +291,8 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
                     "--meka-url" => parsed.meka_url = Some(val),
                     "--agy-wrapper" => parsed.agy_wrapper = Some(val),
                     "--agy-bin" => parsed.agy_bin = Some(val),
+                    "--claude-wrapper" => parsed.claude_wrapper = Some(val),
+                    "--claude-bin" => parsed.claude_bin = Some(val),
                     _ => bail!("Unknown option '{flag}'. Run `misakas --help` for usage."),
                 }
             }
@@ -551,64 +559,28 @@ pub fn run_configure(
     let detected_meka_wrapper = find_executable("misaka-worker-meka", &extra_dirs);
     let detected_agy_wrapper = find_executable("misaka-worker-agy", &extra_dirs);
     let detected_agy_bin = find_executable("agy", &[]);
+    let detected_claude_wrapper = find_executable("misaka-worker-claude", &extra_dirs);
+    let detected_claude_bin = find_executable("claude", &[]);
     let detected_bwrap = find_executable("bwrap", &[]);
-
-    let mut preview_harnesses = Vec::new();
-    if detected_codex_bin.is_some()
-        || args.codex_bin.is_some()
-        || existing_site
-            .as_ref()
-            .is_some_and(|s| s.worker_entries.iter().any(|e| e.name == "codex"))
-    {
-        preview_harnesses.push("codex".to_owned());
-    }
-    if args.meka_url.is_some()
-        || existing_site
-            .as_ref()
-            .is_some_and(|s| s.worker_entries.iter().any(|e| e.name == "meka"))
-    {
-        preview_harnesses.push("meka".to_owned());
-    }
-    if detected_agy_bin.is_some()
-        || args.agy_bin.is_some()
-        || existing_site
-            .as_ref()
-            .is_some_and(|s| s.worker_entries.iter().any(|e| e.name == "agy"))
-    {
-        preview_harnesses.push("agy".to_owned());
-    }
-    let preview_features = detect_site_features(preview_harnesses);
+    let preview_features = detect_site_features(Vec::new());
 
     writeln!(writer, "Misakas configuration wizard")?;
     writeln!(writer, "Target config: {}", target_path.display())?;
-    writeln!(
-        writer,
-        "Detected executables: misaka-worker-codex={}, codex={}, misaka-worker-meka={}, misaka-worker-agy={}, agy={}, bwrap={}",
-        detected_codex_wrapper
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not found".into()),
-        detected_codex_bin
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not found".into()),
-        detected_meka_wrapper
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not found".into()),
-        detected_agy_wrapper
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not found".into()),
-        detected_agy_bin
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not found".into()),
-        detected_bwrap
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not found".into()),
-    )?;
+    let executables = [
+        ("misaka-worker-codex", &detected_codex_wrapper),
+        ("codex", &detected_codex_bin),
+        ("misaka-worker-meka", &detected_meka_wrapper),
+        ("misaka-worker-agy", &detected_agy_wrapper),
+        ("agy", &detected_agy_bin),
+        ("misaka-worker-claude", &detected_claude_wrapper),
+        ("claude", &detected_claude_bin),
+        ("bwrap", &detected_bwrap),
+    ];
+    let report = executables.map(|(name, path)| match path {
+        Some(path) => format!("{name}={}", path.display()),
+        None => format!("{name}=not found"),
+    });
+    writeln!(writer, "Detected executables: {}", report.join(", "))?;
     writeln!(
         writer,
         "Detected site features: os={}, arch={}, hostname={}, cpu_cores={}, memory_gb={}",
@@ -651,15 +623,19 @@ pub fn run_configure(
         .or_else(|| existing_site.as_ref().map(|s| s.state_dir.clone()))
         .or_else(default_state_dir)
         .unwrap_or_else(|| PathBuf::from(".misakas"));
-    let existing_codex = existing_site
+    let mut entries = existing_site
         .as_ref()
-        .and_then(|s| s.worker_entries.iter().find(|e| e.name == "codex"));
-    let existing_meka = existing_site
-        .as_ref()
-        .and_then(|s| s.worker_entries.iter().find(|e| e.name == "meka"));
-    let existing_agy = existing_site
-        .as_ref()
-        .and_then(|s| s.worker_entries.iter().find(|e| e.name == "agy"));
+        .map(|site| site.worker_entries.clone())
+        .unwrap_or_default();
+    let existing = |name: &str, harness: &str| {
+        entries
+            .iter()
+            .find(|entry| overrides_worker(entry, name, harness))
+    };
+    let existing_codex = existing("codex", "codex");
+    let existing_meka = existing("meka", "meka");
+    let existing_agy = existing("agy", "agy");
+    let existing_claude = existing("claude", "claude-code");
 
     let mut workspaces_dir = args
         .workspaces_dir
@@ -695,6 +671,16 @@ pub fn run_configure(
         .agy_bin
         .clone()
         .or_else(|| existing_agy.and_then(|e| e.harness_bin.clone()))
+        .unwrap_or_default();
+    let mut claude_wrapper = args
+        .claude_wrapper
+        .clone()
+        .or_else(|| existing_claude.and_then(|e| e.wrapper.clone()))
+        .unwrap_or_else(|| "misaka-worker-claude".into());
+    let mut claude_bin = args
+        .claude_bin
+        .clone()
+        .or_else(|| existing_claude.and_then(|e| e.harness_bin.clone()))
         .unwrap_or_default();
     let mut directory_url = args
         .directory_url
@@ -782,6 +768,18 @@ pub fn run_configure(
             "Antigravity CLI (`agy`) binary (leave empty to auto-find `agy` in PATH)",
             &agy_bin,
         )?;
+        claude_wrapper = prompt_value(
+            reader,
+            writer,
+            "Claude Code wrapper path or command",
+            &claude_wrapper,
+        )?;
+        claude_bin = prompt_value(
+            reader,
+            writer,
+            "Claude Code CLI binary (leave empty to auto-find `claude` in PATH)",
+            &claude_bin,
+        )?;
     }
 
     let parsed_addr: SocketAddr = listen_addr
@@ -790,59 +788,73 @@ pub fn run_configure(
 
     let description_opt = non_empty(Some(description));
     let public_url_opt = non_empty(Some(public_url));
-    let codex_bin_opt = non_empty(Some(codex_bin));
-    let meka_url_opt = non_empty(Some(meka_url));
-    let agy_bin_opt = non_empty(Some(agy_bin));
     let directory_url_opt = non_empty(Some(directory_url));
-
-    let mut entries: Vec<ManagedWorkerSpec> = Vec::new();
+    let managed = existing_site.as_ref().is_none_or(|s| s.managed_workers);
+    let auto_discover = existing_site
+        .as_ref()
+        .is_none_or(|s| s.auto_discover_workers);
     let mut configured_harnesses = Vec::new();
-    if codex_bin_opt.is_some() || codex_wrapper != "misaka-worker-codex" {
-        entries.push(ManagedWorkerSpec {
-            name: "codex".into(),
-            wrapper: Some(codex_wrapper),
-            harness: Some("codex".into()),
-            harness_bin: codex_bin_opt,
-            meka_url: None,
-            permission: None,
-            default_agent_policy: None,
-            enabled: Some(true),
-            env: Default::default(),
-        });
-        configured_harnesses.push("codex".to_owned());
-    } else if detected_codex_bin.is_some() {
-        configured_harnesses.push("codex".to_owned());
+
+    // Leave discovered workers implicit. Path overrides must preserve existing
+    // names, permissions, disabled flags and per-worker environments.
+    for (name, harness, wrapper, value, detected) in [
+        (
+            "codex",
+            "codex",
+            codex_wrapper,
+            codex_bin,
+            detected_codex_wrapper.is_some() && detected_codex_bin.is_some(),
+        ),
+        ("meka", "meka", meka_wrapper, meka_url, false),
+        (
+            "agy",
+            "agy",
+            agy_wrapper,
+            agy_bin,
+            detected_agy_wrapper.is_some() && detected_agy_bin.is_some(),
+        ),
+        (
+            "claude",
+            "claude-code",
+            claude_wrapper,
+            claude_bin,
+            detected_claude_wrapper.is_some() && detected_claude_bin.is_some(),
+        ),
+    ] {
+        let value = non_empty(Some(value));
+        let existing = entries
+            .iter_mut()
+            .find(|entry| overrides_worker(entry, name, harness));
+        if value.is_none() && (name == "meka" || wrapper == format!("misaka-worker-{name}")) {
+            if existing.is_none() && managed && auto_discover && detected {
+                configured_harnesses.push(harness.to_owned());
+            }
+            continue;
+        }
+        let entry = match existing {
+            Some(entry) => entry,
+            None => {
+                entries.push(ManagedWorkerSpec {
+                    name: name.into(),
+                    harness: Some(harness.into()),
+                    ..Default::default()
+                });
+                entries.last_mut().unwrap()
+            }
+        };
+        entry.wrapper = Some(wrapper);
+        if name == "meka" {
+            entry.meka_url = value;
+        } else {
+            entry.harness_bin = value;
+        }
     }
-    if let Some(url) = meka_url_opt {
-        entries.push(ManagedWorkerSpec {
-            name: "meka".into(),
-            wrapper: Some(meka_wrapper),
-            harness: Some("meka".into()),
-            harness_bin: None,
-            meka_url: Some(url),
-            permission: None,
-            default_agent_policy: None,
-            enabled: Some(true),
-            env: Default::default(),
-        });
-        configured_harnesses.push("meka".to_owned());
-    }
-    if agy_bin_opt.is_some() || agy_wrapper != "misaka-worker-agy" {
-        entries.push(ManagedWorkerSpec {
-            name: "agy".into(),
-            wrapper: Some(agy_wrapper),
-            harness: Some("agy".into()),
-            harness_bin: agy_bin_opt,
-            meka_url: None,
-            permission: None,
-            default_agent_policy: None,
-            enabled: Some(true),
-            env: Default::default(),
-        });
-        configured_harnesses.push("agy".to_owned());
-    } else if detected_agy_bin.is_some() {
-        configured_harnesses.push("agy".to_owned());
-    }
+    configured_harnesses.extend(
+        entries
+            .iter()
+            .filter(|entry| entry.enabled != Some(false))
+            .map(|entry| entry.harness.clone().unwrap_or_else(|| entry.name.clone())),
+    );
 
     let final_features = {
         let detected = detect_site_features(configured_harnesses);
@@ -880,8 +892,8 @@ pub fn run_configure(
     site_obj.insert(
         "workers".into(),
         json!({
-            "managed": true,
-            "auto_discover": true,
+            "managed": managed,
+            "auto_discover": auto_discover,
             "workspaces_dir": workspaces_dir,
             "entries": entries,
         }),
@@ -1366,6 +1378,66 @@ mod tests {
         assert!(written.contains("[site]"));
         let loaded = Settings::load_from_path(Some(&cfg_toml)).unwrap();
         assert_eq!(loaded.site().unwrap().site_id, "toml-box");
+    }
+
+    #[test]
+    fn configure_wizard_supports_claude_and_preserves_disabled_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let CliCommand::Configure(mut args) = parse_args(
+            [
+                "misakas",
+                "configure",
+                "--non-interactive",
+                "--claude-wrapper=/opt/misaka-worker-claude",
+                "--claude-bin",
+                "/opt/claude",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap() else {
+            panic!("expected configure");
+        };
+        args.config = Some(cfg.clone());
+        let mut out = Vec::new();
+        run_configure(args.clone(), &mut Cursor::new([]), &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("misaka-worker-claude="));
+        let load = || {
+            Settings::load_with_override(Some(&cfg), |_| None)
+                .unwrap()
+                .site()
+                .unwrap()
+        };
+        let site = load();
+        assert_eq!(site.worker_entries.len(), 1);
+        let entry = &site.worker_entries[0];
+        assert_eq!(entry.name, "claude");
+        assert_eq!(entry.harness.as_deref(), Some("claude-code"));
+        assert_eq!(entry.harness_bin.as_deref(), Some("/opt/claude"));
+        assert_eq!(entry.wrapper.as_deref(), Some("/opt/misaka-worker-claude"));
+
+        let config = json!({
+            "site": { "workers": {
+                "auto_discover": false,
+                "entries": [
+                    { "name": "codex", "enabled": false },
+                    {
+                        "name": "review", "harness": "claude-code", "enabled": false,
+                        "env": { "CLAUDE_CONFIG_DIR": "/srv/claude" }
+                    }
+                ]
+            }}
+        });
+        std::fs::write(&cfg, config.to_string()).unwrap();
+        run_configure(args, &mut Cursor::new([]), &mut out).unwrap();
+        let updated = load();
+        assert!(!updated.auto_discover_workers);
+        assert_eq!(updated.worker_entries.len(), 2);
+        assert_eq!(updated.worker_entries[0].enabled, Some(false));
+        let entry = &updated.worker_entries[1];
+        assert_eq!(entry.name, "review");
+        assert_eq!(entry.enabled, Some(false));
+        assert_eq!(entry.env["CLAUDE_CONFIG_DIR"], "/srv/claude");
     }
 
     #[test]
