@@ -192,7 +192,17 @@ pub(super) struct SiteHttpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) listen_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) proxy_listen_addr: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_list"
+    )]
+    pub(super) trusted_proxies: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) proxy_socket: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) enable_proxy_socket: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) peer_listen_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,6 +299,8 @@ pub(super) struct WorkerOptions {
     pub(super) id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) token_file: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) harness_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -555,7 +567,19 @@ impl Settings {
                 anyhow::anyhow!("CHOBITS_LISTEN_ADDR must be an IP address and port")
             })?);
         }
+        env.string(
+            "CHOBITS_PROXY_LISTEN_ADDR",
+            &mut self.site.http.proxy_listen_addr,
+        );
+        env.list(
+            "CHOBITS_TRUSTED_PROXIES",
+            &mut self.site.http.trusted_proxies,
+        );
         env.path("CHOBITS_PROXY_SOCKET", &mut self.site.http.proxy_socket);
+        env.flag(
+            "CHOBITS_ENABLE_PROXY_SOCKET",
+            &mut self.site.http.enable_proxy_socket,
+        );
         env.string(
             "CHOBITS_PEER_LISTEN_ADDR",
             &mut self.site.http.peer_listen_addr,
@@ -601,7 +625,32 @@ impl Settings {
         );
         env.string("CHOBITS_SERVER_URL", &mut self.worker.server_url);
         env.string("CHOBITS_WORKER_ID", &mut self.worker.id);
-        env.string("CHOBITS_WORKER_TOKEN", &mut self.worker.token);
+        let has_env_token = read("CHOBITS_WORKER_TOKEN").is_some();
+        let env_token_file = read("CHOBITS_WORKER_TOKEN_FILE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        if has_env_token {
+            env.string("CHOBITS_WORKER_TOKEN", &mut self.worker.token);
+            self.worker.token_file = None;
+        } else if let Some(path) = env_token_file {
+            // Explicit runtime CHOBITS_WORKER_TOKEN_FILE overrides any stale inline config token.
+            self.worker.token_file = Some(path);
+            self.worker.token = None;
+        } else if let Some(cred_dir) = env.text("CREDENTIALS_DIRECTORY") {
+            let trimmed = cred_dir.trim();
+            if !trimmed.is_empty() {
+                let base = std::path::Path::new(trimmed);
+                for name in ["worker-token", "chobits_worker-token"] {
+                    let candidate = base.join(name);
+                    if candidate.is_file() {
+                        // Systemd LoadCredential overrides any stale inline config token.
+                        self.worker.token_file = Some(candidate);
+                        self.worker.token = None;
+                        break;
+                    }
+                }
+            }
+        }
         env.string("CHOBITS_HARNESS_NAME", &mut self.worker.harness_name);
         env.path("CHOBITS_STATE_DIR", &mut self.worker.state_dir);
         env.path("CHOBITS_WORKSPACES_DIR", &mut self.worker.workspaces_dir);

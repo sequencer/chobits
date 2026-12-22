@@ -17,6 +17,7 @@ claim turns over [the federation HTTP API](src/federation/http.rs) with `bubblew
   cryptography, federation peering, Envelope v2, worker fencing, blob storage, Studio contracts, HTTP API).
 - [docs/worker-spec.md](docs/worker-spec.md) — Worker Specification v2.0 (HTTP wire protocol, turn execution,
   lease fencing, permission tiers, `bubblewrap` sandbox, warm session pooling, adapter contract).
+- [docs/containers-and-ci.md](docs/containers-and-ci.md) — Application-only `nspawn` closures, runtime config/secrets/persistence contract, safe migration, and locked Nixbot/Origami `niks3` closure publishing.
 
 ## Binaries and workers
 
@@ -45,18 +46,22 @@ All workers wrap execution with the shared `/btw` side-query wrapper ([`workers/
 Chobits enforces one unified authentication model across all deployments (no separate `local` vs.
 `federation` mode):
 
-- **Proxy Unix socket (`site.http.proxy_socket` / `CHOBITS_PROXY_SOCKET`, default `<state_dir>/proxy/http.sock`):**
-  Exclusively serves Studio and human API routes, trusting `x-auth-issuer` and `x-auth-subject` injected
-  by the same-host reverse auth proxy.
+- **Human/Studio HTTP proxy listener (`site.http.proxy_listen_addr` / `CHOBITS_PROXY_LISTEN_ADDR`) & coexisting Unix socket (`site.http.proxy_socket` / `CHOBITS_PROXY_SOCKET`, default `<runtime_dir>/proxy/http.sock`):**
+  Exclusively serves Studio and human API routes, trusting single non-empty `X-Auth-Issuer` and `X-Auth-Subject`
+  headers injected by the upstream auth gateway. On TCP `proxy_listen_addr`, access is **default-deny** and gated
+  strictly by actual socket peer address against `site.http.trusted_proxies` (`CHOBITS_TRUSTED_PROXIES`, IPs or CIDRs;
+  `X-Forwarded-*` headers are ignored for trust). The local Unix socket can coexist for local dev or be disabled via
+  `site.http.enable_proxy_socket = false` (`--no-proxy-socket`).
 - **Worker/agent TCP listener (`site.http.listen_addr`, default `127.0.0.1:8787`):**
-  Exclusively serves `/fed/v1/health`, `/fed/v1/site`, `/fed/v1/worker/*` (requiring non-empty
-  `CHOBITS_WORKER_TOKEN`), and the 3 read-only per-turn `agent_token` routes (`/discover`,
-  `GET /threads/{id}`, `GET /blobs/{sha256}`). It never accepts `x-auth-*` headers.
+  Exclusively serves operator probes (`/fed/v1/health`, `/fed/v1/ready`, `/fed/v1/version`), `/fed/v1/site`,
+  `/fed/v1/worker/*` (requiring non-empty `CHOBITS_WORKER_TOKEN` / `CHOBITS_WORKER_TOKEN_FILE`), and the 3 read-only
+  per-turn `agent_token` routes (`/discover`, `GET /threads/{id}`, `GET /blobs/{sha256}`). It never accepts `x-auth-*` headers.
 - **Peer SPIFFE mTLS listener (`site.http.peer_listen_addr`):** Optional, enabled independently when
   `spiffe.socket` or `spiffe.tls` is configured for cross-site peering.
 
-For production WebAuthn (iPhone Face ID / YubiKey) with Kanidm + `oauth2-proxy` + Caddy on NixOS, see
-[docs/auth-kanidm.md](docs/auth-kanidm.md). For local development without TLS, run `just dev` (or
+Human access to Chobits requires an OIDC frontend. See
+[Containers and CI](docs/containers-and-ci.md) for the application container and release checks.
+For local development without TLS, run `just dev` (or
 `scripts/dev-auth-proxy.py`).
 
 Rust binaries load TOML or JSON config once at startup from `--config`, `CHOBITS_CONFIG_FILE`, or
@@ -112,7 +117,9 @@ PYTHONPATH=workers CHOBITS_HARNESS_NAME=codex workers/chobits-worker-codex
 
 ## NixOS
 
-The flake exports `overlays.default`, `nixosModules.chobits` (`nixosModules.default`), `nixosModules.stack`, and `nixosModules.bao`:
+The flake exports `packages.<system>.{site-system-closure,worker-system-closure,site-container-tarball,worker-container-tarball}`,
+`overlays.default`, `nixosModules.chobits` (`nixosModules.default`), `nixosModules.worker`,
+`nixosModules.{site-container,worker-container}`, `nixosModules.stack`, and `nixosModules.bao`:
 
 ```nix
 # In your NixOS flake configuration (inputs.chobits.url = "github:xinpian-tech/chobits"):

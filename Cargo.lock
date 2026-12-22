@@ -320,6 +320,7 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
+ "ipnet",
  "ml-dsa",
  "opendal",
  "rand",

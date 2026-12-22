@@ -16,6 +16,8 @@ from .schema import (
     atomic_write_text,
     deep_merge,
     default_config,
+    infer_legacy_mode,
+    is_app_mode,
     load_schema,
     save_config,
     validate_config,
@@ -81,7 +83,11 @@ def _strip_unknown_keys(
             _strip_unknown_keys(node[key], sub_schema, changes, dotted)
 
 
-def migrate_config_dict(raw_cfg: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+def migrate_config_dict(
+    raw_cfg: dict[str, Any],
+    *,
+    mode_override: str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
     """Migrate a parsed `stack.toml` dict onto the current schema safely.
 
     Returns `(migrated_cfg, changes)`. Raises `MigrationError` if the resulting
@@ -89,20 +95,38 @@ def migrate_config_dict(raw_cfg: dict[str, Any]) -> tuple[dict[str, Any], list[s
     """
     schema = load_schema()
     defaults = default_config()
+    inferred_mode = infer_legacy_mode(raw_cfg)
     cfg = deep_merge(defaults, raw_cfg)
     changes: list[str] = []
+
+    if "mode" not in raw_cfg:
+        cfg["mode"] = mode_override or inferred_mode
 
     _record_added_defaults(raw_cfg, cfg, schema, changes)
     _strip_unknown_keys(cfg, schema, changes)
 
-    # Migrate legacy pre-worker_token deployments:
-    # 1. Import `<state_dir>/credentials/worker-token` if present (non-destructive for rollback).
-    # 2. Otherwise, if the stack is strictly configured, generate a fresh 64-hex worker token.
+    if mode_override and cfg.get("mode") != mode_override:
+        prev_mode = cfg.get("mode")
+        cfg["mode"] = mode_override
+        changes.append(f"switched mode from '{prev_mode}' to '{mode_override}'")
+
+    # Standalone-only worker token migration:
+    # In app mode, secrets are delivered externally (`CHOBITS_WORKER_TOKEN_FILE`, systemd
+    # `LoadCredential`, or `EnvironmentFile`), so migration MUST NOT generate or import an
+    # inline `site.worker_token` that could shadow or confuse external rotation.
     site = cfg.get("site")
+    has_external_env_cred = bool(
+        (os.environ.get("CHOBITS_WORKER_TOKEN") or "").strip()
+        or (os.environ.get("CHOBITS_WORKER_TOKEN_FILE") or "").strip()
+        or (os.environ.get("CREDENTIALS_DIRECTORY") or "").strip()
+    )
     if (
-        isinstance(site, dict)
+        not is_app_mode(cfg)
+        and not has_external_env_cred
+        and isinstance(site, dict)
         and isinstance(site.get("worker_token"), str)
         and not site["worker_token"].strip()
+        and not str(site.get("worker_token_file") or "").strip()
     ):
         state_dir_raw = site.get("state_dir")
         legacy_path = (
@@ -161,6 +185,7 @@ def migrate_and_render(
     config_path: Path,
     output_dir: Path,
     *,
+    mode_override: str | None = None,
     render: bool = True,
     sync_hosts: bool = True,
     hosts_path: Path = Path("/etc/hosts"),
@@ -189,7 +214,17 @@ def migrate_and_render(
     except tomllib.TOMLDecodeError as exc:
         raise MigrationError(f"Invalid TOML in {config_path}: {exc}") from exc
 
-    migrated_cfg, changes = migrate_config_dict(copy.deepcopy(raw_cfg))
+    migrated_cfg, changes = migrate_config_dict(
+        copy.deepcopy(raw_cfg),
+        mode_override=mode_override,
+    )
+    strict_errors = validate_config(migrated_cfg, strict=True)
+    if strict and strict_errors:
+        raise MigrationError(
+            "Configuration failed strict validation:\n"
+            + "\n".join(f"  - {err}" for err in strict_errors)
+        )
+
     config_changed = migrated_cfg != raw_cfg
     backup_path: Path | None = None
 
@@ -219,13 +254,7 @@ def migrate_and_render(
             elif mode_needs_tighten:
                 os.chmod(write_target, 0o600)
 
-    strict_errors = validate_config(migrated_cfg, strict=True)
     if strict_errors:
-        if strict:
-            raise MigrationError(
-                "Configuration failed strict validation:\n"
-                + "\n".join(f"  - {err}" for err in strict_errors)
-            )
         return MigrationResult(
             status="incomplete",
             config_changed=persisted_config_change,

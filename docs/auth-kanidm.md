@@ -1,7 +1,6 @@
 # WebAuthn Authentication with Kanidm, oauth2-proxy, and Caddy (NixOS)
 
-Chobits delegates human login and passkey management (iPhone Face ID, YubiKey) to an external OIDC
-Identity Provider behind a reverse auth proxy on a Unix domain socket:
+Chobits requires an OIDC frontend for human access. This guide covers the optional standalone stack.
 
 ```text
 Browser (Face ID / YubiKey)

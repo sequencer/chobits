@@ -32,6 +32,7 @@ chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+ipnet = "2.12.2"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 opendal = { version = "0.60", default-features = false, features = [
     "auto-register-services",

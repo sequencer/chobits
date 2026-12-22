@@ -4,13 +4,75 @@ use super::{
 use crate::federation::blobs::BlobStorageConfig;
 use crate::federation::types::{SiteFeatures, normalize_permission};
 use anyhow::{Context, Result};
+use ipnet::{IpNet, Ipv4Net};
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+
+/// Canonicalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to `IpAddr::V4` so dual-stack
+/// sockets evaluate peer trust consistently against IPv4 and IPv6 allowlists.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Explicitly trusted reverse-proxy peer IP network (`site.http.trusted_proxies`), backed by `ipnet::IpNet`.
+pub type TrustedProxyNet = IpNet;
+
+pub fn parse_trusted_proxy_net(raw: &str) -> Result<TrustedProxyNet> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "trusted_proxies entry must not be empty"
+    );
+    let net = if trimmed.contains('/') {
+        trimmed.parse::<IpNet>().with_context(|| {
+            format!("Invalid CIDR network in site.http.trusted_proxies entry '{trimmed}'")
+        })?
+    } else {
+        let ip: IpAddr = trimmed.parse().with_context(|| {
+            format!("Invalid IP address in site.http.trusted_proxies entry '{trimmed}'")
+        })?;
+        IpNet::from(canonical_ip(ip))
+    };
+    if let IpNet::V6(v6net) = net
+        && let Some(v4) = v6net.addr().to_ipv4_mapped()
+        && v6net.prefix_len() >= 96
+    {
+        let v4net = Ipv4Net::new(v4, v6net.prefix_len() - 96)
+            .with_context(|| format!("Invalid IPv4-mapped prefix in '{trimmed}'"))?
+            .trunc();
+        return Ok(IpNet::V4(v4net));
+    }
+    Ok(net.trunc())
+}
+
+/// Default-deny check against configured trusted proxy source addresses/CIDRs.
+pub fn is_trusted_proxy_peer(trusted: &[TrustedProxyNet], peer: IpAddr) -> bool {
+    let peer = canonical_ip(peer);
+    !trusted.is_empty() && trusted.iter().any(|net| net.contains(&peer))
+}
+
+fn socket_addrs_collide(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() == 0 || b.port() == 0 || a.port() != b.port() {
+        return false;
+    }
+    let ip_a = canonical_ip(a.ip());
+    let ip_b = canonical_ip(b.ip());
+    ip_a == ip_b || ip_a.is_unspecified() || ip_b.is_unspecified()
+}
 
 pub struct SiteSettings {
     pub listen_addr: SocketAddr,
+    pub proxy_listen_addr: Option<SocketAddr>,
+    pub trusted_proxies: Vec<TrustedProxyNet>,
     pub proxy_socket: PathBuf,
+    pub enable_proxy_socket: bool,
     pub peer_listen_addr: Option<SocketAddr>,
     pub max_body_bytes: usize,
     pub max_blob_bytes: u64,
@@ -139,6 +201,38 @@ impl Settings {
                     .with_context(|| "CHOBITS_PEER_LISTEN_ADDR must be an IP address and port")
             })
             .transpose()?;
+        let proxy_listen_addr = self
+            .site
+            .http
+            .proxy_listen_addr
+            .trimmed()
+            .map(|raw| {
+                raw.parse::<SocketAddr>()
+                    .with_context(|| "CHOBITS_PROXY_LISTEN_ADDR must be an IP address and port")
+            })
+            .transpose()?;
+        if let Some(p_addr) = proxy_listen_addr {
+            anyhow::ensure!(
+                !socket_addrs_collide(p_addr, listen_addr),
+                "site.http.proxy_listen_addr ({p_addr}) must not collide with worker listen_addr ({listen_addr})"
+            );
+            if let Some(peer_addr) = peer_listen_addr {
+                anyhow::ensure!(
+                    !socket_addrs_collide(p_addr, peer_addr),
+                    "site.http.proxy_listen_addr ({p_addr}) must not collide with peer_listen_addr ({peer_addr})"
+                );
+            }
+        }
+        let trusted_proxies = self
+            .site
+            .http
+            .trusted_proxies
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| parse_trusted_proxy_net(&entry))
+            .collect::<Result<Vec<_>>>()?;
+        let enable_proxy_socket = self.site.http.enable_proxy_socket.unwrap_or(true);
         let state_dir: PathBuf = self
             .site
             .state_dir
@@ -284,7 +378,23 @@ impl Settings {
                 .map_err(|e| anyhow::anyhow!("Invalid default_worker_permission: {e}"))?;
         }
 
-        let worker_token = self.worker.token.clone();
+        // Explicit token_file takes precedence over any inline config-file worker.token.
+        let worker_token = if let Some(ref token_file) = self.worker.token_file
+            && !token_file.as_os_str().is_empty()
+        {
+            let raw = std::fs::read_to_string(token_file).with_context(|| {
+                format!("Reading worker token file {}", token_file.display())
+            })?;
+            let trimmed = raw.trim();
+            anyhow::ensure!(
+                !trimmed.is_empty(),
+                "Worker token file {} is empty",
+                token_file.display()
+            );
+            Some(trimmed.to_owned())
+        } else {
+            self.worker.token.clone()
+        };
 
         let auto_accept_peers = self.spiffe.auto_accept_peers.clone().unwrap_or_default();
 
@@ -316,7 +426,10 @@ impl Settings {
         };
         Ok(SiteSettings {
             listen_addr,
+            proxy_listen_addr,
+            trusted_proxies,
             proxy_socket,
+            enable_proxy_socket,
             peer_listen_addr,
             max_body_bytes: self.site.http.max_body_bytes.unwrap_or(16 * 1024 * 1024),
             max_blob_bytes: self

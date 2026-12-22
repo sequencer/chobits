@@ -6,6 +6,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
+    "mode",
     "domain",
     "idp_domain",
     "local_hosts",
@@ -16,6 +17,15 @@
     "oauth2_proxy"
   ],
   "properties": {
+    "mode": {
+      "type": "string",
+      "enum": [
+        "app",
+        "standalone"
+      ],
+      "default": "app",
+      "description": "Deployment profile: 'app' for minimal application-only container (Chobits and Studio with an OIDC frontend) or 'standalone' for legacy bundled stack."
+    },
     "domain": {
       "type": "string",
       "default": "",
@@ -39,11 +49,15 @@
         "id",
         "listen_addr",
         "allow_non_loopback",
+        "proxy_listen_addr",
+        "trusted_proxies",
+        "enable_proxy_socket",
         "state_dir",
         "runtime_dir",
         "workspaces_dir",
         "managed_workers",
         "worker_token",
+        "worker_token_file",
         "admins",
         "extra_config"
       ],
@@ -64,6 +78,25 @@
           "type": "boolean",
           "default": false,
           "description": "Allow binding listen_addr to a non-loopback interface."
+        },
+        "proxy_listen_addr": {
+          "type": "string",
+          "default": "",
+          "description": "Optional dedicated HTTP proxy listener address (IP:port) for human/Studio traffic."
+        },
+        "trusted_proxies": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Explicitly trusted reverse-proxy socket peer IPs or CIDRs (default-deny when empty)."
+        },
+        "enable_proxy_socket": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether to bind the local reverse-proxy Unix domain socket (<runtime_dir>/proxy/http.sock)."
         },
         "state_dir": {
           "type": "string",
@@ -92,6 +125,11 @@
           "type": "string",
           "default": "",
           "description": "Shared bearer token authenticating HTTP workers against the Chobits site server."
+        },
+        "worker_token_file": {
+          "type": "string",
+          "default": "",
+          "description": "Optional runtime file path containing the shared worker bearer token."
         },
         "admins": {
           "type": "array",

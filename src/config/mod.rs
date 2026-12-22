@@ -5,7 +5,9 @@ mod site;
 pub mod toml_lite;
 
 pub use bao::{GateSettings, McpSettings};
-pub use site::SiteSettings;
+pub use site::{
+    SiteSettings, TrustedProxyNet, canonical_ip, is_trusted_proxy_peer, parse_trusted_proxy_net,
+};
 pub use toml_lite::{json_to_toml, parse_toml_to_json};
 
 use anyhow::{Context, Result};
@@ -185,7 +187,10 @@ impl Settings {
     pub fn apply_cli_serve_overrides(
         &mut self,
         listen_addr: Option<&str>,
+        proxy_listen_addr: Option<&str>,
+        trusted_proxies: Option<&[String]>,
         proxy_socket: Option<&Path>,
+        no_proxy_socket: bool,
         state_dir: Option<&Path>,
         runtime_dir: Option<&Path>,
         site_id: Option<&str>,
@@ -194,8 +199,17 @@ impl Settings {
         if let Some(addr) = listen_addr {
             self.site.http.listen_addr = Some(addr.to_owned());
         }
+        if let Some(addr) = proxy_listen_addr {
+            self.site.http.proxy_listen_addr = Some(addr.to_owned());
+        }
+        if let Some(trusted) = trusted_proxies {
+            self.site.http.trusted_proxies = Some(trusted.to_vec());
+        }
         if let Some(sock) = proxy_socket {
             self.site.http.proxy_socket = Some(sock.to_path_buf());
+        }
+        if no_proxy_socket {
+            self.site.http.enable_proxy_socket = Some(false);
         }
         if let Some(dir) = state_dir {
             self.site.state_dir = Some(dir.to_path_buf());
@@ -681,5 +695,168 @@ harness_state_dirs = ["/home/user/.codex"]
         // Missing worker_token fails validation
         let missing_tok = parse_settings_str(r#"{"site":{"id":"site-a"}}"#, None).unwrap();
         assert!(missing_tok.site().unwrap().validate_worker_token().is_err());
+    }
+
+    #[test]
+    fn proxy_listener_trusted_cidrs_token_file_and_collision_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_file = dir.path().join("worker-token");
+        std::fs::write(&tok_file, "  file-backed-worker-secret \n").unwrap();
+
+        let cfg = parse_settings_str(
+            &format!(
+                r#"
+[site]
+id = "app-site"
+
+[site.http]
+listen_addr = "127.0.0.1:8787"
+proxy_listen_addr = "0.0.0.0:8789"
+trusted_proxies = ["127.0.0.1", "10.233.1.0/24", "::1", "fd00:1234::/64"]
+enable_proxy_socket = false
+
+[worker]
+token_file = "{}"
+"#,
+                tok_file.display()
+            ),
+            Some(Path::new("site.toml")),
+        )
+        .unwrap();
+        let site = cfg.site().unwrap();
+        assert_eq!(
+            site.proxy_listen_addr,
+            Some("0.0.0.0:8789".parse().unwrap())
+        );
+        assert!(!site.enable_proxy_socket);
+        assert_eq!(site.worker_token.as_deref(), Some("file-backed-worker-secret"));
+        site.validate_worker_token().unwrap();
+
+        // Default-deny when empty
+        assert!(!is_trusted_proxy_peer(&[], "127.0.0.1".parse().unwrap()));
+
+        // Exact & CIDR matching including IPv4-mapped IPv6 addresses
+        assert!(is_trusted_proxy_peer(
+            &site.trusted_proxies,
+            "127.0.0.1".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy_peer(
+            &site.trusted_proxies,
+            "::ffff:127.0.0.1".parse().unwrap()
+        ));
+        assert!(!is_trusted_proxy_peer(
+            &site.trusted_proxies,
+            "127.0.0.2".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy_peer(
+            &site.trusted_proxies,
+            "10.233.1.42".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy_peer(
+            &site.trusted_proxies,
+            "::ffff:10.233.1.254".parse().unwrap()
+        ));
+        assert!(!is_trusted_proxy_peer(
+            &site.trusted_proxies,
+            "10.233.2.1".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy_peer(
+            &site.trusted_proxies,
+            "::1".parse().unwrap()
+        ));
+        assert!(is_trusted_proxy_peer(
+            &site.trusted_proxies,
+            "fd00:1234::abcd".parse().unwrap()
+        ));
+        assert!(!is_trusted_proxy_peer(
+            &site.trusted_proxies,
+            "fd00:9999::1".parse().unwrap()
+        ));
+
+        // Reject invalid CIDR and listener port collisions
+        assert!(parse_trusted_proxy_net("10.0.0.1/33").is_err());
+        assert!(parse_trusted_proxy_net("::1/129").is_err());
+        assert!(parse_trusted_proxy_net("gateway.internal").is_err());
+
+        let colliding = parse_settings_str(
+            r#"{"site":{"http":{"listen_addr":"127.0.0.1:8787","proxy_listen_addr":"0.0.0.0:8787"}}}"#,
+            None,
+        )
+        .unwrap();
+        assert!(colliding.site().is_err());
+    }
+
+    #[test]
+    fn external_worker_token_file_and_credentials_directory_override_stale_inline_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("chobits.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "site": { "id": "rot-site" },
+                "worker": { "token": "dummy-stale-inline-token" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let runtime_file = dir.path().join("rotated-worker-token");
+        std::fs::write(&runtime_file, "dummy-file-token-v1\n").unwrap();
+
+        // 1. CHOBITS_WORKER_TOKEN_FILE takes precedence over inline worker.token and picks up rotation.
+        let load_with_file = || {
+            Settings::load_with_override(Some(&cfg_path), |k| match k {
+                "CHOBITS_WORKER_TOKEN_FILE" => Some(runtime_file.clone().into_os_string()),
+                _ => None,
+            })
+            .unwrap()
+            .site()
+            .unwrap()
+        };
+        assert_eq!(
+            load_with_file().worker_token.as_deref(),
+            Some("dummy-file-token-v1")
+        );
+
+        std::fs::write(&runtime_file, "dummy-file-token-v2\n").unwrap();
+        assert_eq!(
+            load_with_file().worker_token.as_deref(),
+            Some("dummy-file-token-v2")
+        );
+
+        // 2. Systemd CREDENTIALS_DIRECTORY (both `worker-token` and `chobits_worker-token`)
+        //    also overrides stale inline worker.token.
+        let cred_dir = dir.path().join("creds");
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::fs::write(cred_dir.join("chobits_worker-token"), "dummy-cred-dir-token\n").unwrap();
+        let from_cred = Settings::load_with_override(Some(&cfg_path), |k| match k {
+            "CREDENTIALS_DIRECTORY" => Some(cred_dir.clone().into_os_string()),
+            _ => None,
+        })
+        .unwrap()
+        .site()
+        .unwrap();
+        assert_eq!(
+            from_cred.worker_token.as_deref(),
+            Some("dummy-cred-dir-token")
+        );
+
+        // 3. Config-file `worker.token_file` also beats stale inline `worker.token`.
+        let both_cfg = parse_settings_str(
+            &json!({
+                "site": { "id": "both-site" },
+                "worker": {
+                    "token": "dummy-stale-inline-token",
+                    "token_file": runtime_file,
+                }
+            })
+            .to_string(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            both_cfg.site().unwrap().worker_token.as_deref(),
+            Some("dummy-file-token-v2")
+        );
     }
 }

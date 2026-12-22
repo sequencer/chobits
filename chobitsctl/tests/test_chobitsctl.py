@@ -36,6 +36,7 @@ from chobitsctl.schema import (
 
 def _populated_config(root: Path) -> dict:
     cfg = default_config()
+    cfg["mode"] = "standalone"
     cfg["domain"] = "chobits.example.com"
     cfg["idp_domain"] = "id.example.com"
     cfg["site"]["id"] = "site-a"
@@ -70,8 +71,14 @@ class _UnixServer(socketserver.UnixStreamServer):
 class ChobitsctlTests(unittest.TestCase):
     def test_defaults_validate_non_strict_and_fail_strict(self) -> None:
         cfg = default_config()
+        self.assertEqual(cfg["mode"], "app")
         self.assertEqual(validate_config(cfg, strict=False), [])
-        strict_errors = validate_config(cfg, strict=True)
+        # Default app-only config passes strict validation without domain/Kanidm/ACME!
+        self.assertEqual(validate_config(cfg, strict=True), [])
+
+        standalone_cfg = default_config()
+        standalone_cfg["mode"] = "standalone"
+        strict_errors = validate_config(standalone_cfg, strict=True)
         self.assertTrue(any("domain" in err for err in strict_errors))
         self.assertTrue(any("acme.provider" in err for err in strict_errors))
 
@@ -502,7 +509,7 @@ class ChobitsctlTests(unittest.TestCase):
             ):
                 res = runner.invoke(
                     cli,
-                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "configure"],
+                    ["--mode", "standalone", "--config", str(cfg_path), "--output-dir", str(out_dir), "configure"],
                     input=first_stdin,
                 )
 
@@ -580,7 +587,7 @@ class ChobitsctlTests(unittest.TestCase):
             ):
                 res = runner.invoke(
                     cli,
-                    ["--config", str(cfg_path), "--output-dir", str(out_dir), "configure"],
+                    ["--mode", "standalone", "--config", str(cfg_path), "--output-dir", str(out_dir), "configure"],
                     input=stdin_data,
                 )
 
@@ -1325,6 +1332,363 @@ secrets_file = "{root / 'creds' / 'oauth2-proxy.env'}"
                 self.assertIn("/.well-known/openid-configuration -> 200", by_name["kanidm"]["detail"])
             finally:
                 for srv in (oidc_srv, tcp_srv, o2p_srv, unix_srv):
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_stack_preparation_replaces_old_trust_and_rejects_invalid_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stack = root / "stack.toml"
+            out = root / "generated"
+            cfg = default_config()
+            site = cfg["site"]
+            site.update(proxy_listen_addr="127.0.0.1:8789", trusted_proxies=["127.0.0.1"])
+            save_config(stack, cfg)
+            runner = CliRunner()
+            args = ["--mode", "app", "--config", str(stack), "--output-dir", str(out), "runtime-config", "--prepare"]
+            generated = out / "chobits.json"
+
+            def trust():
+                return json.loads(generated.read_text())["site"]["http"]["trusted_proxies"]
+
+            self.assertEqual(runner.invoke(cli, args).exit_code, 0)
+            self.assertEqual(trust(), ["127.0.0.1"])
+            site["trusted_proxies"] = []
+            site["extra_config"] = {"http": {"trusted_proxies": ["127.0.0.1"]}}
+            save_config(stack, cfg)
+            self.assertEqual(runner.invoke(cli, args).exit_code, 0)
+            self.assertEqual(trust(), [])
+            site.update(proxy_listen_addr="", enable_proxy_socket=False)
+            save_config(stack, cfg)
+            self.assertNotEqual(runner.invoke(cli, args).exit_code, 0)
+
+    def test_service_and_status_use_same_config_and_skip_inactive_stack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stack = root / "stack.toml"
+            stack.write_text("invalid [")
+            native = root / "config.toml"
+            native.write_text('[site.http]\nlisten_addr = "127.0.0.1:18800"\nenable_proxy_socket = false\n')
+            explicit = root / "other.json"
+            explicit.write_text(json.dumps({"site": {"http": {
+                "listen_addr": "127.0.0.1:18801", "enable_proxy_socket": False,
+            }}}))
+            runner = CliRunner()
+            args = ["--mode", "app", "--config", str(stack), "--output-dir", str(root / "gen")]
+            with (
+                mock.patch("chobitsctl.cli._systemd_unit_state", return_value=("active", "running")),
+                mock.patch("chobitsctl.cli._probe_http_ready_or_health", return_value=(True, "ok")) as probe,
+            ):
+                for source, port in [(native, 18800), (explicit, 18801)]:
+                    env = {"CHOBITS_CONFIG_FILE": str(source) if source == explicit else ""}
+                    res = runner.invoke(cli, args + ["runtime-config", "--prepare"], env=env)
+                    self.assertEqual(res.exit_code, 0, res.output)
+                    self.assertEqual(res.output.strip(), str(source))
+                    res = runner.invoke(cli, args + ["status", "--json"], env=env)
+                    self.assertEqual(res.exit_code, 0, res.output)
+                    probe.assert_called_with("127.0.0.1", port)
+                (root / "chobits.env").write_text(
+                    f'CHOBITS_CONFIG_FILE="{explicit}"\nCHOBITS_LISTEN_ADDR=127.0.0.1:18802\n'
+                )
+                res = runner.invoke(cli, args + ["status", "--json"], env={"CHOBITS_CONFIG_FILE": None})
+                self.assertEqual(res.exit_code, 0, res.output)
+                probe.assert_called_with("127.0.0.1", 18802)
+                explicit.write_text("{invalid")
+                res = runner.invoke(cli, args + ["status"], env={"CHOBITS_CONFIG_FILE": str(explicit)})
+                self.assertNotEqual(res.exit_code, 0)
+                self.assertIn("Cannot load Chobits configuration", res.output)
+            self.assertEqual(stack.read_text(), "invalid [")
+            self.assertFalse((root / "gen").exists())
+
+    def test_app_only_config_validation_migration_status_and_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "stack.toml"
+            out_dir = root / "generated"
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True)
+
+            # 1. Default `chobitsctl configure` runs in app-only mode without domain/ACME/Kanidm prompts.
+            runner = CliRunner()
+            app_stdin = "\n".join(
+                [
+                    "example-site",
+                    "127.0.0.1:8787",
+                    "0.0.0.0:8789",
+                    "10.233.1.1/32, 127.0.0.1",
+                    "n",  # disable unix proxy socket
+                    "y",  # render chobits.json
+                ]
+            ) + "\n"
+            conf_res = runner.invoke(
+                cli,
+                ["--config", str(cfg_path), "--output-dir", str(out_dir), "configure"],
+                input=app_stdin,
+            )
+            self.assertEqual(conf_res.exit_code, 0, conf_res.output)
+            saved = load_config(cfg_path)
+            self.assertEqual(saved["mode"], "app")
+            self.assertEqual(saved["site"]["id"], "example-site")
+            self.assertEqual(saved["site"]["proxy_listen_addr"], "0.0.0.0:8789")
+            self.assertEqual(saved["site"]["trusted_proxies"], ["10.233.1.1/32", "127.0.0.1"])
+            self.assertFalse(saved["site"]["enable_proxy_socket"])
+            self.assertEqual(len(saved["site"]["worker_token"]), 64)
+
+            # Only chobits.json is rendered in app-only mode (no Caddyfile, kanidm.toml, oauth2-proxy.cfg, acme.env).
+            self.assertEqual([p.name for p in out_dir.iterdir()], ["chobits.json"])
+            rendered = json.loads((out_dir / "chobits.json").read_text(encoding="utf-8"))
+            self.assertEqual(rendered["site"]["http"]["proxy_listen_addr"], "0.0.0.0:8789")
+            self.assertEqual(rendered["site"]["http"]["trusted_proxies"], ["10.233.1.1/32", "127.0.0.1"])
+            self.assertFalse(rendered["site"]["http"]["enable_proxy_socket"])
+
+            # An empty allowlist denies all peers. Collisions and invalid CIDRs are errors.
+            bad_collide = load_config(cfg_path)
+            bad_collide["site"]["proxy_listen_addr"] = "0.0.0.0:8787"
+            self.assertTrue(any("collides" in e for e in validate_config(bad_collide, strict=True)))
+
+            deny_all = load_config(cfg_path)
+            deny_all["site"]["trusted_proxies"] = []
+            self.assertEqual(validate_config(deny_all, strict=True), [])
+
+            bad_cidr = load_config(cfg_path)
+            bad_cidr["site"]["trusted_proxies"] = ["10.233.1.1/99"]
+            self.assertTrue(any("trusted_proxies" in e for e in validate_config(bad_cidr, strict=False)))
+
+            # 2. Safe migration from a legacy standalone bundled container into app-only mode (`--mode app`):
+            #    preserves site settings & worker_token, backs up stack.toml, and deletes stale bundled files.
+            legacy_out = root / "legacy-generated"
+            legacy_cfg = _populated_config(root)
+            legacy_path = root / "legacy-stack.toml"
+            save_config(legacy_path, legacy_cfg)
+            render_stack(legacy_cfg, legacy_out)
+            self.assertTrue((legacy_out / "Caddyfile").is_file())
+            self.assertTrue((legacy_out / "kanidm.toml").is_file())
+            self.assertTrue((legacy_out / "oauth2-proxy.cfg").is_file())
+
+            mig_res = runner.invoke(
+                cli,
+                ["--mode", "app", "--config", str(legacy_path), "--output-dir", str(legacy_out), "migrate"],
+            )
+            self.assertEqual(mig_res.exit_code, 0, mig_res.output)
+            self.assertEqual([p.name for p in legacy_out.iterdir()], ["chobits.json"])
+            self.assertEqual(len(list(root.glob("legacy-stack.toml.bak.*"))), 1)
+            self.assertEqual(load_config(legacy_path)["mode"], "app")
+
+            # 3. App-only `status` succeeds with ONLY `chobits` binary + chobits.service (even when
+            #    configured purely via native `config.toml` + `worker_token_file` without `stack.toml`).
+            wk_srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+            px_srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+            for srv in (wk_srv, px_srv):
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                native_dir = root / "etc-chobits"
+                native_dir.mkdir(parents=True)
+                tok_file = native_dir / "worker-token"
+                tok_file.write_text("c" * 64 + "\n", encoding="utf-8")
+                (native_dir / "config.toml").write_text(
+                    f"""\
+[site]
+id = "native-app"
+state_dir = "{state_dir}"
+runtime_dir = "{root / 'run'}"
+
+[site.http]
+listen_addr = "127.0.0.1:{wk_srv.server_port}"
+proxy_listen_addr = "127.0.0.1:{px_srv.server_port}"
+trusted_proxies = ["127.0.0.1"]
+enable_proxy_socket = false
+
+[worker]
+token_file = "{tok_file}"
+""",
+                    encoding="utf-8",
+                )
+
+                def only_chobits_which(name: str) -> str | None:
+                    return "/run/current-system/sw/bin/chobits" if name == "chobits" else None
+
+                with (
+                    mock.patch("chobitsctl.cli._systemd_unit_state", return_value=("active", "running")),
+                    mock.patch("chobitsctl.cli.shutil.which", side_effect=only_chobits_which),
+                ):
+                    st = runner.invoke(
+                        cli,
+                        ["--config", str(native_dir / "stack.toml"), "status", "--json"],
+                    )
+                self.assertEqual(st.exit_code, 0, st.output)
+                report = json.loads(st.output)
+                self.assertEqual(report["mode"], "app")
+                self.assertTrue(report["healthy"])
+                self.assertEqual([c["name"] for c in report["components"]], ["chobits"])
+                self.assertTrue(all(chk["ok"] for chk in report["checks"]), report["checks"])
+
+                # Lifecycle commands in app-only mode touch only `chobits.service`, and standalone-only
+                # commands fail with a clear explanation.
+                with mock.patch("chobitsctl.cli.subprocess.run", return_value=mock.Mock(returncode=0)) as sub_mock:
+                    self.assertEqual(
+                        runner.invoke(cli, ["--config", str(cfg_path), "--output-dir", str(out_dir), "up"]).exit_code,
+                        0,
+                    )
+                    self.assertEqual(
+                        runner.invoke(cli, ["--config", str(cfg_path), "--output-dir", str(out_dir), "restart"]).exit_code,
+                        0,
+                    )
+                    self.assertEqual(
+                        runner.invoke(cli, ["--config", str(cfg_path), "--output-dir", str(out_dir), "down"]).exit_code,
+                        0,
+                    )
+                self.assertEqual(
+                    [c.args[0] for c in sub_mock.call_args_list],
+                    [
+                        ["systemctl", "start", "chobits.service"],
+                        ["systemctl", "restart", "chobits.service"],
+                        ["systemctl", "stop", "chobits.service"],
+                    ],
+                )
+                acme_err = runner.invoke(cli, ["--config", str(cfg_path), "acme-renew"])
+                self.assertNotEqual(acme_err.exit_code, 0)
+                self.assertIn("standalone mode", acme_err.output)
+            finally:
+                for srv in (wk_srv, px_srv):
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_app_mode_external_credential_precedence_and_no_token_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True)
+            # Plant a legacy state_dir worker-token as well to verify app-mode migrate neither
+            # imports it nor generates an inline token!
+            legacy_cred = state_dir / "credentials" / "worker-token"
+            legacy_cred.parent.mkdir(parents=True)
+            legacy_cred.write_text("dummy-legacy-state-token\n", encoding="utf-8")
+
+            ext_tok_file = root / "external-worker-token"
+            ext_tok_file.write_text("dummy-external-file-token\n", encoding="utf-8")
+
+            stack_dir = root / "stack-mode"
+            stack_dir.mkdir()
+            stack_toml = stack_dir / "stack.toml"
+            out_dir = stack_dir / "generated"
+            stack_toml.write_text(
+                f"""\
+[site]
+id = "app-ext"
+state_dir = "{state_dir}"
+runtime_dir = "{root / 'run'}"
+enable_proxy_socket = false
+proxy_listen_addr = "127.0.0.1:18789"
+trusted_proxies = ["127.0.0.1"]
+""",
+                encoding="utf-8",
+            )
+
+            runner = CliRunner()
+            # 1. App-mode `chobitsctl migrate` with CHOBITS_WORKER_TOKEN_FILE MUST NOT generate
+            #    or import an inline `worker_token` into stack.toml or chobits.json, and MUST NOT
+            #    print any dummy secret.
+            mig = runner.invoke(
+                cli,
+                ["--config", str(stack_toml), "--output-dir", str(out_dir), "migrate"],
+                env={"CHOBITS_WORKER_TOKEN_FILE": str(ext_tok_file)},
+            )
+            self.assertEqual(mig.exit_code, 0, mig.output)
+            self.assertNotIn("dummy-external-file-token", mig.output)
+            self.assertNotIn("dummy-legacy-state-token", mig.output)
+            migrated_cfg = load_config(stack_toml)
+            self.assertEqual(migrated_cfg["mode"], "app")
+            self.assertEqual(migrated_cfg["site"]["worker_token"], "")
+            rendered_doc = json.loads((out_dir / "chobits.json").read_text(encoding="utf-8"))
+            self.assertNotIn("worker", rendered_doc)
+
+            # 2. Verify `status` agrees identically on precedence across BOTH `stack.toml` mode
+            #    AND native `config.toml` mode, even when a stale inline token exists in config!
+            wk_srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+            px_srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+            for srv in (wk_srv, px_srv):
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                stale_inline = "dummy-stale-inline-secret"
+                stack_with_stale = load_config(stack_toml)
+                stack_with_stale["site"]["listen_addr"] = f"127.0.0.1:{wk_srv.server_port}"
+                stack_with_stale["site"]["proxy_listen_addr"] = f"127.0.0.1:{px_srv.server_port}"
+                stack_with_stale["site"]["worker_token"] = stale_inline
+                save_config(stack_toml, stack_with_stale)
+
+                native_dir = root / "native-mode"
+                native_dir.mkdir()
+                (native_dir / "config.toml").write_text(
+                    f"""\
+[site]
+id = "app-ext"
+state_dir = "{state_dir}"
+runtime_dir = "{root / 'run'}"
+
+[site.http]
+listen_addr = "127.0.0.1:{wk_srv.server_port}"
+proxy_listen_addr = "127.0.0.1:{px_srv.server_port}"
+trusted_proxies = ["127.0.0.1"]
+enable_proxy_socket = false
+
+[worker]
+token = "{stale_inline}"
+""",
+                    encoding="utf-8",
+                )
+
+                def only_chobits_which(name: str) -> str | None:
+                    return "/run/current-system/sw/bin/chobits" if name == "chobits" else None
+
+                missing_file = root / "missing-rotated-token"
+                with (
+                    mock.patch("chobitsctl.cli._systemd_unit_state", return_value=("active", "running")),
+                    mock.patch("chobitsctl.cli.shutil.which", side_effect=only_chobits_which),
+                ):
+                    for mode_label, cfg_arg in (
+                        ("stack", stack_toml),
+                        ("native", native_dir / "stack.toml"),
+                    ):
+                        # Valid CHOBITS_WORKER_TOKEN_FILE -> token check passes, zero secrets printed
+                        ok_st = runner.invoke(
+                            cli,
+                            ["--config", str(cfg_arg), "status", "--json"],
+                            env={"CHOBITS_WORKER_TOKEN_FILE": str(ext_tok_file)},
+                        )
+                        self.assertEqual(ok_st.exit_code, 0, f"{mode_label}: {ok_st.output}")
+                        self.assertNotIn("dummy-external-file-token", ok_st.output)
+                        self.assertNotIn(stale_inline, ok_st.output)
+                        ok_rep = json.loads(ok_st.output)
+                        self.assertTrue(
+                            all(c["ok"] for c in ok_rep["checks"]),
+                            f"{mode_label}: {ok_rep['checks']}",
+                        )
+
+                        # Missing CHOBITS_WORKER_TOKEN_FILE MUST NOT fall back to stale inline token!
+                        bad_st = runner.invoke(
+                            cli,
+                            ["--config", str(cfg_arg), "status", "--json"],
+                            env={"CHOBITS_WORKER_TOKEN_FILE": str(missing_file)},
+                        )
+                        self.assertEqual(bad_st.exit_code, 0, f"{mode_label}: {bad_st.output}")
+                        self.assertNotIn(stale_inline, bad_st.output)
+                        bad_rep = json.loads(bad_st.output)
+                        tok_checks = [
+                            c for c in bad_rep["checks"] if "CHOBITS_WORKER_TOKEN_FILE" in c["message"]
+                        ]
+                        self.assertEqual(len(tok_checks), 1, f"{mode_label}: {bad_rep['checks']}")
+                        self.assertFalse(tok_checks[0]["ok"])
+
+                # Setting `site.worker_token` redacts the secret on stdout.
+                set_res = runner.invoke(
+                    cli,
+                    ["--config", str(stack_toml), "set", "site.worker_token", "dummy-set-secret"],
+                )
+                self.assertEqual(set_res.exit_code, 0, set_res.output)
+                self.assertNotIn("dummy-set-secret", set_res.output)
+                self.assertIn("<redacted>", set_res.output)
+            finally:
+                for srv in (wk_srv, px_srv):
                     srv.shutdown()
                     srv.server_close()
 

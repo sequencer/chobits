@@ -16,7 +16,10 @@ use std::path::PathBuf;
 pub struct ServeArgs {
     pub config: Option<PathBuf>,
     pub listen: Option<String>,
+    pub proxy_listen: Option<String>,
+    pub trusted_proxies: Option<Vec<String>>,
     pub proxy_socket: Option<PathBuf>,
+    pub no_proxy_socket: bool,
     pub state_dir: Option<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
     pub site_id: Option<String>,
@@ -104,13 +107,16 @@ Subcommands:
   share                Manage same-site 1-hop resource shares
 
 Serve Options:
-  --config <PATH>        Path to TOML/JSON config file (default: CHOBITS_CONFIG_FILE or XDG config)
-  --listen <ADDR>        Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787)
-  --proxy-socket <PATH>  Reverse-proxy Unix socket path (default: <runtime_dir>/proxy/http.sock)
-  --state-dir <PATH>     State/database directory (default: ~/.local/share/chobits)
-  --runtime-dir <PATH>   Ephemeral runtime directory (default: $XDG_RUNTIME_DIR/chobits or <state_dir>/run)
-  --site-id <ID>         Site identifier (default: local)
-  --no-workers           Do not spawn or supervise local worker wrappers
+  --config <PATH>            Path to TOML/JSON config file (default: CHOBITS_CONFIG_FILE or XDG config)
+  --listen <ADDR>            Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787)
+  --proxy-listen <ADDR>      Dedicated human/Studio proxy HTTP listen IP:port
+  --trusted-proxy <IP/CIDR>  Trusted proxy peer IP or CIDR (repeatable/comma-separated; default deny)
+  --proxy-socket <PATH>      Reverse-proxy Unix socket path (default: <runtime_dir>/proxy/http.sock)
+  --no-proxy-socket          Disable the reverse-proxy Unix domain socket
+  --state-dir <PATH>         State/database directory (default: ~/.local/share/chobits)
+  --runtime-dir <PATH>       Ephemeral runtime directory (default: $XDG_RUNTIME_DIR/chobits or <state_dir>/run)
+  --site-id <ID>             Site identifier (default: local)
+  --no-workers               Do not spawn or supervise local worker wrappers
 
 Configure Options:
   --config <PATH>            Target config file path (.toml or .json)
@@ -205,8 +211,13 @@ fn parse_serve(items: &[String]) -> Result<CliCommand> {
             "--no-workers" => {
                 parsed.no_workers = true;
             }
+            "--no-proxy-socket" => {
+                parsed.no_proxy_socket = true;
+            }
             _ if arg.starts_with("--config")
                 || arg.starts_with("--listen")
+                || arg.starts_with("--proxy-listen")
+                || arg.starts_with("--trusted-proxy")
                 || arg.starts_with("--proxy-socket")
                 || arg.starts_with("--state-dir")
                 || arg.starts_with("--runtime-dir")
@@ -218,6 +229,13 @@ fn parse_serve(items: &[String]) -> Result<CliCommand> {
                 match flag.as_str() {
                     "--config" => parsed.config = Some(PathBuf::from(val)),
                     "--listen" => parsed.listen = Some(val),
+                    "--proxy-listen" => parsed.proxy_listen = Some(val),
+                    "--trusted-proxy" => {
+                        let list = parsed.trusted_proxies.get_or_insert_with(Vec::new);
+                        for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            list.push(part.to_owned());
+                        }
+                    }
                     "--proxy-socket" => parsed.proxy_socket = Some(PathBuf::from(val)),
                     "--state-dir" => parsed.state_dir = Some(PathBuf::from(val)),
                     "--runtime-dir" => parsed.runtime_dir = Some(PathBuf::from(val)),
@@ -1031,11 +1049,36 @@ mod tests {
             CliCommand::Serve(ServeArgs {
                 config: None,
                 listen: Some("127.0.0.1:9000".into()),
+                proxy_listen: None,
+                trusted_proxies: None,
                 proxy_socket: None,
+                no_proxy_socket: false,
                 state_dir: None,
                 runtime_dir: None,
                 site_id: None,
                 no_workers: true,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("serve"),
+                OsString::from("--proxy-listen=0.0.0.0:8789"),
+                OsString::from("--trusted-proxy=127.0.0.1,10.233.1.0/24"),
+                OsString::from("--trusted-proxy"),
+                OsString::from("::1"),
+                OsString::from("--no-proxy-socket"),
+            ])
+            .unwrap(),
+            CliCommand::Serve(ServeArgs {
+                proxy_listen: Some("0.0.0.0:8789".into()),
+                trusted_proxies: Some(vec![
+                    "127.0.0.1".into(),
+                    "10.233.1.0/24".into(),
+                    "::1".into(),
+                ]),
+                no_proxy_socket: true,
+                ..ServeArgs::default()
             })
         );
         assert_eq!(

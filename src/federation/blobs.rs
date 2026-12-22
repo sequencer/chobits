@@ -1041,11 +1041,12 @@ pub enum BlobStorageConfig {
 pub struct BlobStore {
     op: Operator,
     backend_name: &'static str,
+    fs_root: Option<PathBuf>,
 }
 
 impl BlobStore {
     pub fn from_config(cfg: &BlobStorageConfig) -> Result<Self> {
-        let (op, backend_name) = match cfg {
+        let (op, backend_name, fs_root) = match cfg {
             BlobStorageConfig::Fs { root } => {
                 std::fs::create_dir_all(root).with_context(|| {
                     format!("Creating OpenDAL filesystem blob root {}", root.display())
@@ -1053,7 +1054,7 @@ impl BlobStore {
                 let builder = services::Fs::default().root(&root.to_string_lossy());
                 let op = Operator::new(builder)
                     .context("Initializing OpenDAL Fs operator")?;
-                (op, "fs")
+                (op, "fs", Some(root.clone()))
             }
             BlobStorageConfig::S3 {
                 bucket,
@@ -1095,19 +1096,40 @@ impl BlobStore {
                 let op = Operator::new(builder)
                     .context("Initializing OpenDAL S3 operator")?
                     .layer(RetryLayer::new());
-                (op, "s3")
+                (op, "s3", None)
             }
             BlobStorageConfig::Memory => {
                 let op = Operator::new(services::Memory::default())
                     .context("Initializing OpenDAL Memory operator")?;
-                (op, "memory")
+                (op, "memory", None)
             }
         };
-        Ok(Self { op, backend_name })
+        Ok(Self {
+            op,
+            backend_name,
+            fs_root,
+        })
     }
 
     pub fn backend_name(&self) -> &'static str {
         self.backend_name
+    }
+
+    /// Bounded, non-mutating readiness probe for operator `/fed/v1/ready` checks.
+    pub async fn check_ready(&self) -> bool {
+        if let Some(ref root) = self.fs_root
+            && !std::fs::metadata(root).is_ok_and(|m| m.is_dir())
+        {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.op.exists("sha256/.ready"),
+            )
+            .await,
+            Ok(Ok(_))
+        )
     }
 
     /// Validate a SHA-256 hex digest and map it to its immutable CAS path (`sha256/<aa>/<bb>/<hash>`).

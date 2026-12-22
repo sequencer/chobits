@@ -305,6 +305,17 @@ pub struct FederationEngine {
     studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
     studio_replay: Arc<Mutex<studio_replay::StudioReplay>>,
     workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Coarse, non-leaking operator readiness snapshot (`GET /fed/v1/ready`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadinessReport {
+    pub ready: bool,
+    pub status: &'static str,
+    pub database: &'static str,
+    pub storage: &'static str,
+    pub workers: Option<&'static str>,
 }
 
 impl FederationEngine {
@@ -391,6 +402,7 @@ impl FederationEngine {
             studio_events,
             studio_replay: Arc::default(),
             workers: Arc::new(Mutex::new(None)),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         let site_uuid = engine.identity.site_uuid().hyphenated().to_string();
@@ -499,6 +511,83 @@ impl FederationEngine {
 
     pub fn boot_id(&self) -> Uuid {
         self.boot_id
+    }
+
+    pub fn mark_shutting_down(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Evaluate live database, blob storage, and optional managed-worker readiness without
+    /// exposing filesystem paths, DSNs, credentials, or internal backend error strings.
+    pub async fn check_readiness(&self) -> ReadinessReport {
+        if self.is_shutting_down() {
+            return ReadinessReport {
+                ready: false,
+                status: "shutting_down",
+                database: "unavailable",
+                storage: "unavailable",
+                workers: None,
+            };
+        }
+
+        let db_ok = match tokio::time::timeout(
+            Duration::from_secs(2),
+            sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM fed_site_config WHERE site_id = $1 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .fetch_optional(self.db.pool()),
+        )
+        .await
+        {
+            Ok(Ok(Some(1))) => true,
+            Ok(Ok(_)) => {
+                tracing::warn!(site = self.site_id(), "Readiness check: fed_site_config row missing");
+                false
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(site = self.site_id(), error = %err, "Readiness check: SQLite query failed");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(site = self.site_id(), "Readiness check: SQLite query timed out");
+                false
+            }
+        };
+
+        let storage_ok = self.blobs.check_ready().await;
+        if !storage_ok {
+            tracing::warn!(site = self.site_id(), "Readiness check: blob storage unavailable");
+        }
+
+        let view_opt = self.workers.lock().unwrap().clone();
+        let workers_status = if let Some(view) = view_opt {
+            let snap = view.snapshot().await;
+            if !snap.managed {
+                None
+            } else if snap.workers.iter().any(|w| w.state == "failed") {
+                Some("degraded")
+            } else {
+                Some("ok")
+            }
+        } else {
+            None
+        };
+
+        let ready = db_ok && storage_ok && workers_status != Some("degraded");
+        ReadinessReport {
+            ready,
+            status: if ready { "ready" } else { "degraded" },
+            database: if db_ok { "ok" } else { "unavailable" },
+            storage: if storage_ok { "ok" } else { "unavailable" },
+            workers: workers_status,
+        }
     }
 
     pub fn current_studio_event_seq(&self) -> i64 {

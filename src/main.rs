@@ -92,7 +92,10 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     let mut config = Settings::load_from_path(serve_args.config.as_deref())?;
     config.apply_cli_serve_overrides(
         serve_args.listen.as_deref(),
+        serve_args.proxy_listen.as_deref(),
+        serve_args.trusted_proxies.as_deref(),
         serve_args.proxy_socket.as_deref(),
+        serve_args.no_proxy_socket,
         serve_args.state_dir.as_deref(),
         serve_args.runtime_dir.as_deref(),
         serve_args.site_id.as_deref(),
@@ -108,6 +111,15 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
 
     let local_listener = tokio::net::TcpListener::bind(site.listen_addr).await?;
     let local_addr = local_listener.local_addr()?;
+
+    let proxy_tcp_listener = match site.proxy_listen_addr {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let proxy_tcp_local_addr = match &proxy_tcp_listener {
+        Some(listener) => Some(listener.local_addr()?),
+        None => None,
+    };
 
     let transport = SpiffeTransport::initialize(&config).await?;
     if site.peer_listen_addr.is_some() && transport.svid.is_none() {
@@ -152,8 +164,10 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     engine.attach_worker_supervisor(supervisor.view());
     let sup_shutdown_tx = supervisor.shutdown_trigger();
     let (srv_shutdown_tx, srv_shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_engine = engine.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
+        shutdown_engine.mark_shutting_down();
         let _ = sup_shutdown_tx.send(true);
         let _ = srv_shutdown_tx.send(true);
     });
@@ -163,8 +177,9 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         .as_deref()
         .and_then(|path| resolve_studio_dist(Some(path)))
         .or_else(|| resolve_studio_dist(Some(Path::new("studio/dist"))));
-    // Split local authority: reverse-proxy Unix socket for human/Studio traffic,
-    // loopback TCP listener strictly for workers & per-turn agent tokens (§2.3).
+    // Split local authority: dedicated human/Studio proxy listener(s) (TCP with default-deny
+    // socket-peer verification and/or local Unix domain socket), loopback TCP listener strictly
+    // for workers & per-turn agent tokens, and optional SPIFFE mTLS peer listener (§2.3).
     let mut proxy_app = chobits::federation::http::proxy_routes(engine.clone())
         .merge(local_ui_support_routes(explicit_studio_dist.is_none()))
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
@@ -172,11 +187,41 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         proxy_app = proxy_app
             .fallback_service(ServeDir::new(&studio_dist).fallback(ServeFile::new(studio_index)));
     }
+    let proxy_tcp_app = chobits::federation::http::wrap_trusted_proxy_router(
+        proxy_app.clone(),
+        site.trusted_proxies.clone(),
+    );
     let worker_agent_app = chobits::federation::http::worker_agent_routes(engine.clone())
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
 
     #[cfg(unix)]
-    let proxy_listener = bind_proxy_unix_socket(&site.proxy_socket)?;
+    let proxy_unix_listener = if site.enable_proxy_socket {
+        Some(bind_proxy_unix_socket(&site.proxy_socket)?)
+    } else {
+        None
+    };
+
+    let proxy_tcp_fut = async {
+        if let Some(listener) = proxy_tcp_listener {
+            serve_axum_connect_info_until(listener, proxy_tcp_app, srv_shutdown_rx.clone()).await
+        } else {
+            Ok(())
+        }
+    };
+
+    #[cfg(unix)]
+    let proxy_unix_fut = async {
+        if let Some(listener) = proxy_unix_listener {
+            serve_axum_unix_until(listener, proxy_app, srv_shutdown_rx.clone()).await
+        } else {
+            Ok(())
+        }
+    };
+    #[cfg(not(unix))]
+    let proxy_unix_fut = async {
+        let _ = proxy_app;
+        Ok::<(), anyhow::Error>(())
+    };
 
     match (peer_listener, peer_local_addr, transport.svid) {
         (Some(peer_listener), Some(peer_addr), Some(svid)) => {
@@ -184,15 +229,16 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
                 .layer(DefaultBodyLimit::max(site.max_body_bytes));
             tracing::info!(
                 worker_address = %local_addr,
-                proxy_socket = %site.proxy_socket.display(),
+                proxy_address = ?proxy_tcp_local_addr,
+                proxy_socket = %if site.enable_proxy_socket { site.proxy_socket.display().to_string() } else { "disabled".to_owned() },
                 peer_address = %peer_addr,
                 spiffe_id = %svid.current_spiffe_id(),
-                "Site listening (proxy Unix socket + worker/agent HTTP + peer SPIFFE mTLS)"
+                "Site listening (human proxy + worker/agent HTTP + peer SPIFFE mTLS)"
             );
             let mut m_rx = srv_shutdown_rx.clone();
-            #[cfg(unix)]
             tokio::try_join!(
-                serve_axum_unix_until(proxy_listener, proxy_app, srv_shutdown_rx.clone()),
+                proxy_tcp_fut,
+                proxy_unix_fut,
                 serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
                 async move {
                     tokio::select! {
@@ -207,48 +253,27 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
                     }
                 },
             )?;
-            #[cfg(not(unix))]
-            {
-                let _ = proxy_app;
-                tokio::try_join!(
-                    serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
-                    async move {
-                        tokio::select! {
-                            res = chobits::spiffe::serve_axum_with_spiffe_mtls(
-                                peer_listener,
-                                peer_app,
-                                svid,
-                                transport.domains,
-                                false,
-                            ) => res,
-                            _ = wait_watch(&mut m_rx) => Ok(()),
-                        }
-                    },
-                )?;
-            }
         }
         _ => {
             tracing::info!(
                 worker_address = %local_addr,
-                proxy_socket = %site.proxy_socket.display(),
+                proxy_address = ?proxy_tcp_local_addr,
+                proxy_socket = %if site.enable_proxy_socket { site.proxy_socket.display().to_string() } else { "disabled".to_owned() },
                 protocol = "http",
-                "Site listening (proxy Unix socket + worker/agent HTTP; peer mTLS inactive)"
+                "Site listening (human proxy + worker/agent HTTP; peer mTLS inactive)"
             );
-            #[cfg(unix)]
             tokio::try_join!(
-                serve_axum_unix_until(proxy_listener, proxy_app, srv_shutdown_rx.clone()),
-                serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx),
+                proxy_tcp_fut,
+                proxy_unix_fut,
+                serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
             )?;
-            #[cfg(not(unix))]
-            {
-                let _ = proxy_app;
-                serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx).await?;
-            }
         }
     }
 
     #[cfg(unix)]
-    cleanup_proxy_unix_socket(&site.proxy_socket);
+    if site.enable_proxy_socket {
+        cleanup_proxy_unix_socket(&site.proxy_socket);
+    }
 
     supervisor.shutdown().await;
     Ok(())
@@ -352,6 +377,29 @@ async fn wait_watch(rx: &mut tokio::sync::watch::Receiver<bool>) {
     while rx.changed().await.is_ok() {
         if *rx.borrow() {
             return;
+        }
+    }
+}
+
+async fn serve_axum_connect_info_until(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let mut rx1 = shutdown_rx.clone();
+    let mut rx2 = shutdown_rx;
+    let svc = app.into_make_service_with_connect_info::<SocketAddr>();
+    let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(
+        axum::serve(listener, svc)
+            .with_graceful_shutdown(async move { wait_watch(&mut rx1).await })
+    ));
+    tokio::select! {
+        res = &mut serve => res.map_err(anyhow::Error::from),
+        _ = wait_watch(&mut rx2) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), serve).await {
+                Ok(res) => res.map_err(anyhow::Error::from),
+                Err(_) => Ok(()),
+            }
         }
     }
 }

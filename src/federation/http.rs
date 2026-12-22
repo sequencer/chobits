@@ -3,6 +3,7 @@
 //! All external actors (Studio browser, approval bridge, peer Chobits sites, and worker
 //! adapters `chobits-codex` / `chobits-omp` / `chobits-agy`) interact exclusively over HTTP APIs — never SQL.
 
+use crate::config::{TrustedProxyNet, is_trusted_proxy_peer};
 use crate::federation::FederationEngine;
 use crate::federation::blobs::is_blob_authorized_for_peer;
 use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
@@ -27,20 +28,22 @@ use crate::spiffe::PeerSpiffeId;
 use axum::{
     Extension, Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::{delete, get, patch, post, put},
+    routing::{any, delete, get, patch, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -53,6 +56,16 @@ impl IntoResponse for FedError {
     }
 }
 
+fn operator_probe_routes() -> Router<FederationEngine> {
+    Router::new()
+        .route("/fed/v1/health", get(health_info))
+        .route("/healthz", get(health_info))
+        .route("/fed/v1/ready", get(readiness_info))
+        .route("/readyz", get(readiness_info))
+        .route("/fed/v1/version", get(version_info))
+        .route("/version", get(version_info))
+}
+
 /// Build the complete `/fed/v1/*` Axum router (used in single-listener in-process tests).
 pub fn routes(engine: FederationEngine) -> Router {
     let authed_test = human_routes_inner().route_layer(middleware::from_fn_with_state(
@@ -62,16 +75,18 @@ pub fn routes(engine: FederationEngine) -> Router {
     let worker_routes = worker_routes_inner(engine.clone());
 
     Router::new()
-        .route("/fed/v1/health", get(health_info))
+        .merge(operator_probe_routes())
         .route("/fed/v1/site", get(site_info))
         .route("/fed/v1/users/map", post(map_human_user))
         .merge(authed_test)
         .merge(worker_routes)
         .with_state(engine.clone())
         .merge(peer_only_routes(engine))
+        .route("/fed/{*rest}", any(api_not_found))
 }
 
-/// Human/Studio control-plane router exposed strictly on the reverse-proxy Unix socket.
+/// Human/Studio control-plane router exposed on the reverse-proxy Unix socket and (when wrapped
+/// by [`wrap_trusted_proxy_router`]) on the dedicated human/Studio HTTP proxy listener.
 /// Deliberately excludes `/fed/v1/worker/*`, `/fed/v1/inbox`, and all `/fed/v1/peer/*` routes.
 pub fn proxy_routes(engine: FederationEngine) -> Router {
     let authed_proxy = human_routes_inner().route_layer(middleware::from_fn_with_state(
@@ -80,11 +95,29 @@ pub fn proxy_routes(engine: FederationEngine) -> Router {
     ));
 
     Router::new()
-        .route("/fed/v1/health", get(health_info))
+        .merge(operator_probe_routes())
         .route("/fed/v1/site", get(site_info))
         .route("/fed/v1/users/map", post(map_human_user))
         .merge(authed_proxy)
+        .route("/fed/{*rest}", any(api_not_found))
         .with_state(engine)
+}
+
+/// Human/Studio control-plane router for the dedicated TCP HTTP proxy listener, enforcing
+/// default-deny socket-peer source verification (`site.http.trusted_proxies`).
+pub fn proxy_tcp_routes(engine: FederationEngine, trusted_proxies: Vec<TrustedProxyNet>) -> Router {
+    wrap_trusted_proxy_router(proxy_routes(engine), trusted_proxies)
+}
+
+/// Wrap a proxy `Router` (including any static Studio fallback) with default-deny socket-peer
+/// verification against `trusted_proxies`. `X-Forwarded-*`, `X-Real-IP`, and `Forwarded` headers
+/// are ignored completely for trust evaluation.
+pub fn wrap_trusted_proxy_router(app: Router, trusted_proxies: Vec<TrustedProxyNet>) -> Router {
+    let allowlist = Arc::new(trusted_proxies);
+    app.layer(middleware::from_fn_with_state(
+        allowlist,
+        verify_trusted_proxy_peer_middleware,
+    ))
 }
 
 /// Worker & agent router exposed on the loopback TCP listener (`site.http.listen_addr`).
@@ -101,10 +134,11 @@ pub fn worker_agent_routes(engine: FederationEngine) -> Router {
         ));
 
     Router::new()
-        .route("/fed/v1/health", get(health_info))
+        .merge(operator_probe_routes())
         .route("/fed/v1/site", get(site_info))
         .merge(worker_routes)
         .merge(agent_routes)
+        .route("/fed/{*rest}", any(api_not_found))
         .with_state(engine)
 }
 
@@ -388,10 +422,11 @@ fn peer_only_routes(engine: FederationEngine) -> Router {
 /// Dedicated federation peer router exposed on the SPIFFE mTLS peer listener (§2.3, §9.1).
 pub fn peer_routes(engine: FederationEngine) -> Router {
     Router::new()
-        .route("/fed/v1/health", get(health_info))
+        .merge(operator_probe_routes())
         .route("/fed/v1/site", get(site_info))
         .with_state(engine.clone())
         .merge(peer_only_routes(engine))
+        .route("/fed/{*rest}", any(api_not_found))
 }
 
 // ============================================================================
@@ -444,11 +479,58 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn parse_single_nonempty_auth_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> FedResult<&'a str> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Err(FedError::BadRequest(format!(
+            "Missing or empty {name} header"
+        )));
+    };
+    if iter.next().is_some() {
+        return Err(FedError::BadRequest(format!(
+            "Multiple {name} headers are not allowed"
+        )));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| FedError::BadRequest(format!("Invalid UTF-8 in {name} header")))?;
+    if raw.chars().any(char::is_control) {
+        return Err(FedError::BadRequest(format!(
+            "Control characters are not allowed in {name} header"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FedError::BadRequest(format!(
+            "Missing or empty {name} header"
+        )));
+    }
+    Ok(trimmed)
+}
+
 fn parse_required_proxy_identity(headers: &HeaderMap) -> FedResult<(&str, &str)> {
     if headers.contains_key("x-chobits-actor") {
         return Err(FedError::BadRequest(
             "x-chobits-actor header is forbidden alongside reverse-proxy authentication".into(),
         ));
+    }
+    for conn_val in headers.get_all(header::CONNECTION) {
+        if let Ok(raw_conn) = conn_val.to_str() {
+            for token in raw_conn.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("x-auth-issuer")
+                    || token.eq_ignore_ascii_case("x-auth-subject")
+                    || token.eq_ignore_ascii_case("x-chobits-actor")
+                {
+                    return Err(FedError::BadRequest(
+                        "Authentication headers must not appear in Connection hop-by-hop header"
+                            .into(),
+                    ));
+                }
+            }
+        }
     }
     let has_issuer = headers.contains_key("x-auth-issuer");
     let has_subject = headers.contains_key("x-auth-subject");
@@ -457,19 +539,33 @@ fn parse_required_proxy_identity(headers: &HeaderMap) -> FedResult<(&str, &str)>
             "Missing valid authentication credentials".into(),
         ));
     }
-    let issuer = headers
-        .get("x-auth-issuer")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| FedError::BadRequest("Missing or empty x-auth-issuer header".into()))?;
-    let subject = headers
-        .get("x-auth-subject")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| FedError::BadRequest("Missing or empty x-auth-subject header".into()))?;
+    let issuer = parse_single_nonempty_auth_header(headers, "x-auth-issuer")?;
+    let subject = parse_single_nonempty_auth_header(headers, "x-auth-subject")?;
     Ok((issuer, subject))
+}
+
+async fn verify_trusted_proxy_peer_middleware(
+    State(trusted_proxies): State<Arc<Vec<TrustedProxyNet>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer_addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let allowed = peer_addr
+        .map(|addr| is_trusted_proxy_peer(&trusted_proxies, addr.ip()))
+        .unwrap_or(false);
+    if !allowed {
+        tracing::warn!(
+            peer = ?peer_addr,
+            method = %req.method(),
+            path = %req.uri().path(),
+            "Rejected request on proxy HTTP listener from untrusted socket peer"
+        );
+        return FedError::Forbidden("Forbidden".into()).into_response();
+    }
+    next.run(req).await
 }
 
 async fn authenticate_proxy_headers(
@@ -500,9 +596,12 @@ async fn authenticate_agent_headers(
     path: &str,
     headers: &HeaderMap,
 ) -> FedResult<Actor> {
-    if headers.contains_key("x-auth-issuer") || headers.contains_key("x-auth-subject") {
+    if headers.contains_key("x-auth-issuer")
+        || headers.contains_key("x-auth-subject")
+        || headers.contains_key("x-chobits-actor")
+    {
         return Err(FedError::Unauthorized(
-            "x-auth-* headers are only accepted on the reverse-proxy Unix socket".into(),
+            "x-auth-* headers are only accepted on the human proxy listener".into(),
         ));
     }
     let Some(token) = extract_bearer_token(headers) else {
@@ -728,13 +827,85 @@ fn extract_idempotency_key(headers: &HeaderMap) -> FedResult<Option<String>> {
 // Health, Site Card, Users & Discovery
 // ============================================================================
 
-async fn health_info(State(engine): State<FederationEngine>) -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "site_id": engine.site_id(),
-        "endpoint": engine.config.endpoint,
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
+async fn api_not_found() -> Response {
+    FedError::NotFound("API endpoint not found".into()).into_response()
+}
+
+async fn health_info(State(engine): State<FederationEngine>) -> Response {
+    if engine.is_shutting_down() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "status": "shutting_down",
+                "site_id": engine.site_id(),
+                "version": env!("CARGO_PKG_VERSION"),
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "status": "ok",
+            "site_id": engine.site_id(),
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+    )
+        .into_response()
+}
+
+async fn readiness_info(State(engine): State<FederationEngine>) -> Response {
+    let report = engine.check_readiness().await;
+    let code = if report.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let mut checks = serde_json::Map::new();
+    checks.insert("database".into(), json!(report.database));
+    checks.insert("storage".into(), json!(report.storage));
+    if let Some(workers) = report.workers {
+        checks.insert("workers".into(), json!(workers));
+    }
+    (
+        code,
+        Json(json!({
+            "ok": report.ready,
+            "ready": report.ready,
+            "status": report.status,
+            "site_id": engine.site_id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "checks": checks,
+        })),
+    )
+        .into_response()
+}
+
+fn build_revision() -> Option<String> {
+    option_env!("CHOBITS_BUILD_REV")
+        .or(option_env!("GIT_REV"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("CHOBITS_BUILD_REV")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+async fn version_info() -> Json<Value> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("service".into(), json!("chobits"));
+    obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+    obj.insert("api_version".into(), json!("v1"));
+    if let Some(rev) = build_revision() {
+        obj.insert("revision".into(), json!(rev));
+    }
+    Json(Value::Object(obj))
 }
 
 async fn site_info(State(engine): State<FederationEngine>) -> Json<Value> {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import http.client
+import ipaddress
 import json
 import os
 import secrets
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import termios
 import time
+import tomllib
 import tty
 import urllib.parse
 from dataclasses import dataclass
@@ -26,6 +28,7 @@ import click
 
 from .migrate import MigrationError, migrate_and_render
 from .render import (
+    chobits_config,
     is_remote_kanidm,
     kanidm_issuer_url,
     lego_cert_paths,
@@ -36,7 +39,9 @@ from .render import (
 from .schema import (
     atomic_write_text,
     chgrp_best_effort,
+    default_config,
     get_dotted,
+    is_app_mode,
     load_config,
     save_config,
     set_dotted,
@@ -69,6 +74,7 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 class _Ctx:
     config_path: Path
     output_dir: Path
+    mode_override: str | None = None
 
 
 def _parse_host_port(addr: str) -> tuple[str, int]:
@@ -89,18 +95,29 @@ def _probe_tcp(host: str, port: int, timeout: float = 1.5) -> tuple[bool, str]:
         return False, f"tcp://{host}:{port}: {exc}"
 
 
-def _probe_http(host: str, port: int, path: str, timeout: float = 2.0) -> tuple[bool, str]:
+def _probe_http_status(host: str, port: int, path: str, timeout: float = 2.0) -> tuple[int | None, str]:
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         conn.request("GET", path)
         resp = conn.getresponse()
         resp.read()
-        ok = 200 <= resp.status < 300
-        return ok, f"http://{host}:{port}{path} -> {resp.status}"
+        return resp.status, f"http://{host}:{port}{path} -> {resp.status}"
     except OSError as exc:
-        return False, f"http://{host}:{port}{path}: {exc}"
+        return None, f"http://{host}:{port}{path}: {exc}"
     finally:
         conn.close()
+
+
+def _probe_http(host: str, port: int, path: str, timeout: float = 2.0) -> tuple[bool, str]:
+    status, detail = _probe_http_status(host, port, path, timeout=timeout)
+    return (status is not None and 200 <= status < 300), detail
+
+
+def _probe_http_ready_or_health(host: str, port: int, timeout: float = 2.0) -> tuple[bool, str]:
+    status, detail = _probe_http_status(host, port, "/fed/v1/ready", timeout=timeout)
+    if status == 404:
+        return _probe_http(host, port, "/fed/v1/health", timeout=timeout)
+    return (status is not None and 200 <= status < 300), detail
 
 
 def _probe_unix_http(sock_path: str, path: str, timeout: float = 2.0) -> tuple[bool, str]:
@@ -115,6 +132,25 @@ def _probe_unix_http(sock_path: str, path: str, timeout: float = 2.0) -> tuple[b
         return ok, f"unix://{sock_path}{path} -> {resp.status}"
     except OSError as exc:
         return False, f"unix://{sock_path}{path}: {exc}"
+    finally:
+        conn.close()
+
+
+def _probe_unix_ready_or_health(sock_path: str, timeout: float = 2.0) -> tuple[bool, str]:
+    if not Path(sock_path).exists():
+        return False, f"socket missing: {sock_path}"
+    conn = _UnixHTTPConnection(sock_path, timeout=timeout)
+    try:
+        conn.request("GET", "/fed/v1/ready")
+        resp = conn.getresponse()
+        resp.read()
+        if resp.status == 404:
+            conn.close()
+            return _probe_unix_http(sock_path, "/fed/v1/health", timeout=timeout)
+        ok = 200 <= resp.status < 300
+        return ok, f"unix://{sock_path}/fed/v1/ready -> {resp.status}"
+    except OSError as exc:
+        return False, f"unix://{sock_path}/fed/v1/ready: {exc}"
     finally:
         conn.close()
 
@@ -834,11 +870,160 @@ def _acme_renew(
             subprocess.run(["systemctl", "reload", caddy_unit], check=True)
 
 
-def _collect_doctor_checks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+def _ip_in_trusted_proxies(host: str, trusted_proxies: list[str]) -> bool:
+    try:
+        target_ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(target_ip, ipaddress.IPv6Address) and target_ip.ipv4_mapped is not None:
+        target_ip = target_ip.ipv4_mapped
+    for raw in trusted_proxies:
+        try:
+            net = ipaddress.ip_network(raw.strip(), strict=False)
+        except ValueError:
+            continue
+        if target_ip.version == net.version and target_ip in net:
+            return True
+    return False
+
+
+def _runtime_env(obj: _Ctx) -> dict[str, str]:
+    """Read simple KEY=value overrides for CLI commands outside the service."""
+    path = obj.config_path.parent / "chobits.env"
+    values = {}
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and key.startswith("CHOBITS_"):
+                values[key] = value.strip().strip("\"'")
+    except (FileNotFoundError, PermissionError):
+        pass
+    values.update({k: v for k, v in os.environ.items() if k.startswith("CHOBITS_")})
+    return values
+
+
+def _resolve_worker_credential(cfg: dict[str, Any], env: dict[str, str]) -> tuple[bool, str]:
+    """Follow the server's credential precedence without displaying token contents."""
+    def file_check(path: Path, label: str) -> tuple[bool, str]:
+        try:
+            valid = bool(path.read_text(encoding="utf-8").strip())
+        except PermissionError:
+            return False, f"Cannot verify {label} as this user"
+        except (OSError, UnicodeError):
+            valid = False
+        return valid, "site.worker_token configured" if valid else f"{label} missing or empty ({path})"
+
+    if "CHOBITS_WORKER_TOKEN" in env:
+        ok = bool(env["CHOBITS_WORKER_TOKEN"].strip())
+        return ok, "site.worker_token configured" if ok else "CHOBITS_WORKER_TOKEN is empty"
+    if env.get("CHOBITS_WORKER_TOKEN_FILE"):
+        return file_check(Path(env["CHOBITS_WORKER_TOKEN_FILE"]), "CHOBITS_WORKER_TOKEN_FILE")
+
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if cred_dir:
+        for name in ("worker-token", "chobits_worker-token"):
+            path = Path(cred_dir) / name
+            if path.is_file():
+                return file_check(path, "systemd credential")
+    if is_app_mode(cfg):
+        for directory in ("/etc/credstore", "/run/credstore", "/usr/lib/credstore"):
+            path = Path(directory) / "chobits-worker-token"
+            if path.is_file():
+                return file_check(path, "systemd credential")
+
+    site = cfg["site"]
+    if site.get("worker_token_file"):
+        return file_check(Path(site["worker_token_file"]), "site.worker_token_file")
+    if (site.get("worker_token") or "").strip():
+        return True, "site.worker_token configured"
+    return False, "No worker token found in configuration or credential store"
+
+
+def _runtime_source(obj: _Ctx, override: str = "") -> Path | None:
+    """Select one source before parsing anything, including a legacy stack."""
+    if override.strip():
+        return Path(override.strip())
+    for name in ("config.toml", "config.json", "chobits.toml", "chobits.json"):
+        candidate = obj.config_path.parent / name
+        if candidate.is_file():
+            return candidate
+    if obj.config_path.is_file():
+        return obj.config_path
+    generated = obj.output_dir / "chobits.json"
+    return generated if generated.is_file() else None
+
+
+def _load_status_config(obj: _Ctx, env: dict[str, str]) -> dict[str, Any]:
+    source = _runtime_source(obj, env.get("CHOBITS_CONFIG_FILE", ""))
+    try:
+        if source is None or source == obj.config_path:
+            cfg = load_config(obj.config_path, mode_override=obj.mode_override)
+            if not is_app_mode(cfg):
+                return cfg
+            doc = chobits_config(cfg)
+        else:
+            raw = source.read_text(encoding="utf-8")
+            doc = tomllib.loads(raw) if source.suffix.lower() == ".toml" else json.loads(raw)
+            cfg = default_config()
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"Cannot load Chobits configuration from {source}") from exc
+
+    if not isinstance(doc, dict):
+        raise click.ClickException(f"Expected a configuration object in {source}")
+    site = doc.get("site", {})
+    worker = doc.get("worker", {})
+    if not isinstance(site, dict) or not isinstance(worker, dict) or not isinstance(site.get("http", {}), dict):
+        raise click.ClickException(f"Invalid Chobits configuration in {source}")
+    http = site.get("http", {})
+    target = cfg["site"]
+    for key in ("id", "state_dir", "runtime_dir", "admins"):
+        if key in site:
+            target[key] = site[key]
+    for key in ("listen_addr", "allow_non_loopback", "proxy_listen_addr", "trusted_proxies", "enable_proxy_socket"):
+        if key in http:
+            target[key] = http[key]
+    target["worker_token"] = worker.get("token") or ""
+    target["worker_token_file"] = worker.get("token_file") or ""
+
+    # systemd supplies these overrides to the server after configuration parsing.
+    for name, key in (
+        ("CHOBITS_LISTEN_ADDR", "listen_addr"),
+        ("CHOBITS_PROXY_LISTEN_ADDR", "proxy_listen_addr"),
+        ("CHOBITS_STATE_DIR", "state_dir"),
+        ("CHOBITS_RUNTIME_DIR", "runtime_dir"),
+        ("CHOBITS_ENABLE_PROXY_SOCKET", "enable_proxy_socket"),
+        ("CHOBITS_FEDERATION_ALLOW_NON_LOOPBACK", "allow_non_loopback"),
+        ("CHOBITS_TRUSTED_PROXIES", "trusted_proxies"),
+    ):
+        value = env.get(name)
+        if value is None:
+            continue
+        if key in ("enable_proxy_socket", "allow_non_loopback"):
+            target[key] = value.lower() in ("true", "1")
+        elif key == "trusted_proxies":
+            target[key] = [s.strip() for s in value.split(",") if s.strip()]
+        else:
+            target[key] = value
+    cfg["_proxy_socket"] = env.get("CHOBITS_PROXY_SOCKET") or http.get("proxy_socket")
+    return cfg
+
+
+def _collect_doctor_checks(cfg: dict[str, Any], env: dict[str, str]) -> list[dict[str, Any]]:
     checks: list[tuple[bool, str]] = []
 
-    errors = validate_config(cfg, strict=True)
+    clean_cfg = {k: v for k, v in cfg.items() if not k.startswith("_")}
+    errors = validate_config(clean_cfg, strict=True)
     checks.append((not errors, "strict schema validation" + (f": {errors[0]}" if errors else "")))
+
+    checks.append(_resolve_worker_credential(cfg, env))
+    if is_app_mode(cfg):
+        state_dir = Path(cfg["site"]["state_dir"])
+        checks.append((state_dir.is_dir(), f"state directory ({state_dir})"))
+        if cfg["site"].get("enable_proxy_socket", True):
+            proxy_sock = Path(cfg.get("_proxy_socket") or Path(cfg["site"]["runtime_dir"]) / "proxy" / "http.sock")
+            checks.append((proxy_sock.exists(), f"proxy socket ({proxy_sock})"))
+        checks.append((shutil.which("chobits") is not None, "binary 'chobits' in PATH"))
+        return [{"ok": ok, "message": msg} for ok, msg in checks]
 
     dns_file = Path(cfg["acme"]["token_file"])
     if dns_file.is_file():
@@ -867,15 +1052,13 @@ def _collect_doctor_checks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         k_key = Path(cfg["kanidm"]["tls_key"])
         checks.append((k_chain.is_file() and k_key.is_file(), f"kanidm loopback cert ({k_chain})"))
 
-    has_worker_tok = bool((cfg["site"].get("worker_token") or "").strip())
-    checks.append((has_worker_tok, "site.worker_token configured"))
-
     if cfg["caddy"].get("enabled", True) and cfg["domain"]:
         app_crt, _ = lego_cert_paths(cfg["acme"]["cert_dir"], cfg["domain"])
         checks.append((app_crt.is_file(), f"TLS certificate ({app_crt})"))
 
-    proxy_sock = Path(cfg["site"]["runtime_dir"]) / "proxy" / "http.sock"
-    checks.append((proxy_sock.exists(), f"proxy socket ({proxy_sock})"))
+    if cfg["site"].get("enable_proxy_socket", True):
+        proxy_sock = Path(cfg.get("_proxy_socket") or Path(cfg["site"]["runtime_dir"]) / "proxy" / "http.sock")
+        checks.append((proxy_sock.exists(), f"proxy socket ({proxy_sock})"))
 
     for host_key in ("domain", "idp_domain"):
         host_val = (cfg.get(host_key) or "").strip()
@@ -917,7 +1100,54 @@ def _cert_expiry(crt_path: Path) -> str | None:
     return proc.stdout.strip().removeprefix("notAfter=").strip()
 
 
+def _probe_chobits_component(cfg: dict[str, Any]) -> dict[str, Any]:
+    site = cfg["site"]
+    m_active, m_sub = _systemd_unit_state(SYSTEMD_UNITS["chobits"])
+    m_host, m_port = _parse_host_port(site["listen_addr"])
+    m_tcp_ok, m_tcp_detail = _probe_http_ready_or_health(m_host, m_port)
+    details = [m_tcp_detail]
+    all_probes_ok = m_tcp_ok
+
+    if site.get("enable_proxy_socket", True):
+        proxy_sock = cfg.get("_proxy_socket") or f"{site['runtime_dir'].rstrip('/')}/proxy/http.sock"
+        m_sock_ok, m_sock_detail = _probe_unix_ready_or_health(proxy_sock)
+        details.append(m_sock_detail)
+        all_probes_ok = all_probes_ok and m_sock_ok
+
+    proxy_listen_raw = (site.get("proxy_listen_addr") or "").strip()
+    if proxy_listen_raw:
+        p_host, p_port = _parse_host_port(proxy_listen_raw)
+        trusted = list(site.get("trusted_proxies") or [])
+        if _ip_in_trusted_proxies(p_host, trusted):
+            p_ok, p_detail = _probe_http_ready_or_health(p_host, p_port)
+        else:
+            p_status, p_detail = _probe_http_status(p_host, p_port, "/fed/v1/ready")
+            p_ok = p_status in (200, 403)
+            if p_status == 403:
+                p_detail = f"{p_detail} (trusted-peer gate active)"
+        details.append(p_detail)
+        all_probes_ok = all_probes_ok and p_ok
+
+    return {
+        "name": "chobits",
+        "unit": SYSTEMD_UNITS["chobits"],
+        "enabled": True,
+        "active_state": m_active,
+        "sub_state": m_sub,
+        "healthy": m_active == "active" and all_probes_ok,
+        "detail": "; ".join(details),
+    }
+
+
 def _collect_status(cfg: dict[str, Any]) -> dict[str, Any]:
+    if is_app_mode(cfg):
+        chobits_comp = _probe_chobits_component(cfg)
+        return {
+            "mode": "app",
+            "healthy": chobits_comp["healthy"],
+            "components": [chobits_comp],
+        }
+
     caddy_enabled = bool(cfg["caddy"].get("enabled", True))
     remote_kanidm = is_remote_kanidm(cfg)
     components: list[dict[str, Any]] = []
@@ -966,22 +1196,7 @@ def _collect_status(cfg: dict[str, Any]) -> dict[str, Any]:
         }
     )
 
-    m_active, m_sub = _systemd_unit_state(SYSTEMD_UNITS["chobits"])
-    m_host, m_port = _parse_host_port(cfg["site"]["listen_addr"])
-    m_tcp_ok, m_tcp_detail = _probe_http(m_host, m_port, "/fed/v1/health")
-    proxy_sock = f"{cfg['site']['runtime_dir'].rstrip('/')}/proxy/http.sock"
-    m_sock_ok, m_sock_detail = _probe_unix_http(proxy_sock, "/fed/v1/health")
-    components.append(
-        {
-            "name": "chobits",
-            "unit": SYSTEMD_UNITS["chobits"],
-            "enabled": True,
-            "active_state": m_active,
-            "sub_state": m_sub,
-            "healthy": m_active == "active" and m_tcp_ok and m_sock_ok,
-            "detail": f"{m_tcp_detail}; {m_sock_detail}",
-        }
-    )
+    components.append(_probe_chobits_component(cfg))
 
     c_active, c_sub = _systemd_unit_state(SYSTEMD_UNITS["caddy"])
     if caddy_enabled:
@@ -1014,14 +1229,16 @@ def _collect_status(cfg: dict[str, Any]) -> dict[str, Any]:
         )
 
     all_healthy = all(c["healthy"] for c in components if c["enabled"])
-    return {"healthy": all_healthy, "components": components}
+    return {"mode": "standalone", "healthy": all_healthy, "components": components}
 
 
 @click.group()
 @click.option(
     "--config",
     "config_path",
-    type=click.Path(path_type=Path),
+    # The unprivileged service only selects the root-rendered JSON. Commands
+    # that actually parse the private stack check access when opening it.
+    type=click.Path(path_type=Path, readable=False),
     default=DEFAULT_CONFIG_PATH,
     envvar="CHOBITSCTL_CONFIG",
     show_default=True,
@@ -1035,26 +1252,120 @@ def _collect_status(cfg: dict[str, Any]) -> dict[str, Any]:
     show_default=True,
     help="Directory where rendered component configs are written.",
 )
+@click.option(
+    "--mode",
+    "mode_override",
+    type=click.Choice(["app", "standalone"]),
+    default=None,
+    envvar="CHOBITSCTL_MODE",
+    help="Override deployment mode ('app' minimal application-only or 'standalone' legacy bundled stack).",
+)
 @click.pass_context
-def cli(ctx: click.Context, config_path: Path, output_dir: Path) -> None:
-    """Configure and manage the Chobits site stack."""
-    ctx.obj = _Ctx(config_path=config_path, output_dir=output_dir)
+def cli(ctx: click.Context, config_path: Path, output_dir: Path, mode_override: str | None) -> None:
+    """Configure and manage the Chobits site application or standalone stack."""
+    ctx.obj = _Ctx(config_path=config_path, output_dir=output_dir, mode_override=mode_override)
+
+
+@cli.command("runtime-config", hidden=True)
+@click.option("--prepare", is_flag=True)
+@click.pass_obj
+def cmd_runtime_config(obj: _Ctx, prepare: bool) -> None:
+    """Resolve the native config for systemd, which already loaded chobits.env."""
+    source = _runtime_source(obj, os.environ.get("CHOBITS_CONFIG_FILE", ""))
+    if source == obj.config_path:
+        if prepare:
+            try:
+                result = migrate_and_render(
+                    obj.config_path, obj.output_dir, mode_override=obj.mode_override, strict=True,
+                )
+            except MigrationError as exc:
+                raise click.ClickException(str(exc)) from exc
+            if result.status == "skipped":
+                raise click.ClickException("Active stack disappeared during preparation")
+        source = obj.output_dir / "chobits.json"
+    if source is not None:
+        click.echo(str(source))
 
 
 @cli.command("configure")
 @click.option(
+    "--app-only/--standalone",
+    "app_only_flag",
+    default=None,
+    help="Select minimal application-only mode (default) or legacy standalone stack mode.",
+)
+@click.option(
     "--remote-kanidm/--local-kanidm",
     "remote_kanidm",
     default=None,
-    help="Configure stack to use an existing remote Kanidm IdP (`kanidm.use_remote = true`) or local kanidmd.",
+    help="Configure standalone stack to use an existing remote Kanidm IdP or local kanidmd.",
 )
 @click.pass_obj
-def cmd_configure(obj: _Ctx, remote_kanidm: bool | None) -> None:
-    """Interactively configure stack.toml, render service configs, and run setup tasks."""
+def cmd_configure(obj: _Ctx, app_only_flag: bool | None, remote_kanidm: bool | None) -> None:
+    """Interactively configure stack.toml and render service configs."""
     is_first_configure = not obj.config_path.exists()
-    cfg = load_config(obj.config_path)
+    effective_override = (
+        ("app" if app_only_flag else "standalone")
+        if app_only_flag is not None
+        else obj.mode_override
+    )
+    cfg = load_config(obj.config_path, mode_override=effective_override)
     if remote_kanidm is not None:
         cfg["kanidm"]["use_remote"] = remote_kanidm
+
+    if is_app_mode(cfg):
+        app_prompts = [
+            ("site.id", "Chobits site ID"),
+            ("site.listen_addr", "Worker/agent HTTP listen address (IP:port)"),
+            (
+                "site.proxy_listen_addr",
+                "Dedicated human/Studio HTTP proxy listen address (IP:port, empty for Unix-socket-only)",
+            ),
+        ]
+        for key, label in app_prompts:
+            current = str(get_dotted(cfg, key))
+            value = click.prompt(label, default=current, show_default=bool(current))
+            cfg = set_dotted(cfg, key, value)
+
+        if cfg["site"]["proxy_listen_addr"].strip():
+            current_trusted = ", ".join(cfg["site"].get("trusted_proxies") or [])
+            trusted_val = click.prompt(
+                "Trusted reverse-proxy socket peer IPs/CIDRs (comma-separated)",
+                default=current_trusted,
+                show_default=bool(current_trusted),
+            )
+            cfg = set_dotted(cfg, "site.trusted_proxies", trusted_val)
+
+        cfg["site"]["enable_proxy_socket"] = click.confirm(
+            "Enable local reverse-proxy Unix domain socket?",
+            default=bool(cfg["site"].get("enable_proxy_socket", True)),
+        )
+
+        generated_worker_token = False
+        has_external_cred, _ = _resolve_worker_credential(cfg, _runtime_env(obj))
+        if not has_external_cred:
+            cfg["site"]["worker_token"] = secrets.token_hex(32)
+            generated_worker_token = True
+
+        save_config(obj.config_path, cfg)
+        click.echo(f"Saved {obj.config_path}")
+        if generated_worker_token:
+            click.echo("Generated new Chobits worker token (view with: chobitsctl get site.worker_token)")
+
+        errors = validate_config(cfg, strict=True)
+        if errors:
+            click.echo("Config saved, but strict validation is incomplete:", err=True)
+            for err in errors:
+                click.echo(f"  - {err}", err=True)
+            return
+
+        if not click.confirm(f"Render application config into {obj.output_dir}?", default=True):
+            return
+
+        written = render_stack(cfg, obj.output_dir)
+        for path in written.values():
+            click.echo(f"Rendered {path}")
+        return
 
     prompts = [
         ("domain", "Primary Studio HTTPS domain (e.g. chobits.example.com)"),
@@ -1149,7 +1460,7 @@ def cmd_configure(obj: _Ctx, remote_kanidm: bool | None) -> None:
 @click.pass_obj
 def cmd_set(obj: _Ctx, key: str, value: str) -> None:
     """Set a dotted configuration KEY to VALUE and validate against the schema."""
-    cfg = load_config(obj.config_path)
+    cfg = load_config(obj.config_path, mode_override=obj.mode_override)
     try:
         prev_val = get_dotted(cfg, key)
     except KeyError:
@@ -1160,10 +1471,12 @@ def cmd_set(obj: _Ctx, key: str, value: str) -> None:
         raise click.ClickException(str(exc)) from exc
     save_config(obj.config_path, updated)
     new_val = get_dotted(updated, key)
-    click.echo(f"{key} = {json.dumps(new_val)}")
+    display_val: Any = "<redacted>" if key == "site.worker_token" and new_val else new_val
+    click.echo(f"{key} = {json.dumps(display_val)}")
 
     if (
-        _is_acme_related_key(key)
+        not is_app_mode(updated)
+        and _is_acme_related_key(key)
         and new_val != prev_val
         and updated["caddy"].get("enabled", True)
         and not validate_config(updated, strict=True)
@@ -1180,7 +1493,7 @@ def cmd_set(obj: _Ctx, key: str, value: str) -> None:
 @click.pass_obj
 def cmd_get(obj: _Ctx, key: str | None, as_json: bool) -> None:
     """Show the entire configuration or a specific dotted KEY."""
-    cfg = load_config(obj.config_path)
+    cfg = load_config(obj.config_path, mode_override=obj.mode_override)
     try:
         val = cfg if key is None else get_dotted(cfg, key)
     except KeyError as exc:
@@ -1209,6 +1522,7 @@ def cmd_migrate(
         res = migrate_and_render(
             obj.config_path,
             obj.output_dir,
+            mode_override=obj.mode_override,
             render=not no_render,
             sync_hosts=not no_sync_hosts,
             dry_run=dry_run,
@@ -1236,6 +1550,14 @@ def cmd_migrate(
         click.echo(f"{prefix}Config and rendered files are already up to date.")
 
 
+def _require_standalone_mode(cfg: dict[str, Any], command_name: str) -> None:
+    if is_app_mode(cfg):
+        raise click.ClickException(
+            f"`chobitsctl {command_name}` is only supported in standalone mode (`mode = 'standalone'` or `--mode standalone`); "
+            "in application-only mode TLS/ACME, ingress, and Kanidm/OIDC are managed externally."
+        )
+
+
 @cli.command("bootstrap-kanidm")
 @click.option(
     "--kanidm-config",
@@ -1247,7 +1569,8 @@ def cmd_migrate(
 @click.pass_obj
 def cmd_bootstrap_kanidm(obj: _Ctx, kanidm_config: Path | None, kanidm_url: str | None) -> None:
     """Declaratively provision the Chobits OAuth2 client in Kanidm and sync oauth2-proxy secrets."""
-    cfg = load_config(obj.config_path)
+    cfg = load_config(obj.config_path, mode_override=obj.mode_override)
+    _require_standalone_mode(cfg, "bootstrap-kanidm")
     errors = validate_config(cfg, strict=True)
     if errors:
         for err in errors:
@@ -1299,7 +1622,8 @@ def cmd_user_create(
     kanidm_url: str | None,
 ) -> None:
     """Create or update a Kanidm user, add to `chobits_users`, and print a passkey enrollment URL."""
-    cfg = load_config(obj.config_path)
+    cfg = load_config(obj.config_path, mode_override=obj.mode_override)
+    _require_standalone_mode(cfg, "user create")
     errors = validate_config(cfg, strict=True)
     if errors:
         for err in errors:
@@ -1421,7 +1745,8 @@ def cmd_user_reset(
     kanidm_url: str | None,
 ) -> None:
     """Generate a new passkey enrollment/reset URL for an existing Kanidm user."""
-    cfg = load_config(obj.config_path)
+    cfg = load_config(obj.config_path, mode_override=obj.mode_override)
+    _require_standalone_mode(cfg, "user reset")
     errors = validate_config(cfg, strict=True)
     if errors:
         for err in errors:
@@ -1458,7 +1783,8 @@ def cmd_user_reset(
 @click.pass_obj
 def cmd_acme_renew(obj: _Ctx, no_reload: bool, caddy_unit: str) -> None:
     """Obtain or renew TLS certificates via lego DNS-01."""
-    cfg = load_config(obj.config_path)
+    cfg = load_config(obj.config_path, mode_override=obj.mode_override)
+    _require_standalone_mode(cfg, "acme-renew")
     errors = validate_config(cfg, strict=True)
     if errors:
         for err in errors:
@@ -1475,6 +1801,8 @@ def _prepare_runtime_credentials(cfg: dict[str, Any]) -> None:
 
 
 def _enabled_units(cfg: dict[str, Any]) -> list[str]:
+    if is_app_mode(cfg):
+        return [SYSTEMD_UNITS["chobits"]]
     units: list[str] = []
     if not is_remote_kanidm(cfg):
         units.append(SYSTEMD_UNITS["kanidm"])
@@ -1502,13 +1830,23 @@ def _missing_tls_certs(cfg: dict[str, Any]) -> list[str]:
 @cli.command("up")
 @click.pass_obj
 def cmd_up(obj: _Ctx) -> None:
-    """Render configs, initialize local secrets, and start stack services."""
-    cfg = load_config(obj.config_path)
+    """Render configs, initialize local secrets, and start configured service(s)."""
+    source = _runtime_source(obj, _runtime_env(obj).get("CHOBITS_CONFIG_FILE", ""))
+    if source is not None and source != obj.config_path:
+        subprocess.run(["systemctl", "start", SYSTEMD_UNITS["chobits"]], check=True)
+        return
+    cfg = load_config(obj.config_path, mode_override=obj.mode_override)
     errors = validate_config(cfg, strict=True)
     if errors:
         for err in errors:
             click.echo(f"ERROR: {err}", err=True)
         sys.exit(1)
+
+    if is_app_mode(cfg):
+        if obj.config_path.exists():
+            render_stack(cfg, obj.output_dir)
+        subprocess.run(["systemctl", "start", SYSTEMD_UNITS["chobits"]], check=True)
+        return
 
     render_stack(cfg, obj.output_dir)
     sync_local_hosts(cfg)
@@ -1561,8 +1899,13 @@ def cmd_up(obj: _Ctx) -> None:
 
 
 @cli.command("down")
-def cmd_down() -> None:
-    """Stop all Chobits stack systemd units."""
+@click.pass_obj
+def cmd_down(obj: _Ctx) -> None:
+    """Stop active Chobits systemd unit(s)."""
+    source = _runtime_source(obj, _runtime_env(obj).get("CHOBITS_CONFIG_FILE", ""))
+    if source != obj.config_path or is_app_mode(load_config(obj.config_path, mode_override=obj.mode_override)):
+        subprocess.run(["systemctl", "stop", SYSTEMD_UNITS["chobits"]], check=True)
+        return
     units = [
         "chobits-acme.timer",
         SYSTEMD_UNITS["caddy"],
@@ -1576,13 +1919,23 @@ def cmd_down() -> None:
 @cli.command("restart")
 @click.pass_obj
 def cmd_restart(obj: _Ctx) -> None:
-    """Re-render configs and restart enabled stack systemd units."""
-    cfg = load_config(obj.config_path)
+    """Re-render configs and restart enabled systemd unit(s)."""
+    source = _runtime_source(obj, _runtime_env(obj).get("CHOBITS_CONFIG_FILE", ""))
+    if source is not None and source != obj.config_path:
+        subprocess.run(["systemctl", "restart", SYSTEMD_UNITS["chobits"]], check=True)
+        return
+    cfg = load_config(obj.config_path, mode_override=obj.mode_override)
     errors = validate_config(cfg, strict=True)
     if errors:
         for err in errors:
             click.echo(f"ERROR: {err}", err=True)
         sys.exit(1)
+
+    if is_app_mode(cfg):
+        if obj.config_path.exists():
+            render_stack(cfg, obj.output_dir)
+        subprocess.run(["systemctl", "restart", SYSTEMD_UNITS["chobits"]], check=True)
+        return
 
     render_stack(cfg, obj.output_dir)
     _prepare_runtime_credentials(cfg)
@@ -1593,12 +1946,14 @@ def cmd_restart(obj: _Ctx) -> None:
 @click.option("--json", "as_json", is_flag=True, help="Output status as JSON.")
 @click.pass_obj
 def cmd_status(obj: _Ctx, as_json: bool) -> None:
-    """Run diagnostic checks and report systemd state and live health for all 4 stack components."""
-    cfg = load_config(obj.config_path)
-    checks = _collect_doctor_checks(cfg)
+    """Run diagnostic checks and report systemd state and live health."""
+    env = _runtime_env(obj)
+    cfg = _load_status_config(obj, env)
+    checks = _collect_doctor_checks(cfg, env)
     report = _collect_status(cfg)
     if as_json:
         payload = {
+            "mode": report["mode"],
             "healthy": report["healthy"],
             "checks": checks,
             "components": report["components"],

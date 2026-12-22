@@ -676,14 +676,57 @@ in
       description = "TCP port for the Chobits worker/agent HTTP listener.";
     };
 
+    proxyListenAddress = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Optional dedicated IP address for the human/Studio HTTP proxy listener (`CHOBITS_PROXY_LISTEN_ADDR`).
+        Independent of the worker/agent TCP listener and SPIFFE peer listener. Requires explicit
+        `services.chobits.trustedProxies` entries (default-deny when empty).
+      '';
+    };
+
+    proxyPort = lib.mkOption {
+      type = lib.types.port;
+      default = 8789;
+      description = "TCP port for the dedicated human/Studio HTTP proxy listener when `proxyListenAddress != null`.";
+    };
+
+    trustedProxies = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "127.0.0.1"
+        "::1"
+        "10.233.1.1/32"
+      ];
+      description = ''
+        Explicitly trusted reverse-proxy socket peer IPs or CIDRs (`CHOBITS_TRUSTED_PROXIES`)
+        allowed on the dedicated human/Studio HTTP proxy listener (`X-Forwarded-*` is ignored
+        for trust; default-deny when empty).
+      '';
+    };
+
+    openProxyFirewall = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Whether to open `services.chobits.proxyPort` in the NixOS firewall when `proxyListenAddress != null`.";
+    };
+
     proxySocket = lib.mkOption {
       type = lib.types.str;
       default = "${cfg.runtimeDir}/proxy/http.sock";
       defaultText = lib.literalExpression ''"''${config.services.chobits.runtimeDir}/proxy/http.sock"'';
       description = ''
-        Unix domain socket path (`CHOBITS_PROXY_SOCKET`) exposed exclusively to the
-        reverse auth proxy (for example Caddy) for human/Studio HTTP requests.
+        Unix domain socket path (`CHOBITS_PROXY_SOCKET`) exposed exclusively to a local
+        reverse auth proxy for human/Studio HTTP requests. Can coexist with `proxyListenAddress`.
       '';
+    };
+
+    enableProxySocket = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Whether to bind `services.chobits.proxySocket` (`CHOBITS_ENABLE_PROXY_SOCKET`).";
     };
 
     proxyGroup = lib.mkOption {
@@ -938,6 +981,21 @@ in
             Set services.chobits.allowNonLoopback = true to expose Chobits outside localhost.
           '';
         }
+        {
+          assertion =
+            (cfg.enable && cfg.proxyListenAddress != null)
+            -> !(
+              cfg.proxyPort == cfg.port
+              && (
+                cfg.proxyListenAddress == cfg.listenAddress
+                || cfg.proxyListenAddress == "0.0.0.0"
+                || cfg.listenAddress == "0.0.0.0"
+                || cfg.proxyListenAddress == "::"
+                || cfg.listenAddress == "::"
+              )
+            );
+          message = "services.chobits.proxyListenAddress/proxyPort must not collide with services.chobits.listenAddress/port.";
+        }
       ]
       ++ lib.flatten (
         lib.mapAttrsToList (name: wcfg: [
@@ -1007,12 +1065,12 @@ in
 
     users.groups.chobits = lib.mkIf usesDefaultChobitsGroup { };
 
-    users.groups.${cfg.proxyGroup} = lib.mkIf (cfg.enable && cfg.createProxyGroup) { };
+    users.groups.${cfg.proxyGroup} = lib.mkIf (cfg.enable && cfg.enableProxySocket && cfg.createProxyGroup) { };
 
     systemd.tmpfiles.rules =
       lib.optional (cfg.enable && cfg.stateDir != "/var/lib/chobits")
         "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
-      ++ lib.optionals (cfg.enable && lib.hasPrefix "${cfg.runtimeDir}/proxy/" cfg.proxySocket) [
+      ++ lib.optionals (cfg.enable && cfg.enableProxySocket && lib.hasPrefix "${cfg.runtimeDir}/proxy/" cfg.proxySocket) [
         "d '${cfg.runtimeDir}' 0751 ${cfg.user} ${cfg.group} -"
         "d '${cfg.runtimeDir}/proxy' 2750 ${cfg.user} ${cfg.proxyGroup} -"
       ]
@@ -1052,9 +1110,16 @@ in
             {
               CHOBITS_LISTEN_ADDR = "${formatHost cfg.listenAddress}:${toString cfg.port}";
               CHOBITS_PROXY_SOCKET = cfg.proxySocket;
+              CHOBITS_ENABLE_PROXY_SOCKET = if cfg.enableProxySocket then "1" else "0";
               CHOBITS_RUNTIME_DIR = cfg.runtimeDir;
               CHOBITS_SITE_ID = cfg.siteId;
               CHOBITS_STATE_DIR = cfg.stateDir;
+            }
+            // lib.optionalAttrs (cfg.proxyListenAddress != null) {
+              CHOBITS_PROXY_LISTEN_ADDR = "${formatHost cfg.proxyListenAddress}:${toString cfg.proxyPort}";
+            }
+            // lib.optionalAttrs (cfg.trustedProxies != [ ]) {
+              CHOBITS_TRUSTED_PROXIES = lib.concatStringsSep "," cfg.trustedProxies;
             }
             // lib.optionalAttrs cfg.allowNonLoopback {
               CHOBITS_FEDERATION_ALLOW_NON_LOOPBACK = "1";
@@ -1371,6 +1436,7 @@ in
 
     networking.firewall.allowedTCPPorts =
       lib.optional (cfg.enable && cfg.openFirewall) cfg.port
+      ++ lib.optional (cfg.enable && cfg.proxyListenAddress != null && cfg.openProxyFirewall) cfg.proxyPort
       ++ lib.optional (cfg.enable && effectivePeerListenAddress != null && cfg.openPeerFirewall) cfg.peerPort
       ++ lib.optional (dirCfg.enable && dirCfg.openFirewall) dirCfg.port;
   };

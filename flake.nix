@@ -11,6 +11,7 @@
       url = "github:numtide/llm-agents.nix";
       inputs.flake-parts.follows = "flake-parts";
     };
+    origami.url = "github:xinpian-tech/origami";
   };
 
   outputs =
@@ -29,11 +30,22 @@
       imports = [
         ./nix/containers
         ./nix/checks.nix
+        ./nix/ci
       ];
 
       flake = {
         overlays = {
-          default = import ./nix/overlay.nix;
+          default =
+            final: prev:
+            let
+              base = import ./nix/overlay.nix final prev;
+            in
+            base
+            // {
+              chobits = base.chobits.override {
+                rev = self.rev or null;
+              };
+            };
           chobits = self.overlays.default;
         };
 
@@ -42,6 +54,8 @@
           worker = ./nix/modules/worker.nix;
           stack = ./nix/modules/stack.nix;
           bao = ./nix/modules/bao.nix;
+          site-container = ./nix/containers/site.nix;
+          worker-container = ./nix/containers/worker.nix;
           default = self.nixosModules.chobits;
         };
       };
