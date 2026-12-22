@@ -1,0 +1,363 @@
+"""Pytest fixtures for black-box Python worker E2E tests against a live `chobits` server."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+import urllib.request
+
+import pytest
+
+E2E_DIR = Path(__file__).resolve().parent
+WORKERS_DIR = E2E_DIR.parent
+REPO_ROOT = WORKERS_DIR.parent
+FAKES_DIR = E2E_DIR / "fakes"
+
+DEFAULT_ISSUER = "https://idp.example"
+DEFAULT_SUBJECT = "sub-owner"
+
+
+def _allocate_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def resolve_chobits_bin() -> Path:
+    explicit = os.environ.get("CHOBITS_BIN")
+    if explicit:
+        path = Path(explicit)
+        if not path.is_file():
+            raise FileNotFoundError(f"CHOBITS_BIN does not exist: {path}")
+        return path
+
+    target_root = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
+    for profile in ("debug", "release"):
+        candidate = target_root / profile / "chobits"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+
+    found = shutil.which("chobits")
+    if found:
+        return Path(found)
+
+    raise RuntimeError(
+        "Could not locate `chobits` binary via CHOBITS_BIN, target/{debug,release}/chobits, or PATH"
+    )
+
+
+def resolve_worker_command(worker_bin_name: str) -> tuple[list[str], dict[str, str]]:
+    bin_dir = os.environ.get("CHOBITS_WORKERS_BIN_DIR")
+    if bin_dir:
+        candidate = Path(bin_dir) / worker_bin_name
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Worker binary missing in CHOBITS_WORKERS_BIN_DIR: {candidate}")
+        return [str(candidate)], {}
+
+    repo_script = WORKERS_DIR / worker_bin_name
+    if repo_script.is_file():
+        return [sys.executable, str(repo_script)], {"PYTHONPATH": str(WORKERS_DIR)}
+
+    found = shutil.which(worker_bin_name)
+    if found:
+        return [found], {}
+
+    raise RuntimeError(
+        f"Could not locate {worker_bin_name} via CHOBITS_WORKERS_BIN_DIR, {WORKERS_DIR}, or PATH"
+    )
+
+
+def make_fake_cli(
+    tmp_path: Path,
+    script_stem: str,
+    extra_env: dict[str, str] | None = None,
+) -> Path:
+    script_path = FAKES_DIR / f"{script_stem}.py"
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Fake CLI script not found: {script_path}")
+
+    wrapper = tmp_path / script_stem
+    lines = [
+        f"#!{sys.executable}",
+        "import os, runpy",
+    ]
+    for key, val in (extra_env or {}).items():
+        lines.append(f"os.environ[{key!r}] = {val!r}")
+    lines.append(f"runpy.run_path({str(script_path)!r}, run_name='__main__')")
+    wrapper.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: Path, timeout: float = 10.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = str(socket_path)
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def wait_until(
+    predicate: Callable[[], Any],
+    *,
+    timeout: float = 15.0,
+    interval: float = 0.05,
+    description: str = "condition",
+    on_timeout: Callable[[], str] | None = None,
+) -> Any:
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            result = predicate()
+            if result:
+                return result
+        except Exception as err:  # noqa: BLE001
+            last_err = err
+        time.sleep(interval)
+
+    details = f"Timed out after {timeout:.1f}s waiting for {description}"
+    if last_err is not None:
+        details += f" (last error: {last_err})"
+    if on_timeout is not None:
+        extra = on_timeout()
+        if extra:
+            details += f"\n{extra}"
+    raise AssertionError(details)
+
+
+@dataclass
+class LiveSite:
+    site_id: str
+    worker_token: str
+    worker_url: str
+    proxy_socket: Path
+    state_dir: Path
+    workspaces_dir: Path
+    owner_address: str
+    server_proc: subprocess.Popen[str]
+    server_log: Path
+    _worker_procs: list[tuple[str, subprocess.Popen[str], Path]] = field(default_factory=list)
+
+    def api(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        issuer: str = DEFAULT_ISSUER,
+        subject: str = DEFAULT_SUBJECT,
+    ) -> Any:
+        headers = {
+            "Accept": "application/json",
+            "x-auth-issuer": issuer,
+            "x-auth-subject": subject,
+        }
+        payload: bytes | None = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        conn = _UnixHTTPConnection(self.proxy_socket)
+        try:
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+        finally:
+            conn.close()
+
+        if not (200 <= resp.status < 300):
+            raise RuntimeError(f"{method} {path} failed with HTTP {resp.status}: {raw}")
+        return json.loads(raw) if raw.strip() else None
+
+    def spawn_worker(
+        self,
+        worker_bin_name: str,
+        *,
+        worker_id: str,
+        harness_name: str,
+        extra_env: dict[str, str],
+    ) -> subprocess.Popen[str]:
+        cmd, base_env = resolve_worker_command(worker_bin_name)
+        worker_state = self.state_dir / f"{worker_id}-state"
+        worker_log = self.state_dir / f"{worker_id}.log"
+
+        env = os.environ.copy()
+        for scrubbed in (
+            "CHOBITS_BWRAP_BIN",
+            "CHOBITS_SANDBOX_MASK_PATHS",
+            "CHOBITS_PROXY_SOCKET",
+        ):
+            env.pop(scrubbed, None)
+        env.update(base_env)
+        env.update(
+            {
+                "CHOBITS_SERVER_URL": self.worker_url,
+                "CHOBITS_WORKER_TOKEN": self.worker_token,
+                "CHOBITS_WORKER_ID": worker_id,
+                "CHOBITS_HARNESS_NAME": harness_name,
+                "CHOBITS_STATE_DIR": str(worker_state),
+                "CHOBITS_WORKSPACES_DIR": str(self.workspaces_dir),
+                "CHOBITS_POLL_INTERVAL_MS": "50",
+                "CHOBITS_HEARTBEAT_INTERVAL_MS": "500",
+            }
+        )
+        env.update(extra_env)
+
+        log_fh = worker_log.open("w", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        log_fh.close()
+        self._worker_procs.append((worker_id, proc, worker_log))
+        return proc
+
+    def diagnostic_logs(self) -> str:
+        sections: list[str] = []
+        if self.server_log.is_file():
+            sections.append(f"--- chobits ({self.site_id}) log ---\n{self.server_log.read_text(encoding='utf-8', errors='replace')[-4000:]}")
+        for wid, _proc, wlog in self._worker_procs:
+            if wlog.is_file():
+                sections.append(f"--- worker ({wid}) log ---\n{wlog.read_text(encoding='utf-8', errors='replace')[-4000:]}")
+        return "\n".join(sections)
+
+    def wait_for(self, description: str, predicate: Callable[[], Any], timeout: float = 15.0) -> Any:
+        return wait_until(
+            predicate,
+            timeout=timeout,
+            description=description,
+            on_timeout=self.diagnostic_logs,
+        )
+
+    def close(self) -> None:
+        for _wid, proc, _wlog in reversed(self._worker_procs):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        if self.server_proc.poll() is None:
+            self.server_proc.terminate()
+            try:
+                self.server_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.server_proc.kill()
+                self.server_proc.wait(timeout=5)
+
+
+@pytest.fixture
+def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
+    active_sites: list[LiveSite] = []
+    sock_tmpdirs: list[tempfile.TemporaryDirectory[str]] = []
+
+    def _factory(site_id: str, worker_token: str) -> LiveSite:
+        # Keep Unix domain socket path well below Linux's 108-byte sun_path limit.
+        sock_dir = tempfile.TemporaryDirectory(prefix="chobits-sock-")
+        sock_tmpdirs.append(sock_dir)
+        proxy_socket = Path(sock_dir.name) / "http.sock"
+
+        site_root = tmp_path / site_id
+        state_dir = site_root / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        config_file = site_root / "empty.toml"
+        config_file.write_text("", encoding="utf-8")
+        server_log = site_root / "server.log"
+
+        port = _allocate_free_port()
+        worker_url = f"http://127.0.0.1:{port}"
+        chobits_bin = resolve_chobits_bin()
+
+        env = os.environ.copy()
+        for key in list(env):
+            if key.startswith("CHOBITS_"):
+                env.pop(key, None)
+        env["CHOBITS_WORKER_TOKEN"] = worker_token
+        env["CHOBITS_SITE_ADMINS"] = f"oidc:{DEFAULT_ISSUER}|{DEFAULT_SUBJECT}"
+
+        log_fh = server_log.open("w", encoding="utf-8")
+        server_proc = subprocess.Popen(
+            [
+                str(chobits_bin),
+                "serve",
+                "--config",
+                str(config_file),
+                "--site-id",
+                site_id,
+                "--listen",
+                f"127.0.0.1:{port}",
+                "--state-dir",
+                str(state_dir),
+                "--proxy-socket",
+                str(proxy_socket),
+                "--no-workers",
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        log_fh.close()
+
+        site = LiveSite(
+            site_id=site_id,
+            worker_token=worker_token,
+            worker_url=worker_url,
+            proxy_socket=proxy_socket,
+            state_dir=state_dir,
+            workspaces_dir=state_dir / "workspaces",
+            owner_address="",
+            server_proc=server_proc,
+            server_log=server_log,
+        )
+        active_sites.append(site)
+
+        def _ready() -> bool:
+            if server_proc.poll() is not None:
+                raise RuntimeError(f"chobits exited early ({server_proc.returncode})")
+            if not proxy_socket.exists():
+                return False
+            with urllib.request.urlopen(f"{worker_url}/fed/v1/health", timeout=2) as resp:
+                if resp.status != 200:
+                    return False
+            health = site.api("GET", "/fed/v1/health")
+            return bool(health)
+
+        site.wait_for(f"{site_id} server startup", _ready, timeout=15.0)
+        mapped = site.api(
+            "POST",
+            "/fed/v1/users/map",
+            {"local_name": "owner", "display_name": "Owner"},
+        )
+        site.owner_address = mapped["address"]
+        return site
+
+    try:
+        yield _factory
+    finally:
+        for site in reversed(active_sites):
+            site.close()
+        for sock_dir in reversed(sock_tmpdirs):
+            sock_dir.cleanup()

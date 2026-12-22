@@ -1,10 +1,21 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { INITIAL_THREADS } from '../../api/demoData';
+import {
+  INITIAL_IDENTITIES,
+  INITIAL_PROJECTS,
+  INITIAL_THREADS,
+} from '../../__tests__/fixtures';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import type { Thread } from '../../types/models';
 import { ThreadSummaryBox } from './ThreadSummaryBox';
+
+const TEST_BOOTSTRAP = {
+  viewer: 'alice@laptop',
+  identities: INITIAL_IDENTITIES,
+  projects: INITIAL_PROJECTS,
+  threads: INITIAL_THREADS,
+};
 
 describe('ThreadSummaryBox inline summary agent configurator', () => {
   it('renders a subtle inline agent picker trigger when no summary agent is configured', () => {
@@ -18,7 +29,7 @@ describe('ThreadSummaryBox inline summary agent configurator', () => {
 
     const html = renderToStaticMarkup(
       <I18nProvider>
-        <StudioProvider>
+        <StudioProvider initialBootstrap={TEST_BOOTSTRAP}>
           <ThreadSummaryBox thread={unconfigured} />
         </StudioProvider>
       </I18nProvider>,
@@ -38,7 +49,7 @@ describe('ThreadSummaryBox inline summary agent configurator', () => {
 
     const html = renderToStaticMarkup(
       <I18nProvider>
-        <StudioProvider>
+        <StudioProvider initialBootstrap={TEST_BOOTSTRAP}>
           <ThreadSummaryBox thread={configured} />
         </StudioProvider>
       </I18nProvider>,

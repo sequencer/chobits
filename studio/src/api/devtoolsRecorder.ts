@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from 'react';
 import { formatLocalTime } from '../lib/localTime';
-import type { Thread } from '../types/models';
 
 export type DevtoolsNetworkKind = 'fetch' | 'sse';
 
@@ -20,7 +19,6 @@ export interface DevtoolsNetworkEntry {
   requestBody?: unknown;
   responseBody?: unknown;
   errorMessage?: string;
-  isDemo?: boolean;
 }
 
 export interface DevtoolsCaptureSnapshot {
@@ -237,76 +235,4 @@ export function useDevtoolsCapture(): DevtoolsCaptureSnapshot {
     getDevtoolsCaptureSnapshot,
     getDevtoolsCaptureSnapshot,
   );
-}
-
-/**
- * Generates deterministic demo-tagged fetch & SSE entries when offline (`!backendConnected`)
- * and no live HTTP requests have been captured yet.
- */
-export function buildDemoCaptureFallback(thread: Thread, viewer: string): DevtoolsNetworkEntry[] {
-  const iso = new Date().toISOString();
-  const time = formatLocalTime(iso, { includeMs: true });
-  return [
-    {
-      id: -1,
-      kind: 'fetch',
-      methodOrEvent: 'GET',
-      urlOrChannel: '/fed/v1/studio/bootstrap',
-      status: 200,
-      statusLabel: '200 (demo)',
-      ok: true,
-      durationMs: 14,
-      sizeBytes: 4280,
-      startedAtIso: iso,
-      timeShort: time,
-      requestHeaders: { Accept: 'application/json' },
-      responseBody: {
-        mode: 'demo-fallback',
-        viewer,
-        activeThreadId: thread.id,
-        itemCount: thread.items.length,
-      },
-      isDemo: true,
-    },
-    {
-      id: -2,
-      kind: 'fetch',
-      methodOrEvent: 'GET',
-      urlOrChannel: `/fed/v1/threads/${encodeURIComponent(thread.id)}/workspace`,
-      status: 200,
-      statusLabel: '200 (demo)',
-      ok: true,
-      durationMs: 9,
-      sizeBytes: 1840,
-      startedAtIso: iso,
-      timeShort: time,
-      requestHeaders: { Accept: 'application/json' },
-      responseBody: {
-        threadId: thread.id,
-        iid: thread.iid,
-        hostSite: thread.hostSite,
-        participants: thread.participants.length,
-      },
-      isDemo: true,
-    },
-    {
-      id: -3,
-      kind: 'sse',
-      methodOrEvent: 'message',
-      urlOrChannel: '/fed/v1/studio/events',
-      status: 200,
-      statusLabel: 'SSE (demo)',
-      ok: true,
-      durationMs: null,
-      sizeBytes: 312,
-      startedAtIso: iso,
-      timeShort: time,
-      responseBody: {
-        type: 'studio.heartbeat',
-        threadId: thread.id,
-        status: thread.status,
-      },
-      isDemo: true,
-    },
-  ];
 }

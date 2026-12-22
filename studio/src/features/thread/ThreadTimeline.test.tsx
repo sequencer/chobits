@@ -1,17 +1,30 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { INITIAL_THREADS } from '../../api/demoData';
+import {
+  INITIAL_IDENTITIES,
+  INITIAL_MAIL_HOLDS,
+  INITIAL_PROJECTS,
+  INITIAL_THREADS,
+} from '../../__tests__/fixtures';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import { Composer } from './Composer';
 import { ThreadTimeline } from './ThreadTimeline';
+
+const TEST_BOOTSTRAP = {
+  viewer: 'alice@laptop',
+  identities: INITIAL_IDENTITIES,
+  projects: INITIAL_PROJECTS,
+  threads: INITIAL_THREADS,
+  mailHolds: INITIAL_MAIL_HOLDS,
+};
 
 describe('ThreadTimeline & Composer chromeless UX', () => {
   it('renders Thread #42 with Discord-clear continuous flow and promotes post #6 leading quote to an under-avatar reference elbow', () => {
     const thread42 = INITIAL_THREADS.find((t) => t.id === 'th-42')!;
     const html = renderToStaticMarkup(
       <I18nProvider>
-        <StudioProvider>
+        <StudioProvider initialBootstrap={TEST_BOOTSTRAP}>
           <ThreadTimeline thread={thread42} />
           <Composer thread={thread42} />
         </StudioProvider>
@@ -37,7 +50,7 @@ describe('ThreadTimeline & Composer chromeless UX', () => {
     const thread58 = INITIAL_THREADS.find((t) => t.id === 'th-58')!;
     const html = renderToStaticMarkup(
       <I18nProvider>
-        <StudioProvider>
+        <StudioProvider initialBootstrap={TEST_BOOTSTRAP}>
           <ThreadTimeline thread={thread58} />
           <Composer thread={thread58} />
         </StudioProvider>

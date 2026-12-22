@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { INITIAL_IDENTITIES, INITIAL_THREADS } from '../api/demoData';
+import { INITIAL_IDENTITIES, INITIAL_THREADS } from '../__tests__/fixtures';
 import type { ThreadRunItem } from '../types/models';
 import { computeDshContextSnapshot } from './dshContextTelemetry';
 

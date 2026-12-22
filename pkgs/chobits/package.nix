@@ -3,6 +3,7 @@
   rustPlatform,
   pkg-config,
   sqlite,
+  git,
 }:
 
 rustPlatform.buildRustPackage {
@@ -16,6 +17,7 @@ rustPlatform.buildRustPackage {
       ../../Cargo.lock
       ../../src
       ../../sql
+      ../../tests
     ];
   };
 
@@ -24,8 +26,8 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ sqlite ];
 
-  # Unit & integration tests run via `cargo test` and NixOS VMs (`checks.<system>.*`).
-  doCheck = false;
+  doCheck = true;
+  nativeCheckInputs = [ git ];
 
   meta = {
     description = "Chobits federation agent framework and site server";

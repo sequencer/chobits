@@ -273,9 +273,183 @@ let
       };
     };
   };
+  mkInteractiveStudioNode =
+    {
+      hostPort,
+      defaultSubject,
+    }:
+    {
+      services.chobits.studioDist = "${pkgs.chobits-studio}/share/chobits/studio";
+      networking.firewall.allowedTCPPorts = [ 8080 ];
+      virtualisation.forwardPorts = [
+        {
+          from = "host";
+          host.port = hostPort;
+          guest.port = 8080;
+        }
+      ];
+
+      systemd.services.chobits-dev-auth-proxy = {
+        description = "Chobits Studio interactive browser auth proxy";
+        after = [ "chobits.service" ];
+        requires = [ "chobits.service" ];
+        wantedBy = [ "multi-user.target" ];
+        environment = {
+          CHOBITS_DEV_PROXY_LISTEN = "0.0.0.0:8080";
+          CHOBITS_PROXY_SOCKET = "/run/chobits/proxy/http.sock";
+          CHOBITS_DEV_ISSUER = "https://keycloak.demo/realms/team";
+          CHOBITS_DEV_SUBJECT = defaultSubject;
+        };
+        serviceConfig = {
+          DynamicUser = true;
+          SupplementaryGroups = [ "chobits-proxy" ];
+          ExecStart = "${pkgs.python3}/bin/python3 ${../scripts/dev-auth-proxy.py}";
+          Restart = "on-failure";
+          RestartSec = 1;
+        };
+      };
+    };
+
+  interactiveBootScript = pkgs.writeText "chobits-federation-demo-interactive.py" ''
+    import json
+    import time
+
+    def api(node, method, path, body=None):
+        cmd = [
+            "curl", "-fsS",
+            "-H", "Content-Type: application/json",
+            "-X", method,
+        ]
+        if body is not None:
+            cmd += ["-d", json.dumps(body)]
+        cmd.append(f"http://127.0.0.1:8080{path}")
+        py = f"import subprocess, sys; sys.stdout.write(subprocess.check_output({cmd!r}).decode())"
+        out = node.succeed(f"python3 -c {json.dumps(py)}")
+        return json.loads(out) if out.strip() else None
+
+    print("Booting Chobits 4-VM QEMU federation cluster (directory, siteA, siteB, siteC)...")
+    directory.start()
+    siteA.start()
+    siteB.start()
+    siteC.start()
+
+    directory.wait_for_unit("chobits-directory.service")
+    directory.wait_for_open_port(8700)
+
+    for node, units in [
+        (siteA, ["chobits.service", "chobits-dev-auth-proxy.service", "chobits-codex-work.service", "chobits-codex-personal.service", "chobits-omp-default.service"]),
+        (siteB, ["chobits.service", "chobits-dev-auth-proxy.service", "chobits-codex-review.service"]),
+        (siteC, ["chobits.service", "chobits-dev-auth-proxy.service", "chobits-omp-default.service"]),
+    ]:
+        for unit in units:
+            node.wait_for_unit(unit)
+        node.wait_for_open_port(8787)
+        node.wait_for_open_port(8080)
+
+    api(siteA, "POST", "/fed/v1/users/map", {"local_name": "alice", "display_name": "Alice (Site A)"})
+    api(siteB, "POST", "/fed/v1/users/map", {"local_name": "admin", "display_name": "Bob Admin (Site B)"})
+    api(siteC, "POST", "/fed/v1/users/map", {"local_name": "carol", "display_name": "Carol (Site C)"})
+
+    for node, resources in [
+        (siteA, [
+            ("codex-work@site-a", "Codex Work CLI harness on Site A", {"harness": "codex-work", "permission": "workspace-write"}),
+            ("codex-personal@site-a", "Codex Personal CLI harness on Site A", {"harness": "codex-personal", "permission": "workspace-write"}),
+            ("omp@site-a", "Oh My Pi RPC harness on Site A", {"harness": "omp", "permission": "workspace-write"}),
+        ]),
+        (siteB, [
+            ("review@site-b", "Codex review harness on Site B", {"harness": "codex", "permission": "workspace-write"}),
+        ]),
+        (siteC, [
+            ("analyze@site-c", "Oh My Pi benchmark harness on Site C", {"harness": "omp", "permission": "workspace-write"}),
+        ]),
+    ]:
+        for address, description, capabilities in resources:
+            api(node, "POST", "/fed/v1/directory/publish", {
+                "address": address,
+                "kind": "service",
+                "description": description,
+                "capabilities": capabilities,
+            })
+
+    planner = api(siteA, "POST", "/fed/v1/studio/agents", {
+        "name": "planner",
+        "displayName": "Planner (Codex Work)",
+        "workerAddress": "codex-work@site-a",
+        "sandboxMode": "workspace-write",
+    })
+    api(siteA, "POST", "/fed/v1/studio/agents", {
+        "name": "omp-helper",
+        "displayName": "Oh My Pi Helper",
+        "workerAddress": "omp@site-a",
+        "sandboxMode": "workspace-write",
+    })
+    api(siteB, "POST", "/fed/v1/studio/agents", {
+        "name": "reviewer",
+        "displayName": "Reviewer (Site B)",
+        "workerAddress": "review@site-b",
+        "sandboxMode": "workspace-write",
+    })
+    api(siteC, "POST", "/fed/v1/studio/agents", {
+        "name": "analyzer",
+        "displayName": "Analyzer (Site C)",
+        "workerAddress": "analyze@site-c",
+        "sandboxMode": "workspace-write",
+    })
+
+    for node in (siteA, siteB, siteC):
+        api(node, "GET", "/fed/v1/discover")
+
+    proj = api(siteA, "POST", "/fed/v1/projects", {
+        "name": "Federation Sandbox",
+        "description": "Live QEMU multi-site federation project backed by real SQLite & worker processes",
+    })
+    proj_id = (proj.get("project") or {}).get("id")
+    planner_addr = planner["address"]
+    api(siteA, "POST", "/fed/v1/threads", {
+        "title": "Welcome to live QEMU Chobits Studio",
+        "prompt": f"@{planner_addr} Hello from the live 4-VM QEMU federation cluster!",
+        "projectId": proj_id,
+        "summaryAgent": planner_addr,
+    })
+
+    print("\n" + "=" * 68)
+    print("Chobits Interactive QEMU Federation Demo is LIVE!")
+    print("  Site A (Alice):      http://127.0.0.1:18080")
+    print("  Site B (Bob Admin):  http://127.0.0.1:18081")
+    print("  Site C (Carol):      http://127.0.0.1:18082")
+    print("")
+    print("  Tip: for Vite HMR against Site A, run in another terminal:")
+    print("    cd studio && CHOBITS_GATEWAY=http://127.0.0.1:18080 npm run dev")
+    print("")
+    print("Press Ctrl+C to shut down the QEMU VMs.")
+    print("=" * 68 + "\n", flush=True)
+
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        print("\nShutting down Chobits QEMU federation cluster...")
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "chobits-federation-demo";
+
+  passthru.interactiveBootScript = interactiveBootScript;
+
+  interactive.nodes = {
+    siteA = mkInteractiveStudioNode {
+      hostPort = 18080;
+      defaultSubject = "alice-sub";
+    };
+    siteB = mkInteractiveStudioNode {
+      hostPort = 18081;
+      defaultSubject = "admin-b-sub";
+    };
+    siteC = mkInteractiveStudioNode {
+      hostPort = 18082;
+      defaultSubject = "admin-c-sub";
+    };
+  };
 
   nodes = {
     directory = { ... }: {

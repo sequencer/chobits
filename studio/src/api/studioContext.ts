@@ -55,7 +55,6 @@ export type MailGateDecisionResult =
 export interface StudioApi {
   // Navigation & UI state actions
   setTheme(theme: ThemeMode): void;
-  setViewer(address: string): void;
   openDashboard(): void;
   openGlobalWiki(): void;
   openUserSettings(section?: SettingsSection): void;

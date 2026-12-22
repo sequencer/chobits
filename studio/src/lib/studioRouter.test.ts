@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { INITIAL_THREADS } from '../api/demoData';
+import { INITIAL_THREADS } from '../__tests__/fixtures';
 import {
   buildStudioUrl,
   parseStudioLocation,

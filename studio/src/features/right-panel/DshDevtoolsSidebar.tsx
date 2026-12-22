@@ -24,7 +24,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  buildDemoCaptureFallback,
   clearDevtoolsCapture,
   setDevtoolsCapturePaused,
   useDevtoolsCapture,
@@ -530,12 +529,8 @@ export function DshDevtoolsSidebar({
 
   // --- Tab 3 Network Data ---
   const networkEntries: DevtoolsNetworkEntry[] = useMemo(() => {
-    const base =
-      capture.entries.length > 0 || backendConnected || !import.meta.env.DEV
-        ? [...capture.entries]
-        : buildDemoCaptureFallback(thread, viewer);
     const needle = networkQuery.trim().toLowerCase();
-    return base.filter((item) => {
+    return capture.entries.filter((item) => {
       if (networkFilter === 'fetch' && item.kind !== 'fetch') return false;
       if (networkFilter === 'sse' && item.kind !== 'sse') return false;
       if (!needle) return true;
@@ -545,7 +540,7 @@ export function DshDevtoolsSidebar({
         item.statusLabel.toLowerCase().includes(needle)
       );
     });
-  }, [capture.entries, backendConnected, thread, viewer, networkFilter, networkQuery]);
+  }, [capture.entries, networkFilter, networkQuery]);
 
   const selectedNetworkEntry = useMemo(
     () => networkEntries.find((e) => e.id === selectedNetId) ?? null,

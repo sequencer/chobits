@@ -10,7 +10,7 @@ import {
   INITIAL_USER_THREAD_DIRS,
   INITIAL_USER_VIRTUAL_DIRS,
   INITIAL_WIKI_BY_PROJECT,
-} from './demoData';
+} from '../__tests__/fixtures';
 import {
   assignThreadToVirtualDirHelper,
   buildCreatePostWirePayloadHelper,

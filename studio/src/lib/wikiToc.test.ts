@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { INITIAL_WIKI_BY_PROJECT } from '../api/demoData';
+import { INITIAL_WIKI_BY_PROJECT } from '../__tests__/fixtures';
 import { extractWikiToc, groupWikiPages } from './wikiToc';
 
 describe('wikiToc utilities', () => {

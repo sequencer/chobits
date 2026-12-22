@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { INITIAL_IDENTITIES, INITIAL_MAIL_HOLDS, INITIAL_THREADS } from '../api/demoData';
+import { INITIAL_IDENTITIES, INITIAL_MAIL_HOLDS, INITIAL_THREADS } from '../__tests__/fixtures';
 import {
   assignProfilerLanes,
   buildChatNodeRows,

@@ -398,6 +398,10 @@ in
       keyFile = lib.mkDefault cfg.oauth2Proxy.secretsFile;
       httpAddress = lib.mkDefault cfg.oauth2Proxy.httpAddress;
       reverseProxy = lib.mkDefault true;
+      trustedProxyIP = lib.mkDefault [
+        "127.0.0.1"
+        "::1"
+      ];
       setXauthrequest = lib.mkDefault true;
       email.domains = lib.mkDefault [ "*" ];
       scope = lib.mkDefault "openid profile email";

@@ -24,6 +24,13 @@ buildNpmPackage {
   npmDepsHash = "sha256-eZt1g1S9UrZPegrGcuFowK2DwVnYrZV3rlZIvcWSIyQ=";
   npmBuildScript = "build";
 
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    npm test
+    runHook postCheck
+  '';
+
   installPhase = ''
     runHook preInstall
     mkdir -p "$out/share/chobits"

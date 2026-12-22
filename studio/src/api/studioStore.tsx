@@ -10,7 +10,6 @@ import type {
   IdentityPopoverState,
   MailGateHold,
   MailGatePolicy,
-  MailGateScope,
   MultiQuoteMode,
   NewThreadDraft,
   PeerPairingRequest,
@@ -117,7 +116,6 @@ import {
   canonicalizeMentionsForWire,
   formatMentionHandle,
   prettifyComposerText,
-  prettifyPlainTextMentions,
   replaceAgentMentionHandles,
 } from '../lib/identityPrettifier';
 import {
@@ -324,16 +322,6 @@ function computeExpiryIso(policy: ResourceSharePolicy): string | undefined {
               : 0;
   if (days <= 0) return undefined;
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
-}
-
-function isShareCurrentlyActive(share: ResourceShare): boolean {
-  if (share.policy === 'always_ask') return false;
-  if (share.policy === 'permanent') return true;
-  if (share.expiresAt) {
-    const ms = Date.parse(share.expiresAt);
-    if (!Number.isNaN(ms)) return ms > Date.now();
-  }
-  return Boolean(share.active);
 }
 
 function shortHex(len = 6): string {
@@ -764,54 +752,17 @@ export function resolveSelectedRunHelper(
   return runs[runs.length - 1] ?? null;
 }
 
-function buildThreadSummaryMarkdown(thread: Thread): string {
-  const posts = thread.items.filter((i): i is ThreadPostItem => i.type === 'post');
-  const firstPost = posts[0];
-  const latestPosts = posts.slice(-3);
-  const subs = thread.participants
-    .filter((p) => p.subscribed)
-    .map((p) => formatMentionHandle(p.address));
-  const lines: string[] = [];
-  lines.push(
-    `**目标：** ${
-      firstPost
-        ? prettifyPlainTextMentions(firstPost.body, { mode: 'name-only' })
-            .replace(/\s+/g, ' ')
-            .slice(0, 140)
-        : thread.title
-    }`,
-  );
-  if (subs.length > 0) {
-    lines.push(`\n- **参与者：** ${subs.join('、')}`);
-  }
-  for (const post of latestPosts) {
-    const cleanBody = prettifyPlainTextMentions(post.body, { mode: 'name-only' }).replace(/\s+/g, ' ');
-    const snippet = cleanBody.slice(0, 120);
-    lines.push(
-      `- **#${post.seq} (${formatMentionHandle(post.author)})：** ${snippet}${cleanBody.length > 120 ? '...' : ''}`,
-    );
-  }
-  const attachmentPaths = posts.flatMap((p) => p.attachments.map((a) => `\`${a.path}\``));
-  if (attachmentPaths.length > 0) {
-    lines.push(`- **产物：** ${attachmentPaths.join('、')}`);
-  }
-  return lines.join('\n');
-}
-
-type DemoDataModule = typeof import('./demoData');
-
-// Strictly dev-only (`npm run dev` / `vitest`): Vite replaces `import.meta.env.DEV`
-// with `false` during `vite build`, completely eliminating `demoData.ts` from production bundles.
-const DEV_DEMO: DemoDataModule | null = import.meta.env.DEV
-  ? await import('./demoData')
-  : null;
-
 const EMPTY_MAIL_GATE_POLICY: MailGatePolicy = {
   pausedSenders: {},
   inboundHoldTargets: {},
 };
 
-export function StudioProvider({ children }: { children: ReactNode }) {
+export interface StudioProviderProps {
+  children: ReactNode;
+  initialBootstrap?: Partial<StudioBootstrapResponse>;
+}
+
+export function StudioProvider({ children, initialBootstrap }: StudioProviderProps) {
   const initialRoute = useMemo(
     () =>
       typeof window !== 'undefined'
@@ -821,12 +772,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
   const initialRouteRef = useRef(initialRoute);
   const resolvedInitialThreadId = useMemo(() => {
-    if (!initialRoute.threadRef) return DEV_DEMO ? 'th-42' : '';
-    return DEV_DEMO
-      ? (resolveThreadFromRef(DEV_DEMO.INITIAL_THREADS, initialRoute.threadRef)?.id ??
-        initialRoute.threadRef)
-      : initialRoute.threadRef;
-  }, [initialRoute]);
+    if (!initialRoute.threadRef) return initialBootstrap?.threads?.[0]?.id ?? '';
+    if (initialBootstrap?.threads) {
+      return (
+        resolveThreadFromRef(initialBootstrap.threads, initialRoute.threadRef)?.id ??
+        initialRoute.threadRef
+      );
+    }
+    return initialRoute.threadRef;
+  }, [initialBootstrap?.threads, initialRoute]);
 
   const [bootstrapSettled, setBootstrapSettled] = useState<boolean>(
     () => typeof window === 'undefined',
@@ -837,26 +791,30 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [peeringEnabled, setPeeringEnabled] = useState<boolean>(false);
   const [authState, setAuthState] = useState<StudioAuthState>({ kind: 'ok' });
   const [sessionEpoch, setSessionEpoch] = useState<number>(0);
-  const [isSiteAdmin, setIsSiteAdmin] = useState<boolean>(false);
+  const [isSiteAdmin, setIsSiteAdmin] = useState<boolean>(() =>
+    Boolean(initialBootstrap?.isSiteAdmin),
+  );
   const [resourceShares, setResourceShares] = useState<ResourceShare[]>(
-    () => DEV_DEMO?.INITIAL_RESOURCE_SHARES ?? [],
+    () => initialBootstrap?.resourceShares ?? [],
   );
   const [approvalHistory, setApprovalHistory] = useState<ApprovalHistoryItem[]>(
-    () => DEV_DEMO?.INITIAL_APPROVAL_HISTORY ?? [],
+    () => initialBootstrap?.approvalHistory ?? [],
   );
   const [workerResources, setWorkerResources] = useState<WorkerResource[]>(
-    () => DEV_DEMO?.INITIAL_WORKER_RESOURCES ?? [],
+    () => initialBootstrap?.workerResources ?? [],
   );
-  const [peerRequests, setPeerRequests] = useState<PeerPairingRequest[]>([]);
+  const [peerRequests, setPeerRequests] = useState<PeerPairingRequest[]>(
+    () => initialBootstrap?.peerRequests ?? [],
+  );
 
   const [theme, setThemeState] = useState<ThemeMode>('light');
-  const [viewer, setViewerState] = useState<string>(() => (DEV_DEMO ? 'alice@laptop' : ''));
-  const [sites, setSites] = useState<SiteInfo[]>(() => DEV_DEMO?.INITIAL_SITES ?? []);
+  const [viewer, setViewerState] = useState<string>(() => initialBootstrap?.viewer ?? '');
+  const [sites, setSites] = useState<SiteInfo[]>(() => initialBootstrap?.sites ?? []);
   const [identities, setIdentities] = useState<Identity[]>(
-    () => DEV_DEMO?.INITIAL_IDENTITIES ?? [],
+    () => initialBootstrap?.identities ?? [],
   );
-  const [projects, setProjects] = useState<Project[]>(() => DEV_DEMO?.INITIAL_PROJECTS ?? []);
-  const [threads, setThreads] = useState<Thread[]>(() => DEV_DEMO?.INITIAL_THREADS ?? []);
+  const [projects, setProjects] = useState<Project[]>(() => initialBootstrap?.projects ?? []);
+  const [threads, setThreads] = useState<Thread[]>(() => initialBootstrap?.threads ?? []);
 
   const [centerView, setCenterView] = useState<CenterViewMode>(initialRoute.centerView);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
@@ -903,11 +861,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       : {},
   );
   const [filesByThread, setFilesByThread] = useState<Record<string, WorkspaceFile[]>>(
-    () => DEV_DEMO?.INITIAL_FILES_BY_THREAD ?? {},
+    () => initialBootstrap?.filesByThread ?? {},
   );
-  const [foldersByThread, setFoldersByThread] = useState<Record<string, string[]>>({});
+  const [foldersByThread, setFoldersByThread] = useState<Record<string, string[]>>(
+    () => initialBootstrap?.foldersByThread ?? {},
+  );
   const [gitByThread, setGitByThread] = useState<Record<string, WorkspaceGitRepo>>(
-    () => DEV_DEMO?.INITIAL_GIT_BY_THREAD ?? {},
+    () => initialBootstrap?.gitByThread ?? {},
   );
   const [compareFileByThread, setCompareFileByThread] = useState<
     Record<string, Record<string, boolean>>
@@ -948,11 +908,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [collapsedNodesByThread, setCollapsedNodesByThread] = useState<
     Record<string, Record<number, boolean>>
   >({});
-  const [compactedContextByThread, setCompactedContextByThread] = useState<
+  const [compactedContextByThread] = useState<
     Record<string, Record<string, number>>
   >({});
   const [wikiByProject, setWikiByProject] = useState<Record<string, ProjectWikiPage[]>>(
-    () => DEV_DEMO?.INITIAL_WIKI_BY_PROJECT ?? {},
+    () => initialBootstrap?.wikiByProject ?? {},
   );
   const [activeWikiSlugByProject, setActiveWikiSlugByProject] = useState<Record<string, string>>(
     () =>
@@ -965,32 +925,26 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [wikiDraftTitle, setWikiDraftTitle] = useState('');
   const [wikiDraftBody, setWikiDraftBody] = useState('');
   const [userPinnedByViewer, setUserPinnedByViewer] = useState<Record<string, string[]>>(
-    () => DEV_DEMO?.INITIAL_USER_PINNED_THREADS ?? {},
+    () => initialBootstrap?.userPinnedByViewer ?? {},
   );
   const [userArchivedByViewer, setUserArchivedByViewer] = useState<Record<string, string[]>>({});
   const [archivedThreadsOpen, setArchivedThreadsOpenState] = useState<boolean>(false);
   const [userVirtualDirsByViewer, setUserVirtualDirsByViewer] = useState<
     Record<string, VirtualThreadDirectory[]>
-  >(() => DEV_DEMO?.INITIAL_USER_VIRTUAL_DIRS ?? {});
+  >(() => initialBootstrap?.userVirtualDirsByViewer ?? {});
   const [userThreadDirByViewer, setUserThreadDirByViewer] = useState<
     Record<string, Record<string, string>>
-  >(() => DEV_DEMO?.INITIAL_USER_THREAD_DIRS ?? {});
+  >(() => initialBootstrap?.userThreadDirByViewer ?? {});
   const [userThreadDraftsByViewer, setUserThreadDraftsByViewer] = useState<
     Record<string, NewThreadDraft[]>
-  >(() => DEV_DEMO?.INITIAL_USER_THREAD_DRAFTS ?? {});
+  >(() => initialBootstrap?.userThreadDraftsByViewer ?? {});
   const [editingThreadDraftId, setEditingThreadDraftId] = useState<string | null>(null);
   const [mailHolds, setMailHolds] = useState<MailGateHold[]>(
-    () => DEV_DEMO?.INITIAL_MAIL_HOLDS ?? [],
+    () => initialBootstrap?.mailHolds ?? [],
   );
   const [mailGatePolicy, setMailGatePolicy] = useState<MailGatePolicy>(
-    () => DEV_DEMO?.INITIAL_MAIL_GATE_POLICY ?? EMPTY_MAIL_GATE_POLICY,
+    () => initialBootstrap?.mailGatePolicy ?? EMPTY_MAIL_GATE_POLICY,
   );
-  const mailGatePolicyRef = useRef<MailGatePolicy>(
-    DEV_DEMO?.INITIAL_MAIL_GATE_POLICY ?? EMPTY_MAIL_GATE_POLICY,
-  );
-  useEffect(() => {
-    mailGatePolicyRef.current = mailGatePolicy;
-  }, [mailGatePolicy]);
 
   const threadsRef = useRef<Thread[]>(threads);
   const activeThreadRef = useRef(activeThreadId);
@@ -1031,7 +985,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [newProjectModalOpen, setNewProjectModalOpenState] = useState<boolean>(false);
 
   const scrollNonceRef = useRef(initialRoute.postSeq !== undefined ? 1 : 0);
-  const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const loadedWorkspacesRef = useRef<Set<string>>(new Set());
   const pendingArchiveOpsRef = useRef(0);
   const optimisticSwapRef = useRef(false);
@@ -1090,7 +1043,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         );
       });
       const nextProjects = Array.isArray(data.projects) ? data.projects : [];
-      const nextViewer = data.viewer || (DEV_DEMO ? 'alice@laptop' : '');
+      const nextViewer = data.viewer || '';
       setActiveThreadId((prevId) => {
         const matched = resolveThreadFromRef(normalizedThreads, prevId);
         if (matched) {
@@ -1301,7 +1254,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         reconcileInitialRoute(
           bootstrap.threads ?? [],
           bootstrap.projects ?? [],
-          bootstrap.viewer || (DEV_DEMO ? 'alice@laptop' : ''),
+          bootstrap.viewer || '',
           Boolean(bootstrap.isSiteAdmin),
         );
 
@@ -1589,18 +1542,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           }
           return;
         }
-        if (DEV_DEMO) {
-          // Offline Vite dev / unit test mode ONLY: keep demoData silently
-          if (!cancelled) {
-            reconcileInitialRoute(
-              DEV_DEMO.INITIAL_THREADS,
-              DEV_DEMO.INITIAL_PROJECTS,
-              'alice@laptop',
-            );
-          }
-          return;
-        }
-        // Production builds never fall back to demo fixtures on bootstrap failures
         if (!cancelled) {
           setAuthState({
             kind: 'unauthorized',
@@ -1831,24 +1772,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     }
   }, [theme]);
 
-  useEffect(() => {
-    const timers = timersRef.current;
-    return () => {
-      for (const timer of timers) {
-        clearTimeout(timer);
-      }
-      timers.clear();
-    };
-  }, []);
-
-  const scheduleTimeout = useCallback((fn: () => void, delayMs: number) => {
-    const handle = setTimeout(() => {
-      timersRef.current.delete(handle);
-      fn();
-    }, delayMs);
-    timersRef.current.add(handle);
-  }, []);
-
   const getIdentity = useCallback(
     (address: string): Identity | undefined => {
       const clean = address.replace(/^@+/, '');
@@ -2058,287 +1981,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const scheduleSimulatedRun = useCallback(
-    (threadId: string, agentAddr: string, triggerSeq: number) => {
-      if (!import.meta.env.DEV) return;
-      const agentInfo = identities.find((i) => i.address === agentAddr);
-      if (agentInfo?.archived || agentInfo?.status === 'archived') {
-        return;
-      }
-      const runId = `r-${shortHex(5)}`;
-      const runItemId = `run-item-${shortHex(6)}`;
-      const harnessLabel = agentInfo?.harness
-        ? `${agentInfo.harness} (${agentInfo.model ?? agentAddr})`
-        : agentAddr;
-
-      const newRun: ThreadRunItem = {
-        type: 'run',
-        id: runItemId,
-        runId,
-        agent: agentAddr,
-        triggeredBySeq: triggerSeq,
-        status: 'running',
-        deliveryStage: 'queued',
-        startedAt: nowTime(),
-        duration: '已运行 0s',
-        summary: `正在为 #${triggerSeq} 运行 ${harnessLabel}`,
-        streamPreview: `正在物化工作区并读取至 #${triggerSeq} 的对话上下文...`,
-        events: [
-          {
-            time: nowTime(),
-            kind: 'tool',
-            label: 'materialize_inbox',
-            detail: '已将工作区附件同步至 .chobits/inbox/',
-          },
-          {
-            time: nowTime(),
-            kind: 'thought',
-            label: 'delta_context',
-            detail: `已加载至 #${triggerSeq} 的增量帖子上下文`,
-          },
-        ],
-      };
-
-      setThreads((prev) =>
-        prev.map((t) => {
-          if (t.id !== threadId) return t;
-          const updatedItems = t.items.map((item) => {
-            if (item.type === 'post' && item.seq === triggerSeq) {
-              return {
-                ...item,
-                triggeredRuns: [...item.triggeredRuns, runId],
-              };
-            }
-            return item;
-          });
-          return {
-            ...t,
-            updatedAt: nowTime(),
-            items: [...updatedItems, newRun],
-          };
-        }),
-      );
-
-      // Worker received (claimed) update
-      scheduleTimeout(() => {
-        setThreads((prev) =>
-          prev.map((t) => {
-            if (t.id !== threadId) return t;
-            let touched = false;
-            const nextItems = t.items.map((item) => {
-              if (item.type !== 'run' || item.runId !== runId || item.status !== 'running') {
-                return item;
-              }
-              touched = true;
-              return {
-                ...item,
-                deliveryStage: 'claimed' as const,
-              };
-            });
-            return touched ? { ...t, items: nextItems } : t;
-          }),
-        );
-      }, 300);
-
-      // Mid-run delivered-to-agent (dispatched) update
-      scheduleTimeout(() => {
-        setThreads((prev) =>
-          prev.map((t) => {
-            if (t.id !== threadId) return t;
-            let touched = false;
-            const nextItems = t.items.map((item) => {
-              if (item.type !== 'run' || item.runId !== runId || item.status !== 'running') {
-                return item;
-              }
-              touched = true;
-              return {
-                ...item,
-                deliveryStage: 'running' as const,
-                duration: '已运行 5s',
-                streamPreview: `正在执行 ${harnessLabel} 校验检查并生成回复...`,
-                events: [
-                  ...item.events,
-                  {
-                    time: nowTime(),
-                    kind: 'tool' as const,
-                    label: 'harness_exec',
-                    detail: `已执行 ${harnessLabel} 验证流程`,
-                  },
-                ],
-              };
-            });
-            return touched ? { ...t, items: nextItems } : t;
-          }),
-        );
-      }, 650);
-
-      // Completion + simulated agent response post (+ automatic cross-harness/cross-site Mail Gate check)
-      scheduleTimeout(() => {
-        const snapshot = threadsRef.current.find((t) => t.id === threadId);
-        if (!snapshot) return;
-        const stillRunning = snapshot.items.some(
-          (item) => item.type === 'run' && item.runId === runId && item.status === 'running',
-        );
-        if (!stillRunning) return;
-
-        const replySeq = getMaxSeq(snapshot.items) + 1;
-        const subscribedHumans = snapshot.participants
-          .filter((p) => {
-            if (!p.subscribed || p.address === agentAddr) return false;
-            const info = identities.find((id) => id.address === p.address);
-            return info?.kind === 'human';
-          })
-          .map((p) => p.address);
-
-        const policy = mailGatePolicyRef.current;
-        const senderInfo = identities.find((id) => id.address === agentAddr);
-        const senderHarness = senderInfo?.harness ?? 'chobits';
-        const senderSite = senderInfo?.site ?? 'laptop';
-
-        const crossPeer = snapshot.participants
-          .filter(
-            (p) =>
-              p.subscribed &&
-              normalizeTriggerPolicy(p.triggerPolicy) === 'auto' &&
-              p.address !== agentAddr,
-          )
-          .map((p) => identities.find((id) => id.address === p.address))
-          .find((recipInfo) => {
-            if (!recipInfo || recipInfo.kind !== 'agent') return false;
-            if (recipInfo.archived || recipInfo.status === 'archived') return false;
-            const isPaused = Boolean(policy.pausedSenders[agentAddr]?.paused);
-            const isInbound = Boolean(policy.inboundHoldTargets[recipInfo.address]);
-            return isPaused || isInbound;
-          });
-
-        let pendingFollowupHold: MailGateHold | null = null;
-        if (crossPeer) {
-          const recipHarness = crossPeer.harness ?? 'chobits';
-          const recipSite = crossPeer.site;
-          const crossHarness = senderHarness !== recipHarness;
-          const crossSite = senderSite !== recipSite;
-          const isInbound = Boolean(policy.inboundHoldTargets[crossPeer.address]);
-          const scope: MailGateScope =
-            crossHarness && crossSite
-              ? 'both'
-              : crossHarness
-                ? 'cross-harness'
-                : crossSite
-                  ? 'cross-site'
-                  : 'local';
-          const reasonParts: string[] = [];
-          if (policy.pausedSenders[agentAddr]?.paused) reasonParts.push('发送方已暂停');
-          if (isInbound) reasonParts.push('接收方开启入站门禁');
-
-          pendingFollowupHold = {
-            id: `hold-${shortHex(6)}`,
-            threadId,
-            triggeredBySeq: replySeq,
-            runId,
-            direction: isInbound && !crossHarness && !crossSite ? 'inbound' : 'outbound',
-            messageId: `env-${senderSite}-${shortHex(6)}`,
-            sender: agentAddr,
-            senderHarness,
-            senderSite,
-            recipient: crossPeer.address,
-            recipientHarness: recipHarness,
-            recipientSite: recipSite,
-            scope,
-            payloadPreview: `请求 ${formatMentionHandle(crossPeer.address)} (${recipHarness}@${recipSite}) 对 #${replySeq} 中的修改执行下游联合验证。`,
-            attachmentPaths: [],
-            revision: 1,
-            contentHash: `sha256:${shortHex(12)}`,
-            recipientsHash: `sha256:${shortHex(8)}`,
-            attachmentsHash: `sha256:${shortHex(8)}`,
-            reason: `${reasonParts.join(' · ')}，等待资源所有者审批放行`,
-            status: 'pending',
-            createdAt: nowTime(),
-            approvers: crossPeer.creator ? [crossPeer.creator] : undefined,
-          };
-        }
-
-        const replyBody = pendingFollowupHold
-          ? `已通过 \`${harnessLabel}\` 完成对 #${triggerSeq} 的检查。尝试通过 \`chobits_send\` 将后续验证委派给 ${formatMentionHandle(pendingFollowupHold.recipient)}，该跨端邮件已被门禁策略拦截并等待人工审批。`
-          : `已通过 \`${harnessLabel}\` 完成对 #${triggerSeq} 的验证。工作区 \`workspaces/${getThreadWorkspaceSlugHelper(snapshot)}/\` 各项检查均已顺利通过。`;
-
-        setThreads((prev) =>
-          prev.map((t) => {
-            if (t.id !== threadId) return t;
-            const runItem = t.items.find(
-              (item): item is ThreadRunItem =>
-                item.type === 'run' && item.runId === runId && item.status === 'running',
-            );
-            if (!runItem) return t;
-
-            const replyPost: ThreadPostItem = {
-              type: 'post',
-              seq: replySeq,
-              id: `msg-${shortHex(6)}`,
-              author: agentAddr,
-              createdAt: nowTime(),
-              inReplyTo: triggerSeq,
-              body: replyBody,
-              mentions: pendingFollowupHold ? [pendingFollowupHold.recipient] : [],
-              attachments: [],
-              triggeredRuns: [],
-              unreadFor: subscribedHumans,
-            };
-
-            const nextItems: ThreadTimelineItem[] = t.items.map((item) => {
-              if (item.type !== 'run' || item.runId !== runId) return item;
-              return {
-                ...item,
-                status: 'completed' as const,
-                duration: '11.4s',
-                producedPostSeq: replySeq,
-                streamPreview: undefined,
-                events: [
-                  ...item.events,
-                  {
-                    time: nowTime(),
-                    kind: 'mail' as const,
-                    label: pendingFollowupHold ? 'chobits_send (held)' : 'finish_turn',
-                    detail: pendingFollowupHold
-                      ? `已发布 #${replySeq}；发往 ${formatMentionHandle(pendingFollowupHold.recipient)} 的邮件待审批`
-                      : `已发布回复 #${replySeq}`,
-                  },
-                ],
-              };
-            });
-
-            if (pendingFollowupHold) {
-              nextItems.push(
-                makeEventItem(
-                  'mail-gate',
-                  `拦截来自 ${formatMentionHandle(agentAddr)} 发往 ${formatMentionHandle(pendingFollowupHold.recipient)} 的协同请求`,
-                  pendingFollowupHold.reason,
-                ),
-              );
-            }
-
-            return {
-              ...t,
-              updatedAt: nowTime(),
-              items: [...nextItems, replyPost],
-            };
-          }),
-        );
-
-        if (pendingFollowupHold) {
-          setMailHolds((prev) => [...prev, pendingFollowupHold]);
-        }
-        setCompactedContextByThread((prev) => {
-          const cur = prev[threadId];
-          if (!cur || cur[agentAddr] === undefined) return prev;
-          const nextThread = { ...cur };
-          delete nextThread[agentAddr];
-          return { ...prev, [threadId]: nextThread };
-        });
-      }, 1600);
-    },
-    [identities, scheduleTimeout],
-  );
-
   // Navigation & UI state actions
   const setTheme = useCallback((nextTheme: ThemeMode) => {
     setThemeState(nextTheme);
@@ -2346,37 +1988,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       void apiUpdatePreferences({ theme: nextTheme }).catch(() => {});
     }
   }, []);
-
-  const setViewer = useCallback(
-    (address: string) => {
-      setViewerState(address);
-      setIdentityPopoverState(null);
-
-      setActiveProjectId((prevProjId) => {
-        if (!prevProjId) return null;
-        const proj = projects.find((p) => p.id === prevProjId);
-        if (!proj || !canViewProjectHelper(proj, address, isSiteAdmin)) {
-          setCenterView((cv) => (cv === 'project' || cv === 'project-wiki' ? 'dashboard' : cv));
-          return null;
-        }
-        return prevProjId;
-      });
-
-      setActiveThreadId((prevThreadId) => {
-        const curThread = threads.find((t) => t.id === prevThreadId);
-        const curProj = curThread ? projects.find((p) => p.id === curThread.projectId) ?? null : null;
-        if (curThread && getThreadAccessHelper(curThread, curProj, address, isSiteAdmin).canRead) {
-          return prevThreadId;
-        }
-        const firstReadable = threads.find((t) => {
-          const p = t.projectId ? projects.find((pr) => pr.id === t.projectId) ?? null : null;
-          return getThreadAccessHelper(t, p, address, isSiteAdmin).canRead;
-        });
-        return firstReadable ? firstReadable.id : '';
-      });
-    },
-    [isSiteAdmin, projects, threads],
-  );
 
   const openDashboard = useCallback(() => {
     userNavigatedRef.current = true;
@@ -2425,92 +2036,26 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      if (backendConnectedRef.current) {
-        try {
-          const created = await apiSpawnStudioAgent(input);
-          setIdentities((prev) =>
-            prev.some((i) => i.address === created.address)
-              ? prev.map((i) => (i.address === created.address ? created : i))
-              : [...prev, created],
-          );
-          void refreshBootstrapFromBackend();
-          return { identity: created };
-        } catch (err) {
-          const message =
-            err instanceof ApiError
-              ? err.message
-              : err instanceof Error
-                ? err.message
-                : '创建智能体失败';
-          return { error: message };
-        }
-      }
-
-      let shortName = rawName;
-      if (!shortName) {
-        let candidate = `${worker.harness || 'agent'}-${shortHex(4)}`;
-        while (
-          identities.some(
-            (id) =>
-              id.site === worker.site &&
-              parseIdentityAddress(id.address).name.toLowerCase() === candidate.toLowerCase(),
-          )
-        ) {
-          candidate = `${worker.harness || 'agent'}-${shortHex(4)}`;
-        }
-        shortName = candidate;
-      }
-
-      const originThread = input.originThreadId
-        ? threads.find((t) => t.id === input.originThreadId)
-        : undefined;
-      const effRaw = input.reasoningEffort?.trim();
-      const reasoningEffort =
-        effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
-          ? effRaw
-          : undefined;
-      const sandboxMode = input.sandboxMode?.trim() || undefined;
-      const newAgent: Identity = {
-        address: `${shortName}@${worker.site}~${shortHex(8)}`,
-        name: shortName,
-        site: worker.site,
-        kind: 'agent',
-        displayName: input.displayName?.trim() || `${shortName} (${worker.harness})`,
-        role: `${worker.harness} agent`,
-        harness: worker.harness,
-        model: input.model?.trim() || worker.defaultModel,
-        sandboxMode,
-        reasoningEffort,
-        status: 'online',
-        workerAddress: worker.address,
-        creator: viewer,
-        archived: false,
-        originThreadId: originThread?.id,
-        originThreadIid: originThread?.iid,
-        originThreadTitle: originThread?.title,
-        workingThreads: originThread
-          ? [{ id: originThread.id, iid: originThread.iid, title: originThread.title }]
-          : [],
-      };
-      setIdentities((prev) => [...prev, newAgent]);
-      if (originThread) {
-        setThreads((prev) =>
-          prev.map((t) =>
-            t.id === originThread.id && !t.participants.some((p) => p.address === newAgent.address)
-              ? {
-                  ...t,
-                  participants: [
-                    ...t.participants,
-                    { address: newAgent.address, subscribed: true, triggerPolicy: 'mention' },
-                  ],
-                }
-              : t,
-          ),
+      try {
+        const created = await apiSpawnStudioAgent(input);
+        setIdentities((prev) =>
+          prev.some((i) => i.address === created.address)
+            ? prev.map((i) => (i.address === created.address ? created : i))
+            : [...prev, created],
         );
+        void refreshBootstrapFromBackend();
+        return { identity: created };
+      } catch (err) {
+        const message =
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : '创建智能体失败';
+        return { error: message };
       }
-      return { identity: newAgent };
     },
-    [identities, refreshBootstrapFromBackend, threads, viewer, workerResources],
+    [identities, refreshBootstrapFromBackend, workerResources],
   );
 
   const spawnAndOpenAgentProfile = useCallback(
@@ -2578,7 +2123,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         return { error: `未找到智能体 ${address}` };
       }
 
-      const parsedOld = parseIdentityAddress(target.address);
       const rawName = input.name?.trim();
       if (rawName) {
         if (!/^[A-Za-z0-9._-]+$/.test(rawName)) {
@@ -2640,63 +2184,20 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         workerAddress?: string;
       };
 
-      if (backendConnectedRef.current) {
-        try {
-          const updated = await apiUpdateStudioAgent(address, safeInput);
-          applyIdentityUpdate(updated);
-          void refreshBootstrapFromBackend();
-          return { identity: updated };
-        } catch (err) {
-          const message =
-            err instanceof ApiError
+      try {
+        const updated = await apiUpdateStudioAgent(address, safeInput);
+        applyIdentityUpdate(updated);
+        void refreshBootstrapFromBackend();
+        return { identity: updated };
+      } catch (err) {
+        const message =
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
               ? err.message
-              : err instanceof Error
-                ? err.message
-                : '更新智能体失败';
-          return { error: message };
-        }
+              : '更新智能体失败';
+        return { error: message };
       }
-
-      const nextShort = rawName || parsedOld.name;
-      const nextUuid = parsedOld.uuid || shortHex(8);
-      const nextAddr =
-        nextShort === parsedOld.name
-          ? target.address
-          : `${nextShort}@${target.site}~${nextUuid}`;
-      const nextHarness = target.harness ?? 'agent';
-      const nextModel =
-        safeInput.model !== undefined ? safeInput.model.trim() || undefined : target.model;
-      const effRaw =
-        safeInput.reasoningEffort !== undefined
-          ? safeInput.reasoningEffort.trim()
-          : target.reasoningEffort;
-      const nextEffort =
-        effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
-          ? effRaw
-          : undefined;
-      const nextSandboxMode =
-        safeInput.sandboxMode !== undefined
-          ? safeInput.sandboxMode.trim() || undefined
-          : target.sandboxMode;
-      const nextDisplayName =
-        safeInput.displayName?.trim() ||
-        (!target.displayName || target.displayName === parsedOld.name
-          ? nextShort
-          : target.displayName);
-
-      const updatedLocal: Identity = {
-        ...target,
-        address: nextAddr,
-        name: nextShort,
-        displayName: nextDisplayName,
-        harness: nextHarness,
-        model: nextModel,
-        sandboxMode: nextSandboxMode,
-        reasoningEffort: nextEffort,
-        role: `${nextHarness} agent${nextModel ? ` · ${nextModel}` : ''}`,
-      };
-      applyIdentityUpdate(updatedLocal);
-      return { identity: updatedLocal };
     },
     [identities, refreshBootstrapFromBackend],
   );
@@ -3513,54 +3014,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         : `th-${nextIid}`;
       const createdAt = nowTime();
       const viewerIdentity = identities.find((i) => i.address === viewer);
-      const hostSite = viewerIdentity?.site ?? 'laptop';
-
-      let effectiveIdentities = identities;
-      let offlineSpawned: Identity | null = null;
-      if (!backendConnectedRef.current && input.spawnAgent) {
-        const worker = workerResources.find((w) => w.address === input.spawnAgent!.workerAddress);
-        if (worker) {
-          let shortName =
-            input.spawnAgent.name?.trim() || `${worker.harness || 'agent'}-${shortHex(4)}`;
-          while (
-            effectiveIdentities.some(
-              (existing) =>
-                existing.site === worker.site &&
-                parseIdentityAddress(existing.address).name.toLowerCase() ===
-                  shortName.toLowerCase(),
-            )
-          ) {
-            shortName = `${worker.harness || 'agent'}-${shortHex(4)}`;
-          }
-          const effRaw = input.spawnAgent.reasoningEffort?.trim();
-          const reasoningEffort =
-            effRaw === 'low' || effRaw === 'medium' || effRaw === 'high' || effRaw === 'xhigh'
-              ? effRaw
-              : undefined;
-          offlineSpawned = {
-            address: `${shortName}@${worker.site}~${shortHex(8)}`,
-            name: shortName,
-            site: worker.site,
-            kind: 'agent',
-            displayName:
-              input.spawnAgent.displayName?.trim() || `${shortName} (${worker.harness})`,
-            role: `${worker.harness} agent`,
-            harness: worker.harness,
-            model: input.spawnAgent.model?.trim() || worker.defaultModel,
-            reasoningEffort,
-            status: 'online',
-            workerAddress: worker.address,
-            creator: viewer,
-            archived: false,
-            originThreadId: id,
-            originThreadIid: nextIid,
-            originThreadTitle: title,
-            workingThreads: [{ id, iid: nextIid, title }],
-          };
-          effectiveIdentities = [...effectiveIdentities, offlineSpawned];
-          setIdentities(effectiveIdentities);
-        }
-      }
+      const hostSite = viewerIdentity?.site ?? '';
 
       const baseThread: Thread = {
         id,
@@ -3576,27 +3030,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         summaryAgent: input.summaryAgent,
         summary: '',
         summaryUpdatedAt: null,
-        participants: [
-          { address: viewer, subscribed: true },
-          ...(offlineSpawned
-            ? [
-                {
-                  address: offlineSpawned.address,
-                  subscribed: true,
-                  triggerPolicy: 'mention' as const,
-                },
-              ]
-            : []),
-        ],
+        participants: [{ address: viewer, subscribed: true }],
         items: [],
       };
 
-      const plan = computeWakePlan(baseThread, body, viewer, effectiveIdentities);
-      const mentions = extractMentions(body, effectiveIdentities);
+      const plan = computeWakePlan(baseThread, body, viewer, identities);
+      const mentions = extractMentions(body, identities);
 
       const participants = [...baseThread.participants];
       const notifiedHumans: string[] = [];
-      const activeAgents: string[] = [];
 
       for (const h of plan.humans) {
         if (h.skipped) continue;
@@ -3609,7 +3051,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
       for (const a of plan.agents) {
         if (a.skipped) continue;
-        activeAgents.push(a.address);
         if (!participants.some((p) => p.address === a.address)) {
           participants.push({ address: a.address, subscribed: true, triggerPolicy: 'mention' });
         }
@@ -3637,96 +3078,55 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       };
 
       setThreads((prev) => [newThread, ...prev]);
-      const notesBody = `# ${title}\n\n由 ${formatMentionHandle(viewer)} 发起\n`;
-      const metaBody = JSON.stringify(
-        { thread_id: id, iid: nextIid, project_id: input.projectId },
-        null,
-        2,
-      );
-      setFilesByThread((prev) => ({
-        ...prev,
-        [id]: [
-          {
-            path: 'NOTES.md',
-            content: notesBody,
-            savedContent: notesBody,
-            updatedAt: createdAt,
-          },
-          {
-            path: '.chobits/thread.json',
-            content: metaBody,
-            savedContent: metaBody,
-            updatedAt: createdAt,
-          },
-        ],
-      }));
-      setGitByThread((prev) => ({
-        ...prev,
-        [id]: {
-          branch: 'main',
-          commit: shortHex(12),
-          upstream: 'origin/main',
-          ahead: 0,
-          behind: 0,
-          headFiles: { 'NOTES.md': notesBody },
-          ignoredPaths: ['.chobits/'],
-        },
-      }));
       userNavigatedRef.current = true;
       setActiveThreadId(id);
       setCenterView('thread');
       setNewThreadModalOpen(false);
 
-      if (backendConnectedRef.current) {
-        void apiCreateThread(
-          buildCreateThreadWirePayloadHelper(
-            {
-              title,
-              prompt: body,
-              projectId: input.projectId,
-              summaryAgent: input.summaryAgent,
-              spawnAgent: input.spawnAgent,
-            },
-            effectiveIdentities,
-          ),
-        )
-          .then((res) => {
-            if (!res?.thread) return;
-            const srvThread = res.thread;
-            setThreads((prev) => {
-              const filtered = prev.filter((t) => t.id !== id && t.id !== srvThread.id);
-              return [srvThread, ...filtered];
+      void apiCreateThread(
+        buildCreateThreadWirePayloadHelper(
+          {
+            title,
+            prompt: body,
+            projectId: input.projectId,
+            summaryAgent: input.summaryAgent,
+            spawnAgent: input.spawnAgent,
+          },
+          identities,
+        ),
+      )
+        .then((res) => {
+          if (!res?.thread) return;
+          const srvThread = res.thread;
+          setThreads((prev) => {
+            const filtered = prev.filter((t) => t.id !== id && t.id !== srvThread.id);
+            return [srvThread, ...filtered];
+          });
+          if (id !== srvThread.id) {
+            optimisticSwapRef.current = true;
+          }
+          setActiveThreadId((cur) => (cur === id ? srvThread.id : cur));
+          if (res.files) {
+            setFilesByThread((prev) => {
+              const next = { ...prev };
+              if (id !== srvThread.id) delete next[id];
+              next[srvThread.id] = res.files!;
+              return next;
             });
-            if (id !== srvThread.id) {
-              optimisticSwapRef.current = true;
-            }
-            setActiveThreadId((cur) => (cur === id ? srvThread.id : cur));
-            if (res.files) {
-              setFilesByThread((prev) => {
-                const next = { ...prev };
-                if (id !== srvThread.id) delete next[id];
-                next[srvThread.id] = res.files!;
-                return next;
-              });
-            }
-            if (res.git) {
-              setGitByThread((prev) => {
-                const next = { ...prev };
-                if (id !== srvThread.id) delete next[id];
-                next[srvThread.id] = res.git!;
-                return next;
-              });
-            }
-            if (input.spawnAgent) {
-              void refreshBootstrapFromBackend();
-            }
-          })
-          .catch(() => {});
-      } else {
-        for (const agentAddr of activeAgents) {
-          scheduleSimulatedRun(id, agentAddr, 1);
-        }
-      }
+          }
+          if (res.git) {
+            setGitByThread((prev) => {
+              const next = { ...prev };
+              if (id !== srvThread.id) delete next[id];
+              next[srvThread.id] = res.git!;
+              return next;
+            });
+          }
+          if (input.spawnAgent) {
+            void refreshBootstrapFromBackend();
+          }
+        })
+        .catch(() => {});
 
       return id;
     },
@@ -3734,10 +3134,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       getProject,
       identities,
       refreshBootstrapFromBackend,
-      scheduleSimulatedRun,
       threads,
       viewer,
-      workerResources,
     ],
   );
 
@@ -4082,31 +3480,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const thread = threads.find((t) => t.id === threadId);
       if (!thread || !getThreadAccess(thread).canTalk) return;
 
-      setThreads((prev) =>
-        prev.map((t) => {
-          if (t.id !== threadId) return t;
-          const nextSummary = buildThreadSummaryMarkdown(t);
-          const actor = t.summaryAgent ?? viewer;
-          const ev = makeEventItem(actor, '更新了话题摘要与上下文');
-          return {
-            ...t,
-            summary: nextSummary,
-            summaryUpdatedAt: nowTime(),
-            items: [...t.items, ev],
-          };
-        }),
-      );
-      if (backendConnectedRef.current) {
-        void apiRefreshThreadSummary(threadId)
-          .then((srv) => {
-            if (srv?.id) {
-              setThreads((prev) => prev.map((t) => (t.id === threadId ? srv : t)));
-            }
-          })
-          .catch(() => {});
-      }
+      void apiRefreshThreadSummary(threadId)
+        .then((srv) => {
+          if (srv?.id) {
+            setThreads((prev) => prev.map((t) => (t.id === threadId ? srv : t)));
+          }
+        })
+        .catch(() => {});
     },
-    [getThreadAccess, threads, viewer],
+    [getThreadAccess, threads],
   );
 
   const updateThreadSummaryManual = useCallback(
@@ -4620,28 +4002,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         }),
       );
 
-      if (attachments.length > 0) {
-        setFilesByThread((prev) => {
-          const existingFiles = prev[threadId] ?? [];
-          const added: WorkspaceFile[] = [];
-          for (const att of attachments) {
-            if (!att.isText) continue;
-            const path = att.path.replace(/^\/+/, '');
-            if (path && !existingFiles.some((f) => f.path === path)) {
-              const placeholder = `// 来自 #${nextSeq} (${formatMentionHandle(viewer)}) 的已物化附件\n// URI: ${att.uri}\n`;
-              added.push({
-                path,
-                content: placeholder,
-                savedContent: placeholder,
-                updatedAt: createdAt,
-              });
-            }
-          }
-          if (added.length === 0) return prev;
-          return { ...prev, [threadId]: [...existingFiles, ...added] };
-        });
-      }
-
       if (!isDirectOverride) {
         setComposerDraftByThread((prev) => ({ ...prev, [threadId]: '' }));
         setComposerAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
@@ -4650,102 +4010,38 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: {} }));
       }
 
-      if (backendConnectedRef.current) {
-        void apiCreatePost(
-          threadId,
-          buildCreatePostWirePayloadHelper(
-            {
-              body: rawDraft,
-              inReplyTo: resolvedInReplyTo,
-              attachments,
-              skippedTargets: skippedAll,
-            },
-            identities,
-          ),
-        )
-          .then((res) => {
-            if (res?.thread?.id) {
-              const serverThread = res.thread;
-              setThreads((prev) =>
-                prev.map((t) =>
-                  t.id === threadId
-                    ? mergeThreadPreservingLiveRuns(t, serverThread)
-                    : t,
-                ),
-              );
-            }
-            if (res?.holds && res.holds.length > 0) {
-              setMailHolds((prev) => {
-                const seenIds = new Set(prev.map((h) => h.id));
-                const added = res.holds!.filter((h) => !seenIds.has(h.id));
-                return added.length > 0 ? [...prev, ...added] : prev;
-              });
-            }
-          })
-          .catch(() => {});
-      } else {
-        const policy = mailGatePolicyRef.current;
-        const gatedHolds: MailGateHold[] = [];
-        for (const agent of activeAgents) {
-          const info = identities.find((id) => id.address === agent.address);
-          const isInboundHeld = Boolean(policy.inboundHoldTargets[agent.address]);
-          const workerRes = info?.workerAddress
-            ? workerResources.find((w) => w.address === info.workerAddress)
-            : undefined;
-          const explicitOwners = info?.creator
-            ? [info.creator]
-            : workerRes?.owners ?? [];
-          const hasOwner = explicitOwners.length > 0;
-          const isOwnerSelf = explicitOwners.some((o) => sameIdentity(o, viewer));
-          const hasActiveShare = resourceShares.some(
-            (s) =>
-              (sameIdentity(s.resourceAddress, agent.address) ||
-                (workerRes && sameIdentity(s.resourceAddress, workerRes.address))) &&
-              sameIdentity(s.granteeAddress, viewer) &&
-              isShareCurrentlyActive(s),
-          );
-          const needsOwnerGate = hasOwner && !isOwnerSelf && !hasActiveShare;
-
-          if (isInboundHeld || needsOwnerGate) {
-            gatedHolds.push({
-              id: `hold-${shortHex(6)}`,
-              threadId,
-              triggeredBySeq: nextSeq,
-              direction: 'inbound',
-              messageId: `env-web-${shortHex(6)}`,
-              sender: viewer,
-              senderHarness: 'studio-web',
-              senderSite: identities.find((id) => id.address === viewer)?.site ?? 'laptop',
-              recipient: agent.address,
-              recipientHarness: info?.harness ?? 'chobits',
-              recipientSite: info?.site ?? 'laptop',
-              scope: needsOwnerGate
-                ? 'resource-owner'
-                : (info?.site ?? 'laptop') !==
-                    (identities.find((id) => id.address === viewer)?.site ?? 'laptop')
-                  ? 'cross-site'
-                  : 'local',
-              payloadPreview: rawDraft.slice(0, 180),
-              attachmentPaths: attachments.map((a) => a.path),
-              revision: 1,
-              contentHash: `sha256:${shortHex(12)}`,
-              recipientsHash: `sha256:${shortHex(8)}`,
-              attachmentsHash: `sha256:${shortHex(8)}`,
-              reason: needsOwnerGate
-                ? `访问 ${formatMentionHandle(agent.address)} 需要资源所有者审批`
-                : `目标智能体 ${formatMentionHandle(agent.address)} 已启用入站人工门禁 (hold_inbound)`,
-              status: 'pending',
-              createdAt,
-              approvers: needsOwnerGate ? explicitOwners : undefined,
-            });
-          } else {
-            scheduleSimulatedRun(threadId, agent.address, nextSeq);
+      void apiCreatePost(
+        threadId,
+        buildCreatePostWirePayloadHelper(
+          {
+            body: rawDraft,
+            inReplyTo: resolvedInReplyTo,
+            attachments,
+            skippedTargets: skippedAll,
+          },
+          identities,
+        ),
+      )
+        .then((res) => {
+          if (res?.thread?.id) {
+            const serverThread = res.thread;
+            setThreads((prev) =>
+              prev.map((t) =>
+                t.id === threadId
+                  ? mergeThreadPreservingLiveRuns(t, serverThread)
+                  : t,
+              ),
+            );
           }
-        }
-        if (gatedHolds.length > 0) {
-          setMailHolds((prev) => [...prev, ...gatedHolds]);
-        }
-      }
+          if (res?.holds && res.holds.length > 0) {
+            setMailHolds((prev) => {
+              const seenIds = new Set(prev.map((h) => h.id));
+              const added = res.holds!.filter((h) => !seenIds.has(h.id));
+              return added.length > 0 ? [...prev, ...added] : prev;
+            });
+          }
+        })
+        .catch(() => {});
 
       return true;
     },
@@ -4757,12 +4053,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       getThreadAccess,
       identities,
       replyTargetByThread,
-      resourceShares,
-      scheduleSimulatedRun,
       skippedWakeByThread,
       threads,
       viewer,
-      workerResources,
     ],
   );
 
@@ -4855,38 +4148,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const thread = threads.find((t) => t.id === threadId);
       if (!thread || !getThreadAccess(thread).canTalk) return;
 
-      if (backendConnectedRef.current) {
-        void apiReconcileStudioRun(threadId, runId, outcome, summary)
-          .then(() => refreshBootstrapFromBackend())
-          .catch(() => {});
-        return;
-      }
-
-      const targetStatus: ThreadRunItem['status'] =
-        outcome === 'completed'
-          ? 'completed'
-          : outcome === 'failed'
-            ? 'failed'
-            : outcome === 'cancelled'
-              ? 'cancelled'
-              : 'uncertain';
-      setThreads((prev) =>
-        prev.map((t) => {
-          if (t.id !== threadId) return t;
-          return {
-            ...t,
-            items: t.items.map((item) => {
-              if (item.type !== 'run' || item.runId !== runId) return item;
-              return {
-                ...item,
-                status: targetStatus,
-                deliveryStage: undefined,
-                summary: summary ?? item.summary,
-              };
-            }),
-          };
-        }),
-      );
+      void apiReconcileStudioRun(threadId, runId, outcome, summary)
+        .then(() => refreshBootstrapFromBackend())
+        .catch(() => {});
     },
     [getThreadAccess, refreshBootstrapFromBackend, threads],
   );
@@ -5042,147 +4306,44 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         return { ok: false, error: 'Thread not found' };
       }
 
-      if (backendConnectedRef.current) {
-        try {
-          const res = await apiDecideStudioHold(holdId, {
-            action,
-            revision: hold.revision,
-            content_hash: hold.contentHash,
-            recipients_hash: hold.recipientsHash,
-            attachments_hash: hold.attachmentsHash,
-            grant_policy: grantPolicy ?? null,
-            confirm_ancestor_approval: options?.confirmAncestorApproval ?? false,
-            confirmed_ancestor_holds: options?.confirmedAncestorHolds ?? [],
-            confirm_rejected_ancestors: options?.confirmRejectedAncestors ?? false,
-          });
-          if (res?.hold?.id) {
-            setMailHolds((prev) => prev.map((h) => (h.id === holdId ? res.hold! : h)));
-          }
-          if (res?.thread?.id) {
-            setThreads((prev) =>
-              prev.map((t) => (t.id === res.thread!.id ? res.thread! : t)),
-            );
-          }
-          void refreshBootstrapFromBackend();
-          return { ok: true };
-        } catch (err) {
-          if (
-            err instanceof ApiError &&
-            err.status === 409 &&
-            isAncestorHoldWarningDetails(err.details)
-          ) {
-            return { ok: false, conflict: err.details };
-          }
-          const message = err instanceof Error ? err.message : 'Hold decision failed';
-          return { ok: false, error: message };
+      try {
+        const res = await apiDecideStudioHold(holdId, {
+          action,
+          revision: hold.revision,
+          content_hash: hold.contentHash,
+          recipients_hash: hold.recipientsHash,
+          attachments_hash: hold.attachmentsHash,
+          grant_policy: grantPolicy ?? null,
+          confirm_ancestor_approval: options?.confirmAncestorApproval ?? false,
+          confirmed_ancestor_holds: options?.confirmedAncestorHolds ?? [],
+          confirm_rejected_ancestors: options?.confirmRejectedAncestors ?? false,
+        });
+        if (res?.hold?.id) {
+          setMailHolds((prev) => prev.map((h) => (h.id === holdId ? res.hold! : h)));
         }
-      }
-
-      const decidedAt = nowTime();
-      const nextStatus = action === 'release' ? ('released' as const) : ('rejected' as const);
-
-      setMailHolds((prev) =>
-        prev.map((h) =>
-          h.id === holdId ? { ...h, status: nextStatus, decidedBy: viewer, decidedAt } : h,
-        ),
-      );
-
-      setThreads((prev) =>
-        prev.map((t) => {
-          if (t.id !== hold.threadId) return t;
-          const hasRecip = t.participants.some((p) => p.address === hold.recipient);
-          const nextParticipants = hasRecip
-            ? t.participants.map((p) =>
-                p.address === hold.recipient ? { ...p, subscribed: true } : p,
-              )
-            : [
-                ...t.participants,
-                { address: hold.recipient, subscribed: true, triggerPolicy: 'mention' as const },
-              ];
-          const ev = makeEventItem(
-            viewer,
-            action === 'release'
-              ? `批准并放行发往 ${formatMentionHandle(hold.recipient)} 的请求`
-              : `拒绝并拦截发往 ${formatMentionHandle(hold.recipient)} 的请求`,
-            `${hold.messageId} · rev ${hold.revision} · ${hold.contentHash}`,
+        if (res?.thread?.id) {
+          setThreads((prev) =>
+            prev.map((t) => (t.id === res.thread!.id ? res.thread! : t)),
           );
-          return {
-            ...t,
-            updatedAt: decidedAt,
-            participants: nextParticipants,
-            items: [...t.items, ev],
-          };
-        }),
-      );
-
-      const appliedPolicy =
-        action === 'release' ? (grantPolicy ?? 'always_ask') : undefined;
-      const newRecord: ApprovalHistoryItem = {
-        id: `apr-${shortHex(6)}`,
-        holdId: hold.id,
-        threadId: hold.threadId,
-        threadIid: thread.iid,
-        threadTitle: thread.title,
-        resourceAddress: hold.recipient,
-        requesterAddress: hold.sender,
-        approverAddress: viewer,
-        decision: action === 'release' ? 'approved' : 'rejected',
-        policyApplied: appliedPolicy,
-        reason: hold.reason,
-        createdAt: decidedAt,
-      };
-      setApprovalHistory((prev) => [newRecord, ...prev]);
-
-      const effectivePolicy = appliedPolicy ?? 'always_ask';
-      setResourceShares((prev) => {
-        const idx = prev.findIndex(
-          (s) =>
-            sameIdentity(s.resourceAddress, hold.recipient) &&
-            sameIdentity(s.granteeAddress, hold.sender),
-        );
-        if (idx === -1) {
-          return [
-            ...prev,
-            {
-              id: `share-${shortHex(6)}`,
-              resourceAddress: hold.recipient,
-              grantorAddress: viewer,
-              granteeAddress: hold.sender,
-              policy: effectivePolicy,
-              expiresAt: computeExpiryIso(effectivePolicy),
-              lastRequestedAt: hold.createdAt,
-              requestCount: 1,
-              active: effectivePolicy !== 'always_ask',
-              createdAt: decidedAt,
-              updatedAt: decidedAt,
-            },
-          ];
         }
-        return prev.map((s, i) =>
-          i === idx
-            ? {
-                ...s,
-                policy: effectivePolicy,
-                expiresAt: computeExpiryIso(effectivePolicy),
-                active: effectivePolicy !== 'always_ask',
-                requestCount: (s.requestCount ?? 0) + 1,
-                lastRequestedAt: hold.createdAt,
-                updatedAt: decidedAt,
-              }
-            : s,
-        );
-      });
-
-      if (action === 'release') {
-        scheduleSimulatedRun(hold.threadId, hold.recipient, hold.triggeredBySeq);
+        void refreshBootstrapFromBackend();
+        return { ok: true };
+      } catch (err) {
+        if (
+          err instanceof ApiError &&
+          err.status === 409 &&
+          isAncestorHoldWarningDetails(err.details)
+        ) {
+          return { ok: false, conflict: err.details };
+        }
+        const message = err instanceof Error ? err.message : 'Hold decision failed';
+        return { ok: false, error: message };
       }
-      return { ok: true };
     },
     [
       canDecideMailHold,
       mailHolds,
       refreshBootstrapFromBackend,
-      scheduleSimulatedRun,
       threads,
       viewer,
     ],
@@ -5288,12 +4449,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setFilesByThread((prev) => {
         const existing = prev[threadId] ?? [];
         if (existing.some((f) => f.path === cleanPath) || inHead) return prev;
-        const seed = `// ${cleanPath}\n`;
         return {
           ...prev,
           [threadId]: [
             ...existing,
-            { path: cleanPath, content: seed, savedContent: seed, updatedAt: nowTime() },
+            { path: cleanPath, content: '', savedContent: '', updatedAt: nowTime() },
           ],
         };
       });
@@ -5352,15 +4512,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setFilesByThread((prev) => {
         const existing = prev[threadId] ?? [];
         if (existing.some((f) => f.path === cleanPath)) return prev;
-        const placeholder = `// 已物化附件：${cleanPath}\n// 话题：${threadId}\n`;
         return {
           ...prev,
           [threadId]: [
             ...existing,
             {
               path: cleanPath,
-              content: placeholder,
-              savedContent: placeholder,
+              content: '',
+              savedContent: '',
               updatedAt: nowTime(),
             },
           ],
@@ -6014,7 +5173,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       editingThreadDraftId,
       newProjectModalOpen,
       setTheme,
-      setViewer,
       openDashboard,
       openGlobalWiki,
       openUserSettings,
@@ -6224,7 +5382,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       editingThreadDraftId,
       newProjectModalOpen,
       setTheme,
-      setViewer,
       openDashboard,
       openGlobalWiki,
       openUserSettings,
