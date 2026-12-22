@@ -3016,7 +3016,7 @@ impl FederationEngine {
 
             if !status_events.is_empty()
                 && let Some(upd) = self
-                    .apply_run_status_events_tx(&mut *tx, turn_id, status_events, now, false)
+                    .apply_run_status_events_tx(&mut *tx, turn_id, attempt_id, status_events, now, false)
                     .await?
             {
                 effects.push_run_update(upd);
@@ -3194,7 +3194,7 @@ impl FederationEngine {
 
                 if !status_events.is_empty() {
                     let _ = self
-                        .apply_run_status_events_tx(&mut *tx, turn_id, &status_events, now, true)
+                        .apply_run_status_events_tx(&mut *tx, turn_id, attempt_id, &status_events, now, true)
                         .await?;
                 }
 
@@ -3990,19 +3990,21 @@ impl FederationEngine {
         .await?;
 
         let first_seq = (current_max + 1) as u64;
+        // Keep each statement below even SQLite's older 999-bind limit. Normal
+        // worker batches (up to 64 frames) take a single insert.
         let mut seq = current_max;
-        for raw in raw_frames {
-            seq += 1;
-            sqlx::query(
-                "INSERT INTO fed_turn_frames (attempt_id, frame_seq, raw_json, created_at)
-                 VALUES ($1, $2, $3, $4)",
-            )
-            .bind(&att_str)
-            .bind(seq)
-            .bind(raw)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
+        for frames in raw_frames.chunks(200) {
+            let mut insert = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO fed_turn_frames (attempt_id, frame_seq, raw_json, created_at) ",
+            );
+            insert.push_values(frames, |mut row, frame| {
+                seq += 1;
+                row.push_bind(&att_str)
+                    .push_bind(seq)
+                    .push_bind(frame)
+                    .push_bind(now_ms);
+            });
+            insert.build().execute(&mut *tx).await?;
         }
         Ok((first_seq, seq as u64))
     }
@@ -4011,6 +4013,7 @@ impl FederationEngine {
         &self,
         tx: &mut SqliteConnection,
         turn_id: Uuid,
+        attempt_id: Uuid,
         status_events: &[WorkerStatusEvent],
         now: DateTime<Utc>,
         is_terminal: bool,
@@ -4035,7 +4038,23 @@ impl FederationEngine {
         let mut events: Vec<RunToolEventDto> =
             serde_json::from_str(r.get::<&str, _>(1)).unwrap_or_default();
         let fallback_time = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        merge_status_events(&mut events, status_events, &fallback_time);
+        let transitions = merge_status_events(&mut events, status_events, &fallback_time);
+        if transitions.is_empty() {
+            return Ok(None);
+        }
+        // Append this sealed batch exactly once, in the same transaction as
+        // the checkpoint cursor. The uncorrelated MAX is evaluated once.
+        sqlx::query(
+            "INSERT INTO studio_run_activities (attempt_id, activity_seq, event_json)
+             SELECT $1, (SELECT COALESCE(MAX(activity_seq), 0)
+                         FROM studio_run_activities WHERE attempt_id = $1) + j.key + 1,
+                    j.value
+             FROM json_each($2) j",
+        )
+        .bind(attempt_id.to_string())
+        .bind(to_json(&transitions)?)
+        .execute(&mut *tx)
+        .await?;
         let events_json = to_json(&events)?;
         let stream_preview = if is_terminal {
             None
@@ -4912,14 +4931,13 @@ impl FederationEngine {
         })
     }
 
-    pub async fn get_turn_frames(
+    async fn authorized_history_attempt(
         &self,
         actor: &Actor,
         turn_id: Uuid,
         attempt_id: Option<Uuid>,
-        after_seq: u64,
-    ) -> FedResult<TurnFramesResponse> {
-        let turn_id_str = turn_id.hyphenated().to_string();
+    ) -> FedResult<Option<Uuid>> {
+        let turn_id_str = turn_id.to_string();
         let row = sqlx::query(
             "SELECT conversation_address, current_attempt_id, input_snapshot
              FROM fed_turns WHERE site_id = $1 AND id = $2",
@@ -4965,7 +4983,7 @@ impl FederationEngine {
             }
             if !allowed {
                 return Err(FedError::Forbidden(
-                    "Actor lacks permission to inspect frames for this turn".into(),
+                    "Actor lacks permission to inspect history for this turn".into(),
                 ));
             }
         }
@@ -4995,7 +5013,7 @@ impl FederationEngine {
             sqlx::query_scalar::<_, String>(
                 "SELECT id FROM fed_turn_attempts
                  WHERE site_id = $1 AND turn_id = $2
-                 ORDER BY created_at DESC LIMIT 1",
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
             )
             .bind(self.site_id())
             .bind(&turn_id_str)
@@ -5006,6 +5024,52 @@ impl FederationEngine {
             .transpose()?
         };
 
+        Ok(selected_attempt)
+    }
+
+    pub async fn get_turn_activities(
+        &self,
+        actor: &Actor,
+        turn_id: Uuid,
+        attempt_id: Option<Uuid>,
+        after_seq: u64,
+    ) -> FedResult<Value> {
+        const PAGE_SIZE: usize = 100;
+        let attempt_id = self.authorized_history_attempt(actor, turn_id, attempt_id).await?;
+        let mut activities = Vec::new();
+        if let Some(id) = attempt_id {
+            let rows = sqlx::query(
+                "SELECT activity_seq, event_json FROM studio_run_activities
+                 WHERE attempt_id = $1 AND activity_seq > $2 ORDER BY activity_seq LIMIT $3",
+            )
+            .bind(id.to_string())
+            .bind(i64::try_from(after_seq).unwrap_or(i64::MAX))
+            .bind((PAGE_SIZE + 1) as i64)
+            .fetch_all(self.db.pool())
+            .await?;
+            for row in rows {
+                let event = crate::federation::db::parse_json(row.get(1))?;
+                activities.push(json!({ "activity_seq": row.get::<i64, _>(0), "event": event }));
+            }
+        }
+        let has_more = activities.len() > PAGE_SIZE;
+        activities.truncate(PAGE_SIZE);
+        Ok(json!({
+            "turn_id": turn_id,
+            "attempt_id": attempt_id,
+            "activities": activities,
+            "has_more": has_more,
+        }))
+    }
+
+    pub async fn get_turn_frames(
+        &self,
+        actor: &Actor,
+        turn_id: Uuid,
+        attempt_id: Option<Uuid>,
+        after_seq: u64,
+    ) -> FedResult<TurnFramesResponse> {
+        let selected_attempt = self.authorized_history_attempt(actor, turn_id, attempt_id).await?;
         let Some(att_id) = selected_attempt else {
             return Ok(TurnFramesResponse {
                 turn_id,
@@ -5030,7 +5094,7 @@ impl FederationEngine {
              ORDER BY frame_seq ASC",
         )
         .bind(&att_str)
-        .bind(after_seq as i64)
+        .bind(i64::try_from(after_seq).unwrap_or(i64::MAX))
         .fetch_all(self.db.pool())
         .await?;
 
@@ -5184,7 +5248,7 @@ impl FederationEngine {
                     t.current_attempt_id,
                     (SELECT a2.id FROM fed_turn_attempts a2
                      WHERE a2.turn_id = t.id
-                     ORDER BY a2.created_at DESC LIMIT 1)
+                     ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1)
                   )
              WHERE r.run_id = $1",
         )

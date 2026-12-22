@@ -2014,6 +2014,12 @@ function publish_completed_turn_outputs(
 3. Otherwise select `turn.current_attempt_id`, falling back to the latest Attempt created for `turn_id` once `current_attempt_id` is `null`; if the turn is still `'queued'` with zero attempts, return `{ "turn_id": "...", "attempt_id": null, "last_frame_seq": 0, "frames": [] }`.
 4. Return all `TurnFrame` rows for that `attempt_id` with `frame_seq > after_seq` in ascending `frame_seq` order (`{ "turn_id", "attempt_id", "last_frame_seq", "frames": [{ "frame_seq", "raw_json" }] }`).
 
+**Studio activity history (`GET /fed/v1/turns/{turn_id}/activities?attempt_id=<uuid>&after_seq=<uint64>`)**
+
+The endpoint uses the same human authorization and attempt selection as frame history. It returns `{turn_id, attempt_id, activities: [{activity_seq, event}], has_more}`. Pages contain up to 100 transitions in increasing order. Pass the last returned sequence as the next exclusive cursor. Activity sequences start at 1 per attempt and are independent of frame and SSE sequences.
+
+The server appends normalized worker status events in checkpoint order, in the checkpoint transaction, before merging the display summary by event ID. A committed retry adds no rows. A run's final transition has `{kind: "run", status, time}` when an attempt exists. The live summary retains at most 200 items. The inspector loads history on demand, independently of that summary. Only activity recorded after the schema upgrade is available for replay. Deleting an attempt cascades to its history.
+
 ### 5.3 Just-In-Time (JIT) Expiry Materialization, Handler Side-Effects & Outbox
 
 Instead of polling storage on a periodic timer, every state-mutating handler runs **just-in-time expiry materialization** (`materialize_expired_state(scope, now)`) inside its transaction and enforces `lease_expires_at > now` / `expires_at > now` explicitly:
@@ -2312,7 +2318,9 @@ Chobits enforces a **`1 Thread = 1 Issue = 1 isolated shared workbench`** bounda
   - **Gate-filtered agent Thread reads (`GET /fed/v1/threads/{id}` with `agent_token`):** When an agent reads its Thread via `agent_token`, the server authorizes participation (`ThreadParticipant` OR `Thread.summary_agent`) and filters `posts[]` to include strictly posts whose `hold_and_request_states_for_post` / `evaluate_inbound_access` is permitted (never exposing `pending`/`held`/`rejected`/`invalidated` posts through HTTP reads).
   - Verified Studio metadata carries `studio_thread_id`, `studio_thread_iid`, `studio_thread_title`, `studio_post_seq`, `studio_in_reply_to`, `studio_wake_mode`, `wake_link = chobits-thread://<site>/<thread_id>#post-<seq>`, `studio_thread_path = "/threads/" + thread_id`, `invoked_by`, `sponsored_by`, `reasoning_effort`, `permission`, `sandbox_mode`.
 - **Live SSE (`/fed/v1/studio/events`, `StudioLiveEvent`):**
-  - On connect, the server immediately emits `"kind": "hello"` carrying `{ "bootId": "<server-boot-uuid>", "currentSeq": <uint64> }` so clients detect server restarts and missed sequences.
+  - Bootstrap samples `bootId` and `currentSeq` before its first read. Connect with `?after=<bootId>:<currentSeq>` to cover changes during bootstrap. SSE IDs use the same format. The browser's `Last-Event-ID` takes precedence on reconnect.
+  - The first event is `hello` with `{bootId, currentSeq, resume}`. Without a cursor, `resume` is `fresh`. With a valid cursor, `resume` is `replayed` and the hello ID stays at `replayFromSeq` until the client receives subsequent events. The process keeps an ordered suffix of up to 60 seconds and 32 MiB of serialized events. Live delivery follows replay without a subscription gap.
+  - For an invalid or expired cursor or a different boot, `resume` is `resync`. A following `resync_required` event carries `{bootId, currentSeq, reason}` and a new cursor. A slow receiver that loses events gets the same signal on its open connection. Keep the rendered view during recovery, refresh visible runs and reconcile global state, and preserve newer live updates. Global sequence gaps alone do not imply missed events because read permissions filter delivery.
   - Streams strictly Studio-domain events (never private non-Studio mail), evaluating each subscriber's live `"read"` ACL on every emitted event so mid-stream Project removal or permission revocation immediately terminates event delivery for unauthorized Threads/Projects.
   ```json
   {
@@ -2324,7 +2332,7 @@ Chobits enforces a **`1 Thread = 1 Issue = 1 isolated shared workbench`** bounda
     "emittedAt": "2026-12-15T10:00:05Z"
   }
   ```
-  Run lifecycle transitions emit `"kind": "run_updated"`. Live output checkpoints with non-empty `raw_frames` emit `"kind": "run_frames"` carrying `{ "runId", "turnId", "attemptId", "harness", "firstFrameSeq", "lastFrameSeq", "rawFrames" }` (`rawFrames[i]` corresponds to `frame_seq = firstFrameSeq + i`). Clients deduplicate by `(attemptId, frame_seq)` and hydrate/reconnect in the exact same `frame_seq` coordinate space via `GET /fed/v1/turns/{turn_id}/frames?attempt_id=<attemptId>&after_seq=<localLastFrameSeq>`.
+  Run lifecycle transitions emit `"kind": "run_updated"`. Live output checkpoints with non-empty `raw_frames` emit `"kind": "run_frames"` carrying `{ "runId", "turnId", "attemptId", "harness", "firstFrameSeq", "lastFrameSeq", "rawFrames" }` (`rawFrames[i]` corresponds to `frame_seq = firstFrameSeq + i`). Clients deduplicate by `(attemptId, frame_seq)` and request `GET /fed/v1/turns/{turn_id}/frames?attempt_id=<attemptId>&after_seq=<highestContiguousFrameSeq>`. A gap after sequence 5 keeps this cursor at 5 even when later frames have arrived. Discard delayed responses for superseded attempts.
 
 ---
 
@@ -2411,7 +2419,7 @@ Chobits separates persistent state, ephemeral runtime sockets, and configuration
 | **Users & Peering** | `POST /fed/v1/users/map`, `POST /fed/v1/users/{address}/{archive,unarchive}`, `DELETE /fed/v1/users/{address}`, `GET/POST /fed/v1/peers/requests`, `POST /fed/v1/peers/requests/{request_id}/decision`, `POST /fed/v1/peers/pair` |
 | **Mail & Blobs** | `POST /fed/v1/messages`, `GET /fed/v1/messages/{message_id}`, `POST /fed/v1/blobs`, `GET /fed/v1/blobs/{sha256}`, `POST /fed/v1/requests/{request_id}/{edit,withdraw}`, `POST /fed/v1/requests/remote-control` |
 | **Mail Gate & Shares** | `GET/POST /fed/v1/gate/holds`, `POST /fed/v1/gate/holds/{hold_id}/decision`, `POST /fed/v1/gate/inbound-policy`, `GET/PATCH /fed/v1/gate/policy`, `POST /fed/v1/studio/holds/{hold_id}/decision`, `GET/POST /fed/v1/resources/shares`, `PUT /fed/v1/resources/shares/policy`, `DELETE /fed/v1/resources/shares/{share_id}`, `GET /fed/v1/me/approval-history` |
-| **Worker & Turns** | `POST /fed/v1/worker/claim`, `POST /fed/v1/worker/attempts/{attempt_id}/checkpoint`, `POST /fed/v1/turns/{turn_id}/{reconcile,steer,cancel}`, `GET /fed/v1/turns/{turn_id}/frames`, `GET /fed/v1/local/workers` |
+| **Worker & Turns** | `POST /fed/v1/worker/claim`, `POST /fed/v1/worker/attempts/{attempt_id}/checkpoint`, `POST /fed/v1/turns/{turn_id}/{reconcile,steer,cancel}`, `GET /fed/v1/turns/{turn_id}/frames`, `GET /fed/v1/turns/{turn_id}/activities`, `GET /fed/v1/local/workers` |
 | **Conversations** | `GET /fed/v1/conversations/{address}/{mailbox,turns}` |
 | **Studio Personal & Dashboard** | `GET /fed/v1/studio/bootstrap`, `GET /fed/v1/studio/events`, `PATCH /fed/v1/me/preferences`, `GET /fed/v1/inbox/dashboard`, `POST /fed/v1/inbox/read-all`, `POST /fed/v1/inbox/mentions/handle-all`, `PUT/DELETE /fed/v1/me/pinned-threads/{thread_id}`, `PUT/DELETE /fed/v1/me/archived-threads/{thread_id}`, `POST/PATCH/DELETE /fed/v1/me/directories*`, `PUT /fed/v1/me/directories/assignments/{thread_id}`, `POST/PUT/DELETE /fed/v1/me/thread-drafts*` |
 | **Projects & Wikis** | `GET/POST /fed/v1/projects`, `GET/PATCH/DELETE /fed/v1/projects/{project_id}`, `GET/POST /fed/v1/projects/{project_id}/members`, `PATCH/DELETE /fed/v1/projects/{project_id}/members/{addr}`, `GET/POST /fed/v1/projects/{project_id}/wiki`, `GET/PUT/DELETE /fed/v1/projects/{project_id}/wiki/{slug}`, `GET /fed/v1/wikis` |

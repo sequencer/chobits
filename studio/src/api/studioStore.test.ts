@@ -932,3 +932,25 @@ describe('parseIdentityAddress, ~uuid mentions, and same-site sharing', () => {
     }
   });
 });
+
+describe('targeted SSE snapshot reconciliation', () => {
+  it('applies new post receipts while keeping newer streamed activity', () => {
+    const thread = requireItem(INITIAL_THREADS[0], 'th-42');
+    const post = requireItem(thread.items.find((item) => item.type === 'post'), 'post');
+    const run = requireItem(thread.items.find((item) => item.type === 'run'), 'run');
+    const current = {
+      ...run,
+      status: 'running' as const,
+      lastCheckpointSeq: 5,
+      streamPreview: 'running tests',
+      rawFrames: [{ frameSeq: 1, rawJson: 'frame' }],
+    };
+    const updatedPost = { ...post, unreadFor: ['alice@laptop'], unhandledMentionFor: ['alice@laptop'] };
+    const stale = { ...current, lastCheckpointSeq: 4, streamPreview: 'building', rawFrames: undefined };
+    const next = mergeThreadPreservingLiveRuns(
+      { ...thread, items: [current] },
+      { ...thread, items: [updatedPost, stale] },
+    );
+    expect(next.items).toEqual([updatedPost, current]);
+  });
+});

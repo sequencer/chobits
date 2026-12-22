@@ -816,11 +816,13 @@ pub(crate) fn merge_status_events(
     existing: &mut Vec<RunToolEventDto>,
     incoming: &[WorkerStatusEvent],
     fallback_time: &str,
-) {
+) -> Vec<RunToolEventDto> {
+    let mut transitions = Vec::with_capacity(incoming.len());
     for raw in incoming {
         let Some(norm) = normalize_worker_status_event(raw, fallback_time) else {
             continue;
         };
+        transitions.push(norm.clone());
         if let Some(ref incoming_id) = norm.id
             && let Some(slot) = existing
                 .iter_mut()
@@ -844,6 +846,7 @@ pub(crate) fn merge_status_events(
         let excess = existing.len() - MAX_RUN_STATUS_EVENTS;
         existing.drain(0..excess);
     }
+    transitions
 }
 
 pub(crate) fn derive_stream_preview(events: &[RunToolEventDto]) -> Option<String> {
@@ -1128,6 +1131,11 @@ pub struct StudioLiveEvent {
     pub project_id: Option<String>,
     pub payload: Value,
     pub emitted_at: DateTime<Utc>,
+}
+
+struct StudioReadAccess {
+    thread_exists: bool,
+    can_read: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6030,7 +6038,7 @@ impl FederationEngine {
                     ft.current_attempt_id,
                     (SELECT a2.id FROM fed_turn_attempts a2
                      WHERE a2.site_id = $2 AND a2.turn_id = ft.id
-                     ORDER BY a2.created_at DESC LIMIT 1)
+                     ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1)
                   )
              LEFT JOIN fed_pending_requests pr ON pr.site_id = $2 AND pr.id = r.pending_request_id
              WHERE r.thread_id = $1
@@ -6279,14 +6287,89 @@ impl FederationEngine {
         Ok(())
     }
 
+    /// Read the current ACL and human account status in one SQLite snapshot.
+    /// All joins use unique keys. Never load posts, receipts, or runs to authorize
+    /// a frame batch. A thread's current project takes precedence over the one
+    /// recorded on an earlier event, including when it has become unassigned.
+    async fn studio_read_access(
+        &self,
+        actor: &Actor,
+        thread_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> FedResult<StudioReadAccess> {
+        let row = sqlx::query(
+            "SELECT u.archived, u.issuer, u.subject, t.id IS NOT NULL AS thread_exists,
+                    t.project_id IS NOT NULL AS assigned,
+                    t.starter IS v.address AS starter, t.summary_agent IS v.address AS summary_agent,
+                    tp.address IS NOT NULL AS participant,
+                    p.creator IS v.address AS creator, pm.address IS NOT NULL AS member
+             FROM (SELECT $1 AS site_id, $2 AS address, $3 AS thread_id, $4 AS project_id) v
+             LEFT JOIN fed_users u ON u.site_id = v.site_id AND u.address = v.address
+             LEFT JOIN studio_threads t ON t.site_id = v.site_id AND t.id = v.thread_id
+             LEFT JOIN studio_thread_participants tp ON tp.thread_id = t.id AND tp.address = v.address
+             LEFT JOIN studio_projects p ON p.site_id = v.site_id AND p.id =
+                 CASE WHEN v.thread_id IS NULL THEN v.project_id ELSE t.project_id END
+             LEFT JOIN studio_project_members pm ON pm.project_id = p.id AND pm.address = v.address",
+        )
+        .bind(self.site_id())
+        .bind(actor.address.as_canonical())
+        .bind(thread_id)
+        .bind(project_id)
+        .fetch_one(self.db.pool())
+        .await?;
+
+        let thread_exists = row.get::<bool, _>("thread_exists");
+        let participant = row.get::<bool, _>("participant");
+        if !actor.is_human {
+            return Ok(StudioReadAccess {
+                thread_exists,
+                can_read: participant || row.get::<bool, _>("summary_agent"),
+            });
+        }
+        if actor.address.site != self.site_id()
+            || actor.address.name.eq_ignore_ascii_case("deleted")
+            || row.get::<Option<i64>, _>("archived") != Some(0)
+        {
+            return Err(FedError::Forbidden("Inactive Studio viewer".into()));
+        }
+        // Match the same principal forms as is_site_admin_tx using the active
+        // account already selected above, without scanning fed_users again.
+        let is_admin = self.config.admins.iter().any(|entry| {
+            let entry = entry.trim();
+            match entry.strip_prefix("oidc:") {
+                Some(spec) => spec.split_once('|') == Some((row.get("issuer"), row.get("subject"))),
+                None => actor.address.matches_acl_pattern(entry),
+            }
+        });
+        let can_read = if is_admin {
+            true
+        } else if thread_id.is_some() && !row.get::<bool, _>("assigned") {
+            participant || row.get::<bool, _>("starter")
+        } else if thread_id.is_some() || project_id.is_some() {
+            row.get::<bool, _>("member") || row.get::<bool, _>("creator")
+        } else {
+            true
+        };
+        Ok(StudioReadAccess {
+            thread_exists,
+            can_read,
+        })
+    }
+
     pub async fn authorize_thread_read_for_actor(
         &self,
         actor: &Actor,
         thread_id: &str,
     ) -> FedResult<()> {
-        let dto = self.hydrate_thread(thread_id).await?;
-        let (can_read, _, _) = self.check_thread_access(&dto, actor).await?;
-        if !can_read {
+        let access = self
+            .studio_read_access(actor, Some(thread_id), None)
+            .await?;
+        if !access.thread_exists {
+            return Err(FedError::NotFound(format!(
+                "Thread '{thread_id}' not found"
+            )));
+        }
+        if !access.can_read {
             return Err(FedError::Forbidden(format!(
                 "No read access to thread '{thread_id}'"
             )));
@@ -7805,6 +7888,19 @@ impl FederationEngine {
         settle_terminal_status_events(&mut events, run_status);
         let events_json = to_json(&events)?;
         let finished_at = dt_to_iso(now);
+        // Finalization can also happen outside the worker checkpoint (cancel/reconcile).
+        // current_attempt_id may already be cleared. Queued turns have no history yet.
+        sqlx::query(
+            "INSERT INTO studio_run_activities (attempt_id, activity_seq, event_json)
+             SELECT a.id, COALESCE((SELECT MAX(activity_seq) FROM studio_run_activities
+                                    WHERE attempt_id = a.id), 0) + 1, $2
+             FROM fed_turn_attempts a WHERE a.turn_id = $1
+             ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1",
+        )
+        .bind(&turn_id_str)
+        .bind(json!({"kind": "run", "status": run_status, "time": finished_at}).to_string())
+        .execute(&mut *tx)
+        .await?;
         let duration = DateTime::parse_from_rfc3339(&started_at_str)
             .map(|s| format_duration_secs(s.with_timezone(&Utc), now))
             .unwrap_or_else(|_| "0s".into());
@@ -8944,7 +9040,7 @@ impl FederationEngine {
                     ft.current_attempt_id,
                     (SELECT a2.id FROM fed_turn_attempts a2
                      WHERE a2.site_id = $3 AND a2.turn_id = ft.id
-                     ORDER BY a2.created_at DESC LIMIT 1)
+                     ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1)
                   )
              LEFT JOIN fed_pending_requests pr ON pr.site_id = $3 AND pr.id = r.pending_request_id
              WHERE r.thread_id = $1 AND (r.run_id = $2 OR r.id = $2)",
@@ -10170,27 +10266,24 @@ impl FederationEngine {
     // Mail Gate Policy, Studio Holds & Live SSE ACL Filtering (§7.1, §7.3)
     // ========================================================================
 
-    pub async fn can_viewer_read_studio_event(&self, viewer: &Actor, ev: &StudioLiveEvent) -> bool {
+    /// Skip invisible events, but close the stream on account revocation or
+    /// storage errors so delivery cannot silently skip an authorized event.
+    pub(crate) async fn studio_event_access(
+        &self,
+        viewer: &Actor,
+        ev: &StudioLiveEvent,
+    ) -> FedResult<bool> {
         if !viewer.is_human {
-            return false;
+            return Ok(false);
         }
-        if !self.is_viewer_active(viewer).await {
-            return false;
-        }
-        if self.is_site_admin_async(viewer).await.unwrap_or(false) {
-            return true;
-        }
-        let viewer_addr = viewer.address.as_canonical();
-        if let Some(ref tid) = ev.thread_id {
-            return self.authorize_thread_read_for_actor(viewer, tid).await.is_ok();
-        }
-        if let Some(ref pid) = ev.project_id {
-            if let Ok(proj) = self.load_project_by_id(pid).await {
-                return can_view_project_dto(&proj, &viewer_addr, false);
-            }
-            return false;
-        }
-        true
+        let access = self
+            .studio_read_access(viewer, ev.thread_id.as_deref(), ev.project_id.as_deref())
+            .await?;
+        Ok(access.can_read)
+    }
+
+    pub async fn can_viewer_read_studio_event(&self, viewer: &Actor, ev: &StudioLiveEvent) -> bool {
+        self.studio_event_access(viewer, ev).await.unwrap_or(false)
     }
 
     pub async fn get_studio_gate_policy(&self) -> FedResult<MailGatePolicyDto> {
@@ -10858,6 +10951,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn studio_event_and_frame_access_follow_live_membership() {
+        let tmp = TempDir::new().unwrap();
+        let issuer = "https://idp.example";
+        let engine = test_federation_engine(&tmp, vec![format!("oidc:{issuer}|sub-admin")]).await;
+        let admin = engine
+            .ensure_human_user(issuer, "sub-admin", "admin", "Admin")
+            .await
+            .unwrap();
+        let alice = engine
+            .ensure_human_user(issuer, "sub-alice", "alice", "Alice")
+            .await
+            .unwrap();
+        let bob = engine
+            .ensure_human_user(issuer, "sub-bob", "bob", "Bob")
+            .await
+            .unwrap();
+        let project = engine
+            .create_studio_project(
+                &alice,
+                CreateProjectReq {
+                    name: "Members".into(),
+                    description: String::new(),
+                    initial_members: vec![UpsertMemberReq {
+                        address: bob.address.as_canonical(),
+                        permission: "read".into(),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let thread = engine
+            .create_studio_thread(
+                &alice,
+                CreateThreadReq {
+                    title: "Private".into(),
+                    prompt: "Initial".into(),
+                    project_id: Some(project.id.clone()),
+                    summary_agent: None,
+                    labels: vec![],
+                    spawn_agent: None,
+                },
+            )
+            .await
+            .unwrap();
+        let event = StudioLiveEvent {
+            seq: 1,
+            kind: "run_frames".into(),
+            thread_id: Some(thread.id.clone()),
+            project_id: Some(project.id.clone()),
+            payload: Value::Null,
+            emitted_at: Utc::now(),
+        };
+        let project_event = StudioLiveEvent {
+            thread_id: None,
+            kind: "project_updated".into(),
+            ..event.clone()
+        };
+        for viewer in [&alice, &bob, &admin] {
+            assert!(engine.studio_event_access(viewer, &event).await.unwrap());
+            assert!(
+                engine
+                    .studio_event_access(viewer, &project_event)
+                    .await
+                    .unwrap()
+            );
+            engine
+                .authorize_thread_read_for_actor(viewer, &thread.id)
+                .await
+                .unwrap();
+        }
+
+        // Replayed events must use the current assignment, even when their
+        // project is still readable. Summary agents only get the thread API.
+        let agent = Actor {
+            address: Address::with_id("helper", &Uuid::new_v4(), "alpha").unwrap(),
+            is_human: false,
+            user_id: None,
+        };
+        sqlx::query(
+            "UPDATE studio_threads SET project_id = NULL, summary_agent = $2 WHERE id = $1",
+        )
+        .bind(&thread.id)
+        .bind(agent.address.as_canonical())
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+        assert!(!engine.studio_event_access(&bob, &event).await.unwrap());
+        assert!(
+            engine
+                .studio_event_access(&bob, &project_event)
+                .await
+                .unwrap()
+        );
+        assert!(!engine.studio_event_access(&agent, &event).await.unwrap());
+        engine
+            .authorize_thread_read_for_actor(&agent, &thread.id)
+            .await
+            .unwrap();
+        engine
+            .authorize_thread_read_for_actor(&alice, &thread.id)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO studio_thread_participants (thread_id, address, subscribed, trigger_policy)
+             VALUES ($1, $2, 0, 'read')",
+        )
+        .bind(&thread.id)
+        .bind(bob.address.as_canonical())
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+        assert!(engine.studio_event_access(&bob, &event).await.unwrap());
+        sqlx::query("UPDATE studio_threads SET project_id = $2 WHERE id = $1")
+            .bind(&thread.id)
+            .bind(&project.id)
+            .execute(engine.db.pool())
+            .await
+            .unwrap();
+        engine
+            .remove_studio_project_member(&alice, &project.id, &bob.address.as_canonical())
+            .await
+            .unwrap();
+        assert!(!engine.studio_event_access(&bob, &event).await.unwrap());
+        assert!(
+            !engine
+                .studio_event_access(&bob, &project_event)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            engine
+                .authorize_thread_read_for_actor(&bob, &thread.id)
+                .await,
+            Err(FedError::Forbidden(_))
+        ));
+        assert!(matches!(
+            engine
+                .authorize_thread_read_for_actor(&admin, "missing")
+                .await,
+            Err(FedError::NotFound(_))
+        ));
+        engine
+            .archive_human_user(&admin, &alice.address.as_canonical())
+            .await
+            .unwrap();
+        assert!(engine.studio_event_access(&alice, &event).await.is_err());
+    }
+
+    #[tokio::test]
     async fn unassigned_thread_privacy_and_closed_thread_guard() {
         let tmp = TempDir::new().unwrap();
         let engine = test_federation_engine(&tmp, vec!["admin@alpha~*".into()]).await;
@@ -10888,6 +11130,10 @@ mod tests {
         // Site admin can read, non-participant human cannot.
         assert!(engine.get_studio_thread(&alice, &thread.id).await.is_ok());
         assert!(engine.get_studio_thread(&admin, &thread.id).await.is_ok());
+        engine
+            .authorize_thread_read_for_actor(&admin, &thread.id)
+            .await
+            .unwrap();
         let bob = engine
             .ensure_human_user("https://idp.example", "sub-bob", "bob", "Bob")
             .await

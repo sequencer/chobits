@@ -358,6 +358,7 @@ mod tests {
         for required in [
             "fed_harness_worker_leases",
             "fed_turn_frames",
+            "studio_run_activities",
             "fed_retired_session_aliases",
             "fed_worker_policy_states",
             "fed_idempotency_keys",

@@ -12,6 +12,7 @@ import type {
   ProjectWikiPage,
   ResourceShare,
   ResourceSharePolicy,
+  RunToolEvent,
   SiteInfo,
   SpawnAgentInput,
   Thread,
@@ -45,6 +46,8 @@ export class ApiError extends Error {
 }
 
 export interface StudioBootstrapResponse {
+  bootId?: string;
+  currentSeq?: number;
   peeringEnabled?: boolean;
   viewer: string;
   isSiteAdmin?: boolean;
@@ -179,13 +182,24 @@ export function fetchStudioBootstrap(): Promise<StudioBootstrapResponse> {
 export function openStudioEventStream(
   onEvent: (event: StudioStreamEvent) => void,
   onError?: (err: Event) => void,
+  snapshot?: Pick<StudioBootstrapResponse, 'bootId' | 'currentSeq'>,
 ): () => void {
   if (typeof EventSource === 'undefined') {
     return () => {};
   }
-  const es = new EventSource('/fed/v1/studio/events');
+  // The server samples this cursor before building the snapshot. Browser retries
+  // send Last-Event-ID, which takes precedence over the original query parameter.
+  let cursor = snapshot?.bootId && typeof snapshot.currentSeq === 'number'
+    ? `${snapshot.bootId}:${snapshot.currentSeq}`
+    : '';
+  let current: EventSource | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let retryDelay = 2000;
 
-  const emit = (type: string, rawData: string) => {
+  const emit = (type: string, message: MessageEvent<string>) => {
+    if (message.lastEventId) cursor = message.lastEventId;
+    retryDelay = 2000;
+    const rawData = message.data ?? '';
     let payload: unknown = rawData;
     try {
       payload = rawData ? JSON.parse(rawData) : null;
@@ -196,12 +210,9 @@ export function openStudioEventStream(
     onEvent({ type, payload });
   };
 
-  es.onmessage = (e: MessageEvent<string>) => {
-    emit('message', e.data);
-  };
-
   const namedEvents = [
     'hello',
+    'resync_required',
     'run_updated',
     'run_frames',
     'post_created',
@@ -229,19 +240,35 @@ export function openStudioEventStream(
     'account_unarchived',
     'account_deleted',
   ];
-  for (const eventName of namedEvents) {
-    es.addEventListener(eventName, (e: Event) => {
-      const msg = e as MessageEvent<string>;
-      emit(eventName, msg.data ?? '');
-    });
+  function connect() {
+    const after = cursor ? '?after=' + enc(cursor) : '';
+    const es = new EventSource('/fed/v1/studio/events' + after);
+    current = es;
+    es.onmessage = (e) => emit('message', e);
+    for (const eventName of namedEvents) {
+      es.addEventListener(eventName, (e) => emit(eventName, e as MessageEvent<string>));
+    }
+
+    es.onerror = (error) => {
+      if (current !== es) return;
+      onError?.(error);
+      // CONNECTING has built-in retries. CLOSED (e.g. after an HTTP 502)
+      // needs a new EventSource initialized with the last delivered ID.
+      if (es.readyState === EventSource.CLOSED && retry === undefined) {
+        retry = setTimeout(() => {
+          retry = undefined;
+          if (current === es) connect();
+        }, retryDelay);
+        retryDelay = Math.min(60_000, retryDelay * 2);
+      }
+    };
   }
 
-  if (onError) {
-    es.onerror = onError;
-  }
-
+  connect();
   return () => {
-    es.close();
+    clearTimeout(retry);
+    current?.close();
+    current = undefined;
   };
 }
 
@@ -369,6 +396,10 @@ export function apiCreateThread(input: {
       body: JSON.stringify(input),
     },
   );
+}
+
+export function apiGetThread(threadId: string): Promise<Thread> {
+  return requestJson<Thread>(`/fed/v1/threads/${enc(threadId)}`);
 }
 
 export function apiUpdateThread(
@@ -518,7 +549,7 @@ export interface TurnFramesResponse {
 
 export function apiGetTurnFrames(
   turnId: string,
-  options?: { attemptId?: string; afterSeq?: number },
+  options?: { attemptId?: string; afterSeq?: number; signal?: AbortSignal },
 ): Promise<TurnFramesResponse> {
   const params = new URLSearchParams();
   if (options?.attemptId) {
@@ -530,6 +561,30 @@ export function apiGetTurnFrames(
   const qs = params.toString();
   return requestJson<TurnFramesResponse>(
     `/fed/v1/turns/${enc(turnId)}/frames${qs ? `?${qs}` : ''}`,
+    { signal: options?.signal },
+  );
+}
+
+export interface ActivityPage {
+  turn_id: string;
+  attempt_id: string;
+  activities: {
+    activity_seq: number;
+    event: RunToolEvent | { kind: 'run'; status: ThreadRunItem['status']; time: string };
+  }[];
+  has_more: boolean;
+}
+
+export function apiGetTurnActivities(
+  turnId: string,
+  attemptId: string,
+  afterSeq: number,
+  signal?: AbortSignal,
+): Promise<ActivityPage> {
+  const params = new URLSearchParams({ attempt_id: attemptId, after_seq: String(afterSeq) });
+  return requestJson<ActivityPage>(
+    `/fed/v1/turns/${enc(turnId)}/activities?${params}`,
+    { signal },
   );
 }
 

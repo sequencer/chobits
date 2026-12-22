@@ -259,6 +259,7 @@ export type StudioAuthState =
 export interface StudioContextValue extends StudioApi {
   bootstrapSettled: boolean;
   backendConnected: boolean;
+  streamReconnecting: boolean;
   peeringEnabled: boolean;
   authState: StudioAuthState;
   isSiteAdmin: boolean;

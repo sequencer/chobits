@@ -351,6 +351,11 @@ struct AttemptCheckpointer:
                 return   // Ignore empty or redundant session_id updates
             pending_session_id = s
 
+    // The Python worker batches ordinary progress on its 100 ms default tick.
+    // Wake early on session binding, 64 frames, 2 MiB of buffered frame bytes,
+    // or 64 status updates. Terminal checkpoints drain trailing data immediately.
+    // Adjacent running updates for the same step ID and kind may coalesce.
+    // Preserve start and finish transitions even within a single checkpoint.
     function emit_frames(lines: list<string>):
         // Child stdout and stderr MUST be read on separate concurrent non-blocking tasks using lossy UTF-8 decoding.
         for raw_line in lines:

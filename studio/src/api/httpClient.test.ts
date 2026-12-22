@@ -4,6 +4,7 @@ import {
   apiCancelStudioRun,
   apiDecideStudioHold,
   apiGetTurnFrames,
+  apiGetTurnActivities,
   apiHandleAllMentions,
   apiMarkAllRead,
   apiMarkThreadRead,
@@ -23,6 +24,7 @@ describe('httpClient v2 wire contracts', () => {
     globalThis.fetch = originalFetch;
     globalThis.EventSource = originalEventSource;
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('preserves structured details on ApiError for 409 conflict responses', async () => {
@@ -77,6 +79,7 @@ describe('httpClient v2 wire contracts', () => {
   it('subscribes to v2 SSE event names in openStudioEventStream', () => {
     const listeners = new Map<string, (e: Event) => void>();
     const closeSpy = vi.fn();
+    let streamUrl = '';
 
     class FakeEventSource {
       onmessage: ((e: MessageEvent<string>) => void) | null = null;
@@ -84,6 +87,7 @@ describe('httpClient v2 wire contracts', () => {
       url: string;
       constructor(url: string) {
         this.url = url;
+        streamUrl = url;
       }
       addEventListener(type: string, cb: (e: Event) => void) {
         listeners.set(type, cb);
@@ -95,10 +99,14 @@ describe('httpClient v2 wire contracts', () => {
 
     globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
     const received: { type: string; payload: unknown }[] = [];
-    const unsubscribe = openStudioEventStream((ev) => received.push(ev));
+    const unsubscribe = openStudioEventStream((ev) => received.push(ev), undefined, {
+      bootId: 'boot-1', currentSeq: 0,
+    });
+    expect(streamUrl).toBe('/fed/v1/studio/events?after=boot-1%3A0');
 
     for (const expectedEvent of [
       'hello',
+      'resync_required',
       'run_updated',
       'run_frames',
       'post_created',
@@ -118,6 +126,51 @@ describe('httpClient v2 wire contracts', () => {
 
     unsubscribe();
     expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets the browser reconnect, but reopens CLOSED streams from the last ID with backoff', () => {
+    vi.useFakeTimers();
+    const streams: FakeEventSource[] = [];
+    class FakeEventSource {
+      static CLOSED = 2;
+      readyState = 0;
+      onerror?: (event: Event) => void;
+      onmessage?: (event: MessageEvent<string>) => void;
+      constructor(readonly url: string) { streams.push(this); }
+      addEventListener() {}
+      close() {}
+    }
+    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+    const unsubscribe = openStudioEventStream(vi.fn());
+    const first = streams[0]!;
+    first.onmessage?.({ lastEventId: 'boot-2:99', data: '{}' } as MessageEvent<string>);
+    first.onerror?.(new Event('error'));
+    vi.advanceTimersByTime(5000);
+    expect(streams).toHaveLength(1);
+
+    first.readyState = FakeEventSource.CLOSED;
+    first.onerror?.(new Event('error'));
+    vi.advanceTimersByTime(2000);
+    expect(streams[1]?.url).toBe('/fed/v1/studio/events?after=boot-2%3A99');
+    streams[1]!.readyState = FakeEventSource.CLOSED;
+    streams[1]!.onerror?.(new Event('error'));
+    vi.advanceTimersByTime(3999);
+    expect(streams).toHaveLength(2);
+    unsubscribe();
+    vi.advanceTimersByTime(60000);
+    expect(streams).toHaveLength(2);
+  });
+
+  it('requests activity pages with the attempt and its own exclusive cursor', async () => {
+    const page = { turn_id: 'turn', attempt_id: 'att', activities: [], has_more: false };
+    const fetchPage = vi.fn().mockResolvedValue(Response.json(page));
+    globalThis.fetch = fetchPage;
+    const { signal } = new AbortController();
+    expect(await apiGetTurnActivities('turn', 'att', 100, signal)).toEqual(page);
+    expect(fetchPage).toHaveBeenCalledWith(
+      '/fed/v1/turns/turn/activities?attempt_id=att&after_seq=100',
+      expect.objectContaining({ signal }),
+    );
   });
 
   it('calls v2 run, turn frames, read watermarks, files-rename, agent patch, and snake_case hold decision routes', async () => {

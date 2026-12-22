@@ -1811,7 +1811,12 @@ class AttemptCheckpointer:
                     return
                 self.pending_frames.append(line)
                 self.pending_frame_bytes += line_bytes
-                if self.phase == "running":
+                # Small bursts share the next periodic tick. Wake early only
+                # for a full batch or large frames approaching the body limit.
+                if self.phase == "running" and (
+                    len(self.pending_frames) >= MAX_CHECKPOINT_BATCH_LINES
+                    or self.pending_frame_bytes >= MAX_CHECKPOINT_BODY_BYTES // 2
+                ):
                     self._wake_event.set()
 
     def emit_status_event(self, event: dict[str, Any]) -> None:
@@ -1837,17 +1842,27 @@ class AttemptCheckpointer:
         with self._state_cond:
             if self.phase == "terminated":
                 return
-            if ev_id:
-                for idx, cur in enumerate(self.pending_status_events):
-                    if cur.get("id") == ev_id:
-                        self.pending_status_events[idx] = norm
-                        if self.phase == "running":
-                            self._wake_event.set()
-                        return
+            # Collapse adjacent progress only. Even a very fast tool must
+            # retain both its start and its completion in activity history.
+            if ev_id and self.pending_status_events:
+                prev = self.pending_status_events[-1]
+                if (
+                    prev.get("id") == ev_id
+                    and prev["kind"] == norm["kind"]
+                    and prev["status"] == norm["status"] == "running"
+                ):
+                    self.pending_status_events[-1] = norm
+                    return
+            while self.phase == "running" and len(self.pending_status_events) >= MAX_PENDING_STATUS_EVENTS:
+                self._state_cond.wait(timeout=0.5)
+            if self.phase == "terminated":
+                return
+            # Outside the running phase no periodic flush can unblock a
+            # producer. Retain the previous bounded preflight queue policy.
+            if len(self.pending_status_events) >= MAX_PENDING_STATUS_EVENTS:
+                self.pending_status_events.pop(0)
             self.pending_status_events.append(norm)
-            if len(self.pending_status_events) > MAX_PENDING_STATUS_EVENTS:
-                del self.pending_status_events[:-MAX_PENDING_STATUS_EVENTS]
-            if self.phase == "running":
+            if self.phase == "running" and len(self.pending_status_events) >= MAX_CHECKPOINT_STATUS_EVENTS:
                 self._wake_event.set()
 
     def _has_pending_data(self) -> bool:

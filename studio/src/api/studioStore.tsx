@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
   AgentTriggerPolicy,
@@ -67,6 +67,7 @@ import {
   apiDeleteVirtualDirectory,
   apiDeleteWikiPage,
   apiDeleteWorkspaceEntries,
+  apiGetThread,
   apiGetTurnFrames,
   apiGetWorkspaceGitStatus,
   apiHandleAllMentions,
@@ -109,6 +110,8 @@ import {
   type AncestorHoldWarningDetails,
   type StudioBootstrapResponse,
 } from './httpClient';
+import { createFrameRequests, createStreamRecovery, needsSnapshot, type StudioHello } from './streamRecovery';
+import { contiguousFrameSeq, isStaleRunUpdate, mergeRunFrames, needsRunFrames } from './runStream';
 import { parseFileLink } from '../files/paths';
 import {
   canonicalizeMentionsForWire,
@@ -169,35 +172,6 @@ function isAncestorHoldWarningDetails(
   );
 }
 
-function mergeRunFrames(
-  existing: ThreadRunFrame[] | undefined,
-  incoming: ThreadRunFrame[],
-  resetExisting = false,
-): { rawFrames: ThreadRunFrame[]; lastFrameSeq: number } {
-  const bySeq = new Map<number, { rawJson: string; createdAt?: string }>();
-  if (!resetExisting && existing) {
-    for (const f of existing) {
-      bySeq.set(f.frameSeq, { rawJson: f.rawJson, createdAt: f.createdAt });
-    }
-  }
-  for (const f of incoming) {
-    const prev = bySeq.get(f.frameSeq);
-    bySeq.set(f.frameSeq, {
-      rawJson: f.rawJson,
-      createdAt: f.createdAt ?? prev?.createdAt,
-    });
-  }
-  const rawFrames = Array.from(bySeq.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([frameSeq, entry]) => ({
-      frameSeq,
-      rawJson: entry.rawJson,
-      ...(entry.createdAt ? { createdAt: entry.createdAt } : {}),
-    }));
-  const lastFrameSeq = rawFrames[rawFrames.length - 1]?.frameSeq ?? 0;
-  return { rawFrames, lastFrameSeq };
-}
-
 const DELIVERY_STAGE_RANK: Record<
   NonNullable<ThreadRunItem['deliveryStage']>,
   number
@@ -226,24 +200,23 @@ export function mergeThreadPreservingLiveRuns(
     if (item.type !== 'run') return item;
     const prevRun = prevRunsById.get(item.runId);
     if (!prevRun) return item;
+    if (isStaleRunUpdate(prevRun, item)) {
+      changed = true;
+      return prevRun;
+    }
 
-    const sameAttempt =
-      !item.attemptId || !prevRun.attemptId || item.attemptId === prevRun.attemptId;
-
+    if (item.attemptId && prevRun.attemptId && item.attemptId !== prevRun.attemptId) return item;
     const mergedRawFrames =
       item.rawFrames && item.rawFrames.length > 0
         ? item.rawFrames
-        : sameAttempt
-          ? prevRun.rawFrames
-          : undefined;
+        : prevRun.rawFrames;
     const mergedLastFrameSeq = Math.max(
       item.lastFrameSeq ?? 0,
-      sameAttempt ? (prevRun.lastFrameSeq ?? 0) : 0,
+      prevRun.lastFrameSeq ?? 0,
     );
     const preserveLiveEvents =
       item.status === 'running' &&
       prevRun.status === 'running' &&
-      sameAttempt &&
       item.events.length === 0 &&
       prevRun.events.length > 0;
     const mergedEvents = preserveLiveEvents ? prevRun.events : item.events;
@@ -297,13 +270,12 @@ export function mergeThreadPreservingLiveRuns(
     changed = true;
     const mergedCheckpoint = Math.max(
       item.lastCheckpointSeq ?? 0,
-      sameAttempt ? (prevRun.lastCheckpointSeq ?? 0) : 0,
+      prevRun.lastCheckpointSeq ?? 0,
     );
     return {
       ...item,
       deliveryStage: mergedStage,
-      attemptId:
-        item.attemptId ?? (preservedStaleMetadata ? prevRun.attemptId : undefined),
+      attemptId: item.attemptId ?? prevRun.attemptId,
       turnStatus:
         preservedStaleMetadata && prevRun.turnStatus
           ? prevRun.turnStatus
@@ -860,6 +832,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     () => typeof window === 'undefined',
   );
   const [backendConnected, setBackendConnected] = useState<boolean>(false);
+  const [streamReconnecting, setStreamReconnecting] = useState(false);
   const backendConnectedRef = useRef<boolean>(false);
   const [peeringEnabled, setPeeringEnabled] = useState<boolean>(false);
   const [authState, setAuthState] = useState<StudioAuthState>({ kind: 'ok' });
@@ -1020,9 +993,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   }, [mailGatePolicy]);
 
   const threadsRef = useRef<Thread[]>(threads);
-  useEffect(() => {
+  const activeThreadRef = useRef(activeThreadId);
+  useLayoutEffect(() => {
     threadsRef.current = threads;
-  }, [threads]);
+    activeThreadRef.current = activeThreadId;
+  }, [threads, activeThreadId]);
 
   const projectsRef = useRef<Project[]>(projects);
   useEffect(() => {
@@ -1039,9 +1014,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     isSiteAdminRef.current = isSiteAdmin;
   }, [isSiteAdmin]);
 
-  const lastBootIdRef = useRef<string | null>(null);
-  const lastEventSeqRef = useRef<number>(0);
-  const inFlightFrameFetchesRef = useRef<Set<string>>(new Set());
+  const frameRequests = useMemo(createFrameRequests, []);
+  useEffect(() => () => frameRequests.clear(), [frameRequests, sessionEpoch]);
 
   const [identityPopover, setIdentityPopoverState] = useState<IdentityPopoverState>(null);
   const [directoryOpen, setDirectoryOpenState] = useState<boolean>(false);
@@ -1239,16 +1213,30 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     let closeSse: (() => void) | null = null;
-    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const recovery = createStreamRecovery({
+      onRestoring: setStreamReconnecting,
+      refreshAll: async () => {
+        const data = await fetchStudioBootstrap();
+        if (!cancelled) applyBootstrap(data);
+      },
+      refreshThread: async (threadId) => {
+        const next = await apiGetThread(threadId);
+        if (cancelled) return;
+        setThreads((prev) => prev.map((thread) => thread.id === threadId
+          ? mergeThreadPreservingLiveRuns(thread, next)
+          : thread));
+      },
+    });
 
-    const scheduleRefresh = () => {
-      if (cancelled || refreshTimer !== null) return;
-      refreshTimer = setTimeout(() => {
-        refreshTimer = null;
-        if (!cancelled) {
-          void refreshBootstrapFromBackend();
+    const resync = () => {
+      const targets = new Set<string>();
+      if (activeThreadRef.current) targets.add(activeThreadRef.current);
+      for (const thread of threadsRef.current) {
+        if (thread.items.some((item) => item.type === 'run' && item.status === 'running')) {
+          targets.add(thread.id);
         }
-      }, 150);
+      }
+      recovery.resync([...targets]);
     };
 
     const reconcileInitialRoute = (
@@ -1317,26 +1305,21 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           Boolean(bootstrap.isSiteAdmin),
         );
 
+        let cursor = { bootId: bootstrap.bootId, currentSeq: bootstrap.currentSeq };
         closeSse = openStudioEventStream((evt) => {
           if (cancelled) return;
           if (evt.type === 'hello' && evt.payload && typeof evt.payload === 'object') {
-            const hello = evt.payload as { bootId?: string; currentSeq?: number };
-            const prevBootId = lastBootIdRef.current;
-            const prevSeq = lastEventSeqRef.current;
-            if (hello.bootId) {
-              lastBootIdRef.current = hello.bootId;
-            }
-            if (typeof hello.currentSeq === 'number') {
-              if (
-                (prevBootId !== null && hello.bootId && hello.bootId !== prevBootId) ||
-                hello.currentSeq > prevSeq
-              ) {
-                scheduleRefresh();
-              }
-              lastEventSeqRef.current = Math.max(prevSeq, hello.currentSeq);
-            } else if (prevBootId !== null && hello.bootId && hello.bootId !== prevBootId) {
-              scheduleRefresh();
-            }
+            const hello = evt.payload as StudioHello;
+            recovery.connected();
+            if (needsSnapshot(hello, cursor)) resync();
+            cursor = {
+              bootId: hello.bootId,
+              currentSeq: hello.replayFromSeq ?? hello.currentSeq,
+            };
+            return;
+          }
+          if (evt.type === 'resync_required') {
+            resync();
             return;
           }
 
@@ -1357,7 +1340,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               payload?: unknown;
             };
             if (typeof env.seq === 'number') {
-              lastEventSeqRef.current = Math.max(lastEventSeqRef.current, env.seq);
+              cursor.currentSeq = Math.max(cursor.currentSeq ?? 0, env.seq);
             }
             if (typeof env.threadId === 'string') {
               eventThreadId = env.threadId;
@@ -1396,28 +1379,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                       return item;
                     }
                     touched = true;
-                    const resetExisting = Boolean(
-                      rf.attemptId && item.attemptId && rf.attemptId !== item.attemptId,
-                    );
-                    const merged = mergeRunFrames(item.rawFrames, incoming, resetExisting);
-                    const promotedStage =
-                      item.status === 'running' &&
-                      (item.deliveryStage === 'queued' ||
-                        item.deliveryStage === 'claimed' ||
-                        !item.deliveryStage)
-                        ? ('running' as const)
-                        : item.deliveryStage;
-                    return {
-                      ...item,
-                      turnId: rf.turnId ?? item.turnId,
-                      attemptId: rf.attemptId ?? item.attemptId,
-                      deliveryStage: promotedStage,
-                      lastFrameSeq: Math.max(
-                        merged.lastFrameSeq,
-                        typeof rf.lastFrameSeq === 'number' ? rf.lastFrameSeq : 0,
-                      ),
-                      rawFrames: merged.rawFrames,
-                    };
+                    return mergeRunFrames(item, {
+                      turnId: rf.turnId,
+                      attemptId: rf.attemptId,
+                      lastFrameSeq: rf.lastFrameSeq,
+                      frames: incoming,
+                    });
                   });
                   return touched ? { ...t, items: nextItems } : t;
                 }),
@@ -1452,7 +1419,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               hopBudgetPaused?: boolean;
             };
             const targetThreadId = ru.threadId ?? eventThreadId;
-            let matchedRun = false;
+            // React can defer updater functions. Never decide to refetch based on
+            // a flag written inside setThreads.
+            const matchedRun = threadsRef.current.some((thread) =>
+              (!targetThreadId || thread.id === targetThreadId) &&
+              thread.items.some((item) => item.type === 'run' && item.runId === ru.runId));
+
             if (ru.runId) {
               setThreads((prev) =>
                 prev.map((t) => {
@@ -1462,8 +1434,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                     if (item.type !== 'run' || item.runId !== ru.runId) {
                       return item;
                     }
+                    if (isStaleRunUpdate(item, ru)) return item;
                     touched = true;
-                    matchedRun = true;
                     const resetFrames = Boolean(
                       ru.attemptId && item.attemptId && ru.attemptId !== item.attemptId,
                     );
@@ -1507,7 +1479,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                           : item.producedPostSeq,
                       rawFrames: resetFrames ? [] : item.rawFrames,
                       lastFrameSeq: resetFrames
-                        ? 0
+                        ? ru.lastFrameSeq ?? 0
                         : Math.max(item.lastFrameSeq ?? 0, ru.lastFrameSeq ?? 0) ||
                           item.lastFrameSeq,
                     };
@@ -1519,7 +1491,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             const isTerminal =
               ru.status !== undefined && ru.status !== 'running';
             if (!matchedRun || isTerminal || ru.hopBudgetPaused) {
-              scheduleRefresh();
+              const knownThread = threadsRef.current.some((thread) => thread.id === targetThreadId);
+              recovery.refresh(knownThread ? targetThreadId : undefined);
             }
             return;
           }
@@ -1559,7 +1532,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               const updatedThread = p.thread;
               setThreads((prev) =>
                 prev.some((t) => t.id === updatedThread.id)
-                  ? prev.map((t) => (t.id === updatedThread.id ? updatedThread : t))
+                  ? prev.map((t) => (t.id === updatedThread.id ? mergeThreadPreservingLiveRuns(t, updatedThread) : t))
                   : [updatedThread, ...prev],
               );
             }
@@ -1588,8 +1561,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
               );
             }
           }
-          scheduleRefresh();
-        });
+          const knownPost = evt.type === 'post_created' &&
+            threadsRef.current.some((thread) => thread.id === eventThreadId);
+          recovery.refresh(knownPost ? eventThreadId : undefined);
+        }, recovery.disconnected, bootstrap);
       } catch (err) {
         backendConnectedRef.current = false;
         if (err instanceof ApiError && err.status === 401) {
@@ -1641,14 +1616,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
     return () => {
       cancelled = true;
-      if (refreshTimer !== null) {
-        clearTimeout(refreshTimer);
-      }
+      recovery.close();
       if (closeSse) {
         closeSse();
       }
     };
-  }, [applyBootstrap, loadThreadWorkspace, refreshBootstrapFromBackend, sessionEpoch]);
+  }, [applyBootstrap, loadThreadWorkspace, sessionEpoch]);
 
   // Listen to browser Back/Forward navigation
   useEffect(() => {
@@ -4921,66 +4894,63 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const hydrateRunFrames = useCallback(
     (threadId: string, runId: string) => {
       if (!backendConnectedRef.current) return;
-      const thread = threads.find((t) => t.id === threadId);
-      const run = thread?.items.find(
+      const findRun = () => threadsRef.current.find((t) => t.id === threadId)?.items.find(
         (item): item is ThreadRunItem => item.type === 'run' && item.runId === runId,
       );
+      const run = findRun();
       if (!run?.turnId) return;
-      const turnId = run.turnId;
-      const attemptId = run.attemptId;
-      const loadedMaxSeq =
-        run.rawFrames && run.rawFrames.length > 0
-          ? (run.rawFrames[run.rawFrames.length - 1]?.frameSeq ?? 0)
-          : 0;
-      const fetchKey = `${turnId}:${attemptId ?? ''}:${loadedMaxSeq}`;
-      if (inFlightFrameFetchesRef.current.has(fetchKey)) return;
-      inFlightFrameFetchesRef.current.add(fetchKey);
+      const { turnId, attemptId } = run;
+      frameRequests.enqueue(`${turnId}:${attemptId ?? ''}`, async (signal) => {
+        const latest = findRun();
+        if (latest?.turnId !== turnId || latest.attemptId !== attemptId) return;
+        if (latest !== run && !needsRunFrames(latest)) return;
 
-      void apiGetTurnFrames(turnId, { attemptId, afterSeq: loadedMaxSeq })
-        .then((res) => {
-          if (!res || !Array.isArray(res.frames) || res.frames.length === 0) return;
-          const incoming: ThreadRunFrame[] = res.frames.map((f) => ({
-            frameSeq: f.frame_seq,
-            rawJson: f.raw_json,
-            ...(f.created_at ? { createdAt: f.created_at } : {}),
-          }));
-          setThreads((prev) =>
-            prev.map((t) => {
-              if (t.id !== threadId) return t;
-              return {
-                ...t,
-                items: t.items.map((item) => {
-                  if (item.type !== 'run' || item.runId !== runId) return item;
-                  const resetExisting = Boolean(
-                    res.attempt_id && item.attemptId && res.attempt_id !== item.attemptId,
-                  );
-                  const merged = mergeRunFrames(item.rawFrames, incoming, resetExisting);
-                  const promotedStage =
-                    item.status === 'running' &&
-                    (item.deliveryStage === 'queued' ||
-                      item.deliveryStage === 'claimed' ||
-                      !item.deliveryStage)
-                      ? ('running' as const)
-                      : item.deliveryStage;
-                  return {
-                    ...item,
-                    attemptId: res.attempt_id ?? item.attemptId,
-                    deliveryStage: promotedStage,
-                    lastFrameSeq: Math.max(merged.lastFrameSeq, res.last_frame_seq ?? 0),
-                    rawFrames: merged.rawFrames,
-                  };
-                }),
-              };
-            }),
-          );
-        })
-        .catch(() => {})
-        .finally(() => {
-          inFlightFrameFetchesRef.current.delete(fetchKey);
-        });
+        const afterSeq = contiguousFrameSeq(latest.rawFrames);
+        let res;
+        try {
+          res = await apiGetTurnFrames(turnId, { attemptId, afterSeq, signal });
+        } catch (error) {
+          if (error instanceof ApiError && [401, 403, 404].includes(error.status)) return;
+          throw error;
+        }
+        if (signal.aborted || res.turn_id !== turnId || !res.frames.length) return;
+        const frames = res.frames.map((f) => ({
+          frameSeq: f.frame_seq,
+          rawJson: f.raw_json,
+          createdAt: f.created_at,
+        }));
+        setThreads((prev) =>
+          prev.map((t) => t.id !== threadId ? t : {
+            ...t,
+            items: t.items.map((item) =>
+              item.type === 'run' && item.runId === runId && item.attemptId === attemptId
+                ? mergeRunFrames(item, {
+                    turnId,
+                    attemptId: res.attempt_id,
+                    lastFrameSeq: res.last_frame_seq,
+                    frames,
+                  })
+                : item,
+            ),
+          }),
+        );
+      });
     },
-    [threads],
+    [frameRequests],
   );
+
+  useEffect(() => {
+    if (!backendConnected || streamReconnecting) return;
+    // Only recover traces already streaming locally. Untouched history remains
+    // lazy until the user opens the run or DevTools.
+    for (const thread of threads) {
+      for (const run of thread.items) {
+        if (run.type === 'run' && run.rawFrames?.length && needsRunFrames(run)) {
+          hydrateRunFrames(thread.id, run.runId);
+        }
+      }
+    }
+  }, [backendConnected, streamReconnecting, threads, hydrateRunFrames]);
 
   const toggleConversationGroupCollapsed = useCallback(
     (threadId: string, groupKey: string, defaultCollapsed: boolean) => {
@@ -5971,6 +5941,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     () => ({
       bootstrapSettled,
       backendConnected,
+      streamReconnecting,
       peeringEnabled,
       authState,
       completeOnboarding,
@@ -6180,6 +6151,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [
       bootstrapSettled,
       backendConnected,
+      streamReconnecting,
       peeringEnabled,
       authState,
       completeOnboarding,

@@ -1137,7 +1137,12 @@ class TestAttemptCheckpointer(unittest.TestCase):
             self.assertTrue(cp.enter_running())
             self.assertNotIn("status_events", sent_payloads[0])
 
-            # Two updates for the same step id coalesce in place before checkpoint tick.
+            # Small bursts wait for the periodic tick. Keep status transitions,
+            # even if a tool starts and completes within that one tick.
+            cp.emit_frames(["one", "two"])
+            cp.emit_status_event(
+                mw.make_status_event("step-2", "tool", "running", "run_command", "pending")
+            )
             cp.emit_status_event(
                 mw.make_status_event("step-2", "tool", "running", "run_command", "git status")
             )
@@ -1149,12 +1154,19 @@ class TestAttemptCheckpointer(unittest.TestCase):
             cp.emit_status_event(
                 mw.make_status_event("step-3", "thought", "running", "thinking", "Analyzing diff")
             )
+            self.assertFalse(cp._wake_event.is_set())
             cp.checkpoint_loop_tick()
             self.assertEqual(sent_payloads[-1]["checkpoint_seq"], 1)
-            self.assertEqual(len(sent_payloads[-1]["status_events"]), 2)
-            self.assertEqual(sent_payloads[-1]["status_events"][0]["status"], "done")
-            self.assertEqual(sent_payloads[-1]["status_events"][0]["durationMs"], 145)
-            self.assertEqual(sent_payloads[-1]["status_events"][1]["kind"], "thought")
+            self.assertEqual(sent_payloads[-1]["raw_frames"], ["one", "two"])
+            events = sent_payloads[-1]["status_events"]
+            self.assertEqual(len(events), 3)
+            self.assertEqual(events[0]["status"], "running")
+            self.assertEqual(events[0]["detail"], "git status")
+            self.assertEqual(events[1]["status"], "done")
+            self.assertEqual(events[1]["durationMs"], 145)
+            self.assertEqual(events[2]["kind"], "thought")
+            cp.emit_frames(["frame"] * mw.MAX_CHECKPOINT_BATCH_LINES)
+            self.assertTrue(cp._wake_event.is_set())
 
             # Trailing status event drains cleanly on terminal commit.
             cp.emit_status_event(

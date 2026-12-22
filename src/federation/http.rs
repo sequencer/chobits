@@ -10,6 +10,7 @@ use crate::federation::gate::{HoldDecisionRequest, HoldRecord};
 use crate::federation::mail::{
     EditPendingRequestBody, RemoteControlBody, SubmitMessageRequest,
 };
+use crate::federation::studio_replay::{Delivery, Resume, StudioSubscription};
 use crate::federation::studio_store::{
     CreateProjectReq, CreateThreadReq, CreateVirtualDirReq, DecideHoldReq, PeerAgentProxyReq,
     SetSummaryAgentReq, SpawnAgentReq, SubmitPostReq, UpdateAgentReq, UpdateGatePolicyReq,
@@ -40,7 +41,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::str::FromStr;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -173,6 +174,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
         .route("/fed/v1/turns/{turn_id}/steer", post(steer_turn))
         .route("/fed/v1/turns/{turn_id}/cancel", post(cancel_turn))
         .route("/fed/v1/turns/{turn_id}/frames", get(get_turn_frames))
+        .route("/fed/v1/turns/{turn_id}/activities", get(get_turn_activities))
         .route("/fed/v1/local/workers", get(list_local_workers))
         // Conversation mailbox & turn list (no v1 /compact, /snapshot, /compactions, /events)
         .route(
@@ -1503,6 +1505,19 @@ async fn get_turn_frames(
     Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
 }
 
+async fn get_turn_activities(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(turn_id): Path<Uuid>,
+    Query(query): Query<TurnFramesQuery>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    engine
+        .get_turn_activities(&actor, turn_id, query.attempt_id, query.after_seq)
+        .await
+        .map(Json)
+}
+
 async fn list_local_workers(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
@@ -1589,69 +1604,100 @@ async fn studio_bootstrap(
     Extension(actor): Extension<Actor>,
 ) -> FedResult<Json<Value>> {
     require_human(&actor)?;
+    // Replay from before the first read to cover updates racing the snapshot.
+    let current_seq = engine.current_studio_event_seq();
     let workers = engine.worker_supervisor_snapshot().await;
     let payload = engine.studio_bootstrap(&actor, workers.as_ref()).await?;
-    Ok(Json(serde_json::to_value(payload).map_err(anyhow::Error::from)?))
+    let mut value = serde_json::to_value(payload).map_err(anyhow::Error::from)?;
+    value["bootId"] = json!(engine.boot_id);
+    value["currentSeq"] = json!(current_seq);
+    Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+struct StudioEventsQuery {
+    after: Option<String>,
 }
 
 async fn studio_events_sse(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
+    headers: HeaderMap,
+    Query(query): Query<StudioEventsQuery>,
 ) -> FedResult<impl IntoResponse> {
     require_human(&actor)?;
-    // Subscribe BEFORE snapshotting current_seq so no live event is missed around hello.
-    let mut rx = engine.subscribe_studio_events();
-    let current_seq = engine.current_studio_event_seq();
-    let hello_payload = json!({
-        "bootId": engine.boot_id,
-        "currentSeq": current_seq,
-    });
-    let (tx, stream_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
-    let _ = tx
-        .send(Ok(Event::default()
-            .event("hello")
-            .id(current_seq.to_string())
-            .data(hello_payload.to_string())))
-        .await;
+    // Native EventSource reconnects keep the original URL. Its header is newer.
+    let cursor = headers
+        .get("last-event-id")
+        .map(|header| header.to_str().unwrap_or_default())
+        .or(query.after.as_deref());
+    let mut subscription = StudioSubscription::open(&engine, cursor);
+    let boot = engine.boot_id;
+    let mut hello = json!({ "bootId": boot, "currentSeq": subscription.head });
+    let mut first = Event::default().event("hello");
+    match subscription.resume {
+        Resume::Fresh => {
+            hello["resume"] = json!("fresh");
+            first = first.id(format!("{boot}:{}", subscription.head));
+        }
+        Resume::Replay(seq) => {
+            hello["resume"] = json!("replayed");
+            hello["replayFromSeq"] = json!(seq);
+            // A disconnect during replay must resume from the last delivered event.
+            first = first.id(format!("{boot}:{seq}"));
+        }
+        Resume::Resync(_) => {
+            hello["resume"] = json!("resync");
+            // Advance the browser cursor only when resync_required arrives.
+        }
+    }
+    let (tx, stream_rx) = mpsc::channel::<Result<Event, Infallible>>(1);
+    let _ = tx.send(Ok(first.data(hello.to_string()))).await;
 
     tokio::spawn(async move {
         loop {
-            tokio::select! {
+            // Wait for a writable slot before authorizing the next event. A slow
+            // connection must not accumulate an already-authorized backlog.
+            let Ok(permit) = tx.reserve().await else {
+                break;
+            };
+            let delivery = tokio::select! {
                 _ = tx.closed() => break,
-                recv = rx.recv() => {
-                    match recv {
-                        Ok(ev) => {
-                            if !engine.is_viewer_active(&actor).await {
-                                break;
-                            }
-                            if ev.seq <= current_seq {
-                                continue;
-                            }
-                            if !engine.can_viewer_read_studio_event(&actor, &ev).await {
-                                continue;
-                            }
-                            let ev = match engine.redact_studio_event_for_viewer(&actor, ev).await {
-                                Ok(redacted) => redacted,
-                                Err(_) => continue,
-                            };
-                            let data = serde_json::to_string(&ev).unwrap_or_default();
-                            let sse_ev = Event::default()
-                                .event(&ev.kind)
-                                .id(ev.seq.to_string())
-                                .data(data);
-                            if tx.send(Ok(sse_ev)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if !engine.is_viewer_active(&actor).await {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
+                delivery = subscription.next(&engine) => delivery,
+            };
+            let event = match delivery {
+                None => break,
+                Some(Delivery::Resync(reason)) => {
+                    if !engine.is_viewer_active(&actor).await {
+                        break;
                     }
+                    let head = subscription.head;
+                    let payload = json!({ "bootId": boot, "currentSeq": head, "reason": reason });
+                    Event::default()
+                        .event("resync_required")
+                        .id(format!("{boot}:{head}"))
+                        .data(payload.to_string())
                 }
-            }
+                Some(Delivery::Event(ev)) => {
+                    // Replay and live events must pass the same current ACL and redaction.
+                    match engine.studio_event_access(&actor, &ev).await {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(_) => break,
+                    }
+                    let Ok(ev) = engine.redact_studio_event_for_viewer(&actor, ev).await else {
+                        break;
+                    };
+                    let Ok(data) = serde_json::to_string(&ev) else {
+                        break;
+                    };
+                    Event::default()
+                        .event(&ev.kind)
+                        .id(format!("{boot}:{}", ev.seq))
+                        .data(data)
+                }
+            };
+            permit.send(Ok(event));
         }
     });
 

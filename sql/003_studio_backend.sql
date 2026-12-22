@@ -303,3 +303,11 @@ CREATE TABLE IF NOT EXISTS fed_site_pins (
     pinned_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     PRIMARY KEY (site_id, remote_site_id)
 );
+
+-- Normalized transitions before the bounded run summary merges updates by id.
+CREATE TABLE IF NOT EXISTS studio_run_activities (
+    attempt_id TEXT NOT NULL REFERENCES fed_turn_attempts(id) ON DELETE CASCADE,
+    activity_seq INTEGER NOT NULL,
+    event_json TEXT NOT NULL,
+    PRIMARY KEY (attempt_id, activity_seq)
+) WITHOUT ROWID;

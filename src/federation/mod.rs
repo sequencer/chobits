@@ -13,6 +13,7 @@ pub mod http;
 pub mod mail;
 pub mod outbox;
 pub mod peering;
+mod studio_replay;
 pub mod studio_store;
 pub mod types;
 pub mod worker_api;
@@ -302,7 +303,7 @@ pub struct FederationEngine {
     turn_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     deadline_notify: Arc<Notify>,
     studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
-    studio_event_seq: Arc<std::sync::atomic::AtomicI64>,
+    studio_replay: Arc<Mutex<studio_replay::StudioReplay>>,
     workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
 }
 
@@ -388,7 +389,7 @@ impl FederationEngine {
             turn_notifiers: Arc::new(Mutex::new(HashMap::new())),
             deadline_notify: Arc::new(Notify::new()),
             studio_events,
-            studio_event_seq: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            studio_replay: Arc::default(),
             workers: Arc::new(Mutex::new(None)),
         };
 
@@ -501,8 +502,7 @@ impl FederationEngine {
     }
 
     pub fn current_studio_event_seq(&self) -> i64 {
-        self.studio_event_seq
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.studio_replay.lock().unwrap().head
     }
 
     pub fn public_key_b64(&self) -> String {
@@ -1073,18 +1073,19 @@ impl FederationEngine {
         project_id: Option<&str>,
         payload: &Value,
     ) {
-        let seq = self
-            .studio_event_seq
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        let _ = self.studio_events.send(studio_store::StudioLiveEvent {
-            seq,
+        let mut event = studio_store::StudioLiveEvent {
+            seq: 0,
             kind: kind.to_owned(),
             thread_id: thread_id.map(str::to_owned),
             project_id: project_id.map(str::to_owned),
             payload: payload.clone(),
             emitted_at: Utc::now(),
-        });
+        };
+        // Keep the publish inside this critical section so concurrent senders cannot
+        // reorder the live stream relative to the replay history.
+        let mut history = self.studio_replay.lock().unwrap();
+        history.append(&mut event);
+        let _ = self.studio_events.send(event);
     }
 }
 

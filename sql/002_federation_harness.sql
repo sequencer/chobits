@@ -393,6 +393,9 @@ CREATE TABLE IF NOT EXISTS fed_turn_attempts (
     created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER))
 );
 
+CREATE INDEX IF NOT EXISTS fed_turn_attempts_by_turn
+    ON fed_turn_attempts (turn_id, created_at);
+
 CREATE INDEX IF NOT EXISTS fed_turn_attempts_token_idx
     ON fed_turn_attempts (site_id, agent_token_hash)
     WHERE agent_token_hash IS NOT NULL;

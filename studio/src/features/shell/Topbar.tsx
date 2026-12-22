@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookOpen, Check, ChevronDown, Menu, PanelRight, Settings, X } from 'lucide-react';
+import { BookOpen, Check, ChevronDown, Menu, PanelRight, Settings, WifiOff, X } from 'lucide-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -26,6 +26,7 @@ export function Topbar({
   const t = useSliceT(SHELL_MESSAGES);
   const {
     viewer,
+    streamReconnecting,
     setViewer,
     identities,
     centerView,
@@ -129,6 +130,12 @@ export function Topbar({
       </div>
 
       <div className="gl-top-actions">
+        {streamReconnecting && (
+          <span className="gl-badge" role="status" aria-label={t('topbarReconnecting')} title={t('topbarReconnecting')}>
+            <WifiOff size={14} aria-hidden="true" />
+            <span className="gl-settings-label">{t('topbarReconnecting')}</span>
+          </span>
+        )}
         <div className="viewer-dropdown" ref={dropdownRef}>
           <button
             type="button"

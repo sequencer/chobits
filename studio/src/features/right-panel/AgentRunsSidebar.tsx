@@ -9,7 +9,9 @@ import {
   Scissors,
   Sparkles,
 } from 'lucide-react';
+import { ActivityReplay } from './ActivityReplay';
 import { useStudio } from '../../api/studioContext';
+import { needsRunFrames } from '../../api/runStream';
 import { resolveSelectedRunHelper } from '../../api/studioStore';
 import { Avatar } from '../../components/Avatar';
 import { translateRunStatus } from '../../i18n/common';
@@ -96,6 +98,7 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
     cancelAgentRun,
     reconcileAgentRun,
     hydrateRunFrames,
+    backendConnected,
     getThreadAccess,
     getIdentity,
   } = useStudio();
@@ -121,10 +124,10 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
   }, [thread.id]);
 
   useEffect(() => {
-    if (selectedRun?.turnId) {
+    if (selectedRun && needsRunFrames(selectedRun)) {
       hydrateRunFrames(thread.id, selectedRun.runId);
     }
-  }, [hydrateRunFrames, selectedRun?.runId, selectedRun?.turnId, thread.id]);
+  }, [hydrateRunFrames, selectedRun, thread.id]);
 
   useEffect(() => {
     if (!dropdownOpen) return;
@@ -765,6 +768,14 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
             </div>
           </div>
         </section>
+      )}
+
+      {backendConnected && selectedRun.turnId && selectedRun.attemptId && (
+        <ActivityReplay
+          key={selectedRun.attemptId}
+          turnId={selectedRun.turnId}
+          attemptId={selectedRun.attemptId}
+        />
       )}
 
       {/* 8. Context & Tool Events / Live Harness Frames */}

@@ -1611,6 +1611,121 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
 }
 
 #[tokio::test]
+async fn e2e_studio_sse_replay_cursor_filter_reboot_and_lag() {
+    use axum::body::{Body, BodyDataStream, to_bytes};
+    use axum::http::Request;
+    use tokio_stream::StreamExt;
+    use tower::ServiceExt;
+
+    async fn next_event(stream: &mut BodyDataStream) -> String {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("SSE event timeout")
+            .unwrap()
+            .unwrap();
+        String::from_utf8(chunk.to_vec()).unwrap()
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, _, handles) = spawn_local_site(tmp.path(), "replay", |_| {}).await;
+    engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+    let router = chobits::federation::http::routes(engine.clone());
+    let get = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-bob")
+    };
+    let bootstrap = router
+        .clone()
+        .oneshot(get("/fed/v1/studio/bootstrap").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&to_bytes(bootstrap.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let boot = engine.boot_id();
+    let seq = engine.current_studio_event_seq();
+    assert_eq!(value["bootId"], boot.to_string());
+    assert_eq!(value["currentSeq"], seq);
+    let subscribe = |last_id: Option<String>| {
+        let mut req = get(&format!("/fed/v1/studio/events?after={boot}:{seq}"));
+        if let Some(last_id) = last_id {
+            req = req.header("last-event-id", last_id);
+        }
+        router.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    let publish =
+        |payload: &str| engine.publish_studio_event("run_updated", None, None, &json!(payload));
+
+    // Events emitted before the first subscriber still replay with today's ACL.
+    publish("first");
+    engine.publish_studio_event("run_frames", Some("private"), None, &json!("hidden"));
+    publish("second");
+    let mut stream = subscribe(None)
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    let hello = next_event(&mut stream).await;
+    assert!(hello.contains("\"resume\":\"replayed\""));
+    assert!(hello.contains(&format!("id: {boot}:{seq}\n")));
+    let first = next_event(&mut stream).await;
+    assert!(first.contains("first"));
+    drop(stream);
+
+    // A reconnect during replay uses Last-Event-ID in preference to the bootstrap URL.
+    let mut stream = subscribe(Some(format!("{boot}:{}", seq + 1)))
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    assert!(
+        next_event(&mut stream)
+            .await
+            .contains(&format!("id: {boot}:{}\n", seq + 1))
+    );
+    publish("live");
+    assert!(next_event(&mut stream).await.contains("second"));
+    assert!(next_event(&mut stream).await.contains("live"));
+    drop(stream);
+
+    let mut stream = subscribe(Some(format!("{}:0", Uuid::new_v4())))
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    assert!(
+        next_event(&mut stream)
+            .await
+            .contains("\"resume\":\"resync\"")
+    );
+    let resync = next_event(&mut stream).await;
+    assert!(resync.contains("event: resync_required"));
+    assert!(resync.contains("boot_changed"));
+
+    // Current-thread Tokio: fill the broadcast channel without yielding to the receiver.
+    for _ in 0..300 {
+        publish("discarded");
+    }
+    let lagged = next_event(&mut stream).await;
+    assert!(lagged.contains("event: resync_required"));
+    assert!(lagged.contains("lagged"));
+    assert!(lagged.contains(&format!(
+        "id: {boot}:{}\n",
+        engine.current_studio_event_seq()
+    )));
+    publish("recovered");
+    assert!(next_event(&mut stream).await.contains("recovered"));
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
 async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |_| {}).await;
@@ -1822,28 +1937,29 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
         .await
         .unwrap();
 
-    worker_client
-        .checkpoint(
-            claimed.attempt_id,
-            &CheckpointRequest::Running {
-                checkpoint_seq: 1,
-                lease_seconds: 30,
-                acked_steer_seq: 0,
-                session_id: "sid-status-1".into(),
-                raw_frames: vec![],
-                status_events: vec![WorkerStatusEvent {
-                    id: Some("agy-step-1".into()),
-                    kind: "tool".into(),
-                    status: Some("running".into()),
-                    label: "run_command".into(),
-                    detail: "cargo test".into(),
-                    time: "2026-12-17T12:00:01Z".into(),
-                    duration_ms: None,
-                }],
-            },
-        )
-        .await
-        .unwrap();
+    // More transitions than fit in the merged summary, and enough raw frames
+    // to exercise multiple insert chunks. A retry must duplicate neither.
+    let batch = CheckpointRequest::Running {
+        checkpoint_seq: 1,
+        lease_seconds: 30,
+        acked_steer_seq: 0,
+        session_id: "sid-status-1".into(),
+        raw_frames: (1..=201).map(|i| format!("line {i}")).collect(),
+        status_events: (1..=201)
+            .map(|i| WorkerStatusEvent {
+                id: Some("agy-step-1".into()),
+                kind: "tool".into(),
+                status: Some("running".into()),
+                label: "run_command".into(),
+                detail: format!("cargo test {i}"),
+                time: "2026-12-17T12:00:01Z".into(),
+                duration_ms: None,
+            })
+            .collect(),
+    };
+    for _ in 0..2 {
+        worker_client.checkpoint(claimed.attempt_id, &batch).await.unwrap();
+    }
 
     let mut sse_buf = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1914,6 +2030,38 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     assert_eq!(evs[0]["id"], "agy-step-1");
     assert_eq!(evs[0]["status"], "done");
     assert_eq!(evs[0]["durationMs"], 512);
+
+    let history = format!(
+        "{url}/fed/v1/turns/{}/activities?attempt_id={}",
+        claimed.turn_id, claimed.attempt_id
+    );
+    let load_page = |after: u64| {
+        http.get(format!("{history}&after_seq={after}"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-owner")
+            .send()
+    };
+    let first: Value = load_page(0).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(first["activities"].as_array().unwrap().len(), 100);
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["activities"][0]["event"]["detail"], "cargo test 1");
+    assert_eq!(first["activities"][99]["activity_seq"], 100);
+    let tail: Value = load_page(200).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(tail["has_more"], false);
+    assert_eq!(tail["activities"].as_array().unwrap().len(), 3);
+    assert_eq!(tail["activities"][0]["event"]["detail"], "cargo test 201");
+    assert_eq!(tail["activities"][1]["event"]["status"], "done");
+    assert_eq!(tail["activities"][2]["event"]["status"], "completed");
+    assert_eq!(tail["activities"][2]["activity_seq"], 203);
+    let frames = engine.get_turn_frames(&owner, claimed.turn_id, None, 199).await.unwrap();
+    assert_eq!(frames.last_frame_seq, 201);
+    assert_eq!(frames.frames[1].raw_json, "line 201");
+    engine.ensure_human_user("idp", "sub-stranger", "stranger", "Stranger").await.unwrap();
+    let denied = http.get(&history)
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-stranger")
+        .send().await.unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
 
     for h in handles {
         h.abort();

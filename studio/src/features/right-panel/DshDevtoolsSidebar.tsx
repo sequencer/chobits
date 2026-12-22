@@ -31,6 +31,7 @@ import {
   type DevtoolsNetworkEntry,
 } from '../../api/devtoolsRecorder';
 import { useStudio } from '../../api/studioContext';
+import { needsRunFrames } from '../../api/runStream';
 import { PanelResizeHandle } from '../../components/PanelResizeHandle';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
@@ -255,10 +256,7 @@ export function DshDevtoolsSidebar({
   useEffect(() => {
     if (!backendConnected) return;
     for (const run of threadRuns) {
-      if (!run.turnId) continue;
-      const loaded = run.rawFrames?.length ?? 0;
-      const knownTotal = run.lastFrameSeq ?? 0;
-      if (loaded < knownTotal || (run.status === 'running' && loaded === 0)) {
+      if (needsRunFrames(run)) {
         hydrateRunFrames(thread.id, run.runId);
       }
     }
