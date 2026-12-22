@@ -1,0 +1,751 @@
+//! Shared wire types, UTF-8/JSON helpers, address parsing, and error definitions.
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use uuid::Uuid;
+
+pub const DEFAULT_LEASE_SECONDS: i64 = 30;
+pub const DEFAULT_WAIT_MS: u64 = 25_000;
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 5_000;
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 200;
+pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
+pub const DEFAULT_MAX_WARM_SESSIONS: usize = 8;
+pub const DEFAULT_SESSION_IDLE_TTL_SECS: u64 = 180;
+pub const HTTP_TIMEOUT_SECS: u64 = 40;
+
+pub const MAX_CHECKPOINT_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+pub const MAX_FRAME_LINE_BYTES: usize = 256 * 1024; // 256 KiB
+pub const MAX_PENDING_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+pub const MAX_SUMMARY_BYTES: usize = 16 * 1024; // 16 KiB
+pub const MAX_CHECKPOINT_BATCH_LINES: usize = 64;
+pub const MAX_PENDING_STATUS_EVENTS: usize = 256;
+pub const MAX_CHECKPOINT_STATUS_EVENTS: usize = 64;
+pub const MAX_STATUS_LABEL_BYTES: usize = 96;
+pub const MAX_STATUS_DETAIL_BYTES: usize = 240;
+
+pub const DEFAULT_RETRY_TIMEOUT_SECS: f64 = 15.0;
+pub const SHUTDOWN_TERMINAL_TIMEOUT_SECS: f64 = 3.0;
+pub const EXIT_PREFLIGHT_FAILED: i32 = 78;
+
+pub const VALID_PERMISSIONS: [&str; 3] = ["read-only", "workspace-write", "full-access"];
+
+#[derive(Debug, Error, Clone)]
+pub enum WorkerError {
+    #[error("Worker authentication failed: {0}")]
+    AuthFatal(String),
+    #[error("Worker preflight failed: {0}")]
+    Preflight(String),
+    #[error("Claim conflict (another live worker owns harness): {0}")]
+    ClaimConflict(String),
+    #[error("Lease terminated: {0}")]
+    LeaseTerminated(String),
+    #[error("Protocol error: {0}")]
+    Protocol(String),
+    #[error("Transient error: {0}")]
+    Transient(String),
+    #[error("Configuration error: {0}")]
+    Config(String),
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 & JSON helpers
+// ---------------------------------------------------------------------------
+
+/// Decode bytes with U+FFFD replacement on invalid UTF-8 sequences.
+pub fn decode_utf8_lossy(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+/// Truncate `text` so its UTF-8 encoding is `<= max_bytes` without splitting chars.
+pub fn truncate_valid_utf8(text: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// Serialize a value deterministically to compact UTF-8 JSON bytes.
+pub fn encode_checkpoint_json<T: Serialize>(obj: &T) -> Vec<u8> {
+    serde_json::to_vec(obj).expect("checkpoint serialization must not fail")
+}
+
+/// Return the exact UTF-8 wire byte length of `encode_checkpoint_json(obj)`.
+pub fn serialized_utf8_json_bytes<T: Serialize>(obj: &T) -> usize {
+    encode_checkpoint_json(obj).len()
+}
+
+pub fn utc_now_iso() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+fn collapse_ws_and_truncate(text: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for part in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    truncate_valid_utf8(&out, max_bytes)
+}
+
+/// Build a normalized v1 working-status event for checkpoint emission.
+pub fn make_status_event(
+    event_id: Option<&str>,
+    kind: &str,
+    status: &str,
+    label: &str,
+    detail: &str,
+    time_iso: Option<&str>,
+    duration_ms: Option<u64>,
+) -> WorkerStatusEvent {
+    let norm_kind = match kind.trim().to_ascii_lowercase().as_str() {
+        "tool" => "tool",
+        "thought" => "thought",
+        "response" => "response",
+        "blob" => "blob",
+        "mail" => "mail",
+        _ => "tool",
+    };
+    let norm_status = match status.trim().to_ascii_lowercase().as_str() {
+        "running" => "running",
+        "done" => "done",
+        "error" => "error",
+        _ => "running",
+    };
+    let norm_label = {
+        let s = collapse_ws_and_truncate(label, MAX_STATUS_LABEL_BYTES);
+        if s.is_empty() {
+            "working".to_owned()
+        } else {
+            s
+        }
+    };
+    let norm_detail = collapse_ws_and_truncate(detail, MAX_STATUS_DETAIL_BYTES);
+    let norm_time = time_iso
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(utc_now_iso);
+    let norm_id = event_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_valid_utf8(s, 128));
+
+    WorkerStatusEvent {
+        id: norm_id,
+        kind: norm_kind.to_owned(),
+        status: norm_status.to_owned(),
+        label: norm_label,
+        detail: norm_detail,
+        time: norm_time,
+        duration_ms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity & workspace helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ParsedAddress {
+    pub name: String,
+    pub site: String,
+    pub id: String,
+}
+
+impl ParsedAddress {
+    pub fn identity(&self) -> (&str, &str) {
+        (&self.site, &self.id)
+    }
+
+    pub fn identity_owned(&self) -> (String, String) {
+        (self.site.clone(), self.id.clone())
+    }
+
+    pub fn canonical(&self) -> String {
+        format!("{}@{}~{}", self.name, self.site, self.id)
+    }
+}
+
+/// Parse canonical `<name>@<site>~<id>` address into immutable components.
+pub fn parse_address(address: &str) -> Result<ParsedAddress, WorkerError> {
+    let raw = address.trim();
+    let Some((name, rest)) = raw.split_once('@') else {
+        return Err(WorkerError::Config(format!(
+            "Invalid canonical address (missing '@'): {address:?}"
+        )));
+    };
+    let Some((site, acct_id)) = rest.rsplit_once('~') else {
+        return Err(WorkerError::Config(format!(
+            "Invalid canonical address (missing '~'): {address:?}"
+        )));
+    };
+    if name.is_empty() || site.is_empty() || acct_id.is_empty() {
+        return Err(WorkerError::Config(format!(
+            "Invalid canonical address: {address:?}"
+        )));
+    }
+    Ok(ParsedAddress {
+        name: name.to_owned(),
+        site: site.to_owned(),
+        id: acct_id.to_owned(),
+    })
+}
+
+/// Match `server-spec.md` Section 6 workspace key slugification.
+pub fn slugify_workspace_key(key: &str) -> Result<String, WorkerError> {
+    let mut slug = String::with_capacity(key.len());
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            slug.push(ch);
+        } else if ch == '@' {
+            slug.push_str("_at_");
+        } else {
+            slug.push('_');
+        }
+    }
+    if slug.is_empty() || slug == "." || slug == ".." {
+        return Err(WorkerError::Config(format!(
+            "Invalid workspace key: {key:?}"
+        )));
+    }
+    Ok(slug)
+}
+
+// ---------------------------------------------------------------------------
+// Wire protocol structs (mirrors `src/federation/types.rs` & `worker-spec.md`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessBinding {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub worker_id: String,
+    #[serde(default)]
+    pub permission: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentManifest {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+fn default_empty_object() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Payload {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub request_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default = "default_empty_object")]
+    pub metadata: Value,
+}
+
+impl Default for Payload {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            model: None,
+            harness: None,
+            outcome: None,
+            turn_id: None,
+            request_message_id: None,
+            reasoning_effort: None,
+            metadata: default_empty_object(),
+        }
+    }
+}
+
+impl Payload {
+    pub fn metadata_map(&self) -> Option<&serde_json::Map<String, Value>> {
+        self.metadata.as_object()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrespondenceItem {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub origin_site: String,
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub delivery_role: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub payload: Payload,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentManifest>,
+    #[serde(default)]
+    pub issued_at: String,
+    #[serde(default)]
+    pub received_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadContextPost {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub in_reply_to: Option<u64>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentManifest>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionAuthorization {
+    #[serde(default)]
+    pub requested_override: Option<String>,
+    #[serde(default)]
+    pub authorized_perm: String,
+    #[serde(default)]
+    pub gate_approved: bool,
+    #[serde(default)]
+    pub escalation_authorized: bool,
+    #[serde(default)]
+    pub requester: String,
+    #[serde(default)]
+    pub authorized_at: String,
+    #[serde(default)]
+    pub agent_policy_version: u64,
+    #[serde(default)]
+    pub worker_policy_version: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSnapshot {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub origin_site: String,
+    #[serde(default)]
+    pub origin_message_id: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub target_address: String,
+    #[serde(default)]
+    pub conversation_address: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub content_hash: String,
+    #[serde(default)]
+    pub payload: Payload,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentManifest>,
+    #[serde(default)]
+    pub correspondence: Vec<CorrespondenceItem>,
+    #[serde(default)]
+    pub thread_context: Vec<ThreadContextPost>,
+    #[serde(default)]
+    pub omitted_thread_context_count: u64,
+    #[serde(default)]
+    pub studio_collaboration_note: bool,
+    #[serde(default)]
+    pub permission_auth: Option<PermissionAuthorization>,
+    #[serde(default)]
+    pub included_delivery_seqs: Vec<u64>,
+    #[serde(default)]
+    pub mailbox_cursor_after: u64,
+    #[serde(default)]
+    pub session_recovery_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimTurnRequest {
+    pub worker_id: String,
+    pub worker_instance_id: Uuid,
+    pub harness: String,
+    pub supports_steer: bool,
+    pub lease_seconds: i64,
+    pub wait_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimedTurn {
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub conversation_address: String,
+    #[serde(default)]
+    pub workspace_id: String,
+    #[serde(default)]
+    pub origin_site: String,
+    #[serde(default)]
+    pub origin_message_id: String,
+    #[serde(default)]
+    pub input_snapshot: InputSnapshot,
+    #[serde(default)]
+    pub harness_binding: HarnessBinding,
+    #[serde(default)]
+    pub agent_token: String,
+    #[serde(default)]
+    pub lease_expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerStatusEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub kind: String,
+    #[serde(default)]
+    pub status: String,
+    pub label: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub time: String,
+    #[serde(default, alias = "duration_ms", skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CheckpointRequest {
+    Running {
+        checkpoint_seq: u64,
+        lease_seconds: i64,
+        acked_steer_seq: u64,
+        session_id: String,
+        raw_frames: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_events: Vec<WorkerStatusEvent>,
+    },
+    Completed {
+        checkpoint_seq: u64,
+        acked_steer_seq: u64,
+        harness_binding: HarnessBinding,
+        raw_frames: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_events: Vec<WorkerStatusEvent>,
+        final_text: String,
+        summary: String,
+    },
+    Failed {
+        checkpoint_seq: u64,
+        acked_steer_seq: u64,
+        harness_binding: HarnessBinding,
+        raw_frames: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_events: Vec<WorkerStatusEvent>,
+        final_text: String,
+        summary: String,
+    },
+    Cancelled {
+        checkpoint_seq: u64,
+        acked_steer_seq: u64,
+        harness_binding: HarnessBinding,
+        raw_frames: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_events: Vec<WorkerStatusEvent>,
+        final_text: String,
+        summary: String,
+    },
+    SessionLost {
+        checkpoint_seq: u64,
+        acked_steer_seq: u64,
+        lost_session_id: String,
+        summary: String,
+    },
+}
+
+impl CheckpointRequest {
+    pub fn terminal(
+        outcome: TurnState,
+        checkpoint_seq: u64,
+        acked_steer_seq: u64,
+        harness_binding: HarnessBinding,
+        raw_frames: Vec<String>,
+        status_events: Vec<WorkerStatusEvent>,
+        final_text: String,
+        summary: String,
+    ) -> Self {
+        match outcome {
+            TurnState::Completed => Self::Completed {
+                checkpoint_seq,
+                acked_steer_seq,
+                harness_binding,
+                raw_frames,
+                status_events,
+                final_text,
+                summary,
+            },
+            TurnState::Cancelled => Self::Cancelled {
+                checkpoint_seq,
+                acked_steer_seq,
+                harness_binding,
+                raw_frames,
+                status_events,
+                final_text,
+                summary,
+            },
+            TurnState::Failed | TurnState::SessionLost => Self::Failed {
+                checkpoint_seq,
+                acked_steer_seq,
+                harness_binding,
+                raw_frames,
+                status_events,
+                final_text,
+                summary,
+            },
+        }
+    }
+
+    pub fn state_str(&self) -> &'static str {
+        match self {
+            Self::Running { .. } => "running",
+            Self::Completed { .. } => "completed",
+            Self::Failed { .. } => "failed",
+            Self::Cancelled { .. } => "cancelled",
+            Self::SessionLost { .. } => "session_lost",
+        }
+    }
+
+    pub fn checkpoint_seq(&self) -> u64 {
+        match self {
+            Self::Running { checkpoint_seq, .. }
+            | Self::Completed { checkpoint_seq, .. }
+            | Self::Failed { checkpoint_seq, .. }
+            | Self::Cancelled { checkpoint_seq, .. }
+            | Self::SessionLost { checkpoint_seq, .. } => *checkpoint_seq,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSteerDirective {
+    #[serde(default)]
+    pub steer_seq: u64,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub instruction: String,
+    #[serde(default)]
+    pub requested_by: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointResponse {
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub last_checkpoint_seq: u64,
+    #[serde(default)]
+    pub lease_expires_at: String,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub cancel_reason: Option<String>,
+    #[serde(default)]
+    pub steers: Vec<TurnSteerDirective>,
+}
+
+// ---------------------------------------------------------------------------
+// Adapter types (Section 7.1)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnState {
+    Completed,
+    Failed,
+    Cancelled,
+    SessionLost,
+}
+
+impl TurnState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::SessionLost => "session_lost",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnResult {
+    pub state: TurnState,
+    pub final_text: String,
+    pub summary: String,
+    pub harness_binding: HarnessBinding,
+}
+
+impl TurnResult {
+    pub fn failed(summary: impl Into<String>, harness_binding: HarnessBinding) -> Self {
+        Self {
+            state: TurnState::Failed,
+            final_text: String::new(),
+            summary: summary.into(),
+            harness_binding,
+        }
+    }
+
+    pub fn cancelled(summary: impl Into<String>, harness_binding: HarnessBinding) -> Self {
+        Self {
+            state: TurnState::Cancelled,
+            final_text: String::new(),
+            summary: summary.into(),
+            harness_binding,
+        }
+    }
+
+    pub fn session_lost(summary: impl Into<String>, harness_binding: HarnessBinding) -> Self {
+        Self {
+            state: TurnState::SessionLost,
+            final_text: String::new(),
+            summary: summary.into(),
+            harness_binding,
+        }
+    }
+
+    pub fn completed(
+        final_text: impl Into<String>,
+        summary: impl Into<String>,
+        harness_binding: HarnessBinding,
+    ) -> Self {
+        Self {
+            state: TurnState::Completed,
+            final_text: final_text.into(),
+            summary: summary.into(),
+            harness_binding,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+    Steer,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlEvent {
+    pub kind: ControlKind,
+    pub steer_seq: u64,
+    pub instruction: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_and_slug_helpers() {
+        let addr = parse_address("planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7").unwrap();
+        assert_eq!(addr.name, "planner");
+        assert_eq!(addr.site, "laptop");
+        assert_eq!(addr.id, "7c9e6679-7425-40de-944b-e07fc1f90ae7");
+        assert_eq!(
+            addr.canonical(),
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        );
+        assert!(parse_address("invalid").is_err());
+        assert!(parse_address("a@b").is_err());
+        assert!(parse_address("@site~id").is_err());
+
+        assert_eq!(slugify_workspace_key("a@b/c:d").unwrap(), "a_at_b_c_d");
+        assert!(slugify_workspace_key("").is_err());
+        assert!(slugify_workspace_key(".").is_err());
+        assert!(slugify_workspace_key("..").is_err());
+    }
+
+    #[test]
+    fn truncate_utf8_preserves_char_boundaries() {
+        let s = "hello🦀world";
+        assert_eq!(truncate_valid_utf8(s, 0), "");
+        assert_eq!(truncate_valid_utf8(s, 6), "hello");
+        assert_eq!(truncate_valid_utf8(s, 9), "hello🦀");
+        assert_eq!(truncate_valid_utf8(s, 100), s);
+    }
+
+    #[test]
+    fn checkpoint_request_wire_format() {
+        let ev = make_status_event(
+            Some("id-1"),
+            "tool",
+            "done",
+            "run_command",
+            "ls  -la",
+            Some("2026-01-01T00:00:00Z"),
+            Some(42),
+        );
+        let req = CheckpointRequest::Running {
+            checkpoint_seq: 1,
+            lease_seconds: 30,
+            acked_steer_seq: 0,
+            session_id: "s1".into(),
+            raw_frames: vec!["line".into()],
+            status_events: vec![ev],
+        };
+        let v: Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["state"], "running");
+        assert_eq!(v["status_events"][0]["durationMs"], 42);
+        assert_eq!(v["status_events"][0]["detail"], "ls -la");
+
+        let req_empty = CheckpointRequest::Running {
+            checkpoint_seq: 0,
+            lease_seconds: 30,
+            acked_steer_seq: 0,
+            session_id: "".into(),
+            raw_frames: vec![],
+            status_events: vec![],
+        };
+        let v2: Value = serde_json::to_value(&req_empty).unwrap();
+        assert!(v2.get("status_events").is_none());
+    }
+}

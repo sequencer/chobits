@@ -1,0 +1,850 @@
+//! Worker configuration loading, permission normalization, and workspace resolution.
+
+use crate::types::{
+    ClaimedTurn, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_SECONDS, DEFAULT_MAX_CONCURRENCY,
+    DEFAULT_MAX_WARM_SESSIONS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SESSION_IDLE_TTL_SECS,
+    WorkerError, parse_address, slugify_workspace_key,
+};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+/// Expand leading `~` or `~/` using `HOME`.
+pub fn expand_user(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// Normalize permission strings into `"read-only" | "workspace-write" | "full-access" | None`.
+///
+/// Empty string, None, `"default"`, and `"inherit"` return `Ok(None)`.
+/// Unknown or non-string values return `Err(WorkerError::Config(_))`.
+pub fn normalize_permission(raw: Option<&str>) -> Result<Option<String>, WorkerError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let norm = s.trim().to_ascii_lowercase().replace('_', "-");
+    match norm.as_str() {
+        "" | "default" | "inherit" => Ok(None),
+        "read-only" | "readonly" | "read" | "ro" => Ok(Some("read-only".to_owned())),
+        "workspace-write" | "write" | "rw" => Ok(Some("workspace-write".to_owned())),
+        "full-access" | "danger-full-access" | "full" | "admin" => {
+            Ok(Some("full-access".to_owned()))
+        }
+        _ => Err(WorkerError::Config(format!("Unknown permission tier: {s:?}"))),
+    }
+}
+
+pub fn normalize_permission_value(raw: Option<&Value>) -> Result<Option<String>, WorkerError> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => normalize_permission(Some(s.as_str())),
+        Some(other) => Err(WorkerError::Config(format!(
+            "Invalid permission value (expected string): {other}"
+        ))),
+    }
+}
+
+pub fn codex_sandbox_for_permission(permission: Option<&str>) -> Result<&'static str, WorkerError> {
+    match normalize_permission(permission)?.as_deref() {
+        Some("workspace-write") => Ok("workspace-write"),
+        Some("full-access") => Ok("danger-full-access"),
+        _ => Ok("read-only"),
+    }
+}
+
+pub fn omp_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
+    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
+    let mut base = vec!["--mode".to_owned(), "rpc".to_owned()];
+    if norm == "read-only" {
+        base.push("--tools".to_owned());
+        base.push("read,grep,find,ls".to_owned());
+    }
+    Ok(base)
+}
+
+pub fn agy_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
+    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
+    let mut base = vec![
+        "--input-format".to_owned(),
+        "text".to_owned(),
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+        "--disable-slash-commands".to_owned(),
+    ];
+    match norm.as_str() {
+        "full-access" => {
+            base.extend(["--mode", "auto", "--dangerously-skip-permissions"].into_iter().map(str::to_owned));
+        }
+        "workspace-write" => {
+            base.extend(
+                ["--mode", "accept-edits", "--dangerously-skip-permissions"]
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+        }
+        _ => {
+            base.extend(["--mode", "plan"].into_iter().map(str::to_owned));
+        }
+    }
+    Ok(base)
+}
+
+fn trimmed_env(env: &HashMap<String, String>, name: &str) -> Option<String> {
+    env.get(name)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn trimmed_value(val: Option<&Value>) -> Option<String> {
+    match val {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Some(other) => {
+            let s = other.to_string();
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+    }
+}
+
+fn parse_path_list(
+    env: &HashMap<String, String>,
+    env_name: &str,
+    cfg_val: Option<&Value>,
+    default: &[String],
+    do_expand_user: bool,
+) -> Result<Vec<String>, WorkerError> {
+    let items: Vec<String> = if let Some(raw) = env.get(env_name) {
+        raw.split(':')
+            .filter(|p| !p.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    } else if let Some(val) = cfg_val {
+        match val {
+            Value::Null => default.to_vec(),
+            Value::String(s) => s
+                .split(':')
+                .filter(|p| !p.is_empty())
+                .map(ToOwned::to_owned)
+                .collect(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) if !s.is_empty() => Some(s.clone()),
+                    Value::Null => None,
+                    other => {
+                        let s = other.to_string();
+                        (!s.is_empty()).then_some(s)
+                    }
+                })
+                .collect(),
+            other => {
+                return Err(WorkerError::Config(format!(
+                    "Invalid path list configuration for {env_name}: {other}"
+                )));
+            }
+        }
+    } else {
+        default.to_vec()
+    };
+
+    if do_expand_user {
+        Ok(items
+            .into_iter()
+            .map(|p| expand_user(&p).to_string_lossy().into_owned())
+            .collect())
+    } else {
+        Ok(items)
+    }
+}
+
+fn parse_int_setting(
+    env: &HashMap<String, String>,
+    env_name: &str,
+    cfg_val: Option<&Value>,
+    default: i64,
+    minimum: i64,
+) -> Result<i64, WorkerError> {
+    let val = if let Some(raw) = trimmed_env(env, env_name) {
+        raw.parse::<i64>().map_err(|_| {
+            WorkerError::Config(format!("Invalid integer setting for {env_name}: {raw:?}"))
+        })?
+    } else if let Some(v) = cfg_val {
+        match v {
+            Value::Null => default,
+            Value::Bool(_) => {
+                return Err(WorkerError::Config(format!(
+                    "Invalid integer setting for {env_name}: {v}"
+                )));
+            }
+            Value::Number(n) => n.as_i64().ok_or_else(|| {
+                WorkerError::Config(format!("Invalid integer setting for {env_name}: {v}"))
+            })?,
+            Value::String(s) => s.trim().parse::<i64>().map_err(|_| {
+                WorkerError::Config(format!("Invalid integer setting for {env_name}: {s:?}"))
+            })?,
+            other => {
+                return Err(WorkerError::Config(format!(
+                    "Invalid integer setting for {env_name}: {other}"
+                )));
+            }
+        }
+    } else {
+        default
+    };
+
+    if val < minimum {
+        return Err(WorkerError::Config(format!(
+            "Setting {env_name} must be >= {minimum}, got {val}"
+        )));
+    }
+    Ok(val)
+}
+
+/// Load optional JSON configuration pointed to by `CHOBITS_CONFIG_FILE`.
+pub fn load_file_settings(env: &HashMap<String, String>) -> Result<Map<String, Value>, WorkerError> {
+    let path = env
+        .get("CHOBITS_CONFIG_FILE")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if path.is_empty() {
+        return Ok(Map::new());
+    }
+    let raw = fs::read_to_string(path).map_err(|e| {
+        WorkerError::Config(format!("Failed to read CHOBITS_CONFIG_FILE {path:?}: {e}"))
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        WorkerError::Config(format!("Failed to parse CHOBITS_CONFIG_FILE {path:?}: {e}"))
+    })?;
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(WorkerError::Config(format!(
+            "CHOBITS_CONFIG_FILE must contain a JSON object: {path}"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    pub harness_name: String,
+    pub worker_id: String,
+    pub server_url: String,
+    pub token: Option<String>,
+    pub state_dir: Option<String>,
+    pub workspaces_dir: Option<String>,
+    pub default_permission: String,
+    pub harness_permission: Option<String>,
+    pub heartbeat_interval_ms: u64,
+    pub poll_interval_ms: u64,
+    pub lease_seconds: i64,
+    pub max_concurrency: usize,
+    pub max_warm_sessions: usize,
+    pub session_idle_ttl_secs: u64,
+    pub working_dir: PathBuf,
+    pub bwrap_bin: Option<String>,
+    pub sandbox_mask_paths: Vec<String>,
+    pub harness_state_dirs: Vec<String>,
+    pub file_cfg: Map<String, Value>,
+}
+
+impl WorkerConfig {
+    pub fn test_default(harness_name: impl Into<String>, server_url: impl Into<String>) -> Self {
+        let h = harness_name.into();
+        Self {
+            worker_id: format!("chobits-{h}"),
+            harness_name: h,
+            server_url: server_url.into().trim_end_matches('/').to_owned(),
+            token: None,
+            state_dir: None,
+            workspaces_dir: None,
+            default_permission: "full-access".to_owned(),
+            harness_permission: None,
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
+            lease_seconds: DEFAULT_LEASE_SECONDS,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            max_warm_sessions: DEFAULT_MAX_WARM_SESSIONS,
+            session_idle_ttl_secs: DEFAULT_SESSION_IDLE_TTL_SECS,
+            working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            bwrap_bin: None,
+            sandbox_mask_paths: vec!["/run/spire".to_owned(), "/run/openbao".to_owned()],
+            harness_state_dirs: Vec::new(),
+            file_cfg: Map::new(),
+        }
+    }
+
+    pub fn heartbeat_interval(&self) -> Duration {
+        Duration::from_millis(self.heartbeat_interval_ms)
+    }
+
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_millis(self.poll_interval_ms)
+    }
+
+    pub fn worker_section(&self) -> Option<&Map<String, Value>> {
+        self.file_cfg.get("worker").and_then(Value::as_object)
+    }
+}
+
+/// Resolve configuration from process environment -> `CHOBITS_CONFIG_FILE` -> defaults.
+pub fn load_worker_config(
+    default_harness: &str,
+    default_harness_state_dirs: Option<&[String]>,
+) -> Result<WorkerConfig, WorkerError> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    load_worker_config_from_env(default_harness, default_harness_state_dirs, &env, cwd)
+}
+
+pub fn load_worker_config_from_env(
+    default_harness: &str,
+    default_harness_state_dirs: Option<&[String]>,
+    env: &HashMap<String, String>,
+    working_dir: PathBuf,
+) -> Result<WorkerConfig, WorkerError> {
+    let file_cfg = load_file_settings(env)?;
+    let empty_map = Map::new();
+    let wcfg = match file_cfg.get("worker") {
+        None | Some(Value::Null) => &empty_map,
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(WorkerError::Config(
+                "Config file 'worker' section must be a JSON object".into(),
+            ));
+        }
+    };
+    let scfg = match file_cfg.get("sandbox") {
+        None | Some(Value::Null) => &empty_map,
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(WorkerError::Config(
+                "Config file 'sandbox' section must be a JSON object".into(),
+            ));
+        }
+    };
+
+    let harness_name = trimmed_env(env, "CHOBITS_HARNESS_NAME")
+        .or_else(|| trimmed_value(wcfg.get("harness_name")))
+        .unwrap_or_else(|| default_harness.to_owned());
+
+    let worker_id = trimmed_env(env, "CHOBITS_WORKER_ID")
+        .or_else(|| trimmed_value(wcfg.get("id")))
+        .unwrap_or_else(|| format!("chobits-{harness_name}"));
+
+    let server_url = trimmed_env(env, "CHOBITS_SERVER_URL")
+        .or_else(|| trimmed_value(wcfg.get("server_url")))
+        .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned())
+        .trim_end_matches('/')
+        .to_owned();
+
+    let token = if env.contains_key("CHOBITS_WORKER_TOKEN") {
+        trimmed_env(env, "CHOBITS_WORKER_TOKEN")
+    } else {
+        trimmed_value(wcfg.get("token"))
+    };
+
+    let state_dir = if env.contains_key("CHOBITS_STATE_DIR") {
+        trimmed_env(env, "CHOBITS_STATE_DIR")
+    } else {
+        trimmed_value(wcfg.get("state_dir"))
+    };
+
+    let workspaces_dir = if env.contains_key("CHOBITS_WORKSPACES_DIR") {
+        trimmed_env(env, "CHOBITS_WORKSPACES_DIR")
+    } else {
+        trimmed_value(wcfg.get("workspaces_dir"))
+    };
+
+    let file_perm = match wcfg.get("permission") {
+        None | Some(Value::Null) => None,
+        Some(v) => normalize_permission_value(Some(v))?,
+    };
+    let env_perm = match env.get("CHOBITS_AGENT_PERMISSION") {
+        None => None,
+        Some(s) => normalize_permission(Some(s.as_str()))?,
+    };
+    let default_permission = env_perm
+        .or(file_perm)
+        .unwrap_or_else(|| "full-access".to_owned());
+
+    let heartbeat_interval_ms = parse_int_setting(
+        env,
+        "CHOBITS_HEARTBEAT_INTERVAL_MS",
+        wcfg.get("heartbeat_interval_ms"),
+        DEFAULT_HEARTBEAT_INTERVAL_MS as i64,
+        1,
+    )? as u64;
+    let poll_interval_ms = parse_int_setting(
+        env,
+        "CHOBITS_POLL_INTERVAL_MS",
+        wcfg.get("poll_interval_ms"),
+        DEFAULT_POLL_INTERVAL_MS as i64,
+        1,
+    )? as u64;
+    let max_concurrency = parse_int_setting(
+        env,
+        "CHOBITS_WORKER_MAX_CONCURRENCY",
+        wcfg.get("max_concurrency"),
+        DEFAULT_MAX_CONCURRENCY as i64,
+        1,
+    )? as usize;
+    let max_warm_sessions = parse_int_setting(
+        env,
+        "CHOBITS_MAX_WARM_SESSIONS",
+        wcfg.get("max_warm_sessions"),
+        DEFAULT_MAX_WARM_SESSIONS as i64,
+        0,
+    )? as usize;
+    let session_idle_ttl_secs = parse_int_setting(
+        env,
+        "CHOBITS_SESSION_IDLE_TTL_SECS",
+        wcfg.get("session_idle_ttl_secs"),
+        DEFAULT_SESSION_IDLE_TTL_SECS as i64,
+        1,
+    )? as u64;
+
+    let bwrap_bin = if env.contains_key("CHOBITS_BWRAP_BIN") {
+        trimmed_env(env, "CHOBITS_BWRAP_BIN")
+    } else {
+        trimmed_value(scfg.get("bwrap_bin"))
+    };
+
+    let default_masks = vec!["/run/spire".to_owned(), "/run/openbao".to_owned()];
+    let sandbox_mask_paths = parse_path_list(
+        env,
+        "CHOBITS_SANDBOX_MASK_PATHS",
+        scfg.get("mask_paths"),
+        &default_masks,
+        false,
+    )?;
+
+    let state_dir_defaults: Vec<String> = if let Some(explicit) = default_harness_state_dirs {
+        explicit.to_vec()
+    } else {
+        match harness_name.as_str() {
+            "codex" => vec!["~/.codex".to_owned()],
+            "agy" => vec!["~/.gemini/antigravity-cli".to_owned()],
+            "omp" | "oh-my-pi" => vec!["~/.omp".to_owned()],
+            _ => Vec::new(),
+        }
+    };
+
+    let harness_state_dirs = parse_path_list(
+        env,
+        "CHOBITS_HARNESS_STATE_DIRS",
+        scfg.get("harness_state_dirs"),
+        &state_dir_defaults,
+        true,
+    )?;
+
+    let config = WorkerConfig {
+        harness_name,
+        worker_id,
+        server_url,
+        token,
+        state_dir,
+        workspaces_dir,
+        default_permission,
+        harness_permission: None,
+        heartbeat_interval_ms,
+        poll_interval_ms,
+        lease_seconds: DEFAULT_LEASE_SECONDS,
+        max_concurrency,
+        max_warm_sessions,
+        session_idle_ttl_secs,
+        working_dir,
+        bwrap_bin,
+        sandbox_mask_paths,
+        harness_state_dirs,
+        file_cfg,
+    };
+    validate_worker_paths(&config)?;
+    Ok(config)
+}
+
+/// Find an executable on `PATH` (or verify explicit path if it contains a separator).
+pub fn which(name_or_path: &str) -> Option<PathBuf> {
+    let trimmed = name_or_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if trimmed.contains('/') || trimmed.contains(std::path::MAIN_SEPARATOR) {
+        return is_executable_file(path).then(|| path.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(trimmed);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+fn lexists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn abs_normalize(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+pub fn realpath_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = abs_normalize(path);
+    let mut missing = Vec::new();
+    let mut cur = abs.as_path();
+    while !lexists(cur) {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    let mut resolved = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in missing.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn validate_dir_or_creatable(path_val: &str, label: &str) -> Result<(), WorkerError> {
+    if path_val.contains('\0') {
+        return Err(WorkerError::Config(format!(
+            "Invalid {label}: contains NUL byte"
+        )));
+    }
+    let expanded = expand_user(path_val);
+    if lexists(&expanded) {
+        if !expanded.is_dir() {
+            return Err(WorkerError::Config(format!(
+                "Invalid {label}: '{}' exists and is not a directory",
+                expanded.display()
+            )));
+        }
+        return Ok(());
+    }
+    let mut cur = abs_normalize(&expanded);
+    while !lexists(&cur) {
+        match cur.parent() {
+            Some(p) if p != cur => cur = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    if lexists(&cur) && !cur.is_dir() {
+        return Err(WorkerError::Config(format!(
+            "Invalid {label}: parent '{}' is not a directory",
+            cur.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Validate configured worker and sandbox paths at startup (`worker-spec.md` §2.1).
+pub fn validate_worker_paths(config: &WorkerConfig) -> Result<(), WorkerError> {
+    if let Some(raw_bwrap) = &config.bwrap_bin {
+        let bwrap = raw_bwrap.trim();
+        if bwrap.contains('\0') {
+            return Err(WorkerError::Config(
+                "Invalid bwrap_bin: contains NUL byte".into(),
+            ));
+        }
+        if !bwrap.is_empty() {
+            if bwrap.contains('/') {
+                if !is_executable_file(Path::new(bwrap)) {
+                    return Err(WorkerError::Config(format!(
+                        "Invalid bwrap_bin '{bwrap}': does not exist or is not executable"
+                    )));
+                }
+            } else if which(bwrap).is_none() {
+                return Err(WorkerError::Config(format!(
+                    "Invalid bwrap_bin '{bwrap}': not found on PATH"
+                )));
+            }
+        }
+    }
+
+    if let Some(sd) = config.state_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_dir_or_creatable(sd, "state_dir")?;
+    }
+    if let Some(wd) = config.workspaces_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_dir_or_creatable(wd, "workspaces_dir")?;
+    }
+    let ws_root = resolve_workspaces_root(config);
+    validate_dir_or_creatable(&ws_root.to_string_lossy(), "workspaces_root")?;
+
+    for mp in &config.sandbox_mask_paths {
+        if mp.contains('\0') {
+            return Err(WorkerError::Config(
+                "Invalid sandbox_mask_paths entry: contains NUL byte".into(),
+            ));
+        }
+    }
+    for hdir in &config.harness_state_dirs {
+        if hdir.contains('\0') {
+            return Err(WorkerError::Config(
+                "Invalid harness_state_dirs entry: contains NUL byte".into(),
+            ));
+        }
+        let expanded = expand_user(hdir);
+        if lexists(&expanded) && !expanded.is_dir() {
+            return Err(WorkerError::Config(format!(
+                "Invalid harness_state_dirs entry '{}': exists and is not a directory",
+                expanded.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve canonical absolute workspaces root directory.
+pub fn resolve_workspaces_root(config: &WorkerConfig) -> PathBuf {
+    let raw = if let Some(wd) = config.workspaces_dir.as_deref().filter(|s| !s.is_empty()) {
+        expand_user(wd)
+    } else if let Some(sd) = config.state_dir.as_deref().filter(|s| !s.is_empty()) {
+        expand_user(sd).join("workspaces")
+    } else {
+        config.working_dir.join(".chobits").join("workspaces")
+    };
+    realpath_best_effort(&raw)
+}
+
+/// Resolve and create (`0700`) the server-authoritative Turn workspace directory.
+pub fn resolve_turn_workspace(
+    config: &WorkerConfig,
+    claimed: &ClaimedTurn,
+) -> Result<PathBuf, WorkerError> {
+    let thread_id = claimed
+        .input_snapshot
+        .payload
+        .metadata_map()
+        .and_then(|m| m.get("studio_thread_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let workspace_key = if let Some(tid) = thread_id {
+        tid.to_owned()
+    } else {
+        let addr = parse_address(&claimed.conversation_address)?;
+        let ws_id = claimed.workspace_id.trim();
+        if ws_id.is_empty() {
+            return Err(WorkerError::Config(
+                "ClaimedTurn missing workspace_id for direct-mail workspace".into(),
+            ));
+        }
+        format!("conv-{}-{ws_id}", addr.site)
+    };
+
+    let slug = slugify_workspace_key(&workspace_key)?;
+    let root = resolve_workspaces_root(config);
+    let dir_path = root.join(slug);
+    fs::create_dir_all(&root).map_err(|e| {
+        WorkerError::Config(format!(
+            "Failed to create workspaces root '{}': {e}",
+            root.display()
+        ))
+    })?;
+    fs::create_dir_all(&dir_path).map_err(|e| {
+        WorkerError::Config(format!(
+            "Failed to create turn workspace '{}': {e}",
+            dir_path.display()
+        ))
+    })?;
+    fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        WorkerError::Config(format!(
+            "Failed to chmod 0700 turn workspace '{}': {e}",
+            dir_path.display()
+        ))
+    })?;
+    Ok(dir_path)
+}
+
+/// Resolve server-authoritative permission tier with startup-validated fallback.
+pub fn resolve_effective_permission(
+    config: &WorkerConfig,
+    claimed: &ClaimedTurn,
+) -> Result<String, WorkerError> {
+    let meta = claimed.input_snapshot.payload.metadata_map();
+    if let Some(m) = meta {
+        if let Some(p) = normalize_permission_value(m.get("permission"))? {
+            return Ok(p);
+        }
+        if let Some(s) = normalize_permission_value(m.get("sandbox_mode"))? {
+            return Ok(s);
+        }
+    }
+    if let Some(p) = normalize_permission(config.harness_permission.as_deref())? {
+        return Ok(p);
+    }
+    if let Some(p) = normalize_permission(Some(config.default_permission.as_str()))? {
+        return Ok(p);
+    }
+    Ok("full-access".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn permission_normalization_and_flags() {
+        assert_eq!(normalize_permission(None).unwrap(), None);
+        assert_eq!(normalize_permission(Some("  ")).unwrap(), None);
+        assert_eq!(normalize_permission(Some("default")).unwrap(), None);
+        assert_eq!(normalize_permission(Some("inherit")).unwrap(), None);
+        assert_eq!(
+            normalize_permission(Some("RO")).unwrap().as_deref(),
+            Some("read-only")
+        );
+        assert_eq!(
+            normalize_permission(Some("workspace_write"))
+                .unwrap()
+                .as_deref(),
+            Some("workspace-write")
+        );
+        assert_eq!(
+            normalize_permission(Some("danger-full-access"))
+                .unwrap()
+                .as_deref(),
+            Some("full-access")
+        );
+        assert!(normalize_permission(Some("yolo")).is_err());
+
+        assert_eq!(
+            codex_sandbox_for_permission(Some("full-access")).unwrap(),
+            "danger-full-access"
+        );
+        assert_eq!(
+            omp_flags_for_permission(Some("read-only")).unwrap(),
+            vec!["--mode", "rpc", "--tools", "read,grep,find,ls"]
+        );
+        assert_eq!(
+            agy_flags_for_permission(Some("workspace-write")).unwrap(),
+            vec![
+                "--input-format",
+                "text",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--mode",
+                "accept-edits",
+                "--dangerously-skip-permissions",
+            ]
+        );
+    }
+
+    #[test]
+    fn config_precedence_and_fail_fast_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("cfg.json");
+        fs::write(
+            &cfg_path,
+            serde_json::to_string(&json!({
+                "worker": {
+                    "id": "file-worker",
+                    "server_url": "http://file:9000/",
+                    "permission": "workspace-write",
+                    "max_concurrency": 2,
+                    "harness_name": "codex"
+                },
+                "sandbox": {
+                    "mask_paths": ["/etc/secret"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CHOBITS_CONFIG_FILE".into(),
+            cfg_path.to_string_lossy().into_owned(),
+        );
+        env.insert("CHOBITS_WORKER_ID".into(), "env-worker".into());
+        let cfg = load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf())
+            .unwrap();
+        assert_eq!(cfg.worker_id, "env-worker");
+        assert_eq!(cfg.server_url, "http://file:9000");
+        assert_eq!(cfg.default_permission, "workspace-write");
+        assert_eq!(cfg.max_concurrency, 2);
+        assert_eq!(cfg.sandbox_mask_paths, vec!["/etc/secret"]);
+
+        env.insert("CHOBITS_AGENT_PERMISSION".into(), "invalid-tier".into());
+        assert!(
+            load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).is_err()
+        );
+    }
+
+    #[test]
+    fn turn_workspace_creates_0700_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
+        cfg.workspaces_dir = Some(dir.path().join("ws").to_string_lossy().into_owned());
+
+        let mut claimed = ClaimedTurn::default();
+        claimed.conversation_address = "planner@site1~uuid-1".into();
+        claimed.workspace_id = "ws-uuid-1".into();
+        let direct = resolve_turn_workspace(&cfg, &claimed).unwrap();
+        assert!(direct.ends_with("conv-site1-ws-uuid-1"));
+        assert_eq!(
+            fs::metadata(&direct).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        claimed.input_snapshot.payload.metadata = json!({ "studio_thread_id": "th-abc" });
+        let thread = resolve_turn_workspace(&cfg, &claimed).unwrap();
+        assert!(thread.ends_with("th-abc"));
+    }
+}

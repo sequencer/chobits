@@ -49,7 +49,7 @@ A **Chobits worker** is a supervised OS process that executes queued AI agent tu
 
 1. **OS Process Roles:**
    - **Site Server Process:** `1` OS process per site.
-   - **Worker Process (`chobits-worker-<harness>`):** Strictly `1` long-lived OS process per `harness` on the site (`1 Worker Process : 1 harness`).
+   - **Worker Process (`<harness>-chan`):** Strictly `1` long-lived OS process per `harness` on the site (`1 Worker Process : 1 harness`).
    - **Harness Child Process *(subprocess adapters: `codex`, `omp`, `agy`)*:** Child OS processes spawned on demand by the Worker Process (inside `bwrap` when configured), executing one Turn at a time over stdio/RPC.
 2. **Bounded Live Children:** `live_children <= max_concurrency + max_warm_sessions`.
 3. **Conversation Runtime States:** Each Conversation is **`Active`** (executing a leased Attempt), **`Warm-Idle`** (holding an idle pooled child process up to `max_warm_sessions` and `session_idle_ttl_secs`), or **`Sleeping`** (`0` OS processes, `0` bytes harness RAM).
@@ -67,7 +67,7 @@ A **Chobits worker** is a supervised OS process that executes queued AI agent tu
 
 ### 2.1 Binary Discovery & Lifecycle
 
-- **Executable name:** `chobits-worker-<harness>` (or explicit path configured in `site.workers.entries[].wrapper`). Must be executable and discoverable via `$PATH` or the `workers/` directory.
+- **Executable name:** `<harness>-chan` (or explicit path configured in `site.workers.entries[].wrapper`). Must be executable and discoverable via `$PATH` or `workers/target/{debug,release}`.
 - **Startup mode:** Validate all configuration (failing fast with non-zero exit on invalid `worker.permission` / `CHOBITS_AGENT_PERMISSION` values or invalid paths), then continuously long-poll `POST /fed/v1/worker/claim` until terminated.
 - **Signals (`SIGINT` / `SIGTERM`):**
   1. Immediately set `shutting_down = true` so the claim loop stops issuing new `/claim` requests.
@@ -351,7 +351,7 @@ struct AttemptCheckpointer:
                 return   // Ignore empty or redundant session_id updates
             pending_session_id = s
 
-    // The Python worker batches ordinary progress on its 100 ms default tick.
+    // `chobits-core` batches ordinary progress on its 100 ms default tick.
     // Wake early on session binding, 64 frames, 2 MiB of buffered frame bytes,
     // or 64 status updates. Terminal checkpoints drain trailing data immediately.
     // Adjacent running updates for the same step ID and kind may coalesce.
@@ -841,7 +841,7 @@ function resolve_effective_permission(config: WorkerConfig, claimed: ClaimedTurn
 
 ### 5.4 `/btw` Ephemeral Side-Query Wrapper
 
-All workers wrap execution with `BtwWorkerWrapper` (`workers/chobits_worker.py`) to handle Studio UI ephemeral side queries without mutating the Conversation's bound native session or warm pool:
+All workers wrap execution with `BtwWorkerWrapper` (`workers/crates/chobits-core/src/runtime.rs`) to handle Studio UI ephemeral side queries without mutating the Conversation's bound native session or warm pool:
 
 - **Detection:** Triggered when `metadata.studio_wake_mode` is one of `summary_refresh`, `btw`, `next_prompt`, `suggest_next_prompt`, `prompt_guess`, `quote_ask`, `btw_quote`; when `metadata.btw == true`, `metadata.turn_mode == "btw"`, or `metadata.ephemeral == true`; or when the prompt text starts with `/btw` (optionally preceded by `@mention` tokens).
 - **Invariants:** Forces `effective_permission = "read-only"`, sets `AttemptCheckpointer(preserve_session=True)` (suppressing `bind_session()` updates and pinning terminal `harness_binding.session_id` / `permission` to `ClaimedTurn.harness_binding`), never acquires or releases `WarmSessionPool` entries, and never commits `"session_lost"` (converting unavailable sessions to `"failed"`).

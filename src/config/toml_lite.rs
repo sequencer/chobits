@@ -981,7 +981,7 @@ workspaces_dir = '/var/lib/chobits/workspaces'
 [[site.workers.entries]]
 name = "claude-code"
 harness = "claude-code"
-wrapper = "chobits-worker-claude"
+wrapper = "claude-chan"
 enabled = true
 env = { ANTHROPIC_MODEL = "claude-sonnet-4-5", RUST_LOG = "info" }
 

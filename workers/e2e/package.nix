@@ -13,7 +13,7 @@ let
     fileset = lib.fileset.fileFilter (file: file.hasExt "py") ./.;
   };
 in
-runCommand "chobits-python-workers-e2e"
+runCommand "chobits-workers-e2e"
   {
     nativeBuildInputs = [
       chobits

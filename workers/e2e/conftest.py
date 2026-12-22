@@ -1,4 +1,4 @@
-"""Pytest fixtures for black-box Python worker E2E tests against a live `chobits` server."""
+"""Pytest fixtures for black-box worker E2E tests against a live `chobits` server."""
 
 from __future__ import annotations
 
@@ -42,18 +42,23 @@ def resolve_chobits_bin() -> Path:
             raise FileNotFoundError(f"CHOBITS_BIN does not exist: {path}")
         return path
 
-    target_root = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
-    for profile in ("debug", "release"):
-        candidate = target_root / profile / "chobits"
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
+    target_roots: list[Path] = []
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        target_roots.append(Path(env_target))
+    target_roots.append(REPO_ROOT / "target")
+    for target_root in target_roots:
+        for profile in ("debug", "release"):
+            candidate = target_root / profile / "chobits"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
 
     found = shutil.which("chobits")
     if found:
         return Path(found)
 
     raise RuntimeError(
-        "Could not locate `chobits` binary via CHOBITS_BIN, target/{debug,release}/chobits, or PATH"
+        "Could not locate `chobits` binary via CHOBITS_BIN, CARGO_TARGET_DIR, target/{debug,release}/chobits, or PATH"
     )
 
 
@@ -65,16 +70,23 @@ def resolve_worker_command(worker_bin_name: str) -> tuple[list[str], dict[str, s
             raise FileNotFoundError(f"Worker binary missing in CHOBITS_WORKERS_BIN_DIR: {candidate}")
         return [str(candidate)], {}
 
-    repo_script = WORKERS_DIR / worker_bin_name
-    if repo_script.is_file():
-        return [sys.executable, str(repo_script)], {"PYTHONPATH": str(WORKERS_DIR)}
+    target_roots: list[Path] = []
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        target_roots.append(Path(env_target))
+    target_roots.append(WORKERS_DIR / "target")
+    for target_root in target_roots:
+        for profile in ("debug", "release"):
+            candidate = target_root / profile / worker_bin_name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return [str(candidate)], {}
 
     found = shutil.which(worker_bin_name)
     if found:
         return [found], {}
 
     raise RuntimeError(
-        f"Could not locate {worker_bin_name} via CHOBITS_WORKERS_BIN_DIR, {WORKERS_DIR}, or PATH"
+        f"Could not locate {worker_bin_name} via CHOBITS_WORKERS_BIN_DIR, CARGO_TARGET_DIR, {WORKERS_DIR}/target/{{debug,release}}, or PATH"
     )
 
 

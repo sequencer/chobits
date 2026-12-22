@@ -242,7 +242,7 @@ let
             else
               "codex";
           defaultText = lib.literalExpression ''if codexPackage != null then "''${codexPackage}/bin/codex" else "codex"'';
-          description = "Executable invoked by `chobits-worker-codex` (`CHOBITS_CODEX_BIN`).";
+          description = "Executable invoked by `codex-chan` (`CHOBITS_CODEX_BIN`).";
         };
 
         codexHome = lib.mkOption {
@@ -256,7 +256,7 @@ let
           type = lib.types.str;
           default = cfg.workingDirectory;
           defaultText = lib.literalExpression "config.services.chobits.workingDirectory";
-          description = "Working directory passed to `chobits-worker-codex` and Codex sessions.";
+          description = "Working directory passed to `codex-chan` and Codex sessions.";
         };
 
         workspacesDir = lib.mkOption {
@@ -385,7 +385,7 @@ let
             else
               "agy";
           defaultText = lib.literalExpression ''if agyPackage != null then "''${agyPackage}/bin/agy" else "agy"'';
-          description = "Executable invoked by `chobits-worker-agy` (`CHOBITS_AGY_BIN`).";
+          description = "Executable invoked by `agy-chan` (`CHOBITS_AGY_BIN`).";
         };
 
         agyHome = lib.mkOption {
@@ -399,7 +399,7 @@ let
           type = lib.types.str;
           default = cfg.workingDirectory;
           defaultText = lib.literalExpression "config.services.chobits.workingDirectory";
-          description = "Working directory passed to `chobits-worker-agy`.";
+          description = "Working directory passed to `agy-chan`.";
         };
 
         workspacesDir = lib.mkOption {
@@ -534,7 +534,7 @@ let
             else
               "omp";
           defaultText = lib.literalExpression ''if ompPackage != null then "''${ompPackage}/bin/omp" else "omp"'';
-          description = "Executable invoked by `chobits-worker-omp` (`CHOBITS_OMP_BIN`).";
+          description = "Executable invoked by `omp-chan` (`CHOBITS_OMP_BIN`).";
         };
 
         ompHome = lib.mkOption {
@@ -555,7 +555,7 @@ let
           type = lib.types.str;
           default = cfg.workingDirectory;
           defaultText = lib.literalExpression "config.services.chobits.workingDirectory";
-          description = "Working directory passed to `chobits-worker-omp`.";
+          description = "Working directory passed to `omp-chan`.";
         };
 
         workspacesDir = lib.mkOption {
@@ -655,7 +655,7 @@ in
     };
 
     workersPackage = lib.mkPackageOption pkgs "chobits-workers" {
-      extraDescription = "Must provide `chobits-worker-codex`, `chobits-worker-agy`, and `chobits-worker-omp`.";
+      extraDescription = "Must provide `codex-chan`, `agy-chan`, and `omp-chan`.";
     };
 
     extraHarnessPackages = lib.mkOption {
@@ -1272,7 +1272,7 @@ in
               WorkingDirectory = wcfg.workingDirectory;
               ExecStart = mkExecStart {
                 name = "chobits-codex-${name}-start";
-                bin = lib.getExe' cfg.workersPackage "chobits-worker-codex";
+                bin = lib.getExe' cfg.workersPackage "codex-chan";
                 tokenFile = wcfg.workerTokenFile;
               };
               Restart = "on-failure";
@@ -1341,7 +1341,7 @@ in
               WorkingDirectory = wcfg.workingDirectory;
               ExecStart = mkExecStart {
                 name = "chobits-agy-${name}-start";
-                bin = lib.getExe' cfg.workersPackage "chobits-worker-agy";
+                bin = lib.getExe' cfg.workersPackage "agy-chan";
                 tokenFile = wcfg.workerTokenFile;
               };
               Restart = "on-failure";
@@ -1419,7 +1419,7 @@ in
               WorkingDirectory = wcfg.workingDirectory;
               ExecStart = mkExecStart {
                 name = "chobits-omp-${name}-start";
-                bin = lib.getExe' cfg.workersPackage "chobits-worker-omp";
+                bin = lib.getExe' cfg.workersPackage "omp-chan";
                 tokenFile = wcfg.workerTokenFile;
               };
               Restart = "on-failure";

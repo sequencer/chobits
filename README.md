@@ -32,14 +32,13 @@ Rust binaries ([Cargo.toml](Cargo.toml)):
   (`bao_list`, `bao_exec`).
 - [`chobits-bao-gate`](src/bin/chobits-bao-gate.rs) — standalone OpenBao `control_group` ↔ human IM approval bridge.
 
-Python stdlib worker adapters (`workers/`, packaged separately as `packages.<system>.chobits-workers` by [pkgs/workers/package.nix](pkgs/workers/package.nix), sharing
-[`workers/chobits_worker.py`](workers/chobits_worker.py)):
+Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.toml`](workers/Cargo.toml), packaged separately as `packages.<system>.chobits-workers` by [pkgs/workers/package.nix](pkgs/workers/package.nix), sharing [`chobits-core`](workers/crates/chobits-core) with an `alacritty_terminal`-backed PTY emulator):
 
-- [`chobits-worker-codex`](workers/chobits-worker-codex) — drives `codex app-server --listen stdio://`.
-- [`chobits-worker-omp`](workers/chobits-worker-omp) — drives Oh My Pi (`omp --mode rpc`).
-- [`chobits-worker-agy`](workers/chobits-worker-agy) — drives Antigravity CLI (`agy`).
+- [`codex-chan`](workers/crates/codex-chan) — drives `codex app-server --listen stdio://`.
+- [`omp-chan`](workers/crates/omp-chan) — drives Oh My Pi (`omp --mode rpc`).
+- [`agy-chan`](workers/crates/agy-chan) — drives Antigravity CLI (`agy`).
 
-All workers wrap execution with the shared `/btw` side-query wrapper ([`workers/chobits_worker.py`](workers/chobits_worker.py)) for ephemeral read-only Studio summary refreshes, next-prompt suggestions, and quote-and-ask turns without mutating the bound session.
+All workers wrap execution with the shared `/btw` side-query wrapper ([`chobits-core`](workers/crates/chobits-core/src/runtime.rs)) for ephemeral read-only Studio summary refreshes, next-prompt suggestions, and quote-and-ask turns without mutating the bound session.
 
 ## Configuration
 
@@ -65,7 +64,7 @@ For local development without TLS, run `just dev` (or
 `scripts/dev-auth-proxy.py`).
 
 Rust binaries load TOML or JSON config once at startup from `--config`, `CHOBITS_CONFIG_FILE`, or
-`${XDG_CONFIG_HOME:-~/.config}/chobits/config.{toml,json}`; Python workers read JSON from `CHOBITS_CONFIG_FILE`
+`${XDG_CONFIG_HOME:-~/.config}/chobits/config.{toml,json}`; Rust workers in `workers/` read JSON from `CHOBITS_CONFIG_FILE`
 (under `worker` and `sandbox`). Environment variables override file fields, and omitted fields use defaults:
 
 ```json
@@ -112,7 +111,7 @@ Pass `--no-workers` to `serve` when running external workers or a standalone dir
 
 ```sh
 cargo run --locked --bin chobits-directory
-PYTHONPATH=workers CHOBITS_HARNESS_NAME=codex workers/chobits-worker-codex
+CHOBITS_HARNESS_NAME=codex cargo run --manifest-path workers/Cargo.toml --locked --bin codex-chan
 ```
 
 ## NixOS
@@ -149,7 +148,7 @@ external `mcpServers`, `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxCha
 
 ```sh
 nix develop -c cargo test --locked
-python3 -m unittest discover -s workers -v
+nix develop -c cargo test --manifest-path workers/Cargo.toml --locked
 # Inside nix develop after `(cd studio && npm ci)`:
 (cd studio && npm test)
 

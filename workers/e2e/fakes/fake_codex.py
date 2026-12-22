@@ -1,4 +1,4 @@
-"""Fake `codex app-server --listen stdio://` JSON-RPC CLI for Python worker E2E tests."""
+"""Fake `codex app-server --listen stdio://` JSON-RPC CLI for worker E2E tests."""
 
 from __future__ import annotations
 

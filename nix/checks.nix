@@ -16,7 +16,7 @@
         pkg-chobits-workers = pkgs.chobits-workers;
         pkg-chobitsctl = pkgs.chobitsctl;
 
-        python-workers-e2e = pkgs.callPackage ../workers/e2e/package.nix { };
+        workers-e2e = pkgs.callPackage ../workers/e2e/package.nix { };
 
         site-runtime = import ./site-runtime-test.nix { inherit pkgs; };
         site-system-closure = self'.packages.site-system-closure;

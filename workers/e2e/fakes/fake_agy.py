@@ -1,4 +1,4 @@
-"""Fake Antigravity (`agy`) CLI used by black-box Python worker E2E tests."""
+"""Fake Antigravity (`agy`) CLI used by black-box worker E2E tests."""
 
 from __future__ import annotations
 

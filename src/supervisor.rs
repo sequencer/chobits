@@ -21,7 +21,11 @@ pub const PREFLIGHT_FAILED_EXIT_CODE: i32 = 78;
 fn is_chobits_worker_wrapper(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|name| name.starts_with("chobits-worker-") || name.starts_with(".chobits-worker-"))
+        .is_some_and(|name| {
+            name.ends_with("-chan")
+                || name.starts_with("chobits-worker-")
+                || name.starts_with(".chobits-worker-")
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -680,14 +684,7 @@ pub fn discover_workers(
     extra_wrapper_dirs: &[PathBuf],
 ) -> Vec<ResolvedWorker> {
     let path_var = std::env::var_os("PATH");
-    let pythonpath = std::env::var("PYTHONPATH").ok();
-    discover_workers_with_env(
-        site,
-        server_url,
-        extra_wrapper_dirs,
-        path_var.as_deref(),
-        pythonpath.as_deref(),
-    )
+    discover_workers_with_env(site, server_url, extra_wrapper_dirs, path_var.as_deref())
 }
 
 fn append_mask_path(existing: Option<&str>, state_dir: &str) -> String {
@@ -713,11 +710,9 @@ fn build_worker_env(
     server_url: &str,
     name: &str,
     harness: &str,
-    wrapper_path: &Path,
     harness_bin: Option<&str>,
     permission: Option<&str>,
     extra_env: &BTreeMap<String, String>,
-    current_pythonpath: Option<&str>,
     current_mask_paths: Option<&str>,
 ) -> BTreeMap<String, String> {
     let abs_workspaces_dir = resolve_absolute_path(&site.workspaces_dir);
@@ -799,21 +794,6 @@ fn build_worker_env(
             env.insert("CHOBITS_HARNESS_STATE_DIRS".into(), joined_dirs.join(":"));
         }
     }
-    if let Some(parent) = wrapper_path.parent()
-        && parent.join("chobits_worker.py").is_file()
-    {
-        let parent_str = parent.to_string_lossy();
-        let merged = match current_pythonpath.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(existing)
-                if !std::env::split_paths(existing).any(|p| p == parent) =>
-            {
-                format!("{parent_str}:{existing}")
-            }
-            Some(existing) => existing.to_owned(),
-            None => parent_str.into_owned(),
-        };
-        env.insert("PYTHONPATH".into(), merged);
-    }
     for (k, v) in extra_env {
         env.insert(k.clone(), v.clone());
     }
@@ -845,7 +825,6 @@ pub fn discover_workers_with_env(
     server_url: &str,
     extra_wrapper_dirs: &[PathBuf],
     path_var: Option<&OsStr>,
-    current_pythonpath: Option<&str>,
 ) -> Vec<ResolvedWorker> {
     if !site.managed_workers {
         return Vec::new();
@@ -869,7 +848,7 @@ pub fn discover_workers_with_env(
             .clone()
             .unwrap_or_else(|| entry.name.clone());
         let harness_lower = harness.trim().to_ascii_lowercase();
-        let default_wrapper = format!("chobits-worker-{}", entry.name);
+        let default_wrapper = format!("{}-chan", entry.name);
         let wrapper_name = entry.wrapper.as_deref().unwrap_or(&default_wrapper);
         let Some(wrapper_path) =
             find_executable_with_path(wrapper_name, path_var, extra_wrapper_dirs)
@@ -901,11 +880,9 @@ pub fn discover_workers_with_env(
             server_url,
             &entry.name,
             &harness,
-            &wrapper_path,
             harness_bin,
             entry.permission.as_deref(),
             &entry.env,
-            current_pythonpath,
             current_mask_paths.as_deref(),
         );
         seen_harnesses.insert(harness_lower);
@@ -925,7 +902,7 @@ pub fn discover_workers_with_env(
                 .any(|e| e.name == "codex" || e.harness.as_deref() == Some("codex"));
         if !has_codex
             && let Some(wrapper_path) =
-                find_executable_with_path("chobits-worker-codex", path_var, extra_wrapper_dirs)
+                find_executable_with_path("codex-chan", path_var, extra_wrapper_dirs)
         {
             let codex_query = site.default_codex_bin.as_deref().unwrap_or("codex");
             if let Some(codex_bin) = find_executable_with_path(codex_query, path_var, &[]) {
@@ -935,11 +912,9 @@ pub fn discover_workers_with_env(
                     server_url,
                     "codex",
                     "codex",
-                    &wrapper_path,
                     Some(&codex_bin_str),
                     None,
                     &BTreeMap::new(),
-                    current_pythonpath,
                     current_mask_paths.as_deref(),
                 );
                 seen_harnesses.insert("codex".into());
@@ -952,7 +927,7 @@ pub fn discover_workers_with_env(
             } else {
                 tracing::info!(
                     harness_bin = %codex_query,
-                    "Found chobits-worker-codex wrapper, but Codex binary was not found; skipping auto-start"
+                    "Found codex-chan binary, but Codex binary was not found; skipping auto-start"
                 );
             }
         }
@@ -965,7 +940,7 @@ pub fn discover_workers_with_env(
             });
         if !has_omp
             && let Some(wrapper_path) =
-                find_executable_with_path("chobits-worker-omp", path_var, extra_wrapper_dirs)
+                find_executable_with_path("omp-chan", path_var, extra_wrapper_dirs)
         {
             let omp_query = site.default_omp_bin.as_deref().unwrap_or("omp");
             if let Some(omp_bin) = find_executable_with_path(omp_query, path_var, &[]) {
@@ -975,11 +950,9 @@ pub fn discover_workers_with_env(
                     server_url,
                     "omp",
                     "omp",
-                    &wrapper_path,
                     Some(&omp_bin_str),
                     None,
                     &BTreeMap::new(),
-                    current_pythonpath,
                     current_mask_paths.as_deref(),
                 );
                 seen_harnesses.insert("omp".into());
@@ -992,7 +965,7 @@ pub fn discover_workers_with_env(
             } else {
                 tracing::info!(
                     harness_bin = %omp_query,
-                    "Found chobits-worker-omp wrapper, but `omp` binary was not found; skipping auto-start"
+                    "Found omp-chan binary, but `omp` binary was not found; skipping auto-start"
                 );
             }
         }
@@ -1004,7 +977,7 @@ pub fn discover_workers_with_env(
                 .any(|e| e.name == "agy" || e.harness.as_deref() == Some("agy"));
         if !has_agy
             && let Some(wrapper_path) =
-                find_executable_with_path("chobits-worker-agy", path_var, extra_wrapper_dirs)
+                find_executable_with_path("agy-chan", path_var, extra_wrapper_dirs)
         {
             if let Some(agy_bin) = find_executable_with_path("agy", path_var, &[]) {
                 let agy_bin_str = agy_bin.to_string_lossy().into_owned();
@@ -1013,11 +986,9 @@ pub fn discover_workers_with_env(
                     server_url,
                     "agy",
                     "agy",
-                    &wrapper_path,
                     Some(&agy_bin_str),
                     None,
                     &BTreeMap::new(),
-                    current_pythonpath,
                     current_mask_paths.as_deref(),
                 );
                 resolved.push(ResolvedWorker {
@@ -1028,7 +999,7 @@ pub fn discover_workers_with_env(
                 });
             } else {
                 tracing::info!(
-                    "Found chobits-worker-agy wrapper, but `agy` binary was not found; skipping auto-start"
+                    "Found agy-chan binary, but `agy` binary was not found; skipping auto-start"
                 );
             }
         }
@@ -1104,9 +1075,8 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&workers_dir).unwrap();
 
-        let wrapper_codex = workers_dir.join("chobits-worker-codex");
+        let wrapper_codex = workers_dir.join("codex-chan");
         make_exec(&wrapper_codex, "#!/bin/sh\nexit 0\n");
-        std::fs::write(workers_dir.join("chobits_worker.py"), "# lib\n").unwrap();
 
         let settings: Settings = serde_json::from_value(json!({
             "site": { "state_dir": dir.path().join("state") }
@@ -1120,11 +1090,10 @@ mod tests {
             "http://127.0.0.1:8787",
             std::slice::from_ref(&workers_dir),
             Some(bin_dir.as_os_str()),
-            None,
         );
         assert!(none.is_empty());
 
-        // Once `codex` is on PATH, auto-discovery resolves it and sets PYTHONPATH + workspaces.
+        // Once `codex` is on PATH, auto-discovery resolves it and sets workspaces.
         let codex_bin = bin_dir.join("codex");
         make_exec(&codex_bin, "#!/bin/sh\nexit 0\n");
         let found = discover_workers_with_env(
@@ -1132,7 +1101,6 @@ mod tests {
             "http://127.0.0.1:8787",
             std::slice::from_ref(&workers_dir),
             Some(bin_dir.as_os_str()),
-            Some("/existing/py"),
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "codex");
@@ -1141,17 +1109,14 @@ mod tests {
             found[0].env.get("CHOBITS_CODEX_BIN").map(String::as_str),
             Some(codex_bin.to_str().unwrap())
         );
-        assert_eq!(
-            found[0].env.get("PYTHONPATH").map(String::as_str),
-            Some(format!("{}:/existing/py", workers_dir.display()).as_str())
-        );
+        assert!(!found[0].env.contains_key("PYTHONPATH"));
 
         // Explicit entry overrides harness name, disables auto-discover, or disables management.
         let mut custom_site = settings.site().unwrap();
         custom_site.auto_discover_workers = false;
         custom_site.worker_entries = vec![ManagedWorkerSpec {
             name: "review".into(),
-            wrapper: Some("chobits-worker-codex".into()),
+            wrapper: Some("codex-chan".into()),
             harness: Some("codex-review".into()),
             harness_bin: Some(codex_bin.to_string_lossy().into_owned()),
             permission: None,
@@ -1164,7 +1129,6 @@ mod tests {
             "http://127.0.0.1:8787",
             std::slice::from_ref(&workers_dir),
             Some(bin_dir.as_os_str()),
-            None,
         );
         assert_eq!(explicit.len(), 1);
         assert_eq!(explicit[0].harness, "codex-review");
@@ -1180,7 +1144,6 @@ mod tests {
                 "http://127.0.0.1:8787",
                 std::slice::from_ref(&workers_dir),
                 Some(bin_dir.as_os_str()),
-                None,
             )
             .is_empty()
         );
@@ -1253,11 +1216,10 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&workers_dir).unwrap();
 
-        let wrapper_agy = workers_dir.join("chobits-worker-agy");
+        let wrapper_agy = workers_dir.join("agy-chan");
         make_exec(&wrapper_agy, "#!/bin/sh\nexit 0\n");
         let agy_bin = bin_dir.join("agy");
         make_exec(&agy_bin, "#!/bin/sh\nexit 0\n");
-        std::fs::write(workers_dir.join("chobits_worker.py"), "# lib\n").unwrap();
 
         let rel_state = PathBuf::from(".tmp-supervisor-test-state");
         let settings: Settings = serde_json::from_value(json!({
@@ -1270,7 +1232,6 @@ mod tests {
             "http://127.0.0.1:8787",
             std::slice::from_ref(&workers_dir),
             Some(bin_dir.as_os_str()),
-            None,
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "agy");
@@ -1313,8 +1274,6 @@ mod tests {
     #[test]
     fn build_worker_env_exports_sandbox_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let wrapper = dir.path().join("chobits-worker-codex");
-        std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
         let settings: Settings = serde_json::from_value(json!({
             "site": { "state_dir": dir.path().join("state") },
             "sandbox": {
@@ -1330,11 +1289,9 @@ mod tests {
             "http://127.0.0.1:8787",
             "codex",
             "codex",
-            &wrapper,
             None,
             None,
             &BTreeMap::new(),
-            None,
             None,
         );
         assert_eq!(env.get("CHOBITS_BWRAP_BIN").map(String::as_str), Some("/usr/bin/bwrap"));
@@ -1359,11 +1316,10 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&workers_dir).unwrap();
 
-        let wrapper_omp = workers_dir.join("chobits-worker-omp");
+        let wrapper_omp = workers_dir.join("omp-chan");
         make_exec(&wrapper_omp, "#!/bin/sh\nexit 0\n");
         let omp_bin = bin_dir.join("omp");
         make_exec(&omp_bin, "#!/bin/sh\nexit 0\n");
-        std::fs::write(workers_dir.join("chobits_worker.py"), "# lib\n").unwrap();
 
         let settings: Settings = serde_json::from_value(json!({
             "site": { "state_dir": dir.path().join("state") },
@@ -1381,7 +1337,6 @@ mod tests {
             "http://127.0.0.1:8787",
             std::slice::from_ref(&workers_dir),
             Some(bin_dir.as_os_str()),
-            None,
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "omp");

@@ -1,6 +1,6 @@
 //! Chobits v2 HTTP worker contract and harness adapter framework (`docs/worker-spec.md`).
 //!
-//! Adapters (`chobits-worker-codex`, `chobits-worker-omp`, `chobits-worker-agy`, or test harnesses)
+//! Adapters (`codex-chan`, `omp-chan`, `agy-chan`, or test harnesses)
 //! communicate with their site's Chobits server exclusively over HTTP — never SQL.
 
 pub mod mock_adapter;

@@ -1,4 +1,4 @@
-"""End-to-end integration tests running real Python workers against a live `chobits` server."""
+"""End-to-end integration tests running real Rust workers (`*-chan`) against a live `chobits` server."""
 
 from __future__ import annotations
 
@@ -71,11 +71,11 @@ def _publish_worker_and_spawn_agent(
     return str(agent["address"])
 
 
-def test_python_worker_agy_against_live_server(
+def test_worker_agy_against_live_server(
     tmp_path: Path,
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
-    site = start_live_site("py-agy-site", "py-agy-worker-secret")
+    site = start_live_site("agy-chan-site", "agy-worker-secret")
     agent_addr = _publish_worker_and_spawn_agent(
         site,
         worker_short_name="agy",
@@ -95,7 +95,7 @@ def test_python_worker_agy_against_live_server(
         extra_env={"FAKE_CLI_LOG": str(invocations_log)},
     )
     site.spawn_worker(
-        "chobits-worker-agy",
+        "agy-chan",
         worker_id="w-agy-e2e",
         harness_name="agy",
         extra_env={"CHOBITS_AGY_BIN": str(fake_agy)},
@@ -106,7 +106,7 @@ def test_python_worker_agy_against_live_server(
         "POST",
         "/fed/v1/threads",
         {
-            "title": "Python agy worker E2E",
+            "title": "agy-chan worker E2E",
             "prompt": f"@{agent_addr} please run fake agy",
         },
     )
@@ -168,7 +168,7 @@ def test_python_worker_agy_against_live_server(
         (
             p["address"]
             for p in th_after_recovery["participants"]
-            if p["address"].startswith("antigrav@py-agy-site~") and p["address"] != agent_addr
+            if p["address"].startswith("antigrav@agy-chan-site~") and p["address"] != agent_addr
         ),
         agent_addr,
     )
@@ -188,11 +188,11 @@ def test_python_worker_agy_against_live_server(
     assert any("clean_args" in entry for entry in entries), entries
 
 
-def test_python_worker_codex_against_live_server(
+def test_worker_codex_against_live_server(
     tmp_path: Path,
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
-    site = start_live_site("py-codex-site", "py-codex-worker-secret")
+    site = start_live_site("codex-chan-site", "codex-worker-secret")
     agent_addr = _publish_worker_and_spawn_agent(
         site,
         worker_short_name="codex",
@@ -205,7 +205,7 @@ def test_python_worker_codex_against_live_server(
 
     fake_codex = make_fake_cli(tmp_path, "fake_codex")
     site.spawn_worker(
-        "chobits-worker-codex",
+        "codex-chan",
         worker_id="w-codex-e2e",
         harness_name="codex",
         extra_env={"CHOBITS_CODEX_BIN": str(fake_codex)},
@@ -215,7 +215,7 @@ def test_python_worker_codex_against_live_server(
         "POST",
         "/fed/v1/threads",
         {
-            "title": "Python codex worker E2E",
+            "title": "codex-chan worker E2E",
             "prompt": f"@{agent_addr} run turn 1",
         },
     )
@@ -276,11 +276,11 @@ def test_python_worker_codex_against_live_server(
     )
 
 
-def test_python_worker_omp_against_live_server(
+def test_worker_omp_against_live_server(
     tmp_path: Path,
     start_live_site: Callable[[str, str], LiveSite],
 ) -> None:
-    site = start_live_site("py-omp-site", "py-omp-worker-secret")
+    site = start_live_site("omp-chan-site", "omp-worker-secret")
     agent_addr = _publish_worker_and_spawn_agent(
         site,
         worker_short_name="omp",
@@ -296,7 +296,7 @@ def test_python_worker_omp_against_live_server(
     fake_omp = make_fake_cli(tmp_path, "fake_omp")
     omp_sessions_dir = tmp_path / "omp-sessions"
     site.spawn_worker(
-        "chobits-worker-omp",
+        "omp-chan",
         worker_id="w-omp-e2e",
         harness_name="omp",
         extra_env={
@@ -310,7 +310,7 @@ def test_python_worker_omp_against_live_server(
         "POST",
         "/fed/v1/threads",
         {
-            "title": "Python omp worker E2E",
+            "title": "omp-chan worker E2E",
             "prompt": f"@{agent_addr} run turn 1",
             "summaryAgent": agent_addr,
         },

@@ -450,7 +450,8 @@ pub fn runtime_wrapper_dirs() -> Vec<PathBuf> {
     {
         dirs.push(parent.to_path_buf());
     }
-    dirs.push(PathBuf::from("workers"));
+    dirs.push(PathBuf::from("workers/target/debug"));
+    dirs.push(PathBuf::from("workers/target/release"));
     dirs
 }
 
@@ -511,11 +512,11 @@ pub fn run_configure(
     };
 
     let extra_dirs = runtime_wrapper_dirs();
-    let detected_codex_wrapper = find_executable("chobits-worker-codex", &extra_dirs);
+    let detected_codex_wrapper = find_executable("codex-chan", &extra_dirs);
     let detected_codex_bin = find_executable("codex", &[]);
-    let detected_omp_wrapper = find_executable("chobits-worker-omp", &extra_dirs);
+    let detected_omp_wrapper = find_executable("omp-chan", &extra_dirs);
     let detected_omp_bin = find_executable("omp", &[]);
-    let detected_agy_wrapper = find_executable("chobits-worker-agy", &extra_dirs);
+    let detected_agy_wrapper = find_executable("agy-chan", &extra_dirs);
     let detected_agy_bin = find_executable("agy", &[]);
     let detected_bwrap = find_executable("bwrap", &[]);
 
@@ -550,7 +551,7 @@ pub fn run_configure(
     writeln!(writer, "Target config: {}", target_path.display())?;
     writeln!(
         writer,
-        "Detected executables: chobits-worker-codex={}, codex={}, chobits-worker-omp={}, omp={}, chobits-worker-agy={}, agy={}, bwrap={}",
+        "Detected executables: codex-chan={}, codex={}, omp-chan={}, omp={}, agy-chan={}, agy={}, bwrap={}",
         detected_codex_wrapper
             .as_ref()
             .map(|p| p.display().to_string())
@@ -641,7 +642,7 @@ pub fn run_configure(
         .codex_wrapper
         .clone()
         .or_else(|| existing_codex.and_then(|e| e.wrapper.clone()))
-        .unwrap_or_else(|| "chobits-worker-codex".into());
+        .unwrap_or_else(|| "codex-chan".into());
     let mut codex_bin = args
         .codex_bin
         .clone()
@@ -651,7 +652,7 @@ pub fn run_configure(
         .omp_wrapper
         .clone()
         .or_else(|| existing_omp.and_then(|e| e.wrapper.clone()))
-        .unwrap_or_else(|| "chobits-worker-omp".into());
+        .unwrap_or_else(|| "omp-chan".into());
     let mut omp_bin = args
         .omp_bin
         .clone()
@@ -661,7 +662,7 @@ pub fn run_configure(
         .agy_wrapper
         .clone()
         .or_else(|| existing_agy.and_then(|e| e.wrapper.clone()))
-        .unwrap_or_else(|| "chobits-worker-agy".into());
+        .unwrap_or_else(|| "agy-chan".into());
     let mut agy_bin = args
         .agy_bin
         .clone()
@@ -769,7 +770,7 @@ pub fn run_configure(
 
     let mut entries: Vec<ManagedWorkerSpec> = Vec::new();
     let mut configured_harnesses = Vec::new();
-    if codex_bin_opt.is_some() || codex_wrapper != "chobits-worker-codex" {
+    if codex_bin_opt.is_some() || codex_wrapper != "codex-chan" {
         entries.push(ManagedWorkerSpec {
             name: "codex".into(),
             wrapper: Some(codex_wrapper),
@@ -784,7 +785,7 @@ pub fn run_configure(
     } else if detected_codex_bin.is_some() {
         configured_harnesses.push("codex".to_owned());
     }
-    if omp_bin_opt.is_some() || omp_wrapper != "chobits-worker-omp" {
+    if omp_bin_opt.is_some() || omp_wrapper != "omp-chan" {
         entries.push(ManagedWorkerSpec {
             name: "omp".into(),
             wrapper: Some(omp_wrapper),
@@ -799,7 +800,7 @@ pub fn run_configure(
     } else if detected_omp_bin.is_some() {
         configured_harnesses.push("omp".to_owned());
     }
-    if agy_bin_opt.is_some() || agy_wrapper != "chobits-worker-agy" {
+    if agy_bin_opt.is_some() || agy_wrapper != "agy-chan" {
         entries.push(ManagedWorkerSpec {
             name: "agy".into(),
             wrapper: Some(agy_wrapper),
@@ -1292,13 +1293,13 @@ mod tests {
                 OsString::from("chobits"),
                 OsString::from("configure"),
                 OsString::from("--non-interactive"),
-                OsString::from("--agy-wrapper=/opt/chobits-worker-agy"),
+                OsString::from("--agy-wrapper=/opt/agy-chan"),
                 OsString::from("--agy-bin=/opt/agy"),
             ])
             .unwrap(),
             CliCommand::Configure(ConfigureArgs {
                 non_interactive: true,
-                agy_wrapper: Some("/opt/chobits-worker-agy".into()),
+                agy_wrapper: Some("/opt/agy-chan".into()),
                 agy_bin: Some("/opt/agy".into()),
                 ..ConfigureArgs::default()
             })
@@ -1313,7 +1314,7 @@ mod tests {
                 site_id: Some("agy-box".into()),
                 listen: Some("127.0.0.1:18789".into()),
                 state_dir: Some(dir.path().join("agy-state")),
-                agy_wrapper: Some("/opt/chobits-worker-agy".into()),
+                agy_wrapper: Some("/opt/agy-chan".into()),
                 agy_bin: Some("/opt/agy".into()),
                 non_interactive: true,
                 ..ConfigureArgs::default()
@@ -1328,7 +1329,7 @@ mod tests {
         assert_eq!(site.worker_entries[0].name, "agy");
         assert_eq!(
             site.worker_entries[0].wrapper.as_deref(),
-            Some("/opt/chobits-worker-agy")
+            Some("/opt/agy-chan")
         );
         assert_eq!(site.worker_entries[0].harness.as_deref(), Some("agy"));
         assert_eq!(
@@ -1344,13 +1345,13 @@ mod tests {
                 OsString::from("chobits"),
                 OsString::from("configure"),
                 OsString::from("--non-interactive"),
-                OsString::from("--omp-wrapper=/opt/chobits-worker-omp"),
+                OsString::from("--omp-wrapper=/opt/omp-chan"),
                 OsString::from("--omp-bin=/opt/omp"),
             ])
             .unwrap(),
             CliCommand::Configure(ConfigureArgs {
                 non_interactive: true,
-                omp_wrapper: Some("/opt/chobits-worker-omp".into()),
+                omp_wrapper: Some("/opt/omp-chan".into()),
                 omp_bin: Some("/opt/omp".into()),
                 ..ConfigureArgs::default()
             })
@@ -1365,7 +1366,7 @@ mod tests {
                 site_id: Some("omp-box".into()),
                 listen: Some("127.0.0.1:18790".into()),
                 state_dir: Some(dir.path().join("omp-state")),
-                omp_wrapper: Some("/opt/chobits-worker-omp".into()),
+                omp_wrapper: Some("/opt/omp-chan".into()),
                 omp_bin: Some("/opt/omp".into()),
                 non_interactive: true,
                 ..ConfigureArgs::default()
@@ -1380,7 +1381,7 @@ mod tests {
         assert_eq!(site.worker_entries[0].name, "omp");
         assert_eq!(
             site.worker_entries[0].wrapper.as_deref(),
-            Some("/opt/chobits-worker-omp")
+            Some("/opt/omp-chan")
         );
         assert_eq!(site.worker_entries[0].harness.as_deref(), Some("omp"));
         assert_eq!(

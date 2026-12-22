@@ -153,7 +153,7 @@ in
             Group = cfg.group;
             WorkingDirectory = cfg.workspacesDir;
             EnvironmentFile = cfg.environmentFile;
-            ExecStart = "${cfg.workersPackage}/bin/chobits-worker-%i";
+            ExecStart = "${cfg.workersPackage}/bin/%i-chan";
             Restart = "on-failure";
             RestartSec = 5;
           };

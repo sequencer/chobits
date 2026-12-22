@@ -235,7 +235,7 @@ pkgs.testers.runNixOSTest {
         "${chobitsPkg}/bin/chobits configure --non-interactive "
         "--config /tmp/solo.json --site-id solo --listen 127.0.0.1:18787 "
         "--state-dir /tmp/solo-state --codex-bin /tmp/mock-codex "
-        "--codex-wrapper ${pkgs.chobits-workers}/bin/chobits-worker-codex"
+        "--codex-wrapper ${pkgs.chobits-workers}/bin/codex-chan"
     )
     workstation.succeed("test -f /tmp/solo.json")
 

@@ -1,4 +1,4 @@
-"""Fake Oh My Pi (`omp --mode rpc`) CLI for Python worker E2E tests."""
+"""Fake Oh My Pi (`omp --mode rpc`) CLI for worker E2E tests."""
 
 from __future__ import annotations
 

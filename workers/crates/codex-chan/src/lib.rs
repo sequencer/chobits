@@ -1,0 +1,3833 @@
+//! Rust Chobits worker adapter for Codex (`codex app-server --listen stdio://`).
+
+use chobits_core::checkpoint::AbortCallback;
+use chobits_core::{
+    BtwRequest, ControlKind, HarnessAdapter, TurnContext, TurnResult, TurnState, WarmChild,
+    WarmPoolKey, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
+    build_sandboxed_command, codex_sandbox_for_permission, get_default_spawner, make_status_event,
+    resolve_workspaces_root, scrub_child_environment, stream_process_pipes,
+    terminate_child_process_group, which,
+};
+use regex::Regex;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+use url::Url;
+
+pub const HANDSHAKE_TIMEOUT_SECS: f64 = 30.0;
+pub const CANCEL_GRACE_SECS: f64 = 2.0;
+const LOGIN_STATUS_TIMEOUT_SECS: f64 = 15.0;
+const MAX_STDERR_TAIL_LINES: usize = 32;
+const MAX_PIPE_LINE_BYTES: usize = chobits_core::MAX_FRAME_LINE_BYTES;
+const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(100);
+
+const MISSING_SESSION_PHRASES: &[&str] = &[
+    "not found",
+    "no such",
+    "unknown thread",
+    "unknown session",
+    "does not exist",
+    "session_not_found",
+    "thread_not_found",
+    "missing thread",
+    "missing session",
+    "cannot find thread",
+    "could not find thread",
+    "rollout not found",
+    "no rollout found",
+];
+
+const NON_LOST_EXCLUSIONS: &[&str] = &[
+    "timed out",
+    "disconnected",
+    "permission denied",
+    "unauthorized",
+    "authentication",
+];
+
+static MCP_NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9_-]+\z").expect("valid MCP name regex"));
+
+pub type FrameCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
+    mu.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Return `true` strictly when a `thread/resume` error reports an unknown/missing session.
+pub fn is_missing_session_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if NON_LOST_EXCLUSIONS.iter().any(|excl| lower.contains(excl)) {
+        return false;
+    }
+    MISSING_SESSION_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+fn codex_short_path(raw_path: &str) -> String {
+    let p = raw_path.trim().trim_end_matches('/');
+    if p.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = p.split('/').filter(|seg| !seg.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else if let Some(first) = parts.first() {
+        (*first).to_owned()
+    } else {
+        p.to_owned()
+    }
+}
+
+fn codex_summarize_args(args: Option<&Value>) -> String {
+    match args {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Object(map)) if !map.is_empty() => {
+            for key in [
+                "command",
+                "cmd",
+                "path",
+                "file_path",
+                "query",
+                "pattern",
+                "url",
+            ] {
+                if let Some(Value::String(s)) = map.get(key) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_owned();
+                    }
+                }
+            }
+            for val in map.values() {
+                if let Value::String(s) = val {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_owned();
+                    }
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+fn value_to_trimmed_string(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn is_json_truthy(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+fn extract_thread_id(res: &Value) -> Option<String> {
+    let from_nested = res
+        .get("thread")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str);
+    let raw = from_nested.or_else(|| res.get("threadId").and_then(Value::as_str));
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn extract_turn_id(params: &Value) -> Option<String> {
+    let from_nested = params
+        .get("turn")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str);
+    let raw = from_nested.or_else(|| params.get("turnId").and_then(Value::as_str));
+    raw.filter(|s| !s.is_empty()).map(ToOwned::to_owned)
+}
+
+fn non_bool_i64(val: Option<&Value>) -> Option<i64> {
+    val.and_then(|v| {
+        if v.is_boolean() {
+            None
+        } else {
+            v.as_i64()
+        }
+    })
+}
+
+/// Translate Codex `item/started` and `item/completed` notifications into v1 working-status ABI.
+pub fn translate_codex_notification(
+    method: &str,
+    params: &Value,
+    item_started_at: &mut HashMap<String, Instant>,
+) -> Option<WorkerStatusEvent> {
+    if method != "item/started" && method != "item/completed" {
+        return None;
+    }
+    let item = params.get("item")?.as_object()?;
+    let item_type = value_to_trimmed_string(item.get("type"));
+    if item_type.is_empty() {
+        return None;
+    }
+    let item_id = value_to_trimmed_string(item.get("id"));
+    let ev_id = if item_id.is_empty() {
+        None
+    } else {
+        Some(format!("codex-{item_id}"))
+    };
+
+    let (status, duration_ms) = if method == "item/started" {
+        if !item_id.is_empty() {
+            item_started_at.insert(item_id.clone(), Instant::now());
+        }
+        ("running", None)
+    } else {
+        let raw_status = value_to_trimmed_string(item.get("status")).to_ascii_lowercase();
+        let exit_code = non_bool_i64(item.get("exitCode"));
+        let is_err = matches!(
+            raw_status.as_str(),
+            "failed" | "error" | "cancelled" | "canceled" | "declined"
+        ) || exit_code.is_some_and(|code| code != 0);
+        let status = if is_err { "error" } else { "done" };
+        let duration_ms = match item.get("durationMs") {
+            Some(v) if v.is_number() && !v.is_boolean() => {
+                v.as_f64().map(|f| if f <= 0.0 { 0 } else { f as u64 })
+            }
+            _ if !item_id.is_empty() => item_started_at.remove(&item_id).map(|started| {
+                (started.elapsed().as_secs_f64() * 1000.0)
+                    .round()
+                    .max(0.0) as u64
+            }),
+            _ => None,
+        };
+        (status, duration_ms)
+    };
+
+    let lower_type = item_type.to_ascii_lowercase();
+    match item_type.as_str() {
+        "commandExecution" => {
+            let detail = match item.get("command") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter(|x| !x.is_null())
+                    .map(|x| match x {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Some(Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            Some(make_status_event(
+                ev_id.as_deref(),
+                "tool",
+                status,
+                "shell",
+                &detail,
+                None,
+                duration_ms,
+            ))
+        }
+        "fileChange" => {
+            let detail = match item.get("changes") {
+                Some(Value::Array(changes)) if !changes.is_empty() => {
+                    let mut paths = Vec::new();
+                    for ch in changes.iter().take(3) {
+                        match ch {
+                            Value::Object(obj) => {
+                                if let Some(Value::String(p)) = obj.get("path") {
+                                    let short = codex_short_path(p);
+                                    if !short.is_empty() {
+                                        paths.push(short);
+                                    }
+                                }
+                            }
+                            Value::String(p) => {
+                                let short = codex_short_path(p);
+                                if !short.is_empty() {
+                                    paths.push(short);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let joined = paths.join(", ");
+                    if changes.len() > 3 && !joined.is_empty() {
+                        format!("{joined} (+{})", changes.len() - 3)
+                    } else {
+                        joined
+                    }
+                }
+                _ => match item.get("path") {
+                    Some(Value::String(p)) => codex_short_path(p),
+                    _ => String::new(),
+                },
+            };
+            Some(make_status_event(
+                ev_id.as_deref(),
+                "tool",
+                status,
+                "file_change",
+                &detail,
+                None,
+                duration_ms,
+            ))
+        }
+        "mcpToolCall" => {
+            let tool_name = value_to_trimmed_string(item.get("tool"));
+            let server_name = value_to_trimmed_string(item.get("server"));
+            let label = if !server_name.is_empty() && !tool_name.is_empty() {
+                format!("{server_name}.{tool_name}")
+            } else if !tool_name.is_empty() {
+                tool_name
+            } else if !server_name.is_empty() {
+                server_name
+            } else {
+                "mcp_tool".to_owned()
+            };
+            let raw_args = item
+                .get("arguments")
+                .filter(|v| is_json_truthy(v))
+                .or_else(|| item.get("args"));
+            let detail = codex_summarize_args(raw_args);
+            Some(make_status_event(
+                ev_id.as_deref(),
+                "tool",
+                status,
+                &label,
+                &detail,
+                None,
+                duration_ms,
+            ))
+        }
+        "webSearch" => {
+            let detail = match item.get("query") {
+                Some(Value::String(q)) => q.clone(),
+                _ => String::new(),
+            };
+            Some(make_status_event(
+                ev_id.as_deref(),
+                "tool",
+                status,
+                "web_search",
+                &detail,
+                None,
+                duration_ms,
+            ))
+        }
+        "reasoning" => {
+            let detail = match item.get("summary") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Some(Value::String(s)) => s.clone(),
+                _ => match item.get("text") {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => String::new(),
+                },
+            };
+            Some(make_status_event(
+                ev_id.as_deref(),
+                "thought",
+                status,
+                "thinking",
+                &detail,
+                None,
+                duration_ms,
+            ))
+        }
+        "agentMessage" => {
+            let detail = match item.get("text") {
+                Some(Value::String(t)) => t.clone(),
+                _ => String::new(),
+            };
+            Some(make_status_event(
+                ev_id.as_deref(),
+                "response",
+                status,
+                "responding",
+                &detail,
+                None,
+                duration_ms,
+            ))
+        }
+        _ if lower_type.contains("tool") || lower_type.contains("call") => {
+            let raw_args = item
+                .get("arguments")
+                .filter(|v| is_json_truthy(v))
+                .or_else(|| item.get("input"));
+            let detail = codex_summarize_args(raw_args);
+            Some(make_status_event(
+                ev_id.as_deref(),
+                "tool",
+                status,
+                &item_type,
+                &detail,
+                None,
+                duration_ms,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// JSON-RPC error returned by `codex app-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexRpcError {
+    pub method: String,
+    pub code: Option<i64>,
+    pub rpc_message: String,
+}
+
+impl CodexRpcError {
+    pub fn new(method: impl Into<String>, rpc_message: impl Into<String>, code: Option<i64>) -> Self {
+        Self {
+            method: method.into(),
+            code,
+            rpc_message: rpc_message.into(),
+        }
+    }
+}
+
+impl fmt::Display for CodexRpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "{} ({code}): {}", self.method, self.rpc_message),
+            None => write!(f, "{}: {}", self.method, self.rpc_message),
+        }
+    }
+}
+
+impl std::error::Error for CodexRpcError {}
+
+#[derive(Debug)]
+pub enum CodexReadError {
+    Timeout,
+    Disconnected(String),
+}
+
+impl fmt::Display for CodexReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "timeout"),
+            Self::Disconnected(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CodexReadError {}
+
+#[derive(Debug)]
+pub enum CodexRpcCallError {
+    Rpc(CodexRpcError),
+    Timeout(String),
+    Runtime(String),
+}
+
+impl fmt::Display for CodexRpcCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rpc(err) => write!(f, "{err}"),
+            Self::Timeout(msg) | Self::Runtime(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CodexRpcCallError {}
+
+#[derive(Serialize)]
+struct ClientInfo<'a> {
+    name: &'a str,
+    version: &'a str,
+}
+
+#[derive(Serialize)]
+struct InitializeParams<'a> {
+    #[serde(rename = "clientInfo")]
+    client_info: ClientInfo<'a>,
+}
+
+struct ProcessState {
+    rpc_seq: u64,
+    initialized: bool,
+    active_thread_id: Option<String>,
+    frame_cb: Option<FrameCallback>,
+    stderr_tail: VecDeque<String>,
+}
+
+struct ProcessInner {
+    pid: u32,
+    closed: AtomicBool,
+    stdin: Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+    reaped: AtomicBool,
+    stdout_eof: AtomicBool,
+    state: Mutex<ProcessState>,
+    msg_tx: mpsc::Sender<Option<Value>>,
+    msg_rx: Mutex<mpsc::Receiver<Option<Value>>>,
+}
+
+impl Drop for ProcessInner {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        drop(self.stdin.get_mut().unwrap_or_else(|e| e.into_inner()).take());
+        self.terminate_and_reap(Duration::from_secs_f64(CANCEL_GRACE_SECS));
+    }
+}
+
+/// Managed `codex app-server` child with concurrent non-blocking stdout/stderr streaming.
+#[derive(Clone)]
+pub struct CodexAppServerProcess {
+    inner: Arc<ProcessInner>,
+}
+
+impl CodexAppServerProcess {
+    pub fn new(mut child: Child) -> Self {
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (msg_tx, msg_rx) = mpsc::channel::<Option<Value>>();
+
+        let inner = Arc::new(ProcessInner {
+            pid,
+            closed: AtomicBool::new(false),
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(Some(child)),
+            reaped: AtomicBool::new(false),
+            stdout_eof: AtomicBool::new(false),
+            state: Mutex::new(ProcessState {
+                rpc_seq: 0,
+                initialized: false,
+                active_thread_id: None,
+                frame_cb: None,
+                stderr_tail: VecDeque::with_capacity(MAX_STDERR_TAIL_LINES),
+            }),
+            msg_tx,
+            msg_rx: Mutex::new(msg_rx),
+        });
+
+        struct InnerEofGuard(Weak<ProcessInner>);
+        impl Drop for InnerEofGuard {
+            fn drop(&mut self) {
+                if let Some(inner) = self.0.upgrade() {
+                    inner.stdout_eof.store(true, Ordering::Release);
+                    let _ = inner.msg_tx.send(None);
+                }
+            }
+        }
+
+        let out_guard = InnerEofGuard(Arc::downgrade(&inner));
+        let err_inner = Arc::downgrade(&inner);
+
+        let _ = stream_process_pipes(
+            stdout,
+            stderr,
+            Some(Box::new(move |line: String| {
+                if let Some(inner) = out_guard.0.upgrade() {
+                    inner.on_stdout_line(line);
+                }
+            })),
+            Some(Box::new(move |line: String| {
+                if let Some(inner) = err_inner.upgrade() {
+                    inner.on_stderr_line(line);
+                }
+            })),
+            MAX_PIPE_LINE_BYTES,
+            MAX_PIPE_LINE_BYTES,
+        );
+
+        Self { inner }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.inner.pid
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        lock_unpoisoned(&self.inner.state).initialized
+    }
+
+    pub fn set_initialized(&self, initialized: bool) {
+        lock_unpoisoned(&self.inner.state).initialized = initialized;
+    }
+
+    pub fn active_thread_id(&self) -> Option<String> {
+        lock_unpoisoned(&self.inner.state).active_thread_id.clone()
+    }
+
+    pub fn set_active_thread_id(&self, tid: Option<String>) {
+        lock_unpoisoned(&self.inner.state).active_thread_id = tid;
+    }
+
+    pub fn next_rpc_id(&self) -> u64 {
+        let mut st = lock_unpoisoned(&self.inner.state);
+        st.rpc_seq += 1;
+        st.rpc_seq
+    }
+
+    pub fn set_frame_callback(&self, cb: Option<FrameCallback>) {
+        lock_unpoisoned(&self.inner.state).frame_cb = cb;
+    }
+
+    pub fn stderr_summary(&self) -> String {
+        let st = lock_unpoisoned(&self.inner.state);
+        st.stderr_tail
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned()
+    }
+
+    pub fn has_exited(&self) -> bool {
+        if self.inner.reaped.load(Ordering::Acquire) {
+            return true;
+        }
+        let Ok(mut child_guard) = self.inner.child.try_lock() else {
+            return false;
+        };
+        let Some(child) = child_guard.as_mut() else {
+            self.inner.reaped.store(true, Ordering::Release);
+            return true;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                self.inner.reaped.store(true, Ordering::Release);
+                *child_guard = None;
+                true
+            }
+            Ok(None) => false,
+            Err(_) => {
+                self.inner.reaped.store(true, Ordering::Release);
+                *child_guard = None;
+                true
+            }
+        }
+    }
+
+    pub fn send(&self, obj: &Value) -> Result<(), String> {
+        let mut payload =
+            serde_json::to_vec(obj).map_err(|err| format!("Failed to serialize RPC JSON: {err}"))?;
+        payload.push(b'\n');
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err("Codex app-server is closed".to_owned());
+        }
+        let mut stdin_guard = lock_unpoisoned(&self.inner.stdin);
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err("Codex app-server is closed".to_owned());
+        }
+        let Some(stdin) = stdin_guard.as_mut() else {
+            return Err("Codex app-server stdin is closed".to_owned());
+        };
+        stdin
+            .write_all(&payload)
+            .map_err(|err| format!("Codex app-server stdin write failed: {err}"))?;
+        stdin
+            .flush()
+            .map_err(|err| format!("Codex app-server stdin flush failed: {err}"))?;
+        Ok(())
+    }
+
+    fn disconnected_error(&self) -> CodexReadError {
+        let detail = self.stderr_summary();
+        let msg = if detail.is_empty() {
+            "Codex app-server disconnected".to_owned()
+        } else {
+            format!("Codex app-server disconnected ({detail})")
+        };
+        CodexReadError::Disconnected(msg)
+    }
+
+    pub fn read_next(&self, timeout: Duration) -> Result<Value, CodexReadError> {
+        let rx = lock_unpoisoned(&self.inner.msg_rx);
+        match rx.recv_timeout(timeout) {
+            Ok(Some(val)) => Ok(val),
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                drop(rx);
+                Err(self.disconnected_error())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(CodexReadError::Timeout),
+        }
+    }
+
+    pub fn try_read_next(&self) -> Result<Option<Value>, CodexReadError> {
+        let rx = lock_unpoisoned(&self.inner.msg_rx);
+        match rx.try_recv() {
+            Ok(Some(val)) => Ok(Some(val)),
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                drop(rx);
+                Err(self.disconnected_error())
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+        }
+    }
+
+    pub fn stdout_eof(&self) -> bool {
+        self.inner.stdout_eof.load(Ordering::Acquire)
+    }
+
+    pub fn terminate_pgid(&self, grace: Duration) {
+        self.inner.terminate_and_reap(grace);
+    }
+
+    pub fn rpc(
+        &self,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Value, CodexRpcCallError> {
+        let rpc_id = self.next_rpc_id();
+        self.send(&json!({
+            "id": rpc_id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(CodexRpcCallError::Runtime)?;
+
+        let deadline = Instant::now() + timeout;
+        let expected_id = json!(rpc_id);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(CodexRpcCallError::Timeout(format!(
+                    "Codex RPC '{method}' timed out"
+                )));
+            }
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(200));
+            let msg = match self.read_next(slice) {
+                Ok(m) => m,
+                Err(CodexReadError::Timeout) => {
+                    if self.has_exited() {
+                        match self.try_read_next() {
+                            Ok(Some(m)) => m,
+                            _ => {
+                                let detail = self.stderr_summary();
+                                let suffix = if detail.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({detail})")
+                                };
+                                return Err(CodexRpcCallError::Runtime(format!(
+                                    "Codex app-server exited during '{method}'{suffix}"
+                                )));
+                            }
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                Err(CodexReadError::Disconnected(err)) => {
+                    return Err(CodexRpcCallError::Runtime(err));
+                }
+            };
+
+            if msg.get("method").is_some() {
+                if let Some(req_id) = msg.get("id") {
+                    self.send(&json!({
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": "Unsupported client request",
+                        }
+                    }))
+                    .map_err(CodexRpcCallError::Runtime)?;
+                }
+            } else if msg.get("id") == Some(&expected_id) {
+                if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                    if let Some(obj) = err.as_object() {
+                        let message = obj
+                            .get("message")
+                            .filter(|v| is_json_truthy(v))
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_else(|| "RPC error".to_owned());
+                        let code = non_bool_i64(obj.get("code"));
+                        return Err(CodexRpcCallError::Rpc(CodexRpcError::new(
+                            method, message, code,
+                        )));
+                    }
+                    let msg_str = match err {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    return Err(CodexRpcCallError::Rpc(CodexRpcError::new(
+                        method, msg_str, None,
+                    )));
+                }
+                return Ok(match msg.get("result") {
+                    Some(v) if v.is_object() => v.clone(),
+                    _ => Value::Object(Map::new()),
+                });
+            }
+        }
+    }
+}
+
+impl ProcessInner {
+    fn terminate_and_reap(&self, grace: Duration) {
+        if self.reaped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut child_guard = lock_unpoisoned(&self.child);
+        if self.reaped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(child) = child_guard.as_mut() {
+            terminate_child_process_group(child, grace);
+            *child_guard = None;
+        }
+        self.reaped.store(true, Ordering::Release);
+    }
+
+    fn emit_raw_frame(&self, line: String) {
+        let cb = lock_unpoisoned(&self.state).frame_cb.clone();
+        if let Some(callback) = cb {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(line)));
+        }
+    }
+
+    fn on_stdout_line(&self, line: String) {
+        self.emit_raw_frame(line.clone());
+        if line.trim().is_empty() {
+            return;
+        }
+        if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
+            let _ = self.msg_tx.send(Some(parsed));
+        }
+    }
+
+    fn on_stderr_line(&self, line: String) {
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            if st.stderr_tail.len() >= MAX_STDERR_TAIL_LINES {
+                st.stderr_tail.pop_front();
+            }
+            st.stderr_tail.push_back(line.clone());
+        }
+        self.emit_raw_frame(line);
+    }
+}
+
+impl WarmChild for CodexAppServerProcess {
+    fn is_alive(&self) -> bool {
+        !self.inner.closed.load(Ordering::Acquire) && !self.has_exited()
+    }
+
+    fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        {
+            let mut st = lock_unpoisoned(&self.inner.state);
+            st.frame_cb = None;
+        }
+        // Wake any caller blocked in rpc()/read_next() immediately before waiting on child teardown.
+        let _ = self.inner.msg_tx.send(None);
+        if let Ok(mut g) = self.inner.stdin.try_lock() {
+            drop(g.take());
+        }
+        self.inner
+            .terminate_and_reap(Duration::from_secs_f64(CANCEL_GRACE_SECS));
+        drop(lock_unpoisoned(&self.inner.stdin).take());
+    }
+}
+
+fn has_authority_userinfo(raw_url: &str) -> bool {
+    let Some((_, rest)) = raw_url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or(rest);
+    authority.contains('@')
+}
+
+/// Translate operator-configured HTTP MCP servers into Codex `-c` TOML overrides.
+pub fn mcp_config_args(cfg: &WorkerConfig) -> Result<Vec<String>, WorkerError> {
+    let env_raw = std::env::var("CHOBITS_MCP_SERVERS").ok();
+    mcp_config_args_from_raw(cfg, env_raw.as_deref())
+}
+
+/// Testable variant of [`mcp_config_args`] taking an explicit optional `CHOBITS_MCP_SERVERS` value.
+pub fn mcp_config_args_from_raw(
+    cfg: &WorkerConfig,
+    raw_env: Option<&str>,
+) -> Result<Vec<String>, WorkerError> {
+    let servers_val = if let Some(raw) = raw_env {
+        serde_json::from_str::<Value>(raw).map_err(|err| {
+            WorkerError::Config(format!("Invalid CHOBITS_MCP_SERVERS JSON: {err}"))
+        })?
+    } else {
+        cfg.worker_section()
+            .and_then(|w| w.get("mcp"))
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("servers"))
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()))
+    };
+
+    let Value::Array(servers) = servers_val else {
+        return Err(WorkerError::Config(
+            "Expected an array of MCP servers".to_owned(),
+        ));
+    };
+
+    let mut args = Vec::new();
+    let mut names = HashSet::new();
+    for server in servers {
+        let Value::Object(obj) = server else {
+            return Err(WorkerError::Config(
+                "Expected an MCP server object".to_owned(),
+            ));
+        };
+        let Some(Value::String(name)) = obj.get("name") else {
+            return Err(WorkerError::Config(
+                "MCP server names must be unique and contain only letters, digits, - or _"
+                    .to_owned(),
+            ));
+        };
+        if !MCP_NAME_RE.is_match(name) || !names.insert(name.clone()) {
+            return Err(WorkerError::Config(
+                "MCP server names must be unique and contain only letters, digits, - or _"
+                    .to_owned(),
+            ));
+        }
+
+        // These overrides are visible in argv. Never forward embedded credentials.
+        let url_str = match obj.get("url") {
+            Some(Value::String(s)) => s.as_str(),
+            _ => {
+                return Err(WorkerError::Config(format!(
+                    "Expected a plain HTTP(S) endpoint for MCP server {name}"
+                )));
+            }
+        };
+        if url_str
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+        {
+            return Err(WorkerError::Config(format!(
+                "Expected a plain HTTP(S) endpoint for MCP server {name}"
+            )));
+        }
+        let Ok(endpoint) = Url::parse(url_str) else {
+            return Err(WorkerError::Config(format!(
+                "Expected a plain HTTP(S) endpoint for MCP server {name}"
+            )));
+        };
+        let scheme = endpoint.scheme();
+        if (scheme != "http" && scheme != "https")
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || has_authority_userinfo(url_str)
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(WorkerError::Config(format!(
+                "Expected a plain HTTP(S) endpoint for MCP server {name}"
+            )));
+        }
+
+        let encoded_url = serde_json::to_string(url_str).map_err(|err| {
+            WorkerError::Config(format!("Failed to JSON-encode URL for MCP server {name}: {err}"))
+        })?;
+        args.push("-c".to_owned());
+        args.push(format!("mcp_servers.{name}.url={encoded_url}"));
+
+        if let Some(timeout_val) = obj.get("tool_timeout_secs")
+            && !timeout_val.is_null()
+        {
+            let timeout = timeout_val
+                .as_u64()
+                .filter(|&t| t >= 1)
+                .ok_or_else(|| {
+                    WorkerError::Config(format!(
+                        "Expected a positive integer tool timeout for MCP server {name}"
+                    ))
+                })?;
+            args.push("-c".to_owned());
+            args.push(format!("mcp_servers.{name}.tool_timeout_sec={timeout}"));
+        }
+    }
+
+    Ok(args)
+}
+
+/// v2 `HarnessAdapter` for `codex app-server --listen stdio://`.
+pub struct CodexWorkerAdapter {
+    pub cfg: WorkerConfig,
+    harness_name: String,
+    pub codex_bin: String,
+    pub mcp_args: Vec<String>,
+    pub approval_policy: String,
+    warm_pool: Option<Arc<WarmSessionPool<CodexAppServerProcess>>>,
+    active_aborts: Mutex<HashMap<String, AbortCallback>>,
+    #[cfg(test)]
+    env_override: Mutex<Option<HashMap<String, String>>>,
+}
+
+impl CodexWorkerAdapter {
+    pub fn new(
+        cfg: WorkerConfig,
+        codex_bin: impl Into<String>,
+        approval_policy: impl Into<String>,
+        warm_pool: Option<Arc<WarmSessionPool<CodexAppServerProcess>>>,
+    ) -> Result<Self, WorkerError> {
+        let env_raw = std::env::var("CHOBITS_MCP_SERVERS").ok();
+        Self::new_with_mcp_env(cfg, codex_bin, approval_policy, warm_pool, env_raw.as_deref())
+    }
+
+    pub fn new_with_mcp_env(
+        cfg: WorkerConfig,
+        codex_bin: impl Into<String>,
+        approval_policy: impl Into<String>,
+        warm_pool: Option<Arc<WarmSessionPool<CodexAppServerProcess>>>,
+        mcp_servers_env: Option<&str>,
+    ) -> Result<Self, WorkerError> {
+        let mcp_args = mcp_config_args_from_raw(&cfg, mcp_servers_env)?;
+        let raw_policy = approval_policy.into();
+        let policy = if raw_policy.trim().is_empty() {
+            "never".to_owned()
+        } else {
+            raw_policy
+        };
+        let pool = warm_pool.or_else(|| {
+            (cfg.max_warm_sessions > 0).then(|| {
+                Arc::new(WarmSessionPool::new(
+                    cfg.max_warm_sessions,
+                    Duration::from_secs(cfg.session_idle_ttl_secs.max(1)),
+                ))
+            })
+        });
+        let harness_name = cfg.harness_name.clone();
+        Ok(Self {
+            cfg,
+            harness_name,
+            codex_bin: codex_bin.into(),
+            mcp_args,
+            approval_policy: policy,
+            warm_pool: pool,
+            active_aborts: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            env_override: Mutex::new(None),
+        })
+    }
+
+    fn scrubbed_env(&self, ctx: &TurnContext) -> HashMap<String, String> {
+        #[cfg(test)]
+        {
+            if let Some(env) = lock_unpoisoned(&self.env_override).as_ref() {
+                return scrub_child_environment(Some(env));
+            }
+        }
+        ctx.scrubbed_env()
+    }
+
+    #[cfg(test)]
+    fn set_env_override_for_test(&self, env: HashMap<String, String>) {
+        *lock_unpoisoned(&self.env_override) = Some(env);
+    }
+
+    pub fn warm_pool(&self) -> Option<&Arc<WarmSessionPool<CodexAppServerProcess>>> {
+        self.warm_pool.as_ref()
+    }
+
+    fn register_abort(&self, key: &str, cb: AbortCallback) {
+        lock_unpoisoned(&self.active_aborts).insert(key.to_owned(), cb);
+    }
+
+    fn unregister_abort(&self, key: &str) {
+        lock_unpoisoned(&self.active_aborts).remove(key);
+    }
+
+    fn resolve_binary(&self) -> Option<String> {
+        let path = Path::new(&self.codex_bin);
+        if path.is_absolute() || self.codex_bin.contains(std::path::MAIN_SEPARATOR) {
+            return path.is_file().then(|| self.codex_bin.clone());
+        }
+        which(&self.codex_bin).map(|p| p.to_string_lossy().into_owned())
+    }
+
+    pub fn check_launch_preflight_with_env(
+        &self,
+        env: &HashMap<String, String>,
+    ) -> Result<(), WorkerError> {
+        let Some(resolved_bin) = self.resolve_binary() else {
+            return Err(WorkerError::Preflight(format!(
+                "codex binary not found: {}",
+                self.codex_bin
+            )));
+        };
+
+        if env
+            .get("OPENAI_API_KEY")
+            .is_some_and(|key| !key.trim().is_empty())
+        {
+            return Ok(());
+        }
+
+        let cmd = vec![resolved_bin, "login".to_owned(), "status".to_owned()];
+        let mut child = get_default_spawner()
+            .spawn(
+                &cmd,
+                None,
+                Some(env),
+                Stdio::null(),
+                Stdio::piped(),
+                Stdio::piped(),
+            )
+            .map_err(|err| {
+                WorkerError::Preflight(format!("failed to invoke codex login status: {err}"))
+            })?;
+
+        let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let out_acc = Arc::clone(&stdout_lines);
+        let err_acc = Arc::clone(&stderr_lines);
+        let (t_out, t_err) = stream_process_pipes(
+            child.stdout.take(),
+            child.stderr.take(),
+            Some(Box::new(move |line| {
+                lock_unpoisoned(&out_acc).push(line);
+            })),
+            Some(Box::new(move |line| {
+                lock_unpoisoned(&err_acc).push(line);
+            })),
+            MAX_PIPE_LINE_BYTES,
+            MAX_PIPE_LINE_BYTES,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs_f64(LOGIN_STATUS_TIMEOUT_SECS);
+        let exit_status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        terminate_child_process_group(&mut child, Duration::from_millis(200));
+                        // Detach reader threads so a grandchild holding stdout/stderr open cannot hang preflight.
+                        drop(t_out);
+                        drop(t_err);
+                        return Err(WorkerError::Preflight(
+                            "codex login status timed out after 15s".to_owned(),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    terminate_child_process_group(&mut child, Duration::from_millis(200));
+                    drop(t_out);
+                    drop(t_err);
+                    return Err(WorkerError::Preflight(format!(
+                        "failed to invoke codex login status: {err}"
+                    )));
+                }
+            }
+        };
+
+        if let Some(t) = t_out {
+            let _ = t.join();
+        }
+        if let Some(t) = t_err {
+            let _ = t.join();
+        }
+
+        if !exit_status.success() {
+            let mut raw_lines: Vec<String> = Vec::new();
+            for line in lock_unpoisoned(&stderr_lines).iter() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    raw_lines.push(trimmed.to_owned());
+                }
+            }
+            for line in lock_unpoisoned(&stdout_lines).iter() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    raw_lines.push(trimmed.to_owned());
+                }
+            }
+            let non_warn: Vec<&String> = raw_lines
+                .iter()
+                .filter(|ln| !ln.to_ascii_uppercase().starts_with("WARNING:"))
+                .collect();
+            let detail = if let Some(last) = non_warn.last() {
+                (*last).clone()
+            } else if let Some(last) = raw_lines.last() {
+                last.clone()
+            } else {
+                let code = exit_status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned());
+                format!("codex login status exited with code {code}")
+            };
+            return Err(WorkerError::Preflight(format!(
+                "codex login check failed: {detail} (run 'codex login' or set OPENAI_API_KEY)"
+            )));
+        }
+
+        Ok(())
+    }
+
+    fn spawn_app_server(
+        &self,
+        ctx: &TurnContext,
+        working_dir: &Path,
+        permission: &str,
+    ) -> Result<CodexAppServerProcess, WorkerError> {
+        let mut raw_cmd = vec![
+            self.codex_bin.clone(),
+            "app-server".to_owned(),
+            "--listen".to_owned(),
+            "stdio://".to_owned(),
+        ];
+        raw_cmd.extend(self.mcp_args.iter().cloned());
+
+        let ws_root = resolve_workspaces_root(&ctx.config);
+        let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
+        let cmd = build_sandboxed_command(
+            &raw_cmd,
+            permission,
+            working_dir,
+            &ws_root,
+            state_dir,
+            ctx.config.bwrap_bin.as_deref(),
+            &ctx.config.sandbox_mask_paths,
+            &ctx.config.harness_state_dirs,
+            Some(&ctx.config.working_dir),
+        )?;
+        let env = self.scrubbed_env(ctx);
+        let child = ctx
+            .spawner()
+            .spawn(
+                &cmd,
+                Some(working_dir),
+                Some(&env),
+                Stdio::piped(),
+                Stdio::piped(),
+                Stdio::piped(),
+            )
+            .map_err(|err| WorkerError::Transient(format!("Failed to spawn Codex: {err}")))?;
+        Ok(CodexAppServerProcess::new(child))
+    }
+
+    fn start_ephemeral_thread(
+        &self,
+        child: &CodexAppServerProcess,
+        thread_opts: &Map<String, Value>,
+        bound_sid: &str,
+    ) -> Result<String, String> {
+        let handshake_timeout = Duration::from_secs_f64(HANDSHAKE_TIMEOUT_SECS);
+        if !bound_sid.is_empty() {
+            let mut fork_params = thread_opts.clone();
+            fork_params.insert("threadId".to_owned(), Value::String(bound_sid.to_owned()));
+            fork_params.insert("ephemeral".to_owned(), Value::Bool(true));
+            if let Ok(res) = child.rpc("thread/fork", &Value::Object(fork_params), handshake_timeout)
+                && let Some(forked_tid) = extract_thread_id(&res)
+            {
+                return Ok(forked_tid);
+            }
+        }
+
+        let mut eph_params = thread_opts.clone();
+        eph_params.insert("ephemeral".to_owned(), Value::Bool(true));
+        let res = match child.rpc("thread/start", &Value::Object(eph_params), handshake_timeout) {
+            Ok(val) => val,
+            Err(CodexRpcCallError::Rpc(_)) => child
+                .rpc(
+                    "thread/start",
+                    &Value::Object(thread_opts.clone()),
+                    handshake_timeout,
+                )
+                .map_err(|err| err.to_string())?,
+            Err(err) => return Err(err.to_string()),
+        };
+
+        extract_thread_id(&res)
+            .ok_or_else(|| "Codex ephemeral thread/start response missing thread id".to_owned())
+    }
+
+    fn send_initialize(&self, child: &CodexAppServerProcess) -> Result<(), CodexRpcCallError> {
+        let params = serde_json::to_value(InitializeParams {
+            client_info: ClientInfo {
+                name: "codex-chan",
+                version: "2.0.0",
+            },
+        })
+        .map_err(|err| CodexRpcCallError::Runtime(err.to_string()))?;
+        child.rpc(
+            "initialize",
+            &params,
+            Duration::from_secs_f64(HANDSHAKE_TIMEOUT_SECS),
+        )?;
+        child
+            .send(&json!({ "method": "initialized" }))
+            .map_err(CodexRpcCallError::Runtime)?;
+        child.set_initialized(true);
+        Ok(())
+    }
+
+    fn read_next_or_exit(
+        &self,
+        child: &CodexAppServerProcess,
+        exited_at: &mut Option<Instant>,
+    ) -> Result<Option<Value>, CodexReadError> {
+        match child.read_next(Duration::from_millis(50)) {
+            Ok(msg) => Ok(Some(msg)),
+            Err(CodexReadError::Timeout) => {
+                if child.has_exited() {
+                    if let Ok(Some(msg)) = child.try_read_next() {
+                        return Ok(Some(msg));
+                    }
+                    let since = *exited_at.get_or_insert_with(Instant::now);
+                    if child.stdout_eof() || since.elapsed() >= EXIT_DRAIN_GRACE {
+                        return Err(CodexReadError::Disconnected(self.exit_summary(child)));
+                    }
+                }
+                Ok(None)
+            }
+            Err(CodexReadError::Disconnected(err)) => Err(CodexReadError::Disconnected(err)),
+        }
+    }
+
+    fn exit_summary(&self, child: &CodexAppServerProcess) -> String {
+        let detail = child.stderr_summary();
+        if detail.is_empty() {
+            "Codex app-server exited unexpectedly".to_owned()
+        } else {
+            format!("Codex app-server exited unexpectedly ({detail})")
+        }
+    }
+}
+
+impl HarnessAdapter for CodexWorkerAdapter {
+    fn harness_name(&self) -> &str {
+        &self.harness_name
+    }
+
+    fn supports_steer(&self) -> bool {
+        true
+    }
+
+    fn supports_per_attempt_abort(&self) -> bool {
+        true
+    }
+
+    fn check_launch_preflight(&self) -> Result<(), WorkerError> {
+        let env = scrub_child_environment(None);
+        self.check_launch_preflight_with_env(&env)
+    }
+
+    fn execute_turn(&self, ctx: &TurnContext) -> TurnResult {
+        if self.resolve_binary().is_none() {
+            return TurnResult::failed(
+                format!("Codex binary not found: {}", self.codex_bin),
+                ctx.make_binding(""),
+            );
+        }
+
+        let bound_sid = ctx.bound_session_id();
+        let effective_perm = ctx.effective_permission.clone();
+        let sandbox = match codex_sandbox_for_permission(Some(&effective_perm)) {
+            Ok(s) => s,
+            Err(err) => {
+                return TurnResult::failed(
+                    format!("Codex adapter error: {err}"),
+                    ctx.make_binding(&bound_sid),
+                );
+            }
+        };
+        let working_dir = ctx.working_dir.clone();
+        let model_hint = ctx.model_hint();
+        let effort_hint = ctx.reasoning_effort_hint();
+        let abort_key = if !ctx.attempt_id.is_empty() {
+            ctx.attempt_id.clone()
+        } else {
+            format!("attempt-{:?}", thread::current().id())
+        };
+
+        let pool_key: Option<WarmPoolKey> = self.warm_pool.as_ref().map(|_| {
+            WarmSessionPool::<CodexAppServerProcess>::make_key(
+                &ctx.parsed_address,
+                &bound_sid,
+                &effective_perm,
+                &working_dir,
+                model_hint.as_deref(),
+                effort_hint.as_deref(),
+            )
+        });
+
+        let sandbox_perm = if ctx.is_btw_fallback() {
+            "read-only"
+        } else {
+            effective_perm.as_str()
+        };
+
+        let child = match &self.warm_pool {
+            Some(pool) => match pool.acquire(
+                &ctx.parsed_address,
+                &bound_sid,
+                &effective_perm,
+                &working_dir,
+                model_hint.as_deref(),
+                effort_hint.as_deref(),
+                |_sid, _perm, wdir, _model, _effort| {
+                    self.spawn_app_server(ctx, wdir, sandbox_perm)
+                },
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    return TurnResult::failed(
+                        format!("Codex adapter error: {err}"),
+                        ctx.make_binding(&bound_sid),
+                    );
+                }
+            },
+            None => match self.spawn_app_server(ctx, &working_dir, sandbox_perm) {
+                Ok(c) => c,
+                Err(err) => {
+                    return TurnResult::failed(
+                        format!("Codex adapter error: {err}"),
+                        ctx.make_binding(&bound_sid),
+                    );
+                }
+            },
+        };
+
+        struct TurnCleanupGuard<'a> {
+            adapter: &'a CodexWorkerAdapter,
+            ctx: &'a TurnContext,
+            abort_key: &'a str,
+            child: Option<CodexAppServerProcess>,
+            pool_key: Option<WarmPoolKey>,
+            release_state: Option<(TurnState, bool, String)>,
+            effective_perm: &'a str,
+            working_dir: &'a Path,
+            model_hint: Option<&'a str>,
+            effort_hint: Option<&'a str>,
+        }
+
+        impl Drop for TurnCleanupGuard<'_> {
+            fn drop(&mut self) {
+                self.adapter.unregister_abort(self.abort_key);
+                self.ctx.set_abort_handler(None);
+                if let Some(child) = self.child.take() {
+                    child.set_frame_callback(None);
+                    let (state, clean_completed, thread_id) =
+                        self.release_state
+                            .take()
+                            .unwrap_or((TurnState::Failed, false, String::new()));
+                    if let Some(pool) = &self.adapter.warm_pool {
+                        let final_key = WarmSessionPool::<CodexAppServerProcess>::make_key(
+                            &self.ctx.parsed_address,
+                            &thread_id,
+                            self.effective_perm,
+                            self.working_dir,
+                            self.model_hint,
+                            self.effort_hint,
+                        );
+                        let release_key = if clean_completed {
+                            final_key
+                        } else {
+                            self.pool_key.take().unwrap_or(final_key)
+                        };
+                        pool.release(release_key, child, state, !clean_completed);
+                    } else {
+                        child.close();
+                    }
+                }
+            }
+        }
+
+        let mut guard = TurnCleanupGuard {
+            adapter: self,
+            ctx,
+            abort_key: &abort_key,
+            child: Some(child.clone()),
+            pool_key,
+            release_state: None,
+            effective_perm: &effective_perm,
+            working_dir: &working_dir,
+            model_hint: model_hint.as_deref(),
+            effort_hint: effort_hint.as_deref(),
+        };
+
+        let aborted = Arc::new(AtomicBool::new(false));
+        let abort_flag = Arc::clone(&aborted);
+        let abort_child = child.clone();
+        let abort_cb: AbortCallback = Arc::new(move || {
+            abort_flag.store(true, Ordering::Release);
+            abort_child.close();
+        });
+        self.register_abort(&abort_key, Arc::clone(&abort_cb));
+        ctx.set_abort_handler(Some(abort_cb));
+
+        let ctx_frames = ctx.clone();
+        child.set_frame_callback(Some(Arc::new(move |line: String| {
+            ctx_frames.emit_frames(&[line]);
+        })));
+
+        let mut thread_id = bound_sid.clone();
+        let mut cancelled_or_aborted = false;
+
+        let result = (|| -> TurnResult {
+            // Pre-flight (strictly BEFORE enter_running() and prompt delivery)
+            if !child.is_initialized()
+                && let Err(err) = self.send_initialize(&child)
+            {
+                cancelled_or_aborted = true;
+                return TurnResult::failed(
+                    format!("Codex adapter error: {err}"),
+                    ctx.make_binding(&thread_id),
+                );
+            }
+
+            let mut thread_opts = Map::new();
+            thread_opts.insert(
+                "cwd".to_owned(),
+                Value::String(working_dir.to_string_lossy().into_owned()),
+            );
+            thread_opts.insert("sandbox".to_owned(), Value::String(sandbox.to_owned()));
+            thread_opts.insert(
+                "approvalPolicy".to_owned(),
+                Value::String(self.approval_policy.clone()),
+            );
+
+            let handshake_timeout = Duration::from_secs_f64(HANDSHAKE_TIMEOUT_SECS);
+            if !bound_sid.is_empty() {
+                if child.active_thread_id().as_deref() == Some(bound_sid.as_str()) {
+                    thread_id = bound_sid.clone();
+                } else {
+                    let mut resume_params = thread_opts;
+                    resume_params
+                        .insert("threadId".to_owned(), Value::String(bound_sid.clone()));
+                    let res = match child.rpc(
+                        "thread/resume",
+                        &Value::Object(resume_params),
+                        handshake_timeout,
+                    ) {
+                        Ok(val) => val,
+                        Err(CodexRpcCallError::Rpc(err)) => {
+                            cancelled_or_aborted = true;
+                            let err_str = err.to_string();
+                            if is_missing_session_error(&err_str) {
+                                return TurnResult::session_lost(
+                                    err_str,
+                                    ctx.make_binding(&bound_sid),
+                                );
+                            }
+                            return TurnResult::failed(
+                                format!("Codex thread/resume failed: {err_str}"),
+                                ctx.make_binding(&bound_sid),
+                            );
+                        }
+                        Err(err) => {
+                            cancelled_or_aborted = true;
+                            return TurnResult::failed(
+                                format!("Codex thread/resume error: {err}"),
+                                ctx.make_binding(&bound_sid),
+                            );
+                        }
+                    };
+                    thread_id = extract_thread_id(&res).unwrap_or_else(|| bound_sid.clone());
+                    child.set_active_thread_id(Some(thread_id.clone()));
+                }
+            } else {
+                let res = match child.rpc(
+                    "thread/start",
+                    &Value::Object(thread_opts),
+                    handshake_timeout,
+                ) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        cancelled_or_aborted = true;
+                        return TurnResult::failed(
+                            format!("Codex adapter error: {err}"),
+                            ctx.make_binding(&thread_id),
+                        );
+                    }
+                };
+                let Some(started_tid) = extract_thread_id(&res) else {
+                    cancelled_or_aborted = true;
+                    return TurnResult::failed(
+                        "Codex thread/start response missing thread id",
+                        ctx.make_binding(""),
+                    );
+                };
+                thread_id = started_tid;
+                child.set_active_thread_id(Some(thread_id.clone()));
+                ctx.bind_session(&thread_id);
+            }
+
+            if aborted.load(Ordering::Acquire) {
+                cancelled_or_aborted = true;
+                return TurnResult::failed(
+                    "Execution aborted during pre-flight",
+                    ctx.make_binding(&thread_id),
+                );
+            }
+
+            // Mandatory seq=0 barrier BEFORE delivering any turn prompt
+            match ctx.enter_running() {
+                Ok(true) => {}
+                Ok(false) => {
+                    cancelled_or_aborted = true;
+                    return TurnResult::cancelled(
+                        "Turn cancelled or aborted before execution",
+                        ctx.make_binding(&thread_id),
+                    );
+                }
+                Err(err) => {
+                    cancelled_or_aborted = true;
+                    return TurnResult::failed(
+                        format!("Codex adapter error: {err}"),
+                        ctx.make_binding(&thread_id),
+                    );
+                }
+            }
+
+            let prompt = ctx.build_prompt();
+            let mut turn_params = Map::new();
+            turn_params.insert("threadId".to_owned(), Value::String(thread_id.clone()));
+            turn_params.insert(
+                "input".to_owned(),
+                json!([{ "type": "text", "text": prompt }]),
+            );
+            if let Some(model) = &model_hint {
+                turn_params.insert("model".to_owned(), Value::String(model.clone()));
+            }
+            if let Some(effort) = &effort_hint {
+                turn_params.insert("effort".to_owned(), Value::String(effort.clone()));
+            }
+
+            let turn_rpc_id = child.next_rpc_id();
+            if let Err(err) = child.send(&json!({
+                "id": turn_rpc_id,
+                "method": "turn/start",
+                "params": Value::Object(turn_params),
+            })) {
+                cancelled_or_aborted = true;
+                return TurnResult::failed(
+                    format!("Codex adapter error: {err}"),
+                    ctx.make_binding(&thread_id),
+                );
+            }
+
+            let turn_rpc_id_json = json!(turn_rpc_id);
+            let mut native_turn_id: Option<String> = None;
+            let mut pending_steers: Vec<chobits_core::ControlEvent> = Vec::new();
+            let mut cancel_requested = false;
+            let mut cancel_reason = String::new();
+            let mut cancel_deadline: Option<Instant> = None;
+            let mut accumulated_text = String::new();
+            let outcome;
+            let mut summary = String::new();
+            let mut item_started_at: HashMap<String, Instant> = HashMap::new();
+            let mut exited_at: Option<Instant> = None;
+            let empty_obj = Value::Object(Map::new());
+
+            let flush_pending_steers =
+                |native_tid: &Option<String>,
+                 steers: &mut Vec<chobits_core::ControlEvent>|
+                 -> Result<(), String> {
+                    let Some(tid) = native_tid.as_deref() else {
+                        return Ok(());
+                    };
+                    if steers.is_empty() {
+                        return Ok(());
+                    }
+                    steers.sort_by_key(|ev| ev.steer_seq);
+                    for ev in steers.drain(..) {
+                        let steer_rpc_id = child.next_rpc_id();
+                        child.send(&json!({
+                            "id": steer_rpc_id,
+                            "method": "turn/steer",
+                            "params": {
+                                "threadId": thread_id,
+                                "turnId": tid,
+                                "input": [{ "type": "text", "text": ev.instruction }],
+                            }
+                        }))?;
+                        if ev.steer_seq > 0 {
+                            ctx.ack_steer(ev.steer_seq);
+                        }
+                    }
+                    Ok(())
+                };
+
+            loop {
+                while let Some(ctrl) = ctx.poll_control(None) {
+                    match ctrl.kind {
+                        ControlKind::Steer => {
+                            pending_steers.push(ctrl);
+                            if let Err(err) =
+                                flush_pending_steers(&native_turn_id, &mut pending_steers)
+                            {
+                                cancelled_or_aborted = true;
+                                return TurnResult::failed(
+                                    format!("Codex adapter error: {err}"),
+                                    ctx.make_binding(&thread_id),
+                                );
+                            }
+                        }
+                        ControlKind::Cancel if !cancel_requested => {
+                            cancel_requested = true;
+                            cancelled_or_aborted = true;
+                            cancel_reason = if ctrl.instruction.is_empty() {
+                                "Cancelled by server".to_owned()
+                            } else {
+                                ctrl.instruction
+                            };
+                            cancel_deadline =
+                                Some(Instant::now() + Duration::from_secs_f64(CANCEL_GRACE_SECS));
+                            let mut interrupt_params = Map::new();
+                            interrupt_params
+                                .insert("threadId".to_owned(), Value::String(thread_id.clone()));
+                            if let Some(tid) = &native_turn_id {
+                                interrupt_params
+                                    .insert("turnId".to_owned(), Value::String(tid.clone()));
+                            }
+                            let _ = child.send(&json!({
+                                "id": child.next_rpc_id(),
+                                "method": "turn/interrupt",
+                                "params": Value::Object(interrupt_params),
+                            }));
+                        }
+                        ControlKind::Cancel => {}
+                    }
+                }
+
+                if aborted.load(Ordering::Acquire) {
+                    cancelled_or_aborted = true;
+                    if cancel_requested {
+                        outcome = TurnState::Cancelled;
+                        summary = cancel_reason.clone();
+                    } else {
+                        outcome = TurnState::Failed;
+                        summary = "Execution aborted".to_owned();
+                    }
+                    break;
+                }
+
+                if cancel_requested
+                    && cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    cancelled_or_aborted = true;
+                    child.terminate_pgid(Duration::from_secs_f64(CANCEL_GRACE_SECS));
+                    outcome = TurnState::Cancelled;
+                    summary = cancel_reason.clone();
+                    break;
+                }
+
+                let msg = match self.read_next_or_exit(&child, &mut exited_at) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => continue,
+                    Err(CodexReadError::Disconnected(err)) => {
+                        cancelled_or_aborted = true;
+                        if cancel_requested {
+                            outcome = TurnState::Cancelled;
+                            summary = cancel_reason.clone();
+                        } else {
+                            outcome = TurnState::Failed;
+                            summary = err;
+                        }
+                        break;
+                    }
+                    Err(CodexReadError::Timeout) => continue,
+                };
+
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    if let Some(req_id) = msg.get("id") {
+                        if let Err(err) = child.send(&json!({
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "Unsupported client request",
+                            }
+                        })) {
+                            cancelled_or_aborted = true;
+                            outcome = TurnState::Failed;
+                            summary = format!("Codex adapter error: {err}");
+                            break;
+                        }
+                        continue;
+                    }
+                    let params = msg.get("params").unwrap_or(&empty_obj);
+                    if let Some(tid_val) = params.get("threadId").filter(|v| !v.is_null())
+                        && tid_val.as_str() != Some(thread_id.as_str())
+                    {
+                        continue;
+                    }
+                    match method {
+                        "turn/started" => {
+                            if let Some(tid) = extract_turn_id(params) {
+                                native_turn_id = Some(tid);
+                                if let Err(err) =
+                                    flush_pending_steers(&native_turn_id, &mut pending_steers)
+                                {
+                                    cancelled_or_aborted = true;
+                                    outcome = TurnState::Failed;
+                                    summary = format!("Codex adapter error: {err}");
+                                    break;
+                                }
+                            }
+                        }
+                        "item/agentMessage/delta" => {
+                            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                                accumulated_text.push_str(delta);
+                            }
+                        }
+                        "item/started" | "item/completed" => {
+                            if method == "item/completed"
+                                && let Some(item) = params.get("item").and_then(Value::as_object)
+                                && item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                                && let Some(text) = item.get("text").and_then(Value::as_str)
+                            {
+                                accumulated_text = text.to_owned();
+                            }
+                            if let Some(ev) =
+                                translate_codex_notification(method, params, &mut item_started_at)
+                            {
+                                ctx.emit_status_event(ev);
+                            }
+                        }
+                        "turn/completed" => {
+                            let turn_obj = params.get("turn").unwrap_or(&empty_obj);
+                            let status = turn_obj
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("completed");
+                            if status == "failed" {
+                                outcome = TurnState::Failed;
+                                summary = turn_obj
+                                    .get("error")
+                                    .and_then(Value::as_object)
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Codex turn failed")
+                                    .to_owned();
+                                cancelled_or_aborted = true;
+                            } else if matches!(status, "interrupted" | "cancelled")
+                                || cancel_requested
+                            {
+                                outcome = TurnState::Cancelled;
+                                summary = if cancel_reason.is_empty() {
+                                    "Codex turn cancelled".to_owned()
+                                } else {
+                                    cancel_reason.clone()
+                                };
+                                cancelled_or_aborted = true;
+                            } else {
+                                outcome = TurnState::Completed;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                } else if msg.get("id") == Some(&turn_rpc_id_json)
+                    && let Some(err) = msg.get("error").filter(|e| !e.is_null())
+                {
+                    let err_msg = err
+                        .as_object()
+                        .and_then(|o| o.get("message"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| match err {
+                            Value::String(s) if !s.is_empty() => s.clone(),
+                            _ => "Codex rejected turn/start".to_owned(),
+                        });
+                    outcome = if cancel_requested {
+                        TurnState::Cancelled
+                    } else {
+                        TurnState::Failed
+                    };
+                    summary = err_msg;
+                    cancelled_or_aborted = true;
+                    break;
+                }
+            }
+
+            TurnResult {
+                state: outcome,
+                final_text: if outcome == TurnState::Cancelled {
+                    String::new()
+                } else {
+                    accumulated_text
+                },
+                summary,
+                harness_binding: ctx.make_binding(&thread_id),
+            }
+        })();
+
+        let clean_completed = result.state == TurnState::Completed
+            && !cancelled_or_aborted
+            && !aborted.load(Ordering::Acquire);
+        guard.release_state = Some((result.state, clean_completed, thread_id));
+        drop(guard);
+
+        result
+    }
+
+    fn execute_btw(&self, ctx: &TurnContext, _btw: &BtwRequest) -> TurnResult {
+        if self.resolve_binary().is_none() {
+            return TurnResult::failed(
+                format!("Codex binary not found: {}", self.codex_bin),
+                ctx.make_binding(""),
+            );
+        }
+
+        let bound_sid = ctx.bound_session_id();
+        let working_dir = ctx.working_dir.clone();
+        let model_hint = ctx.model_hint();
+        let effort_hint = ctx.reasoning_effort_hint();
+        let abort_key = if !ctx.attempt_id.is_empty() {
+            format!("btw-{}", ctx.attempt_id)
+        } else {
+            format!("btw-{:?}", thread::current().id())
+        };
+
+        let child = match self.spawn_app_server(ctx, &working_dir, "read-only") {
+            Ok(c) => c,
+            Err(err) => {
+                return TurnResult::failed(
+                    format!("Codex BTW error: {err}"),
+                    ctx.make_binding(""),
+                );
+            }
+        };
+
+        struct BtwCleanupGuard<'a> {
+            adapter: &'a CodexWorkerAdapter,
+            ctx: &'a TurnContext,
+            abort_key: &'a str,
+            child: Option<CodexAppServerProcess>,
+        }
+
+        impl Drop for BtwCleanupGuard<'_> {
+            fn drop(&mut self) {
+                self.adapter.unregister_abort(self.abort_key);
+                self.ctx.set_abort_handler(None);
+                if let Some(child) = self.child.take() {
+                    child.set_frame_callback(None);
+                    child.close();
+                }
+            }
+        }
+
+        let guard = BtwCleanupGuard {
+            adapter: self,
+            ctx,
+            abort_key: &abort_key,
+            child: Some(child.clone()),
+        };
+
+        let aborted = Arc::new(AtomicBool::new(false));
+        let abort_flag = Arc::clone(&aborted);
+        let abort_child = child.clone();
+        let abort_cb: AbortCallback = Arc::new(move || {
+            abort_flag.store(true, Ordering::Release);
+            abort_child.close();
+        });
+        self.register_abort(&abort_key, Arc::clone(&abort_cb));
+        ctx.set_abort_handler(Some(abort_cb));
+
+        let ctx_frames = ctx.clone();
+        child.set_frame_callback(Some(Arc::new(move |line: String| {
+            ctx_frames.emit_frames(&[line]);
+        })));
+
+        let result = (|| -> TurnResult {
+            if let Err(err) = self.send_initialize(&child) {
+                return TurnResult::failed(
+                    format!("Codex BTW error: {err}"),
+                    ctx.make_binding(""),
+                );
+            }
+
+            let mut thread_opts = Map::new();
+            thread_opts.insert(
+                "cwd".to_owned(),
+                Value::String(working_dir.to_string_lossy().into_owned()),
+            );
+            thread_opts.insert("sandbox".to_owned(), Value::String("read-only".to_owned()));
+            thread_opts.insert(
+                "approvalPolicy".to_owned(),
+                Value::String(self.approval_policy.clone()),
+            );
+
+            let ephemeral_tid =
+                match self.start_ephemeral_thread(&child, &thread_opts, &bound_sid) {
+                    Ok(tid) => tid,
+                    Err(err) => {
+                        return TurnResult::failed(
+                            format!("Codex BTW error: {err}"),
+                            ctx.make_binding(""),
+                        );
+                    }
+                };
+            child.set_active_thread_id(Some(ephemeral_tid.clone()));
+
+            if aborted.load(Ordering::Acquire) {
+                return TurnResult::failed(
+                    "BTW execution aborted during pre-flight",
+                    ctx.make_binding(""),
+                );
+            }
+
+            match ctx.enter_running() {
+                Ok(true) => {}
+                Ok(false) => {
+                    return TurnResult::cancelled(
+                        "BTW cancelled or aborted before execution",
+                        ctx.make_binding(""),
+                    );
+                }
+                Err(err) => {
+                    return TurnResult::failed(
+                        format!("Codex BTW error: {err}"),
+                        ctx.make_binding(""),
+                    );
+                }
+            }
+
+            let prompt = ctx.build_btw_prompt();
+            let mut turn_params = Map::new();
+            turn_params.insert("threadId".to_owned(), Value::String(ephemeral_tid.clone()));
+            turn_params.insert(
+                "input".to_owned(),
+                json!([{ "type": "text", "text": prompt }]),
+            );
+            if let Some(model) = &model_hint {
+                turn_params.insert("model".to_owned(), Value::String(model.clone()));
+            }
+            if let Some(effort) = &effort_hint {
+                turn_params.insert("effort".to_owned(), Value::String(effort.clone()));
+            }
+
+            let turn_rpc_id = child.next_rpc_id();
+            if let Err(err) = child.send(&json!({
+                "id": turn_rpc_id,
+                "method": "turn/start",
+                "params": Value::Object(turn_params),
+            })) {
+                return TurnResult::failed(
+                    format!("Codex BTW error: {err}"),
+                    ctx.make_binding(""),
+                );
+            }
+
+            let turn_rpc_id_json = json!(turn_rpc_id);
+            let mut native_turn_id: Option<String> = None;
+            let mut cancel_requested = false;
+            let mut cancel_reason = String::new();
+            let mut cancel_deadline: Option<Instant> = None;
+            let mut accumulated_text = String::new();
+            let outcome;
+            let mut summary = String::new();
+            let mut item_started_at: HashMap<String, Instant> = HashMap::new();
+            let mut exited_at: Option<Instant> = None;
+            let empty_obj = Value::Object(Map::new());
+
+            loop {
+                while let Some(ctrl) = ctx.poll_control(None) {
+                    if ctrl.kind == ControlKind::Cancel && !cancel_requested {
+                        cancel_requested = true;
+                        cancel_reason = if ctrl.instruction.is_empty() {
+                            "Cancelled by server".to_owned()
+                        } else {
+                            ctrl.instruction
+                        };
+                        cancel_deadline =
+                            Some(Instant::now() + Duration::from_secs_f64(CANCEL_GRACE_SECS));
+                        let mut interrupt_params = Map::new();
+                        interrupt_params.insert(
+                            "threadId".to_owned(),
+                            Value::String(ephemeral_tid.clone()),
+                        );
+                        if let Some(tid) = &native_turn_id {
+                            interrupt_params
+                                .insert("turnId".to_owned(), Value::String(tid.clone()));
+                        }
+                        let _ = child.send(&json!({
+                            "id": child.next_rpc_id(),
+                            "method": "turn/interrupt",
+                            "params": Value::Object(interrupt_params),
+                        }));
+                    }
+                }
+
+                if aborted.load(Ordering::Acquire) {
+                    if cancel_requested {
+                        outcome = TurnState::Cancelled;
+                        summary = cancel_reason.clone();
+                    } else {
+                        outcome = TurnState::Failed;
+                        summary = "BTW execution aborted".to_owned();
+                    }
+                    break;
+                }
+
+                if cancel_requested
+                    && cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    child.terminate_pgid(Duration::from_secs_f64(CANCEL_GRACE_SECS));
+                    outcome = TurnState::Cancelled;
+                    summary = cancel_reason.clone();
+                    break;
+                }
+
+                let msg = match self.read_next_or_exit(&child, &mut exited_at) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => continue,
+                    Err(CodexReadError::Disconnected(err)) => {
+                        if cancel_requested {
+                            outcome = TurnState::Cancelled;
+                            summary = cancel_reason.clone();
+                        } else {
+                            outcome = TurnState::Failed;
+                            summary = err;
+                        }
+                        break;
+                    }
+                    Err(CodexReadError::Timeout) => continue,
+                };
+
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    if let Some(req_id) = msg.get("id") {
+                        if let Err(err) = child.send(&json!({
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "Unsupported client request",
+                            }
+                        })) {
+                            outcome = TurnState::Failed;
+                            summary = format!("Codex BTW error: {err}");
+                            break;
+                        }
+                        continue;
+                    }
+                    let params = msg.get("params").unwrap_or(&empty_obj);
+                    if let Some(tid_val) = params.get("threadId").filter(|v| !v.is_null())
+                        && tid_val.as_str() != Some(ephemeral_tid.as_str())
+                    {
+                        continue;
+                    }
+                    match method {
+                        "turn/started" => {
+                            if let Some(tid) = extract_turn_id(params) {
+                                native_turn_id = Some(tid);
+                            }
+                        }
+                        "item/agentMessage/delta" => {
+                            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                                accumulated_text.push_str(delta);
+                            }
+                        }
+                        "item/started" | "item/completed" => {
+                            if method == "item/completed"
+                                && let Some(item) = params.get("item").and_then(Value::as_object)
+                                && item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                                && let Some(text) = item.get("text").and_then(Value::as_str)
+                            {
+                                accumulated_text = text.to_owned();
+                            }
+                            if let Some(ev) =
+                                translate_codex_notification(method, params, &mut item_started_at)
+                            {
+                                ctx.emit_status_event(ev);
+                            }
+                        }
+                        "turn/completed" => {
+                            let turn_obj = params.get("turn").unwrap_or(&empty_obj);
+                            let status = turn_obj
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("completed");
+                            if status == "failed" {
+                                outcome = TurnState::Failed;
+                                summary = turn_obj
+                                    .get("error")
+                                    .and_then(Value::as_object)
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Codex BTW turn failed")
+                                    .to_owned();
+                            } else if matches!(status, "interrupted" | "cancelled")
+                                || cancel_requested
+                            {
+                                outcome = TurnState::Cancelled;
+                                summary = if cancel_reason.is_empty() {
+                                    "Codex BTW turn cancelled".to_owned()
+                                } else {
+                                    cancel_reason.clone()
+                                };
+                            } else {
+                                outcome = TurnState::Completed;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                } else if msg.get("id") == Some(&turn_rpc_id_json)
+                    && let Some(err) = msg.get("error").filter(|e| !e.is_null())
+                {
+                    let err_msg = err
+                        .as_object()
+                        .and_then(|o| o.get("message"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| match err {
+                            Value::String(s) if !s.is_empty() => s.clone(),
+                            _ => "Codex rejected BTW turn/start".to_owned(),
+                        });
+                    outcome = if cancel_requested {
+                        TurnState::Cancelled
+                    } else {
+                        TurnState::Failed
+                    };
+                    summary = err_msg;
+                    break;
+                }
+            }
+
+            TurnResult {
+                state: outcome,
+                final_text: if outcome == TurnState::Cancelled {
+                    String::new()
+                } else {
+                    accumulated_text
+                },
+                summary,
+                harness_binding: ctx.make_binding(""),
+            }
+        })();
+
+        drop(guard);
+
+        result
+    }
+
+    fn abort_execution(&self) {
+        let callbacks: Vec<AbortCallback> = lock_unpoisoned(&self.active_aborts)
+            .values()
+            .cloned()
+            .collect();
+        for cb in callbacks {
+            if let Err(_panic) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()))
+            {
+                eprintln!("[codex-chan] abort callback panicked");
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Some(pool) = &self.warm_pool {
+            pool.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chobits_core::checkpoint::CheckpointerOptions;
+    use chobits_core::runtime::execute_claimed_attempt;
+    use chobits_core::{
+        BtwWorkerWrapper, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, HarnessBinding,
+        InputSnapshot, Payload, WorkerApi, expand_user, is_sensitive_sandbox_env,
+        load_worker_config_from_env,
+    };
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    struct RecordingApi {
+        checkpoints: Mutex<Vec<Value>>,
+        next_steers: Mutex<Vec<chobits_core::TurnSteerDirective>>,
+        cancel_on_seq: Mutex<Option<u64>>,
+        terminate_lease_on_seq: Mutex<Option<u64>>,
+    }
+
+    impl RecordingApi {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                checkpoints: Mutex::new(Vec::new()),
+                next_steers: Mutex::new(Vec::new()),
+                cancel_on_seq: Mutex::new(None),
+                terminate_lease_on_seq: Mutex::new(None),
+            })
+        }
+
+        fn cps(&self) -> Vec<Value> {
+            self.checkpoints.lock().unwrap().clone()
+        }
+
+        fn clear(&self) {
+            self.checkpoints.lock().unwrap().clear();
+        }
+    }
+
+    impl WorkerApi for RecordingApi {
+        fn claim(&self, _req: &ClaimTurnRequest) -> Result<Option<ClaimedTurn>, WorkerError> {
+            Ok(None)
+        }
+
+        fn checkpoint(
+            &self,
+            attempt_id: &str,
+            raw_body: &[u8],
+        ) -> Result<CheckpointResponse, WorkerError> {
+            let body: Value = serde_json::from_slice(raw_body).unwrap();
+            let seq = body["checkpoint_seq"].as_u64().unwrap_or(0);
+            self.checkpoints.lock().unwrap().push(body.clone());
+
+            if let Some(term_seq) = *self.terminate_lease_on_seq.lock().unwrap()
+                && seq >= term_seq
+            {
+                return Err(WorkerError::LeaseTerminated("LeaseTerminated".to_owned()));
+            }
+
+            let steers = std::mem::take(&mut *self.next_steers.lock().unwrap());
+            let cancel_req = self
+                .cancel_on_seq
+                .lock()
+                .unwrap()
+                .is_some_and(|cseq| seq >= cseq);
+
+            Ok(CheckpointResponse {
+                attempt_id: attempt_id.to_owned(),
+                turn_id: "t-1".to_owned(),
+                state: body["state"].as_str().unwrap_or("running").to_owned(),
+                last_checkpoint_seq: seq,
+                lease_expires_at: "2026-12-17T12:05:00Z".to_owned(),
+                cancel_requested: cancel_req,
+                cancel_reason: cancel_req.then(|| "User cancelled".to_owned()),
+                steers,
+            })
+        }
+    }
+
+    fn sample_claimed_turn(
+        turn_id: &str,
+        attempt_id: &str,
+        conv_addr: &str,
+        session_id: &str,
+        worker_id: &str,
+        permission: &str,
+        metadata: Value,
+        model: Option<&str>,
+        text: &str,
+    ) -> ClaimedTurn {
+        ClaimedTurn {
+            turn_id: turn_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+            conversation_address: conv_addr.to_owned(),
+            workspace_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
+            origin_site: "laptop".to_owned(),
+            origin_message_id: "msg-1".to_owned(),
+            input_snapshot: InputSnapshot {
+                request_id: Some("req-1".to_owned()),
+                origin_site: "laptop".to_owned(),
+                origin_message_id: "msg-1".to_owned(),
+                from: "alice@laptop~11111111-2222-4333-8444-555555555555".to_owned(),
+                target_address: conv_addr.to_owned(),
+                conversation_address: conv_addr.to_owned(),
+                revision: 1,
+                content_hash: "a".repeat(64),
+                payload: Payload {
+                    text: text.to_owned(),
+                    model: model.map(ToOwned::to_owned),
+                    harness: Some("codex".to_owned()),
+                    outcome: None,
+                    turn_id: None,
+                    request_message_id: None,
+                    reasoning_effort: None,
+                    metadata,
+                },
+                ..Default::default()
+            },
+            harness_binding: HarnessBinding {
+                session_id: session_id.to_owned(),
+                harness: "codex".to_owned(),
+                worker_id: worker_id.to_owned(),
+                permission: permission.to_owned(),
+            },
+            agent_token: String::new(),
+            lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
+        }
+    }
+
+    const FAKE_CODEX_BODY: &str = r#"
+import json
+import os
+import sys
+import time
+
+mode = __MODE__
+log_path = __LOG__
+pid = os.getpid()
+
+def record(event):
+    if not log_path:
+        return
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"pid": pid, **event}) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sys.stderr.write(f"fake-codex-stderr-boot pid={pid}\n")
+sys.stderr.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    params = msg.get("params") or {}
+    record({"method": method, "params": params, "env_proxy_tok": os.environ.get("CHOBITS_AUTH_PROXY_TOKEN")})
+
+    if method == "initialize":
+        send({"id": rpc_id, "result": {"serverInfo": {"name": "fake-codex", "version": "1.0"}}})
+    elif method == "initialized":
+        continue
+    elif method == "thread/start":
+        tid = f"thr-{pid}"
+        send({"id": rpc_id, "result": {"thread": {"id": tid}}})
+    elif method == "thread/fork":
+        tid = params.get("threadId", "")
+        if mode == "fork_fail":
+            send({"id": rpc_id, "error": {"code": -32601, "message": "thread/fork unsupported"}})
+        else:
+            send({"id": rpc_id, "result": {"thread": {"id": f"fork-{tid}"}}})
+    elif method == "thread/resume":
+        tid = params.get("threadId", "")
+        if mode == "missing_session":
+            send({"id": rpc_id, "error": {"code": -32001, "message": f"Thread not found: {tid}"}})
+        elif mode == "resume_perm_error":
+            send({"id": rpc_id, "error": {"code": -32000, "message": "Permission denied opening thread"}})
+        else:
+            send({"id": rpc_id, "result": {"thread": {"id": tid}}})
+    elif method == "turn/start":
+        tid = params.get("threadId", "")
+        turn_id = f"turn-{pid}-{int(time.time() * 1000)}"
+        if mode == "wait_for_steer":
+            send({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": turn_id}}})
+            steers = []
+            for sline in sys.stdin:
+                sline = sline.strip()
+                if not sline:
+                    continue
+                smsg = json.loads(sline)
+                record({"method": smsg.get("method"), "params": smsg.get("params") or {}})
+                if smsg.get("method") == "turn/steer":
+                    send({"id": smsg["id"], "result": {"ok": True}})
+                    text = ((smsg.get("params") or {}).get("input") or [{}])[0].get("text", "")
+                    steers.append(text)
+                    if len(steers) >= 2:
+                        break
+            send({"method": "item/completed", "params": {"threadId": tid, "item": {"type": "agentMessage", "text": "steered:" + "|".join(steers)}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
+        elif mode == "wait_for_cancel":
+            send({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": turn_id}}})
+            for sline in sys.stdin:
+                sline = sline.strip()
+                if not sline:
+                    continue
+                smsg = json.loads(sline)
+                record({"method": smsg.get("method"), "params": smsg.get("params") or {}})
+                if smsg.get("method") == "turn/interrupt":
+                    send({"id": smsg["id"], "result": {"ok": True}})
+                    send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "interrupted"}}})
+                    break
+        elif mode == "ignore_interrupt":
+            send({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": turn_id}}})
+            while True:
+                time.sleep(0.1)
+        elif mode == "server_request":
+            send({"id": 999, "method": "unsupported/ping", "params": {}})
+            for sline in sys.stdin:
+                sline = sline.strip()
+                if not sline:
+                    continue
+                smsg = json.loads(sline)
+                record({"reply": smsg})
+                if smsg.get("id") == 999:
+                    break
+            send({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": turn_id}}})
+            send({"method": "item/completed", "params": {"threadId": tid, "item": {"type": "agentMessage", "text": "after-ping"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
+        else:
+            send({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": turn_id}}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "delta": "Hello "}})
+            send({"method": "item/completed", "params": {"threadId": tid, "item": {"type": "agentMessage", "text": f"Hello from codex pid={pid}"}}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
+"#;
+
+    fn make_fake_codex(dir: &Path, name: &str, mode: &str, log_path: &Path) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("fake-codex-{name}-{id}"));
+        let body = FAKE_CODEX_BODY
+            .replace("__MODE__", &serde_json::to_string(mode).unwrap())
+            .replace(
+                "__LOG__",
+                &serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap(),
+            );
+        let py_shebang = chobits_core::which("python3")
+            .map(|p| format!("#!{}", p.display()))
+            .unwrap_or_else(|| "#!/usr/bin/env python3".to_owned());
+        let content = format!("{py_shebang}\n{body}");
+        fs::write(&path, content).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn read_log(log_path: &Path) -> Vec<Value> {
+        if !log_path.exists() {
+            return Vec::new();
+        }
+        fs::read_to_string(log_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect()
+    }
+
+    fn make_cfg(tmp: &Path, worker_id: &str) -> WorkerConfig {
+        let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
+        cfg.worker_id = worker_id.to_owned();
+        cfg.workspaces_dir = Some(tmp.join("ws").to_string_lossy().into_owned());
+        cfg.heartbeat_interval_ms = 200;
+        cfg
+    }
+
+    fn default_cp_opts() -> CheckpointerOptions {
+        CheckpointerOptions::default()
+    }
+
+    #[test]
+    fn test_is_missing_session_error() {
+        assert!(is_missing_session_error("Thread not found: thr-1"));
+        assert!(is_missing_session_error("NO ROLLOUT FOUND"));
+        assert!(is_missing_session_error("session_not_found"));
+        assert!(!is_missing_session_error("Permission denied opening thread"));
+        assert!(!is_missing_session_error("Thread not found: timed out"));
+        assert!(!is_missing_session_error("disconnected: missing thread"));
+        assert!(!is_missing_session_error("unauthorized: unknown session"));
+        assert!(!is_missing_session_error("authentication failed"));
+    }
+
+    #[test]
+    fn test_mcp_overrides_and_environment() {
+        let servers = json!([
+            {"name": "chobits_bao", "url": "http://127.0.0.1:8792/mcp", "tool_timeout_secs": 210},
+            {"name": "docs-api", "url": "https://docs.example.org/mcp"},
+        ]);
+        let mut cfg = WorkerConfig::test_default("codex", "http://localhost");
+        cfg.file_cfg
+            .insert("worker".to_owned(), json!({"mcp": {"servers": servers}}));
+
+        assert_eq!(
+            mcp_config_args_from_raw(&cfg, None).unwrap(),
+            vec![
+                "-c",
+                "mcp_servers.chobits_bao.url=\"http://127.0.0.1:8792/mcp\"",
+                "-c",
+                "mcp_servers.chobits_bao.tool_timeout_sec=210",
+                "-c",
+                "mcp_servers.docs-api.url=\"https://docs.example.org/mcp\"",
+            ]
+        );
+
+        let override_json = serde_json::to_string(&json!([servers[0]])).unwrap();
+        let adapter =
+            CodexWorkerAdapter::new_with_mcp_env(cfg, "codex", "never", None, Some(&override_json))
+                .unwrap();
+        assert_eq!(adapter.mcp_args.len(), 4);
+        assert!(is_sensitive_sandbox_env("CHOBITS_MCP_SERVERS"));
+    }
+
+    #[test]
+    fn test_invalid_mcp_overrides_fail_before_launch() {
+        let cfg = WorkerConfig::test_default("codex", "http://localhost");
+        let server = json!({"name": "docs", "url": "https://docs.example.org/mcp"});
+        let invalid_cases = vec![
+            json!({}),
+            json!([server.clone(), server.clone()]),
+            json!([{"name": "docs.extra", "url": "https://docs.example.org/mcp"}]),
+            json!([{"name": "docs", "url": "https://user:pass@example.org/mcp"}]),
+            json!([{"name": "docs", "url": "https://example.org/mcp?token=test"}]),
+            json!([{"name": "docs", "url": "https://example.org/mcp#frag"}]),
+            json!([{"name": "docs", "url": "https://docs.example.org/mcp", "tool_timeout_secs": true}]),
+            json!([{"name": "docs", "url": "https://docs.example.org/mcp", "tool_timeout_secs": 0}]),
+            json!([{"name": "docs", "url": "https://docs.example.org/mcp", "tool_timeout_secs": 1.5}]),
+            json!([{"name": "docs", "url": " https://docs.example.org/mcp"}]),
+            json!([{"name": "docs", "url": "https://docs.example.org/mcp\n"}]),
+            json!([{"name": "docs", "url": "https://docs.example.org/m\tcp"}]),
+            json!([{"name": "docs", "url": "https://docs.example.org/my mcp"}]),
+        ];
+        for case in invalid_cases {
+            let raw = serde_json::to_string(&case).unwrap();
+            assert!(
+                CodexWorkerAdapter::new_with_mcp_env(cfg.clone(), "codex", "never", None, Some(&raw))
+                    .is_err(),
+                "expected invalid MCP override to fail: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_codex_config_defaults_and_fail_fast_permission() {
+        let empty_env = HashMap::new();
+        let default_dir = expand_user("~/.codex").to_string_lossy().into_owned();
+        let cfg = load_worker_config_from_env(
+            "codex",
+            Some(std::slice::from_ref(&default_dir)),
+            &empty_env,
+            PathBuf::from("/tmp"),
+        )
+        .unwrap();
+        assert_eq!(cfg.harness_name, "codex");
+        assert_eq!(cfg.harness_state_dirs, vec![default_dir.clone()]);
+
+        let mut bad_env = HashMap::new();
+        bad_env.insert("CHOBITS_AGENT_PERMISSION".to_owned(), "bogus-perm".to_owned());
+        assert!(
+            load_worker_config_from_env(
+                "codex",
+                Some(&[default_dir]),
+                &bad_env,
+                PathBuf::from("/tmp"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_codex_missing_binary_fails_before_enter_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = make_cfg(tmp.path(), "w-codex");
+        let api = RecordingApi::new();
+        let adapter = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                "/nonexistent/codex-bin",
+                "never",
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        assert!(adapter.supports_steer());
+        assert!(adapter.supports_per_attempt_abort());
+
+        let claimed = sample_claimed_turn(
+            "t-1",
+            "a-1",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "",
+            json!({}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        let resp = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed,
+            adapter,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        assert!(resp.is_some());
+        let cps = api.cps();
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0]["state"], "failed");
+        assert_eq!(cps[0]["checkpoint_seq"], 1);
+    }
+
+    #[test]
+    fn test_codex_enter_running_barrier_permissions_env_scrub_and_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("codex-events.jsonl");
+        let fake_bin = make_fake_codex(tmp.path(), "barrier", "normal", &log_path);
+        let api = RecordingApi::new();
+        let pool = Arc::new(WarmSessionPool::new_with_options(
+            0,
+            Duration::from_secs(60),
+            None,
+            false,
+        ));
+
+        for (perm, expected_sandbox) in [
+            ("full-access", "danger-full-access"),
+            ("workspace-write", "workspace-write"),
+            ("read-only", "read-only"),
+        ] {
+            api.clear();
+            let _ = fs::remove_file(&log_path);
+            let cfg = make_cfg(tmp.path(), "w-codex");
+            let adapter = Arc::new(
+                CodexWorkerAdapter::new_with_mcp_env(
+                    cfg.clone(),
+                    fake_bin.to_string_lossy().into_owned(),
+                    "never",
+                    Some(Arc::clone(&pool)),
+                    None,
+                )
+                .unwrap(),
+            );
+            let mut source_env: HashMap<String, String> = std::env::vars().collect();
+            source_env.insert(
+                "CHOBITS_AUTH_PROXY_TOKEN".to_owned(),
+                "secret-proxy-token".to_owned(),
+            );
+            adapter.set_env_override_for_test(source_env);
+            let claimed = sample_claimed_turn(
+                "t-1",
+                &format!("att-{perm}"),
+                "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+                "",
+                "",
+                "",
+                json!({"permission": perm, "reasoning_effort": "high"}),
+                Some("gpt-5.2"),
+                "Run diagnostics",
+            );
+            execute_claimed_attempt(
+                &cfg,
+                Arc::clone(&api),
+                claimed,
+                adapter,
+                None,
+                None,
+                Duration::from_millis(20),
+                default_cp_opts(),
+            )
+            .unwrap();
+
+            let cps = api.cps();
+            assert!(cps.len() >= 2);
+            assert_eq!(cps[0]["state"], "running");
+            assert_eq!(cps[0]["checkpoint_seq"], 0);
+            assert_eq!(cps[0]["session_id"], "");
+
+            assert_eq!(cps[1]["checkpoint_seq"], 1);
+            assert!(cps[1]["session_id"].as_str().unwrap().starts_with("thr-"));
+
+            let terminal = cps.last().unwrap();
+            assert_eq!(terminal["state"], "completed");
+            assert!(
+                terminal["final_text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Hello from codex")
+            );
+            assert_eq!(terminal["harness_binding"]["permission"], perm);
+            assert_eq!(terminal["harness_binding"]["worker_id"], "w-codex");
+            assert!(
+                terminal["harness_binding"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("thr-")
+            );
+
+            let has_stderr = cps.iter().any(|cp| {
+                cp["raw_frames"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|f| f.as_str().unwrap_or("").contains("fake-codex-stderr-boot")))
+            });
+            let has_completed = cps.iter().any(|cp| {
+                cp["raw_frames"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|f| f.as_str().unwrap_or("").contains("turn/completed")))
+            });
+            assert!(has_stderr);
+            assert!(has_completed);
+
+            let events = read_log(&log_path);
+            let tstart = events.iter().find(|e| e["method"] == "thread/start").unwrap();
+            assert_eq!(tstart["params"]["sandbox"], expected_sandbox);
+            assert_eq!(tstart["params"]["approvalPolicy"], "never");
+            let turn_ev = events.iter().find(|e| e["method"] == "turn/start").unwrap();
+            assert_eq!(turn_ev["params"]["model"], "gpt-5.2");
+            assert_eq!(turn_ev["params"]["effort"], "high");
+            assert!(turn_ev["env_proxy_tok"].is_null());
+        }
+        pool.close();
+    }
+
+    #[test]
+    fn test_codex_session_lost_vs_worker_id_change_and_non_lost_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("codex-events.jsonl");
+        let fake_ok = make_fake_codex(tmp.path(), "ok", "normal", &log_path);
+        let fake_lost = make_fake_codex(tmp.path(), "lost", "missing_session", &log_path);
+        let fake_perm = make_fake_codex(tmp.path(), "perm", "resume_perm_error", &log_path);
+        let api = RecordingApi::new();
+        let pool = Arc::new(WarmSessionPool::new_with_options(
+            4,
+            Duration::from_secs(60),
+            None,
+            false,
+        ));
+        let cfg = make_cfg(tmp.path(), "new-worker-id");
+
+        // 1. Worker ID changed, session exists -> resumes cleanly
+        let adapter_ok = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_ok.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        );
+        let claimed_ok = sample_claimed_turn(
+            "t-1",
+            "att-resume-ok",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "thr-existing",
+            "old-worker-id",
+            "",
+            json!({}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed_ok,
+            adapter_ok,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        assert_eq!(api.cps().last().unwrap()["state"], "completed");
+        assert_eq!(
+            api.cps().last().unwrap()["harness_binding"]["session_id"],
+            "thr-existing"
+        );
+        assert_eq!(pool.len(), 1);
+
+        // 2. Missing session -> session_lost at seq=1, no prompt sent, stale warm slot evicted
+        api.clear();
+        let _ = fs::remove_file(&log_path);
+        let adapter_lost = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_lost.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        );
+        let claimed_lost = sample_claimed_turn(
+            "t-1",
+            "att-lost",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "thr-gone",
+            "old-worker-id",
+            "",
+            json!({}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed_lost,
+            adapter_lost,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        let cps = api.cps();
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0]["state"], "session_lost");
+        assert_eq!(cps[0]["checkpoint_seq"], 1);
+        assert_eq!(cps[0]["lost_session_id"], "thr-gone");
+        assert!(!read_log(&log_path).iter().any(|e| e["method"] == "turn/start"));
+        assert_eq!(pool.len(), 0);
+
+        // 3. Non-missing RPC error -> failed (NOT session_lost)
+        api.clear();
+        let adapter_perm = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_perm.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        );
+        let claimed_perm = sample_claimed_turn(
+            "t-1",
+            "att-err",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "thr-perm-err",
+            "",
+            "",
+            json!({}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed_perm,
+            adapter_perm,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        assert_eq!(api.cps().last().unwrap()["state"], "failed");
+        pool.close();
+    }
+
+    #[test]
+    fn test_codex_warm_pool_reuse_and_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("codex-events.jsonl");
+        let fake_bin = make_fake_codex(tmp.path(), "pool", "normal", &log_path);
+        let api = RecordingApi::new();
+        let pool = Arc::new(WarmSessionPool::new_with_options(
+            4,
+            Duration::from_secs(60),
+            None,
+            false,
+        ));
+        let cfg = make_cfg(tmp.path(), "w-codex");
+        let adapter = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_bin.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        );
+
+        // Turn 1: fresh spawn
+        let c1 = sample_claimed_turn(
+            "t-1",
+            "a1",
+            "alice@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "",
+            json!({"permission": "workspace-write", "reasoning_effort": "medium"}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(&cfg, Arc::clone(&api), c1, Arc::clone(&adapter), None, None, Duration::from_millis(20), default_cp_opts()).unwrap();
+        let sid1 = api.cps().last().unwrap()["harness_binding"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pid1 = read_log(&log_path)[0]["pid"].as_u64().unwrap();
+        assert_eq!(pool.len(), 1);
+
+        // Turn 2: renamed <name>, same identity & config -> reuses pid1 without initialize
+        let _ = fs::remove_file(&log_path);
+        let c2 = sample_claimed_turn(
+            "t-1",
+            "a2",
+            "renamed@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            &sid1,
+            "",
+            "",
+            json!({"permission": "workspace-write", "reasoning_effort": "medium"}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(&cfg, Arc::clone(&api), c2, Arc::clone(&adapter), None, None, Duration::from_millis(20), default_cp_opts()).unwrap();
+        let ev2 = read_log(&log_path);
+        assert_eq!(ev2[0]["pid"].as_u64().unwrap(), pid1);
+        assert!(!ev2.iter().any(|e| e["method"] == "initialize"));
+
+        // Turn 3: permission change -> invalidates pid1, spawns pid2 with thread/resume
+        let _ = fs::remove_file(&log_path);
+        let c3 = sample_claimed_turn(
+            "t-1",
+            "a3",
+            "renamed@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            &sid1,
+            "",
+            "",
+            json!({"permission": "read-only", "reasoning_effort": "medium"}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(&cfg, Arc::clone(&api), c3, Arc::clone(&adapter), None, None, Duration::from_millis(20), default_cp_opts()).unwrap();
+        let ev3 = read_log(&log_path);
+        let pid2 = ev3[0]["pid"].as_u64().unwrap();
+        assert_ne!(pid2, pid1);
+        assert!(ev3.iter().any(|e| e["method"] == "thread/resume"));
+
+        // Turn 4: model change -> spawns pid3
+        let _ = fs::remove_file(&log_path);
+        let c4 = sample_claimed_turn(
+            "t-1",
+            "a4",
+            "renamed@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            &sid1,
+            "",
+            "",
+            json!({"permission": "read-only", "reasoning_effort": "medium"}),
+            Some("gpt-5.2"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(&cfg, Arc::clone(&api), c4, Arc::clone(&adapter), None, None, Duration::from_millis(20), default_cp_opts()).unwrap();
+        let pid3 = read_log(&log_path)[0]["pid"].as_u64().unwrap();
+        assert_ne!(pid3, pid2);
+
+        // Turn 5: effort change -> spawns pid4
+        let _ = fs::remove_file(&log_path);
+        let c5 = sample_claimed_turn(
+            "t-1",
+            "a5",
+            "renamed@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            &sid1,
+            "",
+            "",
+            json!({"permission": "read-only", "reasoning_effort": "high"}),
+            Some("gpt-5.2"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(&cfg, Arc::clone(&api), c5, Arc::clone(&adapter), None, None, Duration::from_millis(20), default_cp_opts()).unwrap();
+        let pid4 = read_log(&log_path)[0]["pid"].as_u64().unwrap();
+        assert_ne!(pid4, pid3);
+
+        // Turn 6: working_dir change (via studio_thread_id) -> spawns pid5
+        let _ = fs::remove_file(&log_path);
+        let c6 = sample_claimed_turn(
+            "t-1",
+            "a6",
+            "renamed@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            &sid1,
+            "",
+            "",
+            json!({"permission": "read-only", "reasoning_effort": "high", "studio_thread_id": "th-other"}),
+            Some("gpt-5.2"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(&cfg, Arc::clone(&api), c6, Arc::clone(&adapter), None, None, Duration::from_millis(20), default_cp_opts()).unwrap();
+        let pid5 = read_log(&log_path)[0]["pid"].as_u64().unwrap();
+        assert_ne!(pid5, pid4);
+
+        pool.close();
+    }
+
+    #[test]
+    fn test_codex_steer_ordering_and_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("codex-events.jsonl");
+        let fake_bin = make_fake_codex(tmp.path(), "steer", "wait_for_steer", &log_path);
+        let api = RecordingApi::new();
+        *api.next_steers.lock().unwrap() = vec![
+            chobits_core::TurnSteerDirective {
+                steer_seq: 2,
+                id: "s2".to_owned(),
+                instruction: "second".to_owned(),
+                requested_by: "a".to_owned(),
+                created_at: "t".to_owned(),
+            },
+            chobits_core::TurnSteerDirective {
+                steer_seq: 1,
+                id: "s1".to_owned(),
+                instruction: "first".to_owned(),
+                requested_by: "a".to_owned(),
+                created_at: "t".to_owned(),
+            },
+        ];
+        let pool = Arc::new(WarmSessionPool::new_with_options(
+            2,
+            Duration::from_secs(60),
+            None,
+            false,
+        ));
+        let cfg = make_cfg(tmp.path(), "w-codex");
+        let adapter = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_bin.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        );
+        let claimed = sample_claimed_turn(
+            "t-1",
+            "att-steer",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "",
+            json!({}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed,
+            adapter,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+
+        let cps = api.cps();
+        let terminal = cps.last().unwrap();
+        assert_eq!(terminal["state"], "completed");
+        assert_eq!(terminal["final_text"], "steered:first|second");
+        assert_eq!(terminal["acked_steer_seq"], 2);
+        let steer_msgs: Vec<String> = read_log(&log_path)
+            .into_iter()
+            .filter(|e| e["method"] == "turn/steer")
+            .map(|e| {
+                e["params"]["input"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(steer_msgs, vec!["first", "second"]);
+        pool.close();
+    }
+
+    #[test]
+    fn test_codex_server_request_replies_32601() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("codex-events.jsonl");
+        let fake_bin = make_fake_codex(tmp.path(), "srvreq", "server_request", &log_path);
+        let api = RecordingApi::new();
+        let cfg = make_cfg(tmp.path(), "w-codex");
+        let adapter = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_bin.to_string_lossy().into_owned(),
+                "never",
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let claimed = sample_claimed_turn(
+            "t-1",
+            "att-srvreq",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "",
+            json!({}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed,
+            adapter,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        let cps = api.cps();
+        let terminal = cps.last().unwrap();
+        assert_eq!(terminal["state"], "completed");
+        assert_eq!(terminal["final_text"], "after-ping");
+        let reply = read_log(&log_path)
+            .into_iter()
+            .find_map(|e| e.get("reply").cloned())
+            .expect("server-initiated request reply recorded");
+        assert_eq!(reply["id"], 999);
+        assert_eq!(reply["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn test_codex_cancel_and_abort_pgid_kill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("codex-events.jsonl");
+        let fake_cancel = make_fake_codex(tmp.path(), "cancel", "wait_for_cancel", &log_path);
+        let fake_ignore = make_fake_codex(tmp.path(), "ignore", "ignore_interrupt", &log_path);
+        let api = RecordingApi::new();
+        let pool = Arc::new(WarmSessionPool::new_with_options(
+            4,
+            Duration::from_secs(60),
+            None,
+            false,
+        ));
+        let mut cfg = make_cfg(tmp.path(), "w-codex");
+        cfg.heartbeat_interval_ms = 80;
+
+        // 1. Cancel on seq=1 (inside enter_running flush) -> never sends turn/start
+        *api.cancel_on_seq.lock().unwrap() = Some(1);
+        let adapter_cancel = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_cancel.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        );
+        let claimed_pre = sample_claimed_turn(
+            "t-1",
+            "att-cancel-pre",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "",
+            json!({}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed_pre,
+            Arc::clone(&adapter_cancel),
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        assert_eq!(api.cps().last().unwrap()["state"], "cancelled");
+        assert_eq!(pool.len(), 0);
+        assert!(!read_log(&log_path).iter().any(|e| e["method"] == "turn/start"));
+
+        // 2. Mid-turn cancel -> forwards turn/interrupt and commits cancelled
+        api.clear();
+        *api.cancel_on_seq.lock().unwrap() = None;
+        let _ = fs::remove_file(&log_path);
+        let api_bg = Arc::clone(&api);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            *api_bg.cancel_on_seq.lock().unwrap() = Some(0);
+        });
+        let claimed_mid = sample_claimed_turn(
+            "t-1",
+            "att-cancel-mid",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "",
+            json!({}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed_mid,
+            adapter_cancel,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        trigger.join().unwrap();
+        assert_eq!(api.cps().last().unwrap()["state"], "cancelled");
+        assert_eq!(pool.len(), 0);
+        assert!(read_log(&log_path).iter().any(|e| e["method"] == "turn/interrupt"));
+
+        // 3. LeaseTerminated -> abort kills stubborn child (-pgid)
+        api.clear();
+        *api.cancel_on_seq.lock().unwrap() = None;
+        *api.terminate_lease_on_seq.lock().unwrap() = Some(2);
+        let _ = fs::remove_file(&log_path);
+        let adapter_ignore = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_ignore.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        );
+        let claimed_abort = sample_claimed_turn(
+            "t-1",
+            "att-abort",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "",
+            json!({}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed_abort,
+            adapter_ignore,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        assert_eq!(pool.len(), 0);
+        let pid = read_log(&log_path)[0]["pid"].as_u64().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "expected aborted codex process {pid} to be dead");
+        pool.close();
+    }
+
+    #[test]
+    fn test_codex_bwrap_sandbox_command_and_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("codex-events.jsonl");
+        let fake_bin = make_fake_codex(tmp.path(), "bwrap", "normal", &log_path);
+        let codex_state = tmp.path().join(".codex");
+        fs::create_dir_all(&codex_state).unwrap();
+        let bwrap_log = tmp.path().join("bwrap-args.json");
+        let fake_bwrap = tmp.path().join("fake-bwrap");
+        let py_shebang = chobits_core::which("python3")
+            .map(|p| format!("#!{}", p.display()))
+            .unwrap_or_else(|| "#!/usr/bin/env python3".to_owned());
+        fs::write(
+            &fake_bwrap,
+            format!(
+                "{py_shebang}\nimport json, os, sys\nwith open({:?}, 'w') as fh:\n    json.dump(sys.argv[1:], fh)\nidx = sys.argv.index('--') + 1\nos.execv(sys.argv[idx], sys.argv[idx:])\n",
+                bwrap_log.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let api = RecordingApi::new();
+        let pool = Arc::new(WarmSessionPool::new_with_options(
+            0,
+            Duration::from_secs(60),
+            None,
+            false,
+        ));
+        let mut cfg = make_cfg(tmp.path(), "w-codex");
+        cfg.bwrap_bin = Some(fake_bwrap.to_string_lossy().into_owned());
+        cfg.harness_state_dirs = vec![codex_state.to_string_lossy().into_owned()];
+        let adapter = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_bin.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        );
+        let claimed = sample_claimed_turn(
+            "t-1",
+            "att-bwrap",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "",
+            json!({"permission": "workspace-write"}),
+            Some("gpt-5"),
+            "Run diagnostics",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed,
+            adapter,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        assert_eq!(api.cps().last().unwrap()["state"], "completed");
+        let args: Vec<String> = serde_json::from_str(&fs::read_to_string(&bwrap_log).unwrap()).unwrap();
+        assert!(args.iter().any(|a| a == "--ro-bind"));
+        let canon_state = fs::canonicalize(&codex_state).unwrap();
+        assert!(args.iter().any(|a| a == &canon_state.to_string_lossy().into_owned()));
+        assert!(args.iter().any(|a| a == "--unshare-pid"));
+        pool.close();
+    }
+
+    #[test]
+    fn test_codex_launch_preflight_checks_login_status_and_api_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_ok = tmp.path().join("fake-codex-ok");
+        let py_shebang = chobits_core::which("python3")
+            .map(|p| format!("#!{}", p.display()))
+            .unwrap_or_else(|| "#!/usr/bin/env python3".to_owned());
+        fs::write(
+            &fake_ok,
+            format!("{py_shebang}\nimport sys\nif sys.argv[1:3] == ['login', 'status']:\n    print('Logged in using ChatGPT', flush=True)\n    sys.exit(0)\nsys.exit(2)\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_fail = tmp.path().join("fake-codex-fail");
+        fs::write(
+            &fake_fail,
+            format!("{py_shebang}\nimport sys\nif sys.argv[1:3] == ['login', 'status']:\n    print('WARNING: helper warning', file=sys.stderr, flush=True)\n    print('Not logged in', flush=True)\n    sys.exit(1)\nsys.exit(2)\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_fail, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = make_cfg(tmp.path(), "w-codex");
+        let adapter_ok = CodexWorkerAdapter::new_with_mcp_env(
+            cfg.clone(),
+            fake_ok.to_string_lossy().into_owned(),
+            "never",
+            None,
+            None,
+        )
+        .unwrap();
+        let adapter_fail = CodexWorkerAdapter::new_with_mcp_env(
+            cfg.clone(),
+            fake_fail.to_string_lossy().into_owned(),
+            "never",
+            None,
+            None,
+        )
+        .unwrap();
+        let adapter_missing = CodexWorkerAdapter::new_with_mcp_env(
+            cfg,
+            "/nonexistent/codex-bin",
+            "never",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut base_env = HashMap::new();
+        if let Ok(path) = std::env::var("PATH") {
+            base_env.insert("PATH".to_owned(), path);
+        }
+        assert!(adapter_missing.check_launch_preflight_with_env(&base_env).is_err());
+        assert!(adapter_ok.check_launch_preflight_with_env(&base_env).is_ok());
+
+        let err = adapter_fail
+            .check_launch_preflight_with_env(&base_env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Not logged in"), "got: {err}");
+        assert!(err.contains("codex login"), "got: {err}");
+
+        let mut key_env = base_env;
+        key_env.insert("OPENAI_API_KEY".to_owned(), "sk-test".to_owned());
+        assert!(adapter_fail.check_launch_preflight_with_env(&key_env).is_ok());
+    }
+
+    #[test]
+    fn test_codex_translates_item_notifications_to_working_status_abi() {
+        let mut started_at = HashMap::new();
+        let ev_start = translate_codex_notification(
+            "item/started",
+            &json!({
+                "item": {
+                    "id": "cmd-1",
+                    "type": "commandExecution",
+                    "command": ["git", "status"],
+                }
+            }),
+            &mut started_at,
+        )
+        .unwrap();
+        assert_eq!(ev_start.id.as_deref(), Some("codex-cmd-1"));
+        assert_eq!(ev_start.kind, "tool");
+        assert_eq!(ev_start.status, "running");
+        assert_eq!(ev_start.label, "shell");
+        assert_eq!(ev_start.detail, "git status");
+
+        let ev_done = translate_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "cmd-1",
+                    "type": "commandExecution",
+                    "command": "git status",
+                    "exitCode": 1,
+                    "durationMs": 320,
+                }
+            }),
+            &mut started_at,
+        )
+        .unwrap();
+        assert_eq!(ev_done.status, "error");
+        assert_eq!(ev_done.duration_ms, Some(320));
+
+        let ev_fc = translate_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "fc-1",
+                    "type": "fileChange",
+                    "changes": [{"path": "/repo/src/main.rs"}],
+                    "status": "completed",
+                }
+            }),
+            &mut started_at,
+        )
+        .unwrap();
+        assert_eq!(ev_fc.label, "file_change");
+        assert_eq!(ev_fc.detail, "src/main.rs");
+        assert_eq!(ev_fc.status, "done");
+
+        let ev_fc_many = translate_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "fc-2",
+                    "type": "fileChange",
+                    "changes": [
+                        {"path": "/repo/a/1.rs"},
+                        {"path": "/repo/a/2.rs"},
+                        {"path": "/repo/a/3.rs"},
+                        {"path": "/repo/a/4.rs"},
+                    ],
+                }
+            }),
+            &mut started_at,
+        )
+        .unwrap();
+        assert_eq!(ev_fc_many.detail, "a/1.rs, a/2.rs, a/3.rs (+1)");
+
+        let ev_mcp = translate_codex_notification(
+            "item/started",
+            &json!({
+                "item": {
+                    "id": "mcp-1",
+                    "type": "mcpToolCall",
+                    "server": "docs",
+                    "tool": "search",
+                    "arguments": {"query": "tokio"},
+                }
+            }),
+            &mut started_at,
+        )
+        .unwrap();
+        assert_eq!(ev_mcp.label, "docs.search");
+        assert_eq!(ev_mcp.detail, "tokio");
+
+        let ev_ws = translate_codex_notification(
+            "item/started",
+            &json!({"item": {"id": "ws-1", "type": "webSearch", "query": "rust 2024"}}),
+            &mut started_at,
+        )
+        .unwrap();
+        assert_eq!(ev_ws.label, "web_search");
+        assert_eq!(ev_ws.detail, "rust 2024");
+
+        let ev_reason = translate_codex_notification(
+            "item/started",
+            &json!({"item": {"id": "rs-1", "type": "reasoning", "summary": ["Planning edit"]}}),
+            &mut started_at,
+        )
+        .unwrap();
+        assert_eq!(ev_reason.kind, "thought");
+        assert_eq!(ev_reason.label, "thinking");
+        assert_eq!(ev_reason.detail, "Planning edit");
+
+        let ev_msg = translate_codex_notification(
+            "item/completed",
+            &json!({"item": {"id": "msg-1", "type": "agentMessage", "text": "Done"}}),
+            &mut started_at,
+        )
+        .unwrap();
+        assert_eq!(ev_msg.kind, "response");
+        assert_eq!(ev_msg.label, "responding");
+        assert_eq!(ev_msg.detail, "Done");
+
+        let ev_fallback = translate_codex_notification(
+            "item/started",
+            &json!({"item": {"id": "x-1", "type": "customTool", "input": {"cmd": "echo hi"}}}),
+            &mut started_at,
+        )
+        .unwrap();
+        assert_eq!(ev_fallback.kind, "tool");
+        assert_eq!(ev_fallback.label, "customTool");
+        assert_eq!(ev_fallback.detail, "echo hi");
+    }
+
+    #[test]
+    fn test_codex_btw_uses_ephemeral_fork_and_falls_back_to_thread_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("codex-btw.jsonl");
+        let fake_ok = make_fake_codex(tmp.path(), "btw-ok", "normal", &log_path);
+        let fake_fork_fail = make_fake_codex(tmp.path(), "btw-fail", "fork_fail", &log_path);
+        let api = RecordingApi::new();
+        let pool = Arc::new(WarmSessionPool::new_with_options(
+            4,
+            Duration::from_secs(60),
+            None,
+            false,
+        ));
+        let cfg = make_cfg(tmp.path(), "w-codex");
+
+        // 1. summary_refresh with bound session -> thread/fork ephemeral=true, sandbox=read-only, pool untouched
+        let adapter_ok = Arc::new(BtwWorkerWrapper(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_ok.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        ));
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            sample_claimed_turn(
+                "t-1",
+                "att-btw-sum",
+                "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+                "thr-main-1",
+                "",
+                "full-access",
+                json!({"studio_wake_mode": "summary_refresh"}),
+                Some("gpt-5"),
+                "",
+            ),
+            adapter_ok,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        let cps = api.cps();
+        let terminal = cps.last().unwrap();
+        assert_eq!(terminal["state"], "completed");
+        assert_eq!(terminal["harness_binding"]["session_id"], "thr-main-1");
+        assert_eq!(terminal["harness_binding"]["permission"], "full-access");
+        assert_eq!(pool.len(), 0);
+        let evs = read_log(&log_path);
+        let fork_ev = evs.iter().find(|e| e["method"] == "thread/fork").unwrap();
+        assert_eq!(fork_ev["params"]["threadId"], "thr-main-1");
+        assert_eq!(fork_ev["params"]["ephemeral"], true);
+        assert_eq!(fork_ev["params"]["sandbox"], "read-only");
+        let turn_ev = evs.iter().find(|e| e["method"] == "turn/start").unwrap();
+        assert_eq!(turn_ev["params"]["threadId"], "fork-thr-main-1");
+        assert!(
+            turn_ev["params"]["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[BTW Side Request]")
+        );
+
+        // 2. thread/fork failure falls back to ephemeral thread/start (never session_lost)
+        let adapter_fail = Arc::new(BtwWorkerWrapper(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_fork_fail.to_string_lossy().into_owned(),
+                "never",
+                Some(Arc::clone(&pool)),
+                None,
+            )
+            .unwrap(),
+        ));
+        for (label, meta, text) in [
+            ("next_prompt", json!({"studio_wake_mode": "next_prompt"}), ""),
+            ("quote_ask", json!({"btw_quote": "lock order"}), "/btw Check deadlock"),
+        ] {
+            api.clear();
+            let _ = fs::remove_file(&log_path);
+            execute_claimed_attempt(
+                &cfg,
+                Arc::clone(&api),
+                sample_claimed_turn(
+                    "t-1",
+                    &format!("att-btw-{label}"),
+                    "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+                    "thr-main-1",
+                    "",
+                    "workspace-write",
+                    meta,
+                    Some("gpt-5"),
+                    text,
+                ),
+                Arc::clone(&adapter_fail),
+                None,
+                None,
+                Duration::from_millis(20),
+                default_cp_opts(),
+            )
+            .unwrap();
+            let cps2 = api.cps();
+            assert_eq!(cps2.last().unwrap()["state"], "completed");
+            assert_eq!(
+                cps2.last().unwrap()["harness_binding"]["session_id"],
+                "thr-main-1"
+            );
+            let evs2 = read_log(&log_path);
+            let start_ev = evs2.iter().find(|e| e["method"] == "thread/start").unwrap();
+            assert_eq!(start_ev["params"]["ephemeral"], true);
+            assert_eq!(start_ev["params"]["sandbox"], "read-only");
+        }
+        pool.close();
+    }
+
+    #[test]
+    fn test_codex_btw_forces_read_only_bwrap_tier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("codex-btw-bwrap.jsonl");
+        let fake_bin = make_fake_codex(tmp.path(), "btw-bwrap", "normal", &log_path);
+        let bwrap_log = tmp.path().join("btw-bwrap-args.json");
+        let fake_bwrap = tmp.path().join("fake-bwrap-btw");
+        let py_shebang = chobits_core::which("python3")
+            .map(|p| format!("#!{}", p.display()))
+            .unwrap_or_else(|| "#!/usr/bin/env python3".to_owned());
+        fs::write(
+            &fake_bwrap,
+            format!(
+                "{py_shebang}\nimport json, os, sys\nwith open({:?}, 'w') as fh:\n    json.dump(sys.argv[1:], fh)\nidx = sys.argv.index('--') + 1\nos.execv(sys.argv[idx], sys.argv[idx:])\n",
+                bwrap_log.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let api = RecordingApi::new();
+        let mut cfg = make_cfg(tmp.path(), "w-codex");
+        cfg.bwrap_bin = Some(fake_bwrap.to_string_lossy().into_owned());
+        let adapter = Arc::new(BtwWorkerWrapper(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_bin.to_string_lossy().into_owned(),
+                "never",
+                None,
+                None,
+            )
+            .unwrap(),
+        ));
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            sample_claimed_turn(
+                "t-1",
+                "att-btw-bwrap",
+                "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+                "thr-main-1",
+                "",
+                "full-access",
+                json!({"studio_wake_mode": "summary_refresh"}),
+                Some("gpt-5"),
+                "",
+            ),
+            adapter,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+
+        let terminal = api.cps().last().unwrap().clone();
+        assert_eq!(terminal["state"], "completed");
+        assert_eq!(terminal["harness_binding"]["permission"], "full-access");
+
+        let args: Vec<String> = serde_json::from_str(&fs::read_to_string(&bwrap_log).unwrap()).unwrap();
+        assert_eq!(&args[..3], &["--ro-bind", "/", "/"]);
+        let chdir_idx = args.iter().position(|a| a == "--chdir").unwrap();
+        assert!(chdir_idx >= 3);
+        assert_eq!(args[chdir_idx - 3], "--ro-bind");
+        assert_eq!(args[chdir_idx - 2], args[chdir_idx - 1]);
+    }
+
+    #[test]
+    fn test_codex_drop_reaps_unclosed_process() {
+        let py = chobits_core::which("python3")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "python3".to_owned());
+        let child = get_default_spawner()
+            .spawn(
+                &[py, "-c".to_owned(), "import time; time.sleep(60)".to_owned()],
+                None,
+                None,
+                Stdio::piped(),
+                Stdio::piped(),
+                Stdio::piped(),
+            )
+            .unwrap();
+        let proc = CodexAppServerProcess::new(child);
+        let pid = proc.pid();
+        drop(proc);
+        thread::sleep(Duration::from_millis(50));
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "expected dropped unclosed codex process {pid} to be reaped");
+    }
+}
