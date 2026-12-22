@@ -7,12 +7,14 @@ import collections
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from chobits_worker import (
     BtwRequest,
@@ -358,6 +360,41 @@ class CodexAppServerProcess:
         self.msg_queue.put(None)
 
 
+def mcp_config_args(cfg: WorkerConfig) -> list[str]:
+    """Translate operator-configured HTTP servers into Codex TOML overrides."""
+    raw = os.environ.get("CHOBITS_MCP_SERVERS")
+    if raw is not None:
+        servers = json.loads(raw)
+    else:
+        mcp = (cfg.file_cfg.get("worker") or {}).get("mcp") or {}
+        servers = mcp.get("servers", [])
+    if not isinstance(servers, list):
+        raise ValueError("Expected an array of MCP servers")
+
+    args: list[str] = []
+    names: set[str] = set()
+    for server in servers:
+        if not isinstance(server, dict):
+            raise ValueError("Expected an MCP server object")
+        name = server.get("name")
+        url = server.get("url")
+        timeout = server.get("tool_timeout_secs")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in names:
+            raise ValueError("MCP server names must be unique and contain only letters, digits, - or _")
+        names.add(name)
+        # These overrides are visible in argv. Never forward embedded credentials.
+        endpoint = urlsplit(url) if isinstance(url, str) else None
+        if (not endpoint or endpoint.scheme not in ("http", "https") or not endpoint.hostname
+                or endpoint.username is not None or endpoint.query or endpoint.fragment):
+            raise ValueError(f"Expected a plain HTTP(S) endpoint for MCP server {name}")
+        args.extend(["-c", f"mcp_servers.{name}.url={json.dumps(url, ensure_ascii=False)}"])
+        if timeout is not None:
+            if type(timeout) is not int or timeout < 1:
+                raise ValueError(f"Expected a positive integer tool timeout for MCP server {name}")
+            args.extend(["-c", f"mcp_servers.{name}.tool_timeout_sec={timeout}"])
+    return args
+
+
 class CodexWorkerAdapter:
     """v2 HarnessAdapter for `codex app-server --listen stdio://`."""
 
@@ -373,6 +410,7 @@ class CodexWorkerAdapter:
         self.cfg = cfg
         self.harness_name = cfg.harness_name
         self.codex_bin = codex_bin
+        self.mcp_args = mcp_config_args(cfg)
         self.approval_policy = approval_policy or "never"
         self.supports_steer = True
         self.warm_pool = warm_pool
@@ -459,7 +497,7 @@ class CodexWorkerAdapter:
         ctx: TurnContext,
         working_dir: os.PathLike[str] | str,
     ) -> CodexAppServerProcess:
-        raw_cmd = [self.codex_bin, "app-server", "--listen", "stdio://"]
+        raw_cmd = [self.codex_bin, "app-server", "--listen", "stdio://", *self.mcp_args]
         if hasattr(ctx, "build_sandboxed_command") and callable(ctx.build_sandboxed_command):
             cmd = ctx.build_sandboxed_command(raw_cmd)
         else:

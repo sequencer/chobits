@@ -1246,6 +1246,7 @@ in
               CHOBITS_WORKER_ID = wcfg.workerId;
               CHOBITS_CODEX_BIN = wcfg.codexBin;
               CODEX_HOME = wcfg.codexHome;
+              CHOBITS_HARNESS_STATE_DIRS = wcfg.codexHome;
               DISABLE_AUTOUPDATER = "1";
               NO_UPDATE_NOTIFIER = "1";
             }

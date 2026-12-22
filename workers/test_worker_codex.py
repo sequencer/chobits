@@ -281,6 +281,38 @@ class TestCodexAdapter(unittest.TestCase):
             if line.strip()
         ]
 
+    def test_mcp_overrides_and_environment(self) -> None:
+        servers = [
+            {"name": "chobits_bao", "url": "http://127.0.0.1:8792/mcp", "tool_timeout_secs": 210},
+            {"name": "docs-api", "url": "https://docs.example.org/mcp"},
+        ]
+        cfg = mw.WorkerConfig("codex", "worker", "http://localhost")
+        cfg.file_cfg = {"worker": {"mcp": {"servers": servers}}}
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(codex_mod.mcp_config_args(cfg), [
+                "-c", 'mcp_servers.chobits_bao.url="http://127.0.0.1:8792/mcp"',
+                "-c", "mcp_servers.chobits_bao.tool_timeout_sec=210",
+                "-c", 'mcp_servers.docs-api.url="https://docs.example.org/mcp"',
+            ])
+            os.environ["CHOBITS_MCP_SERVERS"] = json.dumps(servers[:1])
+            adapter = codex_mod.CodexWorkerAdapter(cfg, "codex")
+            self.assertEqual(len(adapter.mcp_args), 4)
+            self.assertNotIn("CHOBITS_MCP_SERVERS", mw.scrub_child_environment())
+
+    def test_invalid_mcp_overrides_fail_before_launch(self) -> None:
+        cfg = mw.WorkerConfig("codex", "worker", "http://localhost")
+        server = {"name": "docs", "url": "https://docs.example.org/mcp"}
+        for servers in (
+            {}, [server, server], [dict(server, name="docs.extra")],
+            [dict(server, url="https://user:pass@example.org/mcp")],
+            [dict(server, url="https://example.org/mcp?token=test")],
+            [dict(server, tool_timeout_secs=True)], [dict(server, tool_timeout_secs=0)],
+        ):
+            with self.subTest(servers=servers), unittest.mock.patch.dict(
+                os.environ, {"CHOBITS_MCP_SERVERS": json.dumps(servers)}
+            ), self.assertRaises(ValueError):
+                codex_mod.CodexWorkerAdapter(cfg, "codex")
+
     def test_codex_config_defaults_and_fail_fast_permission(self) -> None:
         with unittest.mock.patch.dict(os.environ, {}, clear=True):
             cfg = mw.load_worker_config(
