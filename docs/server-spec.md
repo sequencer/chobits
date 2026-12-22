@@ -1668,6 +1668,19 @@ function check_and_acquire_harness_lease(
         harness = harness, worker_instance_id = worker_instance_id,
         worker_id = worker_id, lease_expires_at = new_lease_until, updated_at = now
     )
+    // In local managed Studio a successful takeover fences the previous instance.
+    // Restart recovery may have already removed its registration.
+    if site.mode == "local" and site.workers.managed and (reg is null or reg.worker_instance_id != worker_instance_id):
+        for each active Studio run on this site with turn.status == "reconciling":
+            a = turn.current_attempt
+            if a.harness == harness and a.worker_id == worker_id and a.worker_instance_id != worker_instance_id
+               and a.status == "expired_reconciling" and a.lease_expires_at <= now:
+                // Share the operator's terminal transition and cancellation precedence.
+                finish_reconciliation(turn, outcome = "uncertain", now)
+                // This clears current_attempt_id and closes the run. On uncertain
+                // outcomes, record still-eligible batchable peer wakes in this
+                // snapshot as uncertain, then admit the next request.
+                // Never enqueue the interrupted turn again.
     return OK
 
 function claim_turn(req: ClaimTurnRequest, client_conn: HttpConnection, now: Timestamp) -> ClaimedTurn | NoContent | Conflict:

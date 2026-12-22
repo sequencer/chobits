@@ -483,6 +483,7 @@ async fn supervise_worker(
                             let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
                             String::new()
                         };
+                        let exited = res.is_ok();
                         let (mut reason, preflight_failed) = match res {
                             Ok(status) => (
                                 format!("exited with status {status}"),
@@ -493,7 +494,15 @@ async fn supervise_worker(
                         if !tail.is_empty() {
                             reason = format!("{reason}: {tail}");
                         }
-                        if let Some(ref eng) = engine
+                        // Cleanup checks the supervisor snapshot. Remove the dead
+                        // PID before it checks whether this harness is still live.
+                        if exited {
+                            update_status(&statuses, idx, |st| {
+                                st.state = "stopped".into();
+                                st.pid = None;
+                            }).await;
+                        }
+                        if exited && let Some(ref eng) = engine
                             && let Err(err) = eng
                                 .clear_dead_managed_worker_claims(Some(&worker.harness), Utc::now())
                                 .await

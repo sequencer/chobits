@@ -277,7 +277,8 @@ sequenceDiagram
 
 - **Lease Fencing & Sweeper (`sweep_expired_leases_tx`, every `2s` + on claim + on startup)**:
   - Expired **before** `dispatched_at` (`status='claimed'`, `dispatched_at IS NULL`): marked `expired_requeued`; turn resets to `queued` with `current_attempt_id = NULL`.
-  - Expired **after** `dispatched_at` (`status='dispatched'`, `dispatched_at IS NOT NULL`): marked `expired_reconciling`; turn moves to `reconciling` and is **never** blindly re-executed; resolved explicitly via `POST /fed/v1/turns/{turn_id}/reconcile` (reporting `uncertain` if outcome is unknown).
+  - After the first running checkpoint, expiry moves the attempt to `expired_reconciling` and the turn to `reconciling`. The original worker may still submit results while it owns the harness. An operator can resolve the turn using `POST /fed/v1/turns/{turn_id}/reconcile`.
+  - In local managed Studio, a different instance acquiring the same worker ID and harness closes the previous instance's interrupted runs as `uncertain` or, if cancellation was requested, `cancelled`. The server preserves recorded events, rejects late checkpoints and admits the next request in the same transaction. It never replays interrupted work. A missed heartbeat alone leaves the original worker's recovery path open.
 - **Steer & Cancel Control Flow**:
   - `POST /fed/v1/turns/{turn_id}/steer` validates `status == 'running'` and `supports_steer == true`, binding the directive to `(turn_id, attempt_id)` in `fed_turn_steers`. Ended/non-running turns or non-steering adapters return `409 Conflict` (never steers a subsequent turn).
   - `misaka-worker-codex` (`supports_steer = True`) forwards steers via `turn/steer` JSON-RPC and cancels via `turn/interrupt`. `misaka-worker-meka` (`supports_steer = False`) forwards cancels via `POST /v1/sessions/{id}/cancel`.

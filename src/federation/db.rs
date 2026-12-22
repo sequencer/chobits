@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Connection, Sqlite, SqlitePool, Transaction};
 use std::path::Path;
 use std::time::Duration;
 use uuid::Uuid;
@@ -75,6 +75,21 @@ pub async fn open_sqlite_pool(path_or_url: &str) -> Result<SqlitePool> {
 
     SqlitePoolOptions::new()
         .max_connections(8)
+        .after_release(|conn, _| {
+            Box::pin(async move {
+                // A dropped Transaction queues an asynchronous rollback. Wait for
+                // it before deciding whether an interrupted BEGIN left a writer
+                // lock behind. Closing the connection rolls back abandoned work.
+                if conn.is_in_transaction() {
+                    conn.ping().await?;
+                    if conn.is_in_transaction() {
+                        tracing::warn!("Discarding SQLite connection with an open transaction");
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+        })
         .connect_with(opts)
         .await
         .with_context(|| format!("Opening SQLite database {}", path.display()))
@@ -338,6 +353,40 @@ impl FedDb {
 mod tests {
     use super::*;
     use sqlx::Row;
+
+    #[tokio::test]
+    async fn abandoned_immediate_transaction_does_not_block_the_next_writer() {
+        use sqlx::{TransactionManager, sqlite::SqliteTransactionManager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recovery.db");
+        let db = FedDb::open(path.to_str().unwrap()).await.unwrap();
+        // Force reuse of the affected slot even when the pool has spare capacity.
+        let mut held = Vec::new();
+        for _ in 1..db.pool().options().get_max_connections() {
+            held.push(db.pool().acquire().await.unwrap());
+        }
+        let mut conn = db.pool().acquire().await.unwrap();
+        // Model cancellation after SQLite handles BEGIN and before the caller
+        // receives a Transaction guard with rollback-on-drop.
+        SqliteTransactionManager::begin(&mut conn, Some("BEGIN IMMEDIATE".into()))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE uncommitted (n INTEGER)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        conn.return_to_pool().await;
+
+        let mut tx = db.begin_write().await.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'uncommitted'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        tx.commit().await.unwrap();
+    }
 
     #[tokio::test]
     async fn v2_schema_enforces_wal_fk_and_creates_all_v2_tables() {

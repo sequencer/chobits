@@ -2161,15 +2161,8 @@ impl FederationEngine {
             &mut effects,
         )
         .await?;
-        self.check_and_acquire_harness_lease_tx(
-            &mut *tx,
-            &req.harness,
-            req.worker_instance_id,
-            &req.worker_id,
-            hold_until,
-            now,
-        )
-        .await?;
+        self.check_and_acquire_harness_lease_tx(&mut *tx, &req, &mut effects, hold_until, now)
+            .await?;
         let immediate = self
             .try_claim_queued_turn_in_tx(&mut *tx, &req, lease_secs, now, &mut effects)
             .await?;
@@ -2205,9 +2198,8 @@ impl FederationEngine {
             .await?;
             self.check_and_acquire_harness_lease_tx(
                 &mut *tx2,
-                &req.harness,
-                req.worker_instance_id,
-                &req.worker_id,
+                &req,
+                &mut effects2,
                 post_hold_until,
                 after_wait,
             )
@@ -2254,9 +2246,8 @@ impl FederationEngine {
                     .await?;
                     self.check_and_acquire_harness_lease_tx(
                         &mut *tx3,
-                        &req.harness,
-                        req.worker_instance_id,
-                        &req.worker_id,
+                        &req,
+                        &mut effects3,
                         final_hold,
                         final_now,
                     )
@@ -2291,15 +2282,16 @@ impl FederationEngine {
     async fn check_and_acquire_harness_lease_tx(
         &self,
         tx: &mut SqliteConnection,
-        harness: &str,
-        worker_instance_id: Uuid,
-        worker_id: &str,
+        req: &ClaimTurnRequest,
+        effects: &mut PostCommitEffects,
         hold_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> FedResult<()> {
         let now_ms = dt_to_ms(now);
         let hold_ms = dt_to_ms(hold_until);
-        let inst_str = worker_instance_id.hyphenated().to_string();
+        let harness = &req.harness;
+        let worker_id = &req.worker_id;
+        let inst_str = req.worker_instance_id.hyphenated().to_string();
 
         let existing = sqlx::query(
             "SELECT worker_instance_id, lease_expires_at
@@ -2312,6 +2304,7 @@ impl FederationEngine {
         .await?;
 
         let mut existing_until = now_ms;
+        let mut new_owner = true;
         if let Some(ref row) = existing {
             let reg_inst: String = row.get(0);
             let reg_exp: i64 = row.get(1);
@@ -2322,6 +2315,7 @@ impl FederationEngine {
             }
             if reg_inst == inst_str {
                 existing_until = reg_exp;
+                new_owner = false;
             }
         }
 
@@ -2382,6 +2376,49 @@ impl FederationEngine {
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
+
+        // Expiry alone is recoverable. Only a successful lease handoff fences
+        // the old instance. Startup may already have removed its lease row.
+        if new_owner && self.config.managed_workers && self.config.mode == DeploymentMode::Local {
+            let stranded = sqlx::query(
+                "SELECT t.id, t.conversation_address, t.input_snapshot
+                 FROM fed_turns t
+                 JOIN fed_turn_attempts a ON a.id = t.current_attempt_id AND a.turn_id = t.id
+                 JOIN studio_thread_runs r ON r.turn_id = t.id AND r.status = 'running'
+                 WHERE t.site_id = $1 AND t.status = 'reconciling'
+                   AND a.site_id = t.site_id AND a.harness = $2 AND a.worker_id = $3
+                   AND a.worker_instance_id <> $4 AND a.status = 'expired_reconciling'
+                   AND a.lease_expires_at <= $5",
+            )
+            .bind(self.site_id())
+            .bind(harness)
+            .bind(worker_id)
+            .bind(&inst_str)
+            .bind(now_ms)
+            .fetch_all(&mut *tx)
+            .await?;
+            for row in stranded {
+                let turn_id = parse_uuid(row.get(0))?;
+                let conv_addr = Address::from_str(row.get(1))?;
+                let snap: InputSnapshot =
+                    serde_json::from_str(row.get(2)).map_err(anyhow::Error::from)?;
+                self.finish_reconciliation_tx(
+                    tx,
+                    turn_id,
+                    &conv_addr,
+                    &snap,
+                    ReconcileTurnRequest {
+                        outcome: TurnOutcome::Uncertain,
+                        summary: Some(format!(
+                            "Managed worker {worker_id} was replaced. Previous effects unknown. No replay."
+                        )),
+                    },
+                    now,
+                    effects,
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -4219,9 +4256,9 @@ impl FederationEngine {
         Ok(steers)
     }
 
-    /// Complete only passive notifications actually present in this successful
-    /// snapshot. Preserve a per-request receipt without duplicating the Turn or
-    /// attributing its output, token usage or action completion to another run.
+    /// Only acknowledge peers actually included in this snapshot. Preserve
+    /// uncertainty if the worker was replaced after starting execution.
+    #[allow(clippy::too_many_arguments)]
     async fn settle_passive_wakes_tx(
         &self,
         tx: &mut SqliteConnection,
@@ -4229,6 +4266,7 @@ impl FederationEngine {
         agent: &Address,
         thread_id: &str,
         snap: &InputSnapshot,
+        outcome: TurnOutcome,
         now: DateTime<Utc>,
         effects: &mut PostCommitEffects,
     ) -> FedResult<()> {
@@ -4285,7 +4323,7 @@ impl FederationEngine {
             .execute(&mut *tx)
             .await?;
             if let Some(upd) = self
-                .finalize_pre_admission_thread_run_tx(tx, id, "completed", &summary, now)
+                .finalize_pre_admission_thread_run_tx(tx, id, outcome.as_str(), &summary, now)
                 .await?
             {
                 effects.push_run_update(upd);
@@ -4332,6 +4370,7 @@ impl FederationEngine {
                 &conv.address,
                 &thread_id,
                 snap,
+                TurnOutcome::Completed,
                 now,
                 effects,
             )
@@ -4997,7 +5036,6 @@ impl FederationEngine {
         req: ReconcileTurnRequest,
     ) -> FedResult<ReconcileTurnResponse> {
         let now = Utc::now();
-        let now_ms = dt_to_ms(now);
         let turn_id_str = turn_id.hyphenated().to_string();
         let mut effects = PostCommitEffects::default();
         let mut tx = self.db.begin_write().await?;
@@ -5024,6 +5062,27 @@ impl FederationEngine {
         )
         .await?;
 
+        let result = self
+            .finish_reconciliation_tx(&mut tx, turn_id, &conv_addr, &snap, req, now, &mut effects)
+            .await?;
+        tx.commit().await?;
+        effects.apply(self);
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_reconciliation_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        turn_id: Uuid,
+        conv_addr: &Address,
+        snap: &InputSnapshot,
+        req: ReconcileTurnRequest,
+        now: DateTime<Utc>,
+        effects: &mut PostCommitEffects,
+    ) -> FedResult<ReconcileTurnResponse> {
+        let turn_id_str = turn_id.hyphenated().to_string();
+        let now_ms = dt_to_ms(now);
         let row = sqlx::query(
             "SELECT status, current_attempt_id, request_id, cancel_requested_at
              FROM fed_turns WHERE site_id = $1 AND id = $2",
@@ -5091,7 +5150,24 @@ impl FederationEngine {
         {
             effects.push_run_update(upd);
         }
-        if request_id.is_some() && !is_studio_turn(&snap) {
+        if effective_outcome == TurnOutcome::Uncertain
+            && self.config.managed_workers
+            && self.config.mode == DeploymentMode::Local
+            && let Some(thread_id) = studio_thread_id_from_snapshot(snap)
+        {
+            self.settle_passive_wakes_tx(
+                tx,
+                turn_id,
+                conv_addr,
+                &thread_id,
+                snap,
+                effective_outcome,
+                now,
+                effects,
+            )
+            .await?;
+        }
+        if request_id.is_some() && !is_studio_turn(snap) {
             self.emit_result_status_envelope_tx(
                 &mut *tx,
                 turn_id,
@@ -5099,17 +5175,15 @@ impl FederationEngine {
                 "",
                 &[],
                 now,
-                &mut effects,
+                effects,
             )
             .await?;
         }
         let _ = self
-            .admit_next_turn_with_effects_tx(&mut *tx, &conv_addr, now, &mut effects)
+            .admit_next_turn_with_effects_tx(&mut *tx, conv_addr, now, effects)
             .await?;
 
         effects.refresh_deadline = true;
-        tx.commit().await?;
-        effects.apply(self);
         Ok(ReconcileTurnResponse {
             turn_id,
             status: eff_str.to_owned(),

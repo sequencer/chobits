@@ -2854,3 +2854,258 @@ async fn peer_mentions_batch_without_blocking_human_overrides_or_poisoning_cance
         handle.abort();
     }
 }
+
+#[tokio::test]
+async fn managed_replacement_releases_interrupted_studio_turn_without_replay() {
+    exercise_studio_worker_replacement(true, false).await;
+}
+
+#[tokio::test]
+async fn managed_replacement_honors_prior_cancellation() {
+    exercise_studio_worker_replacement(true, true).await;
+}
+
+#[tokio::test]
+async fn unmanaged_replacement_still_requires_operator_reconciliation() {
+    exercise_studio_worker_replacement(false, false).await;
+}
+
+async fn exercise_studio_worker_replacement(managed: bool, cancel: bool) {
+    use misakas::federation::studio_store::{SpawnAgentReq, SubmitPostReq, ThreadTimelineItemDto};
+    use misakas::federation::types::TurnOutcome;
+    use misakas::federation::worker_api::ReconcileTurnRequest;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(tmp.path(), "local", |cfg| {
+        cfg.managed_workers = managed;
+    })
+    .await;
+    let owner = engine.resolve_or_seed_local_owner().await.unwrap();
+    let service = Address::new("codex", "local").unwrap();
+    engine
+        .register_correspondent(
+            &service,
+            CorrespondentKind::Service,
+            "Codex",
+            json!({"harness":"codex","permission":"workspace-write"}),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let agent = engine
+        .spawn_studio_agent(
+            &owner,
+            SpawnAgentReq {
+                worker_address: service.as_canonical(),
+                name: Some("writer".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .address;
+    let peer = engine
+        .spawn_studio_agent(
+            &owner,
+            SpawnAgentReq {
+                worker_address: service.as_canonical(),
+                name: Some("peer".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .address;
+    let thread = engine
+        .create_studio_thread(
+            &owner,
+            serde_json::from_value(json!({"prompt":format!("@{agent} @{peer} begin")})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let worker = WorkerClient::new(&url, None).unwrap();
+    let claim = ClaimTurnRequest {
+        worker_id: "w".into(),
+        worker_instance_id: Uuid::new_v4(),
+        harness: "codex".into(),
+        supports_steer: false,
+        lease_seconds: 30,
+        wait_ms: 0,
+    };
+    let mut busy = worker.claim(&claim).await.unwrap().unwrap();
+    let mut author = worker.claim(&claim).await.unwrap().unwrap();
+    if busy.conversation_address.as_canonical() != agent {
+        std::mem::swap(&mut busy, &mut author);
+    }
+    // Include a peer notification in the interrupted turn, as in th-18.
+    if managed && !cancel {
+        finish_mailbox_turn(&worker, &author, &format!("@{agent} peer update")).await;
+    } else {
+        finish_mailbox_turn(&worker, &author, "[NO_REPLY]").await;
+    }
+    engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{agent} original work"),
+                skipped_agents: vec![peer.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    finish_mailbox_turn(&worker, &busy, "[NO_REPLY]").await;
+    let first = worker.claim(&claim).await.unwrap().unwrap();
+    assert!(first.input_snapshot.payload.text.contains("original work"));
+    if managed && !cancel {
+        assert!(
+            first
+                .input_snapshot
+                .thread_context
+                .iter()
+                .any(|p| p.body.contains("peer update"))
+        );
+    }
+    worker
+        .checkpoint(
+            first.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: first.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    if cancel {
+        engine
+            .cancel_turn(&owner, first.turn_id, Default::default())
+            .await
+            .unwrap();
+    }
+    // A live owner must keep its slot. Even after expiry the same instance
+    // can self-heal, so only a different instance can trigger automatic recovery.
+    let mut rival = claim.clone();
+    rival.worker_instance_id = Uuid::new_v4();
+    assert!(matches!(
+        worker.claim(&rival).await,
+        Err(misakas::worker::WorkerClientError::ClaimConflict(_))
+    ));
+    sqlx::query("UPDATE fed_turn_attempts SET lease_expires_at = 0 WHERE id = $1")
+        .bind(first.attempt_id.to_string())
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+
+    assert!(worker.claim(&claim).await.unwrap().is_none());
+    let updated = engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{agent} new request"),
+                skipped_agents: vec![peer.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let runs: Vec<_> = updated
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ThreadTimelineItemDto::Run(run) if run.status == "running" => Some(run),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs.len(), if managed && !cancel { 3 } else { 2 });
+    let old = runs.iter().find(|r| r.turn_id.is_some()).unwrap();
+    assert_eq!(old.delivery_stage.as_deref(), Some("reconciling"));
+    assert!(
+        runs.iter()
+            .any(|r| r.delivery_stage.as_deref() == Some("waiting"))
+    );
+    assert!(worker.claim(&claim).await.unwrap().is_none());
+
+    engine.recover_on_startup().await.unwrap();
+    if !managed {
+        sqlx::query("UPDATE fed_harness_worker_leases SET lease_expires_at = 0")
+            .execute(engine.db.pool())
+            .await
+            .unwrap();
+        assert!(worker.claim(&rival).await.unwrap().is_none());
+        let settled = engine
+            .reconcile_studio_run(
+                &owner,
+                &thread.id,
+                &old.run_id,
+                ReconcileTurnRequest {
+                    outcome: TurnOutcome::Uncertain,
+                    summary: Some("Previous worker exited".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(settled.status, "uncertain");
+    }
+    let next = worker.claim(&rival).await.unwrap().unwrap();
+    let expected = if cancel { "cancelled" } else { "uncertain" };
+    let (turn, attempt, run, fenced): (String, String, String, bool) = sqlx::query_as(
+        "SELECT t.status, a.status, r.status,
+                t.current_attempt_id IS NULL AND a.agent_token_hash IS NULL
+         FROM fed_turns t JOIN fed_turn_attempts a ON t.id = a.turn_id
+         JOIN studio_thread_runs r ON r.turn_id = t.id WHERE a.id = $1",
+    )
+    .bind(first.attempt_id.to_string())
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(turn, expected);
+    assert_eq!(attempt, expected);
+    assert_eq!(run, expected);
+    assert!(fenced);
+    assert!(matches!(
+        worker
+            .checkpoint(
+                first.attempt_id,
+                &CheckpointRequest::Running {
+                    checkpoint_seq: 1,
+                    lease_seconds: 30,
+                    acked_steer_seq: 0,
+                    session_id: first.harness_binding.session_id.clone(),
+                    raw_frames: vec![],
+                    status_events: vec![],
+                },
+            )
+            .await,
+        Err(misakas::worker::WorkerClientError::LeaseTerminated(_))
+    ));
+    if managed && !cancel {
+        let peer_status: String = sqlx::query_scalar(
+            "SELECT status FROM studio_thread_runs WHERE thread_id = $1 AND triggered_by_seq = 2 AND agent = $2",
+        )
+        .bind(&thread.id)
+        .bind(&agent)
+        .fetch_one(engine.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(peer_status, "uncertain");
+    }
+    assert_ne!(next.turn_id, first.turn_id);
+    assert!(next.input_snapshot.payload.text.contains("new request"));
+    finish_mailbox_turn(&worker, &next, "[NO_REPLY]").await;
+    assert!(worker.claim(&rival).await.unwrap().is_none());
+    for handle in handles {
+        handle.abort();
+    }
+}
