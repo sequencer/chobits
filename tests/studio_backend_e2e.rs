@@ -2296,24 +2296,12 @@ async fn busy_mailbox_preserves_direct_requests_and_batches_only_passive_peers()
     let context = &correction.input_snapshot.thread_context;
     assert!(context.iter().any(|p| p.body == "passive one"));
     assert!(context.iter().any(|p| p.body == "passive two"));
-    assert!(
-        !context
-            .iter()
-            .any(|p| p.body.contains("verify") || p.body.contains("follow-up"))
-    );
+    assert!(context.iter().any(|p| p.body.contains("please verify")));
+    assert!(!context.iter().any(|p| p.body.contains("follow-up")));
     finish_mailbox_turn(&worker, &correction, "[NO_REPLY]").await;
     let follow = worker.claim(&claim).await.unwrap().unwrap();
     assert_eq!(follow.input_snapshot.payload.text, "human follow-up");
     finish_mailbox_turn(&worker, &follow, "[NO_REPLY]").await;
-    let explicit = worker.claim(&claim).await.unwrap().unwrap();
-    assert!(
-        explicit
-            .input_snapshot
-            .payload
-            .text
-            .contains("please verify")
-    );
-    finish_mailbox_turn(&worker, &explicit, "[NO_REPLY]").await;
     assert!(worker.claim(&claim).await.unwrap().is_none());
     let history =
         serde_json::to_value(engine.get_studio_thread(&owner, &thread.id).await.unwrap()).unwrap();
@@ -2327,7 +2315,7 @@ async fn busy_mailbox_preserves_direct_requests_and_batches_only_passive_peers()
                 .is_some_and(|s| s.contains(&correction.turn_id.to_string()))
         })
         .count();
-    assert_eq!(batched, 2);
+    assert_eq!(batched, 3);
 
     engine
         .update_studio_participant(
@@ -2520,6 +2508,347 @@ async fn busy_mailbox_preserves_direct_requests_and_batches_only_passive_peers()
             .any(|h| h.target_address.as_canonical() == *reader && h.pending_request_id.is_some())
     );
     assert!(worker.claim(&claim).await.unwrap().is_none());
+
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn peer_mentions_batch_without_blocking_human_overrides_or_poisoning_cancelled_ancestors() {
+    use misakas::federation::studio_store::{
+        SpawnAgentReq, SubmitPostReq, UpdateParticipantReq, UpdateProjectReq,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "local", 11, |cfg| {
+        cfg.admins = vec!["owner@local~*".into()];
+    })
+    .await;
+    let owner = engine
+        .ensure_human_user("idp", "sub-owner", "owner", "Owner")
+        .await
+        .unwrap();
+    let service = Address::new("codex", "local").unwrap();
+    engine
+        .register_correspondent(
+            &service,
+            CorrespondentKind::Service,
+            "Codex",
+            json!({"harness":"codex","permission":"workspace-write"}),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let project = engine
+        .create_studio_project(
+            &owner,
+            serde_json::from_value(json!({ "name": "Swarm" })).unwrap(),
+        )
+        .await
+        .unwrap();
+    let project = engine
+        .update_studio_project(
+            &owner,
+            &project.id,
+            UpdateProjectReq {
+                trust_local_peers: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let writer = engine
+        .spawn_studio_agent(
+            &owner,
+            SpawnAgentReq {
+                worker_address: service.as_canonical(),
+                name: Some("writer".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .address;
+    let reviewer = engine
+        .spawn_studio_agent(
+            &owner,
+            SpawnAgentReq {
+                worker_address: service.as_canonical(),
+                name: Some("reviewer".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .address;
+    // Reviewer defaults to hold unmatched senders, so peer mentions rely on `trustLocalPeers`.
+    engine
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: reviewer.clone(),
+            access_mode: "local".into(),
+            allow: vec![owner.address.as_canonical()],
+            hold: vec![],
+            approvers: vec![owner.address.as_canonical()],
+            sharable: false,
+            unmatched_action: "hold".into(),
+        })
+        .await
+        .unwrap();
+
+    let thread = engine
+        .create_studio_thread(
+            &owner,
+            serde_json::from_value(json!({
+                "projectId": project.id,
+                "prompt": format!("@{writer} @{reviewer} kickoff")
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    for addr in [&writer, &reviewer] {
+        engine
+            .update_studio_participant(
+                &owner,
+                &thread.id,
+                UpdateParticipantReq {
+                    address: addr.clone(),
+                    subscribed: Some(true),
+                    trigger_policy: Some("mention".into()),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let worker = WorkerClient::new(&url, Some("worker-secret".into())).unwrap();
+    let claim = ClaimTurnRequest {
+        worker_id: "w".into(),
+        worker_instance_id: Uuid::new_v4(),
+        harness: "codex".into(),
+        supports_steer: false,
+        lease_seconds: 120,
+        wait_ms: 0,
+    };
+
+    // 1. Hold reviewer busy while writer sends 3 chained peer @mentions under trustLocalPeers.
+    let mut rev_busy = worker.claim(&claim).await.unwrap().unwrap();
+    let mut wr_turn = worker.claim(&claim).await.unwrap().unwrap();
+    if rev_busy.conversation_address.as_canonical() != reviewer {
+        std::mem::swap(&mut rev_busy, &mut wr_turn);
+    }
+    finish_mailbox_turn(&worker, &wr_turn, &format!("@{reviewer} batch one")).await;
+    for msg in ["batch two", "batch three"] {
+        engine
+            .submit_studio_post(
+                &owner,
+                &thread.id,
+                SubmitPostReq {
+                    body: format!("@{writer} next"),
+                    skipped_agents: vec![reviewer.clone()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let t = worker.claim(&claim).await.unwrap().unwrap();
+        finish_mailbox_turn(&worker, &t, &format!("@{reviewer} {msg}")).await;
+    }
+
+    // Finish busy turn -> reviewer should get ONE batched turn with newest mention ("batch three")
+    // as primary and earlier peer mentions ("batch one", "batch two") in chronological context.
+    finish_mailbox_turn(&worker, &rev_busy, "[NO_REPLY]").await;
+    let rev_batched = worker.claim(&claim).await.unwrap().unwrap();
+    assert_eq!(rev_batched.conversation_address.as_canonical(), reviewer);
+    assert!(
+        rev_batched.input_snapshot.payload.text.contains("batch three"),
+        "expected newest peer mention as primary, got: {}",
+        rev_batched.input_snapshot.payload.text
+    );
+    let ctx_bodies: Vec<&str> = rev_batched
+        .input_snapshot
+        .thread_context
+        .iter()
+        .map(|p| p.body.as_str())
+        .collect();
+    assert!(ctx_bodies.iter().any(|b| b.contains("batch one")));
+    assert!(ctx_bodies.iter().any(|b| b.contains("batch two")));
+    finish_mailbox_turn(&worker, &rev_batched, "[NO_REPLY]").await;
+    assert!(
+        worker.claim(&claim).await.unwrap().is_none(),
+        "earlier batched peer mentions must settle without extra serial turns"
+    );
+
+    // 2. Human override replying directly to a queued peer @mention must NOT be blocked behind it.
+    engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{reviewer} start long review"),
+                skipped_agents: vec![writer.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rev_busy2 = worker.claim(&claim).await.unwrap().unwrap();
+    assert_eq!(rev_busy2.conversation_address.as_canonical(), reviewer);
+
+    engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{writer} produce peer ping"),
+                skipped_agents: vec![reviewer.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let wr2 = worker.claim(&claim).await.unwrap().unwrap();
+    finish_mailbox_turn(&worker, &wr2, &format!("@{reviewer} queued peer ping")).await;
+
+    let td = engine.get_studio_thread(&owner, &thread.id).await.unwrap();
+    let peer_ping_seq = td
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            misakas::federation::studio_store::ThreadTimelineItemDto::Post(p)
+                if p.body.contains("queued peer ping") =>
+            {
+                Some(p.seq)
+            }
+            _ => None,
+        })
+        .last()
+        .unwrap();
+
+    // Human replies to the queued peer ping!
+    engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{reviewer} urgent human override"),
+                in_reply_to: Some(peer_ping_seq),
+                skipped_agents: vec![writer.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    finish_mailbox_turn(&worker, &rev_busy2, "[NO_REPLY]").await;
+
+    let human_first = worker.claim(&claim).await.unwrap().unwrap();
+    assert!(
+        human_first
+            .input_snapshot
+            .payload
+            .text
+            .contains("urgent human override"),
+        "human reply to a batchable waiting peer wake must not suffer priority inversion, got: {}",
+        human_first.input_snapshot.payload.text
+    );
+    assert!(
+        human_first
+            .input_snapshot
+            .thread_context
+            .iter()
+            .any(|p| p.body.contains("queued peer ping")),
+        "queued peer parent should be delivered in context"
+    );
+    finish_mailbox_turn(&worker, &human_first, "[NO_REPLY]").await;
+    assert!(worker.claim(&claim).await.unwrap().is_none());
+
+    // 3. Cancelling a queued wake must NOT poison descendant replies ("Reply ancestor unavailable").
+    let td2 = engine.get_studio_thread(&owner, &thread.id).await.unwrap();
+    // Hold reviewer busy, enqueue a human post, cancel its run (withdrawn), then reply to it.
+    engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{reviewer} occupy reviewer"),
+                skipped_agents: vec![writer.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rev_busy3 = worker.claim(&claim).await.unwrap().unwrap();
+    let _ = td2;
+
+    let after_cancel_target = engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{reviewer} cancelled ancestor post"),
+                skipped_agents: vec![writer.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (cancel_seq, cancel_run_id) = after_cancel_target
+        .items
+        .iter()
+        .fold((0i64, String::new()), |(seq, rid), it| match it {
+            misakas::federation::studio_store::ThreadTimelineItemDto::Post(p)
+                if p.body.contains("cancelled ancestor post") =>
+            {
+                (p.seq, rid)
+            }
+            misakas::federation::studio_store::ThreadTimelineItemDto::Run(r)
+                if r.agent == reviewer && r.triggered_by_seq == seq && seq > 0 =>
+            {
+                (seq, r.run_id.clone())
+            }
+            _ => (seq, rid),
+        });
+    assert!(cancel_seq > 0 && !cancel_run_id.is_empty());
+    engine
+        .cancel_studio_run(&owner, &thread.id, &cancel_run_id, None)
+        .await
+        .unwrap();
+
+    // Reply directly to the cancelled ancestor post.
+    engine
+        .submit_studio_post(
+            &owner,
+            &thread.id,
+            SubmitPostReq {
+                body: format!("@{reviewer} follow-up after cancel"),
+                in_reply_to: Some(cancel_seq),
+                skipped_agents: vec![writer.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    finish_mailbox_turn(&worker, &rev_busy3, "[NO_REPLY]").await;
+
+    let descendant = worker
+        .claim(&claim)
+        .await
+        .unwrap()
+        .expect("descendant of a cancelled/withdrawn wake must NOT be poisoned");
+    assert!(
+        descendant
+            .input_snapshot
+            .payload
+            .text
+            .contains("follow-up after cancel")
+    );
+    finish_mailbox_turn(&worker, &descendant, "[NO_REPLY]").await;
 
     for handle in handles {
         handle.abort();

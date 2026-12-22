@@ -135,16 +135,19 @@ CREATE INDEX IF NOT EXISTS studio_thread_runs_thread_started_idx
 CREATE INDEX IF NOT EXISTS studio_wake_recipient_idx
     ON studio_thread_runs(thread_id, agent, triggered_by_seq) WHERE kind = 'thread_wake';
 
--- The same predicate is used both to select passive inputs and to acknowledge
--- them on successful completion. Edits or holds during execution disqualify them.
-CREATE VIEW IF NOT EXISTS studio_waiting_wakes AS
+-- The same predicate is used both to select batchable peer inputs and to
+-- acknowledge them on successful completion. Edits, attachments, permission
+-- overrides, or holds disqualify a wake from batching.
+DROP VIEW IF EXISTS studio_waiting_wakes;
+CREATE VIEW studio_waiting_wakes AS
 SELECT r.thread_id, r.agent, r.triggered_by_seq AS seq, pr.id, pr.delivery_seq,
-       pr.studio_peer_waived = 0 AND pr.current_revision = 1
+       pr.studio_peer_waived, pr.original_from,
+       pr.current_revision = 1
        AND pr.origin_site = pr.site_id
        AND json_extract(pr.local_studio_ctx, '$.triggered_by_agent') IS 1
-       AND json_extract(pr.local_studio_ctx, '$.trigger_is_mention') IS 0
        AND json_extract(pr.effective_payload, '$.text') IS p.body
        AND json_array_length(pr.effective_attachments) = 0
+       AND json_extract(pr.permission_auth, '$.requested_override') IS NULL
        AND NOT EXISTS (SELECT 1 FROM fed_holds h WHERE h.pending_request_id = pr.id)
        AS batchable
 FROM studio_thread_runs r
