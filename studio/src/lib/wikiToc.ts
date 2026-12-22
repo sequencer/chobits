@@ -23,7 +23,7 @@ function stripInlineFormatting(raw: string): string {
     .trim();
 }
 
-function toHeadingSlug(text: string): string {
+export function toHeadingSlug(text: string): string {
   const parts = text.toLowerCase().match(/[\p{L}\p{N}]+/gu);
   return parts && parts.length > 0 ? parts.join('-') : 'section';
 }

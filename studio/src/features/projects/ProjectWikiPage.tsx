@@ -274,7 +274,7 @@ export function ProjectWikiPage({ splitPct, onSplitPctChange }: ProjectWikiPageP
                   {editorTab !== 'write' && (
                     <div className="gl-wiki-live-preview gl-wiki-md">
                       {wikiDraftBody.trim() ? (
-                        <GfmMarkdown text={wikiDraftBody} />
+                        <GfmMarkdown text={wikiDraftBody} mode="streaming" />
                       ) : (
                         <p className="gl-wiki-empty">{t('wikiEmptyBody')}</p>
                       )}

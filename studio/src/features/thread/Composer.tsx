@@ -126,9 +126,7 @@ export function Composer({ thread }: ComposerProps) {
   }, [thread.id]);
 
   useEffect(() => {
-    if (editorMode === 'write') {
-      syncTextareaHeight();
-    }
+    syncTextareaHeight();
   }, [draft, editorMode, syncTextareaHeight]);
 
   // Focus composer without yanking .gl-scroll when user clicks Reply or Quote mid-thread
@@ -850,34 +848,36 @@ export function Composer({ thread }: ComposerProps) {
                     </div>
                   )}
 
+                  {editorMode === 'preview' && (
+                    <div className="sc-preview-live gl-note-body">
+                      {effectiveWireDraft.trim() ? (
+                        <MarkdownBody
+                          text={effectiveWireDraft}
+                          attachments={attachments}
+                          mode="streaming"
+                          onOpenFile={(path) => openAttachmentInEditor(thread.id, path)}
+                          onJumpSeq={(seq) => setThreadFocusSeq(seq)}
+                          onOpenChain={(seq) => setThreadFocusSeq(seq)}
+                          openChainLabel={t('viewChain')}
+                        />
+                      ) : (
+                        <span style={{ color: 'var(--text-muted)' }}>
+                          {t('previewEmpty')}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
                   <div className="sc-input-row">
-                    {editorMode === 'write' ? (
-                      <textarea
-                        ref={textareaRef}
-                        className="sc-textarea"
-                        rows={1}
-                        value={draft}
-                        onChange={handleDraftChange}
-                        onKeyDown={handleKeyDown}
-                        placeholder={placeholderText}
-                      />
-                    ) : (
-                      <div className="sc-preview-inline gl-note-body">
-                        {effectiveWireDraft.trim() ? (
-                          <MarkdownBody
-                            text={effectiveWireDraft}
-                            onOpenFile={(path) => openAttachmentInEditor(thread.id, path)}
-                            onJumpSeq={(seq) => setThreadFocusSeq(seq)}
-                            onOpenChain={(seq) => setThreadFocusSeq(seq)}
-                            openChainLabel={t('viewChain')}
-                          />
-                        ) : (
-                          <span style={{ color: 'var(--text-muted)' }}>
-                            {t('previewEmpty')}
-                          </span>
-                        )}
-                      </div>
-                    )}
+                    <textarea
+                      ref={textareaRef}
+                      className="sc-textarea"
+                      rows={1}
+                      value={draft}
+                      onChange={handleDraftChange}
+                      onKeyDown={handleKeyDown}
+                      placeholder={placeholderText}
+                    />
 
                     <div className="sc-tools">
                       <button

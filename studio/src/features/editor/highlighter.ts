@@ -1,8 +1,13 @@
-import { createHighlighterCore } from 'shiki/core';
+import { createHighlighterCore, type HighlighterCore } from 'shiki/core';
 import { createJavaScriptRegexEngine } from 'shiki/engine/javascript';
 import { bundledLanguages, bundledLanguagesInfo } from 'shiki/langs';
 import light from '@shikijs/themes/github-light-default';
 import dark from '@shikijs/themes/github-dark';
+
+export interface LoadedGrammar {
+  engine: HighlighterCore;
+  id: string;
+}
 
 const aliases: Record<string, string> = {
   patch: 'diff',
@@ -29,9 +34,16 @@ function languageName(language: string) {
 }
 
 /**
+ * Returns whether `language` (or a Studio alias) maps to a bundled Shiki grammar.
+ */
+export function hasGrammar(language: string): boolean {
+  return Boolean(languageName(language));
+}
+
+/**
  * Loads the Shiki highlighter with the grammar for `language` and returns its canonical language ID.
  */
-export async function loadGrammar(language: string) {
+export async function loadGrammar(language: string): Promise<LoadedGrammar | undefined> {
   const name = languageName(language);
   if (!name) return undefined;
   const id =
