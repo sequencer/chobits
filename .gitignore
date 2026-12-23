@@ -1,6 +1,8 @@
 /target/
 /workers/target/
 /.chobits/
+/.wrangler/
+/.tmp
 /result
 __pycache__/
 *.py[cod]

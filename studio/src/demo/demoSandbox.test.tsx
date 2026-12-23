@@ -122,6 +122,7 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
 
     const started = await startWorkerLoginSession({
       workerAddress: 'codex-runner@laptop',
+      authMethod: 'oauth',
       reloginSlotId: 'slot-codex-alice-expired',
       label: 'Codex 备用槽（已重登）',
     });
@@ -136,6 +137,17 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(completed.status).toBe('completed');
     expect(completed.committedSlot?.health).toBe('ready');
     expect(completed.committedSlot?.remainingPct).toBe(100);
+
+    const apiKeySession = await startWorkerLoginSession({
+      workerAddress: 'codex-runner@laptop',
+      authMethod: 'api_key',
+      apiKey: 'sk-demo-token-12345678',
+      label: 'Codex API 直连槽',
+      localPolicy: 'owner_only',
+    });
+    expect(apiKeySession.status).toBe('completed');
+    expect(JSON.stringify(apiKeySession)).not.toContain('sk-demo-token-12345678');
+    expect(apiKeySession.committedSlot?.localPolicy).toBe('owner_only');
   });
 
   it('supports persona switching and end-to-end OIDC unmapped user onboarding', async () => {
@@ -168,9 +180,14 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
 
   it('renders Carbon DemoOverlay pill, product tour, and PromoLandingPage cleanly in SSR', () => {
     server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
-    const overlayHtml = renderToStaticMarkup(<DemoOverlay server={server} />);
+    const overlayHtml = renderToStaticMarkup(
+      <DemoOverlay server={server} onBackToPromo={() => {}} />,
+    );
     expect(overlayHtml).toContain('cb-demo-dock');
-    expect(overlayHtml).toContain('@alice@laptop');
+    expect(overlayHtml).toContain('cb-demo-scene-nav');
+    expect(overlayHtml).toContain('cds--btn--2xl');
+    expect(overlayHtml).not.toContain('@alice@laptop');
+    expect(overlayHtml).not.toContain('cb-demo-scenario-select');
 
     const promoHtml = renderToStaticMarkup(
       <PromoLandingPage onLaunchFullscreenStudio={() => {}} />,

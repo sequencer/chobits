@@ -1,5 +1,5 @@
 import '../lib/carbonSetup';
-import { StrictMode, useCallback, useState, type JSX } from 'react';
+import { StrictMode, useCallback, useEffect, useState, type JSX } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles.scss';
 import '@carbon/charts-react/styles.css';
@@ -9,6 +9,7 @@ import App from '../App';
 import { buildStudioUrl, parseStudioLocation } from '../lib/studioRouter';
 import type { DemoScenarioCopy } from './demoMessages';
 import { DemoOverlay } from './DemoOverlay';
+import { preloadDemoWebPrior } from './demoWordPredictor';
 import { installDemoTransport } from './installDemoTransport';
 import { PromoLandingPage } from './PromoLandingPage';
 import { DemoVirtualServer } from './virtualServer';
@@ -71,6 +72,11 @@ function DemoAppRoot(): JSX.Element {
     typeof window !== 'undefined' &&
     (new URLSearchParams(window.location.search).get('embed') === '1' ||
       window.self !== window.top);
+
+  useEffect(() => {
+    if (mode !== 'studio') return;
+    preloadDemoWebPrior();
+  }, [mode]);
 
   const handleLaunchStudio = useCallback(
     (options?: { scenarioId?: DemoScenarioCopy['id']; persona?: string }) => {

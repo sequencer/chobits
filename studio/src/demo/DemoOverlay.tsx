@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
+import { useCallback, useEffect, useState, type JSX } from 'react';
 import {
   Button,
   Column,
@@ -10,18 +10,14 @@ import {
   ModalBody,
   ModalFooter,
   ModalHeader,
-  Select,
-  SelectItem,
   Tag,
   Theme,
   Tile,
-  preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import {
   ArrowLeft,
+  ArrowRight,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ChevronUp,
   Compass,
   Launch,
@@ -100,16 +96,80 @@ function navigateStudioUrl(targetUrl: string): void {
   window.dispatchEvent(new PopStateEvent('popstate'));
 }
 
-function openDirectoryTearsheetIfClosed(): void {
+const VALID_SCENARIO_IDS = new Set<DemoScenarioCopy['id']>([
+  'fanout',
+  'mail-gate',
+  'live-runs',
+  'monaco-diff',
+  'account-pool',
+  'wiki-governance',
+]);
+
+function readInitialScenarioFromUrl(): DemoScenarioCopy['id'] | null {
+  if (typeof window === 'undefined') return null;
+  const raw = new URLSearchParams(window.location.search).get('demo_scenario');
+  if (raw && VALID_SCENARIO_IDS.has(raw as DemoScenarioCopy['id'])) {
+    return raw as DemoScenarioCopy['id'];
+  }
+  return null;
+}
+
+function setDirectoryTearsheetOpen(
+  wantOpen: boolean,
+  options?: { selectWorkerPoolTab?: boolean },
+): void {
   if (typeof document === 'undefined') return;
   window.requestAnimationFrame(() => {
+    const isVisible = Boolean(document.querySelector('.c4p--tearsheet.is-visible'));
     const firstGlobalBtn = document.querySelector<HTMLButtonElement>(
       '.cds--header__global button.cds--header__action',
     );
-    if (firstGlobalBtn && !firstGlobalBtn.classList.contains('cds--btn--selected')) {
-      firstGlobalBtn.click();
+    const isBtnActive = Boolean(
+      firstGlobalBtn?.classList.contains('cds--header__action--active') ||
+        firstGlobalBtn?.classList.contains('cds--btn--selected'),
+    );
+    const currentlyOpen = isVisible || isBtnActive;
+    if (wantOpen && !currentlyOpen) {
+      firstGlobalBtn?.click();
+    } else if (!wantOpen && currentlyOpen) {
+      firstGlobalBtn?.click();
+    }
+    if (wantOpen && options?.selectWorkerPoolTab) {
+      window.setTimeout(() => {
+        const tabs = document.querySelectorAll<HTMLButtonElement>(
+          '.c4p--tearsheet button[role="tab"]',
+        );
+        tabs[2]?.click();
+      }, 60);
     }
   });
+}
+
+function scrollPendingHoldCardIntoView(): void {
+  if (typeof document === 'undefined') return;
+  let attempts = 0;
+  const tryScroll = () => {
+    attempts += 1;
+    const holdCard = document.querySelector<HTMLElement>(
+      '.gl-scroll .cb-hold-card.status-pending',
+    );
+    const scroller = document.querySelector<HTMLElement>('.gl-scroll');
+    if (holdCard && scroller) {
+      const cardRect = holdCard.getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      const offsetWithinScroller = cardRect.top - scrollerRect.top + scroller.scrollTop;
+      const targetScrollTop = Math.max(
+        0,
+        offsetWithinScroller - Math.max(24, (scroller.clientHeight - cardRect.height) * 0.35),
+      );
+      scroller.scrollTo({ top: targetScrollTop, behavior: 'auto' });
+      return;
+    }
+    if (attempts < 12) {
+      window.setTimeout(tryScroll, 80);
+    }
+  };
+  window.setTimeout(tryScroll, 80);
 }
 
 function isDemoEmbedCommand(data: unknown): data is DemoEmbedCommand {
@@ -187,6 +247,10 @@ export function DemoOverlay({
         }
       }
 
+      if (scenarioId !== 'account-pool') {
+        setDirectoryTearsheetOpen(false);
+      }
+
       switch (scenarioId) {
         case 'mail-gate': {
           server.setPersona('alice@laptop');
@@ -199,9 +263,10 @@ export function DemoOverlay({
               rightPanelOpen: true,
               rightPanelMode: 'info',
               fileBrowserOpen: false,
-              scrollPostSeq: 6,
+              scrollPostSeq: 7,
             }),
           );
+          scrollPendingHoldCardIntoView();
           break;
         }
         case 'fanout': {
@@ -262,7 +327,7 @@ export function DemoOverlay({
               fileBrowserOpen: false,
             }),
           );
-          openDirectoryTearsheetIfClosed();
+          setDirectoryTearsheetOpen(true, { selectWorkerPoolTab: true });
           break;
         }
         case 'wiki-governance': {
@@ -285,10 +350,29 @@ export function DemoOverlay({
   );
 
   useEffect(() => {
-    if (initialScenarioId) {
-      activateScenario(initialScenarioId);
+    const targetScenario = initialScenarioId ?? readInitialScenarioFromUrl();
+    if (!targetScenario) return undefined;
+    if (typeof document === 'undefined') {
+      activateScenario(targetScenario);
+      return undefined;
     }
-    // Run once on initial mount when launched from PromoLandingPage
+    let cancelled = false;
+    let attempts = 0;
+    const triggerWhenSettled = () => {
+      if (cancelled) return;
+      attempts += 1;
+      const settled = document.querySelector('[data-studio-settled="true"]');
+      if (settled || attempts >= 15) {
+        activateScenario(targetScenario);
+        return;
+      }
+      window.setTimeout(triggerWhenSettled, 60);
+    };
+    triggerWhenSettled();
+    return () => {
+      cancelled = true;
+    };
+    // Run once on initial mount when launched from PromoLandingPage or ?demo_scenario=
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -333,6 +417,7 @@ export function DemoOverlay({
 
   const handleReset = useCallback(() => {
     const wasUnmapped = snap.authMode.kind !== 'ok';
+    setDirectoryTearsheetOpen(false);
     server.resetWorld();
     if (wasUnmapped && typeof window !== 'undefined') {
       window.location.reload();
@@ -394,33 +479,33 @@ export function DemoOverlay({
     server,
   ]);
 
-  const selectedPersonaValue = useMemo(
-    () => (snap.authMode.kind === 'unmapped' ? ONBOARDING_VALUE : snap.viewer),
-    [snap.authMode.kind, snap.viewer],
-  );
+  const handlePrevScenario = useCallback(() => {
+    const prevIdx = (activeScenarioIdx - 1 + scenarios.length) % scenarios.length;
+    activateScenario(scenarios[prevIdx]!.id);
+  }, [activateScenario, activeScenarioIdx, scenarios]);
+
+  const handleNextScenario = useCallback(() => {
+    const nextIdx = (activeScenarioIdx + 1) % scenarios.length;
+    activateScenario(scenarios[nextIdx]!.id);
+  }, [activateScenario, activeScenarioIdx, scenarios]);
 
   if (hidden) {
     return null;
   }
+
+  const sceneStepCounter = `${String(activeScenarioIdx + 1).padStart(2, '0')} / ${String(
+    scenarios.length,
+  ).padStart(2, '0')}`;
 
   return (
     <>
       <Theme theme="g100">
         <aside
           className={`cb-demo-dock${expanded ? '' : ' cb-demo-dock--collapsed'}`}
-          aria-label={copy.demoBadge}
+          aria-label={copy.pillGuideBtn}
         >
           <div className="cb-demo-bar">
             <div className="cb-demo-bar-left">
-              <Tag size="sm" type="purple">
-                {copy.demoBadge}
-              </Tag>
-              <span className="cb-demo-viewer-chip" title={selectedPersonaValue}>
-                {snap.authMode.kind === 'unmapped' ? 'onboarding' : `@${snap.viewer}`}
-              </span>
-            </div>
-
-            <div className="cb-demo-bar-actions">
               {onBackToPromo && (
                 <Button
                   kind="ghost"
@@ -439,9 +524,40 @@ export function DemoOverlay({
               >
                 {copy.pillGuideBtn}
               </Button>
+            </div>
+
+            <div className="cb-demo-bar-actions">
+              <Button
+                kind="ghost"
+                size="sm"
+                className="cb-demo-lang-btn"
+                onClick={() => setLocale((prev) => (prev === 'zh-CN' ? 'en' : 'zh-CN'))}
+              >
+                {copy.pillLangToggle}
+              </Button>
               <IconButton
                 kind="ghost"
                 size="sm"
+                align="top"
+                label={copy.pillSimulateBtn}
+                onClick={handleSimulateLiveActivity}
+              >
+                <Play size={16} />
+              </IconButton>
+              <IconButton
+                kind="ghost"
+                size="sm"
+                align="top"
+                label={copy.pillResetBtn}
+                onClick={handleReset}
+              >
+                <Renew size={16} />
+              </IconButton>
+              <span className="cb-demo-bar-divider" aria-hidden="true" />
+              <IconButton
+                kind="ghost"
+                size="sm"
+                align="top-end"
                 label={expanded ? copy.pillCollapseAria : copy.pillExpandAria}
                 onClick={() => setExpanded((prev) => !prev)}
               >
@@ -450,6 +566,7 @@ export function DemoOverlay({
               <IconButton
                 kind="ghost"
                 size="sm"
+                align="top-end"
                 label={copy.pillHideAria}
                 onClick={() => setHidden(true)}
               >
@@ -460,118 +577,42 @@ export function DemoOverlay({
 
           {expanded && (
             <div className="cb-demo-panel">
-              <div className="cb-demo-status-row">
-                <div className="cb-demo-indicators">
-                  <IconIndicator
-                    kind={snap.activeRunCount > 0 ? 'in-progress' : 'succeeded'}
-                    label={`${snap.activeRunCount} ${copy.pillActiveRuns}`}
-                  />
-                  <IconIndicator
-                    kind={snap.pendingHoldCount > 0 ? 'caution-minor' : 'succeeded'}
-                    label={`${snap.pendingHoldCount} ${copy.pillPendingHolds}`}
-                  />
+              <div className="cb-demo-scene">
+                <div className="cb-demo-scene-meta">
+                  <span className="cb-demo-scene-counter">{sceneStepCounter}</span>
+                  <Tag size="sm" type={activeScenario.badgeType}>
+                    {activeScenario.badge}
+                  </Tag>
                 </div>
-                <Button
-                  kind="ghost"
-                  size="sm"
-                  onClick={() => setLocale((prev) => (prev === 'zh-CN' ? 'en' : 'zh-CN'))}
-                >
-                  {copy.pillLangToggle}
-                </Button>
-              </div>
-
-              <div className="cb-demo-step-card">
-                <div className="cb-demo-step-header">
-                  <p className="cb-demo-step-title">{activeScenario.title}</p>
-                  <div className="cb-demo-step-nav">
-                    <IconButton
-                      kind="ghost"
-                      size="sm"
-                      label={copy.pillPrevStepAria}
-                      onClick={() => {
-                        const prevIdx =
-                          (activeScenarioIdx - 1 + scenarios.length) % scenarios.length;
-                        activateScenario(scenarios[prevIdx]!.id);
-                      }}
-                    >
-                      <ChevronLeft size={16} />
-                    </IconButton>
-                    <IconButton
-                      kind="ghost"
-                      size="sm"
-                      label={copy.pillNextStepAria}
-                      onClick={() => {
-                        const nextIdx = (activeScenarioIdx + 1) % scenarios.length;
-                        activateScenario(scenarios[nextIdx]!.id);
-                      }}
-                    >
-                      <ChevronRight size={16} />
-                    </IconButton>
-                  </div>
-                </div>
-                <p className="cb-demo-step-hint">
+                <p className="cb-demo-scene-title">{activeScenario.title}</p>
+                <p className="cb-demo-scene-summary">{activeScenario.summary}</p>
+                <p className="cb-demo-scene-try">
                   <strong>{copy.scenarioTryLabel}</strong> {activeScenario.tryHint}
                 </p>
               </div>
 
-              <Layer>
-                <div className="cb-demo-controls-stack">
-                  <Select
-                    id="cb-demo-scenario-select"
-                    size="sm"
-                    labelText={copy.pillScenarioLabel}
-                    value={activeScenario.id}
-                    onChange={(e) =>
-                      activateScenario(e.target.value as DemoScenarioCopy['id'])
-                    }
-                  >
-                    {scenarios.map((s) => (
-                      <SelectItem key={s.id} value={s.id} text={s.title} />
-                    ))}
-                  </Select>
-
-                  <Select
-                    id="cb-demo-persona-select"
-                    size="sm"
-                    labelText={copy.pillPersonaLabel}
-                    value={selectedPersonaValue}
-                    onChange={(e) => handlePersonaChange(e.target.value)}
-                  >
-                    {snap.identities.map((id) => (
-                      <SelectItem
-                        key={id.address}
-                        value={id.address}
-                        text={`${id.displayName} (@${id.address}) · ${id.role}`}
-                      />
-                    ))}
-                    <SelectItem
-                      value={ONBOARDING_VALUE}
-                      text={copy.pillOnboardingOption}
-                    />
-                  </Select>
-                </div>
-              </Layer>
-
-              <div className="cb-demo-btn-row">
-                <Button
-                  kind="primary"
-                  size="sm"
-                  renderIcon={Play}
-                  onClick={handleSimulateLiveActivity}
-                >
-                  {copy.pillSimulateBtn}
-                </Button>
+              <div className="cb-demo-scene-nav">
                 <Button
                   kind="secondary"
-                  size="sm"
-                  renderIcon={Renew}
-                  onClick={handleReset}
+                  size="2xl"
+                  renderIcon={ArrowLeft}
+                  className="cb-demo-scene-btn"
+                  aria-label={copy.pillPrevStepAria}
+                  onClick={handlePrevScenario}
                 >
-                  {copy.pillResetBtn}
+                  {copy.pillPrevSceneBtn}
+                </Button>
+                <Button
+                  kind="primary"
+                  size="2xl"
+                  renderIcon={ArrowRight}
+                  className="cb-demo-scene-btn"
+                  aria-label={copy.pillNextStepAria}
+                  onClick={handleNextScenario}
+                >
+                  {copy.pillNextSceneBtn}
                 </Button>
               </div>
-
-              <p className="cb-demo-shortcut-note">{copy.pillShortcutHint}</p>
             </div>
           )}
         </aside>

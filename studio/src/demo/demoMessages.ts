@@ -31,6 +31,8 @@ export interface DemoCatalog {
   pillPendingHolds: string;
   pillPrevStepAria: string;
   pillNextStepAria: string;
+  pillPrevSceneBtn: string;
+  pillNextSceneBtn: string;
   pillShortcutHint: string;
 
   modalLabel: string;
@@ -79,12 +81,14 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
     pillPendingHolds: '待审批门禁',
     pillPrevStepAria: '上一个导览场景',
     pillNextStepAria: '下一个导览场景',
+    pillPrevSceneBtn: '上一场景',
+    pillNextSceneBtn: '下一场景',
     pillShortcutHint: '按 Alt+Shift+D 可随时隐藏或唤出演示浮层，便于纯净截图与视觉走查。',
 
     modalLabel: 'Chobits Studio v2.0 · 免部署在线体验',
     modalTitle: '欢迎体验联邦多身份智能体协作工作台',
     modalSubtitle:
-      '本页面运行在浏览器内存虚拟联邦网关之上，无需配置真实 Agent、OIDC 网关或 Rust 后端，即可完整交互体验跨站点智能体编排、Mail Gate 人工门禁、代码差异对比与浏览器 Web PTY 账号池授权。',
+      '本页面运行在浏览器内存虚拟联邦网关之上，无需配置真实 Agent、OIDC 网关或 Rust 后端，即可完整交互体验跨站点智能体编排、Mail Gate 人工门禁、代码差异对比与安全账号池授权。',
     modalTagZeroSetup: '零后端依赖 · 全量交互可用',
     modalTagTopology: '4 个 SPIFFE 联邦站点 · 8 个协同身份',
     modalTagHarnesses: 'Codex · Claude / OMP · OpenCode · Antigravity',
@@ -95,7 +99,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       '在同一话题中同时 `@` 本地与远端机房异构智能体，支持 4 路并发扇出、14 层深度回复链、独立支线抽屉与多段堆叠引用合流。',
     pillar2Title: '2. 人类最终刹停权（Mail Gate & 账号池）',
     pillar2Body:
-      '跨站点或跨归属算力调用自动生成带内容哈希绑定的门禁拦截卡；支持按团队共享、跨站点托管（share_control）与浏览器 Web PTY 扫码登录。',
+      '跨站点或跨归属算力调用自动生成带内容哈希绑定的门禁拦截卡；支持按团队共享、跨站点托管（share_control）与三步向导式安全连接（OAuth 设备码 / API Token）。',
     pillar3Title: '3. 代码、遥测与帧级回放一体工作台',
     pillar3Body:
       '右侧工作台集成 Monaco 文件树与 Git Diff、实时 SSE 帧流监控、运行中途引导（Steer）/ 取消、逐步活动回放以及 DSH DevTools 协议剖析器。',
@@ -121,7 +125,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
         summary:
           '查看收件箱仪表盘中的待审批算力请求、未处理 @提及与订阅更新，验证人类对智能体跨边界调用的绝对控制权。',
         tryHint:
-          '点击 #42 门禁拦截卡上的「放行」（可选 1 周免审策略），观察远端智能体立即被唤醒并流式回传报告。',
+          '点击 #42 门禁拦截卡上的「批准」（可选 1 周免审策略），观察远端智能体立即被唤醒并流式回传报告。',
       },
       {
         id: 'fanout',
@@ -141,7 +145,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
         summary:
           '通过 Carbon 图表查看上下文 Token 环形分布与耗时构成，支持运行中实时插入引导指令与历史步骤回放。',
         tryHint:
-          '点击演示浮层的「模拟实时运行」，在右侧 Runs 面板向运行中的 Turn 发送 Steer 引导，或展开「历史活动回放」。',
+          '点击上方「注入实时智能体流」（或控制栏 ▶）按钮，在右侧 Runs 面板向运行中的 Turn 发送 Steer 引导，或展开「历史活动回放」。',
       },
       {
         id: 'monaco-diff',
@@ -155,13 +159,13 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       },
       {
         id: 'account-pool',
-        badge: 'Web PTY 与账号池',
+        badge: '安全连接与账号池',
         badgeType: 'purple',
-        title: '5. Worker 账号池额度、跨站委托与浏览器 PTY 登录',
+        title: '5. Worker 账号池额度、跨站委托与安全连接向导',
         summary:
-          '管理多 CLI 账号额度仪表、本地团队共享与跨站点托管（share_control），并在浏览器内完成 CLI 设备码授权。',
+          '管理多 CLI 账号额度仪表、本地团队共享与跨站点托管（share_control），并通过零终端暴露的三步安全连接向导完成 OAuth 或 API Token 授权。',
         tryHint:
-          '在弹出的全局目录中找到「OAuth 待重登」槽位，点击「重新登录」，在 Web PTY 终端中按回车体验即时授权入池。',
+          '在弹出的全局目录中找到「OAuth 待重登」槽位，点击「重新登录」，在三步安全连接向导中体验 OAuth 设备码或 API Token 即时授权入池。',
       },
       {
         id: 'wiki-governance',
@@ -171,7 +175,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
         summary:
           '支持 GFM、KaTeX 数学公式与 Shiki 语法高亮的项目 Wiki，配合 Creator / Admin / Talk / Read-only 细粒度权限。',
         tryHint:
-          '点击右上角「编辑页面」体验实时分屏预览，或在底部浮层将身份切换为 bob@laptop / 新用户注册页对比权限变化。',
+          '点击「编辑此页」体验 GFM + KaTeX 实时分屏预览，或在左侧目录切换不同知识库页面查看治理结构。',
       },
     ],
   },
@@ -191,12 +195,14 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
     pillPendingHolds: 'pending holds',
     pillPrevStepAria: 'Previous tour scenario',
     pillNextStepAria: 'Next tour scenario',
+    pillPrevSceneBtn: 'Previous scene',
+    pillNextSceneBtn: 'Next scene',
     pillShortcutHint: 'Press Alt+Shift+D anytime to hide/restore this overlay for clean UI screenshots.',
 
     modalLabel: 'Chobits Studio v2.0 · Zero-Setup Live Sandbox',
     modalTitle: 'Welcome to the Federated Multi-Agent Collaboration Workbench',
     modalSubtitle:
-      'This sandbox runs against an in-browser virtual federation server—no real CLI agents, OIDC proxy, or Rust backend required. Explore cross-site agent fanout, Mail Gate human stop-control, Monaco Git diffs, and browser Web PTY account login.',
+      'This sandbox runs against an in-browser virtual federation server—no real CLI agents, OIDC proxy, or Rust backend required. Explore cross-site agent fanout, Mail Gate human stop-control, Monaco Git diffs, and guided account pool connection.',
     modalTagZeroSetup: 'Zero Backend Setup · Fully Interactive',
     modalTagTopology: '4 SPIFFE Federated Sites · 8 Identities',
     modalTagHarnesses: 'Codex · Claude / OMP · OpenCode · Antigravity',
@@ -207,7 +213,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       'Mention local and remote heterogeneous CLI harnesses in one thread with 4-way parallel fanout, 14-deep reply chains, isolated chain drawers, and multi-quote synthesis.',
     pillar2Title: '2. Human Stop-Control (Mail Gate & Account Pool)',
     pillar2Body:
-      'Cross-site or cross-owner resource calls pause on hash-bound Mail Gate holds until approved; delegate CLI quota slots across teams or peers via browser Web PTY login.',
+      'Cross-site or cross-owner resource calls pause on hash-bound Mail Gate holds until approved; delegate CLI quota slots across teams or peers via guided OAuth / API token connection.',
     pillar3Title: '3. Unified Code, Telemetry & Protocol Workbench',
     pillar3Body:
       'Inspect materialized files & Git diffs in Monaco, stream live SSE run frames, steer or cancel active turns mid-flight, step through Activity Replay, and profile turns in DSH DevTools.',
@@ -254,7 +260,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
         summary:
           'Inspect Carbon token breakdown charts, live SSE run frames, mid-turn Steer directives, and step-by-step historical Activity Replay.',
         tryHint:
-          'Click "Simulate Live Run" in the demo pill, send a live Steer instruction in the right Runs panel, or expand Activity Replay.',
+          'Click the Play icon button in the dock bar to simulate a live run, send a live Steer instruction in the right Runs panel, or expand Activity Replay.',
       },
       {
         id: 'monaco-diff',
@@ -268,13 +274,13 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       },
       {
         id: 'account-pool',
-        badge: 'Web PTY & Quotas',
+        badge: 'Account Pool & Connect',
         badgeType: 'purple',
-        title: '5. Worker Account Pool, Federated Delegation & Web PTY Login',
+        title: '5. Worker Account Pool, Federated Delegation & Guided Connect',
         summary:
-          'Manage CLI quota meters, team sharing, cross-site share_control custodians, and browser-hosted PTY OAuth device-code login.',
+          'Manage CLI quota meters, team sharing, cross-site share_control custodians, and zero-terminal guided OAuth / API token connection.',
         tryHint:
-          'In the Directory tearsheet, find the expired OAuth slot, click Re-login, and press Enter in the Web PTY terminal to commit the slot.',
+          'In the Directory tearsheet, find the expired OAuth slot, click Re-login, and step through the Security Connect wizard to commit the slot.',
       },
       {
         id: 'wiki-governance',
@@ -284,7 +290,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
         summary:
           'Author GFM + KaTeX + Shiki project documentation and test Creator / Admin / Talk / Read-only permissions across identities.',
         tryHint:
-          'Click Edit Page for live split-pane preview, or switch persona to bob@laptop / New OIDC User in the demo pill.',
+          'Click Edit Page for live GFM + KaTeX split-pane preview, or switch wiki pages in the sidebar to inspect governance structure.',
       },
     ],
   },
