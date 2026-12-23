@@ -355,3 +355,77 @@ CREATE TABLE IF NOT EXISTS fed_worker_account_delegations (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (site_id, slot_id, peer_site_id)
 );
+
+-- User-configured time-based cronjobs and interval-based URL event pollers.
+CREATE TABLE IF NOT EXISTS studio_cronjobs (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    owner_address TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    trigger_kind TEXT NOT NULL DEFAULT 'cron' CHECK (trigger_kind IN ('cron', 'url_poll')),
+    cron_expr TEXT NOT NULL DEFAULT '',
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    interval_secs INTEGER NOT NULL DEFAULT 60,
+    target_mode TEXT NOT NULL DEFAULT 'existing_thread' CHECK (target_mode IN ('existing_thread', 'new_thread')),
+    thread_id TEXT,
+    project_id TEXT,
+    thread_title_template TEXT NOT NULL DEFAULT '',
+    agent_address TEXT,
+    prompt_template TEXT NOT NULL,
+    poll_url TEXT NOT NULL DEFAULT '',
+    poll_method TEXT NOT NULL DEFAULT 'GET' CHECK (poll_method IN ('GET', 'POST')),
+    poll_headers_json TEXT NOT NULL DEFAULT '{}',
+    poll_body TEXT NOT NULL DEFAULT '',
+    poll_timeout_secs INTEGER NOT NULL DEFAULT 15,
+    poll_condition TEXT NOT NULL DEFAULT 'on_change' CHECK (poll_condition IN ('on_change', 'non_empty_2xx', 'contains', 'json_match')),
+    poll_match_pattern TEXT NOT NULL DEFAULT '',
+    poll_json_path TEXT NOT NULL DEFAULT '',
+    poll_fire_on_initial INTEGER NOT NULL DEFAULT 0,
+    next_run_at INTEGER,
+    running INTEGER NOT NULL DEFAULT 0,
+    running_since INTEGER,
+    last_run_at INTEGER,
+    last_triggered_at INTEGER,
+    last_status TEXT NOT NULL DEFAULT 'idle' CHECK (last_status IN ('idle', 'triggered', 'polled_noop', 'error')),
+    last_error TEXT,
+    last_thread_id TEXT,
+    last_http_status INTEGER,
+    last_etag TEXT,
+    last_modified TEXT,
+    last_body_sha256 TEXT,
+    last_response_preview TEXT,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    trigger_count INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_cronjobs_due
+    ON studio_cronjobs (site_id, enabled, running, next_run_at);
+
+CREATE INDEX IF NOT EXISTS idx_studio_cronjobs_owner
+    ON studio_cronjobs (site_id, owner_address, created_at DESC);
+
+-- Bounded execution and poll history per cronjob.
+CREATE TABLE IF NOT EXISTS studio_cronjob_runs (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES studio_cronjobs(id) ON DELETE CASCADE,
+    site_id TEXT NOT NULL,
+    trigger_source TEXT NOT NULL DEFAULT 'scheduled' CHECK (trigger_source IN ('scheduled', 'manual')),
+    outcome TEXT NOT NULL CHECK (outcome IN ('triggered', 'polled_noop', 'error')),
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    thread_id TEXT,
+    post_seq INTEGER,
+    http_status INTEGER,
+    response_sha256 TEXT,
+    response_preview TEXT,
+    detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_cronjob_runs_job
+    ON studio_cronjob_runs (job_id, started_at DESC);

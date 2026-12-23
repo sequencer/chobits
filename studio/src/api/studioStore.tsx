@@ -6,6 +6,12 @@ import type {
   Attachment,
   CenterViewMode,
   ComposerQuoteItem,
+  Cronjob,
+  CronjobInput,
+  CronjobModalState,
+  CronjobPatch,
+  CronjobRun,
+  CronjobTriggerKind,
   Identity,
   IdentityPopoverState,
   MailGateHold,
@@ -56,6 +62,7 @@ import {
   apiArchiveStudioAgent,
   apiArchiveUserThread,
   apiCancelStudioRun,
+  apiCreateCronjob,
   apiCreatePost,
   apiCreateProject,
   apiCreateResourceShare,
@@ -64,6 +71,7 @@ import {
   apiCreateWikiPage,
   apiCreateWorkspaceFolder,
   apiDecideStudioHold,
+  apiDeleteCronjob,
   apiDeleteProject,
   apiDeleteResourceShare,
   apiDeleteThreadDraft,
@@ -87,6 +95,7 @@ import {
   apiRemoveThreadParticipant,
   apiRenameWorkspaceEntry,
   apiResumeGateSender,
+  apiRunCronjobNow,
   apiSetInboundGatePolicy,
   apiSetResourceSharePolicy,
   apiSetThreadSummaryAgent,
@@ -95,6 +104,7 @@ import {
   apiUnarchiveUserThread,
   apiUnpinThread,
   apiUnpinUserThread,
+  apiUpdateCronjob,
   apiUpdatePreferences,
   apiUpdateProject,
   apiUpdateProjectMember,
@@ -108,6 +118,7 @@ import {
   cancelWorkerLoginSession as apiCancelWorkerLoginSession,
   createStudioTeam as apiCreateStudioTeam,
   deleteStudioTeam as apiDeleteStudioTeam,
+  fetchCronjobDetail as apiFetchCronjobDetail,
   fetchStudioBootstrap,
   fetchStudioTeams as apiFetchStudioTeams,
   fetchWorkerAccounts as apiFetchWorkerAccounts,
@@ -818,6 +829,12 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   const [teams, setTeams] = useState<StudioTeam[]>(
     () => initialBootstrap?.teams ?? [],
   );
+  const [cronjobs, setCronjobs] = useState<Cronjob[]>(
+    () => initialBootstrap?.cronjobs ?? [],
+  );
+  const [cronjobModalState, setCronjobModalState] = useState<CronjobModalState>({
+    open: false,
+  });
   const loginUpdateListenersRef = useRef<Set<(session: WorkerLoginSession) => void>>(new Set());
 
   const [theme, setThemeState] = useState<ThemeMode>('light');
@@ -1046,6 +1063,9 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     }
     if (Array.isArray(data.teams)) {
       setTeams(data.teams);
+    }
+    if (Array.isArray(data.cronjobs)) {
+      setCronjobs(data.cronjobs);
     }
     if (Array.isArray(data.projects)) {
       setProjects(data.projects);
@@ -1534,6 +1554,31 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
                   }
                 })
                 .catch(() => {});
+            }
+            return;
+          }
+
+          if (evt.type === 'cronjob_updated') {
+            if (innerPayload && typeof innerPayload === 'object' && 'id' in innerPayload) {
+              const updatedJob = innerPayload as Cronjob;
+              setCronjobs((prev) => {
+                const idx = prev.findIndex((j) => j.id === updatedJob.id);
+                if (idx === -1) return [updatedJob, ...prev];
+                const next = [...prev];
+                next[idx] = updatedJob;
+                return next;
+              });
+            }
+            return;
+          }
+
+          if (evt.type === 'cronjob_deleted') {
+            const delId =
+              innerPayload && typeof innerPayload === 'object'
+                ? (innerPayload as { id?: string }).id
+                : undefined;
+            if (delId) {
+              setCronjobs((prev) => prev.filter((j) => j.id !== delId));
             }
             return;
           }
@@ -2117,6 +2162,103 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     setActiveProjectId(null);
     setWikiDraftMode('view');
   }, []);
+
+  const openCronjobsPage = useCallback(() => {
+    userNavigatedRef.current = true;
+    setCenterView('cronjobs');
+    setActiveProjectId(null);
+  }, []);
+
+  const openCronjobModal = useCallback(
+    (options?: {
+      editJob?: Cronjob | null;
+      defaultKind?: CronjobTriggerKind;
+      defaultThreadId?: string | null;
+    }) => {
+      setCronjobModalState({
+        open: true,
+        editJob: options?.editJob ?? null,
+        defaultKind: options?.defaultKind ?? 'cron',
+        defaultThreadId: options?.defaultThreadId ?? null,
+      });
+    },
+    [],
+  );
+
+  const closeCronjobModal = useCallback(() => {
+    setCronjobModalState({ open: false });
+  }, []);
+
+  const createCronjob = useCallback(
+    async (input: CronjobInput): Promise<{ job?: Cronjob; error?: string }> => {
+      try {
+        const job = await apiCreateCronjob(input);
+        setCronjobs((prev) => {
+          const exists = prev.some((j) => j.id === job.id);
+          return exists ? prev.map((j) => (j.id === job.id ? job : j)) : [job, ...prev];
+        });
+        return { job };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const updateCronjob = useCallback(
+    async (jobId: string, patch: CronjobPatch): Promise<{ job?: Cronjob; error?: string }> => {
+      try {
+        const job = await apiUpdateCronjob(jobId, patch);
+        setCronjobs((prev) => prev.map((j) => (j.id === job.id ? job : j)));
+        return { job };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const deleteCronjob = useCallback(
+    async (jobId: string): Promise<{ deleted?: boolean; error?: string }> => {
+      try {
+        await apiDeleteCronjob(jobId);
+        setCronjobs((prev) => prev.filter((j) => j.id !== jobId));
+        return { deleted: true };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const runCronjobNow = useCallback(
+    async (
+      jobId: string,
+      forcePrompt = false,
+    ): Promise<{ job?: Cronjob; run?: CronjobRun; error?: string }> => {
+      try {
+        const res = await apiRunCronjobNow(jobId, forcePrompt);
+        setCronjobs((prev) => prev.map((j) => (j.id === res.job.id ? res.job : j)));
+        return { job: res.job, run: res.run };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const fetchCronjobRuns = useCallback(
+    async (jobId: string): Promise<{ runs?: CronjobRun[]; error?: string }> => {
+      try {
+        const detail = await apiFetchCronjobDetail(jobId);
+        setCronjobs((prev) => prev.map((j) => (j.id === detail.job.id ? detail.job : j)));
+        return { runs: detail.runs };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
 
   const openUserSettings = useCallback((section: SettingsSection = 'general') => {
     userNavigatedRef.current = true;
@@ -5497,6 +5639,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       workerResources,
       workerAccounts,
       teams,
+      cronjobs,
+      cronjobModalState,
       projects,
       threads,
       centerView,
@@ -5557,6 +5701,14 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       setTheme,
       openDashboard,
       openGlobalWiki,
+      openCronjobsPage,
+      openCronjobModal,
+      closeCronjobModal,
+      createCronjob,
+      updateCronjob,
+      deleteCronjob,
+      runCronjobNow,
+      fetchCronjobRuns,
       openUserSettings,
       openProjectDashboard,
       openProjectWiki,
@@ -5714,6 +5866,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       workerResources,
       workerAccounts,
       teams,
+      cronjobs,
+      cronjobModalState,
       projects,
       threads,
       centerView,
@@ -5774,6 +5928,14 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       setTheme,
       openDashboard,
       openGlobalWiki,
+      openCronjobsPage,
+      openCronjobModal,
+      closeCronjobModal,
+      createCronjob,
+      updateCronjob,
+      deleteCronjob,
+      runCronjobNow,
+      fetchCronjobRuns,
       openUserSettings,
       openProjectDashboard,
       openProjectWiki,

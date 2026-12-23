@@ -12,6 +12,7 @@ use crate::federation::account_pool::{
     WorkerLogoutAckRequest,
 };
 use crate::federation::blobs::is_blob_authorized_for_peer;
+use crate::federation::cronjob::{CreateCronjobReq, RunCronjobNowReq, UpdateCronjobReq};
 use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
 use crate::federation::gate::{HoldDecisionRequest, HoldRecord};
 use crate::federation::mail::{
@@ -441,6 +442,18 @@ fn human_routes_inner() -> Router<FederationEngine> {
             "/fed/v1/threads/{thread_id}/git/status",
             get(get_thread_git_status),
         )
+        // User-configured Cronjobs & URL Event Pollers
+        .route(
+            "/fed/v1/cronjobs",
+            get(list_cronjobs).post(create_cronjob),
+        )
+        .route(
+            "/fed/v1/cronjobs/{job_id}",
+            get(get_cronjob_detail)
+                .patch(update_cronjob)
+                .delete(delete_cronjob),
+        )
+        .route("/fed/v1/cronjobs/{job_id}/run", post(run_cronjob_now))
 }
 
 fn peer_only_routes(engine: FederationEngine) -> Router {
@@ -3130,6 +3143,71 @@ async fn get_thread_git_status(
     let root = studio_workspaces_root(&engine);
     let git = workspace_fs::get_workspace_git_repo(&root, &thread_id).await?;
     Ok(Json(serde_json::to_value(git).map_err(anyhow::Error::from)?))
+}
+
+async fn list_cronjobs(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let jobs = engine.list_cronjobs(&actor).await?;
+    Ok(Json(json!({ "cronjobs": jobs })))
+}
+
+async fn create_cronjob(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<CreateCronjobReq>,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    require_human(&actor)?;
+    let dto = engine.create_cronjob(&actor, req).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?),
+    ))
+}
+
+async fn get_cronjob_detail(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(job_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let detail = engine.get_cronjob_detail(&actor, &job_id).await?;
+    Ok(Json(serde_json::to_value(detail).map_err(anyhow::Error::from)?))
+}
+
+async fn update_cronjob(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(job_id): Path<String>,
+    Json(req): Json<UpdateCronjobReq>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let dto = engine.update_cronjob(&actor, &job_id, req).await?;
+    Ok(Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?))
+}
+
+async fn delete_cronjob(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(job_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let resp = engine.delete_cronjob(&actor, &job_id).await?;
+    Ok(Json(resp))
+}
+
+async fn run_cronjob_now(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(job_id): Path<String>,
+    body: Option<Json<RunCronjobNowReq>>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let resp = engine.run_cronjob_now(&actor, &job_id, req).await?;
+    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
 }
 
 #[cfg(test)]

@@ -2,6 +2,10 @@ import type {
   AgentTriggerPolicy,
   ApprovalHistoryItem,
   Attachment,
+  Cronjob,
+  CronjobInput,
+  CronjobPatch,
+  CronjobRun,
   Identity,
   MailGateHold,
   MailGatePolicy,
@@ -74,6 +78,7 @@ export interface StudioBootstrapResponse {
   userThreadDraftsByViewer?: Record<string, NewThreadDraft[]>;
   resourceShares?: ResourceShare[];
   approvalHistory?: ApprovalHistoryItem[];
+  cronjobs?: Cronjob[];
   preferences?: Partial<UserPreferences>;
   filesByThread?: Record<string, WorkspaceFile[]>;
   foldersByThread?: Record<string, string[]>;
@@ -244,6 +249,8 @@ export function openStudioEventStream(
     'worker_accounts_updated',
     'worker_login_updated',
     'teams_updated',
+    'cronjob_updated',
+    'cronjob_deleted',
   ];
   function connect() {
     const after = cursor ? '?after=' + enc(cursor) : '';
@@ -1145,5 +1152,58 @@ export function completeWordPrediction(
       before: input.before ?? '',
       prefix: input.prefix,
     }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Cronjobs & URL Event Pollers
+// ---------------------------------------------------------------------------
+
+export interface CronjobDetailResponse {
+  job: Cronjob;
+  runs: CronjobRun[];
+}
+
+export interface CronjobRunNowApiResponse {
+  job: Cronjob;
+  run: CronjobRun;
+}
+
+export async function fetchCronjobs(): Promise<Cronjob[]> {
+  const res = await requestJson<{ cronjobs: Cronjob[] }>('/fed/v1/cronjobs');
+  return res.cronjobs ?? [];
+}
+
+export function fetchCronjobDetail(jobId: string): Promise<CronjobDetailResponse> {
+  return requestJson<CronjobDetailResponse>(`/fed/v1/cronjobs/${enc(jobId)}`);
+}
+
+export function apiCreateCronjob(input: CronjobInput): Promise<Cronjob> {
+  return requestJson<Cronjob>('/fed/v1/cronjobs', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function apiUpdateCronjob(jobId: string, patch: CronjobPatch): Promise<Cronjob> {
+  return requestJson<Cronjob>(`/fed/v1/cronjobs/${enc(jobId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function apiDeleteCronjob(jobId: string): Promise<{ deleted: boolean; id: string }> {
+  return requestJson<{ deleted: boolean; id: string }>(`/fed/v1/cronjobs/${enc(jobId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function apiRunCronjobNow(
+  jobId: string,
+  forcePrompt = false,
+): Promise<CronjobRunNowApiResponse> {
+  return requestJson<CronjobRunNowApiResponse>(`/fed/v1/cronjobs/${enc(jobId)}/run`, {
+    method: 'POST',
+    body: JSON.stringify({ forcePrompt }),
   });
 }

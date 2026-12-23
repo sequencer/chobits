@@ -23,7 +23,9 @@ import { DirectoryModal } from './components/DirectoryModal';
 import { IdentityPopover } from './components/IdentityPopover';
 import { PanelResizeHandle } from './components/PanelResizeHandle';
 import { InboxDashboard } from './features/dashboard/InboxDashboard';
+import { CronjobsPage } from './features/cronjobs/CronjobsPage';
 import { StudioEditorPane } from './features/editor/StudioEditorPane';
+import { CronjobModal } from './features/modals/CronjobModal';
 import { NewProjectModal } from './features/modals/NewProjectModal';
 import { NewThreadModal } from './features/modals/NewThreadModal';
 import { SpawnAgentModal } from './features/modals/SpawnAgentModal';
@@ -71,6 +73,7 @@ function StudioShell(): JSX.Element {
     newThreadModalOpen,
     newProjectModalOpen,
     spawnAgentModalOpen,
+    cronjobModalState,
     getProject,
     getVisibleThreads,
     toggleRightPanelMode,
@@ -153,12 +156,14 @@ function StudioShell(): JSX.Element {
         directoryOpen ||
         newThreadModalOpen ||
         newProjectModalOpen ||
-        spawnAgentModalOpen)
+        spawnAgentModalOpen ||
+        cronjobModalState.open)
     ) {
       setMobileNavOpen(false);
     }
   }, [
     archivedThreadsOpen,
+    cronjobModalState.open,
     directoryOpen,
     isMobile,
     newProjectModalOpen,
@@ -419,6 +424,7 @@ function StudioShell(): JSX.Element {
 
           {centerView === 'dashboard' && <InboxDashboard />}
           {centerView === 'wiki' && <GlobalWikiDashboard />}
+          {centerView === 'cronjobs' && <CronjobsPage />}
           {centerView === 'project' && <ProjectDashboard />}
           {centerView === 'project-wiki' && (
             <ProjectWikiPage
@@ -517,6 +523,7 @@ function StudioShell(): JSX.Element {
       <NewThreadModal />
       <NewProjectModal />
       <SpawnAgentModal />
+      <CronjobModal />
     </GlobalTheme>
   );
 }

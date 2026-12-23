@@ -1115,6 +1115,8 @@ pub struct StudioBootstrapDto {
     pub mail_gate_policy: MailGatePolicyDto,
     pub resource_shares: Vec<Value>,
     pub approval_history: Vec<ApprovalHistoryItemDto>,
+    #[serde(default)]
+    pub cronjobs: Vec<crate::federation::cronjob::CronjobDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1893,7 +1895,17 @@ impl FederationEngine {
 
         self.unpublish_directory_resources_tx(&mut *tx, &canonical)
             .await?;
+        sqlx::query(
+            "UPDATE studio_cronjobs
+             SET enabled = 0, next_run_at = NULL
+             WHERE site_id = $1 AND owner_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
+        self.notify_cronjobs();
 
         let _ = self.sync_directory_unpublication(&target_addr).await;
         self.publish_studio_event(
@@ -2193,6 +2205,11 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
+        sqlx::query("DELETE FROM studio_cronjobs WHERE site_id = $1 AND owner_address = $2")
+            .bind(self.site_id())
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM fed_users WHERE site_id = $1 AND address = $2")
             .bind(self.site_id())
             .bind(&canonical)
@@ -2351,6 +2368,7 @@ impl FederationEngine {
         let mail_holds = self.list_studio_holds(viewer, None).await?;
         let mail_gate_policy = self.get_studio_gate_policy().await?;
         let approval_history = self.list_approval_history(viewer).await?;
+        let cronjobs = self.list_cronjobs(viewer).await?;
 
         let raw_shares = self.list_resource_shares(viewer).await?;
         let resource_shares = raw_shares
@@ -2380,6 +2398,7 @@ impl FederationEngine {
             mail_gate_policy,
             resource_shares,
             approval_history,
+            cronjobs,
         })
     }
 
@@ -4408,6 +4427,14 @@ impl FederationEngine {
     ) -> FedResult<()> {
         // 1. AgentPolicy (agent_address + local refs inside allow/hold/approvers).
         sqlx::query(
+            "UPDATE studio_cronjobs SET agent_address = $1 WHERE site_id = $2 AND agent_address = $3",
+        )
+        .bind(new_canonical)
+        .bind(site_id)
+        .bind(old_canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
             "UPDATE fed_agent_policies SET agent_address = $1 WHERE site_id = $2 AND agent_address = $3",
         )
         .bind(new_canonical)
@@ -4713,7 +4740,17 @@ impl FederationEngine {
 
         self.unpublish_directory_resources_tx(&mut *tx, &canonical)
             .await?;
+        sqlx::query(
+            "UPDATE studio_cronjobs
+             SET enabled = 0, next_run_at = NULL
+             WHERE site_id = $1 AND owner_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
+        self.notify_cronjobs();
 
         let _ = self.sync_directory_unpublication(&canonical_parsed).await;
         self.refresh_deadline_timer();
@@ -5061,6 +5098,13 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
+        sqlx::query(
+            "UPDATE studio_cronjobs SET agent_address = NULL WHERE site_id = $1 AND agent_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM studio_agents WHERE site_id = $1 AND address = $2")
             .bind(self.site_id())
             .bind(&canonical)
@@ -5698,6 +5742,15 @@ impl FederationEngine {
         sqlx::query(
             "UPDATE studio_threads
              SET project_id = NULL, pinned = 0, pinned_at = NULL, pinned_by = NULL
+             WHERE site_id = $1 AND project_id = $2",
+        )
+        .bind(self.site_id())
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_cronjobs
+             SET project_id = NULL
              WHERE site_id = $1 AND project_id = $2",
         )
         .bind(self.site_id())
@@ -10281,6 +10334,18 @@ impl FederationEngine {
         if !viewer.is_human {
             return Ok(false);
         }
+        if matches!(ev.kind.as_str(), "cronjob_updated" | "cronjob_deleted") {
+            let is_owner = ev
+                .payload
+                .get("ownerAddress")
+                .and_then(Value::as_str)
+                .and_then(|s| Address::from_str(s).ok())
+                .is_some_and(|o| same_account_id(&o, &viewer.address));
+            if is_owner {
+                return Ok(true);
+            }
+            return self.is_site_admin_async(viewer).await;
+        }
         if ev.kind == "worker_login_updated" {
             let is_creator = ev
                 .payload
@@ -10301,6 +10366,41 @@ impl FederationEngine {
 
     pub async fn can_viewer_read_studio_event(&self, viewer: &Actor, ev: &StudioLiveEvent) -> bool {
         self.studio_event_access(viewer, ev).await.unwrap_or(false)
+    }
+
+    pub(crate) async fn authorize_cronjob_existing_thread(
+        &self,
+        owner: &Actor,
+        thread_id: &str,
+    ) -> FedResult<()> {
+        let thread = self.hydrate_thread(thread_id).await?;
+        let (_, can_talk, _) = self.check_thread_access(&thread, owner).await?;
+        if !can_talk {
+            return Err(FedError::Forbidden(format!(
+                "No talk permission in thread '{thread_id}'"
+            )));
+        }
+        if thread.status == "closed" {
+            return Err(FedError::conflict(format!(
+                "Target thread '{thread_id}' is closed"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn authorize_cronjob_project_talk(
+        &self,
+        owner: &Actor,
+        project_id: &str,
+    ) -> FedResult<()> {
+        let proj = self.load_project_by_id(project_id).await?;
+        let is_admin = self.is_site_admin_async(owner).await?;
+        if !can_talk_project_dto(&proj, &owner.address.as_canonical(), is_admin) {
+            return Err(FedError::Forbidden(format!(
+                "No talk access in project '{project_id}'"
+            )));
+        }
+        Ok(())
     }
 
     pub async fn get_studio_gate_policy(&self) -> FedResult<MailGatePolicyDto> {

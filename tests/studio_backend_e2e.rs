@@ -2577,3 +2577,581 @@ async fn e2e_zero_config_auto_summary_reuses_active_session_agent_via_btw() {
         h.abort();
     }
 }
+
+
+#[tokio::test]
+async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and_background_scheduler() {
+    use axum::{
+        Router,
+        extract::State,
+        http::{HeaderMap, StatusCode, header},
+        response::IntoResponse,
+        routing::get,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct MockUpstreamState {
+        etag: Arc<Mutex<String>>,
+        body: Arc<Mutex<String>>,
+        last_auth: Arc<Mutex<Option<String>>>,
+        saw_if_none_match: Arc<Mutex<Option<String>>>,
+        alert_json: Arc<Mutex<String>>,
+    }
+
+    let upstream_state = MockUpstreamState {
+        etag: Arc::new(Mutex::new("\"v1\"".to_owned())),
+        body: Arc::new(Mutex::new("{\"release\":\"1.0.0\"}".to_owned())),
+        last_auth: Arc::new(Mutex::new(None)),
+        saw_if_none_match: Arc::new(Mutex::new(None)),
+        alert_json: Arc::new(Mutex::new(
+            "{\"alerts\":[{\"severity\":\"low\",\"msg\":\"nominal\"}]}".to_owned(),
+        )),
+    };
+
+    let upstream_app = Router::new()
+        .route(
+            "/release",
+            get(
+                |State(st): State<MockUpstreamState>, headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    *st.last_auth.lock().unwrap() = auth;
+                    let inm = headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    *st.saw_if_none_match.lock().unwrap() = inm.clone();
+                    let cur_etag = st.etag.lock().unwrap().clone();
+                    if inm.as_deref() == Some(cur_etag.as_str()) {
+                        return (
+                            StatusCode::NOT_MODIFIED,
+                            [(header::ETAG, cur_etag)],
+                            String::new(),
+                        )
+                            .into_response();
+                    }
+                    let body = st.body.lock().unwrap().clone();
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::ETAG, cur_etag),
+                            (header::CONTENT_TYPE, "application/json".to_owned()),
+                        ],
+                        body,
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/alerts",
+            get(|State(st): State<MockUpstreamState>| async move {
+                let body = st.alert_json.lock().unwrap().clone();
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json".to_owned())],
+                    body,
+                )
+            }),
+        )
+        .with_state(upstream_state.clone());
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_base = format!("http://{upstream_addr}");
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(dir.path(), "cron-site", |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let _bob = engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+
+    let worker_addr = Address::new("codex", "cron-site").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let agent_dto = engine
+        .spawn_studio_agent(
+            &alice,
+            chobits::federation::studio_store::SpawnAgentReq {
+                name: Some("sentinel".into()),
+                display_name: Some("Sentinel".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: Some("gpt-5".into()),
+                reasoning_effort: Some("medium".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: None,
+                account_slot_id: None,
+                sponsored_by: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let sentinel_addr = agent_dto.address.clone();
+
+    let created_th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Ops Stream",
+            "prompt": "Initialize ops monitoring thread",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = created_th["thread"]["id"].as_str().unwrap().to_owned();
+
+    // 1. Invalid cron expression is rejected with 400 Bad Request.
+    let bad_cron_res = http
+        .post(format!("{url}/fed/v1/cronjobs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "Bad Cron",
+            "triggerKind": "cron",
+            "cronExpr": "99 * * * *",
+            "targetMode": "existing_thread",
+            "threadId": thread_id,
+            "promptTemplate": "Hello"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cron_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Create a valid time-based Cronjob and verify RBAC isolation + manual prompt execution.
+    let cron_job: Value = http
+        .post(format!("{url}/fed/v1/cronjobs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "Morning Standup",
+            "description": "Weekday standup check",
+            "enabled": true,
+            "triggerKind": "cron",
+            "cronExpr": "0 9 * * MON-FRI",
+            "timezone": "+08:00",
+            "targetMode": "existing_thread",
+            "threadId": thread_id,
+            "agentAddress": sentinel_addr,
+            "promptTemplate": "Run daily health check for {{job_name}}"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cron_job_id = cron_job["id"].as_str().unwrap().to_owned();
+    assert!(cron_job["nextRunAt"].as_str().is_some());
+
+    // Bob cannot view or trigger Alice's cronjob.
+    let bob_list: Value = http
+        .get(format!("{url}/fed/v1/cronjobs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_list["cronjobs"].as_array().unwrap().len(), 0);
+
+    let bob_run = http
+        .post(format!("{url}/fed/v1/cronjobs/{cron_job_id}/run"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_run.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Alice triggers the cronjob; verify prompt is posted to thread_id and queues a turn on sentinel.
+    let run_cron_resp: Value = http
+        .post(format!("{url}/fed/v1/cronjobs/{cron_job_id}/run"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_cron_resp["run"]["outcome"], "triggered");
+    assert_eq!(run_cron_resp["run"]["threadId"], thread_id);
+    assert_eq!(run_cron_resp["job"]["triggerCount"], 1);
+
+    let worker_client = WorkerClient::new(&url, Some("worker-secret".into())).unwrap();
+    let inst = Uuid::new_v4();
+    let claimed_cron = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected queued turn from cronjob execution");
+    let cron_prompt_text = build_turn_prompt(&url, &claimed_cron);
+    assert!(
+        cron_prompt_text.contains("Run daily health check for Morning Standup"),
+        "unexpected prompt: {cron_prompt_text}"
+    );
+    worker_client
+        .checkpoint(
+            claimed_cron.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: claimed_cron.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            claimed_cron.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "codex-sess-1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                final_text: "Daily check green.".into(),
+                summary: "Done".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Create an on_change URL Poller with a sensitive Authorization header; verify masking,
+    //    baseline capture, HTTP 304 Conditional GET, and change detection prompt trigger!
+    let poll_job: Value = http
+        .post(format!("{url}/fed/v1/cronjobs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "Release Watcher",
+            "enabled": false,
+            "triggerKind": "url_poll",
+            "intervalSecs": 60,
+            "targetMode": "existing_thread",
+            "threadId": thread_id,
+            "agentAddress": sentinel_addr,
+            "pollUrl": format!("{upstream_base}/release"),
+            "pollMethod": "GET",
+            "pollHeaders": {
+                "Authorization": "Bearer secret-release-token",
+                "Accept": "application/json"
+            },
+            "pollCondition": "on_change",
+            "pollFireOnInitial": false,
+            "promptTemplate": "Release changed (HTTP {{status}}): {{response}}"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let poll_job_id = poll_job["id"].as_str().unwrap().to_owned();
+    assert_eq!(poll_job["pollHeaders"]["Authorization"], "••••••••");
+    assert_eq!(poll_job["pollHeaders"]["Accept"], "application/json");
+
+    // Patch description while sending back the masked header; verify secret token is preserved!
+    let patched_poll: Value = http
+        .patch(format!("{url}/fed/v1/cronjobs/{poll_job_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "description": "Monitors release JSON",
+            "pollHeaders": {
+                "Authorization": "••••••••",
+                "Accept": "application/json"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched_poll["description"], "Monitors release JSON");
+
+    // Poll #1: Captures initial baseline without triggering prompt.
+    let poll_1: Value = http
+        .post(format!("{url}/fed/v1/cronjobs/{poll_job_id}/run"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "forcePrompt": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(poll_1["run"]["outcome"], "polled_noop");
+    assert_eq!(poll_1["job"]["triggerCount"], 0);
+    assert_eq!(
+        upstream_state.last_auth.lock().unwrap().as_deref(),
+        Some("Bearer secret-release-token")
+    );
+
+    // Poll #2: Sends If-None-Match: "v1" -> upstream returns 304 Not Modified -> polled_noop.
+    let poll_2: Value = http
+        .post(format!("{url}/fed/v1/cronjobs/{poll_job_id}/run"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "forcePrompt": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(poll_2["run"]["outcome"], "polled_noop");
+    assert_eq!(poll_2["run"]["httpStatus"], 304);
+    assert_eq!(
+        upstream_state.saw_if_none_match.lock().unwrap().as_deref(),
+        Some("\"v1\"")
+    );
+
+    // Poll #3: Upstream updates to v2 -> triggers prompt with injected response body!
+    *upstream_state.etag.lock().unwrap() = "\"v2\"".to_owned();
+    *upstream_state.body.lock().unwrap() = "{\"release\":\"2.0.0\"}".to_owned();
+
+    let poll_3: Value = http
+        .post(format!("{url}/fed/v1/cronjobs/{poll_job_id}/run"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "forcePrompt": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(poll_3["run"]["outcome"], "triggered");
+    assert_eq!(poll_3["job"]["triggerCount"], 1);
+
+    let claimed_poll = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected queued turn after URL change detection");
+    let poll_prompt_text = build_turn_prompt(&url, &claimed_poll);
+    assert!(
+        poll_prompt_text.contains("Release changed (HTTP 200): {\"release\":\"2.0.0\"}"),
+        "unexpected poll prompt: {poll_prompt_text}"
+    );
+    worker_client
+        .checkpoint(
+            claimed_poll.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: claimed_poll.harness_binding.session_id.clone(),
+                raw_frames: vec![],
+                status_events: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            claimed_poll.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "codex-sess-1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                final_text: "Release 2.0.0 noted.".into(),
+                summary: "Done".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 4. Automatic background scheduler loop with `json_match` + `new_thread` target mode!
+    let bg_job: Value = http
+        .post(format!("{url}/fed/v1/cronjobs"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "Disk Watcher",
+            "enabled": true,
+            "triggerKind": "url_poll",
+            "intervalSecs": 5,
+            "targetMode": "new_thread",
+            "threadTitleTemplate": "[Alert] {{job_name}} ({{matched_value}})",
+            "agentAddress": sentinel_addr,
+            "pollUrl": format!("{upstream_base}/alerts"),
+            "pollCondition": "json_match",
+            "pollJsonPath": "alerts[0].severity",
+            "pollMatchPattern": "critical",
+            "promptTemplate": "Investigate critical alert immediately"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bg_job_id = bg_job["id"].as_str().unwrap().to_owned();
+
+    // Flip upstream JSON to critical so the background scheduler triggers on its automatic 5s tick!
+    *upstream_state.alert_json.lock().unwrap() =
+        "{\"alerts\":[{\"severity\":\"critical\",\"msg\":\"disk 98%\"}]}".to_owned();
+
+    let mut triggered_thread_id: Option<String> = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let detail: Value = http
+            .get(format!("{url}/fed/v1/cronjobs/{bg_job_id}"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-alice")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if detail["job"]["triggerCount"].as_i64().unwrap_or(0) >= 1 {
+            triggered_thread_id = detail["job"]["lastThreadId"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    let new_tid = triggered_thread_id.expect("background scheduler should trigger json_match job");
+    assert_ne!(new_tid, thread_id);
+
+    let new_thread: Value = http
+        .get(format!("{url}/fed/v1/threads/{new_tid}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(new_thread["title"], "[Alert] Disk Watcher (critical)");
+
+    // Verify auto-appended [Polled URL Event] payload block when {{response}} was omitted!
+    let claimed_bg = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected queued turn on new thread from background poller");
+    let bg_prompt = build_turn_prompt(&url, &claimed_bg);
+    assert!(bg_prompt.contains("[Polled URL Event]"));
+    assert!(bg_prompt.contains("disk 98%"));
+
+    // Delete job and confirm 404 afterwards.
+    http.delete(format!("{url}/fed/v1/cronjobs/{bg_job_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let after_del = http
+        .get(format!("{url}/fed/v1/cronjobs/{bg_job_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_del.status(), reqwest::StatusCode::NOT_FOUND);
+
+    upstream_handle.abort();
+    for h in handles {
+        h.abort();
+    }
+}

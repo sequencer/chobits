@@ -11,6 +11,23 @@ describe('studioRouter URL parsing & building', () => {
     expect(parseStudioLocation(null).centerView).toBe('dashboard');
     expect(parseStudioLocation({ pathname: '/', search: '', hash: '' }).centerView).toBe('dashboard');
     expect(parseStudioLocation({ pathname: '/wiki', search: '', hash: '' }).centerView).toBe('wiki');
+    expect(parseStudioLocation({ pathname: '/cronjobs', search: '', hash: '' }).centerView).toBe(
+      'cronjobs',
+    );
+    expect(parseStudioLocation({ pathname: '/automations', search: '', hash: '' }).centerView).toBe(
+      'cronjobs',
+    );
+    expect(
+      buildStudioUrl({
+        centerView: 'cronjobs',
+        threadId: null,
+        projectId: null,
+        wikiSlug: null,
+        rightPanelOpen: false,
+        rightPanelMode: 'info',
+        fileBrowserOpen: false,
+      }),
+    ).toBe('/cronjobs');
     expect(parseStudioLocation({ pathname: '/settings', search: '', hash: '' })).toMatchObject({
       centerView: 'settings',
       settingsSection: 'general',

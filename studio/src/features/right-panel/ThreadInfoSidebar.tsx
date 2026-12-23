@@ -14,13 +14,22 @@ import {
 } from '@carbon/react';
 
 type IconIndicatorKind = ComponentProps<typeof IconIndicator>['kind'];
-import { Add, ArrowRight, Folder, TrashCan, UserMultiple } from '@carbon/icons-react';
+import {
+  Add,
+  ArrowRight,
+  Edit,
+  EventSchedule,
+  Folder,
+  TrashCan,
+  UserMultiple,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { ProjectIcon } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
 import { translateRoleLabel } from '../../i18n/common';
+import { CRONJOB_MESSAGES } from '../../i18n/cronjobMessages';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import {
   formatVisibleAddress,
@@ -35,6 +44,7 @@ import {
   type ThreadRunItem,
 } from '../../types/models';
 import './workbench.scss';
+import '../cronjobs/cronjobs.scss';
 
 export interface ThreadInfoSidebarProps {
   thread: Thread;
@@ -61,12 +71,16 @@ function getAgentStatusIndicatorKind(
 export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
   const { tc } = useI18n();
   const t = useSliceT(PANEL_MESSAGES);
+  const tcron = useSliceT(CRONJOB_MESSAGES);
   const {
     viewer,
     projects,
+    cronjobs,
     getIdentity,
     getThreadAccess,
     openProjectDashboard,
+    openCronjobsPage,
+    openCronjobModal,
     setNewProjectModalOpen,
     moveThreadToProject,
     setViewerThreadSubscribed,
@@ -76,6 +90,10 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
     archiveAgent,
     openRunInspector,
   } = useStudio();
+
+  const threadCronjobs = cronjobs.filter(
+    (j) => j.targetMode === 'existing_thread' && j.threadId === thread.id,
+  );
 
   const [participantsExpanded, setParticipantsExpanded] = useState(false);
   const [expandedAgentAddress, setExpandedAgentAddress] = useState<string | null>(null);
@@ -495,6 +513,72 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
               <p className="cb-wb-helper">{t('noHumanSubscribers')}</p>
             )}
           </div>
+        )}
+      </Tile>
+
+      {/* Cronjobs & URL Event Pollers targeting this thread */}
+      <Tile className="cb-wb-card">
+        <div className="cb-wb-card-head">
+          <span className="cb-wb-card-title">
+            {tcron('threadSidebarSectionTitle', { count: threadCronjobs.length })}
+          </span>
+          <Button kind="ghost" size="sm" onClick={openCronjobsPage}>
+            {tcron('threadSidebarManageBtn')}
+          </Button>
+        </div>
+
+        {threadCronjobs.length > 0 ? (
+          <Layer withBackground>
+            <ul className="cb-cron-sidebar-list">
+              {threadCronjobs.map((job) => (
+                <li key={job.id} className="cb-cron-sidebar-item">
+                  <div className="cb-cron-sidebar-item-info">
+                    <span className="cb-cron-sidebar-item-name">{job.name}</span>
+                    <span className="cb-cron-sidebar-item-sub">
+                      {job.triggerKind === 'url_poll'
+                        ? `${job.intervalSecs}s · ${job.pollUrl}`
+                        : `${job.cronExpr} (${job.timezone})`}
+                    </span>
+                  </div>
+                  <div className="cb-inline-flex">
+                    <IconIndicator
+                      kind={
+                        job.running
+                          ? 'in-progress'
+                          : !job.enabled
+                            ? 'not-started'
+                            : job.lastStatus === 'error'
+                              ? 'failed'
+                              : 'succeeded'
+                      }
+                      label={job.enabled ? tc('enabled') : tcron('statusPaused')}
+                    />
+                    <IconButton
+                      kind="ghost"
+                      size="sm"
+                      label={tcron('editBtn')}
+                      onClick={() => openCronjobModal({ editJob: job })}
+                    >
+                      <Edit size={16} />
+                    </IconButton>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </Layer>
+        ) : (
+          <p className="cb-wb-helper">{tcron('threadSidebarEmpty')}</p>
+        )}
+
+        {access.canTalk && thread.status === 'open' && (
+          <Button
+            kind="tertiary"
+            size="sm"
+            renderIcon={EventSchedule}
+            onClick={() => openCronjobModal({ defaultThreadId: thread.id })}
+          >
+            {tcron('threadSidebarAddBtn')}
+          </Button>
         )}
       </Tile>
     </div>

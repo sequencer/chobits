@@ -13,6 +13,12 @@ import type {
   Attachment,
   CenterViewMode,
   ComposerQuoteItem,
+  Cronjob,
+  CronjobInput,
+  CronjobModalState,
+  CronjobPatch,
+  CronjobRun,
+  CronjobTriggerKind,
   Identity,
   IdentityPopoverState,
   MailGateHold,
@@ -63,6 +69,21 @@ export interface StudioApi {
   setTheme(theme: ThemeMode): void;
   openDashboard(): void;
   openGlobalWiki(): void;
+  openCronjobsPage(): void;
+  openCronjobModal(options?: {
+    editJob?: Cronjob | null;
+    defaultKind?: CronjobTriggerKind;
+    defaultThreadId?: string | null;
+  }): void;
+  closeCronjobModal(): void;
+  createCronjob(input: CronjobInput): Promise<{ job?: Cronjob; error?: string }>;
+  updateCronjob(jobId: string, patch: CronjobPatch): Promise<{ job?: Cronjob; error?: string }>;
+  deleteCronjob(jobId: string): Promise<{ deleted?: boolean; error?: string }>;
+  runCronjobNow(
+    jobId: string,
+    forcePrompt?: boolean,
+  ): Promise<{ job?: Cronjob; run?: CronjobRun; error?: string }>;
+  fetchCronjobRuns(jobId: string): Promise<{ runs?: CronjobRun[]; error?: string }>;
   openUserSettings(section?: SettingsSection): void;
   openProjectDashboard(projectId: string): void;
   openProjectWiki(projectId: string, slug?: string): void;
@@ -315,6 +336,8 @@ export interface StudioContextValue extends StudioApi {
   workerResources: WorkerResource[];
   workerAccounts: WorkerAccountSlot[];
   teams: StudioTeam[];
+  cronjobs: Cronjob[];
+  cronjobModalState: CronjobModalState;
   theme: ThemeMode;
   viewer: string;
   sites: SiteInfo[];

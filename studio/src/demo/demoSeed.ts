@@ -18,6 +18,8 @@ import {
 } from '../__tests__/fixtures';
 import type {
   ApprovalHistoryItem,
+  Cronjob,
+  CronjobRun,
   Identity,
   MailGateHold,
   MailGatePolicy,
@@ -53,6 +55,8 @@ export interface DemoWorldState {
   workerResources: WorkerResource[];
   workerAccounts: WorkerAccountSlot[];
   teams: StudioTeam[];
+  cronjobs: Cronjob[];
+  cronjobRunsByJob: Record<string, CronjobRun[]>;
   projects: Project[];
   threads: Thread[];
   wikiByProject: Record<string, ProjectWikiPage[]>;
@@ -505,6 +509,8 @@ export function createInitialDemoWorldState(): DemoWorldState {
     workerResources: deepClone(INITIAL_WORKER_RESOURCES),
     workerAccounts: deepClone(DEMO_INITIAL_WORKER_ACCOUNTS),
     teams: deepClone(DEMO_INITIAL_TEAMS),
+    cronjobs: [],
+    cronjobRunsByJob: {},
     projects: deepClone(INITIAL_PROJECTS),
     threads,
     wikiByProject: deepClone(INITIAL_WIKI_BY_PROJECT),
@@ -568,6 +574,9 @@ export function buildBootstrapForWorld(state: DemoWorldState): StudioBootstrapRe
     userThreadDraftsByViewer: state.userThreadDraftsByViewer,
     resourceShares: state.resourceShares,
     approvalHistory: state.approvalHistory,
+    cronjobs: (state.cronjobs ?? []).filter(
+      (j) => isSiteAdmin || sameDemoIdentity(j.ownerAddress, viewer),
+    ),
     preferences: prefs,
     filesByThread: state.filesByThread,
     foldersByThread: state.foldersByThread,

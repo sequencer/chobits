@@ -6,6 +6,7 @@
 
 pub mod account_pool;
 pub mod blobs;
+pub mod cronjob;
 pub mod crypto;
 pub mod db;
 pub mod directory;
@@ -293,12 +294,14 @@ pub struct FederationEngine {
     pub db: FedDb,
     pub blobs: BlobStore,
     pub http_client: reqwest::Client,
+    pub poll_http_client: reqwest::Client,
     pub boot_id: Uuid,
     pub(crate) directory_sync_state: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
     peer_clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
     outbox_notify: Arc<Notify>,
     turn_notifiers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
     deadline_notify: Arc<Notify>,
+    pub(crate) cronjob_notify: Arc<Notify>,
     studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
     studio_replay: Arc<Mutex<studio_replay::StudioReplay>>,
     workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
@@ -383,6 +386,11 @@ impl FederationEngine {
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()?;
+        let poll_http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .user_agent("chobits-cronjob-poller/0.1")
+            .timeout(Duration::from_secs(30))
+            .build()?;
         let (studio_events, _) = broadcast::channel(256);
         let boot_id = Uuid::new_v4();
 
@@ -392,12 +400,14 @@ impl FederationEngine {
             db,
             blobs,
             http_client,
+            poll_http_client,
             boot_id,
             directory_sync_state: Arc::new(tokio::sync::Mutex::new(None)),
             peer_clients: Arc::new(Mutex::new(HashMap::new())),
             outbox_notify: Arc::new(Notify::new()),
             turn_notifiers: Arc::new(Mutex::new(HashMap::new())),
             deadline_notify: Arc::new(Notify::new()),
+            cronjob_notify: Arc::new(Notify::new()),
             studio_events,
             studio_replay: Arc::default(),
             workers: Arc::new(Mutex::new(None)),
@@ -814,7 +824,56 @@ impl FederationEngine {
             }
         });
 
-        let mut handles = vec![outbox_handle, deadline_handle];
+        let cronjob_engine = self.clone();
+        let cronjob_handle = tokio::spawn(async move {
+            loop {
+                let notified = cronjob_engine.cronjob_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                match cronjob_engine.next_cronjob_due_ms().await {
+                    Ok(Some(next_ms)) => {
+                        let now = Utc::now();
+                        let now_ms = dt_to_ms(now);
+                        if next_ms <= now_ms {
+                            if let Err(err) = cronjob_engine.dispatch_due_cronjobs(now).await {
+                                tracing::warn!(site = cronjob_engine.site_id(), error = %err, "Cronjob dispatch failed");
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            } else {
+                                // Yield briefly while spawned job tasks mark `running = 0` or advance `next_run_at`.
+                                tokio::select! {
+                                    _ = &mut notified => {}
+                                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                }
+                            }
+                            continue;
+                        }
+                        let wait_ms = (next_ms - now_ms) as u64;
+                        tokio::select! {
+                            _ = &mut notified => continue,
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
+                                if let Err(err) = cronjob_engine.dispatch_due_cronjobs(Utc::now()).await {
+                                    tracing::warn!(site = cronjob_engine.site_id(), error = %err, "Cronjob dispatch failed");
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        // Zero enabled cronjobs: perform zero periodic storage queries until woken.
+                        notified.await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(site = cronjob_engine.site_id(), error = %err, "Failed querying next cronjob deadline");
+                        tokio::select! {
+                            _ = &mut notified => {}
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut handles = vec![outbox_handle, deadline_handle, cronjob_handle];
         if !self.config.bootstrap_peers.is_empty()
             || (self.config.shared_directory_url.is_some()
                 && !self.config.auto_accept_peers.is_empty())

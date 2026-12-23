@@ -448,6 +448,8 @@ impl FederationEngine {
         .await?;
         self.reconcile_orphaned_thread_runs_tx(&mut *tx, now)
             .await?;
+        self.recover_cronjobs_on_startup_tx(&mut *tx, now)
+            .await?;
 
         let conv_addrs: Vec<String> = sqlx::query_scalar(
             "SELECT fc.address
@@ -3657,6 +3659,15 @@ impl FederationEngine {
         }
 
         // Rekey AgentPolicy (address + local allow/hold/approvers refs).
+        sqlx::query(
+            "UPDATE studio_cronjobs SET agent_address = $3
+             WHERE site_id = $1 AND agent_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&old_addr_str)
+        .bind(&new_addr_str)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE fed_agent_policies SET agent_address = $3
              WHERE site_id = $1 AND agent_address = $2",

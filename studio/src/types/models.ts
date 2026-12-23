@@ -1,5 +1,12 @@
 export type ThemeMode = 'light' | 'dark';
-export type CenterViewMode = 'dashboard' | 'wiki' | 'project' | 'project-wiki' | 'thread' | 'settings';
+export type CenterViewMode =
+  | 'dashboard'
+  | 'wiki'
+  | 'cronjobs'
+  | 'project'
+  | 'project-wiki'
+  | 'thread'
+  | 'settings';
 export type RightPanelMode = 'info' | 'runs' | 'editor' | 'devtools';
 export type SidebarThreadFilter = 'all' | 'subscribed' | 'mentions';
 export type TimelineFilter = 'conversation' | 'all';
@@ -532,4 +539,100 @@ export interface WorkerLoginSession {
   committedSlot?: WorkerAccountSlot | null;
   createdAt: string;
   expiresAt: string;
+}
+
+export type CronjobTriggerKind = 'cron' | 'url_poll';
+export type CronjobTargetMode = 'existing_thread' | 'new_thread';
+export type CronjobPollCondition = 'on_change' | 'non_empty_2xx' | 'contains' | 'json_match';
+
+export interface Cronjob {
+  id: string;
+  siteId: string;
+  ownerAddress: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  triggerKind: CronjobTriggerKind;
+  cronExpr: string;
+  timezone: string;
+  intervalSecs: number;
+  targetMode: CronjobTargetMode;
+  threadId?: string | null;
+  projectId?: string | null;
+  threadTitleTemplate: string;
+  agentAddress?: string | null;
+  promptTemplate: string;
+  pollUrl: string;
+  pollMethod: 'GET' | 'POST';
+  pollHeaders: Record<string, string>;
+  pollBody: string;
+  pollTimeoutSecs: number;
+  pollCondition: CronjobPollCondition;
+  pollMatchPattern: string;
+  pollJsonPath: string;
+  pollFireOnInitial: boolean;
+  nextRunAt?: string | null;
+  running: boolean;
+  lastRunAt?: string | null;
+  lastTriggeredAt?: string | null;
+  lastStatus: 'idle' | 'triggered' | 'polled_noop' | 'error';
+  lastError?: string | null;
+  lastThreadId?: string | null;
+  lastHttpStatus?: number | null;
+  lastResponsePreview?: string | null;
+  runCount: number;
+  triggerCount: number;
+  consecutiveFailures: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CronjobRun {
+  id: string;
+  jobId: string;
+  triggerSource: 'scheduled' | 'manual';
+  outcome: 'triggered' | 'polled_noop' | 'error';
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  threadId?: string | null;
+  postSeq?: number | null;
+  httpStatus?: number | null;
+  responseSha256?: string | null;
+  responsePreview?: string | null;
+  detail: string;
+}
+
+export interface CronjobInput {
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  triggerKind: CronjobTriggerKind;
+  cronExpr?: string;
+  timezone?: string;
+  intervalSecs?: number;
+  targetMode: CronjobTargetMode;
+  threadId?: string | null;
+  projectId?: string | null;
+  threadTitleTemplate?: string;
+  agentAddress?: string | null;
+  promptTemplate: string;
+  pollUrl?: string;
+  pollMethod?: 'GET' | 'POST';
+  pollHeaders?: Record<string, string>;
+  pollBody?: string;
+  pollTimeoutSecs?: number;
+  pollCondition?: CronjobPollCondition;
+  pollMatchPattern?: string;
+  pollJsonPath?: string;
+  pollFireOnInitial?: boolean;
+}
+
+export type CronjobPatch = Partial<CronjobInput>;
+
+export interface CronjobModalState {
+  open: boolean;
+  editJob?: Cronjob | null;
+  defaultKind?: CronjobTriggerKind;
+  defaultThreadId?: string | null;
 }

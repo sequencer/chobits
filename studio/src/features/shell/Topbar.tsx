@@ -13,6 +13,7 @@ import {
   Archive,
   Book,
   Earth,
+  EventSchedule,
   Settings,
   SidePanelClose,
   SidePanelOpen,
@@ -52,13 +53,16 @@ export function Topbar({
     setArchivedThreadsOpen,
     openDashboard,
     openGlobalWiki,
+    openCronjobsPage,
     openUserSettings,
     getVisibleProjects,
     wikiByProject,
+    cronjobs,
     getDashboardActionableCount,
   } = useStudio();
 
   const actionableCount = getDashboardActionableCount();
+  const enabledCronjobsCount = cronjobs.filter((j) => j.enabled).length;
   const totalWikiPages = getVisibleProjects().reduce(
     (sum, proj) => sum + (wikiByProject[proj.id]?.length ?? 0),
     0,
@@ -121,6 +125,26 @@ export function Topbar({
             {totalWikiPages > 0 && (
               <Tag size="sm" type="gray" className="cb-header-badge">
                 {totalWikiPages}
+              </Tag>
+            )}
+          </HeaderMenuItem>
+
+          <HeaderMenuItem
+            href="#"
+            isActive={centerView === 'cronjobs'}
+            title={t('topbarCronjobsTitle')}
+            onClick={(e) => {
+              e.preventDefault();
+              openCronjobsPage();
+            }}
+          >
+            <span className="cb-header-inline-icon">
+              <EventSchedule size={16} aria-hidden="true" />
+              <span>{t('topbarCronjobs')}</span>
+            </span>
+            {enabledCronjobsCount > 0 && (
+              <Tag size="sm" type="gray" className="cb-header-badge">
+                {enabledCronjobsCount}
               </Tag>
             )}
           </HeaderMenuItem>

@@ -14,6 +14,11 @@ import {
   type AgentTriggerPolicy,
   type ApprovalHistoryItem,
   type Attachment,
+  type Cronjob,
+  type CronjobPollCondition,
+  type CronjobRun,
+  type CronjobTargetMode,
+  type CronjobTriggerKind,
   type Identity,
   type MailGateHold,
   type NewThreadDraft,
@@ -1721,6 +1726,10 @@ export class DemoVirtualServer {
       }
     }
 
+    if (segments[0] === 'cronjobs') {
+      return this.handleCronjobsRoute(upper, segments.slice(1), body);
+    }
+
     return { status: 200, body: { ok: true } };
   }
 
@@ -2631,5 +2640,227 @@ export class DemoVirtualServer {
     }
 
     return { status: 404, body: { error: 'Unknown teams route' } };
+  }
+
+  private handleCronjobsRoute(
+    method: string,
+    sub: string[],
+    body: Record<string, unknown>,
+  ): VirtualHttpResponse {
+    const viewer = this.state.viewer;
+    const isAdmin = isDemoViewerSiteAdmin(viewer);
+    if (!Array.isArray(this.state.cronjobs)) {
+      this.state.cronjobs = [];
+    }
+    if (!this.state.cronjobRunsByJob) {
+      this.state.cronjobRunsByJob = {};
+    }
+
+    if (method === 'GET' && sub.length === 0) {
+      const visible = this.state.cronjobs.filter(
+        (j) => isAdmin || sameDemoIdentity(j.ownerAddress, viewer),
+      );
+      return { status: 200, body: { cronjobs: visible } };
+    }
+
+    if (method === 'POST' && sub.length === 0) {
+      const name = String(body.name ?? '').trim();
+      const promptTemplate = String(body.promptTemplate ?? '').trim();
+      if (!name || !promptTemplate) {
+        return { status: 400, body: { error: 'Name and promptTemplate are required' } };
+      }
+      const triggerKind: CronjobTriggerKind =
+        body.triggerKind === 'url_poll' ? 'url_poll' : 'cron';
+      const targetMode: CronjobTargetMode =
+        body.targetMode === 'new_thread' ? 'new_thread' : 'existing_thread';
+      const intervalSecs = Math.max(5, Number(body.intervalSecs ?? 60) || 60);
+      const enabled = body.enabled !== false;
+      const now = nowIso();
+      const nextRunAt = enabled
+        ? new Date(Date.now() + intervalSecs * 1000).toISOString()
+        : null;
+      const siteId = parseIdentityAddress(viewer).site || 'laptop';
+      const created: Cronjob = {
+        id: `cj-${randomHex(8)}`,
+        siteId,
+        ownerAddress: viewer,
+        name,
+        description: String(body.description ?? ''),
+        enabled,
+        triggerKind,
+        cronExpr: String(body.cronExpr ?? (triggerKind === 'cron' ? '0 9 * * *' : '')),
+        timezone: String(body.timezone ?? 'UTC'),
+        intervalSecs,
+        targetMode,
+        threadId: typeof body.threadId === 'string' && body.threadId ? body.threadId : null,
+        projectId: typeof body.projectId === 'string' && body.projectId ? body.projectId : null,
+        threadTitleTemplate: String(body.threadTitleTemplate ?? ''),
+        agentAddress:
+          typeof body.agentAddress === 'string' && body.agentAddress ? body.agentAddress : null,
+        promptTemplate,
+        pollUrl: String(body.pollUrl ?? ''),
+        pollMethod: body.pollMethod === 'POST' ? 'POST' : 'GET',
+        pollHeaders:
+          body.pollHeaders && typeof body.pollHeaders === 'object'
+            ? (body.pollHeaders as Record<string, string>)
+            : {},
+        pollBody: String(body.pollBody ?? ''),
+        pollTimeoutSecs: Number(body.pollTimeoutSecs ?? 15) || 15,
+        pollCondition: (['on_change', 'non_empty_2xx', 'contains', 'json_match'].includes(
+          String(body.pollCondition),
+        )
+          ? body.pollCondition
+          : 'on_change') as CronjobPollCondition,
+        pollMatchPattern: String(body.pollMatchPattern ?? ''),
+        pollJsonPath: String(body.pollJsonPath ?? ''),
+        pollFireOnInitial: Boolean(body.pollFireOnInitial),
+        nextRunAt,
+        running: false,
+        lastRunAt: null,
+        lastTriggeredAt: null,
+        lastStatus: 'idle',
+        lastError: null,
+        lastThreadId: null,
+        lastHttpStatus: null,
+        lastResponsePreview: null,
+        runCount: 0,
+        triggerCount: 0,
+        consecutiveFailures: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.state.cronjobs.unshift(created);
+      this.state.cronjobRunsByJob[created.id] = [];
+      this.persist();
+      this.emitSse('cronjob_updated', created);
+      return { status: 201, body: created };
+    }
+
+    const jobId = sub[0];
+    const job = jobId ? this.state.cronjobs.find((j) => j.id === jobId) : undefined;
+    if (!job) {
+      return { status: 404, body: { error: 'Cronjob not found' } };
+    }
+    if (!isAdmin && !sameDemoIdentity(job.ownerAddress, viewer)) {
+      return { status: 403, body: { error: 'Forbidden' } };
+    }
+
+    if (method === 'GET' && sub.length === 1) {
+      return {
+        status: 200,
+        body: {
+          job,
+          runs: this.state.cronjobRunsByJob[job.id] ?? [],
+        },
+      };
+    }
+
+    if (method === 'PATCH' && sub.length === 1) {
+      if (typeof body.name === 'string' && body.name.trim()) job.name = body.name.trim();
+      if (typeof body.description === 'string') job.description = body.description;
+      if (typeof body.enabled === 'boolean') job.enabled = body.enabled;
+      if (body.triggerKind === 'cron' || body.triggerKind === 'url_poll') {
+        job.triggerKind = body.triggerKind;
+      }
+      if (typeof body.cronExpr === 'string') job.cronExpr = body.cronExpr;
+      if (typeof body.timezone === 'string') job.timezone = body.timezone;
+      if (typeof body.intervalSecs === 'number') job.intervalSecs = Math.max(5, body.intervalSecs);
+      if (body.targetMode === 'existing_thread' || body.targetMode === 'new_thread') {
+        job.targetMode = body.targetMode;
+      }
+      if ('threadId' in body) {
+        job.threadId = typeof body.threadId === 'string' && body.threadId ? body.threadId : null;
+      }
+      if ('projectId' in body) {
+        job.projectId =
+          typeof body.projectId === 'string' && body.projectId ? body.projectId : null;
+      }
+      if (typeof body.threadTitleTemplate === 'string') {
+        job.threadTitleTemplate = body.threadTitleTemplate;
+      }
+      if ('agentAddress' in body) {
+        job.agentAddress =
+          typeof body.agentAddress === 'string' && body.agentAddress ? body.agentAddress : null;
+      }
+      if (typeof body.promptTemplate === 'string' && body.promptTemplate.trim()) {
+        job.promptTemplate = body.promptTemplate.trim();
+      }
+      if (typeof body.pollUrl === 'string') job.pollUrl = body.pollUrl;
+      if (body.pollMethod === 'GET' || body.pollMethod === 'POST') job.pollMethod = body.pollMethod;
+      if (body.pollHeaders && typeof body.pollHeaders === 'object') {
+        job.pollHeaders = body.pollHeaders as Record<string, string>;
+      }
+      if (typeof body.pollBody === 'string') job.pollBody = body.pollBody;
+      if (typeof body.pollTimeoutSecs === 'number') job.pollTimeoutSecs = body.pollTimeoutSecs;
+      if (
+        typeof body.pollCondition === 'string' &&
+        ['on_change', 'non_empty_2xx', 'contains', 'json_match'].includes(body.pollCondition)
+      ) {
+        job.pollCondition = body.pollCondition as CronjobPollCondition;
+      }
+      if (typeof body.pollMatchPattern === 'string') job.pollMatchPattern = body.pollMatchPattern;
+      if (typeof body.pollJsonPath === 'string') job.pollJsonPath = body.pollJsonPath;
+      if (typeof body.pollFireOnInitial === 'boolean') {
+        job.pollFireOnInitial = body.pollFireOnInitial;
+      }
+      job.nextRunAt = job.enabled
+        ? new Date(Date.now() + job.intervalSecs * 1000).toISOString()
+        : null;
+      job.updatedAt = nowIso();
+      this.persist();
+      this.emitSse('cronjob_updated', job);
+      return { status: 200, body: job };
+    }
+
+    if (method === 'DELETE' && sub.length === 1) {
+      this.state.cronjobs = this.state.cronjobs.filter((j) => j.id !== job.id);
+      delete this.state.cronjobRunsByJob[job.id];
+      this.persist();
+      this.emitSse('cronjob_deleted', { id: job.id, ownerAddress: job.ownerAddress });
+      return { status: 200, body: { deleted: true, id: job.id } };
+    }
+
+    if (method === 'POST' && sub[1] === 'run') {
+      const now = nowIso();
+      const preview =
+        job.triggerKind === 'url_poll'
+          ? JSON.stringify({ status: 'ok', url: job.pollUrl, sampledAt: now }, null, 2)
+          : null;
+      const targetThreadId = job.threadId ?? this.state.threads[0]?.id ?? null;
+      job.lastRunAt = now;
+      job.lastTriggeredAt = now;
+      job.lastStatus = 'triggered';
+      job.lastThreadId = targetThreadId;
+      job.lastHttpStatus = job.triggerKind === 'url_poll' ? 200 : null;
+      job.lastResponsePreview = preview;
+      job.runCount += 1;
+      job.triggerCount += 1;
+      job.updatedAt = now;
+      const run: CronjobRun = {
+        id: `cjr-${randomHex(8)}`,
+        jobId: job.id,
+        triggerSource: 'manual',
+        outcome: 'triggered',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 12,
+        threadId: targetThreadId,
+        postSeq: 1,
+        httpStatus: job.triggerKind === 'url_poll' ? 200 : null,
+        responseSha256: null,
+        responsePreview: preview,
+        detail:
+          job.triggerKind === 'url_poll'
+            ? `Simulated poll 200 OK (${job.pollUrl})`
+            : 'Simulated scheduled prompt execution',
+      };
+      const existingRuns = this.state.cronjobRunsByJob[job.id] ?? [];
+      this.state.cronjobRunsByJob[job.id] = [run, ...existingRuns].slice(0, 50);
+      this.persist();
+      this.emitSse('cronjob_updated', job);
+      return { status: 200, body: { job, run } };
+    }
+
+    return { status: 404, body: { error: 'Unknown cronjobs route' } };
   }
 }

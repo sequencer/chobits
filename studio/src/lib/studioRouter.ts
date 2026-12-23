@@ -152,6 +152,15 @@ export function parseStudioLocation(
     };
   }
 
+  if ((head === 'cronjobs' || head === 'automations') && segments.length === 1) {
+    return {
+      centerView: 'cronjobs',
+      threadRef: null,
+      projectId: null,
+      wikiSlug: null,
+    };
+  }
+
   if (head === 'settings') {
     const sub = segments[1];
     const sub2 = segments[2];
@@ -273,6 +282,8 @@ export function buildStudioUrl(
       return withBasePath('/', basePrefix);
     case 'wiki':
       return withBasePath('/wiki', basePrefix);
+    case 'cronjobs':
+      return withBasePath('/cronjobs', basePrefix);
     case 'settings':
       if (input.settingsSection === 'resources-history') {
         return withBasePath('/settings/resources/history', basePrefix);
