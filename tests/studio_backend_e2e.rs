@@ -2095,3 +2095,144 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
         h.abort();
     }
 }
+
+#[tokio::test]
+async fn e2e_studio_word_prediction_learns_threads_and_replies_with_per_user_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(dir.path(), "predict-site", |_| {}).await;
+    engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+
+    // 1. Static Norvig web prior works out-of-the-box before any user history exists.
+    let prior_th: Value = http
+        .post(format!("{url}/fed/v1/studio/predict/complete"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "before": "", "prefix": "th" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prior_th["suffix"], "e");
+    assert!(prior_th["confidence"].as_f64().unwrap() >= 0.15);
+
+    // `the` is already a finished word holding its own mass -> no noisy extension.
+    let prior_the: Value = http
+        .post(format!("{url}/fed/v1/studio/predict/complete"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "before": "", "prefix": "the" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(prior_the.get("suffix").is_none() || prior_the["suffix"].is_null());
+
+    // 2. Alice creates a thread and posts replies containing personal domain jargon (`quasipipeline`).
+    let created_th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Pipeline review",
+            "prompt": "please verify the quasipipeline timing closure carefully"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = created_th["thread"]["id"].as_str().unwrap().to_owned();
+
+    for reply_body in [
+        "we updated the quasipipeline stage registers today",
+        "check the quasipipeline latency numbers after synthesis",
+    ] {
+        http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+            .header("x-auth-issuer", "idp")
+            .header("x-auth-subject", "sub-alice")
+            .json(&json!({ "body": reply_body }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    // Alice immediately gets `pipeline` after typing `quasi`!
+    let alice_learned: Value = http
+        .post(format!("{url}/fed/v1/studio/predict/complete"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "before": "please check the ", "prefix": "quasi" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_learned["suffix"], "pipeline");
+
+    // 3. Multi-user privacy: Bob on the same site MUST NOT see Alice's private vocabulary!
+    let bob_query: Value = http
+        .post(format!("{url}/fed/v1/studio/predict/complete"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .json(&json!({ "before": "please check the ", "prefix": "quasi" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(bob_query.get("suffix"), Some(&json!("pipeline")));
+
+    // 4. Restarting the site server cold-hydrates Alice's personal history from SQLite `studio_thread_posts`.
+    for h in handles {
+        h.abort();
+    }
+    drop(engine);
+
+    let (_engine2, url2, handles2) = spawn_local_site(dir.path(), "predict-site", |_| {}).await;
+    let alice_after_restart: Value = http
+        .post(format!("{url2}/fed/v1/studio/predict/complete"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "before": "please verify the ", "prefix": "quasi" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_after_restart["suffix"], "pipeline");
+
+    for h in handles2 {
+        h.abort();
+    }
+}

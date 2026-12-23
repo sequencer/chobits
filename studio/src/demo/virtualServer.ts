@@ -52,6 +52,7 @@ import {
   type DemoAuthMode,
   type DemoWorldState,
 } from './demoSeed';
+import { DemoPredictRuntime } from './demoWordPredictor';
 
 export interface VirtualHttpResponse {
   status: number;
@@ -156,6 +157,7 @@ export class DemoVirtualServer {
     string,
     { localPolicy: SlotLocalPolicy; teamIds: string[] }
   >();
+  private readonly predictRuntime = new DemoPredictRuntime();
 
   constructor(options?: DemoVirtualServerOptions) {
     this.storageKey =
@@ -312,6 +314,7 @@ export class DemoVirtualServer {
     this.clearAllRunTimers();
     this.runSteers.clear();
     this.loginInitialAccess.clear();
+    this.predictRuntime.reset();
     this.state = createInitialDemoWorldState();
     if (this.storageKey && typeof sessionStorage !== 'undefined') {
       try {
@@ -1664,6 +1667,10 @@ export class DemoVirtualServer {
         return { status: 200, body: this.state.workerResources };
       }
 
+      if (segments[1] === 'predict' && segments[2] === 'complete' && upper === 'POST') {
+        return await this.handleWordPredictComplete(body);
+      }
+
       if (segments[1] === 'agents') {
         if (upper === 'POST' && segments.length === 2) {
           return this.handleSpawnAgent(body as unknown as SpawnAgentInput);
@@ -1695,6 +1702,38 @@ export class DemoVirtualServer {
     }
 
     return { status: 200, body: { ok: true } };
+  }
+
+  private personaPredictKey(viewer: string): string {
+    const parsed = parseIdentityAddress(viewer);
+    return `${parsed.name.toLowerCase()}@${parsed.site.toLowerCase()}`;
+  }
+
+  private async handleWordPredictComplete(
+    body: Record<string, unknown>,
+  ): Promise<VirtualHttpResponse> {
+    const rawPrefix = typeof body.prefix === 'string' ? body.prefix : '';
+    const before = typeof body.before === 'string' ? body.before : '';
+    const viewer = this.state.viewer;
+    const personaKey = this.personaPredictKey(viewer);
+
+    const result = await this.predictRuntime.complete(
+      personaKey,
+      before,
+      rawPrefix,
+      () => {
+        const authored: string[] = [];
+        for (const th of this.state.threads) {
+          for (const item of th.items) {
+            if (item.type === 'post' && sameDemoIdentity(item.author, viewer)) {
+              authored.push(item.body);
+            }
+          }
+        }
+        return authored;
+      },
+    );
+    return { status: 200, body: result };
   }
 
   private handleCreateThread(body: Record<string, unknown>): VirtualHttpResponse {
@@ -1794,6 +1833,17 @@ export class DemoVirtualServer {
         thread.items.push(run);
         this.scheduleSimulatedAgentRun(threadId, run.runId, id.address, 1, firstPost.body);
       }
+    }
+
+    this.predictRuntime.observeIfHydrated(
+      this.personaPredictKey(this.state.viewer),
+      firstPost.body,
+    );
+    if (rawTitle && rawTitle !== firstPost.body) {
+      this.predictRuntime.observeIfHydrated(
+        this.personaPredictKey(this.state.viewer),
+        rawTitle,
+      );
     }
 
     this.persist();
@@ -1905,6 +1955,10 @@ export class DemoVirtualServer {
 
     thread.items.push(newPost, ...createdRuns);
     thread.updatedAt = createdAt;
+    this.predictRuntime.observeIfHydrated(
+      this.personaPredictKey(this.state.viewer),
+      newPost.body,
+    );
     this.persist();
 
     for (const hold of createdHolds) {

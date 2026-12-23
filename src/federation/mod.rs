@@ -303,6 +303,7 @@ pub struct FederationEngine {
     studio_replay: Arc<Mutex<studio_replay::StudioReplay>>,
     workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
     account_pool: Arc<account_pool::AccountPoolRuntime>,
+    pub(crate) user_predict: Arc<crate::predict::UserPredictRuntime>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -401,6 +402,7 @@ impl FederationEngine {
             studio_replay: Arc::default(),
             workers: Arc::new(Mutex::new(None)),
             account_pool: Arc::new(account_pool::AccountPoolRuntime::new()),
+            user_predict: Arc::new(crate::predict::UserPredictRuntime::new()),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 

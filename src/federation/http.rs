@@ -19,10 +19,10 @@ use crate::federation::mail::{
 };
 use crate::federation::studio_replay::{Delivery, Resume, StudioSubscription};
 use crate::federation::studio_store::{
-    CreateProjectReq, CreateThreadReq, CreateVirtualDirReq, DecideHoldReq, PeerAgentProxyReq,
+    CreateProjectReq, CreateThreadReq, DecideHoldReq, PeerAgentProxyReq, PredictWordCompleteReq,
     SetSummaryAgentReq, SpawnAgentReq, SubmitPostReq, UpdateAgentReq, UpdateGatePolicyReq,
     UpdateParticipantReq, UpdatePreferencesReq, UpdateProjectReq, UpdateSummaryReq,
-    UpdateThreadReq, UpdateVirtualDirReq, UpsertDraftReq, UpsertMemberReq, UpsertWikiPageReq,
+    UpdateThreadReq, UpsertDraftReq, UpsertMemberReq, UpsertWikiPageReq,
     validate_idempotency_key_header,
 };
 use crate::federation::types::{Actor, Address, FedError, FedResult};
@@ -308,6 +308,10 @@ fn human_routes_inner() -> Router<FederationEngine> {
             put(upsert_thread_participant).delete(remove_thread_participant),
         )
         .route("/fed/v1/studio/workers", get(list_studio_workers))
+        .route(
+            "/fed/v1/studio/predict/complete",
+            post(complete_studio_word_prediction),
+        )
         .route(
             "/fed/v1/studio/worker-accounts",
             get(list_studio_worker_accounts),
@@ -2753,6 +2757,15 @@ async fn unpin_user_thread(
         .set_user_pinned_thread(&actor, &thread_id, false)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn complete_studio_word_prediction(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<PredictWordCompleteReq>,
+) -> FedResult<Json<Value>> {
+    let resp = engine.complete_studio_word_prediction(&actor, req).await?;
+    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
 }
 
 async fn archive_user_thread(

@@ -1597,11 +1597,75 @@ fn build_thread_summary_markdown(thread: &ThreadDto) -> String {
     lines.join("\n")
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PredictWordCompleteReq {
+    #[serde(default)]
+    pub before: String,
+    pub prefix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PredictWordCompleteResp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    pub confidence: f32,
+}
+
 // ============================================================================
 // FederationEngine Studio Store Implementation
 // ============================================================================
 
 impl FederationEngine {
+    async fn ensure_user_predictor_hydrated(&self, actor: &Actor) -> FedResult<String> {
+        if !actor.is_human {
+            return Err(FedError::Forbidden(
+                "Only authenticated humans may query word predictions".into(),
+            ));
+        }
+        self.ensure_account_active(actor).await?;
+        let user_key = actor.address.as_canonical();
+        if self.user_predict.is_user_hydrated(&user_key) {
+            return Ok(user_key);
+        }
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM studio_thread_posts
+             WHERE author = $1
+             ORDER BY created_at DESC, seq DESC
+             LIMIT $2",
+        )
+        .bind(&user_key)
+        .bind(crate::predict::COLD_HYDRATE_POST_LIMIT)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut chronological = rows;
+        chronological.reverse();
+        self.user_predict.hydrate_user(&user_key, &chronological);
+        Ok(user_key)
+    }
+
+    pub async fn complete_studio_word_prediction(
+        &self,
+        actor: &Actor,
+        req: PredictWordCompleteReq,
+    ) -> FedResult<PredictWordCompleteResp> {
+        let user_key = self.ensure_user_predictor_hydrated(actor).await?;
+        match self
+            .user_predict
+            .complete(&user_key, &req.before, &req.prefix)
+        {
+            Some(suggestion) => Ok(PredictWordCompleteResp {
+                suffix: Some(suggestion.suffix),
+                confidence: suggestion.confidence,
+            }),
+            None => Ok(PredictWordCompleteResp {
+                suffix: None,
+                confidence: 0.0,
+            }),
+        }
+    }
+
     async fn count_active_site_admins_tx(&self, tx: &mut SqliteConnection) -> FedResult<usize> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM fed_users WHERE site_id = $1 AND archived = 0 AND is_admin = 1",
@@ -7689,6 +7753,11 @@ impl FederationEngine {
         }
 
         tx.commit().await?;
+
+        if actor.is_human && !rewritten_body.trim().is_empty() {
+            self.user_predict
+                .observe_if_hydrated(&actor_addr, &rewritten_body);
+        }
 
         // Dispatch wakes for active agents (human posts start at hop_depth = 0).
         let mut wake_harnesses: Vec<String> = Vec::new();

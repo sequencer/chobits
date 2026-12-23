@@ -1153,3 +1153,29 @@ export function removeStudioTeamMember(teamId: string, address: string): Promise
     },
   );
 }
+
+// ---------------------------------------------------------------------------
+// Per-User As-You-Type Word Prediction
+// ---------------------------------------------------------------------------
+
+export interface PredictWordCompleteInput {
+  before?: string;
+  prefix: string;
+}
+
+export interface PredictWordCompleteResponse {
+  suffix?: string | null;
+  confidence: number;
+}
+
+export function completeWordPrediction(
+  input: PredictWordCompleteInput,
+): Promise<PredictWordCompleteResponse> {
+  return requestJson<PredictWordCompleteResponse>('/fed/v1/studio/predict/complete', {
+    method: 'POST',
+    body: JSON.stringify({
+      before: input.before ?? '',
+      prefix: input.prefix,
+    }),
+  });
+}
