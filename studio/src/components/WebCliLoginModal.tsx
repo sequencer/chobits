@@ -1,10 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ClipboardEvent, FormEvent, JSX, KeyboardEvent as ReactKeyboardEvent, MouseEvent } from 'react';
+import type { ClipboardEvent, FormEvent, JSX, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import {
+  Button,
+  ComposedModal,
+  InlineNotification,
+  Link,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+  Tag,
+  TextInput,
+  preview__IconIndicator as IconIndicator,
+} from '@carbon/react';
+import { Checkmark, Copy, Launch, Send } from '@carbon/icons-react';
 import { useStudio } from '../api/studioContext';
 import type { WorkerLoginInputPayload } from '../api/httpClient';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';
 import type { WorkerAccountSlot, WorkerLoginScreenSnapshot, WorkerLoginSession } from '../types/models';
+import '../features/modals/modals.scss';
 
 export interface WebCliLoginModalProps {
   workerAddress: string;
@@ -36,7 +50,6 @@ export function extractLoginUrls(text: string): string[] {
 
 export function extractDeviceCodes(text: string): string[] {
   if (!text) return [];
-  // Strip URLs first so URL path segments aren't mistaken for device codes.
   const withoutUrls = text.replace(URL_REGEX, ' ');
   const seen = new Set<string>();
   const codes: string[] = [];
@@ -45,7 +58,6 @@ export function extractDeviceCodes(text: string): string[] {
   while ((match = re.exec(withoutUrls)) !== null) {
     const code = match[1];
     if (!code) continue;
-    // Skip purely numeric date-like fragments (e.g. 2026-1223)
     if (/^\d+-\d+$/.test(code)) continue;
     if (!seen.has(code)) {
       seen.add(code);
@@ -114,7 +126,7 @@ function renderTerminalLines(screen: WorkerLoginScreenSnapshot): JSX.Element[] {
     const isCursorRow = row === screen.cursorRow;
     if (!isCursorRow) {
       lines.push(
-        <div key={row} className="wa-term-line">
+        <div key={row} className="cb-cli-term-line">
           {rawLine || ' '}
         </div>,
       );
@@ -126,9 +138,9 @@ function renderTerminalLines(screen: WorkerLoginScreenSnapshot): JSX.Element[] {
     const cursorChar = padded.slice(col, col + 1) || ' ';
     const after = padded.slice(col + 1);
     lines.push(
-      <div key={row} className="wa-term-line">
+      <div key={row} className="cb-cli-term-line">
         {before}
-        <span className="wa-term-cursor" data-testid="web-login-cursor">
+        <span className="cb-cli-cursor" data-testid="web-login-cursor">
           {cursorChar}
         </span>
         {after}
@@ -138,10 +150,13 @@ function renderTerminalLines(screen: WorkerLoginScreenSnapshot): JSX.Element[] {
   return lines;
 }
 
-function loginStatusBadgeClass(status: WorkerLoginSession['status']): string {
-  if (status === 'completed') return 'ok';
-  if (status === 'failed' || status === 'cancelled') return 'err';
-  return 'warn';
+function loginStatusIndicatorKind(
+  status: WorkerLoginSession['status'],
+): 'succeeded' | 'failed' | 'in-progress' | 'pending' {
+  if (status === 'completed') return 'succeeded';
+  if (status === 'failed' || status === 'cancelled') return 'failed';
+  if (status === 'running') return 'in-progress';
+  return 'pending';
 }
 
 export function WebCliLoginModal({
@@ -193,7 +208,6 @@ export function WebCliLoginModal({
     [onCompleted],
   );
 
-  // Start a new session on mount unless one was passed directly (e.g. in tests).
   useEffect(() => {
     if (initialSession) return;
     let cancelled = false;
@@ -219,7 +233,6 @@ export function WebCliLoginModal({
     };
   }, [applySessionUpdate, initialLabel, initialSession, reloginSlotId, startWorkerLoginSession, workerAddress]);
 
-  // Subscribe to instant SSE updates for this login session.
   useEffect(() => {
     if (!sessionId) return;
     return subscribeWorkerLoginUpdates((updated) => {
@@ -229,7 +242,6 @@ export function WebCliLoginModal({
     });
   }, [applySessionUpdate, sessionId, subscribeWorkerLoginUpdates]);
 
-  // Fallback polling every 400ms while pending/running so reconnects never stall UI.
   useEffect(() => {
     if (!sessionId || !isActive) return;
     let active = true;
@@ -309,12 +321,6 @@ export function WebCliLoginModal({
     onClose();
   };
 
-  const handleBackdropClick = (e: MouseEvent<HTMLDivElement>): void => {
-    if (e.target === e.currentTarget && !isActive) {
-      onClose();
-    }
-  };
-
   const statusText =
     sessionStatus === 'completed'
       ? t('webLoginStatusCompleted')
@@ -329,84 +335,96 @@ export function WebCliLoginModal({
   const displayHarness = session?.harness || harness || '';
 
   return (
-    <div className="overlay center wa-term-overlay" onClick={handleBackdropClick}>
-      <div
-        className="modal wa-term-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('webLoginTitle')}
-        data-testid="web-cli-login-modal"
+    <ComposedModal
+      open
+      size="lg"
+      preventCloseOnClickOutside={isActive}
+      onClose={() => {
+        void handleCancelOrClose();
+        return false;
+      }}
+      data-testid="web-cli-login-modal"
+    >
+      <ModalHeader
+        label={workerAddress}
+        title={t('webLoginTitle')}
+        iconDescription={tc('close')}
+        closeModal={() => void handleCancelOrClose()}
       >
-        <div className="modal-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <strong>{t('webLoginTitle')}</strong>
-            <code className="mono" style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-              {workerAddress}
-            </code>
-            {displayHarness ? <span className="gl-badge purple">{displayHarness}</span> : null}
-            {session?.isRelogin || reloginSlotId ? (
-              <span className="gl-badge blue">{t('webLoginReloginBadge')}</span>
-            ) : null}
-            <span className={`gl-badge ${loginStatusBadgeClass(sessionStatus)}`}>
-              {isActive ? <span className="gl-spinner" aria-hidden="true" /> : null}
-              {statusText}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="btn-sm"
-            onClick={() => void handleCancelOrClose()}
-          >
-            {tc('close')}
-          </button>
+        <div className="cb-cli-header-meta">
+          {displayHarness ? (
+            <Tag size="sm" type="purple">
+              {displayHarness}
+            </Tag>
+          ) : null}
+          {session?.isRelogin || reloginSlotId ? (
+            <Tag size="sm" type="blue">
+              {t('webLoginReloginBadge')}
+            </Tag>
+          ) : null}
+          <IconIndicator
+            kind={loginStatusIndicatorKind(sessionStatus)}
+            label={statusText}
+          />
         </div>
+      </ModalHeader>
 
-        <div className="modal-body">
-          {(detectedUrls.length > 0 || detectedCodes.length > 0) && (
-            <div className="wa-term-helpers" data-testid="web-login-extracted-helpers">
-              {detectedUrls.length > 0 && (
-                <div className="wa-term-helper-row">
-                  <strong>{t('webLoginDetectedUrlsLabel')}:</strong>
+      <ModalBody>
+        <div className="cb-modal-stack">
+          {(detectedUrls.length > 0 || detectedCodes.length > 0) ? (
+            <div className="cb-cli-helpers" data-testid="web-login-extracted-helpers">
+              {detectedUrls.length > 0 ? (
+                <div className="cb-cli-helper-row">
+                  <span className="cb-cli-helper-label">
+                    {t('webLoginDetectedUrlsLabel')}:
+                  </span>
                   {detectedUrls.map((url) => (
-                    <a
+                    <Link
                       key={url}
                       href={url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="wa-term-url-link"
+                      renderIcon={Launch}
                     >
                       {url}
-                    </a>
+                    </Link>
                   ))}
                 </div>
-              )}
-              {detectedCodes.length > 0 && (
-                <div className="wa-term-helper-row">
-                  <strong>{t('webLoginDetectedCodesLabel')}:</strong>
+              ) : null}
+
+              {detectedCodes.length > 0 ? (
+                <div className="cb-cli-helper-row">
+                  <span className="cb-cli-helper-label">
+                    {t('webLoginDetectedCodesLabel')}:
+                  </span>
                   {detectedCodes.map((code) => (
-                    <span key={code} className="wa-term-code-chip">
-                      <span>{code}</span>
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        style={{ padding: '1px 6px', fontSize: '11px' }}
+                    <span key={code} className="cb-cli-code-chip">
+                      <Tag size="md" type="cyan">
+                        <span className="cb-modal-mono">{code}</span>
+                      </Tag>
+                      <Button
+                        kind="ghost"
+                        size="sm"
+                        renderIcon={copiedCode === code ? Checkmark : Copy}
                         onClick={() => handleCopyCode(code)}
                       >
-                        {copiedCode === code ? t('webLoginCopiedBtn') : t('webLoginCopyCodeBtn')}
-                      </button>
+                        {copiedCode === code
+                          ? t('webLoginCopiedBtn')
+                          : t('webLoginCopyCodeBtn')}
+                      </Button>
                     </span>
                   ))}
                 </div>
-              )}
+              ) : null}
             </div>
-          )}
+          ) : null}
 
           <div
             ref={termRef}
             tabIndex={0}
             role="application"
             aria-label={t('webLoginTerminalAria')}
-            className="wa-term-screen"
+            className="cb-cli-terminal"
             data-testid="web-login-terminal"
             onKeyDown={handleTerminalKeyDown}
             onPaste={handleTerminalPaste}
@@ -415,101 +433,104 @@ export function WebCliLoginModal({
             {session?.screen ? (
               renderTerminalLines(session.screen)
             ) : (
-              <div className="wa-term-line" style={{ color: '#9ca3af' }}>
+              <div className="cb-cli-term-line cb-cli-term-placeholder">
                 {statusText}
               </div>
             )}
           </div>
 
-          <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-            {t('webLoginTerminalHint')}
+          <div className="cb-modal-helper">{t('webLoginTerminalHint')}</div>
+
+          <div className="cb-cli-keys-row">
+            <Button
+              kind="tertiary"
+              size="sm"
+              disabled={!isActive || !sessionId}
+              onClick={() => void dispatchInput({ key: 'enter' })}
+            >
+              Enter
+            </Button>
+            <Button
+              kind="tertiary"
+              size="sm"
+              disabled={!isActive || !sessionId}
+              onClick={() => void dispatchInput({ key: 'tab' })}
+            >
+              Tab
+            </Button>
+            <Button
+              kind="tertiary"
+              size="sm"
+              disabled={!isActive || !sessionId}
+              onClick={() => void dispatchInput({ key: 'escape' })}
+            >
+              Esc
+            </Button>
+            <Button
+              kind="tertiary"
+              size="sm"
+              disabled={!isActive || !sessionId}
+              onClick={() => void dispatchInput({ key: 'ctrl_c' })}
+            >
+              Ctrl+C
+            </Button>
           </div>
 
-          <form onSubmit={handlePasteBarSubmit} className="wa-term-paste-bar">
-            <input
-              type="text"
-              value={pasteInput}
-              onChange={(e) => setPasteInput(e.target.value)}
-              placeholder={t('webLoginPastePlaceholder')}
-              aria-label={t('webLoginPasteAria')}
-              disabled={!isActive || !sessionId}
-              style={{ flex: 1, padding: '5px 8px', fontSize: '12px' }}
-            />
-            <button
+          <form onSubmit={handlePasteBarSubmit} className="cb-cli-paste-form">
+            <div className="cb-cli-paste-input">
+              <TextInput
+                id="cb-cli-paste-input"
+                size="sm"
+                hideLabel
+                labelText={t('webLoginPasteAria')}
+                placeholder={t('webLoginPastePlaceholder')}
+                value={pasteInput}
+                onChange={(e) => setPasteInput(e.target.value)}
+                disabled={!isActive || !sessionId}
+              />
+            </div>
+            <Button
               type="submit"
-              className="btn-sm btn-confirm"
+              kind="primary"
+              size="sm"
+              renderIcon={Send}
               disabled={!isActive || !sessionId || !pasteInput.trim() || sending}
             >
               {t('webLoginPasteSendBtn')}
-            </button>
+            </Button>
           </form>
 
           {session?.status === 'completed' && session.committedSlot ? (
-            <div className="gl-badge ok" style={{ alignSelf: 'flex-start' }}>
-              {t('webLoginSlotSavedHint', { label: session.committedSlot.label })}
-            </div>
+            <InlineNotification
+              kind="success"
+              lowContrast
+              hideCloseButton
+              title={t('webLoginSlotSavedHint', { label: session.committedSlot.label })}
+            />
           ) : null}
 
           {error ? (
-            <div className="gl-form-error" role="alert">
-              {error}
-            </div>
+            <InlineNotification
+              kind="error"
+              lowContrast
+              hideCloseButton
+              title={error}
+            />
           ) : null}
-
-          <div className="wa-term-foot">
-            <div style={{ display: 'inline-flex', gap: '4px', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn-sm"
-                disabled={!isActive || !sessionId}
-                onClick={() => void dispatchInput({ key: 'enter' })}
-              >
-                Enter
-              </button>
-              <button
-                type="button"
-                className="btn-sm"
-                disabled={!isActive || !sessionId}
-                onClick={() => void dispatchInput({ key: 'tab' })}
-              >
-                Tab
-              </button>
-              <button
-                type="button"
-                className="btn-sm"
-                disabled={!isActive || !sessionId}
-                onClick={() => void dispatchInput({ key: 'escape' })}
-              >
-                Esc
-              </button>
-              <button
-                type="button"
-                className="btn-sm"
-                disabled={!isActive || !sessionId}
-                onClick={() => void dispatchInput({ key: 'ctrl_c' })}
-              >
-                Ctrl+C
-              </button>
-            </div>
-
-            <div style={{ display: 'inline-flex', gap: '6px' }}>
-              {isActive ? (
-                <button
-                  type="button"
-                  className="btn-sm btn-danger"
-                  onClick={() => void handleCancelOrClose()}
-                >
-                  {t('webLoginCancelBtn')}
-                </button>
-              ) : (
-                <button type="button" className="btn-sm btn-confirm" onClick={onClose}>
-                  {t('webLoginDoneBtn')}
-                </button>
-              )}
-            </div>
-          </div>
         </div>
-      </div>
-    </div>
+      </ModalBody>
+
+      <ModalFooter>
+        {isActive ? (
+          <Button kind="danger" onClick={() => void handleCancelOrClose()}>
+            {t('webLoginCancelBtn')}
+          </Button>
+        ) : (
+          <Button kind="primary" onClick={onClose}>
+            {t('webLoginDoneBtn')}
+          </Button>
+        )}
+      </ModalFooter>
+    </ComposedModal>
   );
 }

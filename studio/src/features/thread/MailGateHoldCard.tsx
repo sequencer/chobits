@@ -1,20 +1,50 @@
 import { useEffect, useState, type KeyboardEvent } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import {
+  Button,
+  InlineNotification,
+  Layer,
+  Select,
+  SelectItem,
+  Tag,
+  Tile,
+  preview__IconIndicator as IconIndicator,
+} from '@carbon/react';
+import { ChevronDown, ChevronRight, Document } from '@carbon/icons-react';
 import type { AncestorHoldWarningDetails, HoldHashBinding } from '../../api/httpClient';
 import { useStudio, type MailGateDecisionOptions } from '../../api/studioContext';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import { formatMentionHandle, formatVisibleAddress, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
+import {
+  formatMentionHandle,
+  formatVisibleAddress,
+  prettifyPlainTextMentions,
+} from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import type { MailGateHold, ResourceSharePolicy, Thread } from '../../types/models';
+import './thread.scss';
 
 export interface MailGateHoldCardProps {
   hold: MailGateHold;
   canDecide: boolean;
   variant?: 'dashboard' | 'thread';
   thread?: Thread;
+}
+
+function holdIndicatorKind(
+  status: MailGateHold['status'],
+): 'pending' | 'succeeded' | 'failed' | 'unknown' {
+  switch (status) {
+    case 'pending':
+      return 'pending';
+    case 'released':
+      return 'succeeded';
+    case 'rejected':
+      return 'failed';
+    case 'invalidated':
+      return 'unknown';
+  }
 }
 
 export function MailGateHoldCard({
@@ -34,7 +64,8 @@ export function MailGateHoldCard({
   const [grantPolicy, setGrantPolicy] = useState<'' | ResourceSharePolicy>('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [pendingConflict, setPendingConflict] = useState<AncestorHoldWarningDetails | null>(null);
+  const [pendingConflict, setPendingConflict] =
+    useState<AncestorHoldWarningDetails | null>(null);
   const [pendingDecision, setPendingDecision] = useState<{
     action: 'release' | 'reject';
     grantPolicy?: ResourceSharePolicy;
@@ -95,9 +126,10 @@ export function MailGateHoldCard({
     };
   }, [confirmAction]);
 
-  const requestSummary = prettifyPlainTextMentions(hold.payloadPreview.trim() || hold.reason, {
-    mode: 'name-only',
-  });
+  const requestSummary = prettifyPlainTextMentions(
+    hold.payloadPreview.trim() || hold.reason,
+    { mode: 'name-only' },
+  );
   const isDashboard = variant === 'dashboard' && Boolean(thread);
   const isDecided = hold.status !== 'pending';
   const isCollapsed = isDecided && !expanded;
@@ -110,15 +142,15 @@ export function MailGateHoldCard({
         ? tt('mailGateStatusRejected')
         : hold.status === 'invalidated'
           ? tt('mailGateStatusInvalidated')
-          : null;
+          : tt('mailGateStatusPending');
 
   const decidedByLabel = hold.decidedBy ? formatVisibleAddress(hold.decidedBy) : null;
   const decidedAtLabel = hold.decidedAt ? formatLocalDateTime(hold.decidedAt) : null;
   const createdAtLabel = formatLocalDateTime(hold.createdAt);
   const auditTitle =
-    decidedByLabel && decidedAtLabel && statusLabel
+    decidedByLabel && decidedAtLabel
       ? `${statusLabel} · ${decidedByLabel} · ${decidedAtLabel}`
-      : (statusLabel ?? undefined);
+      : statusLabel;
 
   const handleMainClick = () => {
     if (isDashboard) {
@@ -138,290 +170,146 @@ export function MailGateHoldCard({
     }
   };
 
-  const content = (
-    <div className="gl-dash-row-content">
-      <div className="gl-gate-silent-title">
+  const isMainInteractive = Boolean(isDashboard && thread) || isDecided;
+
+  const mainContent = (
+    <>
+      <div className="cb-hold-title-line">
+        <IconIndicator kind={holdIndicatorKind(hold.status)} label={statusLabel} />
         <IdentityBadge address={hold.sender} alwaysFull />
-        <span className="gl-gate-silent-verb">{ts('inboxGateWantsToAccess')}</span>
+        <span className="cb-hold-verb">{ts('inboxGateWantsToAccess')}</span>
         <IdentityBadge address={hold.recipient} alwaysFull />
       </div>
 
       {!isCollapsed && (
         <>
-          <div className="gl-gate-silent-what" title={requestSummary}>
+          <div className="cb-hold-summary" title={requestSummary}>
             {requestSummary}
           </div>
 
-          <div className="gl-gate-silent-meta">
+          <div className="cb-hold-meta">
             <time
-              className="gl-gate-silent-time mono"
+              className="cb-hold-time mono"
               title={ts('inboxGateSentAt', { time: createdAtLabel })}
             >
               {createdAtLabel}
             </time>
 
             {isDashboard && thread && (
-              <span className="gl-gate-silent-thread">
-                <span className="mono">#{thread.iid}</span> {thread.title}
-              </span>
+              <Tag type="cool-gray" size="sm">
+                #{thread.iid} {thread.title}
+              </Tag>
             )}
 
             {variant === 'thread' &&
               hold.attachmentPaths.length > 0 &&
               hold.attachmentPaths.map((path) => (
-                <button
+                <Button
                   key={path}
-                  type="button"
-                  className="gl-gate-silent-att-link mono"
+                  kind="ghost"
+                  size="sm"
+                  renderIcon={Document}
                   onClick={(e) => {
                     e.stopPropagation();
                     openAttachmentInEditor(hold.threadId, path);
                   }}
                 >
                   {path}
-                </button>
+                </Button>
               ))}
           </div>
         </>
       )}
-    </div>
+    </>
   );
 
-  const isMainInteractive = Boolean(isDashboard && thread) || isDecided;
-
   return (
-    <div
-      className={`gl-dash-row gl-gate-silent-row status-${hold.status}${
-        variant === 'thread' ? ' in-thread' : ''
-      }${isCollapsed ? ' is-collapsed' : ''}${
-        activeConfirm ? ` is-confirming confirm-${activeConfirm}` : ''
-      }`}
-      data-mail-hold-id={hold.id}
-    >
-      {isMainInteractive ? (
-        <div
-          className="gl-dash-row-main clickable"
-          role="button"
-          tabIndex={0}
-          aria-expanded={!isDashboard && isDecided ? expanded : undefined}
-          title={
-            isDashboard && thread
-              ? ts('inboxGateOpenThreadTitle', {
-                  iid: thread.iid,
-                  seq: hold.triggeredBySeq,
-                })
-              : auditTitle
-          }
-          onClick={handleMainClick}
-          onKeyDown={handleMainKeyDown}
-        >
-          {content}
-        </div>
-      ) : (
-        <div className="gl-dash-row-main">{content}</div>
-      )}
-
-      <div className="gl-dash-actions">
-        {errorMessage && (
-          <div
-            className="gl-gate-error-banner"
-            style={{ fontSize: 12, color: 'var(--danger-fg, #b42318)', marginBottom: 6 }}
-          >
-            {tt('mailGateDecisionFailed', { error: errorMessage })}
-          </div>
-        )}
-        {hold.status === 'pending' ? (
-          allowedToDecide ? (
-            pendingConflict ? (
-              <div
-                key={`conflict-${pendingConflict.code}`}
-                className="gl-gate-confirm-bar is-release"
-                role="group"
-                style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <strong style={{ fontSize: 12 }}>
-                  {pendingConflict.code === 'unapproved_ancestor_holds'
-                    ? tt('mailGateAncestorUnapprovedTitle')
-                    : tt('mailGateAncestorRejectedTitle')}
-                </strong>
-                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {tt('mailGateAncestorDesc', {
-                    count: pendingConflict.ancestor_holds.length,
-                  })}
-                </span>
-                <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
-                  {pendingConflict.ancestor_holds.map((anc) => (
-                    <li key={anc.hold_id}>
-                      <strong>{formatVisibleAddress(anc.sender)}</strong> ({anc.reason}):{' '}
-                      {prettifyPlainTextMentions(anc.payload_preview, { mode: 'name-only' })}
-                    </li>
-                  ))}
-                </ul>
-                <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-                  <button
-                    type="button"
-                    className="gl-btn gl-btn-sm gl-gate-silent-btn is-cancel"
-                    disabled={submitting}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setPendingConflict(null);
-                      setPendingDecision(null);
-                      setConfirmedAncestors([]);
-                    }}
-                  >
-                    {tt('mailGateAncestorCancelBtn')}
-                  </button>
-                  <button
-                    type="button"
-                    className="gl-btn gl-btn-sm gl-gate-confirm-btn is-release"
-                    disabled={submitting}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (!pendingDecision) return;
-                      const mergedMap = new Map<string, HoldHashBinding>(
-                        confirmedAncestors.map((b) => [b.hold_id, b]),
-                      );
-                      if (pendingConflict.code === 'unapproved_ancestor_holds') {
-                        for (const anc of pendingConflict.ancestor_holds) {
-                          mergedMap.set(anc.hold_id, {
-                            hold_id: anc.hold_id,
-                            revision: anc.revision,
-                            content_hash: anc.content_hash,
-                            recipients_hash: anc.recipients_hash,
-                            attachments_hash: anc.attachments_hash,
-                          });
-                        }
-                      }
-                      const nextBindings = Array.from(mergedMap.values());
-                      setConfirmedAncestors(nextBindings);
-                      void submitDecision(pendingDecision.action, pendingDecision.grantPolicy, {
-                        confirmAncestorApproval: nextBindings.length > 0,
-                        confirmedAncestorHolds: nextBindings,
-                        confirmRejectedAncestors:
-                          pendingConflict.code === 'rejected_ancestor_holds',
-                      });
-                    }}
-                  >
-                    {tt('mailGateAncestorConfirmBtn')}
-                  </button>
-                </div>
-              </div>
-            ) : activeConfirm === null ? (
-              <div key="idle" className="gl-gate-actions-group">
-                <button
-                  type="button"
-                  className="gl-btn gl-btn-sm gl-gate-silent-btn is-reject"
-                  disabled={submitting}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setConfirmAction('reject');
-                  }}
-                >
-                  {ts('inboxGateRejectBtn')}
-                </button>
-                <button
-                  type="button"
-                  className="gl-btn gl-btn-sm gl-gate-silent-btn is-approve"
-                  disabled={submitting}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setConfirmAction('release');
-                  }}
-                >
-                  {ts('inboxGateApproveBtn')}
-                </button>
-              </div>
-            ) : (
-              <div
-                key={activeConfirm}
-                className={`gl-gate-confirm-bar is-${activeConfirm}`}
-                role="group"
-                aria-label={
-                  activeConfirm === 'release'
-                    ? ts('inboxGateConfirmApprovePrompt')
-                    : ts('inboxGateConfirmRejectPrompt')
-                }
-              >
-                <span className="gl-gate-confirm-text">
-                  {activeConfirm === 'release'
-                    ? ts('inboxGateConfirmApprovePrompt')
-                    : ts('inboxGateConfirmRejectPrompt')}
-                </span>
-                {activeConfirm === 'release' && (
-                  <select
-                    className="gl-gate-policy-select"
-                    aria-label={ts('inboxGateApprovePolicyAria')}
-                    value={grantPolicy}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) =>
-                      setGrantPolicy(e.target.value as '' | ResourceSharePolicy)
-                    }
-                  >
-                    <option value="">{ts('inboxGateApproveOnce')}</option>
-                    <option value="1d">{ts('settingsResPolicy1d')}</option>
-                    <option value="1w">{ts('settingsResPolicy1w')}</option>
-                    <option value="1m">{ts('settingsResPolicy1m')}</option>
-                    <option value="3m">{ts('settingsResPolicy3m')}</option>
-                    <option value="1y">{ts('settingsResPolicy1y')}</option>
-                    <option value="permanent">{ts('settingsResPolicyPermanent')}</option>
-                  </select>
-                )}
-                <button
-                  type="button"
-                  className="gl-btn gl-btn-sm gl-gate-silent-btn is-cancel"
-                  disabled={submitting}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setConfirmAction(null);
-                  }}
-                >
-                  {ts('inboxGateCancelBtn')}
-                </button>
-                <button
-                  type="button"
-                  className={`gl-btn gl-btn-sm gl-gate-confirm-btn is-${activeConfirm}`}
-                  disabled={submitting}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const action = activeConfirm;
-                    const chosenPolicy =
-                      action === 'release' && grantPolicy ? grantPolicy : undefined;
-                    void submitDecision(action, chosenPolicy);
-                  }}
-                >
-                  {activeConfirm === 'release'
-                    ? ts('inboxGateConfirmApproveBtn')
-                    : ts('inboxGateConfirmRejectBtn')}
-                </button>
-              </div>
-            )
-          ) : (
-            <span
-              className="gl-gate-silent-readonly"
+    <Layer>
+      <Tile
+        className={`cb-hold-card status-${hold.status}${
+          variant === 'thread' ? ' in-thread' : ''
+        }${isCollapsed ? ' is-collapsed' : ''}`}
+        data-mail-hold-id={hold.id}
+        data-devtools-hold-id={hold.id}
+      >
+        <div className="cb-hold-top">
+          {isMainInteractive ? (
+            <div
+              className="cb-hold-main is-clickable"
+              role="button"
+              tabIndex={0}
+              aria-expanded={!isDashboard && isDecided ? expanded : undefined}
               title={
-                hold.approvers && hold.approvers.length > 0
-                  ? `${ts('inboxGateApproversLabel')} ${hold.approvers
-                      .map((a) => formatMentionHandle(a))
-                      .join(', ')}`
-                  : undefined
+                isDashboard && thread
+                  ? ts('inboxGateOpenThreadTitle', {
+                      iid: thread.iid,
+                      seq: hold.triggeredBySeq,
+                    })
+                  : auditTitle
               }
+              onClick={handleMainClick}
+              onKeyDown={handleMainKeyDown}
             >
-              {hold.approvers && hold.approvers.length > 0
-                ? ts('inboxGateWaitingOwner')
-                : tc('permRead')}
-            </span>
-          )
-        ) : (
-          statusLabel && (
-            <button
-              type="button"
-              className="gl-gate-silent-toggle"
-              aria-expanded={expanded}
-              title={auditTitle}
-              onClick={() => setExpanded((prev) => !prev)}
-            >
-              <span>
+              {mainContent}
+            </div>
+          ) : (
+            <div className="cb-hold-main">{mainContent}</div>
+          )}
+
+          <div className="cb-hold-actions-col">
+            {hold.status === 'pending' ? (
+              allowedToDecide ? (
+                !pendingConflict && activeConfirm === null ? (
+                  <div className="cb-hold-btn-row">
+                    <Button
+                      kind="danger--tertiary"
+                      size="sm"
+                      disabled={submitting}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setConfirmAction('reject');
+                      }}
+                    >
+                      {ts('inboxGateRejectBtn')}
+                    </Button>
+                    <Button
+                      kind="primary"
+                      size="sm"
+                      disabled={submitting}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setConfirmAction('release');
+                      }}
+                    >
+                      {ts('inboxGateApproveBtn')}
+                    </Button>
+                  </div>
+                ) : null
+              ) : (
+                <span
+                  className="cb-hold-readonly"
+                  title={
+                    hold.approvers && hold.approvers.length > 0
+                      ? `${ts('inboxGateApproversLabel')} ${hold.approvers
+                          .map((a) => formatMentionHandle(a))
+                          .join(', ')}`
+                      : undefined
+                  }
+                >
+                  {hold.approvers && hold.approvers.length > 0
+                    ? ts('inboxGateWaitingOwner')
+                    : tc('permRead')}
+                </span>
+              )
+            ) : (
+              <Button
+                kind="ghost"
+                size="sm"
+                renderIcon={isCollapsed ? ChevronRight : ChevronDown}
+                aria-expanded={expanded}
+                title={auditTitle}
+                onClick={() => setExpanded((prev) => !prev)}
+              >
                 {isCollapsed
                   ? statusLabel
                   : `${statusLabel}${
@@ -429,16 +317,178 @@ export function MailGateHoldCard({
                         ? ` · ${decidedByLabel} · ${decidedAtLabel}`
                         : ''
                     }`}
-              </span>
-              {isCollapsed ? (
-                <ChevronRight size={13} aria-hidden="true" />
-              ) : (
-                <ChevronDown size={13} aria-hidden="true" />
-              )}
-            </button>
-          )
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {errorMessage && (
+          <InlineNotification
+            kind="error"
+            lowContrast
+            hideCloseButton
+            title={tt('mailGateDecisionFailed', { error: errorMessage })}
+          />
         )}
-      </div>
-    </div>
+
+        {hold.status === 'pending' && allowedToDecide && activeConfirm !== null && !pendingConflict && (
+          <div
+            className="cb-hold-confirm-bar"
+            role="group"
+            aria-label={
+              activeConfirm === 'release'
+                ? ts('inboxGateConfirmApprovePrompt')
+                : ts('inboxGateConfirmRejectPrompt')
+            }
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span className="cb-hold-confirm-text">
+              {activeConfirm === 'release'
+                ? ts('inboxGateConfirmApprovePrompt')
+                : ts('inboxGateConfirmRejectPrompt')}
+            </span>
+
+            {activeConfirm === 'release' && (
+              <Layer>
+                <div className="cb-hold-policy-select">
+                  <Select
+                    id={`hold-policy-${hold.id}`}
+                    labelText={ts('inboxGateApprovePolicyAria')}
+                    hideLabel
+                    size="sm"
+                    inline
+                    value={grantPolicy}
+                    onChange={(e) =>
+                      setGrantPolicy(e.target.value as '' | ResourceSharePolicy)
+                    }
+                  >
+                    <SelectItem value="" text={ts('inboxGateApproveOnce')} />
+                    <SelectItem value="1d" text={ts('settingsResPolicy1d')} />
+                    <SelectItem value="1w" text={ts('settingsResPolicy1w')} />
+                    <SelectItem value="1m" text={ts('settingsResPolicy1m')} />
+                    <SelectItem value="3m" text={ts('settingsResPolicy3m')} />
+                    <SelectItem value="1y" text={ts('settingsResPolicy1y')} />
+                    <SelectItem
+                      value="permanent"
+                      text={ts('settingsResPolicyPermanent')}
+                    />
+                  </Select>
+                </div>
+              </Layer>
+            )}
+
+            <div className="cb-hold-btn-row">
+              <Button
+                kind="ghost"
+                size="sm"
+                disabled={submitting}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmAction(null);
+                }}
+              >
+                {ts('inboxGateCancelBtn')}
+              </Button>
+              <Button
+                kind={activeConfirm === 'release' ? 'primary' : 'danger'}
+                size="sm"
+                disabled={submitting}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const action = activeConfirm;
+                  const chosenPolicy =
+                    action === 'release' && grantPolicy ? grantPolicy : undefined;
+                  void submitDecision(action, chosenPolicy);
+                }}
+              >
+                {activeConfirm === 'release'
+                  ? ts('inboxGateConfirmApproveBtn')
+                  : ts('inboxGateConfirmRejectBtn')}
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {hold.status === 'pending' && allowedToDecide && pendingConflict && (
+          <div
+            className="cb-hold-conflict"
+            role="group"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <InlineNotification
+              kind="warning"
+              lowContrast
+              hideCloseButton
+              title={
+                pendingConflict.code === 'unapproved_ancestor_holds'
+                  ? tt('mailGateAncestorUnapprovedTitle')
+                  : tt('mailGateAncestorRejectedTitle')
+              }
+              subtitle={tt('mailGateAncestorDesc', {
+                count: pendingConflict.ancestor_holds.length,
+              })}
+            />
+
+            <ul className="cb-hold-conflict-list">
+              {pendingConflict.ancestor_holds.map((anc) => (
+                <li key={anc.hold_id}>
+                  <strong>{formatVisibleAddress(anc.sender)}</strong> ({anc.reason}):{' '}
+                  {prettifyPlainTextMentions(anc.payload_preview, { mode: 'name-only' })}
+                </li>
+              ))}
+            </ul>
+
+            <div className="cb-hold-conflict-actions">
+              <Button
+                kind="secondary"
+                size="sm"
+                disabled={submitting}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPendingConflict(null);
+                  setPendingDecision(null);
+                  setConfirmedAncestors([]);
+                }}
+              >
+                {tt('mailGateAncestorCancelBtn')}
+              </Button>
+              <Button
+                kind="primary"
+                size="sm"
+                disabled={submitting}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!pendingDecision) return;
+                  const mergedMap = new Map<string, HoldHashBinding>(
+                    confirmedAncestors.map((b) => [b.hold_id, b]),
+                  );
+                  if (pendingConflict.code === 'unapproved_ancestor_holds') {
+                    for (const anc of pendingConflict.ancestor_holds) {
+                      mergedMap.set(anc.hold_id, {
+                        hold_id: anc.hold_id,
+                        revision: anc.revision,
+                        content_hash: anc.content_hash,
+                        recipients_hash: anc.recipients_hash,
+                        attachments_hash: anc.attachments_hash,
+                      });
+                    }
+                  }
+                  const nextBindings = Array.from(mergedMap.values());
+                  setConfirmedAncestors(nextBindings);
+                  void submitDecision(pendingDecision.action, pendingDecision.grantPolicy, {
+                    confirmAncestorApproval: nextBindings.length > 0,
+                    confirmedAncestorHolds: nextBindings,
+                    confirmRejectedAncestors:
+                      pendingConflict.code === 'rejected_ancestor_holds',
+                  });
+                }}
+              >
+                {tt('mailGateAncestorConfirmBtn')}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Tile>
+    </Layer>
   );
 }

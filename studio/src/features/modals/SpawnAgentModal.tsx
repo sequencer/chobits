@@ -1,9 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
+import {
+  InlineNotification,
+  Select,
+  SelectItem,
+  TextInput,
+} from '@carbon/react';
+import { TearsheetNarrow } from '@carbon/ibm-products';
 import { useStudio } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import type { SpawnAgentInput, WorkerAccountSlot, WorkerResource } from '../../types/models';
+import './modals.scss';
 
 export function getMatchingWorkerAccountSlots(
   workerAccounts: readonly WorkerAccountSlot[],
@@ -58,6 +66,7 @@ export function SpawnAgentFields({
   onSandboxModeChange,
   error,
 }: SpawnAgentFieldsProps) {
+  const uid = useId();
   const t = useSliceT(SHELL_MESSAGES);
   const { workerResources, workerAccounts } = useStudio();
   const selectedWorker = workerResources.find((w) => w.address === workerAddress) ?? null;
@@ -84,137 +93,133 @@ export function SpawnAgentFields({
 
   if (workerResources.length === 0) {
     return (
-      <div className="gl-spawn-empty-warn" role="status">
-        {t('spawnAgentNoWorkers')}
-      </div>
+      <InlineNotification
+        kind="warning"
+        lowContrast
+        hideCloseButton
+        title={t('spawnAgentNoWorkers')}
+      />
     );
   }
 
   return (
-    <div className="gl-spawn-fields">
-      <label className="gl-field-col">
-        <span className="gl-field-label">{t('spawnAgentWorkerLabel')}</span>
-        <select
-          value={workerAddress}
-          disabled={workerReadOnly}
-          onChange={(e) => {
-            const nextAddr = e.target.value;
-            onWorkerAddressChange(nextAddr);
-            onAccountSlotIdChange?.('');
-            const nextWorker = workerResources.find((w) => w.address === nextAddr);
-            if (nextWorker?.defaultModel) {
-              onModelChange(nextWorker.defaultModel);
-            }
-          }}
-        >
-          {workerResources.map((w) => (
-            <option key={w.address} value={w.address}>
-              {w.name} ({w.harness}@{w.site})
-              {w.defaultModel ? ` · ${w.defaultModel}` : ''}
-            </option>
-          ))}
-        </select>
-      </label>
+    <div className="cb-spawn-fields">
+      <Select
+        id={`${uid}-worker`}
+        labelText={t('spawnAgentWorkerLabel')}
+        size="sm"
+        value={workerAddress}
+        disabled={workerReadOnly}
+        onChange={(e) => {
+          const nextAddr = e.target.value;
+          onWorkerAddressChange(nextAddr);
+          onAccountSlotIdChange?.('');
+          const nextWorker = workerResources.find((w) => w.address === nextAddr);
+          if (nextWorker?.defaultModel) {
+            onModelChange(nextWorker.defaultModel);
+          }
+        }}
+      >
+        {workerResources.map((w) => (
+          <SelectItem
+            key={w.address}
+            value={w.address}
+            text={`${w.name} (${w.harness}@${w.site})${w.defaultModel ? ` · ${w.defaultModel}` : ''}`}
+          />
+        ))}
+      </Select>
 
       {onAccountSlotIdChange && matchingSlots.length > 0 ? (
-        <label className="gl-field-col">
-          <span className="gl-field-label">{t('spawnAgentAccountSlotLabel')}</span>
-          <select
-            data-testid="agent-account-slot-select"
-            value={accountSlotId}
-            onChange={(e) => onAccountSlotIdChange(e.target.value)}
-          >
-            <option value="">
-              {t('spawnAgentAccountSlotAuto', { count: readyAllowedCount })}
-            </option>
-            {matchingSlots.map((slot) => {
-              const selectable = isSlotSelectableForSpawn(slot);
-              const reason = selectable ? null : getSlotDisabledReason(slot);
-              const ownerShort = parseIdentityAddress(slot.ownerAddress).name || slot.ownerAddress;
-              const baseLabel = t('spawnAgentAccountSlotOption', {
-                label: slot.label,
-                pct: Math.max(0, Math.min(100, Math.round(slot.remainingPct))),
-                owner: ownerShort,
-              });
-              return (
-                <option key={slot.id} value={slot.id} disabled={!selectable}>
-                  {reason ? `${baseLabel} ${reason}` : baseLabel}
-                </option>
-              );
-            })}
-          </select>
-        </label>
+        <Select
+          id={`${uid}-account-slot`}
+          labelText={t('spawnAgentAccountSlotLabel')}
+          size="sm"
+          data-testid="agent-account-slot-select"
+          value={accountSlotId}
+          onChange={(e) => onAccountSlotIdChange(e.target.value)}
+        >
+          <SelectItem
+            value=""
+            text={t('spawnAgentAccountSlotAuto', { count: readyAllowedCount })}
+          />
+          {matchingSlots.map((slot) => {
+            const selectable = isSlotSelectableForSpawn(slot);
+            const reason = selectable ? null : getSlotDisabledReason(slot);
+            const ownerShort = parseIdentityAddress(slot.ownerAddress).name || slot.ownerAddress;
+            const baseLabel = t('spawnAgentAccountSlotOption', {
+              label: slot.label,
+              pct: Math.max(0, Math.min(100, Math.round(slot.remainingPct))),
+              owner: ownerShort,
+            });
+            return (
+              <SelectItem
+                key={slot.id}
+                value={slot.id}
+                disabled={!selectable}
+                text={reason ? `${baseLabel} ${reason}` : baseLabel}
+              />
+            );
+          })}
+        </Select>
       ) : null}
 
-      <label className="gl-field-col">
-        <span className="gl-field-label">
-          {t('spawnAgentNameLabel')}{' '}
-          <span className="gl-field-opt">{t('optionalTag')}</span>
-        </span>
-        <input
-          type="text"
-          value={name}
-          onChange={(e) => onNameChange(e.target.value)}
-          placeholder={t('spawnAgentNamePlaceholder')}
+      <TextInput
+        id={`${uid}-name`}
+        size="sm"
+        labelText={`${t('spawnAgentNameLabel')} ${t('optionalTag')}`}
+        value={name}
+        onChange={(e) => onNameChange(e.target.value)}
+        placeholder={t('spawnAgentNamePlaceholder')}
+        helperText={t('spawnAgentNameHint')}
+      />
+
+      <div className="cb-spawn-two-col">
+        <TextInput
+          id={`${uid}-model`}
+          size="sm"
+          labelText={`${t('spawnAgentModelLabel')} ${t('optionalTag')}`}
+          value={model}
+          onChange={(e) => onModelChange(e.target.value)}
+          placeholder={selectedWorker?.defaultModel ?? t('spawnAgentModelPlaceholder')}
         />
-        <span className="gl-field-hint">{t('spawnAgentNameHint')}</span>
-      </label>
 
-      <div className="gl-spawn-two-col">
-        <label className="gl-field-col">
-          <span className="gl-field-label">
-            {t('spawnAgentModelLabel')}{' '}
-            <span className="gl-field-opt">{t('optionalTag')}</span>
-          </span>
-          <input
-            type="text"
-            value={model}
-            onChange={(e) => onModelChange(e.target.value)}
-            placeholder={
-              selectedWorker?.defaultModel ?? t('spawnAgentModelPlaceholder')
-            }
-          />
-        </label>
-
-        <label className="gl-field-col">
-          <span className="gl-field-label">{t('spawnAgentEffortLabel')}</span>
-          <select
-            value={reasoningEffort}
-            onChange={(e) => onReasoningEffortChange(e.target.value)}
-          >
-            <option value="">{t('spawnAgentEffortDefault')}</option>
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
-          </select>
-        </label>
+        <Select
+          id={`${uid}-effort`}
+          size="sm"
+          labelText={t('spawnAgentEffortLabel')}
+          value={reasoningEffort}
+          onChange={(e) => onReasoningEffortChange(e.target.value)}
+        >
+          <SelectItem value="" text={t('spawnAgentEffortDefault')} />
+          <SelectItem value="low" text="low" />
+          <SelectItem value="medium" text="medium" />
+          <SelectItem value="high" text="high" />
+        </Select>
       </div>
 
-      <label className="gl-field-col">
-        <span className="gl-field-label">{t('spawnAgentPermissionLabel')}</span>
-        <select
-          data-testid="agent-permission-select"
-          value={sandboxMode}
-          onChange={(e) => onSandboxModeChange?.(e.target.value)}
-        >
-          <option value="">{t('spawnAgentPermissionDefault')}</option>
-          <option value="read-only">{t('spawnAgentPermissionReadOnly')}</option>
-          <option value="workspace-write">{t('spawnAgentPermissionWorkspaceWrite')}</option>
-          <option value="full-access">{t('spawnAgentPermissionFullAccess')}</option>
-          {sandboxMode &&
-          sandboxMode !== 'read-only' &&
-          sandboxMode !== 'workspace-write' &&
-          sandboxMode !== 'full-access' ? (
-            <option value={sandboxMode}>{sandboxMode}</option>
-          ) : null}
-        </select>
-      </label>
+      <Select
+        id={`${uid}-permission`}
+        size="sm"
+        labelText={t('spawnAgentPermissionLabel')}
+        data-testid="agent-permission-select"
+        value={sandboxMode}
+        onChange={(e) => onSandboxModeChange?.(e.target.value)}
+      >
+        <SelectItem value="" text={t('spawnAgentPermissionDefault')} />
+        <SelectItem value="read-only" text={t('spawnAgentPermissionReadOnly')} />
+        <SelectItem value="workspace-write" text={t('spawnAgentPermissionWorkspaceWrite')} />
+        <SelectItem value="full-access" text={t('spawnAgentPermissionFullAccess')} />
+        {sandboxMode &&
+        sandboxMode !== 'read-only' &&
+        sandboxMode !== 'workspace-write' &&
+        sandboxMode !== 'full-access' ? (
+          <SelectItem value={sandboxMode} text={sandboxMode} />
+        ) : null}
+      </Select>
 
-      {error && (
-        <div className="gl-form-error" role="alert">
-          {error}
-        </div>
-      )}
+      {error ? (
+        <InlineNotification kind="error" lowContrast hideCloseButton title={error} />
+      ) : null}
     </div>
   );
 }
@@ -252,17 +257,6 @@ export function SpawnAgentModal() {
     setSubmitting(false);
     setError(null);
   }, [spawnAgentModalOpen, workerResources]);
-
-  useEffect(() => {
-    if (!spawnAgentModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        closeSpawnAgentModal();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [spawnAgentModalOpen, closeSpawnAgentModal]);
 
   if (!spawnAgentModalOpen) return null;
 
@@ -309,57 +303,45 @@ export function SpawnAgentModal() {
   };
 
   return (
-    <div
-      className="overlay center"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="spawnAgentModalTitle"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) {
-          closeSpawnAgentModal();
-        }
-      }}
+    <TearsheetNarrow
+      open={spawnAgentModalOpen}
+      onClose={closeSpawnAgentModal}
+      hasCloseIcon
+      closeIconDescription={tc('close')}
+      title={t('spawnAgentModalTitle')}
+      label={t('spawnAgentWorkerLabel')}
+      actions={[
+        {
+          kind: 'secondary',
+          label: t('spawnAgentCancelBtn'),
+          onClick: closeSpawnAgentModal,
+        },
+        {
+          kind: 'primary',
+          label: t('spawnAgentSubmitBtn'),
+          disabled: submitting || workerResources.length === 0,
+          loading: submitting,
+          onClick: () => void handleSubmit(),
+        },
+      ]}
     >
-      <div className="modal" style={{ maxWidth: 480 }}>
-        <div className="modal-head">
-          <strong id="spawnAgentModalTitle">{t('spawnAgentModalTitle')}</strong>
-          <button type="button" className="btn-sm" onClick={closeSpawnAgentModal}>
-            {tc('close')}
-          </button>
-        </div>
-
-        <div className="modal-body">
-          <SpawnAgentFields
-            workerAddress={workerAddress}
-            onWorkerAddressChange={setWorkerAddress}
-            accountSlotId={accountSlotId}
-            onAccountSlotIdChange={setAccountSlotId}
-            name={name}
-            onNameChange={setName}
-            model={model}
-            onModelChange={setModel}
-            reasoningEffort={reasoningEffort}
-            onReasoningEffortChange={setReasoningEffort}
-            sandboxMode={sandboxMode}
-            onSandboxModeChange={setSandboxMode}
-            error={error}
-          />
-
-          <div className="gl-modal-footer-end">
-            <button type="button" onClick={closeSpawnAgentModal}>
-              {t('spawnAgentCancelBtn')}
-            </button>
-            <button
-              type="button"
-              className="btn-confirm"
-              disabled={submitting || workerResources.length === 0}
-              onClick={() => void handleSubmit()}
-            >
-              {t('spawnAgentSubmitBtn')}
-            </button>
-          </div>
-        </div>
+      <div className="cb-spawn-tearsheet-body">
+        <SpawnAgentFields
+          workerAddress={workerAddress}
+          onWorkerAddressChange={setWorkerAddress}
+          accountSlotId={accountSlotId}
+          onAccountSlotIdChange={setAccountSlotId}
+          name={name}
+          onNameChange={setName}
+          model={model}
+          onModelChange={setModel}
+          reasoningEffort={reasoningEffort}
+          onReasoningEffortChange={setReasoningEffort}
+          sandboxMode={sandboxMode}
+          onSandboxModeChange={setSandboxMode}
+          error={error}
+        />
       </div>
-    </div>
+    </TearsheetNarrow>
   );
 }

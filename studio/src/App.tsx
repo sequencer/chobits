@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { CSSProperties, JSX } from 'react';
-import { X } from 'lucide-react';
+import {
+  Button,
+  Content,
+  Form,
+  GlobalTheme,
+  IconButton,
+  InlineNotification,
+  Stack,
+  TextInput,
+  Tile,
+} from '@carbon/react';
+import { Close } from '@carbon/icons-react';
+import { NoDataEmptyState } from '@carbon/ibm-products';
 import { StudioProvider } from './api/studioStore';
 import { useStudio } from './api/studioContext';
 import { I18nProvider, useI18n, useSliceT } from './i18n';
@@ -14,6 +26,7 @@ import { InboxDashboard } from './features/dashboard/InboxDashboard';
 import { StudioEditorPane } from './features/editor/StudioEditorPane';
 import { NewProjectModal } from './features/modals/NewProjectModal';
 import { NewThreadModal } from './features/modals/NewThreadModal';
+import { SpawnAgentModal } from './features/modals/SpawnAgentModal';
 import { GlobalWikiDashboard } from './features/projects/GlobalWikiDashboard';
 import { ProjectDashboard } from './features/projects/ProjectDashboard';
 import { ProjectWikiPage } from './features/projects/ProjectWikiPage';
@@ -40,6 +53,7 @@ import {
 
 function StudioShell(): JSX.Element {
   const {
+    theme,
     bootstrapSettled,
     authState,
     completeOnboarding,
@@ -60,6 +74,7 @@ function StudioShell(): JSX.Element {
     toggleRightPanelMode,
   } = useStudio();
 
+  const carbonTheme = theme === 'dark' ? 'g100' : 'white';
   const { tc } = useI18n();
   const tp = useSliceT(PANEL_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
@@ -220,15 +235,14 @@ function StudioShell(): JSX.Element {
   const mobileSheetBar = isMobile ? (
     <div className="gl-mobile-sheet-bar">
       <span className="gl-mobile-sheet-title">{mobileSheetTitle}</span>
-      <button
-        type="button"
-        className="gl-icon-btn"
+      <IconButton
+        kind="ghost"
+        size="sm"
+        label={ts('topbarClosePanel')}
         onClick={closeMobilePanels}
-        aria-label={ts('topbarClosePanel')}
-        title={ts('topbarClosePanel')}
       >
-        <X size={16} />
-      </button>
+        <Close size={16} />
+      </IconButton>
     </div>
   ) : null;
 
@@ -261,127 +275,97 @@ function StudioShell(): JSX.Element {
 
   if (authState.kind === 'unmapped') {
     return (
-      <div
-        className="gl-auth-screen"
-        data-studio-settled={bootstrapSettled ? 'true' : 'false'}
-        style={{
-          minHeight: '100vh',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          padding: '24px',
-          background: 'var(--bg-canvas)',
-          color: 'var(--text-primary)',
-        }}
-      >
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setOnboardError(null);
-            setOnboardBusy(true);
-            const err = await completeOnboarding(onboardHandle, onboardDisplay);
-            setOnboardBusy(false);
-            if (err) {
-              setOnboardError(err);
-            }
-          }}
-          style={{
-            width: '100%',
-            maxWidth: '400px',
-            padding: '24px',
-            borderRadius: '8px',
-            border: '1px solid var(--border-subtle)',
-            background: 'var(--bg-surface)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '12px',
-          }}
+      <GlobalTheme theme={carbonTheme}>
+        <div
+          className="gl-auth-screen cb-auth-screen"
+          data-studio-settled={bootstrapSettled ? 'true' : 'false'}
         >
-          <h2 style={{ margin: 0, fontSize: '18px' }}>Complete Your Chobits Account</h2>
-          <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-muted)' }}>
-            Choose a local handle for this site. Your identity is verified by your site proxy
-            {authState.subject ? ` (${authState.subject})` : ''}.
-          </p>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
-            <span>Handle</span>
-            <input
-              type="text"
-              required
-              placeholder="alice"
-              value={onboardHandle}
-              onChange={(e) => setOnboardHandle(e.target.value)}
-              className="gl-input"
-            />
-          </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
-            <span>Display Name</span>
-            <input
-              type="text"
-              placeholder="Alice"
-              value={onboardDisplay}
-              onChange={(e) => setOnboardDisplay(e.target.value)}
-              className="gl-input"
-            />
-          </label>
-          {onboardError && (
-            <div style={{ fontSize: '12px', color: 'var(--danger-fg, #e5534b)' }}>
-              {onboardError}
-            </div>
-          )}
-          <button type="submit" className="gl-btn gl-btn-primary" disabled={onboardBusy}>
-            {onboardBusy ? 'Creating account...' : 'Create account'}
-          </button>
-        </form>
-      </div>
+          <Tile className="cb-auth-tile">
+            <Form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setOnboardError(null);
+                setOnboardBusy(true);
+                const err = await completeOnboarding(onboardHandle, onboardDisplay);
+                setOnboardBusy(false);
+                if (err) {
+                  setOnboardError(err);
+                }
+              }}
+            >
+              <Stack gap={5}>
+                <div>
+                  <h1 className="cb-auth-heading">Complete Your Chobits Account</h1>
+                  <p className="cb-auth-subtitle">
+                    Choose a local handle for this site. Your identity is verified by your site
+                    proxy
+                    {authState.subject ? ` (${authState.subject})` : ''}.
+                  </p>
+                </div>
+
+                <TextInput
+                  id="chobits-onboard-handle"
+                  labelText="Handle"
+                  placeholder="alice"
+                  required
+                  value={onboardHandle}
+                  onChange={(e) => setOnboardHandle(e.target.value)}
+                />
+
+                <TextInput
+                  id="chobits-onboard-display"
+                  labelText="Display Name"
+                  placeholder="Alice"
+                  value={onboardDisplay}
+                  onChange={(e) => setOnboardDisplay(e.target.value)}
+                />
+
+                {onboardError && (
+                  <InlineNotification
+                    kind="error"
+                    lowContrast
+                    hideCloseButton
+                    title="Error"
+                    subtitle={onboardError}
+                  />
+                )}
+
+                <Button type="submit" disabled={onboardBusy}>
+                  {onboardBusy ? 'Creating account...' : 'Create account'}
+                </Button>
+              </Stack>
+            </Form>
+          </Tile>
+        </div>
+      </GlobalTheme>
     );
   }
 
   if (authState.kind === 'unauthorized') {
     return (
-      <div
-        className="gl-auth-screen"
-        data-studio-settled={bootstrapSettled ? 'true' : 'false'}
-        style={{
-          minHeight: '100vh',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          padding: '24px',
-          background: 'var(--bg-canvas)',
-          color: 'var(--text-primary)',
-        }}
-      >
+      <GlobalTheme theme={carbonTheme}>
         <div
-          style={{
-            width: '100%',
-            maxWidth: '400px',
-            padding: '24px',
-            borderRadius: '8px',
-            border: '1px solid var(--border-subtle)',
-            background: 'var(--bg-surface)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '12px',
-          }}
+          className="gl-auth-screen cb-auth-screen"
+          data-studio-settled={bootstrapSettled ? 'true' : 'false'}
         >
-          <h2 style={{ margin: 0, fontSize: '18px' }}>Sign in required</h2>
-          <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-muted)' }}>
-            {authState.message || 'Authentication is required to access Chobits Studio.'}
-          </p>
-          <button
-            type="button"
-            className="gl-btn gl-btn-primary"
-            onClick={() => window.location.reload()}
-          >
-            Sign in / Reload
-          </button>
+          <Tile className="cb-auth-tile">
+            <Stack gap={5}>
+              <h1 className="cb-auth-heading">Sign in required</h1>
+              <p className="cb-auth-subtitle">
+                {authState.message || 'Authentication is required to access Chobits Studio.'}
+              </p>
+              <Button type="button" onClick={() => window.location.reload()}>
+                Sign in / Reload
+              </Button>
+            </Stack>
+          </Tile>
         </div>
-      </div>
+      </GlobalTheme>
     );
   }
 
   return (
-    <>
+    <GlobalTheme theme={carbonTheme}>
       <Topbar
         mobileNavAvailable={isMobile}
         mobileNavOpen={isMobile && mobileNavOpen}
@@ -392,111 +376,114 @@ function StudioShell(): JSX.Element {
         mobileRightOpen={isMobile && isMobileRightOpen}
         onToggleMobileRight={handleToggleMobileRight}
       />
-      <div
-        className={shellCls}
-        style={shellStyle}
-        data-studio-settled={bootstrapSettled ? 'true' : 'false'}
-      >
-        {isMobile && (mobileNavOpen || isMobileRightOpen) && (
-          <div
-            className="gl-mobile-backdrop"
-            aria-hidden="true"
-            onClick={closeMobilePanels}
-          />
-        )}
-        {isProjectWikiView && activeProject ? (
-          <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} />
-        ) : (
-          <LeftSidebar resizeHandle={leftResizeHandle} />
-        )}
+      <Content className="cb-shell-content">
+        <div
+          className={shellCls}
+          style={shellStyle}
+          data-studio-settled={bootstrapSettled ? 'true' : 'false'}
+        >
+          {isMobile && (mobileNavOpen || isMobileRightOpen) && (
+            <div className="gl-mobile-backdrop" aria-hidden="true" onClick={closeMobilePanels} />
+          )}
+          {isProjectWikiView && activeProject ? (
+            <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} />
+          ) : (
+            <LeftSidebar resizeHandle={leftResizeHandle} />
+          )}
 
-        {centerView === 'dashboard' && <InboxDashboard />}
-        {centerView === 'wiki' && <GlobalWikiDashboard />}
-        {centerView === 'project' && <ProjectDashboard />}
-        {centerView === 'project-wiki' && (
-          <ProjectWikiPage
-            splitPct={sizes.wikiSplitPct}
-            onSplitPctChange={(next) => setPanelSize('wikiSplitPct', next)}
-          />
-        )}
-        {centerView === 'settings' && <UserSettingsPage />}
-        {centerView === 'thread' && (
-          <main className="gl-center">
-            <div className={`gl-scroll${activeThread ? ' has-docked-composer' : ''}`}>
-              <div className="gl-container">
-                {activeThread ? (
-                  <>
-                    <ThreadHeader thread={activeThread} />
-                    <ThreadSummaryBox thread={activeThread} />
-                    <ThreadTimeline thread={activeThread} />
-                  </>
-                ) : (
-                  <div className="gl-dash-empty">{tc('emptySelectThread')}</div>
-                )}
+          {centerView === 'dashboard' && <InboxDashboard />}
+          {centerView === 'wiki' && <GlobalWikiDashboard />}
+          {centerView === 'project' && <ProjectDashboard />}
+          {centerView === 'project-wiki' && (
+            <ProjectWikiPage
+              splitPct={sizes.wikiSplitPct}
+              onSplitPctChange={(next) => setPanelSize('wikiSplitPct', next)}
+            />
+          )}
+          {centerView === 'settings' && <UserSettingsPage />}
+          {centerView === 'thread' && (
+            <div className="gl-center">
+              <div className={`gl-scroll${activeThread ? ' has-docked-composer' : ''}`}>
+                <div className="gl-container">
+                  {activeThread ? (
+                    <>
+                      <ThreadHeader thread={activeThread} />
+                      <ThreadSummaryBox thread={activeThread} />
+                      <ThreadTimeline thread={activeThread} />
+                    </>
+                  ) : (
+                    <NoDataEmptyState
+                      size="sm"
+                      illustrationTheme={theme === 'dark' ? 'dark' : 'light'}
+                      title={tc('emptySelectThread')}
+                    />
+                  )}
+                </div>
               </div>
+              {activeThread && <Composer thread={activeThread} />}
             </div>
-            {activeThread && <Composer thread={activeThread} />}
-          </main>
-        )}
+          )}
 
-        {hasRightPane && isProjectOverview && activeProject && (
-          <aside className="gl-right">
-            {rightResizeHandle}
-            {mobileSheetBar}
-            <div className="gl-right-scroll">
-              <ProjectMembersSidebar project={activeProject} />
-            </div>
-          </aside>
-        )}
-
-        {hasRightPane && isProjectWikiView && activeProject && (
-          <aside className="gl-right">
-            {rightResizeHandle}
-            {mobileSheetBar}
-            <div className="gl-right-scroll">
-              <WikiTocSidebar project={activeProject} />
-            </div>
-          </aside>
-        )}
-
-        {hasRightPane && isThreadView && activeThread && (
-          <aside className="gl-right">
-            {rightResizeHandle}
-            {mobileSheetBar}
-            {rightPanelMode === 'editor' ? (
-              <StudioEditorPane
-                thread={activeThread}
-                fileBrowserWidth={sizes.fileBrowserWidth}
-                rightPaneWidth={rightWidth}
-                onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
-              />
-            ) : rightPanelMode === 'devtools' ? (
-              <DshDevtoolsSidebar
-                thread={activeThread}
-                detailHeight={sizes.devtoolsDetailHeight}
-                onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
-              />
-            ) : rightPanelMode === 'runs' ? (
+          {hasRightPane && isProjectOverview && activeProject && (
+            <aside className="gl-right">
+              {rightResizeHandle}
+              {mobileSheetBar}
               <div className="gl-right-scroll">
-                <AgentRunsSidebar thread={activeThread} />
+                <ProjectMembersSidebar project={activeProject} />
               </div>
-            ) : (
-              <div className="gl-right-scroll">
-                <ThreadInfoSidebar thread={activeThread} />
-              </div>
-            )}
-          </aside>
-        )}
+            </aside>
+          )}
 
-        {isThreadView && activeThread && <RightRailSwitcher thread={activeThread} />}
-      </div>
+          {hasRightPane && isProjectWikiView && activeProject && (
+            <aside className="gl-right">
+              {rightResizeHandle}
+              {mobileSheetBar}
+              <div className="gl-right-scroll">
+                <WikiTocSidebar project={activeProject} />
+              </div>
+            </aside>
+          )}
+
+          {hasRightPane && isThreadView && activeThread && (
+            <aside className="gl-right">
+              {rightResizeHandle}
+              {mobileSheetBar}
+              {rightPanelMode === 'editor' ? (
+                <StudioEditorPane
+                  thread={activeThread}
+                  fileBrowserWidth={sizes.fileBrowserWidth}
+                  rightPaneWidth={rightWidth}
+                  onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
+                />
+              ) : rightPanelMode === 'devtools' ? (
+                <DshDevtoolsSidebar
+                  thread={activeThread}
+                  detailHeight={sizes.devtoolsDetailHeight}
+                  onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
+                />
+              ) : rightPanelMode === 'runs' ? (
+                <div className="gl-right-scroll">
+                  <AgentRunsSidebar thread={activeThread} />
+                </div>
+              ) : (
+                <div className="gl-right-scroll">
+                  <ThreadInfoSidebar thread={activeThread} />
+                </div>
+              )}
+            </aside>
+          )}
+
+          {isThreadView && activeThread && <RightRailSwitcher thread={activeThread} />}
+        </div>
+      </Content>
 
       <IdentityPopover />
       <DirectoryModal />
       <ArchivedThreadsModal />
       <NewThreadModal />
       <NewProjectModal />
-    </>
+      <SpawnAgentModal />
+    </GlobalTheme>
   );
 }
 

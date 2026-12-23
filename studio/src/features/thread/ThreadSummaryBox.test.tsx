@@ -18,7 +18,7 @@ const TEST_BOOTSTRAP = {
 };
 
 describe('ThreadSummaryBox inline summary agent configurator', () => {
-  it('renders a subtle inline agent picker trigger when no summary agent is configured', () => {
+  it('renders a Carbon tile with inline agent picker trigger when no summary agent is configured', () => {
     const base = INITIAL_THREADS[0]!;
     const unconfigured: Thread = {
       ...base,
@@ -35,8 +35,8 @@ describe('ThreadSummaryBox inline summary agent configurator', () => {
       </I18nProvider>,
     );
 
-    expect(html).toContain('gl-description-box is-unconfigured');
-    expect(html).toContain('gl-summary-agent-btn is-unconfigured');
+    expect(html).toContain('cb-summary-box is-unconfigured');
+    expect(html).toContain('cb-summary-agent-trigger is-unconfigured');
     expect(html).toContain('选择摘要智能体');
   });
 
@@ -55,12 +55,13 @@ describe('ThreadSummaryBox inline summary agent configurator', () => {
       </I18nProvider>,
     );
 
-    expect(html).toContain('gl-summary-footer');
-    expect(html).toContain('gl-summary-agent-btn is-selected');
+    expect(html).toContain('cb-summary-footer');
+    expect(html).toContain('cb-summary-agent-trigger is-selected');
     expect(html).toContain('claude-opus');
     // Top header must not render a duplicate agent pill or raw ISO Z string
-    const headEnd = html.indexOf('<div class="gl-note-body">');
-    const headHtml = html.slice(0, headEnd);
+    const bodyStart = html.indexOf('<div class="cb-summary-body">');
+    expect(bodyStart).toBeGreaterThan(0);
+    const headHtml = html.slice(0, bodyStart);
     expect(headHtml).not.toContain('claude-opus');
     expect(headHtml).not.toContain('2026-12-11T09:39:44');
   });

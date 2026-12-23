@@ -1,6 +1,22 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { JSX } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import {
+  Button,
+  IconButton,
+  Layer,
+  Tag,
+  preview__IconIndicator as IconIndicator,
+} from '@carbon/react';
+import {
+  Archive,
+  Chat,
+  Checkmark,
+  ChevronDown,
+  ChevronRight,
+  Close,
+  Copy,
+  Save,
+} from '@carbon/icons-react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useStudio } from '../api/studioContext';
@@ -21,25 +37,32 @@ import {
 } from '../lib/superformulaAvatar';
 import type { Identity, SiteInfo, ThreadAccessInfo } from '../types/models';
 import { IdentityBadge } from './IdentityBadge';
+import '../features/modals/modals.scss';
 
-function siteStatusBadgeClass(status: SiteInfo['status']): string {
-  if (status === 'online') return 'open';
-  if (status === 'degraded') return 'warn';
-  return 'err';
+function siteStatusIndicatorKind(
+  status: SiteInfo['status'],
+): 'succeeded' | 'caution-minor' | 'failed' {
+  if (status === 'online') return 'succeeded';
+  if (status === 'degraded') return 'caution-minor';
+  return 'failed';
 }
 
-function identityStatusBadgeClass(status: Identity['status']): string {
-  if (status === 'online') return 'open';
-  if (status === 'idle') return 'warn';
-  if (status === 'archived') return 'err';
-  return 'blue';
+function identityStatusIndicatorKind(
+  status: Identity['status'],
+): 'succeeded' | 'caution-minor' | 'failed' | 'informative' {
+  if (status === 'online') return 'succeeded';
+  if (status === 'idle') return 'caution-minor';
+  if (status === 'archived') return 'failed';
+  return 'informative';
 }
 
-function roleBadgeClass(roleLabel: ThreadAccessInfo['roleLabel']): string {
+function roleTagType(
+  roleLabel: ThreadAccessInfo['roleLabel'],
+): 'blue' | 'teal' | 'warm-gray' | 'cool-gray' {
   if (roleLabel === 'Creator') return 'blue';
-  if (roleLabel === 'Member · Talk' || roleLabel === 'Public · Talk') return 'open';
-  if (roleLabel === 'Member · Read-only') return 'warn';
-  return 'err';
+  if (roleLabel === 'Member · Talk' || roleLabel === 'Public · Talk') return 'teal';
+  if (roleLabel === 'Member · Read-only') return 'warm-gray';
+  return 'cool-gray';
 }
 
 export function IdentityPopover(): JSX.Element | null {
@@ -222,8 +245,8 @@ export function IdentityPopover(): JSX.Element | null {
     if (!identityPopover) return;
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-    const popW = popoverRef.current?.offsetWidth ?? 480;
-    const popH = popoverRef.current?.offsetHeight ?? 260;
+    const popW = popoverRef.current?.offsetWidth ?? 520;
+    const popH = popoverRef.current?.offsetHeight ?? 280;
     const rect = identityPopover.anchorRect;
 
     const left = Math.min(Math.max(12, rect.left), Math.max(12, vw - popW - 12));
@@ -286,9 +309,14 @@ export function IdentityPopover(): JSX.Element | null {
     }
     setEditOpen(false);
   };
-  const showThreadRow = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canRead);
+
+  const showThreadRow =
+    centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canRead);
   const canMention =
-    !isArchivedAgent && centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canTalk);
+    !isArchivedAgent &&
+    centerView === 'thread' &&
+    activeThread !== null &&
+    Boolean(viewerAccess?.canTalk);
 
   const participant = activeThread?.participants.find(
     (p) => p.address === addr || (rawAddr !== null && p.address === rawAddr),
@@ -326,247 +354,242 @@ export function IdentityPopover(): JSX.Element | null {
   return (
     <div
       ref={popoverRef}
-      className="gl-id-popover"
+      className="cb-identity-popover"
       role="dialog"
       aria-label={t('popoverAriaLabel')}
-      style={{ position: 'fixed', left: `${pos.left}px`, top: `${pos.top}px` }}
+      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
     >
-      <div className="gl-id-popover-layout">
-        <div className="gl-id-popover-3d-stage">
-          {webglFailed ? (
-            <div
-              style={{
-                width: '100%',
-                height: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                padding: '10px',
-              }}
-            >
-              <img
-                src={getAvatarDataUri(addr)}
-                alt={formatMentionHandle(addr)}
-                style={{
-                  width: '124px',
-                  height: '124px',
-                  borderRadius: info?.kind === 'agent' ? '10px' : '50%',
-                  border: '1px solid var(--border)',
-                }}
-              />
-            </div>
-          ) : (
-            <div ref={stageRef} style={{ width: '100%', height: '100%' }} />
-          )}
-          {!webglFailed ? <div className="gl-id-popover-3d-hint">{t('viewerHint')}</div> : null}
-        </div>
-
-        <div className="gl-id-popover-info">
-          <div className="gl-id-popover-head">
-            <div className="gl-id-popover-title-wrap">
-              <div className="gl-id-popover-title">
-                <span>{titleText}</span>
-                {info ? (
-                  <>
-                    <span className={`gl-badge ${info.kind === 'agent' ? 'purple' : ''}`}>
-                      {info.kind === 'agent' ? tc('kindAgent') : tc('kindHuman')}
-                    </span>
-                    <span
-                      className={`gl-badge ${identityStatusBadgeClass(info.status)}`}
-                      style={{ padding: '0 5px', fontSize: '10.5px' }}
-                    >
-                      {translateIdentityStatus(info.status, tc)}
-                    </span>
-                    {info.kind === 'human' && (addr === viewer || rawAddr === viewer) ? (
-                      <span className="gl-badge blue">{t('signedInBadge')}</span>
-                    ) : null}
-                  </>
-                ) : (
-                  <span className="gl-badge">{t('unregisteredBadge')}</span>
-                )}
+      <Layer withBackground>
+        <div className="cb-identity-popover-layout">
+          <div className="cb-identity-popover-stage-col">
+            {webglFailed ? (
+              <div className="cb-identity-popover-fallback">
+                <img
+                  src={getAvatarDataUri(addr)}
+                  alt={formatMentionHandle(addr)}
+                  className={`cb-identity-popover-fallback-img${
+                    info?.kind === 'agent' ? ' is-agent' : ''
+                  }`}
+                />
               </div>
-              <div className="gl-id-popover-addr">
-                <IdentityBadge address={addr} alwaysFull disablePopover />
-              </div>
-              {parsed.uuid ? (
-                <div className="gl-id-popover-sub mono">
-                  <span
-                    className="gl-badge"
-                    style={{ padding: '0 5px', fontSize: '10px' }}
-                    title={t('uuidBadgeTitle')}
-                  >
-                    ~{parsed.uuid}
-                  </span>
-                </div>
-              ) : null}
-            </div>
-            <button
-              type="button"
-              className="gl-id-popover-close"
-              aria-label={t('closePopoverAriaLabel')}
-              onClick={() => setIdentityPopover(null)}
-            >
-              &times;
-            </button>
+            ) : (
+              <div ref={stageRef} className="cb-identity-popover-canvas" />
+            )}
+            {!webglFailed ? (
+              <div className="cb-identity-popover-stage-hint">{t('viewerHint')}</div>
+            ) : null}
           </div>
 
-          <div className="gl-id-popover-body">
-            <div className="gl-id-popover-row">
-              <span className="gl-id-popover-key">{t('roleLabel')}</span>
-              <span className="gl-id-popover-val">{info?.role || t('defaultRoleCollaborator')}</span>
+          <div className="cb-identity-popover-info">
+            <div className="cb-identity-popover-head">
+              <div className="cb-identity-popover-title-wrap">
+                <div className="cb-identity-popover-title-row">
+                  <h3 className="cb-identity-popover-name">{titleText}</h3>
+                  {info ? (
+                    <>
+                      <Tag size="sm" type={info.kind === 'agent' ? 'purple' : 'cool-gray'}>
+                        {info.kind === 'agent' ? tc('kindAgent') : tc('kindHuman')}
+                      </Tag>
+                      <IconIndicator
+                        kind={identityStatusIndicatorKind(info.status)}
+                        label={translateIdentityStatus(info.status, tc)}
+                      />
+                      {info.kind === 'human' && (addr === viewer || rawAddr === viewer) ? (
+                        <Tag size="sm" type="blue">
+                          {t('signedInBadge')}
+                        </Tag>
+                      ) : null}
+                    </>
+                  ) : (
+                    <Tag size="sm" type="gray">
+                      {t('unregisteredBadge')}
+                    </Tag>
+                  )}
+                </div>
+
+                <IdentityBadge address={addr} alwaysFull disablePopover />
+
+                {parsed.uuid ? (
+                  <div className="cb-dir-tag-row">
+                    <Tag size="sm" type="cool-gray" title={t('uuidBadgeTitle')}>
+                      <span className="cb-modal-mono">~{parsed.uuid}</span>
+                    </Tag>
+                  </div>
+                ) : null}
+              </div>
+
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('closePopoverAriaLabel')}
+                onClick={() => setIdentityPopover(null)}
+              >
+                <Close size={16} />
+              </IconButton>
             </div>
 
-            {info?.kind === 'agent' ? (
-              <div className="gl-id-popover-row">
-                <span className="gl-id-popover-key">{t('harnessLabel')}</span>
-                <span className="gl-id-popover-val">
-                  <code className="mono">{info.harness ?? t('unknownValue')}</code> &middot;{' '}
-                  {t('modelPrefix')} <code className="mono">{info.model ?? t('unknownValue')}</code>
-                  {info.reasoningEffort ? (
-                    <>
-                      {' '}
-                      &middot; {t('effortPrefix')}{' '}
-                      <code className="mono">{info.reasoningEffort}</code>
-                    </>
-                  ) : null}
-                  {info.sandboxMode ? (
-                    <>
-                      {' '}
-                      &middot; {t('permissionPrefix')}{' '}
-                      <code className="mono">{info.sandboxMode}</code>
-                    </>
-                  ) : null}
-                </span>
+            <dl className="cb-identity-popover-rows">
+              <div className="cb-identity-popover-row">
+                <dt className="cb-identity-popover-key">{t('roleLabel')}</dt>
+                <dd className="cb-identity-popover-val">
+                  {info?.role || t('defaultRoleCollaborator')}
+                </dd>
               </div>
-            ) : null}
 
-            {info?.kind === 'agent' && info.originThreadId ? (
-              <div className="gl-id-popover-row">
-                <span className="gl-id-popover-key">{t('createdInLabel')}</span>
-                <span className="gl-id-popover-val">
-                  <button
-                    type="button"
-                    className="gl-id-thread-chip"
-                    onClick={() => {
-                      openThread(info.originThreadId!);
-                      setIdentityPopover(null);
-                    }}
-                  >
-                    <span className="mono">#{info.originThreadIid ?? '?'}</span>
-                    {info.originThreadTitle ? ` · ${info.originThreadTitle}` : ''}
-                  </button>
-                </span>
-              </div>
-            ) : null}
+              {info?.kind === 'agent' ? (
+                <div className="cb-identity-popover-row">
+                  <dt className="cb-identity-popover-key">{t('harnessLabel')}</dt>
+                  <dd className="cb-identity-popover-val">
+                    <code className="cb-modal-mono">{info.harness ?? t('unknownValue')}</code>
+                    {' · '}
+                    {t('modelPrefix')}{' '}
+                    <code className="cb-modal-mono">{info.model ?? t('unknownValue')}</code>
+                    {info.reasoningEffort ? (
+                      <>
+                        {' · '}
+                        {t('effortPrefix')}{' '}
+                        <code className="cb-modal-mono">{info.reasoningEffort}</code>
+                      </>
+                    ) : null}
+                    {info.sandboxMode ? (
+                      <>
+                        {' · '}
+                        {t('permissionPrefix')}{' '}
+                        <code className="cb-modal-mono">{info.sandboxMode}</code>
+                      </>
+                    ) : null}
+                  </dd>
+                </div>
+              ) : null}
 
-            {info?.kind === 'agent' && info.workingThreads && info.workingThreads.length > 0 ? (
-              <div className="gl-id-popover-row">
-                <span className="gl-id-popover-key">{t('workingInLabel')}</span>
-                <span className="gl-id-popover-val gl-id-thread-chips">
-                  {info.workingThreads.map((wt) => (
-                    <button
-                      key={wt.id}
-                      type="button"
-                      className="gl-id-thread-chip"
+              {info?.kind === 'agent' && info.originThreadId ? (
+                <div className="cb-identity-popover-row">
+                  <dt className="cb-identity-popover-key">{t('createdInLabel')}</dt>
+                  <dd className="cb-identity-popover-val">
+                    <Button
+                      kind="ghost"
+                      size="sm"
                       onClick={() => {
-                        openThread(wt.id);
+                        openThread(info.originThreadId!);
                         setIdentityPopover(null);
                       }}
                     >
-                      <span className="mono">#{wt.iid}</span>
-                      {wt.title ? ` ${wt.title}` : ''}
-                    </button>
-                  ))}
-                </span>
-              </div>
-            ) : null}
+                      #{info.originThreadIid ?? '?'}
+                      {info.originThreadTitle ? ` · ${info.originThreadTitle}` : ''}
+                    </Button>
+                  </dd>
+                </div>
+              ) : null}
 
-            <div className="gl-id-popover-row">
-              <span className="gl-id-popover-key">{t('siteLabel')}</span>
-              <span className="gl-id-popover-val">
-                {siteInfo ? (
-                  <>
-                    <strong>{siteInfo.label}</strong>{' '}
-                    <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                      ({siteInfo.id})
-                    </span>{' '}
-                    <span
-                      className={`gl-badge ${siteStatusBadgeClass(siteInfo.status)}`}
-                      style={{ padding: '0 5px', fontSize: '10.5px' }}
-                    >
-                      {translateSiteStatus(siteInfo.status, tc)}
-                    </span>
-                    <div className="gl-id-popover-sub mono">{siteInfo.trustDomain}</div>
-                    <div className="gl-id-popover-sub">
-                      {siteInfo.subnet} &middot; {siteInfo.transport}
-                    </div>
-                  </>
-                ) : (
-                  siteId || t('unknownValue')
-                )}
-              </span>
-            </div>
+              {info?.kind === 'agent' &&
+              info.workingThreads &&
+              info.workingThreads.length > 0 ? (
+                <div className="cb-identity-popover-row">
+                  <dt className="cb-identity-popover-key">{t('workingInLabel')}</dt>
+                  <dd className="cb-identity-popover-val cb-identity-popover-chips">
+                    {info.workingThreads.map((wt) => (
+                      <Button
+                        key={wt.id}
+                        kind="ghost"
+                        size="sm"
+                        onClick={() => {
+                          openThread(wt.id);
+                          setIdentityPopover(null);
+                        }}
+                      >
+                        #{wt.iid}
+                        {wt.title ? ` ${wt.title}` : ''}
+                      </Button>
+                    ))}
+                  </dd>
+                </div>
+              ) : null}
 
-            {showThreadRow && activeThread ? (
-              <div className="gl-id-popover-row">
-                <span className="gl-id-popover-key">{tc('threadPrefix', { iid: activeThread.iid })}</span>
-                <span className="gl-id-popover-val">
-                  {info?.kind === 'agent' ? (
-                    participant?.subscribed ? (
-                      <>
-                        {t('subscribedWakePrefix')}{' '}
-                        <code className="mono">{participant.triggerPolicy ?? 'mention'}</code>
-                        {hasRunning ? (
-                          <>
-                            {' '}
-                            <span
-                              className="gl-badge blue"
-                              style={{ padding: '0 5px', fontSize: '10.5px' }}
-                            >
-                              {tc('runRunning')}
-                            </span>
-                          </>
-                        ) : null}
-                      </>
-                    ) : (
-                      t('notSubscribed')
-                    )
-                  ) : (
+              <div className="cb-identity-popover-row">
+                <dt className="cb-identity-popover-key">{t('siteLabel')}</dt>
+                <dd className="cb-identity-popover-val">
+                  {siteInfo ? (
                     <>
-                      {targetAccess ? (
-                        <span
-                          className={`gl-badge ${roleBadgeClass(targetAccess.roleLabel)}`}
-                          style={{ padding: '0 6px', fontSize: '10.5px' }}
-                        >
-                          {translateRoleLabel(targetAccess.roleLabel, tc)}
+                      <div className="cb-dir-tag-row">
+                        <strong>{siteInfo.label}</strong>
+                        <span className="cb-modal-mono cb-modal-helper">
+                          ({siteInfo.id})
                         </span>
-                      ) : null}
-                      {targetAccess ? ' · ' : ''}
-                      {participant?.subscribed ? t('subscribed') : t('notSubscribed')}
+                        <IconIndicator
+                          kind={siteStatusIndicatorKind(siteInfo.status)}
+                          label={translateSiteStatus(siteInfo.status, tc)}
+                        />
+                      </div>
+                      <div className="cb-identity-popover-sub cb-modal-mono">
+                        {siteInfo.trustDomain}
+                      </div>
+                      <div className="cb-identity-popover-sub">
+                        {siteInfo.subnet} &middot; {siteInfo.transport}
+                      </div>
                     </>
+                  ) : (
+                    siteId || t('unknownValue')
                   )}
-                </span>
+                </dd>
               </div>
-            ) : null}
+
+              {showThreadRow && activeThread ? (
+                <div className="cb-identity-popover-row">
+                  <dt className="cb-identity-popover-key">
+                    {tc('threadPrefix', { iid: activeThread.iid })}
+                  </dt>
+                  <dd className="cb-identity-popover-val">
+                    {info?.kind === 'agent' ? (
+                      participant?.subscribed ? (
+                        <div className="cb-dir-tag-row">
+                          <span>
+                            {t('subscribedWakePrefix')}{' '}
+                            <code className="cb-modal-mono">
+                              {participant.triggerPolicy ?? 'mention'}
+                            </code>
+                          </span>
+                          {hasRunning ? (
+                            <IconIndicator
+                              kind="in-progress"
+                              label={tc('runRunning')}
+                            />
+                          ) : null}
+                        </div>
+                      ) : (
+                        t('notSubscribed')
+                      )
+                    ) : (
+                      <div className="cb-dir-tag-row">
+                        {targetAccess ? (
+                          <Tag size="sm" type={roleTagType(targetAccess.roleLabel)}>
+                            {translateRoleLabel(targetAccess.roleLabel, tc)}
+                          </Tag>
+                        ) : null}
+                        <span>
+                          {participant?.subscribed ? t('subscribed') : t('notSubscribed')}
+                        </span>
+                      </div>
+                    )}
+                  </dd>
+                </div>
+              ) : null}
+            </dl>
 
             {canEditAgent ? (
-              <div className="gl-id-edit-section">
-                <button
-                  type="button"
-                  className="gl-id-edit-toggle"
+              <div className="cb-identity-edit-section">
+                <Button
+                  kind="ghost"
+                  size="sm"
                   data-testid="agent-profile-edit-toggle"
                   aria-expanded={editOpen}
+                  renderIcon={editOpen ? ChevronDown : ChevronRight}
                   onClick={handleToggleEdit}
                 >
-                  {editOpen ? (
-                    <ChevronDown size={13} aria-hidden="true" />
-                  ) : (
-                    <ChevronRight size={13} aria-hidden="true" />
-                  )}
-                  <span>{t('editAgentToggle')}</span>
-                </button>
-                {editOpen && (
-                  <div className="gl-id-edit-panel">
+                  {t('editAgentToggle')}
+                </Button>
+
+                {editOpen ? (
+                  <Layer withBackground className="cb-identity-edit-panel">
                     <SpawnAgentFields
                       workerAddress={editWorker}
                       onWorkerAddressChange={setEditWorker}
@@ -581,50 +604,62 @@ export function IdentityPopover(): JSX.Element | null {
                       onSandboxModeChange={setEditSandboxMode}
                       error={editError}
                     />
-                    <div className="gl-id-edit-actions">
-                      <button
-                        type="button"
-                        className="btn-sm"
+                    <div className="cb-identity-edit-actions">
+                      <Button
+                        kind="secondary"
+                        size="sm"
                         onClick={() => setEditOpen(false)}
                       >
                         {t('editAgentCancelBtn')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-sm btn-confirm"
+                      </Button>
+                      <Button
+                        kind="primary"
+                        size="sm"
+                        renderIcon={Save}
                         disabled={editSaving}
                         onClick={() => void handleSaveAgent()}
                       >
                         {editSaving ? t('editAgentSavingBtn') : t('editAgentSaveBtn')}
-                      </button>
+                      </Button>
                     </div>
-                  </div>
-                )}
+                  </Layer>
+                ) : null}
               </div>
             ) : null}
-          </div>
 
-          <div className="gl-id-popover-actions">
-            <button type="button" className="btn-sm" onClick={handleCopy}>
-              {copied ? t('copied') : t('copyAddress')}
-            </button>
-            {canMention ? (
-              <button type="button" className="btn-sm btn-confirm" onClick={handleMention}>
-                {t('mentionButton')}
-              </button>
-            ) : null}
-            {info?.kind === 'agent' && !isArchivedAgent ? (
-              <button
-                type="button"
-                className="btn-sm btn-danger-subtle"
-                onClick={() => archiveAgent(info.address)}
+            <div className="cb-identity-popover-actions">
+              <Button
+                kind="tertiary"
+                size="sm"
+                renderIcon={copied ? Checkmark : Copy}
+                onClick={handleCopy}
               >
-                {t('archiveAgentBtn')}
-              </button>
-            ) : null}
+                {copied ? t('copied') : t('copyAddress')}
+              </Button>
+              {canMention ? (
+                <Button
+                  kind="primary"
+                  size="sm"
+                  renderIcon={Chat}
+                  onClick={handleMention}
+                >
+                  {t('mentionButton')}
+                </Button>
+              ) : null}
+              {info?.kind === 'agent' && !isArchivedAgent ? (
+                <Button
+                  kind="danger--tertiary"
+                  size="sm"
+                  renderIcon={Archive}
+                  onClick={() => archiveAgent(info.address)}
+                >
+                  {t('archiveAgentBtn')}
+                </Button>
+              ) : null}
+            </div>
           </div>
         </div>
-      </div>
+      </Layer>
     </div>
   );
 }

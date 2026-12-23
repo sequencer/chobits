@@ -1,15 +1,25 @@
-import { useEffect, useState, type KeyboardEvent } from 'react';
-import { Archive, ArchiveRestore, FolderKanban, MessageSquare } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  Button,
+  Layer,
+  Modal,
+  Search,
+  Tag,
+  Tile,
+} from '@carbon/react';
+import { NoDataEmptyState } from '@carbon/ibm-products';
+import { Chat, Folder, Undo } from '@carbon/icons-react';
 import { useStudio } from '../api/studioContext';
-import { useI18n, useSliceT } from '../i18n';
+import { useSliceT } from '../i18n';
 import { SHELL_MESSAGES } from '../i18n/shellMessages';
 import { fuzzyQueryScore } from '../lib/fuzzy';
 import { formatLocalDateTime } from '../lib/localTime';
+import '../features/modals/modals.scss';
 
 export function ArchivedThreadsModal() {
-  const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const {
+    theme,
     threads,
     archivedThreadsOpen,
     setArchivedThreadsOpen,
@@ -25,14 +35,7 @@ export function ArchivedThreadsModal() {
   useEffect(() => {
     if (!archivedThreadsOpen) return;
     setQuery('');
-    const handleKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setArchivedThreadsOpen(false);
-      }
-    };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [archivedThreadsOpen, setArchivedThreadsOpen]);
+  }, [archivedThreadsOpen]);
 
   if (!archivedThreadsOpen) return null;
 
@@ -48,116 +51,92 @@ export function ArchivedThreadsModal() {
     });
 
   return (
-    <div
-      className="overlay center"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="archivedThreadsModalTitle"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) {
-          setArchivedThreadsOpen(false);
-        }
-      }}
+    <Modal
+      open={archivedThreadsOpen}
+      passiveModal
+      onRequestClose={() => setArchivedThreadsOpen(false)}
+      modalHeading={`${t('archivedThreadsModalTitle')} (${archivedThreads.length})`}
+      modalLabel={t('archivedThreadsModalTitle')}
+      size="md"
     >
-      <div className="modal" style={{ maxWidth: 560 }}>
-        <div className="modal-head">
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <Archive size={16} aria-hidden="true" />
-            <strong id="archivedThreadsModalTitle">{t('archivedThreadsModalTitle')}</strong>
-            <span className="gl-badge">{archivedThreads.length}</span>
-          </div>
-          <button
-            type="button"
-            className="btn-sm"
-            onClick={() => setArchivedThreadsOpen(false)}
-          >
-            {tc('close')}
-          </button>
-        </div>
-
-        <div className="modal-body" style={{ gap: 10 }}>
-          <input
-            type="text"
+      <div className="cb-modal-stack">
+        <Layer>
+          <Search
+            data-modal-primary-focus
+            id="cb-archived-threads-search"
+            size="md"
+            labelText={t('archivedThreadsSearchPlaceholder')}
+            placeholder={t('archivedThreadsSearchPlaceholder')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={t('archivedThreadsSearchPlaceholder')}
-            autoFocus
-            style={{ padding: '7px 10px' }}
+            onClear={() => setQuery('')}
           />
+        </Layer>
 
-          <div className="gl-archived-modal-list">
-            {archivedThreads.length > 0 ? (
-              archivedThreads.map((th) => {
-                const proj = getProject(th.projectId);
-                const postCount = th.items.filter((i) => i.type === 'post').length;
-                const handleOpen = () => {
-                  openThread(th.id);
-                  setArchivedThreadsOpen(false);
-                };
-                const handleKey = (e: KeyboardEvent<HTMLDivElement>) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    handleOpen();
-                  }
-                };
-                return (
-                  <div key={th.id} className="gl-dash-row">
-                    <div
-                      className="gl-dash-row-main clickable"
-                      role="button"
-                      tabIndex={0}
-                      onClick={handleOpen}
-                      onKeyDown={handleKey}
-                    >
-                      <div className="gl-dash-row-content">
-                        <div className="gl-dash-hero-row">
-                          <span className="gl-dash-hero-title">
-                            <span className="gl-dash-iid">#{th.iid}</span>
-                            {th.title}
-                          </span>
-                          {proj && (
-                            <span className="gl-project-pill">
-                              <FolderKanban size={11} aria-hidden="true" />
-                              <span>{proj.name}</span>
-                            </span>
-                          )}
-                        </div>
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 10,
-                            fontSize: 11.5,
-                            color: 'var(--text-muted)',
-                          }}
-                        >
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                            <MessageSquare size={11} aria-hidden="true" />
-                            <span>{postCount}</span>
-                          </span>
-                          <time className="mono">{formatLocalDateTime(th.updatedAt)}</time>
-                        </div>
-                      </div>
-                    </div>
-                    <div className="gl-dash-actions">
+        {archivedThreads.length > 0 ? (
+          <ul className="cb-archived-list">
+            {archivedThreads.map((th) => {
+              const proj = getProject(th.projectId);
+              const postCount = th.items.filter((i) => i.type === 'post').length;
+              const handleOpen = () => {
+                openThread(th.id);
+                setArchivedThreadsOpen(false);
+              };
+              return (
+                <li key={th.id}>
+                  <Layer withBackground>
+                    <Tile className="cb-archived-row">
                       <button
                         type="button"
-                        className="btn-sm"
+                        className="cb-archived-row-btn"
+                        onClick={handleOpen}
+                      >
+                        <div className="cb-archived-row-title-line">
+                          <span className="cb-archived-row-title">
+                            <span className="cb-archived-row-iid">#{th.iid}</span>
+                            {th.title}
+                          </span>
+                          {proj ? (
+                            <Tag size="sm" type="cool-gray" renderIcon={Folder}>
+                              {proj.name}
+                            </Tag>
+                          ) : null}
+                        </div>
+                        <div className="cb-archived-row-meta">
+                          <span className="cb-archived-meta-item">
+                            <Chat size={14} aria-hidden="true" />
+                            <span>{postCount}</span>
+                          </span>
+                          <time className="cb-modal-mono">
+                            {formatLocalDateTime(th.updatedAt)}
+                          </time>
+                        </div>
+                      </button>
+
+                      <Button
+                        kind="tertiary"
+                        size="sm"
+                        renderIcon={Undo}
                         onClick={() => toggleUserThreadArchived(th.id)}
                       >
-                        <ArchiveRestore size={12} aria-hidden="true" />
-                        <span>{t('archivedThreadsRestoreBtn')}</span>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            ) : (
-              <div className="gl-dash-empty">{t('archivedThreadsEmpty')}</div>
-            )}
+                        {t('archivedThreadsRestoreBtn')}
+                      </Button>
+                    </Tile>
+                  </Layer>
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <div className="cb-modal-empty">
+            <NoDataEmptyState
+              size="sm"
+              title={t('archivedThreadsEmpty')}
+              illustrationTheme={theme === 'dark' ? 'dark' : 'light'}
+            />
           </div>
-        </div>
+        )}
       </div>
-    </div>
+    </Modal>
   );
 }

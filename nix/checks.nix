@@ -13,6 +13,7 @@
       checks = {
         pkg-chobits = pkgs.chobits;
         pkg-chobits-studio = pkgs.chobits-studio;
+        pkg-chobits-studio-demo = pkgs.chobits-studio-demo;
         pkg-chobits-workers = pkgs.chobits-workers;
 
         workers-e2e = pkgs.callPackage ../workers/e2e/package.nix { };

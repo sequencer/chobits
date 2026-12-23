@@ -1,5 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronUp, Pencil, RefreshCw, Sparkles, XCircle } from 'lucide-react';
+import {
+  Button,
+  IconButton,
+  Layer,
+  Tag,
+  TextArea,
+  Tile,
+} from '@carbon/react';
+import {
+  AiGenerate,
+  Checkmark,
+  ChevronDown,
+  ChevronUp,
+  CloseOutline,
+  Edit,
+  Renew,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { useI18n, useSliceT } from '../../i18n/index';
@@ -13,6 +29,7 @@ import {
 import { formatLocalDateTime } from '../../lib/localTime';
 import { MarkdownBody } from '../../lib/markdownLite';
 import type { Thread } from '../../types/models';
+import './thread.scss';
 
 export interface ThreadSummaryBoxProps {
   thread: Thread;
@@ -35,7 +52,9 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
   const access = getThreadAccess(thread);
   const [isEditing, setIsEditing] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);
-  const [draftSummary, setDraftSummary] = useState(() => prettifyComposerText(thread.summary));
+  const [draftSummary, setDraftSummary] = useState(() =>
+    prettifyComposerText(thread.summary),
+  );
   const [pickerOpen, setPickerOpen] = useState(false);
   const pickerRef = useRef<HTMLDivElement | null>(null);
 
@@ -72,29 +91,33 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
   const renderAgentPicker = (variant: 'unconfigured' | 'selected') => {
     if (variant === 'unconfigured') {
       if (!access.canTalk || allAgents.length === 0) {
-        return <span className="gl-summary-unconfigured-readonly">{t('summaryNotConfigured')}</span>;
+        return (
+          <span className="cb-summary-unconfigured-readonly">
+            {t('summaryNotConfigured')}
+          </span>
+        );
       }
       return (
-        <div className="gl-summary-agent-picker" ref={pickerRef}>
+        <div className="cb-summary-agent-picker" ref={pickerRef}>
           <button
             type="button"
-            className="gl-summary-agent-btn is-unconfigured"
+            className="cb-summary-agent-trigger is-unconfigured"
             aria-haspopup="listbox"
             aria-expanded={pickerOpen}
             aria-label={t('summaryPickerAria')}
             onClick={() => setPickerOpen((prev) => !prev)}
           >
-            <Sparkles size={12} aria-hidden="true" />
+            <AiGenerate size={16} aria-hidden="true" />
             <span>{t('summarySelectAgentBtn')}</span>
-            <ChevronDown
-              size={12}
-              className={`gl-agent-dropdown-chevron${pickerOpen ? ' is-open' : ''}`}
-              aria-hidden="true"
-            />
+            <ChevronDown size={16} aria-hidden="true" />
           </button>
 
           {pickerOpen && (
-            <div className="gl-summary-agent-menu" role="listbox" aria-label={t('summaryPickerAria')}>
+            <div
+              className="cb-summary-agent-menu"
+              role="listbox"
+              aria-label={t('summaryPickerAria')}
+            >
               {allAgents.map((agent) => {
                 const agentLabel = agent.name || formatVisibleName(agent.address);
                 return (
@@ -103,7 +126,7 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
                     type="button"
                     role="option"
                     aria-selected={false}
-                    className="gl-summary-agent-option"
+                    className="cb-summary-agent-option"
                     title={formatVisibleAddress(agent.address)}
                     onClick={() => {
                       setThreadSummaryAgent(thread.id, agent.address);
@@ -111,8 +134,10 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
                     }}
                   >
                     <Avatar address={agent.address} size="xs" disablePopover />
-                    <span className="gl-summary-agent-name">{agentLabel}</span>
-                    {agent.model && <span className="gl-summary-agent-meta">{agent.model}</span>}
+                    <span className="cb-summary-agent-name">{agentLabel}</span>
+                    {agent.model && (
+                      <span className="cb-summary-agent-meta">{agent.model}</span>
+                    )}
                   </button>
                 );
               })}
@@ -129,12 +154,16 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
     const canConfigure = access.canTalk && allAgents.length > 0;
 
     return (
-      <div className="gl-summary-agent-picker" ref={pickerRef}>
+      <div className="cb-summary-agent-picker" ref={pickerRef}>
         <button
           type="button"
-          className="gl-summary-agent-btn is-selected"
+          className="cb-summary-agent-trigger is-selected"
           disabled={!canConfigure}
-          title={canConfigure ? t('summaryChangeAgentTitle') : formatVisibleAddress(currentAddr)}
+          title={
+            canConfigure
+              ? t('summaryChangeAgentTitle')
+              : formatVisibleAddress(currentAddr)
+          }
           aria-haspopup={canConfigure ? 'listbox' : undefined}
           aria-expanded={canConfigure ? pickerOpen : undefined}
           aria-label={canConfigure ? t('summaryPickerAria') : selectedLabel}
@@ -145,18 +174,16 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
           }}
         >
           <Avatar address={currentAddr} size="xs" disablePopover />
-          <span className="gl-summary-agent-name">{selectedLabel}</span>
-          {canConfigure && (
-            <ChevronDown
-              size={12}
-              className={`gl-agent-dropdown-chevron${pickerOpen ? ' is-open' : ''}`}
-              aria-hidden="true"
-            />
-          )}
+          <span className="cb-summary-agent-name">{selectedLabel}</span>
+          {canConfigure && <ChevronDown size={16} aria-hidden="true" />}
         </button>
 
         {pickerOpen && canConfigure && (
-          <div className="gl-summary-agent-menu" role="listbox" aria-label={t('summaryPickerAria')}>
+          <div
+            className="cb-summary-agent-menu"
+            role="listbox"
+            aria-label={t('summaryPickerAria')}
+          >
             {allAgents.map((agent) => {
               const isCurrent = agent.address === currentAddr;
               const agentLabel = agent.name || formatVisibleName(agent.address);
@@ -166,7 +193,7 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
                   type="button"
                   role="option"
                   aria-selected={isCurrent}
-                  className={`gl-summary-agent-option${isCurrent ? ' is-active' : ''}`}
+                  className={`cb-summary-agent-option${isCurrent ? ' is-active' : ''}`}
                   title={formatVisibleAddress(agent.address)}
                   onClick={() => {
                     setThreadSummaryAgent(thread.id, agent.address);
@@ -174,24 +201,26 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
                   }}
                 >
                   <Avatar address={agent.address} size="xs" disablePopover />
-                  <span className="gl-summary-agent-name">{agentLabel}</span>
-                  {isCurrent && <Check size={12} className="gl-summary-agent-check" aria-hidden="true" />}
+                  <span className="cb-summary-agent-name">{agentLabel}</span>
+                  {isCurrent && <Checkmark size={16} aria-hidden="true" />}
                 </button>
               );
             })}
-            <div className="gl-summary-agent-sep" role="separator" />
+            <div className="cb-summary-agent-sep" role="separator" />
             <button
               type="button"
               role="option"
               aria-selected={false}
-              className="gl-summary-agent-option is-disable"
+              className="cb-summary-agent-option is-disable"
               onClick={() => {
                 setThreadSummaryAgent(thread.id, null);
                 setPickerOpen(false);
               }}
             >
-              <XCircle size={12} aria-hidden="true" />
-              <span className="gl-summary-agent-name">{t('summaryDisableAgentOption')}</span>
+              <CloseOutline size={16} aria-hidden="true" />
+              <span className="cb-summary-agent-name">
+                {t('summaryDisableAgentOption')}
+              </span>
             </button>
           </div>
         )}
@@ -201,12 +230,22 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
 
   if (thread.summaryAgent === null) {
     return (
-      <div className="gl-description-box is-unconfigured" title={t('summaryUnconfiguredHint')}>
-        <span className="gl-summary-unconfigured-title">{t('summaryTitle')}</span>
-        <span className="gl-summary-unconfigured-sep" aria-hidden="true">·</span>
-        <span className="gl-summary-unconfigured-hint">{t('summaryUnconfiguredHint')}</span>
-        {renderAgentPicker('unconfigured')}
-      </div>
+      <Layer className="cb-summary-layer">
+        <Tile
+          className="cb-summary-box is-unconfigured"
+          title={t('summaryUnconfiguredHint')}
+        >
+          <div className="cb-summary-unconfigured-copy">
+            <span className="cb-summary-unconfigured-title">
+              {t('summaryTitle')}
+            </span>
+            <span className="cb-summary-unconfigured-hint">
+              {t('summaryUnconfiguredHint')}
+            </span>
+          </div>
+          {renderAgentPicker('unconfigured')}
+        </Tile>
+      </Layer>
     );
   }
 
@@ -215,122 +254,126 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
     : '';
 
   return (
-    <div className={`gl-description-box${!isEditing && isCollapsed ? ' is-collapsed' : ''}`}>
-      <div className="gl-description-head">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <strong style={{ color: 'var(--text)' }}>{t('summaryTitle')}</strong>
-          <span className="gl-badge blue">{t('summaryAutoBadge')}</span>
-          {updatedLabel && (
-            <span>{t('summaryUpdatedAt', { time: updatedLabel })}</span>
-          )}
-        </div>
-        <div className="gl-note-actions">
-          {access.canTalk && (
-            <button
-              type="button"
-              className="gl-summary-icon-btn"
-              title={t('summaryRefresh')}
-              aria-label={t('summaryRefresh')}
-              onClick={() => refreshThreadSummary(thread.id)}
-            >
-              <RefreshCw size={14} aria-hidden="true" />
-            </button>
-          )}
-          {access.canTalk && (
-            <button
-              type="button"
-              className={`gl-summary-icon-btn${isEditing ? ' is-active' : ''}`}
-              title={isEditing ? t('summaryEditing') : t('summaryEdit')}
-              aria-label={isEditing ? t('summaryEditing') : t('summaryEdit')}
-              aria-pressed={isEditing}
-              onClick={() => {
-                if (!isEditing) {
-                  setDraftSummary(prettifyComposerText(thread.summary));
-                  setIsCollapsed(false);
-                }
-                setIsEditing((prev) => !prev);
-              }}
-            >
-              <Pencil size={14} aria-hidden="true" />
-            </button>
-          )}
-          <button
-            type="button"
-            className="gl-summary-icon-btn"
-            title={isCollapsed ? t('summaryExpand') : t('summaryCollapse')}
-            aria-label={isCollapsed ? t('summaryExpand') : t('summaryCollapse')}
-            aria-expanded={!isCollapsed}
-            onClick={() => setIsCollapsed((prev) => !prev)}
-          >
-            {isCollapsed ? (
-              <ChevronDown size={15} aria-hidden="true" />
-            ) : (
-              <ChevronUp size={15} aria-hidden="true" />
-            )}
-          </button>
-        </div>
-      </div>
-
-      {isEditing && access.canTalk ? (
-        <div className="gl-summary-editor">
-          <textarea
-            value={draftSummary}
-            onChange={(e) => {
-              const targetEl = e.currentTarget;
-              const rawCursor = targetEl.selectionStart ?? e.target.value.length;
-              const prettified = prettifyComposerChange(e.target.value, rawCursor);
-              setDraftSummary(prettified.value);
-              if (prettified.value !== e.target.value) {
-                window.requestAnimationFrame(() => {
-                  targetEl.setSelectionRange(prettified.cursor, prettified.cursor);
-                });
-              }
-            }}
-            placeholder={t('summaryPlaceholder')}
-          />
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button
-              type="button"
-              className="btn-sm"
-              onClick={() => setIsEditing(false)}
-            >
-              {tc('cancel')}
-            </button>
-            <button
-              type="button"
-              className="btn-sm btn-confirm"
-              onClick={() => {
-                updateThreadSummaryManual(thread.id, draftSummary);
-                setIsEditing(false);
-              }}
-            >
-              {t('summarySaveContext')}
-            </button>
-          </div>
-        </div>
-      ) : (
-        !isCollapsed && (
-          <div className="gl-note-body">
-            {thread.summary.trim() ? (
-              <MarkdownBody
-                text={thread.summary}
-                onOpenFile={(path) => openAttachmentInEditor(thread.id, path)}
-                onJumpSeq={(seq) => openThread(thread.id, seq)}
-              />
-            ) : (
-              <span style={{ color: 'var(--text-muted)' }}>
-                {t('summaryEmpty')}
+    <Layer className="cb-summary-layer">
+      <Tile
+        className={`cb-summary-box${!isEditing && isCollapsed ? ' is-collapsed' : ''}`}
+      >
+        <div className="cb-summary-head">
+          <div className="cb-summary-head-left">
+            <strong className="cb-summary-heading">{t('summaryTitle')}</strong>
+            <Tag type="blue" size="sm">
+              {t('summaryAutoBadge')}
+            </Tag>
+            {updatedLabel && (
+              <span className="cb-summary-updated">
+                {t('summaryUpdatedAt', { time: updatedLabel })}
               </span>
             )}
           </div>
-        )
-      )}
 
-      {(isEditing || !isCollapsed) && (
-        <div className="gl-summary-footer">
-          {renderAgentPicker('selected')}
+          <div className="cb-summary-head-actions">
+            {access.canTalk && (
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('summaryRefresh')}
+                onClick={() => refreshThreadSummary(thread.id)}
+              >
+                <Renew size={16} />
+              </IconButton>
+            )}
+            {access.canTalk && (
+              <IconButton
+                kind={isEditing ? 'tertiary' : 'ghost'}
+                size="sm"
+                label={isEditing ? t('summaryEditing') : t('summaryEdit')}
+                aria-pressed={isEditing}
+                onClick={() => {
+                  if (!isEditing) {
+                    setDraftSummary(prettifyComposerText(thread.summary));
+                    setIsCollapsed(false);
+                  }
+                  setIsEditing((prev) => !prev);
+                }}
+              >
+                <Edit size={16} />
+              </IconButton>
+            )}
+            <IconButton
+              kind="ghost"
+              size="sm"
+              label={isCollapsed ? t('summaryExpand') : t('summaryCollapse')}
+              aria-expanded={!isCollapsed}
+              onClick={() => setIsCollapsed((prev) => !prev)}
+            >
+              {isCollapsed ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+            </IconButton>
+          </div>
         </div>
-      )}
-    </div>
+
+        {isEditing && access.canTalk ? (
+          <div className="cb-summary-editor">
+            <TextArea
+              id={`thread-summary-${thread.id}`}
+              labelText={t('summaryTitle')}
+              hideLabel
+              rows={5}
+              value={draftSummary}
+              onChange={(e) => {
+                const targetEl = e.currentTarget;
+                const rawCursor = targetEl.selectionStart ?? e.target.value.length;
+                const prettified = prettifyComposerChange(e.target.value, rawCursor);
+                setDraftSummary(prettified.value);
+                if (prettified.value !== e.target.value) {
+                  window.requestAnimationFrame(() => {
+                    targetEl.setSelectionRange(prettified.cursor, prettified.cursor);
+                  });
+                }
+              }}
+              placeholder={t('summaryPlaceholder')}
+            />
+            <div className="cb-summary-editor-actions">
+              <Button
+                kind="secondary"
+                size="sm"
+                onClick={() => setIsEditing(false)}
+              >
+                {tc('cancel')}
+              </Button>
+              <Button
+                kind="primary"
+                size="sm"
+                onClick={() => {
+                  updateThreadSummaryManual(thread.id, draftSummary);
+                  setIsEditing(false);
+                }}
+              >
+                {t('summarySaveContext')}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          !isCollapsed && (
+            <div className="cb-summary-body">
+              {thread.summary.trim() ? (
+                <MarkdownBody
+                  text={thread.summary}
+                  onOpenFile={(path) => openAttachmentInEditor(thread.id, path)}
+                  onJumpSeq={(seq) => openThread(thread.id, seq)}
+                />
+              ) : (
+                <span className="cb-summary-empty">{t('summaryEmpty')}</span>
+              )}
+            </div>
+          )
+        )}
+
+        {(isEditing || !isCollapsed) && (
+          <div className="cb-summary-footer">
+            {renderAgentPicker('selected')}
+          </div>
+        )}
+      </Tile>
+    </Layer>
   );
 }

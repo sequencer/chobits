@@ -1,4 +1,23 @@
-import { BookOpen, Menu, PanelRight, Settings, WifiOff, X } from 'lucide-react';
+import {
+  Header,
+  HeaderGlobalAction,
+  HeaderGlobalBar,
+  HeaderMenuButton,
+  HeaderMenuItem,
+  HeaderName,
+  HeaderNavigation,
+  Tag,
+  Theme,
+} from '@carbon/react';
+import {
+  Archive,
+  Book,
+  Earth,
+  Settings,
+  SidePanelClose,
+  SidePanelOpen,
+  WifiOff,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -27,6 +46,10 @@ export function Topbar({
     viewer,
     streamReconnecting,
     centerView,
+    directoryOpen,
+    setDirectoryOpen,
+    archivedThreadsOpen,
+    setArchivedThreadsOpen,
     openDashboard,
     openGlobalWiki,
     openUserSettings,
@@ -42,103 +65,128 @@ export function Topbar({
   );
 
   return (
-    <header className="gl-topbar">
-      <div className="gl-top-left">
+    <Theme theme="g100">
+      <Header aria-label="Chobits Studio">
         {mobileNavAvailable && onToggleMobileNav && (
-          <button
-            type="button"
-            className={`btn-sm gl-mobile-nav-btn${mobileNavOpen ? ' active' : ''}`}
-            onClick={onToggleMobileNav}
+          <HeaderMenuButton
             aria-label={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')}
-            aria-expanded={mobileNavOpen}
-            title={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')}
-          >
-            {mobileNavOpen ? <X size={16} /> : <Menu size={16} />}
-          </button>
+            isActive={mobileNavOpen}
+            onClick={onToggleMobileNav}
+            isCollapsible
+          />
         )}
-        <button
-          type="button"
-          className="gl-breadcrumb gl-brand-btn"
-          onClick={openDashboard}
+
+        <HeaderName
+          href="#"
+          prefix="Chobits"
           title={t('topbarBrandTooltip')}
-        >
-          <span className="gl-tanuki">M</span>
-          <strong className="gl-brand-label" style={{ fontSize: 14 }}>Chobits Studio</strong>
-        </button>
-
-        <span
-          aria-hidden="true"
-          className="gl-top-divider"
-          style={{
-            width: 1,
-            height: 20,
-            background: 'var(--border)',
-            flexShrink: 0,
+          onClick={(e) => {
+            e.preventDefault();
+            openDashboard();
           }}
-        />
+        >
+          Studio
+        </HeaderName>
 
-        <nav className="gl-top-nav" aria-label={t('topbarNavAria')}>
-          <button
-            type="button"
-            className={`gl-nav-tab ${centerView === 'dashboard' ? 'active' : ''}`}
-            onClick={openDashboard}
+        <HeaderNavigation aria-label={t('topbarNavAria')}>
+          <HeaderMenuItem
+            href="#"
+            isActive={centerView === 'dashboard'}
+            onClick={(e) => {
+              e.preventDefault();
+              openDashboard();
+            }}
           >
             <span>{t('topbarDashboard')}</span>
-            {actionableCount > 0 && <span className="gl-badge blue">{actionableCount}</span>}
-          </button>
-          <button
-            type="button"
-            className={`gl-nav-tab ${centerView === 'wiki' ? 'active' : ''}`}
-            onClick={openGlobalWiki}
+            {actionableCount > 0 && (
+              <Tag size="sm" type="blue" className="cb-header-badge">
+                {actionableCount}
+              </Tag>
+            )}
+          </HeaderMenuItem>
+
+          <HeaderMenuItem
+            href="#"
+            isActive={centerView === 'wiki'}
             title={t('topbarWikiTitle')}
-            aria-current={centerView === 'wiki' ? 'page' : undefined}
+            onClick={(e) => {
+              e.preventDefault();
+              openGlobalWiki();
+            }}
           >
-            <BookOpen size={14} aria-hidden="true" />
-            <span>{t('topbarWiki')}</span>
-            {totalWikiPages > 0 && <span className="gl-badge">{totalWikiPages}</span>}
-          </button>
-        </nav>
-      </div>
-
-      <div className="gl-top-actions">
-        {streamReconnecting && (
-          <span className="gl-badge" role="status" aria-label={t('topbarReconnecting')} title={t('topbarReconnecting')}>
-            <WifiOff size={14} aria-hidden="true" />
-            <span className="gl-settings-label">{t('topbarReconnecting')}</span>
-          </span>
-        )}
-        {viewer && (
-          <div className="viewer-btn" aria-label={viewer}>
-            <Avatar address={viewer} size="sm" />
-            <span className="gl-viewer-label">
-              <IdentityBadge address={viewer} />
+            <span className="cb-header-inline-icon">
+              <Book size={16} aria-hidden="true" />
+              <span>{t('topbarWiki')}</span>
             </span>
-          </div>
-        )}
+            {totalWikiPages > 0 && (
+              <Tag size="sm" type="gray" className="cb-header-badge">
+                {totalWikiPages}
+              </Tag>
+            )}
+          </HeaderMenuItem>
+        </HeaderNavigation>
 
-        <button
-          type="button"
-          className={`btn-sm ${centerView === 'settings' ? 'btn-confirm' : ''}`}
-          onClick={() => openUserSettings()}
-          title={t('topbarSettingsTitle')}
-          aria-current={centerView === 'settings' ? 'page' : undefined}
-        >
-          <Settings size={14} />
-          <span className="gl-settings-label">{t('topbarSettings')}</span>
-        </button>
-        {mobileRightAvailable && onToggleMobileRight && (
-          <button
-            type="button"
-            className={`btn-sm gl-mobile-right-btn${mobileRightOpen ? ' btn-confirm' : ''}`}
-            onClick={onToggleMobileRight}
-            aria-label={t('topbarMobileRightAria')}
-            aria-expanded={mobileRightOpen}
-            title={t('topbarMobileRightAria')}
+        <HeaderGlobalBar>
+          {streamReconnecting && (
+            <div
+              className="cb-header-reconnecting"
+              role="status"
+              aria-label={t('topbarReconnecting')}
+              title={t('topbarReconnecting')}
+            >
+              <WifiOff size={16} aria-hidden="true" />
+              <span className="cb-hide-mobile">{t('topbarReconnecting')}</span>
+            </div>
+          )}
+
+          {viewer && (
+            <div className="cb-header-viewer" aria-label={viewer}>
+              <Avatar address={viewer} size="sm" />
+              <span className="cb-hide-mobile">
+                <IdentityBadge address={viewer} />
+              </span>
+            </div>
+          )}
+
+          <HeaderGlobalAction
+            aria-label={t('topbarDirectory')}
+            isActive={directoryOpen}
+            onClick={() => setDirectoryOpen(!directoryOpen)}
+            tooltipAlignment="end"
           >
-            <PanelRight size={15} />
-          </button>
-        )}
-      </div>
-    </header>
+            <Earth size={20} />
+          </HeaderGlobalAction>
+
+          <HeaderGlobalAction
+            aria-label={t('archivedThreadsModalTitle')}
+            isActive={archivedThreadsOpen}
+            onClick={() => setArchivedThreadsOpen(!archivedThreadsOpen)}
+            tooltipAlignment="end"
+          >
+            <Archive size={20} />
+          </HeaderGlobalAction>
+
+          <HeaderGlobalAction
+            aria-label={t('topbarSettings')}
+            isActive={centerView === 'settings'}
+            onClick={() => openUserSettings()}
+            tooltipAlignment="end"
+          >
+            <Settings size={20} />
+          </HeaderGlobalAction>
+
+          {mobileRightAvailable && onToggleMobileRight && (
+            <HeaderGlobalAction
+              aria-label={t('topbarMobileRightAria')}
+              isActive={mobileRightOpen}
+              onClick={onToggleMobileRight}
+              tooltipAlignment="end"
+            >
+              {mobileRightOpen ? <SidePanelClose size={20} /> : <SidePanelOpen size={20} />}
+            </HeaderGlobalAction>
+          )}
+        </HeaderGlobalBar>
+      </Header>
+    </Theme>
   );
 }

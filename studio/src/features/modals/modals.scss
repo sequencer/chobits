@@ -1,0 +1,831 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+/* ==========================================================================
+   Chobits Studio — Carbon Modals, Tearsheets, Directory & Identity Overlays
+   ========================================================================== */
+
+/* Shared Layout Primitives */
+
+.cb-modal-stack {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-05;
+}
+
+.cb-modal-stack-sm {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-modal-mono {
+  @include type.type-style('code-01');
+  overflow-wrap: anywhere;
+}
+
+.cb-modal-helper {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+}
+
+.cb-modal-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: $spacing-06 $spacing-05;
+}
+
+/* ==========================================================================
+   Directory Tearsheet & Section Cards
+   ========================================================================== */
+
+.cb-dir-body {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-06;
+  padding: $spacing-05 $spacing-06 $spacing-07;
+}
+
+.cb-dir-search-bar {
+  display: flex;
+  align-items: center;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+}
+
+.cb-dir-search-field {
+  flex: 1;
+  min-width: 15rem;
+}
+
+.cb-dir-section {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+}
+
+.cb-dir-section-head {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-dir-section-title {
+  @include type.type-style('heading-02');
+  margin: 0;
+  color: var(--cds-text-primary);
+}
+
+.cb-dir-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr));
+  gap: $spacing-05;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cb-dir-grid-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cb-dir-card {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+  height: 100%;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-dir-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-dir-card-identity {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  min-width: 0;
+  flex: 1;
+}
+
+.cb-dir-card-identity-meta {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  min-width: 0;
+  flex: 1;
+}
+
+.cb-dir-card-title {
+  @include type.type-style('heading-compact-01');
+  margin: 0;
+  color: var(--cds-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.cb-dir-card-subtitle {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.cb-dir-tag-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-dir-divider {
+  border-top: 1px solid var(--cds-border-subtle-01);
+  padding-top: $spacing-03;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-dir-inline-form {
+  display: flex;
+  align-items: flex-end;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-dir-inline-field {
+  flex: 1;
+  min-width: 10rem;
+}
+
+.cb-dir-inline-field-wide {
+  flex: 2;
+  min-width: 14rem;
+}
+
+.cb-dir-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: $spacing-03;
+  border-top: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-dir-card-footer-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: $spacing-03;
+  border-top: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-dir-toggle-group {
+  display: flex;
+  align-items: center;
+  gap: $spacing-05;
+  flex-wrap: wrap;
+}
+
+/* ==========================================================================
+   Worker Accounts Pool & Teams Sections
+   ========================================================================== */
+
+.cb-wa-section,
+.cb-teams-section {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+}
+
+.cb-wa-toolbar,
+.cb-teams-toolbar {
+  display: flex;
+  align-items: flex-end;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  padding: $spacing-04;
+  background: var(--cds-layer-01);
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-wa-quota-block {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+}
+
+.cb-wa-quota-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-wa-quota-pct {
+  @include type.type-style('code-02');
+  font-weight: 600;
+  color: var(--cds-text-primary);
+}
+
+.cb-wa-quota-usage {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-wa-reset-note {
+  @include type.type-style('label-01');
+  color: var(--cds-support-warning);
+}
+
+.cb-wa-meta-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-wa-controls {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+  padding: $spacing-04;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-wa-checkbox-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-03;
+}
+
+.cb-wa-sublabel {
+  @include type.type-style('label-01');
+  font-weight: 600;
+  color: var(--cds-text-secondary);
+}
+
+/* ==========================================================================
+   Web CLI PTY Login Modal
+   ========================================================================== */
+
+.cb-cli-header-meta {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  margin-top: $spacing-02;
+}
+
+.cb-cli-helpers {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  padding: $spacing-04;
+  background: var(--cds-layer-02);
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-cli-helper-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-cli-helper-label {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-cli-code-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+}
+
+.cb-cli-terminal {
+  @include type.type-style('code-01');
+  background: var(--cds-background-inverse);
+  color: var(--cds-text-inverse);
+  border: 1px solid var(--cds-border-strong-01);
+  padding: $spacing-04;
+  min-height: 16rem;
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre;
+  cursor: text;
+}
+
+.cb-cli-terminal:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: 2px;
+}
+
+.cb-cli-term-line {
+  min-height: 1.25em;
+  line-height: 1.35;
+}
+
+.cb-cli-term-placeholder {
+  color: var(--cds-text-on-color-disabled);
+}
+
+.cb-cli-cursor {
+  background: var(--cds-text-inverse);
+  color: var(--cds-background-inverse);
+  font-weight: 600;
+}
+
+.cb-cli-keys-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-cli-paste-form {
+  display: flex;
+  align-items: flex-end;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-cli-paste-input {
+  flex: 1;
+  min-width: 14rem;
+}
+
+/* ==========================================================================
+   Archived Threads & New Project Modals
+   ========================================================================== */
+
+.cb-archived-list {
+  list-style: none;
+  margin: $spacing-04 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  max-height: 24rem;
+  overflow-y: auto;
+}
+
+.cb-archived-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-04;
+  padding: $spacing-04;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-archived-row-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  align-items: flex-start;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--cds-text-primary);
+  cursor: pointer;
+}
+
+.cb-archived-row-btn:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: 2px;
+}
+
+.cb-archived-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-archived-row-title {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-archived-row-iid {
+  @include type.type-style('code-01');
+  color: var(--cds-text-secondary);
+  margin-right: $spacing-02;
+}
+
+.cb-archived-row-meta {
+  display: flex;
+  align-items: center;
+  gap: $spacing-04;
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-archived-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+}
+
+.cb-member-checklist {
+  max-height: 14rem;
+  overflow-y: auto;
+  border: 1px solid var(--cds-border-subtle-01);
+  padding: $spacing-03;
+}
+
+.cb-member-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+}
+
+.cb-member-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  padding: $spacing-02 $spacing-03;
+  border-bottom: 1px solid var(--cds-border-subtle-00);
+}
+
+.cb-member-row:last-child {
+  border-bottom: none;
+}
+
+.cb-member-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  min-width: 0;
+}
+
+.cb-member-perm-select {
+  min-width: 9rem;
+}
+
+/* ==========================================================================
+   Spawn Agent Fields & Modal
+   ========================================================================== */
+
+.cb-spawn-fields {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+}
+
+.cb-spawn-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: $spacing-04;
+}
+
+.cb-spawn-tearsheet-body {
+  padding: $spacing-05 $spacing-06;
+}
+
+/* ==========================================================================
+   New Thread Tearsheet & Mention Autocomplete
+   ========================================================================== */
+
+.cb-nt-body {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-05;
+  padding: $spacing-05 $spacing-06 $spacing-07;
+}
+
+.cb-nt-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: $spacing-04;
+}
+
+.cb-nt-composer-section {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  position: relative;
+}
+
+.cb-nt-composer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-nt-quick-mentions {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-nt-quick-label {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-nt-mention-panel {
+  border: 1px solid var(--cds-border-strong-01);
+  background: var(--cds-layer-02);
+  box-shadow: var(--cds-shadow);
+  max-height: 16rem;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.cb-nt-mention-section-label {
+  @include type.type-style('label-01');
+  color: var(--cds-text-helper);
+  padding: $spacing-02 $spacing-04;
+  border-top: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-nt-mention-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: $spacing-03 $spacing-04;
+  color: var(--cds-text-primary);
+  cursor: pointer;
+  min-height: 2.5rem;
+}
+
+.cb-nt-mention-option:hover,
+.cb-nt-mention-option.is-active {
+  background: var(--cds-layer-hover-02);
+}
+
+.cb-nt-mention-option:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-nt-mention-main {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-03;
+  min-width: 0;
+}
+
+.cb-nt-mention-create-text {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-01;
+}
+
+.cb-nt-mention-create-title {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-nt-mention-create-sub {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-nt-mention-right {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-shrink: 0;
+}
+
+.cb-nt-mention-meta {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-nt-mention-key {
+  @include type.type-style('code-01');
+  color: var(--cds-text-helper);
+}
+
+.cb-nt-mention-empty {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-helper);
+  padding: $spacing-03 $spacing-04;
+}
+
+.cb-nt-shortcut-hint {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+}
+
+/* ==========================================================================
+   Identity 3D Popover
+   ========================================================================== */
+
+.cb-identity-popover {
+  position: fixed;
+  z-index: 9100;
+  width: min(36rem, calc(100vw - 1.5rem));
+  max-height: calc(100vh - 1.5rem);
+  overflow-y: auto;
+  border: 1px solid var(--cds-border-strong-01);
+  background: var(--cds-layer-01);
+  color: var(--cds-text-primary);
+  box-shadow: var(--cds-shadow);
+}
+
+.cb-identity-popover-layout {
+  display: grid;
+  grid-template-columns: 10.5rem minmax(0, 1fr);
+}
+
+@media (max-width: 40rem) {
+  .cb-identity-popover-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.cb-identity-popover-stage-col {
+  position: relative;
+  min-height: 11rem;
+  background: var(--cds-layer-02);
+  border-right: 1px solid var(--cds-border-subtle-01);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.cb-identity-popover-canvas {
+  width: 100%;
+  height: 100%;
+  min-height: 11rem;
+}
+
+.cb-identity-popover-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: $spacing-04;
+}
+
+.cb-identity-popover-fallback-img {
+  width: 7.5rem;
+  height: 7.5rem;
+  border: 1px solid var(--cds-border-subtle-01);
+  border-radius: 50%;
+}
+
+.cb-identity-popover-fallback-img.is-agent {
+  border-radius: 2px;
+}
+
+.cb-identity-popover-stage-hint {
+  position: absolute;
+  left: $spacing-02;
+  right: $spacing-02;
+  bottom: $spacing-02;
+  text-align: center;
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+  pointer-events: none;
+}
+
+.cb-identity-popover-info {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+  padding: $spacing-04;
+  min-width: 0;
+}
+
+.cb-identity-popover-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: $spacing-03;
+}
+
+.cb-identity-popover-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  min-width: 0;
+  flex: 1;
+}
+
+.cb-identity-popover-title-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-identity-popover-name {
+  @include type.type-style('heading-02');
+  margin: 0;
+  color: var(--cds-text-primary);
+}
+
+.cb-identity-popover-rows {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  margin: 0;
+}
+
+.cb-identity-popover-row {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: $spacing-03;
+  align-items: baseline;
+}
+
+.cb-identity-popover-key {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-identity-popover-val {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-primary);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.cb-identity-popover-sub {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+  margin-top: $spacing-01;
+}
+
+.cb-identity-popover-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-02;
+}
+
+.cb-identity-edit-section {
+  border-top: 1px solid var(--cds-border-subtle-01);
+  padding-top: $spacing-03;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-identity-edit-panel {
+  padding: $spacing-04;
+  border: 1px solid var(--cds-border-subtle-01);
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+}
+
+.cb-identity-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: $spacing-03;
+}
+
+.cb-identity-popover-actions {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+  padding-top: $spacing-03;
+  border-top: 1px solid var(--cds-border-subtle-01);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cb-nt-mention-option {
+    transition: none;
+  }
+}

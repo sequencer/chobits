@@ -1,11 +1,23 @@
 import { useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
+import {
+  Button,
+  DismissibleTag,
+  InlineNotification,
+  Layer,
+  Select,
+  SelectItem,
+  Tag,
+  TextInput,
+  Tile,
+} from '@carbon/react';
+import { Add, TrashCan } from '@carbon/icons-react';
 import { useStudio } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
 import { formatVisibleAddress } from '../lib/identityPrettifier';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useSliceT } from '../i18n/index';
-import { IdentityBadge } from './IdentityBadge';
+import '../features/modals/modals.scss';
 
 export interface TeamsSectionProps {
   query: string;
@@ -82,56 +94,57 @@ export function TeamsSection({ query }: TeamsSectionProps): JSX.Element {
   };
 
   return (
-    <div data-testid="teams-section">
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '6px',
-          fontSize: '12px',
-          fontWeight: 600,
-          marginBottom: '8px',
-        }}
-      >
-        <span>{t('teamsHeading')}</span>
-        <span className="gl-badge">{filteredTeams.length}</span>
+    <section className="cb-teams-section" data-testid="teams-section">
+      <div className="cb-dir-section-head">
+        <h3 className="cb-dir-section-title">{t('teamsHeading')}</h3>
+        <Tag size="sm" type="cool-gray">
+          {filteredTeams.length}
+        </Tag>
       </div>
 
-      <form onSubmit={(e) => void handleCreateSubmit(e)} className="wa-toolbar">
-        <input
-          type="text"
-          value={newName}
-          onChange={(e) => setNewName(e.target.value)}
-          placeholder={t('teamsNewNamePlaceholder')}
-          aria-label={t('teamsNewNamePlaceholder')}
-          style={{ flex: 1, minWidth: '140px', fontSize: '12px', padding: '4px 8px' }}
-        />
-        <input
-          type="text"
-          value={newDesc}
-          onChange={(e) => setNewDesc(e.target.value)}
-          placeholder={t('teamsNewDescPlaceholder')}
-          aria-label={t('teamsNewDescPlaceholder')}
-          style={{ flex: 2, minWidth: '160px', fontSize: '12px', padding: '4px 8px' }}
-        />
-        <button
-          type="submit"
-          className="btn-sm btn-confirm"
-          disabled={!newName.trim() || creating}
-          data-testid="create-team-btn"
-        >
-          {t('teamsCreateBtn')}
-        </button>
-      </form>
+      <Layer>
+        <form onSubmit={(e) => void handleCreateSubmit(e)} className="cb-teams-toolbar">
+          <div className="cb-dir-inline-field">
+            <TextInput
+              id="cb-team-create-name"
+              size="sm"
+              labelText={t('teamsNewNamePlaceholder')}
+              hideLabel
+              placeholder={t('teamsNewNamePlaceholder')}
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+            />
+          </div>
+          <div className="cb-dir-inline-field-wide">
+            <TextInput
+              id="cb-team-create-desc"
+              size="sm"
+              labelText={t('teamsNewDescPlaceholder')}
+              hideLabel
+              placeholder={t('teamsNewDescPlaceholder')}
+              value={newDesc}
+              onChange={(e) => setNewDesc(e.target.value)}
+            />
+          </div>
+          <Button
+            type="submit"
+            kind="primary"
+            size="sm"
+            renderIcon={Add}
+            disabled={!newName.trim() || creating}
+            data-testid="create-team-btn"
+          >
+            {t('teamsCreateBtn').replace(/^\+\s*/, '')}
+          </Button>
+        </form>
+      </Layer>
 
       {error ? (
-        <div className="gl-form-error" role="alert" style={{ marginBottom: '8px' }}>
-          {error}
-        </div>
+        <InlineNotification kind="error" lowContrast hideCloseButton title={error} />
       ) : null}
 
       {filteredTeams.length > 0 ? (
-        <div className="dir-grid">
+        <ul className="cb-dir-grid">
           {filteredTeams.map((team) => {
             const memberAddrSet = new Set(
               team.members.map((m) => parseIdentityAddress(m.address).canonical),
@@ -145,131 +158,117 @@ export function TeamsSection({ query }: TeamsSectionProps): JSX.Element {
               : (availableHumans[0]?.address ?? '');
 
             return (
-              <div key={team.id} className="dir-card" data-testid={`team-card-${team.id}`}>
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: '6px',
-                  }}
-                >
-                  <strong style={{ fontSize: '13px' }}>{team.name}</strong>
-                  <span className="gl-badge" style={{ padding: '0 6px', fontSize: '11px' }}>
-                    {t('teamsMemberCount', { count: team.members.length })}
-                  </span>
-                </div>
+              <li key={team.id} className="cb-dir-grid-item">
+                <Tile className="cb-dir-card" data-testid={`team-card-${team.id}`}>
+                    <div className="cb-dir-card-head">
+                      <h4 className="cb-dir-card-title">{team.name}</h4>
+                      <Tag size="sm" type="cool-gray">
+                        {t('teamsMemberCount', { count: team.members.length })}
+                      </Tag>
+                    </div>
 
-                {team.description ? (
-                  <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                    {team.description}
-                  </div>
-                ) : null}
+                    {team.description ? (
+                      <div className="cb-dir-card-subtitle">{team.description}</div>
+                    ) : null}
 
-                {team.members.length > 0 ? (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
-                    {team.members.map((member) => (
-                      <span
-                        key={member.address}
-                        className="gl-badge"
-                        style={{ padding: '1px 6px', fontSize: '11px', gap: '4px' }}
-                      >
-                        <IdentityBadge address={member.address} disablePopover />
-                        {team.canManage ? (
-                          <button
-                            type="button"
-                            aria-label={t('teamsRemoveMemberAria', {
-                              addr: formatVisibleAddress(member.address),
-                            })}
-                            onClick={() => void removeTeamMember(team.id, member.address)}
-                            style={{
-                              border: 'none',
-                              background: 'transparent',
-                              padding: '0 2px',
-                              fontSize: '12px',
-                              lineHeight: 1,
-                              color: 'var(--text-muted)',
-                            }}
-                          >
-                            &times;
-                          </button>
-                        ) : null}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                    {t('teamsNoMembers')}
-                  </div>
-                )}
-
-                {team.canManage ? (
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '6px',
-                      paddingTop: '6px',
-                      borderTop: '1px solid var(--border-subtle)',
-                      marginTop: 'auto',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                      <select
-                        value={selectedAddr}
-                        aria-label={t('teamsAddMemberAria', { name: team.name })}
-                        disabled={availableHumans.length === 0}
-                        onChange={(e) =>
-                          setSelectedMemberByTeam((prev) => ({
-                            ...prev,
-                            [team.id]: e.target.value,
-                          }))
-                        }
-                        style={{ flex: 1, minWidth: 0, fontSize: '11.5px', padding: '2px 6px' }}
-                      >
-                        {availableHumans.length > 0 ? (
-                          availableHumans.map((h) => (
-                            <option key={h.address} value={h.address}>
-                              {h.displayName} (@{parseIdentityAddress(h.address).shortAtSite})
-                            </option>
-                          ))
-                        ) : (
-                          <option value="">{t('teamsAllHumansInTeam')}</option>
-                        )}
-                      </select>
-                      <button
-                        type="button"
-                        className="gl-gate-mini-btn"
-                        disabled={!selectedAddr || availableHumans.length === 0}
-                        onClick={() => {
-                          if (selectedAddr) {
-                            void addTeamMember(team.id, selectedAddr);
+                    {team.members.length > 0 ? (
+                      <div className="cb-dir-tag-row">
+                        {team.members.map((member) => {
+                          const visible = formatVisibleAddress(member.address);
+                          if (team.canManage) {
+                            return (
+                              <DismissibleTag
+                                key={member.address}
+                                size="sm"
+                                type="blue"
+                                text={`@${visible}`}
+                                title={t('teamsRemoveMemberAria', { addr: visible })}
+                                dismissTooltipLabel={t('teamsRemoveMemberAria', { addr: visible })}
+                                onClose={() => void removeTeamMember(team.id, member.address)}
+                              />
+                            );
                           }
-                        }}
-                      >
-                        {t('teamsAddMemberBtn')}
-                      </button>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                      <button
-                        type="button"
-                        className="btn-sm btn-danger"
-                        onClick={() => void deleteTeam(team.id)}
-                      >
-                        {t('teamsDeleteBtn')}
-                      </button>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
+                          return (
+                            <Tag key={member.address} size="sm" type="cool-gray">
+                              @{visible}
+                            </Tag>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="cb-modal-helper">{t('teamsNoMembers')}</div>
+                    )}
+
+                    {team.canManage ? (
+                      <div className="cb-dir-divider">
+                        <Layer>
+                          <div className="cb-dir-inline-form">
+                            <div className="cb-dir-inline-field">
+                              <Select
+                                id={`cb-team-add-member-${team.id}`}
+                                size="sm"
+                                hideLabel
+                                labelText={t('teamsAddMemberAria', { name: team.name })}
+                                value={selectedAddr}
+                                disabled={availableHumans.length === 0}
+                                onChange={(e) =>
+                                  setSelectedMemberByTeam((prev) => ({
+                                    ...prev,
+                                    [team.id]: e.target.value,
+                                  }))
+                                }
+                              >
+                                {availableHumans.length > 0 ? (
+                                  availableHumans.map((h) => (
+                                    <SelectItem
+                                      key={h.address}
+                                      value={h.address}
+                                      text={`${h.displayName} (@${parseIdentityAddress(h.address).shortAtSite})`}
+                                    />
+                                  ))
+                                ) : (
+                                  <SelectItem value="" text={t('teamsAllHumansInTeam')} />
+                                )}
+                              </Select>
+                            </div>
+                            <Button
+                              kind="tertiary"
+                              size="sm"
+                              renderIcon={Add}
+                              disabled={!selectedAddr || availableHumans.length === 0}
+                              onClick={() => {
+                                if (selectedAddr) {
+                                  void addTeamMember(team.id, selectedAddr);
+                                }
+                              }}
+                            >
+                              {t('teamsAddMemberBtn')}
+                            </Button>
+                          </div>
+                        </Layer>
+
+                        <div className="cb-dir-card-footer-end">
+                          <Button
+                            kind="danger--tertiary"
+                            size="sm"
+                            renderIcon={TrashCan}
+                            onClick={() => void deleteTeam(team.id)}
+                          >
+                            {t('teamsDeleteBtn')}
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </Tile>
+              </li>
             );
           })}
-        </div>
+        </ul>
       ) : (
-        <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+        <div className="cb-modal-helper">
           {normalizedQuery ? t('teamsNoMatch') : t('teamsEmpty')}
         </div>
       )}
-    </div>
+    </section>
   );
 }

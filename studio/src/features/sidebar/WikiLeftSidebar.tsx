@@ -1,14 +1,15 @@
+import { useState, type CSSProperties, type ReactNode } from 'react';
+import { Button, IconButton, Layer, Search, Tag } from '@carbon/react';
 import {
+  Add,
   Archive,
+  ArrowLeft,
   ChevronDown,
   ChevronRight,
-  FileText,
+  Document,
+  Earth,
   FolderOpen,
-  Globe,
-  Plus,
-  Search,
-} from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { useSliceT } from '../../i18n';
@@ -21,9 +22,6 @@ export interface WikiLeftSidebarProps {
   resizeHandle?: ReactNode;
 }
 
-/**
- * Left documentation sidebar displayed in Project Wiki view with collapsible Content Groups.
- */
 export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const {
@@ -84,168 +82,128 @@ export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps)
 
   return (
     <aside className="gl-left gl-wiki-left" aria-label={t('wikiPagesListAria')}>
-      <div className="gl-left-head">
-        <div className="gl-wiki-left-top">
-          <button
-            type="button"
-            className="btn-subtle"
+      <div className="cb-sidebar-header">
+        <div className="cb-row-between">
+          <Button
+            kind="ghost"
+            size="sm"
+            renderIcon={ArrowLeft}
             onClick={() => openProjectDashboard(project.id)}
           >
-            {t('wikiNavBackProject')}
-          </button>
+            {t('wikiNavBackProject').replace(/^←\s*/, '')}
+          </Button>
           {canEdit && (
-            <button
-              type="button"
-              className="btn-confirm btn-sm"
+            <Button
+              kind="tertiary"
+              size="sm"
+              renderIcon={Add}
               onClick={() => startNewWikiPage(project.id)}
             >
-              {t('wikiNavNewPage')}
-            </button>
+              {t('wikiNavNewPage').replace(/^\+\s*/, '')}
+            </Button>
           )}
         </div>
 
-        <div className="gl-wiki-left-project">
-          <Avatar
-            address={`project:${project.id}`}
-            size="sm"
-            disablePopover
-            alt={project.name}
-            className="gl-project-avatar"
-          />
-          <div className="gl-wiki-left-project-meta">
-            <div className="gl-wiki-left-project-name">{project.name}</div>
-            <div className="gl-wiki-left-project-sub">
-              <span className="gl-badge blue" style={{ padding: '0 5px', fontSize: 10 }}>
-                Wiki
-              </span>
-              <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                {pages.length}
-              </span>
-            </div>
-          </div>
+        <div className="cb-row-between">
+          <Avatar address={`project:${project.id}`} size="sm" disablePopover alt={project.name} />
+          <strong className="cb-sidebar-heading cb-flex-1-truncate">{project.name}</strong>
+          <Tag size="sm" type="blue">
+            Wiki · {pages.length}
+          </Tag>
         </div>
 
-        <div className="gl-left-search-wrap">
-          <span className="gl-left-search-icon">
-            <Search size={13} aria-hidden="true" />
-          </span>
-          <input
-            type="text"
+        <Layer>
+          <Search
+            size="sm"
+            labelText={t('wikiNavSearchPlaceholder')}
+            placeholder={t('wikiNavSearchPlaceholder')}
+            closeButtonLabelText={t('sidebarClearSearch')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && query) {
-                e.preventDefault();
-                e.stopPropagation();
-                setQuery('');
-              }
-            }}
-            placeholder={t('wikiNavSearchPlaceholder')}
-            autoComplete="off"
-            spellCheck={false}
+            onClear={() => setQuery('')}
           />
-          {query && (
-            <button
-              type="button"
-              className="gl-left-search-clear"
-              title={t('sidebarClearSearch')}
-              aria-label={t('sidebarClearSearch')}
-              onClick={() => setQuery('')}
-            >
-              ×
-            </button>
-          )}
-        </div>
+        </Layer>
       </div>
 
-      <div className="gl-left-list gl-wiki-groups-scroll">
+      <div className="cb-sidebar-scroll">
         {filteredGroups.length > 0 ? (
           filteredGroups.map((grp) => {
             const isCollapsed = !normalizedQuery && Boolean(collapsedGroups[grp.group]);
             return (
-              <section key={grp.group} className="gl-wiki-group">
-                <div className="gl-wiki-group-head">
+              <section key={grp.group} className="cb-sidebar-section">
+                <div className="cb-vdir-row">
                   <button
                     type="button"
-                    className="gl-wiki-group-toggle"
+                    className="cb-nav-item is-flex-1"
                     aria-expanded={!isCollapsed}
                     onClick={() => toggleGroup(grp.group)}
                   >
                     {isCollapsed ? (
-                      <ChevronRight size={13} aria-hidden="true" />
+                      <ChevronRight size={14} aria-hidden="true" />
                     ) : (
-                      <ChevronDown size={13} aria-hidden="true" />
+                      <ChevronDown size={14} aria-hidden="true" />
                     )}
-                    <FolderOpen size={13} aria-hidden="true" />
-                    <span className="gl-wiki-group-name">{grp.group}</span>
-                    <span className="gl-wiki-group-count">
+                    <FolderOpen size={16} aria-hidden="true" />
+                    <span className="cb-nav-item-main">{grp.group}</span>
+                    <span className="cb-helper-mono">
                       {t('wikiNavGroupCount', { count: grp.pages.length })}
                     </span>
                   </button>
 
                   {canEdit && (
-                    <button
-                      type="button"
-                      className="gl-wiki-group-add"
-                      title={t('wikiNavNewInGroupTitle', { group: grp.group })}
-                      aria-label={t('wikiNavNewInGroupTitle', { group: grp.group })}
+                    <IconButton
+                      kind="ghost"
+                      size="sm"
+                      label={t('wikiNavNewInGroupTitle', { group: grp.group })}
                       onClick={() => startNewWikiPage(project.id, grp.group)}
                     >
-                      <Plus size={12} aria-hidden="true" />
-                    </button>
+                      <Add size={14} />
+                    </IconButton>
                   )}
                 </div>
 
-                {!isCollapsed && (
-                  <div className="gl-wiki-group-pages">
-                    {grp.pages.map((page) => {
-                      const isActive = wikiDraftMode !== 'new' && page.slug === activeSlug;
-                      return (
-                        <button
-                          key={page.slug}
-                          type="button"
-                          className={`gl-wiki-page-item${isActive ? ' active' : ''}`}
-                          onClick={() => selectProjectWikiPage(project.id, page.slug)}
-                        >
-                          <FileText size={13} aria-hidden="true" />
-                          <span className="gl-wiki-page-item-title">{page.title}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                {!isCollapsed &&
+                  grp.pages.map((page) => {
+                    const isActive = wikiDraftMode !== 'new' && page.slug === activeSlug;
+                    return (
+                      <button
+                        key={page.slug}
+                        type="button"
+                        className={`cb-nav-item${isActive ? ' is-active' : ''}`}
+                        style={{ '--nav-indent': '16px' } as CSSProperties}
+                        onClick={() => selectProjectWikiPage(project.id, page.slug)}
+                      >
+                        <Document size={14} aria-hidden="true" />
+                        <span className="cb-nav-item-main">{page.title}</span>
+                      </button>
+                    );
+                  })}
               </section>
             );
           })
         ) : (
-          <div className="gl-left-empty">{t('wikiNavNoMatch')}</div>
+          <div className="cb-empty-hint">{t('wikiNavNoMatch')}</div>
         )}
       </div>
 
-      <div className="gl-left-footer">
-        <button
-          type="button"
-          className={`gl-left-footer-icon-btn${directoryOpen ? ' active' : ''}`}
-          title={t('sidebarDirectoryTitle')}
-          aria-label={t('topbarDirectory')}
-          aria-haspopup="dialog"
-          aria-expanded={directoryOpen}
+      <div className="cb-sidebar-footer">
+        <Button
+          kind={directoryOpen ? 'secondary' : 'ghost'}
+          size="sm"
+          renderIcon={Earth}
           onClick={() => setDirectoryOpen(true)}
         >
-          <Globe size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className={`gl-left-footer-icon-btn${archivedThreadsOpen ? ' active' : ''}`}
-          title={t('sidebarArchivedThreadsTitle', { count: archivedCount })}
-          aria-label={t('archivedThreadsModalTitle')}
-          aria-haspopup="dialog"
-          aria-expanded={archivedThreadsOpen}
+          {t('topbarDirectory')}
+        </Button>
+
+        <Button
+          kind={archivedThreadsOpen ? 'secondary' : 'ghost'}
+          size="sm"
+          hasIconOnly
+          renderIcon={Archive}
+          iconDescription={t('sidebarArchivedThreadsTitle', { count: archivedCount })}
           onClick={() => setArchivedThreadsOpen(true)}
-        >
-          <Archive size={15} aria-hidden="true" />
-          {archivedCount > 0 && <span className="gl-footer-dot" aria-hidden="true" />}
-        </button>
+        />
       </div>
       {resizeHandle}
     </aside>

@@ -76,6 +76,7 @@
             inherit (pkgs)
               chobits
               chobits-studio
+              chobits-studio-demo
               chobits-workers
               ;
             default = pkgs.chobits;

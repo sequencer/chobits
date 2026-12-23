@@ -1,0 +1,354 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+/* ==========================================================================
+   Chobits Studio — Pure Static Product Advertisement & Live Showcase Page
+   (100% Carbon v11 tokens & typography; 0 bytes in production studio/dist/)
+   ========================================================================== */
+
+.cb-promo-root {
+  flex: 1;
+  min-height: 0;
+  height: 100vh;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--cds-background);
+  color: var(--cds-text-primary);
+  scroll-behavior: smooth;
+}
+
+.cb-promo-content {
+  padding: 0;
+  margin-top: 3rem;
+  background: var(--cds-background);
+}
+
+.cb-promo-header-tag {
+  margin-left: $spacing-03;
+}
+
+.cb-promo-header-cta {
+  display: flex;
+  align-items: center;
+  padding: 0 $spacing-03;
+}
+
+/* --------------------------------------------------------------------------
+   1. Hero Section (Carbon g100 Enterprise Banner)
+   -------------------------------------------------------------------------- */
+
+.cb-promo-hero {
+  padding: $spacing-09 0 $spacing-09;
+  background: var(--cds-background);
+  color: var(--cds-text-primary);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-promo-hero-grid {
+  row-gap: $spacing-07;
+  align-items: center;
+}
+
+.cb-promo-hero-stack {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-05;
+}
+
+.cb-promo-tag-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-promo-hero-title {
+  @include type.type-style('heading-06');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-promo-hero-subtitle {
+  @include type.type-style('body-02');
+  color: var(--cds-text-secondary);
+  margin: 0;
+  max-width: 64ch;
+}
+
+.cb-promo-cta-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+  padding-top: $spacing-02;
+}
+
+.cb-promo-mesh-card {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+  padding: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-promo-mesh-eyebrow {
+  @include type.type-style('label-01');
+  color: var(--cds-link-primary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin: 0;
+}
+
+.cb-promo-mesh-heading {
+  @include type.type-style('heading-03');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-promo-mesh-nodes {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-promo-node-tile {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-01;
+  padding: $spacing-03 $spacing-04;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-promo-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-promo-node-name {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-promo-node-spiffe {
+  @include type.type-style('code-01');
+  color: var(--cds-text-helper);
+}
+
+.cb-promo-node-agents {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-promo-mesh-stats {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  padding-top: $spacing-02;
+  border-top: 1px solid var(--cds-border-subtle-01);
+}
+
+/* --------------------------------------------------------------------------
+   2. Interactive Embedded Studio Playground Section
+   -------------------------------------------------------------------------- */
+
+.cb-promo-section {
+  padding: $spacing-09 0;
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-promo-section--alt {
+  background: var(--cds-layer-01);
+}
+
+.cb-promo-section-head {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  margin-bottom: $spacing-06;
+}
+
+.cb-promo-eyebrow {
+  @include type.type-style('label-01');
+  color: var(--cds-link-primary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin: 0;
+}
+
+.cb-promo-section-title {
+  @include type.type-style('heading-04');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-promo-section-subtitle {
+  @include type.type-style('body-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+  max-width: 72ch;
+}
+
+.cb-promo-workbench-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--cds-border-strong-01);
+  background: var(--cds-layer-01);
+  box-shadow: 0 8px 24px var(--cds-shadow);
+}
+
+.cb-promo-scenario-tabs {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  padding: $spacing-03 $spacing-04;
+  background: var(--cds-layer-02);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  overflow-x: auto;
+}
+
+.cb-promo-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: $spacing-04;
+  padding: $spacing-03 $spacing-04;
+  background: var(--cds-layer-01);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  flex-wrap: wrap;
+}
+
+.cb-promo-toolbar-hint {
+  flex: 1;
+  min-width: 16rem;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-01;
+}
+
+.cb-promo-toolbar-scenario-title {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-promo-toolbar-try {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+}
+
+.cb-promo-toolbar-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-promo-persona-select {
+  min-width: 14rem;
+}
+
+.cb-promo-frame-wrap {
+  width: 100%;
+  height: min(80vh, 48rem);
+  min-height: 34rem;
+  background: var(--cds-background);
+}
+
+.cb-promo-iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+/* --------------------------------------------------------------------------
+   3. Capabilities Grid & NixOS Quickstart
+   -------------------------------------------------------------------------- */
+
+.cb-promo-cards-grid {
+  row-gap: $spacing-05;
+}
+
+.cb-promo-cap-tile {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  padding: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-promo-cap-title {
+  @include type.type-style('heading-02');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-promo-cap-body {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+}
+
+.cb-promo-code-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  padding: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-promo-code-title {
+  @include type.type-style('heading-02');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-promo-code-desc {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+}
+
+/* --------------------------------------------------------------------------
+   4. Footer
+   -------------------------------------------------------------------------- */
+
+.cb-promo-footer {
+  padding: $spacing-07 0;
+  background: var(--cds-background);
+  color: var(--cds-text-primary);
+}
+
+.cb-promo-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-05;
+  flex-wrap: wrap;
+}
+
+.cb-promo-footer-meta {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-01;
+}
+
+.cb-promo-footer-tagline {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-promo-footer-license {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+  margin: 0;
+}

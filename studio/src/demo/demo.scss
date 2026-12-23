@@ -1,0 +1,265 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+/* ==========================================================================
+   Chobits Studio — Standalone Demo Overlay & Product Introduction Tour
+   (Loaded exclusively by src/demo/main.tsx; 0 bytes in production dist/)
+   ========================================================================== */
+
+.cb-demo-dock {
+  position: fixed;
+  left: $spacing-05;
+  bottom: $spacing-05;
+  z-index: 8500;
+  max-width: min(26rem, calc(100vw - #{$spacing-07}));
+  background: var(--cds-background);
+  color: var(--cds-text-primary);
+  border: 1px solid var(--cds-border-strong-01);
+  box-shadow: 0 4px 16px var(--cds-shadow);
+}
+
+.cb-demo-dock--collapsed {
+  max-width: calc(100vw - #{$spacing-07});
+}
+
+.cb-demo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  padding: $spacing-02 $spacing-03;
+  background: var(--cds-layer-01);
+}
+
+.cb-demo-bar-left {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cb-demo-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: $spacing-01;
+  flex-shrink: 0;
+}
+
+.cb-demo-viewer-chip {
+  @include type.type-style('code-01');
+  color: var(--cds-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 11rem;
+}
+
+.cb-demo-panel {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+  padding: $spacing-04;
+  border-top: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-background);
+}
+
+.cb-demo-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-demo-indicators {
+  display: flex;
+  align-items: center;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+}
+
+.cb-demo-step-card {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  padding: $spacing-03;
+  background: var(--cds-layer-01);
+  border-left: 3px solid var(--cds-border-interactive);
+}
+
+.cb-demo-step-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-02;
+}
+
+.cb-demo-step-title {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-demo-step-nav {
+  display: flex;
+  align-items: center;
+  gap: $spacing-01;
+  flex-shrink: 0;
+}
+
+.cb-demo-step-hint {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+}
+
+.cb-demo-controls-stack {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-demo-btn-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-demo-shortcut-note {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+  margin: 0;
+}
+
+/* ==========================================================================
+   Product Introduction & Interactive Feature Tour Modal
+   ========================================================================== */
+
+.cb-demo-tour-body {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-06;
+  padding-bottom: $spacing-03;
+}
+
+.cb-demo-tour-lead {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-demo-tour-subtitle {
+  @include type.type-style('body-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+}
+
+.cb-demo-tour-tags {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-demo-section-block {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-demo-section-heading {
+  @include type.type-style('heading-02');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-demo-section-sub {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+}
+
+.cb-demo-grid-col {
+  margin-bottom: $spacing-04;
+}
+
+.cb-demo-pillar-tile {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-demo-pillar-title {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-demo-pillar-text {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+}
+
+.cb-demo-scenario-tile {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: $spacing-04;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-demo-scenario-top {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+}
+
+.cb-demo-scenario-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-demo-scenario-title {
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-demo-scenario-desc {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+}
+
+.cb-demo-scenario-try {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-primary);
+  padding: $spacing-02 $spacing-03;
+  background: var(--cds-layer-02);
+  border-left: 2px solid var(--cds-border-interactive);
+  margin: 0;
+}
+
+.cb-demo-scenario-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+@media (max-width: 42rem) {
+  .cb-demo-dock {
+    left: $spacing-03;
+    right: $spacing-03;
+    bottom: $spacing-03;
+    max-width: none;
+  }
+}

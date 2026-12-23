@@ -1,33 +1,43 @@
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
-  type FormEvent,
-  type ReactNode,
+  type CSSProperties,
 } from 'react';
-import * as ContextMenu from '@radix-ui/react-context-menu';
-import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
-  AtSign,
-  BookOpen,
+  Button,
+  IconButton,
+  Modal,
+  OverflowMenu,
+  OverflowMenuItem,
+  Tag,
+  TextInput,
+} from '@carbon/react';
+import { NoDataEmptyState } from '@carbon/ibm-products';
+import {
+  Add,
+  At,
+  Book,
   ChevronDown,
   ChevronUp,
+  Close,
   Code,
-  Columns2,
+  Column,
+  Compare,
   Copy,
   Download,
   FolderOpen,
-  GitCompareArrows,
-  MoreHorizontal,
-  PanelLeft,
+  OpenPanelLeft,
+  OverflowMenuHorizontal,
   Pin,
-  Plus,
-  RotateCcw,
+  Reset,
   Save,
-  WrapText,
-  X,
-} from 'lucide-react';
+  SplitScreen,
+  TextWrap,
+  Undo,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { GfmMarkdown } from '../../components/GfmMarkdown';
 import { PanelResizeHandle } from '../../components/PanelResizeHandle';
@@ -43,7 +53,7 @@ import {
 } from '../../lib/panelSizing';
 import type { Thread } from '../../types/models';
 import { FileBrowser } from './FileBrowser';
-import type { MenuParts } from './FileTree';
+import { FloatingContextMenu, type ContextMenuAction } from './FileTree';
 import { LanguagePicker } from './LanguagePicker';
 import { LineCounts } from './LineCounts';
 import {
@@ -53,11 +63,14 @@ import {
   type CompareControls,
 } from './MonacoSurface';
 import { appleKeyboard } from './textZoom';
+import './editor.scss';
 
 const DEFAULT_FONT_SIZE = 13;
 const MIN_FONT_SIZE = 10;
 const MAX_FONT_SIZE = 28;
 const ZOOM_STORAGE_KEY = 'chobits.editorFontSize';
+
+type MarkdownViewMode = 'code' | 'split' | 'preview';
 
 function loadSavedFontSize(): number {
   try {
@@ -99,7 +112,7 @@ export interface StudioEditorPaneProps {
 }
 
 /**
- * Full meka-studio Monaco Editor + Shiki + Diff Compare + FileBrowser pane for a thread workspace.
+ * Carbon Monaco Editor + Shiki + Diff Compare + Markdown Split/Preview + FileBrowser workbench.
  */
 export function StudioEditorPane({
   thread,
@@ -109,6 +122,7 @@ export function StudioEditorPane({
 }: StudioEditorPaneProps) {
   const { locale, tc } = useI18n();
   const t = useSliceT(PANEL_MESSAGES);
+  const newFileInputId = useId();
   const {
     theme,
     fileBrowserOpen,
@@ -143,6 +157,7 @@ export function StudioEditorPane({
 
   const dark = theme === 'dark';
   const access = getThreadAccess(thread);
+  const canTalk = access.canTalk;
   const files = filesByThread[thread.id] ?? [];
   const repo = gitByThread[thread.id];
   const slug = getThreadWorkspaceSlug(thread);
@@ -154,7 +169,6 @@ export function StudioEditorPane({
   );
   const marks = useMemo(() => gitMarks(gitStatus), [gitStatus]);
 
-  // Open tabs can reference either live workspace files OR deleted files present in Git HEAD.
   const openTabs = useMemo(() => {
     const raw = openTabsByThread[thread.id] ?? [];
     return raw.filter(
@@ -164,7 +178,6 @@ export function StudioEditorPane({
     );
   }, [files, openTabsByThread, repo, thread.id]);
 
-  // Compute disambiguating folder labels if two open tabs share the same filename.
   const basenameCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const tabPath of openTabs) {
@@ -194,13 +207,25 @@ export function StudioEditorPane({
   );
 
   const isMarkdown = Boolean(activePath && /\.(md|markdown|mdx)$/i.test(activePath));
-  const previewingMd = Boolean(
-    activePath &&
-      isMarkdown &&
-      !activeDeleted &&
-      !comparing &&
-      (markdownPreviewByThread[thread.id]?.[activePath] ?? true),
-  );
+  const [mdSplitMap, setMdSplitMap] = useState<Record<string, boolean>>({});
+  const activeMdKey = activePath ? `${thread.id}::${activePath}` : '';
+  const storedPreview = activePath ? (markdownPreviewByThread[thread.id]?.[activePath] ?? true) : false;
+  const markdownMode: MarkdownViewMode =
+    !isMarkdown || activeDeleted || comparing
+      ? 'code'
+      : mdSplitMap[activeMdKey]
+        ? 'split'
+        : storedPreview
+          ? 'preview'
+          : 'code';
+
+  const setMarkdownMode = (mode: MarkdownViewMode) => {
+    if (!activePath) return;
+    setMdSplitMap((prev) => ({ ...prev, [activeMdKey]: mode === 'split' }));
+    if (mode !== 'split') {
+      setFileMarkdownPreview(thread.id, activePath, mode === 'preview');
+    }
+  };
 
   const chosenLanguage = activePath ? languageOverridesByThread[thread.id]?.[activePath] : undefined;
 
@@ -217,6 +242,10 @@ export function StudioEditorPane({
   const [newFileModalOpen, setNewFileModalOpen] = useState(false);
   const [newFileInput, setNewFileInput] = useState('');
   const [closingQueue, setClosingQueue] = useState<string[] | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    tabPath: string;
+    position: { x: number; y: number };
+  } | null>(null);
 
   const controlsRef = useRef<CompareControls | null>(null);
   const tabStripRef = useRef<HTMLDivElement>(null);
@@ -240,7 +269,7 @@ export function StudioEditorPane({
 
   useEffect(() => {
     tabStripRef.current
-      ?.querySelector('.code-tab[data-selected]')
+      ?.querySelector('.cb-editor-tab[data-selected]')
       ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [activePath]);
 
@@ -273,72 +302,105 @@ export function StudioEditorPane({
     });
   };
 
-  const tabMenu = (tabPath: string, { Item, Separator }: MenuParts): ReactNode => {
+  const revertLabel = locale === 'zh-CN' ? '撤销未保存更改' : 'Revert changes';
+  const copyContentLabel = locale === 'zh-CN' ? '复制文件内容' : 'Copy file content';
+  const mdSplitLabel = locale === 'zh-CN' ? '分屏预览 Markdown' : 'Split Markdown view';
+
+  const buildTabMenuActions = (tabPath: string): ContextMenuAction[] => {
     const isPreview = previewTab === tabPath;
     const savedTabsToClose = openTabs.filter((p) => !isPathDirty(p));
     const currentFile = files.find((f) => f.path === tabPath);
+    const currentDirty = Boolean(currentFile && currentFile.content !== currentFile.savedContent);
 
-    return (
-      <>
-        {isPreview && (
-          <Item className="menu-item" onSelect={() => pinEditorTab(thread.id, tabPath)}>
-            <Pin size={14} aria-hidden="true" />
-            {t('tabKeepOpen')}
-          </Item>
-        )}
-        <Item className="menu-item" onSelect={() => requestCloseTabs([tabPath])}>
-          <X size={14} aria-hidden="true" />
-          {t('tabClose')}
-        </Item>
-        <Item
-          className="menu-item"
-          disabled={openTabs.length < 2}
-          onSelect={() => requestCloseTabs(openTabs.filter((each) => each !== tabPath))}
-        >
-          {t('tabCloseOthers')}
-        </Item>
-        <Item
-          className="menu-item"
-          disabled={savedTabsToClose.length === 0}
-          onSelect={() => requestCloseTabs(savedTabsToClose)}
-        >
-          {t('tabCloseSaved')}
-        </Item>
-        <Item className="menu-item" onSelect={() => requestCloseTabs([...openTabs])}>
-          {t('tabCloseAll')}
-        </Item>
-        <Separator className="menu-separator" />
-        <Item className="menu-item" onSelect={() => requestRevealInFiles(thread.id, tabPath)}>
-          <FolderOpen size={14} aria-hidden="true" />
-          {t('tabRevealInFiles')}
-        </Item>
-        {canTalk && (
-          <Item
-            className="menu-item"
-            onSelect={() => insertTextIntoComposer(thread.id, `chobits-file://${tabPath} `)}
-          >
-            <AtSign size={14} aria-hidden="true" />
-            {t('ctxMention')}
-          </Item>
-        )}
-        {currentFile && (
-          <Item
-            className="menu-item"
-            onSelect={() => downloadFileText(basename(currentFile.path), currentFile.content)}
-          >
-            <Download size={14} aria-hidden="true" />
-            {t('tabDownloadFile')}
-          </Item>
-        )}
-        <Item className="menu-item" onSelect={() => void copyClipboard(tabPath)}>
-          <Copy size={14} aria-hidden="true" />
-          {t('tabCopyPath')}
-        </Item>
-      </>
+    const actions: ContextMenuAction[] = [];
+
+    if (isPreview) {
+      actions.push({
+        id: 'pin',
+        label: t('tabKeepOpen'),
+        icon: <Pin size={16} aria-hidden="true" />,
+        onSelect: () => pinEditorTab(thread.id, tabPath),
+      });
+    }
+
+    actions.push(
+      {
+        id: 'close',
+        label: t('tabClose'),
+        icon: <Close size={16} aria-hidden="true" />,
+        onSelect: () => requestCloseTabs([tabPath]),
+      },
+      {
+        id: 'close-others',
+        label: t('tabCloseOthers'),
+        disabled: openTabs.length < 2,
+        onSelect: () => requestCloseTabs(openTabs.filter((each) => each !== tabPath)),
+      },
+      {
+        id: 'close-saved',
+        label: t('tabCloseSaved'),
+        disabled: savedTabsToClose.length === 0,
+        onSelect: () => requestCloseTabs(savedTabsToClose),
+      },
+      {
+        id: 'close-all',
+        label: t('tabCloseAll'),
+        onSelect: () => requestCloseTabs([...openTabs]),
+      },
+      {
+        id: 'reveal',
+        label: t('tabRevealInFiles'),
+        icon: <FolderOpen size={16} aria-hidden="true" />,
+        hasDivider: true,
+        onSelect: () => requestRevealInFiles(thread.id, tabPath),
+      },
     );
+
+    if (canTalk) {
+      actions.push({
+        id: 'mention',
+        label: t('ctxMention'),
+        icon: <At size={16} aria-hidden="true" />,
+        onSelect: () => insertTextIntoComposer(thread.id, `chobits-file://${tabPath} `),
+      });
+    }
+
+    if (currentFile && currentDirty && canTalk) {
+      actions.push({
+        id: 'revert',
+        label: revertLabel,
+        icon: <Undo size={16} aria-hidden="true" />,
+        onSelect: () => updateWorkspaceFileContent(thread.id, tabPath, currentFile.savedContent),
+      });
+    }
+
+    if (currentFile) {
+      actions.push(
+        {
+          id: 'copy-content',
+          label: copyContentLabel,
+          icon: <Copy size={16} aria-hidden="true" />,
+          onSelect: () => void copyClipboard(currentFile.content),
+        },
+        {
+          id: 'download',
+          label: t('tabDownloadFile'),
+          icon: <Download size={16} aria-hidden="true" />,
+          onSelect: () => downloadFileText(basename(currentFile.path), currentFile.content),
+        },
+      );
+    }
+
+    actions.push({
+      id: 'copy-path',
+      label: t('tabCopyPath'),
+      icon: <Copy size={16} aria-hidden="true" />,
+      onSelect: () => void copyClipboard(tabPath),
+    });
+
+    return actions;
   };
 
-  const canTalk = access.canTalk;
   const activeText = activeFileObj ? activeFileObj.content : '';
   const activeBytes = utf8ByteLength(activeText);
   const apple = appleKeyboard();
@@ -349,8 +411,7 @@ export function StudioEditorPane({
     setNewFileModalOpen(true);
   };
 
-  const handleCreateFromModal = (event: FormEvent) => {
-    event.preventDefault();
+  const handleCreateFromModal = () => {
     if (!canTalk) return;
     const clean = newFileInput.trim().replace(/^\/+/, '').replace(/\/+$/, '');
     if (!clean) return;
@@ -369,12 +430,24 @@ export function StudioEditorPane({
     rightPaneWidth ? Math.min(browserBounds.max, Math.floor(rightPaneWidth - 200)) : browserBounds.max,
   );
 
+  const previewFontStyle = {
+    '--editor-font-size': `${fontSize}px`,
+  } as CSSProperties;
+
+  const dirtyClosingPaths = closingQueue ? closingQueue.filter(isPathDirty) : [];
+  const closingMessage =
+    dirtyClosingPaths.length === 1 && dirtyClosingPaths[0]
+      ? t('closeUnsavedOne', { name: basename(dirtyClosingPaths[0]) })
+      : t('closeUnsavedMany', { count: dirtyClosingPaths.length });
+
+  const activeTabOverflowActions = activePath ? buildTabMenuActions(activePath) : [];
+
   return (
-    <section className="code-pane" aria-label={t('tabStudioEditor')}>
-      {/* Top tab strip (meka-studio .code-tabs) */}
+    <section className="cb-editor-pane" aria-label={t('tabStudioEditor')}>
+      {/* Top tab strip */}
       <div
         ref={tabStripRef}
-        className="code-tabs"
+        className="cb-editor-tabs"
         role="tablist"
         aria-label={t('openWorkspaceFilesAria')}
         onWheel={(event) => {
@@ -386,11 +459,11 @@ export function StudioEditorPane({
           justDraggedRef.current = false;
           dragRef.current = undefined;
           const target = event.target instanceof Element ? event.target : null;
-          const tab = target?.closest<HTMLElement>('.code-tab')?.dataset.tab;
+          const tab = target?.closest<HTMLElement>('.cb-editor-tab')?.dataset.tab;
           if (
             event.button !== 0 ||
             tab === undefined ||
-            target?.closest('.code-tab-close')
+            target?.closest('.cb-editor-tab-close')
           ) {
             return;
           }
@@ -409,7 +482,7 @@ export function StudioEditorPane({
             event.currentTarget.setPointerCapture(event.pointerId);
             openWorkspaceFile(thread.id, cur.key);
           }
-          const idx = [...event.currentTarget.querySelectorAll<HTMLElement>('.code-tab')].filter(
+          const idx = [...event.currentTarget.querySelectorAll<HTMLElement>('.cb-editor-tab')].filter(
             (each) => {
               if (each.dataset.tab === cur.key) return false;
               const box = each.getBoundingClientRect();
@@ -429,16 +502,17 @@ export function StudioEditorPane({
           event.stopPropagation();
         }}
       >
-        <button
-          type="button"
-          className="code-tab-files-toggle"
-          aria-pressed={fileBrowserOpen}
-          aria-label={t('browseWorkdirTitle')}
-          title={t('browseWorkdirTitle')}
-          onClick={toggleFileBrowser}
-        >
-          <PanelLeft size={15} aria-hidden="true" />
-        </button>
+        <div className="cb-editor-tab-tool">
+          <IconButton
+            kind="ghost"
+            size="sm"
+            label={t('browseWorkdirTitle')}
+            isSelected={fileBrowserOpen}
+            onClick={toggleFileBrowser}
+          >
+            <OpenPanelLeft size={16} aria-hidden="true" />
+          </IconButton>
+        </div>
 
         {openTabs.map((tabPath) => {
           const base = basename(tabPath);
@@ -452,87 +526,95 @@ export function StudioEditorPane({
           const tabMark = marks.get(`${repoRoot}/${tabPath}`, false);
 
           return (
-            <ContextMenu.Root key={tabPath} modal={false}>
-              <ContextMenu.Trigger asChild>
-                <div
-                  className="code-tab"
-                  data-tab={tabPath}
-                  data-selected={isSelected || undefined}
-                  data-preview={isPreview || undefined}
-                  data-dirty={tabDirty || undefined}
-                  data-deleted={isDeleted || undefined}
-                  data-git={tabMark?.kind}
-                  title={tabPath}
-                  onMouseDown={(event) => {
-                    if (event.button === 1) event.preventDefault();
-                  }}
-                  onAuxClick={(event) => {
-                    if (event.button === 1) {
-                      event.preventDefault();
-                      requestCloseTabs([tabPath]);
-                    }
-                  }}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isSelected}
-                    className="code-tab-name"
-                    onClick={() => openWorkspaceFile(thread.id, tabPath, { preview: isPreview })}
-                    onDoubleClick={() => pinEditorTab(thread.id, tabPath)}
-                  >
-                    <img
-                      src={iconUrl(fileIconName(base), dark)}
-                      alt=""
-                      draggable={false}
-                    />
-                    <span>{base}</span>
-                    {disambiguate && <span className="code-tab-dir">{parentDir}</span>}
-                  </button>
-                  <button
-                    type="button"
-                    className="code-tab-close"
-                    aria-label={
-                      tabDirty
-                        ? t('closeDirtyFileAria', { name: base })
-                        : t('closeFileAria', { name: base })
-                    }
-                    title={t('closeTabTitle')}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      requestCloseTabs([tabPath]);
-                    }}
-                  >
-                    <X size={13} aria-hidden="true" />
-                  </button>
-                </div>
-              </ContextMenu.Trigger>
-              <ContextMenu.Portal>
-                <ContextMenu.Content className="menu-panel" collisionPadding={10}>
-                  {tabMenu(tabPath, ContextMenu)}
-                </ContextMenu.Content>
-              </ContextMenu.Portal>
-            </ContextMenu.Root>
+            <div
+              key={tabPath}
+              className="cb-editor-tab"
+              data-tab={tabPath}
+              data-selected={isSelected || undefined}
+              data-preview={isPreview || undefined}
+              data-dirty={tabDirty || undefined}
+              data-deleted={isDeleted || undefined}
+              data-git={tabMark?.kind}
+              title={tabPath}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                setTabContextMenu({
+                  tabPath,
+                  position: { x: event.clientX, y: event.clientY },
+                });
+              }}
+              onMouseDown={(event) => {
+                if (event.button === 1) event.preventDefault();
+              }}
+              onAuxClick={(event) => {
+                if (event.button === 1) {
+                  event.preventDefault();
+                  requestCloseTabs([tabPath]);
+                }
+              }}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                className="cb-editor-tab-btn"
+                onClick={() => openWorkspaceFile(thread.id, tabPath, { preview: isPreview })}
+                onDoubleClick={() => pinEditorTab(thread.id, tabPath)}
+              >
+                <img
+                  className="cb-editor-tab-icon"
+                  src={iconUrl(fileIconName(base), dark)}
+                  alt=""
+                  draggable={false}
+                />
+                <span className="cb-editor-tab-label">{base}</span>
+                {disambiguate && <span className="cb-editor-tab-dir">{parentDir}</span>}
+                {tabDirty && (
+                  <span
+                    className="cb-editor-tab-dirty-dot"
+                    aria-label={t('unsavedBadge')}
+                    title={t('unsavedBadge')}
+                  />
+                )}
+              </button>
+              <button
+                type="button"
+                className="cb-editor-tab-close"
+                aria-label={
+                  tabDirty
+                    ? t('closeDirtyFileAria', { name: base })
+                    : t('closeFileAria', { name: base })
+                }
+                title={t('closeTabTitle')}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  requestCloseTabs([tabPath]);
+                }}
+              >
+                <Close size={14} aria-hidden="true" />
+              </button>
+            </div>
           );
         })}
 
         {canTalk && (
-          <button
-            type="button"
-            className="code-tab-new"
-            aria-label={t('newTabBtnTitle')}
-            title={t('newTabBtnTitle')}
-            onClick={handleOpenNewFileDialog}
-          >
-            <Plus size={15} aria-hidden="true" />
-          </button>
+          <div className="cb-editor-tab-add">
+            <IconButton
+              kind="ghost"
+              size="sm"
+              label={t('newTabBtnTitle')}
+              onClick={handleOpenNewFileDialog}
+            >
+              <Add size={16} aria-hidden="true" />
+            </IconButton>
+          </div>
         )}
       </div>
 
       {/* Main split: FileBrowser left + Editor body right */}
-      <div className="gl-studio-body">
+      <div className="cb-editor-body">
         {fileBrowserOpen && (
-          <div className="code-browser-col" style={{ width: `${effectiveBrowserWidth}px` }}>
+          <div className="cb-browser-col" style={{ width: `${effectiveBrowserWidth}px` }}>
             <FileBrowser
               thread={thread}
               files={files}
@@ -556,170 +638,240 @@ export function StudioEditorPane({
           </div>
         )}
 
-        <div className="gl-studio-editor-col">
+        <div className="cb-editor-col">
           {activePath ? (
             <>
-              {/* File Action Bar (meka-studio .code-file-bar) */}
-              <div className="code-file-bar">
-                <span className="code-file-path mono" title={`workspaces/${slug}/${activePath}`}>
-                  {`\u200e${activePath}\u200e`}
-                </span>
-
-                {activeChange && activeChange.kind !== 'ignored' && (
+              {/* Editor Action Toolbar */}
+              <div className="cb-editor-toolbar" role="toolbar" aria-label={t('tabStudioEditor')}>
+                <div className="cb-editor-file-meta">
                   <span
-                    className={`code-git-pill git-${activeChange.kind}`}
-                    title={markWords({ kind: activeChange.kind, own: true }, false, locale)}
+                    className="cb-editor-file-path"
+                    title={`workspaces/${slug}/${activePath}`}
                   >
-                    {LETTERS[activeChange.kind]}
+                    {`\u200e${activePath}\u200e`}
                   </span>
-                )}
 
-                {!canTalk && <span className="gl-badge warn">{tc('permRead')}</span>}
+                  {activeChange && activeChange.kind !== 'ignored' && (
+                    <span
+                      className="cb-editor-git-letter"
+                      data-git={activeChange.kind}
+                      title={markWords({ kind: activeChange.kind, own: true }, false, locale)}
+                    >
+                      {LETTERS[activeChange.kind]}
+                    </span>
+                  )}
 
-                {isMarkdown && !activeDeleted && !comparing && (
-                  <button
-                    type="button"
-                    className={`code-bar-btn${previewingMd ? ' active' : ''}`}
-                    onClick={() => setFileMarkdownPreview(thread.id, activePath, !previewingMd)}
-                    title={previewingMd ? t('tabEditFile') : t('tabPreviewMd')}
+                  {!canTalk && (
+                    <Tag size="sm" type="warm-gray">
+                      {tc('permRead')}
+                    </Tag>
+                  )}
+                </div>
+
+                <div className="cb-editor-toolbar-actions">
+                  {isMarkdown && !activeDeleted && !comparing && (
+                    <div
+                      className="cb-editor-toolbar-group"
+                      role="group"
+                      aria-label={t('tabPreviewMd')}
+                    >
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={t('tabEditFile')}
+                        isSelected={markdownMode === 'code'}
+                        onClick={() => setMarkdownMode('code')}
+                      >
+                        <Code size={16} aria-hidden="true" />
+                      </IconButton>
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={mdSplitLabel}
+                        isSelected={markdownMode === 'split'}
+                        onClick={() => setMarkdownMode('split')}
+                      >
+                        <SplitScreen size={16} aria-hidden="true" />
+                      </IconButton>
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={t('tabPreviewMd')}
+                        isSelected={markdownMode === 'preview'}
+                        onClick={() => setMarkdownMode('preview')}
+                      >
+                        <Book size={16} aria-hidden="true" />
+                      </IconButton>
+                    </div>
+                  )}
+
+                  {comparing && (
+                    <div className="cb-editor-toolbar-group">
+                      {diffStats && <LineCounts added={diffStats[0]} removed={diffStats[1]} />}
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={t('diffPrevChange')}
+                        onClick={() => controlsRef.current?.previous()}
+                      >
+                        <ChevronUp size={16} aria-hidden="true" />
+                      </IconButton>
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={t('diffNextChange')}
+                        onClick={() => controlsRef.current?.next()}
+                      >
+                        <ChevronDown size={16} aria-hidden="true" />
+                      </IconButton>
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={t('diffSideBySide')}
+                        isSelected={compareSideBySide}
+                        onClick={() => setCompareSideBySide(!compareSideBySide)}
+                      >
+                        <Column size={16} aria-hidden="true" />
+                      </IconButton>
+                    </div>
+                  )}
+
+                  {hasHeadBaseline && !activeDeleted && (
+                    <IconButton
+                      kind="ghost"
+                      size="sm"
+                      label={t('tabCompareHead')}
+                      isSelected={comparing}
+                      onClick={() => setFileCompareMode(thread.id, activePath, !comparing)}
+                    >
+                      <Compare size={16} aria-hidden="true" />
+                    </IconButton>
+                  )}
+
+                  <IconButton
+                    kind="ghost"
+                    size="sm"
+                    label={`${t('toggleWrapTitle')} (${apple ? '⌥Z' : 'Alt+Z'})`}
+                    isSelected={editorWordWrap}
+                    onClick={() => setEditorWordWrap(!editorWordWrap)}
                   >
-                    {previewingMd ? (
-                      <Code size={13} aria-hidden="true" />
-                    ) : (
-                      <BookOpen size={13} aria-hidden="true" />
-                    )}
-                    <span>{previewingMd ? t('tabEditFile') : t('tabPreviewMd')}</span>
-                  </button>
-                )}
+                    <TextWrap size={16} aria-hidden="true" />
+                  </IconButton>
 
-                {comparing && (
-                  <>
-                    {diffStats && <LineCounts added={diffStats[0]} removed={diffStats[1]} />}
-                    <button
-                      type="button"
-                      className="code-icon-btn"
-                      aria-label={t('diffPrevChange')}
-                      title={t('diffPrevChange')}
-                      onClick={() => controlsRef.current?.previous()}
+                  {canTalk && (
+                    <IconButton
+                      kind="ghost"
+                      size="sm"
+                      label={t('mentionPathTitle')}
+                      onClick={() =>
+                        insertTextIntoComposer(thread.id, `chobits-file://${activePath} `)
+                      }
                     >
-                      <ChevronUp size={15} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      className="code-icon-btn"
-                      aria-label={t('diffNextChange')}
-                      title={t('diffNextChange')}
-                      onClick={() => controlsRef.current?.next()}
-                    >
-                      <ChevronDown size={15} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      className="code-icon-btn"
-                      aria-label={t('diffSideBySide')}
-                      aria-pressed={compareSideBySide}
-                      title={t('diffSideBySide')}
-                      onClick={() => setCompareSideBySide(!compareSideBySide)}
-                    >
-                      <Columns2 size={15} aria-hidden="true" />
-                    </button>
-                  </>
-                )}
+                      <At size={16} aria-hidden="true" />
+                    </IconButton>
+                  )}
 
-                {hasHeadBaseline && !activeDeleted && (
-                  <button
-                    type="button"
-                    className="code-icon-btn"
-                    aria-label={t('tabCompareHead')}
-                    aria-pressed={comparing}
-                    title={t('tabCompareHead')}
-                    onClick={() => setFileCompareMode(thread.id, activePath, !comparing)}
+                  {!activeDeleted && activeFileObj && (
+                    <>
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={revertLabel}
+                        disabled={!isDirty || !canTalk}
+                        onClick={() =>
+                          updateWorkspaceFileContent(
+                            thread.id,
+                            activePath,
+                            activeFileObj.savedContent,
+                          )
+                        }
+                      >
+                        <Undo size={16} aria-hidden="true" />
+                      </IconButton>
+                      <IconButton
+                        kind={isDirty && canTalk ? 'primary' : 'ghost'}
+                        size="sm"
+                        label={`${tc('save')} (${apple ? '⌘S' : 'Ctrl+S'})`}
+                        disabled={!isDirty || !canTalk}
+                        onClick={() => saveWorkspaceFile(thread.id, activePath)}
+                      >
+                        <Save size={16} aria-hidden="true" />
+                      </IconButton>
+                    </>
+                  )}
+
+                  <OverflowMenu
+                    size="sm"
+                    flipped
+                    iconDescription={t('moreActions')}
+                    aria-label={t('moreActions')}
+                    renderIcon={OverflowMenuHorizontal}
                   >
-                    <GitCompareArrows size={15} aria-hidden="true" />
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="code-icon-btn"
-                  aria-label={t('toggleWrapTitle')}
-                  aria-pressed={editorWordWrap}
-                  title={`${t('toggleWrapTitle')} (${apple ? '⌥Z' : 'Alt+Z'})`}
-                  onClick={() => setEditorWordWrap(!editorWordWrap)}
-                >
-                  <WrapText size={15} aria-hidden="true" />
-                </button>
-
-                {canTalk && (
-                  <button
-                    type="button"
-                    className="code-icon-btn"
-                    aria-label={t('mentionPathBtn')}
-                    title={t('mentionPathTitle')}
-                    onClick={() => insertTextIntoComposer(thread.id, `chobits-file://${activePath} `)}
-                  >
-                    <AtSign size={15} aria-hidden="true" />
-                  </button>
-                )}
-
-                {!activeDeleted && (
-                  <button
-                    type="button"
-                    className={`code-icon-btn${isDirty && canTalk ? ' is-save-ready' : ''}`}
-                    aria-label={tc('save')}
-                    title={`${tc('save')} (${apple ? '⌘S' : 'Ctrl+S'})`}
-                    disabled={!isDirty || !canTalk}
-                    onClick={() => saveWorkspaceFile(thread.id, activePath)}
-                  >
-                    <Save size={15} aria-hidden="true" />
-                  </button>
-                )}
-
-                <DropdownMenu.Root modal={false}>
-                  <DropdownMenu.Trigger asChild>
-                    <button
-                      type="button"
-                      className="code-icon-btn"
-                      aria-label={t('moreActions')}
-                      title={t('moreActions')}
-                    >
-                      <MoreHorizontal size={15} aria-hidden="true" />
-                    </button>
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content
-                      className="menu-panel"
-                      align="end"
-                      sideOffset={4}
-                      collisionPadding={10}
-                    >
-                      {tabMenu(activePath, DropdownMenu)}
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Root>
+                    {activeTabOverflowActions.map((action) => (
+                      <OverflowMenuItem
+                        key={action.id}
+                        itemText={action.label}
+                        disabled={action.disabled}
+                        isDelete={action.danger}
+                        hasDivider={action.hasDivider}
+                        onClick={action.onSelect}
+                      />
+                    ))}
+                  </OverflowMenu>
+                </div>
               </div>
 
               {activeDeleted && activeHeadText !== undefined && (
-                <div className="code-conflict" role="status">
+                <div className="cb-editor-conflict" role="status">
                   <span>{t('deletedHeadNotice')}</span>
                   {canTalk && (
-                    <button
-                      type="button"
-                      className="btn-sm"
+                    <Button
+                      kind="ghost"
+                      size="sm"
+                      renderIcon={Reset}
                       onClick={() => createWorkspaceFile(thread.id, activePath, activeHeadText)}
                     >
-                      <RotateCcw size={12} aria-hidden="true" />
                       {t('restoreDeletedFile')}
-                    </button>
+                    </Button>
                   )}
                 </div>
               )}
 
-              {/* Editor body: Markdown preview, Diff Compare, or Monaco Surface */}
-              {previewingMd ? (
-                <div className="code-preview" style={{ fontSize }}>
-                  <div className="markdown">
+              {/* Editor body: Markdown preview, Markdown split, Diff Compare, or Monaco Surface */}
+              {markdownMode === 'preview' ? (
+                <div className="cb-code-preview" style={previewFontStyle}>
+                  <div className="cb-code-preview-inner">
                     <GfmMarkdown text={activeText} />
+                  </div>
+                </div>
+              ) : markdownMode === 'split' ? (
+                <div className="cb-md-split">
+                  <div className="cb-md-split-editor">
+                    <MonacoSurface
+                      threadId={thread.id}
+                      filePath={activePath}
+                      value={activeText}
+                      chosenLanguage={chosenLanguage}
+                      theme={theme}
+                      readOnly={!canTalk}
+                      fontSize={fontSize}
+                      wordWrap={editorWordWrap}
+                      onChange={(next) => updateWorkspaceFileContent(thread.id, activePath, next)}
+                      onSave={() => {
+                        if (canTalk) saveWorkspaceFile(thread.id, activePath);
+                      }}
+                      onWrapToggle={() => setEditorWordWrap(!editorWordWrap)}
+                      onZoom={zoomBy}
+                      onCursorChange={setCursorPos}
+                      onLanguageName={setHighlightedLang}
+                      onIndentation={setIndentation}
+                      onEol={setEolLabel}
+                    />
+                  </div>
+                  <div className="cb-code-preview" style={previewFontStyle}>
+                    <div className="cb-code-preview-inner">
+                      <GfmMarkdown text={activeText} />
+                    </div>
                   </div>
                 </div>
               ) : comparing && activeHeadText !== undefined ? (
@@ -773,8 +925,8 @@ export function StudioEditorPane({
                 />
               )}
 
-              {/* Bottom Editor Status Line (meka-studio .code-status) */}
-              <div className="code-status">
+              {/* Carbon Status Bar */}
+              <div className="cb-editor-status">
                 <span>
                   {t('editorCursorPos', {
                     line: cursorPos.lineNumber,
@@ -784,12 +936,13 @@ export function StudioEditorPane({
                     ? ` ${t('editorSelectedChars', { count: cursorPos.selectedLength })}`
                     : ''}
                 </span>
-                {isDirty && <span className="code-status-dirty">{t('unsavedBadge')}</span>}
-                <span className="code-status-gap" />
+                {isDirty && <span className="cb-editor-status-dirty">{t('unsavedBadge')}</span>}
+                {comparing && diffStats && <LineCounts added={diffStats[0]} removed={diffStats[1]} />}
+                <span className="cb-editor-status-gap" />
                 {fontSize !== DEFAULT_FONT_SIZE && (
                   <button
                     type="button"
-                    className="code-status-language"
+                    className="cb-status-trigger"
                     title={t('zoomResetTitle', { size: fontSize })}
                     onClick={() => zoomBy(0)}
                   >
@@ -809,133 +962,92 @@ export function StudioEditorPane({
               </div>
             </>
           ) : (
-            <div className="gl-studio-empty">
-              <div>{t('emptyEditorTitle')}</div>
-              <div style={{ fontSize: 11.5 }}>{t('emptyEditorHint')}</div>
-              {!fileBrowserOpen && (
-                <button type="button" className="btn-sm btn-confirm" onClick={toggleFileBrowser}>
-                  {t('openWorkdirFilesBtn')}
-                </button>
-              )}
+            <div className="cb-editor-empty">
+              <NoDataEmptyState
+                size="sm"
+                illustrationTheme={dark ? 'dark' : 'light'}
+                title={t('emptyEditorTitle')}
+                subtitle={t('emptyEditorHint')}
+                action={
+                  !fileBrowserOpen
+                    ? {
+                        text: t('openWorkdirFilesBtn'),
+                        kind: 'primary',
+                        onClick: toggleFileBrowser,
+                      }
+                    : undefined
+                }
+              />
             </div>
           )}
         </div>
       </div>
 
-      {/* New workspace file dialog */}
-      {newFileModalOpen && (
-        <div
-          className="overlay center"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('newFileDialogTitle')}
-          onClick={() => setNewFileModalOpen(false)}
-        >
-          <div className="modal" style={{ width: 'min(440px, 100%)' }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <strong>{t('newFileDialogTitle')}</strong>
-              <button
-                type="button"
-                className="btn-subtle"
-                onClick={() => setNewFileModalOpen(false)}
-              >
-                ×
-              </button>
-            </div>
-            <form className="modal-body" onSubmit={handleCreateFromModal}>
-              <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                {t('newFileDialogDesc')}
-              </p>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
-                <span style={{ fontWeight: 600 }}>{t('newFilePathLabel')}</span>
-                <input
-                  type="text"
-                  className="mono"
-                  style={{ padding: '7px 10px' }}
-                  value={newFileInput}
-                  onChange={(e) => setNewFileInput(e.target.value)}
-                  placeholder={t('newFilePlaceholder')}
-                  autoFocus
-                />
-              </label>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" onClick={() => setNewFileModalOpen(false)}>
-                  {tc('cancel')}
-                </button>
-                <button
-                  type="submit"
-                  className="btn-confirm"
-                  disabled={!newFileInput.trim().replace(/^\/+|\/+$/g, '')}
-                >
-                  {t('createBtn')}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Tab right-click context menu */}
+      <FloatingContextMenu
+        position={tabContextMenu?.position ?? null}
+        actions={tabContextMenu ? buildTabMenuActions(tabContextMenu.tabPath) : []}
+        ariaLabel={t('openWorkspaceFilesAria')}
+        onClose={() => setTabContextMenu(null)}
+      />
 
-      {/* Unsaved changes confirmation dialog on tab close */}
-      {closingQueue && (
-        <div
-          className="overlay center"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('closeUnsavedTitle')}
-          onClick={() => setClosingQueue(null)}
-        >
-          <div className="modal" style={{ width: 'min(440px, 100%)' }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <strong>{t('closeUnsavedTitle')}</strong>
-              <button type="button" className="btn-subtle" onClick={() => setClosingQueue(null)}>
-                ×
-              </button>
-            </div>
-            <div className="modal-body">
-              {(() => {
-                const dirtyPaths = closingQueue.filter(isPathDirty);
-                const msg =
-                  dirtyPaths.length === 1 && dirtyPaths[0]
-                    ? t('closeUnsavedOne', { name: basename(dirtyPaths[0]) })
-                    : t('closeUnsavedMany', { count: dirtyPaths.length });
-                return (
-                  <>
-                    <p style={{ margin: 0, fontSize: 13 }}>{msg}</p>
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
-                      <button type="button" onClick={() => setClosingQueue(null)}>
-                        {tc('cancel')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-danger"
-                        onClick={() => {
-                          closeEditorTabs(thread.id, closingQueue);
-                          setClosingQueue(null);
-                        }}
-                      >
-                        {t('dontSaveBtn')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-confirm"
-                        onClick={() => {
-                          for (const p of dirtyPaths) {
-                            saveWorkspaceFile(thread.id, p);
-                          }
-                          closeEditorTabs(thread.id, closingQueue);
-                          setClosingQueue(null);
-                        }}
-                      >
-                        {t('saveAndCloseBtn')}
-                      </button>
-                    </div>
-                  </>
-                );
-              })()}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* New workspace file Carbon Modal */}
+      <Modal
+        open={newFileModalOpen}
+        size="sm"
+        modalHeading={t('newFileDialogTitle')}
+        primaryButtonText={t('createBtn')}
+        secondaryButtonText={tc('cancel')}
+        primaryButtonDisabled={!newFileInput.trim().replace(/^\/+|\/+$/g, '')}
+        shouldSubmitOnEnter
+        onRequestClose={() => setNewFileModalOpen(false)}
+        onRequestSubmit={handleCreateFromModal}
+      >
+        <p className="cb-modal-desc">{t('newFileDialogDesc')}</p>
+        <TextInput
+          data-modal-primary-focus
+          id={newFileInputId}
+          labelText={t('newFilePathLabel')}
+          placeholder={t('newFilePlaceholder')}
+          value={newFileInput}
+          onChange={(event) => setNewFileInput(event.target.value)}
+        />
+      </Modal>
+
+      {/* Unsaved changes confirmation Carbon Modal */}
+      <Modal
+        open={Boolean(closingQueue)}
+        size="sm"
+        modalHeading={t('closeUnsavedTitle')}
+        primaryButtonText={t('saveAndCloseBtn')}
+        secondaryButtons={[
+          {
+            buttonText: tc('cancel'),
+            onClick: () => setClosingQueue(null),
+          },
+          {
+            buttonText: t('dontSaveBtn'),
+            onClick: () => {
+              if (closingQueue) {
+                closeEditorTabs(thread.id, closingQueue);
+              }
+              setClosingQueue(null);
+            },
+          },
+        ]}
+        onRequestClose={() => setClosingQueue(null)}
+        onRequestSubmit={() => {
+          if (closingQueue) {
+            for (const p of dirtyClosingPaths) {
+              saveWorkspaceFile(thread.id, p);
+            }
+            closeEditorTabs(thread.id, closingQueue);
+          }
+          setClosingQueue(null);
+        }}
+      >
+        <p className="cb-modal-desc">{closingMessage}</p>
+      </Modal>
     </section>
   );
 }

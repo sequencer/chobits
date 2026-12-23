@@ -16,9 +16,10 @@ if (typeof self !== 'undefined' && !self.MonacoEnvironment) {
 
 const THEMES = { light: 'github-light-default', dark: 'github-dark' } as const;
 
+/* Carbon White & Gray 100 surface frames for Monaco canvas theming */
 const FRAME = {
-  light: { background: '#ffffff', gutter: '#ffffff', line: '#f7f8fa' },
-  dark: { background: '#18171d', gutter: '#18171d', line: '#22212a' },
+  light: { background: '#ffffff', gutter: '#ffffff', line: '#f4f4f4' },
+  dark: { background: '#161616', gutter: '#161616', line: '#262626' },
 };
 
 async function defineThemes() {
@@ -125,7 +126,7 @@ function getOrCreateCachedModel(key: string, value: string): monaco.editor.IText
 
 function editorOptions(fontSize: number, theme: ThemeMode, wrap: boolean) {
   return {
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     fontSize,
     wordWrap: wrap ? 'on' : 'off',
     fixedOverflowWidgets: true,
@@ -183,7 +184,7 @@ export interface MonacoSurfaceProps {
   onEol: (eol: 'LF' | 'CRLF') => void;
 }
 
-/** Full meka-studio Monaco editor surface with Shiki highlighting, model caching, and zoom. */
+/** Full Monaco editor surface with IBM Plex Mono, Shiki highlighting, model caching, and zoom. */
 export function MonacoSurface({
   threadId,
   filePath,
@@ -377,7 +378,7 @@ export function MonacoSurface({
     });
   }, [readOnly, fontSize, wordWrap]);
 
-  return <div ref={hostRef} className="code-surface" data-surface="monaco" />;
+  return <div ref={hostRef} className="cb-editor-surface" data-surface="monaco" />;
 }
 
 export interface MonacoCompareProps {
@@ -548,5 +549,5 @@ export function MonacoCompareSurface({
     });
   }, [fontSize, wordWrap, sideBySide, readOnly, fileExists]);
 
-  return <div ref={hostRef} className="code-surface" data-surface="monaco-diff" />;
+  return <div ref={hostRef} className="cb-editor-surface" data-surface="monaco-diff" />;
 }

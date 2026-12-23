@@ -1,5 +1,6 @@
-import { ListTree } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { Layer, Tag, Tile } from '@carbon/react';
+import { TableOfContents } from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -8,6 +9,7 @@ import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { extractWikiToc } from '../../lib/wikiToc';
 import type { Project } from '../../types/models';
+import './workbench.scss';
 
 export interface WikiTocSidebarProps {
   project: Project;
@@ -75,74 +77,93 @@ export function WikiTocSidebar({ project }: WikiTocSidebarProps) {
   const displayGroup = isDraft ? wikiDraftGroup : activePage?.group;
 
   return (
-    <>
-      <div className="gl-side-block">
-        <div className="gl-side-head">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-            <ListTree size={13} aria-hidden="true" />
+    <div className="cb-wb-stack">
+      <Tile className="cb-wb-card">
+        <div className="cb-wb-card-head">
+          <div className="cb-wb-card-title">
+            <TableOfContents size={16} aria-hidden="true" />
             <span>{t('wikiTocTitle')}</span>
-          </span>
+          </div>
           {isDraft ? (
-            <span className="gl-badge warn">{t('wikiTocDraftBadge')}</span>
+            <Tag type="warm-gray" size="sm">
+              {t('wikiTocDraftBadge')}
+            </Tag>
           ) : (
-            <span className="gl-badge">{tocItems.length}</span>
+            <Tag type="cool-gray" size="sm">
+              {tocItems.length}
+            </Tag>
           )}
         </div>
 
         {tocItems.length > 0 ? (
-          <nav className="gl-wiki-toc-list" aria-label={t('wikiTocTitle')}>
-            {tocItems.map((item) => {
-              const isSelected = activeId === item.id;
-              return (
-                <a
-                  key={item.id}
-                  href={`#${item.id}`}
-                  className={`gl-wiki-toc-link level-${item.level}${isSelected ? ' active' : ''}`}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    handleJump(item.id);
-                  }}
-                >
-                  {item.text}
-                </a>
-              );
-            })}
+          <nav aria-label={t('wikiTocTitle')}>
+            <ul className="cb-wb-toc-list">
+              {tocItems.map((item) => {
+                const isSelected = activeId === item.id;
+                const levelClass = `level-${Math.min(4, Math.max(1, item.level))}`;
+                return (
+                  <li key={item.id}>
+                    <a
+                      href={`#${item.id}`}
+                      aria-current={isSelected ? 'location' : undefined}
+                      className={`cb-wb-toc-link ${levelClass}${isSelected ? ' is-active' : ''}`}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        handleJump(item.id);
+                      }}
+                    >
+                      {item.text}
+                    </a>
+                  </li>
+                );
+              })}
+            </ul>
           </nav>
         ) : (
-          <div className="gl-wiki-toc-empty">{t('wikiTocEmpty')}</div>
+          <p className="cb-wb-helper">{t('wikiTocEmpty')}</p>
         )}
-      </div>
+      </Tile>
 
       {(activePage || isDraft) && (
-        <div className="gl-side-block">
-          <div className="gl-side-head">
-            <span>{t('wikiPageInfoTitle')}</span>
-            <span className="gl-badge neutral">
+        <Tile className="cb-wb-card">
+          <div className="cb-wb-card-head">
+            <span className="cb-wb-card-title">{t('wikiPageInfoTitle')}</span>
+            <Tag type="cool-gray" size="sm">
               {t('wikiPageSectionsCount', { count: tocItems.length })}
-            </span>
+            </Tag>
           </div>
 
-          <div className="gl-wiki-info-rows">
-            {displayGroup && (
-              <div className="gl-wiki-info-row">
-                <span className="gl-wiki-info-label">{t('wikiPageGroupLabel')}</span>
-                <span className="gl-badge blue">{displayGroup}</span>
-              </div>
-            )}
+          <Layer withBackground>
+            <div className="cb-wb-meta-rows">
+              {displayGroup && (
+                <div className="cb-wb-meta-row">
+                  <span className="cb-wb-section-label">{t('wikiPageGroupLabel')}</span>
+                  <div>
+                    <Tag type="blue" size="sm">
+                      {displayGroup}
+                    </Tag>
+                  </div>
+                </div>
+              )}
 
-            {!isDraft && activePage && (
-              <div className="gl-wiki-info-row">
-                <span className="gl-wiki-info-label">{t('wikiPageUpdatedLabel')}</span>
-                <span className="gl-wiki-info-author">
-                  <Avatar address={activePage.updatedBy} size="xs" />
-                  <IdentityBadge address={activePage.updatedBy} />
-                  <span className="mono">{formatLocalDateTime(activePage.updatedAt)}</span>
-                </span>
-              </div>
-            )}
-          </div>
-        </div>
+              {!isDraft && activePage && (
+                <div className="cb-wb-meta-row">
+                  <span className="cb-wb-section-label">{t('wikiPageUpdatedLabel')}</span>
+                  <div className="cb-wb-meta-author">
+                    <Avatar address={activePage.updatedBy} size="xs" />
+                    <IdentityBadge address={activePage.updatedBy} />
+                  </div>
+                  <span className="cb-wb-card-sub">
+                    {formatLocalDateTime(activePage.updatedAt)}
+                  </span>
+                </div>
+              )}
+            </div>
+          </Layer>
+        </Tile>
       )}
-    </>
+    </div>
   );
 }
+
+export default WikiTocSidebar;

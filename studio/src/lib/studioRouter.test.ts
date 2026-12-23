@@ -208,4 +208,52 @@ describe('studioRouter URL parsing & building', () => {
     expect(resolveThreadFromRef(INITIAL_THREADS, String(first.iid))?.id).toBe(first.id);
     expect(resolveThreadFromRef(INITIAL_THREADS, 'missing-thread')).toBeUndefined();
   });
+
+  it('supports subpath deployments via basePath option (e.g. static demo hosting)', () => {
+    const parsedRoot = parseStudioLocation(
+      { pathname: '/studio-demo/', search: '', hash: '' },
+      { basePath: '/studio-demo/' },
+    );
+    expect(parsedRoot.centerView).toBe('dashboard');
+
+    const parsedThread = parseStudioLocation(
+      { pathname: '/studio-demo/threads/th-58', search: '?panel=runs', hash: '#post-2' },
+      { basePath: '/studio-demo/' },
+    );
+    expect(parsedThread.centerView).toBe('thread');
+    expect(parsedThread.threadRef).toBe('th-58');
+    expect(parsedThread.rightPanelMode).toBe('runs');
+    expect(parsedThread.postSeq).toBe(2);
+
+    expect(
+      buildStudioUrl(
+        {
+          centerView: 'dashboard',
+          threadId: null,
+          projectId: null,
+          wikiSlug: null,
+          rightPanelOpen: false,
+          rightPanelMode: 'info',
+          fileBrowserOpen: false,
+        },
+        { basePath: '/studio-demo/' },
+      ),
+    ).toBe('/studio-demo/');
+
+    expect(
+      buildStudioUrl(
+        {
+          centerView: 'thread',
+          threadId: 'th-58',
+          projectId: null,
+          wikiSlug: null,
+          rightPanelOpen: true,
+          rightPanelMode: 'runs',
+          fileBrowserOpen: false,
+          scrollPostSeq: 2,
+        },
+        { basePath: '/studio-demo/' },
+      ),
+    ).toBe('/studio-demo/threads/th-58?panel=runs#post-2');
+  });
 });

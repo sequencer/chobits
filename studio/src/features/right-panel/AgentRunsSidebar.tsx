@@ -1,19 +1,43 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useState, type ComponentProps, type KeyboardEvent } from 'react';
+import {
+  Accordion,
+  AccordionItem,
+  Button,
+  ContentSwitcher,
+  InlineNotification,
+  Layer,
+  Select,
+  SelectItem,
+  Switch,
+  Tag,
+  TextInput,
+  Tile,
+  preview__IconIndicator as IconIndicator,
+} from '@carbon/react';
+
+type IconIndicatorKind = ComponentProps<typeof IconIndicator>['kind'];
 import {
   Activity,
-  BarChart3,
-  ChevronDown,
-  Clock,
-  Coins,
-  Gauge,
-  Scissors,
-  Sparkles,
-} from 'lucide-react';
+  Analytics,
+  ChartBar,
+  ChartColumn,
+  Cut,
+  Meter,
+  Send,
+  Stop,
+  Time,
+} from '@carbon/icons-react';
+import { NoDataEmptyState } from '@carbon/ibm-products';
 import { ActivityReplay } from './ActivityReplay';
 import { useStudio } from '../../api/studioContext';
 import { needsRunFrames } from '../../api/runStream';
 import { resolveSelectedRunHelper } from '../../api/studioStore';
 import { Avatar } from '../../components/Avatar';
+import {
+  CarbonDonutBreakdown,
+  CarbonProportionalMeter,
+  CarbonSimpleBarChart,
+} from '../../components/CarbonCharts';
 import { translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
@@ -28,18 +52,22 @@ import {
 import { formatCompactTokens, formatUsd } from '../../lib/harnessTelemetry';
 import { formatEventDuration, resolveEventStatus } from '../../lib/runStatus';
 import {
+  formatMentionHandle,
   formatVisibleAddress,
   formatVisibleName,
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { formatLocalDateTime, formatLocalTime } from '../../lib/localTime';
 import type { RunToolEvent, Thread, ThreadRunItem } from '../../types/models';
+import './workbench.scss';
 
 export interface AgentRunsSidebarProps {
   thread: Thread;
 }
 
-function eventKindBadgeClass(kind: RunToolEvent['kind']): string {
+type EventKindTagType = 'blue' | 'purple' | 'warm-gray' | 'teal';
+
+function eventKindTagType(kind: RunToolEvent['kind']): EventKindTagType {
   switch (kind) {
     case 'blob':
     case 'response':
@@ -47,10 +75,34 @@ function eventKindBadgeClass(kind: RunToolEvent['kind']): string {
     case 'mail':
       return 'purple';
     case 'thought':
-      return 'warn';
+      return 'warm-gray';
     case 'tool':
-      return 'ok';
+      return 'teal';
   }
+}
+
+function mapRunStatusToIndicator(status: ThreadRunItem['status']): IconIndicatorKind {
+  switch (status) {
+    case 'running':
+      return 'in-progress';
+    case 'completed':
+      return 'succeeded';
+    case 'failed':
+    case 'session_lost':
+    case 'expired':
+      return 'failed';
+    case 'cancelled':
+    case 'uncertain':
+      return 'caution-major';
+    default:
+      return 'informative';
+  }
+}
+
+function mapEventStatusToIndicator(status: ReturnType<typeof resolveEventStatus>): IconIndicatorKind {
+  if (status === 'running') return 'in-progress';
+  if (status === 'error') return 'failed';
+  return 'succeeded';
 }
 
 type PanelKey = Extract<keyof (typeof PANEL_MESSAGES)['zh-CN'], string>;
@@ -86,10 +138,11 @@ const TIMING_LABEL_KEY: Record<DshTimingKey, PanelKey> = {
 };
 
 /**
- * Right-sidebar agent status & context inspector modeled after bowenliang123/dsh-context.
+ * Right-sidebar agent status & context telemetry workbench powered by IBM Carbon & Carbon Charts.
  */
 export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
   const {
+    theme,
     identities,
     compactedContextByThread,
     selectedRunIdByThread,
@@ -98,6 +151,7 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
     cancelAgentRun,
     reconcileAgentRun,
     hydrateRunFrames,
+    insertTextIntoComposer,
     backendConnected,
     getThreadAccess,
     getIdentity,
@@ -112,16 +166,10 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
 
   const [steerInput, setSteerInput] = useState('');
   const [timelineMode, setTimelineMode] = useState<'total' | 'delta'>('total');
-  const [dropdownOpen, setDropdownOpen] = useState(false);
-  const dropdownRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setSteerInput('');
   }, [selectedRun?.runId, thread.id]);
-
-  useEffect(() => {
-    setDropdownOpen(false);
-  }, [thread.id]);
 
   useEffect(() => {
     if (selectedRun && needsRunFrames(selectedRun)) {
@@ -129,42 +177,51 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
     }
   }, [hydrateRunFrames, selectedRun, thread.id]);
 
-  useEffect(() => {
-    if (!dropdownOpen) return;
-    const handleMouseDown = (event: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
-        setDropdownOpen(false);
-      }
-    };
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setDropdownOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleMouseDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [dropdownOpen]);
-
-  const agentOptions = useMemo(() => {
-    const byAgent = new Map<string, ThreadRunItem>();
-    for (const run of runs) {
-      const existing = byAgent.get(run.agent);
-      if (!existing || !(existing.status === 'running' && run.status !== 'running')) {
-        byAgent.set(run.agent, run);
-      }
-    }
-    return [...byAgent.values()].reverse();
-  }, [runs]);
+  const orderedRuns = useMemo(() => [...runs].reverse(), [runs]);
 
   const compactedMap = compactedContextByThread[thread.id];
   const snapshot = useMemo(() => {
     if (!selectedRun) return null;
     return computeDshContextSnapshot(thread, selectedRun, identities, compactedMap);
   }, [thread, selectedRun, identities, compactedMap]);
+
+  const contextMeterSegments = useMemo(() => {
+    if (!snapshot) return [];
+    return snapshot.currentContext.categories
+      .filter((cat) => cat.tokens > 0)
+      .map((cat) => ({
+        group: tp(CATEGORY_LABEL_KEY[cat.key]),
+        value: cat.tokens,
+      }));
+  }, [snapshot, tp]);
+
+  const tokenDonutData = useMemo(() => {
+    if (!snapshot) return [];
+    return snapshot.tokenStats.ringParts
+      .filter((part) => part.tokens > 0)
+      .map((part) => ({
+        group: tp(RING_LABEL_KEY[part.key]),
+        value: part.tokens,
+      }));
+  }, [snapshot, tp]);
+
+  const timingBarData = useMemo(() => {
+    if (!snapshot) return [];
+    return snapshot.timingStats.segments.map((seg) => ({
+      group: tp(TIMING_LABEL_KEY[seg.key]),
+      key: tp(TIMING_LABEL_KEY[seg.key]),
+      value: seg.pct,
+    }));
+  }, [snapshot, tp]);
+
+  const timelineBarData = useMemo(() => {
+    if (!snapshot) return [];
+    return snapshot.timelineSteps.map((step) => ({
+      group: timelineMode === 'total' ? tp('dshModeTotal') : tp('dshModeDelta'),
+      key: step.runId,
+      value: timelineMode === 'total' ? step.totalTokens : Math.abs(step.deltaTokens),
+    }));
+  }, [snapshot, timelineMode, tp]);
 
   const translateEventKind = (kind: RunToolEvent['kind']): string => {
     switch (kind) {
@@ -183,13 +240,14 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
 
   if (runs.length === 0 || !selectedRun || !snapshot) {
     return (
-      <div className="gl-side-block">
-        <div className="gl-side-head">
-          <span>{tp('runsSidebarTitle')}</span>
-          <span className="gl-badge">{tp('runsTotalBadge', { count: 0 })}</span>
-        </div>
-        <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{tp('runsEmptyHint')}</div>
-      </div>
+      <Tile className="cb-wb-card">
+        <NoDataEmptyState
+          size="sm"
+          illustrationTheme={theme === 'dark' ? 'dark' : 'light'}
+          title={tp('runsSidebarTitle')}
+          subtitle={tp('runsEmptyHint')}
+        />
+      </Tile>
     );
   }
 
@@ -200,28 +258,6 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
   const selectedStep =
     timelineSteps.find((s) => s.runId === selectedRun.runId) ??
     timelineSteps[timelineSteps.length - 1]!;
-
-  // Free unreserved percentage between occupied categories and right-edge reserve bands
-  const reserveTotalPct =
-    currentContext.autoCompactReservePct + currentContext.outputReservePct;
-  const occupiedBarPct = Math.min(100 - reserveTotalPct, currentContext.usedPct);
-  const freeBarPct = Math.max(0, 100 - reserveTotalPct - occupiedBarPct);
-
-  // SVG Donut ring geometry (radius 30, circumference ~ 188.496)
-  const ringRadius = 30;
-  const ringCirc = 2 * Math.PI * ringRadius;
-  const totalRing = tokenStats.totalBilledTokens || 1;
-  let cumRingLen = 0;
-
-  // Timeline bar scaling
-  const maxStepTokens = timelineSteps.reduce(
-    (max, s) =>
-      Math.max(
-        max,
-        timelineMode === 'total' ? s.totalTokens : Math.abs(s.deltaTokens),
-      ),
-    1,
-  );
 
   const handleSendSteer = () => {
     const trimmed = steerInput.trim();
@@ -237,6 +273,15 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
     }
   };
 
+  const handleCompactContext = () => {
+    if (!access.canTalk) return;
+    if (selectedRun.status === 'running') {
+      steerAgentRun(thread.id, selectedRun.runId, '/compact');
+    } else {
+      insertTextIntoComposer(thread.id, `${formatMentionHandle(selectedRun.agent)} /compact `);
+    }
+  };
+
   const visibleAgentAddress = formatVisibleAddress(selectedRun.agent);
   const harnessSub = agentInfo
     ? `${agentInfo.harness ?? 'harness'} · ${agentInfo.model ?? 'default'}`
@@ -244,532 +289,393 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
   const selectedAgentName = agentInfo?.name ?? formatVisibleName(selectedRun.agent);
 
   return (
-    <div className="dsh-stack">
-      {/* 1. Run Selector Card */}
-      <section className="dsh-card">
-        <div className="dsh-card-head">
-          <div className="dsh-card-title">
-            <Activity size={13} aria-hidden="true" />
+    <div className="cb-wb-stack">
+      {/* 1. Run Selector & Live Status */}
+      <Tile className="cb-wb-card">
+        <div className="cb-wb-card-head">
+          <div className="cb-wb-card-title">
+            <Activity size={16} aria-hidden="true" />
             <span>{tp('runsSidebarTitle')}</span>
           </div>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            {runningCount > 0 ? (
-              <span className="gl-badge warn">
-                <span className="gl-spinner" />
-                {tp('runsRunningBadge', { count: runningCount })}
-              </span>
-            ) : (
-              <span className="gl-badge blue">{tp('runsTotalBadge', { count: runs.length })}</span>
-            )}
-            {(selectedRun.status === 'session_lost' ||
-              selectedRun.status === 'uncertain' ||
-              selectedRun.status === 'expired') && (
-              <span className={`gl-badge ${selectedRun.status === 'uncertain' ? 'warn' : 'err'}`}>
-                {translateRunStatus(selectedRun.status, tc)}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="gl-agent-dropdown" ref={dropdownRef}>
-          <button
-            type="button"
-            className="gl-agent-dropdown-trigger"
-            aria-haspopup="listbox"
-            aria-expanded={dropdownOpen}
-            aria-label={tp('runsPickerHeading')}
-            onClick={() => setDropdownOpen((open) => !open)}
-          >
-            <span className="gl-agent-dropdown-label">
-              <Avatar address={selectedRun.agent} size="xs" disablePopover />
-              <span className="gl-agent-dropdown-name" title={visibleAgentAddress}>
-                {selectedAgentName}
-              </span>
-            </span>
-            <ChevronDown
-              size={14}
-              className={`gl-agent-dropdown-chevron${dropdownOpen ? ' is-open' : ''}`}
-              aria-hidden="true"
+          {runningCount > 0 ? (
+            <IconIndicator
+              kind="in-progress"
+              label={tp('runsRunningBadge', { count: runningCount })}
             />
-          </button>
-
-          {dropdownOpen && (
-            <div
-              className="gl-agent-dropdown-menu"
-              role="listbox"
-              aria-label={tp('runsPickerHeading')}
-            >
-              {agentOptions.map((opt) => {
-                const info = getIdentity(opt.agent);
-                const optName = info?.name ?? formatVisibleName(opt.agent);
-                const visibleOptAddr = formatVisibleAddress(opt.agent);
-                const isSelected = opt.agent === selectedRun.agent;
-                return (
-                  <button
-                    key={opt.agent}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`gl-agent-dropdown-option${isSelected ? ' is-active' : ''}`}
-                    onClick={() => {
-                      selectThreadRun(thread.id, opt.runId);
-                      setDropdownOpen(false);
-                    }}
-                  >
-                    <Avatar address={opt.agent} size="xs" disablePopover />
-                    <span className="gl-agent-dropdown-name" title={visibleOptAddr}>
-                      {optName}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+          ) : (
+            <Tag type="cool-gray" size="sm">
+              {tp('runsTotalBadge', { count: runs.length })}
+            </Tag>
           )}
         </div>
-      </section>
 
-      {/* 2. Current Context (dsh-context 7-category bar + hatched reserves) */}
-      <section className="dsh-card" data-dsh-card="current-context">
-        <div className="dsh-card-head">
-          <div className="dsh-card-title">
-            <Gauge size={13} aria-hidden="true" />
+        <Layer withBackground>
+          <Select
+            id={`agent-run-select-${thread.id}`}
+            size="sm"
+            labelText={tp('runsPickerHeading')}
+            value={selectedRun.runId}
+            onChange={(e) => selectThreadRun(thread.id, e.target.value)}
+          >
+            {orderedRuns.map((run) => {
+              const info = getIdentity(run.agent);
+              const name = info?.name ?? formatVisibleName(run.agent);
+              const statusText = translateRunStatus(run.status, tc);
+              return (
+                <SelectItem
+                  key={run.runId}
+                  value={run.runId}
+                  text={`${name} · ${run.runId} (#${run.triggeredBySeq} · ${statusText})`}
+                />
+              );
+            })}
+          </Select>
+        </Layer>
+
+        <div className="cb-wb-row-between">
+          <div className="cb-wb-member-id">
+            <Avatar address={selectedRun.agent} size="xs" disablePopover />
+            <div className="cb-wb-member-text">
+              <span className="cb-wb-member-addr" title={visibleAgentAddress}>
+                {selectedAgentName}
+              </span>
+              <span className="cb-wb-card-sub" title={harnessSub}>
+                {harnessSub}
+              </span>
+            </div>
+          </div>
+          <IconIndicator
+            kind={mapRunStatusToIndicator(selectedRun.status)}
+            label={translateRunStatus(selectedRun.status, tc)}
+          />
+        </div>
+      </Tile>
+
+      {/* 2. Current Context Window (Carbon Proportional Meter) */}
+      <Tile className="cb-wb-card" data-dsh-card="current-context">
+        <div className="cb-wb-card-head">
+          <div className="cb-wb-card-title">
+            <Meter size={16} aria-hidden="true" />
             <span>{tp('dshCurrentContext')}</span>
             {currentContext.isCompacted && (
-              <span className="gl-badge blue">{tp('harnessCompactedBadge')}</span>
+              <Tag type="blue" size="sm">
+                {tp('harnessCompactedBadge')}
+              </Tag>
             )}
           </div>
-          <span className="dsh-card-sub mono" title={harnessSub}>
-            {harnessSub}
-          </span>
+          {access.canTalk && (
+            <Button
+              kind="ghost"
+              size="sm"
+              renderIcon={Cut}
+              title={tp('harnessCompactTitle', { address: visibleAgentAddress })}
+              onClick={handleCompactContext}
+            >
+              {tp('harnessCompactBtn')}
+            </Button>
+          )}
         </div>
 
-        <div className="dsh-hero-row">
-          <div className="dsh-hero-val">
-            <strong className="mono">{formatCompactTokens(currentContext.usedTokens)}</strong>
-            <span className="dsh-hero-limit mono">
+        <div className="cb-wb-hero-row">
+          <div className="cb-wb-hero-value">
+            <strong className="cb-wb-hero-primary">
+              {formatCompactTokens(currentContext.usedTokens)}
+            </strong>
+            <span className="cb-wb-hero-limit">
               / {formatCompactTokens(currentContext.limitTokens)} {tp('dshTokensUnit')}
             </span>
           </div>
-          <div className="dsh-hero-pct">
-            <strong className="mono">{currentContext.usedPct}%</strong>
+          <div className="cb-wb-hero-pct">
+            <strong>{currentContext.usedPct}%</strong>
             <span>{tp('dshOfContextUsed')}</span>
           </div>
         </div>
 
-        <div className="dsh-comp-bar" aria-label={tp('dshCurrentContext')}>
-          {currentContext.categories.map((cat) => {
-            const segWidth =
-              currentContext.usedTokens > 0
-                ? (cat.tokens / currentContext.usedTokens) * occupiedBarPct
-                : 0;
-            if (segWidth <= 0) return null;
-            return (
-              <span
-                key={cat.key}
-                className="dsh-comp-seg"
-                style={{ width: `${segWidth}%`, background: cat.color }}
-                title={`${tp(CATEGORY_LABEL_KEY[cat.key])}: ≈${formatCompactTokens(cat.tokens)} (${cat.pct}%)`}
-              />
-            );
-          })}
-          {freeBarPct > 0 && <span className="dsh-comp-free" style={{ width: `${freeBarPct}%` }} />}
-          <span
-            className="dsh-comp-reserve-compact"
-            style={{ width: `${currentContext.autoCompactReservePct}%` }}
-            title={`${tp('dshReserveCompact')} (${currentContext.autoCompactReservePct}%)`}
-          />
-          <span
-            className="dsh-comp-reserve-output"
-            style={{ width: `${currentContext.outputReservePct}%` }}
-            title={`${tp('dshReserveOutput')} (${currentContext.outputReservePct}%)`}
-          />
-        </div>
+        {contextMeterSegments.length > 0 && (
+          <div className="cb-wb-chart-box">
+            <CarbonProportionalMeter
+              segments={contextMeterSegments}
+              total={currentContext.limitTokens}
+              unit={tp('dshTokensUnit')}
+              height="96px"
+            />
+          </div>
+        )}
 
-        <div className="dsh-legend-grid">
+        <div className="cb-wb-breakdown-grid">
           {currentContext.categories.map((cat) => (
-            <div key={cat.key} className="dsh-legend-item">
-              <span className="dsh-dot" style={{ background: cat.color }} />
-              <span className="dsh-legend-name">{tp(CATEGORY_LABEL_KEY[cat.key])}</span>
-              <span className="dsh-legend-val mono">
-                ≈{formatCompactTokens(cat.tokens)} {cat.pct}%
+            <div key={cat.key} className="cb-wb-breakdown-item">
+              <span className="cb-wb-breakdown-name">{tp(CATEGORY_LABEL_KEY[cat.key])}</span>
+              <span className="cb-wb-breakdown-val">
+                ≈{formatCompactTokens(cat.tokens)} ({cat.pct}%)
               </span>
             </div>
           ))}
         </div>
-      </section>
+      </Tile>
 
-      {/* 3. Context Stats */}
-      <section className="dsh-card" data-dsh-card="context-stats">
-        <div className="dsh-card-head">
-          <div className="dsh-card-title">
-            <BarChart3 size={13} aria-hidden="true" />
+      {/* 3. Context Stats KPI Grid */}
+      <Tile className="cb-wb-card" data-dsh-card="context-stats">
+        <div className="cb-wb-card-head">
+          <div className="cb-wb-card-title">
+            <ChartBar size={16} aria-hidden="true" />
             <span>{tp('dshContextStats')}</span>
           </div>
         </div>
 
-        <div className="dsh-stat-grid">
-          <div className="dsh-stat-tile">
-            <strong className="mono">{stats.turns}</strong>
-            <span>{tp('dshTurnsLabel')}</span>
+        <div className="cb-wb-kpi-grid">
+          <div className="cb-wb-kpi-tile">
+            <strong className="cb-wb-kpi-num">{stats.turns}</strong>
+            <span className="cb-wb-kpi-label">{tp('dshTurnsLabel')}</span>
           </div>
-          <div className="dsh-stat-tile">
-            <strong className="mono">{stats.steps}</strong>
-            <span>{tp('dshStepsLabel')}</span>
+          <div className="cb-wb-kpi-tile">
+            <strong className="cb-wb-kpi-num">{stats.steps}</strong>
+            <span className="cb-wb-kpi-label">{tp('dshStepsLabel')}</span>
           </div>
-          <div className="dsh-stat-tile">
-            <strong className="mono">{stats.toolCalls}</strong>
-            <span>{tp('dshToolsLabel')}</span>
+          <div className="cb-wb-kpi-tile">
+            <strong className="cb-wb-kpi-num">{stats.toolCalls}</strong>
+            <span className="cb-wb-kpi-label">{tp('dshToolsLabel')}</span>
           </div>
-          <div className="dsh-stat-tile">
-            <strong className="mono">{formatUsd(stats.costUsd)}</strong>
-            <span>{tp('dshCostLabel')}</span>
+          <div className="cb-wb-kpi-tile">
+            <strong className="cb-wb-kpi-num">{formatUsd(stats.costUsd)}</strong>
+            <span className="cb-wb-kpi-label">{tp('dshCostLabel')}</span>
           </div>
         </div>
 
-        <div className="dsh-events-strip mono">
-          <span>
-            <i className="dsh-dot" style={{ background: '#a855f7' }} />
-            {tp('dshEventsRibbon', {
-              inject: stats.injections,
-              compact: stats.compactions,
-              prune: stats.prunes,
-            })}
-          </span>
+        <div className="cb-wb-events-ribbon">
+          {tp('dshEventsRibbon', {
+            inject: stats.injections,
+            compact: stats.compactions,
+            prune: stats.prunes,
+          })}
         </div>
 
         {stats.topTools.length > 0 && (
-          <div className="dsh-top-tools">
-            <div className="dsh-sub-label">{tp('dshTopToolsLabel')}</div>
-            <div className="dsh-tool-chips">
+          <div className="cb-wb-stack">
+            <span className="cb-wb-section-label">{tp('dshTopToolsLabel')}</span>
+            <div className="cb-wb-row-wrap">
               {stats.topTools.map((tool) => (
-                <span key={tool.name} className="dsh-tool-chip mono">
-                  <span className="dsh-dot" style={{ background: tool.color }} />
-                  <span>{tool.name}</span>
-                  <strong>{tool.count}</strong>
-                </span>
+                <Tag key={tool.name} type="cool-gray" size="sm">
+                  {tool.name} · {tool.count}
+                </Tag>
               ))}
             </div>
           </div>
         )}
-      </section>
+      </Tile>
 
-      {/* 4. Token Stats (SVG Donut + Cache Hit) */}
-      <section className="dsh-card" data-dsh-card="token-stats">
-        <div className="dsh-card-head">
-          <div className="dsh-card-title">
-            <Coins size={13} aria-hidden="true" />
+      {/* 4. Token Stats (Carbon Donut Breakdown + Cache Hit) */}
+      <Tile className="cb-wb-card" data-dsh-card="token-stats">
+        <div className="cb-wb-card-head">
+          <div className="cb-wb-card-title">
+            <Analytics size={16} aria-hidden="true" />
             <span>{tp('dshTokenStats')}</span>
           </div>
-          <span className="gl-badge ok mono">
+          <Tag type="teal" size="sm">
             {tp('dshCacheHit', { pct: tokenStats.cacheHitPct })}
-          </span>
+          </Tag>
         </div>
 
-        <div className="dsh-donut-layout">
-          <svg
-            className="dsh-donut-svg"
-            viewBox="0 0 80 80"
-            width="76"
-            height="76"
-            role="img"
-            aria-label={tp('dshTokenStats')}
-          >
-            <circle
-              cx="40"
-              cy="40"
-              r={ringRadius}
-              fill="none"
-              stroke="var(--bg-muted)"
-              strokeWidth="10"
+        <div className="cb-wb-row-between">
+          <span className="cb-wb-helper">{tp('dshTotalLabel')}</span>
+          <strong className="cb-wb-mono">
+            {formatCompactTokens(tokenStats.totalBilledTokens)} {tp('dshTokensUnit')}
+          </strong>
+        </div>
+
+        {tokenDonutData.length > 0 && (
+          <div className="cb-wb-chart-box">
+            <CarbonDonutBreakdown
+              data={tokenDonutData}
+              centerLabel={tp('dshTotalLabel')}
+              height="220px"
             />
-            {tokenStats.ringParts.map((part) => {
-              const segLen = (part.tokens / totalRing) * ringCirc;
-              const offset = -cumRingLen;
-              cumRingLen += segLen;
-              if (segLen <= 0.2) return null;
-              return (
-                <circle
-                  key={part.key}
-                  cx="40"
-                  cy="40"
-                  r={ringRadius}
-                  fill="none"
-                  stroke={part.color}
-                  strokeWidth="10"
-                  strokeDasharray={`${segLen} ${ringCirc}`}
-                  strokeDashoffset={offset}
-                  transform="rotate(-90 40 40)"
-                />
-              );
-            })}
-            <text
-              x="40"
-              y="38"
-              textAnchor="middle"
-              className="dsh-donut-total mono"
-            >
-              {formatCompactTokens(tokenStats.totalBilledTokens)}
-            </text>
-            <text x="40" y="50" textAnchor="middle" className="dsh-donut-sub">
-              {tp('dshTotalLabel')}
-            </text>
-          </svg>
-
-          <div className="dsh-donut-legend">
-            {tokenStats.ringParts.slice(0, 6).map((part) => (
-              <div key={part.key} className="dsh-legend-item">
-                <span className="dsh-dot" style={{ background: part.color }} />
-                <span className="dsh-legend-name">{tp(RING_LABEL_KEY[part.key])}</span>
-                <span className="dsh-legend-val mono">{part.pct}%</span>
-              </div>
-            ))}
           </div>
-        </div>
-      </section>
+        )}
+      </Tile>
 
-      {/* 5. Timing Stats (Activity Ribbon + TPS) */}
-      <section className="dsh-card" data-dsh-card="timing-stats">
-        <div className="dsh-card-head">
-          <div className="dsh-card-title">
-            <Clock size={13} aria-hidden="true" />
+      {/* 5. Timing Stats (Carbon Horizontal Bar Chart + TPS) */}
+      <Tile className="cb-wb-card" data-dsh-card="timing-stats">
+        <div className="cb-wb-card-head">
+          <div className="cb-wb-card-title">
+            <Time size={16} aria-hidden="true" />
             <span>{tp('dshTimingStats')}</span>
           </div>
-          <span className="dsh-card-sub mono">
+          <span className="cb-wb-card-sub">
             {timingStats.tokensPerSec
               ? `${timingStats.tokensPerSec} tok/s`
               : timingStats.activeTimeLabel}
           </span>
         </div>
 
-        <div className="dsh-timing-ribbon" aria-label={tp('dshTimingStats')}>
-          {timingStats.segments.map((seg) =>
-            seg.pct > 0 ? (
-              <span
-                key={seg.key}
-                style={{ width: `${seg.pct}%`, background: seg.color }}
-                title={`${tp(TIMING_LABEL_KEY[seg.key])}: ${seg.pct}%`}
-              />
-            ) : null,
-          )}
-        </div>
+        {timingBarData.length > 0 && (
+          <div className="cb-wb-chart-box">
+            <CarbonSimpleBarChart data={timingBarData} horizontal height="185px" />
+          </div>
+        )}
+      </Tile>
 
-        <div className="dsh-legend-grid">
-          {timingStats.segments.map((seg) => (
-            <div key={seg.key} className="dsh-legend-item">
-              <span className="dsh-dot" style={{ background: seg.color }} />
-              <span className="dsh-legend-name">{tp(TIMING_LABEL_KEY[seg.key])}</span>
-              <span className="dsh-legend-val mono">{seg.pct}%</span>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* 6. Context Timeline + Step Brief (Total / Delta) */}
-      <section className="dsh-card" data-dsh-card="context-timeline">
-        <div className="dsh-card-head">
-          <div className="dsh-card-title">
-            <Sparkles size={13} aria-hidden="true" />
+      {/* 6. Context Timeline (Carbon Simple Bar Chart + ContentSwitcher Total/Delta) */}
+      <Tile className="cb-wb-card" data-dsh-card="context-timeline">
+        <div className="cb-wb-card-head">
+          <div className="cb-wb-card-title">
+            <ChartColumn size={16} aria-hidden="true" />
             <span>{tp('dshTimelineTitle')}</span>
           </div>
-          <div className="dsh-seg-group" role="group" aria-label={tp('dshTimelineTitle')}>
-            <button
-              type="button"
-              className={`dsh-seg-btn${timelineMode === 'total' ? ' is-active' : ''}`}
-              aria-pressed={timelineMode === 'total'}
-              onClick={() => setTimelineMode('total')}
-            >
-              {tp('dshModeTotal')}
-            </button>
-            <button
-              type="button"
-              className={`dsh-seg-btn${timelineMode === 'delta' ? ' is-active' : ''}`}
-              aria-pressed={timelineMode === 'delta'}
-              onClick={() => setTimelineMode('delta')}
-            >
-              {tp('dshModeDelta')}
-            </button>
-          </div>
         </div>
 
-        <div className="dsh-timeline-chart">
+        <ContentSwitcher
+          size="sm"
+          selectedIndex={timelineMode === 'total' ? 0 : 1}
+          onChange={({ index }) => setTimelineMode(index === 1 ? 'delta' : 'total')}
+        >
+          <Switch name="total" text={tp('dshModeTotal')} />
+          <Switch name="delta" text={tp('dshModeDelta')} />
+        </ContentSwitcher>
+
+        {timelineBarData.length > 0 && (
+          <div className="cb-wb-chart-box">
+            <CarbonSimpleBarChart data={timelineBarData} height="175px" />
+          </div>
+        )}
+
+        <div className="cb-wb-step-strip" role="group" aria-label={tp('runsPickerHeading')}>
           {timelineSteps.map((step) => {
-            const rawVal =
-              timelineMode === 'total' ? step.totalTokens : Math.abs(step.deltaTokens);
-            const heightPct = Math.max(18, Math.round((rawVal / maxStepTokens) * 100));
             const isActive = step.runId === selectedRun.runId;
-            const isNegativeDelta = timelineMode === 'delta' && step.deltaTokens < 0;
             return (
-              <button
+              <Button
                 key={step.runId}
-                type="button"
-                className={`dsh-bar-col${isActive ? ' is-active' : ''}`}
+                kind={isActive ? 'primary' : 'tertiary'}
+                size="sm"
                 aria-pressed={isActive}
-                title={`${step.runId} (${step.label}) · ${
-                  timelineMode === 'total'
-                    ? formatCompactTokens(step.totalTokens)
-                    : `${step.deltaTokens >= 0 ? '+' : '-'}${formatCompactTokens(
-                        Math.abs(step.deltaTokens),
-                      )}`
-                }`}
                 onClick={() => selectThreadRun(thread.id, step.runId)}
               >
-                <span className="dsh-bar-marker">
-                  {step.isCompacted ? (
-                    <Scissors size={10} aria-hidden="true" />
-                  ) : step.isRunning ? (
-                    <span className="gl-spinner" />
-                  ) : null}
-                </span>
-                <span className="dsh-bar-track">
-                  <span
-                    className={`dsh-bar-stack${isNegativeDelta ? ' is-neg' : ''}`}
-                    style={{ height: `${heightPct}%` }}
-                  >
-                    {isNegativeDelta ? (
-                      <span
-                        className="dsh-bar-seg"
-                        style={{ flex: 1, background: '#10b981' }}
-                      />
-                    ) : (
-                      step.categories.map((c) =>
-                        c.tokens > 0 ? (
-                          <span
-                            key={c.key}
-                            className="dsh-bar-seg"
-                            style={{ flexGrow: c.tokens, background: c.color }}
-                          />
-                        ) : null,
-                      )
-                    )}
-                  </span>
-                </span>
-                <span className="dsh-bar-label mono">{step.runId}</span>
-              </button>
+                {step.runId}
+              </Button>
             );
           })}
         </div>
 
-        <div className="dsh-step-brief">
-          <div className="dsh-step-brief-head">
-            <span className="mono">
-              <strong>{selectedStep.runId}</strong> · {selectedStep.label}
-            </span>
-            <span className="mono" style={{ color: 'var(--text-muted)' }}>
-              {formatLocalDateTime(selectedStep.startedAt)}
-            </span>
-          </div>
-
-          <div className="dsh-brief-pills">
-            <span className="dsh-brief-pill mono">
-              {tp('dshActualPill', { tokens: formatCompactTokens(selectedStep.totalTokens) })}
-            </span>
-            <span className="dsh-brief-pill mono">
-              {tp('dshOutputPill', { tokens: formatCompactTokens(selectedStep.outputTokens) })}
-            </span>
-            <span className="dsh-brief-pill mono">
-              {tp('dshCachePill', { pct: selectedStep.cacheHitPct })}
-            </span>
-          </div>
-
-          <div className="dsh-brief-row">
-            <span className="dsh-brief-tag">{tp('dshBriefUser')}</span>
-            <span className="dsh-brief-text">{selectedStep.userBrief}</span>
-          </div>
-          <div className="dsh-brief-row">
-            <span className="dsh-brief-tag">{tp('dshBriefIn')}</span>
-            <span className="dsh-brief-text mono">{selectedStep.inBrief}</span>
-          </div>
-          <div className="dsh-brief-row">
-            <span className="dsh-brief-tag">{tp('dshBriefResponse')}</span>
-            <span className="dsh-brief-text">{selectedStep.responseBrief}</span>
-          </div>
-        </div>
-      </section>
-
-      {/* 7. Live Steer, Reconcile & Cancel (only when running & canTalk) */}
-      {access.canTalk && selectedRun.status === 'running' && (
-        <section className="dsh-card">
-          {selectedRun.deliveryStage === 'reconciling' && (
-            <div
-              className="gl-run-reconcile-box"
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 6,
-                marginBottom: 10,
-                paddingBottom: 10,
-                borderBottom: '1px solid var(--border-subtle)',
-              }}
-            >
-              <strong style={{ fontSize: 12 }}>{tt('reconcileTitle')}</strong>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                {tt('reconcileHint')}
+        <Layer withBackground>
+          <div className="cb-wb-step-brief">
+            <div className="cb-wb-row-between">
+              <span className="cb-wb-mono">
+                <strong>{selectedStep.runId}</strong> · {selectedStep.label}
               </span>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn-sm btn-confirm"
+              <span className="cb-wb-card-sub">
+                {formatLocalDateTime(selectedStep.startedAt)}
+              </span>
+            </div>
+
+            <div className="cb-wb-row-wrap">
+              <Tag type="cool-gray" size="sm">
+                {tp('dshActualPill', { tokens: formatCompactTokens(selectedStep.totalTokens) })}
+              </Tag>
+              <Tag type="cool-gray" size="sm">
+                {tp('dshOutputPill', { tokens: formatCompactTokens(selectedStep.outputTokens) })}
+              </Tag>
+              <Tag type="teal" size="sm">
+                {tp('dshCachePill', { pct: selectedStep.cacheHitPct })}
+              </Tag>
+            </div>
+
+            <div className="cb-wb-brief-row">
+              <span className="cb-wb-brief-key">{tp('dshBriefUser')}</span>
+              <span className="cb-wb-brief-val">{selectedStep.userBrief}</span>
+            </div>
+            <div className="cb-wb-brief-row">
+              <span className="cb-wb-brief-key">{tp('dshBriefIn')}</span>
+              <span className="cb-wb-brief-val cb-wb-mono">{selectedStep.inBrief}</span>
+            </div>
+            <div className="cb-wb-brief-row">
+              <span className="cb-wb-brief-key">{tp('dshBriefResponse')}</span>
+              <span className="cb-wb-brief-val">{selectedStep.responseBrief}</span>
+            </div>
+          </div>
+        </Layer>
+      </Tile>
+
+      {/* 7. Live Steer, Reconcile & Cancel (when running & canTalk) */}
+      {access.canTalk && selectedRun.status === 'running' && (
+        <Tile className="cb-wb-card">
+          {selectedRun.deliveryStage === 'reconciling' && (
+            <div className="cb-wb-stack">
+              <InlineNotification
+                kind="warning"
+                lowContrast
+                hideCloseButton
+                title={tt('reconcileTitle')}
+                subtitle={tt('reconcileHint')}
+              />
+              <div className="cb-wb-row-wrap">
+                <Button
+                  kind="primary"
+                  size="sm"
                   onClick={() => reconcileAgentRun(thread.id, selectedRun.runId, 'completed')}
                 >
                   {tt('reconcileCompleted')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-sm btn-danger"
+                </Button>
+                <Button
+                  kind="danger"
+                  size="sm"
                   onClick={() => reconcileAgentRun(thread.id, selectedRun.runId, 'failed')}
                 >
                   {tt('reconcileFailed')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-sm"
+                </Button>
+                <Button
+                  kind="secondary"
+                  size="sm"
                   onClick={() => reconcileAgentRun(thread.id, selectedRun.runId, 'cancelled')}
                 >
                   {tt('reconcileCancelled')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-sm"
+                </Button>
+                <Button
+                  kind="tertiary"
+                  size="sm"
                   onClick={() => reconcileAgentRun(thread.id, selectedRun.runId, 'uncertain')}
                 >
                   {tt('reconcileUncertain')}
-                </button>
+                </Button>
               </div>
             </div>
           )}
-          <div className="gl-run-steer-box" style={{ border: 0, padding: 0, background: 'transparent' }}>
-            <strong style={{ fontSize: 12 }}>{tt('steerTitle')}</strong>
-            <input
-              type="text"
-              className="gl-run-steer-input"
-              value={steerInput}
-              onChange={(e) => setSteerInput(e.target.value)}
-              onKeyDown={handleSteerKeyDown}
-              style={{ padding: '5px 8px', fontSize: 12 }}
-              placeholder={tt('steerPlaceholder')}
-            />
-            <div className="gl-run-steer-actions">
-              <button
-                type="button"
-                className="btn-sm btn-confirm"
-                style={{ flex: 1 }}
-                disabled={!steerInput.trim()}
-                onClick={handleSendSteer}
-              >
-                {tt('steerSubmit')}
-              </button>
-              <button
-                type="button"
-                className="btn-sm btn-danger"
-                onClick={() => cancelAgentRun(thread.id, selectedRun.runId)}
-              >
-                {tt('cancelRun')}
-              </button>
+
+          <Layer withBackground>
+            <div className="cb-wb-stack">
+              <TextInput
+                id={`agent-run-steer-${selectedRun.runId}`}
+                size="sm"
+                labelText={tt('steerTitle')}
+                placeholder={tt('steerPlaceholder')}
+                value={steerInput}
+                onChange={(e) => setSteerInput(e.target.value)}
+                onKeyDown={handleSteerKeyDown}
+              />
+              <div className="cb-wb-actions-stretch">
+                <Button
+                  kind="primary"
+                  size="sm"
+                  renderIcon={Send}
+                  disabled={!steerInput.trim()}
+                  onClick={handleSendSteer}
+                >
+                  {tt('steerSubmit')}
+                </Button>
+                <Button
+                  kind="danger--tertiary"
+                  size="sm"
+                  renderIcon={Stop}
+                  onClick={() => cancelAgentRun(thread.id, selectedRun.runId)}
+                >
+                  {tt('cancelRun')}
+                </Button>
+              </div>
             </div>
-          </div>
-        </section>
+          </Layer>
+        </Tile>
       )}
 
+      {/* 8. Activity Replay */}
       {backendConnected && selectedRun.turnId && selectedRun.attemptId && (
         <ActivityReplay
           key={selectedRun.attemptId}
@@ -778,101 +684,92 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
         />
       )}
 
-      {/* 8. Context & Tool Events / Live Harness Frames */}
-      <section className="dsh-card" data-dsh-card="events">
-        <div className="dsh-card-head">
-          <div className="dsh-card-title">
-            <span>
-              {tt('eventsHeading', {
-                count:
-                  selectedRun.events.length > 0
-                    ? selectedRun.events.length
-                    : (selectedRun.rawFrames?.length ?? 0),
-              })}
-            </span>
-          </div>
+      {/* 9. Context & Tool Events / Live Harness Frames */}
+      <Tile className="cb-wb-card" data-dsh-card="events">
+        <div className="cb-wb-card-head">
+          <span className="cb-wb-card-title">
+            {tt('eventsHeading', {
+              count:
+                selectedRun.events.length > 0
+                  ? selectedRun.events.length
+                  : (selectedRun.rawFrames?.length ?? 0),
+            })}
+          </span>
           {selectedRun.workerId && (
-            <span className="dsh-card-sub mono">
+            <span className="cb-wb-card-sub">
               {selectedRun.workerId} · chk #{selectedRun.lastCheckpointSeq ?? 0}
             </span>
           )}
         </div>
+
         {selectedRun.events.length === 0 ? (
           selectedRun.rawFrames && selectedRun.rawFrames.length > 0 ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
-              {selectedRun.rawFrames.slice(-40).map((frame) => {
-                const parsed = parseHarnessFrame(frame);
-                return (
-                  <div key={`frame-${frame.frameSeq}`} className="tool-item">
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 6,
-                        flexWrap: 'wrap',
-                        minWidth: 0,
-                      }}
+            <Layer withBackground>
+              <Accordion size="sm" align="end">
+                {selectedRun.rawFrames.slice(-40).map((frame) => {
+                  const parsed = parseHarnessFrame(frame);
+                  return (
+                    <AccordionItem
+                      key={`frame-${frame.frameSeq}`}
+                      title={
+                        <div className="cb-wb-agent-title">
+                          <span className="cb-wb-mono">
+                            #{frame.frameSeq} {parsed.type}
+                          </span>
+                          {frame.createdAt && (
+                            <Tag type="cool-gray" size="sm">
+                              {formatLocalTime(frame.createdAt)}
+                            </Tag>
+                          )}
+                        </div>
+                      }
                     >
-                      <strong className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                        #{frame.frameSeq} {parsed.type}
-                      </strong>
-                      {frame.createdAt && (
-                        <span className="gl-badge neutral mono" style={{ flexShrink: 0 }}>
-                          {formatLocalTime(frame.createdAt)}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mono" style={{ color: 'var(--text-secondary)' }}>
-                      {parsed.summary}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                      <div className="cb-wb-event-detail">{parsed.summary}</div>
+                    </AccordionItem>
+                  );
+                })}
+              </Accordion>
+            </Layer>
           ) : (
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{tt('eventsEmpty')}</div>
+            <p className="cb-wb-helper">{tt('eventsEmpty')}</p>
           )
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
-            {selectedRun.events.map((ev, idx) => {
-              const evStatus = resolveEventStatus(ev, selectedRun.status);
-              const durText = formatEventDuration(ev.durationMs);
-              return (
-                <div key={ev.id ?? `${ev.time}-${ev.label}-${idx}`} className="tool-item">
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 6,
-                      flexWrap: 'wrap',
-                      minWidth: 0,
-                    }}
+          <Layer withBackground>
+            <Accordion size="sm" align="end">
+              {selectedRun.events.map((ev, idx) => {
+                const evStatus = resolveEventStatus(ev, selectedRun.status);
+                const durText = formatEventDuration(ev.durationMs);
+                return (
+                  <AccordionItem
+                    key={ev.id ?? `${ev.time}-${ev.label}-${idx}`}
+                    open={idx === selectedRun.events.length - 1}
+                    title={
+                      <div className="cb-wb-agent-title">
+                        <IconIndicator
+                          kind={mapEventStatusToIndicator(evStatus)}
+                          label={ev.label}
+                        />
+                        <Tag type={eventKindTagType(ev.kind)} size="sm">
+                          {translateEventKind(ev.kind)}
+                          {durText ? ` · ${durText}` : ''} · {formatLocalTime(ev.time)}
+                        </Tag>
+                      </div>
+                    }
                   >
-                    <strong className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                      {evStatus === 'running' ? '● ' : evStatus === 'error' ? '✕ ' : '✓ '}
-                      {ev.label}
-                    </strong>
-                    <span
-                      className={`gl-badge ${eventKindBadgeClass(ev.kind)}`}
-                      style={{ flexShrink: 0 }}
-                    >
-                      {translateEventKind(ev.kind)}
-                      {durText ? ` · ${durText}` : ''} &middot; {formatLocalTime(ev.time)}
-                    </span>
-                  </div>
-                  {ev.detail && (
-                    <div className="mono" style={{ color: 'var(--text-secondary)' }}>
-                      {prettifyPlainTextMentions(ev.detail, { mode: 'name-only' })}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+                    {ev.detail ? (
+                      <div className="cb-wb-event-detail">
+                        {prettifyPlainTextMentions(ev.detail, { mode: 'name-only' })}
+                      </div>
+                    ) : (
+                      <p className="cb-wb-helper">{formatLocalTime(ev.time)}</p>
+                    )}
+                  </AccordionItem>
+                );
+              })}
+            </Accordion>
+          </Layer>
         )}
-      </section>
+      </Tile>
     </div>
   );
 }

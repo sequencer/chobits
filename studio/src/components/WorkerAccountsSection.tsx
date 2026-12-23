@@ -1,17 +1,34 @@
 import { useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
+import {
+  Button,
+  Checkbox,
+  DismissibleTag,
+  InlineNotification,
+  Layer,
+  Select,
+  SelectItem,
+  Tag,
+  TextInput,
+  Tile,
+  preview__IconIndicator as IconIndicator,
+} from '@carbon/react';
+import { Login, Logout, Renew, Send, Share } from '@carbon/icons-react';
 import { useStudio } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
+import { formatVisibleAddress } from '../lib/identityPrettifier';
 import { formatLocalDateTime } from '../lib/localTime';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
-import { useSliceT } from '../i18n/index';
+import { useI18n, useSliceT } from '../i18n/index';
 import type {
   SlotExternalPolicy,
   SlotHealth,
   SlotLocalPolicy,
   WorkerAccountSlot,
 } from '../types/models';
+import { CarbonQuotaMeter } from './CarbonCharts';
 import { IdentityBadge } from './IdentityBadge';
+import '../features/modals/modals.scss';
 
 export interface OpenWorkerLoginRequest {
   workerAddress: string;
@@ -25,16 +42,21 @@ export interface WorkerAccountsSectionProps {
   onOpenLogin: (req: OpenWorkerLoginRequest) => void;
 }
 
-function healthBadgeClass(health: SlotHealth): string {
-  if (health === 'ready') return 'ok';
-  if (health === 'logged_out') return 'err';
-  return 'warn';
+function healthToIndicatorKind(
+  health: SlotHealth,
+): 'succeeded' | 'failed' | 'caution-minor' {
+  if (health === 'ready') return 'succeeded';
+  if (health === 'auth_expired') return 'caution-minor';
+  return 'failed';
 }
 
-function quotaFillClass(pct: number, health: SlotHealth): string {
-  if (health === 'logged_out' || health === 'exhausted' || pct < 15) return 'err';
-  if (health === 'auth_expired' || pct < 40) return 'warn';
-  return 'ok';
+function quotaMeterStatus(
+  pct: number,
+  health: SlotHealth,
+): 'success' | 'warning' | 'danger' {
+  if (health === 'logged_out' || health === 'exhausted' || pct < 15) return 'danger';
+  if (health === 'auth_expired' || pct < 40) return 'warning';
+  return 'success';
 }
 
 function clampPct(pct: number): number {
@@ -59,6 +81,7 @@ export function WorkerAccountsSection({
     logoutWorkerAccountSlot,
     requestBorrowWorkerAccountSlot,
   } = useStudio();
+  const { tc } = useI18n();
   const t = useSliceT(IDENTITY_MESSAGES);
 
   const localSite = useMemo(() => {
@@ -274,60 +297,69 @@ export function WorkerAccountsSection({
   const canShowFederationControls = peeringEnabled || remotePeerSiteIds.length > 0;
 
   return (
-    <div data-testid="worker-accounts-section">
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '6px',
-          fontSize: '12px',
-          fontWeight: 600,
-          marginBottom: '8px',
-        }}
-      >
-        <span>{t('workerAccountsHeading')}</span>
-        <span className="gl-badge">{filteredSlots.length}</span>
+    <section className="cb-wa-section" data-testid="worker-accounts-section">
+      <div className="cb-dir-section-head">
+        <h3 className="cb-dir-section-title">{t('workerAccountsHeading')}</h3>
+        <Tag size="sm" type="cool-gray">
+          {filteredSlots.length}
+        </Tag>
       </div>
 
       {localWorkers.length > 0 ? (
-        <form onSubmit={handleLoginSubmit} className="wa-toolbar">
-          <select
-            value={effectiveWorkerAddr}
-            onChange={(e) => setSelectedWorkerAddr(e.target.value)}
-            aria-label={t('workerAccountsWorkerAria')}
-            style={{ fontSize: '12px', padding: '4px 8px' }}
-          >
-            {localWorkers.map((w) => (
-              <option key={w.address} value={w.address}>
-                {w.name} ({w.harness}@{w.site})
-              </option>
-            ))}
-          </select>
-          <input
-            type="text"
-            value={newLabel}
-            onChange={(e) => setNewLabel(e.target.value)}
-            placeholder={t('workerAccountsLabelPlaceholder')}
-            aria-label={t('workerAccountsLabelAria')}
-            style={{ flex: 1, minWidth: '150px', fontSize: '12px', padding: '4px 8px' }}
-          />
-          <button
-            type="submit"
-            className="btn-sm btn-confirm"
-            disabled={!effectiveWorkerAddr}
-            data-testid="login-account-btn"
-          >
-            {t('workerAccountsLoginBtn')}
-          </button>
-        </form>
+        <Layer>
+          <form onSubmit={handleLoginSubmit} className="cb-wa-toolbar">
+            <div className="cb-dir-inline-field">
+              <Select
+                id="cb-wa-login-worker"
+                size="sm"
+                hideLabel
+                labelText={t('workerAccountsWorkerAria')}
+                value={effectiveWorkerAddr}
+                onChange={(e) => setSelectedWorkerAddr(e.target.value)}
+              >
+                {localWorkers.map((w) => (
+                  <SelectItem
+                    key={w.address}
+                    value={w.address}
+                    text={`${w.name} (${w.harness}@${w.site})`}
+                  />
+                ))}
+              </Select>
+            </div>
+            <div className="cb-dir-inline-field-wide">
+              <TextInput
+                id="cb-wa-login-label"
+                size="sm"
+                hideLabel
+                labelText={t('workerAccountsLabelAria')}
+                placeholder={t('workerAccountsLabelPlaceholder')}
+                value={newLabel}
+                onChange={(e) => setNewLabel(e.target.value)}
+              />
+            </div>
+            <Button
+              type="submit"
+              kind="primary"
+              size="sm"
+              renderIcon={Login}
+              disabled={!effectiveWorkerAddr}
+              data-testid="login-account-btn"
+            >
+              {t('workerAccountsLoginBtn').replace(/^\+\s*/, '')}
+            </Button>
+          </form>
+        </Layer>
       ) : (
-        <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '8px' }}>
-          {t('workerAccountsNoLocalWorkers')}
-        </div>
+        <InlineNotification
+          kind="info"
+          lowContrast
+          hideCloseButton
+          title={t('workerAccountsNoLocalWorkers')}
+        />
       )}
 
       {filteredSlots.length > 0 ? (
-        <div className="dir-grid">
+        <ul className="cb-dir-grid">
           {filteredSlots.map((slot) => {
             const pct = clampPct(slot.remainingPct);
             const isDelegated = Boolean(localSite && slot.originSite !== localSite);
@@ -340,424 +372,437 @@ export function WorkerAccountsSection({
             const draftRemoteHumans = remoteHumansBySite.get(draft.peerSiteId) ?? [];
 
             return (
-              <div
-                key={slot.id}
-                className="dir-card"
-                data-testid={`worker-account-card-${slot.id}`}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'flex-start',
-                    gap: '6px',
-                    flexWrap: 'wrap',
-                  }}
+              <li key={slot.id} className="cb-dir-grid-item">
+                <Tile
+                  className="cb-dir-card"
+                  data-testid={`worker-account-card-${slot.id}`}
                 >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                        flexWrap: 'wrap',
-                      }}
-                    >
-                      <strong style={{ fontSize: '13px' }}>{slot.label}</strong>
-                      <span className="gl-badge purple" style={{ padding: '0 6px', fontSize: '11px' }}>
-                        {slot.harness}
-                      </span>
-                      {isDelegated ? (
-                        <span className="gl-badge blue" style={{ padding: '0 6px', fontSize: '11px' }}>
-                          {t('workerAccountsDelegatedBadge')}
+                    <div className="cb-dir-card-head">
+                      <div className="cb-dir-card-identity-meta">
+                        <div className="cb-dir-tag-row">
+                          <h4 className="cb-dir-card-title">{slot.label}</h4>
+                          <Tag size="sm" type="purple">
+                            {slot.harness}
+                          </Tag>
+                          {isDelegated ? (
+                            <Tag size="sm" type="blue">
+                              {t('workerAccountsDelegatedBadge')}
+                            </Tag>
+                          ) : null}
+                        </div>
+                        <div className="cb-modal-mono cb-modal-helper">
+                          {slot.workerAddress}
+                        </div>
+                      </div>
+
+                      <IconIndicator
+                        kind={healthToIndicatorKind(slot.health)}
+                        label={translateHealth(slot.health)}
+                      />
+                    </div>
+
+                    {slot.health === 'exhausted' && slot.resetAt ? (
+                      <div className="cb-wa-reset-note">
+                        {t('workerAccountsResetAt', {
+                          time: formatLocalDateTime(slot.resetAt),
+                        })}
+                      </div>
+                    ) : null}
+
+                    <div className="cb-wa-quota-block">
+                      <div className="cb-wa-quota-head">
+                        <span className="cb-wa-quota-pct">
+                          {t('workerAccountsRemainingPct', { pct })}
                         </span>
+                        <span className="cb-wa-quota-usage">
+                          {t('workerAccountsUsageMeta', {
+                            turns: slot.activeTurnCount ?? 0,
+                            agents: slot.boundAgentCount ?? 0,
+                          })}
+                        </span>
+                      </div>
+
+                      <CarbonQuotaMeter
+                        label={slot.label}
+                        percent={pct}
+                        status={quotaMeterStatus(pct, slot.health)}
+                        height="28px"
+                      />
+
+                      {slot.quotaHint ? (
+                        <div className="cb-modal-mono cb-modal-helper">
+                          {slot.quotaHint}
+                        </div>
                       ) : null}
                     </div>
-                    <div className="mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                      {slot.workerAddress}
-                    </div>
-                  </div>
-                  <span
-                    className={`gl-badge ${healthBadgeClass(slot.health)}`}
-                    style={{ padding: '1px 7px', fontSize: '11px' }}
-                  >
-                    {translateHealth(slot.health)}
-                  </span>
-                </div>
 
-                {slot.health === 'exhausted' && slot.resetAt ? (
-                  <div style={{ fontSize: '11px', color: 'var(--amber)' }}>
-                    {t('workerAccountsResetAt', { time: formatLocalDateTime(slot.resetAt) })}
-                  </div>
-                ) : null}
-
-                <div className="wa-quota-wrap">
-                  <div className="wa-quota-head">
-                    <strong>{t('workerAccountsRemainingPct', { pct })}</strong>
-                    <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                      {t('workerAccountsUsageMeta', {
-                        turns: slot.activeTurnCount,
-                        agents: slot.boundAgentCount,
-                      })}
-                    </span>
-                  </div>
-                  <div
-                    className="wa-quota-bar"
-                    role="progressbar"
-                    aria-valuenow={pct}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                  >
-                    <div
-                      className={`wa-quota-fill ${quotaFillClass(pct, slot.health)}`}
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                  {slot.quotaHint ? (
-                    <div className="mono" style={{ fontSize: '10.5px', color: 'var(--text-muted)' }}>
-                      {slot.quotaHint}
-                    </div>
-                  ) : null}
-                </div>
-
-                <div className="wa-meta-row">
-                  <span>{t('workerAccountsOwnerLabel')}:</span>
-                  <IdentityBadge address={slot.ownerAddress} disablePopover />
-                </div>
-
-                {slot.custodianAddress ? (
-                  <div className="wa-meta-row">
-                    <span>{t('workerAccountsCustodianLabel')}:</span>
-                    <IdentityBadge address={slot.custodianAddress} disablePopover />
-                  </div>
-                ) : null}
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-                  <span className="gl-badge" style={{ padding: '0 6px', fontSize: '11px' }}>
-                    {translateLocalPolicy(slot.localPolicy)}
-                  </span>
-                  {isHomeSite ? (
-                    <span className="gl-badge" style={{ padding: '0 6px', fontSize: '11px' }}>
-                      {slot.externalPolicy === 'share_control'
-                        ? t('workerAccountsExternalSharedCount', {
-                            count: slot.delegations.length,
-                          })
-                        : t('workerAccountsExternalLocalOnly')}
-                    </span>
-                  ) : null}
-                </div>
-
-                {slot.viewerAccess === 'borrowable' && slot.health !== 'logged_out' ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '2px' }}>
-                    <button
-                      type="button"
-                      className="btn-sm btn-confirm"
-                      disabled={borrowState === 'sending' || borrowState === 'sent'}
-                      data-testid={`request-borrow-btn-${slot.id}`}
-                      onClick={() => void handleBorrow(slot)}
-                    >
-                      {borrowState === 'sending'
-                        ? t('workerAccountsBorrowSending')
-                        : t('workerAccountsRequestBorrowBtn')}
-                    </button>
-                    {borrowState === 'sent' ? (
-                      <div style={{ fontSize: '11px', color: 'var(--green)' }}>
-                        {t('workerAccountsBorrowSent')}
+                    <div className="cb-modal-stack-sm">
+                      <div className="cb-wa-meta-row">
+                        <span>{t('workerAccountsOwnerLabel')}:</span>
+                        <IdentityBadge address={slot.ownerAddress} disablePopover />
                       </div>
-                    ) : borrowState === 'already_allowed' ? (
-                      <div style={{ fontSize: '11px', color: 'var(--green)' }}>
-                        {t('workerAccountsBorrowAlreadyAllowed')}
-                      </div>
-                    ) : borrowState && borrowState !== 'sending' ? (
-                      <div style={{ fontSize: '11px', color: 'var(--red)' }}>{borrowState}</div>
-                    ) : null}
-                  </div>
-                ) : null}
 
-                {slot.canManagePolicy ? (
-                  <div className="wa-controls-box">
-                    <label
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '6px',
-                        fontSize: '11.5px',
-                      }}
-                    >
-                      <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>
-                        {t('workerAccountsLocalPolicyLabel')}
-                      </span>
-                      <select
-                        value={slot.localPolicy}
-                        aria-label={`${slot.label} ${t('workerAccountsLocalPolicyLabel')}`}
-                        data-testid={`slot-local-policy-${slot.id}`}
-                        onChange={(e) =>
-                          void handleLocalPolicyChange(slot, e.target.value as SlotLocalPolicy)
-                        }
-                        style={{ fontSize: '11.5px', padding: '2px 6px' }}
-                      >
-                        <option value="owner_only">{t('workerAccountsPolicyOwnerOnly')}</option>
-                        <option value="allow_borrow">{t('workerAccountsPolicyAllowBorrow')}</option>
-                        <option value="allow_team">{t('workerAccountsPolicyAllowTeam')}</option>
-                        <option value="allow_global">{t('workerAccountsPolicyAllowGlobal')}</option>
-                      </select>
-                    </label>
-
-                    {slot.localPolicy === 'allow_team' ? (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)' }}>
-                          {t('workerAccountsTeamsLabel')}
+                      {slot.custodianAddress ? (
+                        <div className="cb-wa-meta-row">
+                          <span>{t('workerAccountsCustodianLabel')}:</span>
+                          <IdentityBadge address={slot.custodianAddress} disablePopover />
                         </div>
-                        {localTeams.length > 0 ? (
-                          <div className="wa-team-pills">
-                            {localTeams.map((team) => {
-                              const checked = slot.teamIds.includes(team.id);
-                              return (
-                                <label
-                                  key={team.id}
-                                  className={`wa-team-pill${checked ? ' active' : ''}`}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={() => void handleToggleTeam(slot, team.id)}
-                                    style={{ margin: 0 }}
-                                  />
-                                  <span>{team.name}</span>
-                                </label>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                            {t('workerAccountsNoTeamsHint')}
-                          </div>
-                        )}
-                      </div>
-                    ) : null}
+                      ) : null}
+                    </div>
 
-                    {isHomeSite && canShowFederationControls ? (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
-                        <label
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: '6px',
-                            fontSize: '11.5px',
-                          }}
+                    <div className="cb-dir-tag-row">
+                      <Tag size="sm" type="cool-gray">
+                        {translateLocalPolicy(slot.localPolicy)}
+                      </Tag>
+                      {isHomeSite ? (
+                        <Tag size="sm" type="outline">
+                          {slot.externalPolicy === 'share_control'
+                            ? t('workerAccountsExternalSharedCount', {
+                                count: slot.delegations.length,
+                              })
+                            : t('workerAccountsExternalLocalOnly')}
+                        </Tag>
+                      ) : null}
+                    </div>
+
+                    {slot.viewerAccess === 'borrowable' && slot.health !== 'logged_out' ? (
+                      <div className="cb-modal-stack-sm">
+                        <Button
+                          kind="primary"
+                          size="sm"
+                          renderIcon={Send}
+                          disabled={borrowState === 'sending' || borrowState === 'sent'}
+                          data-testid={`request-borrow-btn-${slot.id}`}
+                          onClick={() => void handleBorrow(slot)}
                         >
-                          <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>
-                            {t('workerAccountsExternalPolicyLabel')}
-                          </span>
-                          <select
-                            value={slot.externalPolicy}
-                            aria-label={`${slot.label} ${t('workerAccountsExternalPolicyLabel')}`}
-                            data-testid={`slot-external-policy-${slot.id}`}
-                            onChange={(e) =>
-                              void handleExternalPolicyChange(
-                                slot,
-                                e.target.value as SlotExternalPolicy,
-                              )
-                            }
-                            style={{ fontSize: '11.5px', padding: '2px 6px' }}
-                          >
-                            <option value="local_only">{t('workerAccountsExternalLocalOnly')}</option>
-                            <option value="share_control">
-                              {t('workerAccountsExternalShareControl')}
-                            </option>
-                          </select>
-                        </label>
-
-                        {slot.externalPolicy === 'share_control' ? (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                            <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)' }}>
-                              {t('workerAccountsDelegationsLabel')}
-                            </div>
-                            {slot.delegations.length > 0 ? (
-                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
-                                {slot.delegations.map((del) => (
-                                  <span
-                                    key={del.peerSiteId}
-                                    className="gl-badge"
-                                    style={{ padding: '1px 6px', fontSize: '11px', gap: '4px' }}
-                                  >
-                                    <code className="mono">{del.peerSiteId}</code>
-                                    <span>&rarr;</span>
-                                    <IdentityBadge address={del.custodianAddress} disablePopover />
-                                    <button
-                                      type="button"
-                                      aria-label={t('workerAccountsRemoveDelegationAria', {
-                                        site: del.peerSiteId,
-                                      })}
-                                      onClick={() => void handleRemoveDelegation(slot, del.peerSiteId)}
-                                      style={{
-                                        border: 'none',
-                                        background: 'transparent',
-                                        padding: '0 2px',
-                                        fontSize: '12px',
-                                        lineHeight: 1,
-                                        color: 'var(--text-muted)',
-                                      }}
-                                    >
-                                      &times;
-                                    </button>
-                                  </span>
-                                ))}
-                              </div>
-                            ) : null}
-
-                            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                              {remotePeerSiteIds.length > 0 ? (
-                                <select
-                                  value={draft.peerSiteId}
-                                  onChange={(e) =>
-                                    setDelegationDraftBySlot((prev) => ({
-                                      ...prev,
-                                      [slot.id]: {
-                                        peerSiteId: e.target.value,
-                                        custodianAddress: '',
-                                      },
-                                    }))
-                                  }
-                                  style={{ fontSize: '11px', padding: '2px 5px' }}
-                                >
-                                  {remotePeerSiteIds.map((siteId) => (
-                                    <option key={siteId} value={siteId}>
-                                      {siteId}
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : (
-                                <input
-                                  type="text"
-                                  value={draft.peerSiteId}
-                                  onChange={(e) =>
-                                    setDelegationDraftBySlot((prev) => ({
-                                      ...prev,
-                                      [slot.id]: {
-                                        ...draft,
-                                        peerSiteId: e.target.value,
-                                      },
-                                    }))
-                                  }
-                                  placeholder={t('workerAccountsPeerSitePlaceholder')}
-                                  style={{ width: '90px', fontSize: '11px', padding: '2px 5px' }}
-                                />
-                              )}
-
-                              {draftRemoteHumans.length > 0 ? (
-                                <select
-                                  value={draft.custodianAddress || draftRemoteHumans[0]?.address || ''}
-                                  onChange={(e) =>
-                                    setDelegationDraftBySlot((prev) => ({
-                                      ...prev,
-                                      [slot.id]: {
-                                        ...draft,
-                                        custodianAddress: e.target.value,
-                                      },
-                                    }))
-                                  }
-                                  style={{ flex: 1, minWidth: '110px', fontSize: '11px', padding: '2px 5px' }}
-                                >
-                                  {draftRemoteHumans.map((h) => (
-                                    <option key={h.address} value={h.address}>
-                                      {h.displayName} (@{parseIdentityAddress(h.address).shortAtSite})
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : (
-                                <input
-                                  type="text"
-                                  value={draft.custodianAddress}
-                                  onChange={(e) =>
-                                    setDelegationDraftBySlot((prev) => ({
-                                      ...prev,
-                                      [slot.id]: {
-                                        ...draft,
-                                        custodianAddress: e.target.value,
-                                      },
-                                    }))
-                                  }
-                                  placeholder={t('workerAccountsCustodianPlaceholder')}
-                                  style={{ flex: 1, minWidth: '120px', fontSize: '11px', padding: '2px 5px' }}
-                                />
-                              )}
-
-                              <button
-                                type="button"
-                                className="gl-gate-mini-btn"
-                                onClick={() => void handleAddDelegation(slot)}
-                              >
-                                {t('workerAccountsDelegateBtn')}
-                              </button>
-                            </div>
-                          </div>
+                          {borrowState === 'sending'
+                            ? t('workerAccountsBorrowSending')
+                            : t('workerAccountsRequestBorrowBtn')}
+                        </Button>
+                        {borrowState === 'sent' ? (
+                          <InlineNotification
+                            kind="success"
+                            lowContrast
+                            hideCloseButton
+                            title={t('workerAccountsBorrowSent')}
+                          />
+                        ) : borrowState === 'already_allowed' ? (
+                          <InlineNotification
+                            kind="success"
+                            lowContrast
+                            hideCloseButton
+                            title={t('workerAccountsBorrowAlreadyAllowed')}
+                          />
+                        ) : borrowState && borrowState !== 'sending' ? (
+                          <InlineNotification
+                            kind="error"
+                            lowContrast
+                            hideCloseButton
+                            title={borrowState}
+                          />
                         ) : null}
                       </div>
                     ) : null}
-                  </div>
-                ) : null}
 
-                {slotErrorById[slot.id] ? (
-                  <div style={{ fontSize: '11px', color: 'var(--red)' }}>{slotErrorById[slot.id]}</div>
-                ) : null}
+                    {slot.canManagePolicy ? (
+                      <Layer withBackground className="cb-wa-controls">
+                        <Select
+                          id={`cb-wa-local-policy-${slot.id}`}
+                          size="sm"
+                          labelText={t('workerAccountsLocalPolicyLabel')}
+                          data-testid={`slot-local-policy-${slot.id}`}
+                          value={slot.localPolicy}
+                          onChange={(e) =>
+                            void handleLocalPolicyChange(
+                              slot,
+                              e.target.value as SlotLocalPolicy,
+                            )
+                          }
+                        >
+                          <SelectItem
+                            value="owner_only"
+                            text={t('workerAccountsPolicyOwnerOnly')}
+                          />
+                          <SelectItem
+                            value="allow_borrow"
+                            text={t('workerAccountsPolicyAllowBorrow')}
+                          />
+                          <SelectItem
+                            value="allow_team"
+                            text={t('workerAccountsPolicyAllowTeam')}
+                          />
+                          <SelectItem
+                            value="allow_global"
+                            text={t('workerAccountsPolicyAllowGlobal')}
+                          />
+                        </Select>
 
-                {slot.canLogout && isHomeSite ? (
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'flex-end',
-                      gap: '6px',
-                      marginTop: 'auto',
-                      paddingTop: '4px',
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className="btn-sm"
-                      onClick={() =>
-                        onOpenLogin({
-                          workerAddress: slot.workerAddress,
-                          harness: slot.harness,
-                          label: slot.label,
-                          reloginSlotId: slot.id,
-                        })
-                      }
-                    >
-                      {t('workerAccountsReloginBtn')}
-                    </button>
-                    {confirmLogoutSlotId === slot.id ? (
-                      <button
-                        type="button"
-                        className="btn-sm btn-danger"
-                        onClick={() => void handleLogout(slot)}
-                      >
-                        {t('workerAccountsLogoutConfirmBtn')}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn-sm btn-danger"
-                        disabled={slot.health === 'logged_out'}
-                        onClick={() => setConfirmLogoutSlotId(slot.id)}
-                      >
-                        {t('workerAccountsLogoutBtn')}
-                      </button>
-                    )}
-                  </div>
-                ) : null}
-              </div>
+                        {slot.localPolicy === 'allow_team' ? (
+                          <div className="cb-modal-stack-sm">
+                            <span className="cb-wa-sublabel">
+                              {t('workerAccountsTeamsLabel')}
+                            </span>
+                            {localTeams.length > 0 ? (
+                              <div className="cb-wa-checkbox-list">
+                                {localTeams.map((team) => {
+                                  const checked = slot.teamIds.includes(team.id);
+                                  return (
+                                    <Checkbox
+                                      key={team.id}
+                                      id={`cb-wa-team-${slot.id}-${team.id}`}
+                                      labelText={team.name}
+                                      checked={checked}
+                                      onChange={() => void handleToggleTeam(slot, team.id)}
+                                    />
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div className="cb-modal-helper">
+                                {t('workerAccountsNoTeamsHint')}
+                              </div>
+                            )}
+                          </div>
+                        ) : null}
+
+                        {isHomeSite && canShowFederationControls ? (
+                          <div className="cb-modal-stack-sm">
+                            <Select
+                              id={`cb-wa-ext-policy-${slot.id}`}
+                              size="sm"
+                              labelText={t('workerAccountsExternalPolicyLabel')}
+                              data-testid={`slot-external-policy-${slot.id}`}
+                              value={slot.externalPolicy}
+                              onChange={(e) =>
+                                void handleExternalPolicyChange(
+                                  slot,
+                                  e.target.value as SlotExternalPolicy,
+                                )
+                              }
+                            >
+                              <SelectItem
+                                value="local_only"
+                                text={t('workerAccountsExternalLocalOnly')}
+                              />
+                              <SelectItem
+                                value="share_control"
+                                text={t('workerAccountsExternalShareControl')}
+                              />
+                            </Select>
+
+                            {slot.externalPolicy === 'share_control' ? (
+                              <div className="cb-modal-stack-sm">
+                                <span className="cb-wa-sublabel">
+                                  {t('workerAccountsDelegationsLabel')}
+                                </span>
+
+                                {slot.delegations.length > 0 ? (
+                                  <div className="cb-dir-tag-row">
+                                    {slot.delegations.map((del) => (
+                                      <DismissibleTag
+                                        key={del.peerSiteId}
+                                        size="sm"
+                                        type="teal"
+                                        text={`${del.peerSiteId} → @${formatVisibleAddress(del.custodianAddress)}`}
+                                        title={t('workerAccountsRemoveDelegationAria', {
+                                          site: del.peerSiteId,
+                                        })}
+                                        dismissTooltipLabel={t(
+                                          'workerAccountsRemoveDelegationAria',
+                                          { site: del.peerSiteId },
+                                        )}
+                                        onClose={() =>
+                                          void handleRemoveDelegation(slot, del.peerSiteId)
+                                        }
+                                      />
+                                    ))}
+                                  </div>
+                                ) : null}
+
+                                <div className="cb-dir-inline-form">
+                                  <div className="cb-dir-inline-field">
+                                    {remotePeerSiteIds.length > 0 ? (
+                                      <Select
+                                        id={`cb-wa-del-site-${slot.id}`}
+                                        size="sm"
+                                        hideLabel
+                                        labelText={t('workerAccountsPeerSitePlaceholder')}
+                                        value={draft.peerSiteId}
+                                        onChange={(e) =>
+                                          setDelegationDraftBySlot((prev) => ({
+                                            ...prev,
+                                            [slot.id]: {
+                                              peerSiteId: e.target.value,
+                                              custodianAddress: '',
+                                            },
+                                          }))
+                                        }
+                                      >
+                                        {remotePeerSiteIds.map((siteId) => (
+                                          <SelectItem
+                                            key={siteId}
+                                            value={siteId}
+                                            text={siteId}
+                                          />
+                                        ))}
+                                      </Select>
+                                    ) : (
+                                      <TextInput
+                                        id={`cb-wa-del-site-${slot.id}`}
+                                        size="sm"
+                                        hideLabel
+                                        labelText={t('workerAccountsPeerSitePlaceholder')}
+                                        placeholder={t('workerAccountsPeerSitePlaceholder')}
+                                        value={draft.peerSiteId}
+                                        onChange={(e) =>
+                                          setDelegationDraftBySlot((prev) => ({
+                                            ...prev,
+                                            [slot.id]: {
+                                              ...draft,
+                                              peerSiteId: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                      />
+                                    )}
+                                  </div>
+
+                                  <div className="cb-dir-inline-field">
+                                    {draftRemoteHumans.length > 0 ? (
+                                      <Select
+                                        id={`cb-wa-del-custodian-${slot.id}`}
+                                        size="sm"
+                                        hideLabel
+                                        labelText={t('workerAccountsCustodianPlaceholder')}
+                                        value={
+                                          draft.custodianAddress ||
+                                          draftRemoteHumans[0]?.address ||
+                                          ''
+                                        }
+                                        onChange={(e) =>
+                                          setDelegationDraftBySlot((prev) => ({
+                                            ...prev,
+                                            [slot.id]: {
+                                              ...draft,
+                                              custodianAddress: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                      >
+                                        {draftRemoteHumans.map((h) => (
+                                          <SelectItem
+                                            key={h.address}
+                                            value={h.address}
+                                            text={`${h.displayName} (@${parseIdentityAddress(h.address).shortAtSite})`}
+                                          />
+                                        ))}
+                                      </Select>
+                                    ) : (
+                                      <TextInput
+                                        id={`cb-wa-del-custodian-${slot.id}`}
+                                        size="sm"
+                                        hideLabel
+                                        labelText={t('workerAccountsCustodianPlaceholder')}
+                                        placeholder={t(
+                                          'workerAccountsCustodianPlaceholder',
+                                        )}
+                                        value={draft.custodianAddress}
+                                        onChange={(e) =>
+                                          setDelegationDraftBySlot((prev) => ({
+                                            ...prev,
+                                            [slot.id]: {
+                                              ...draft,
+                                              custodianAddress: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                      />
+                                    )}
+                                  </div>
+
+                                  <Button
+                                    kind="tertiary"
+                                    size="sm"
+                                    renderIcon={Share}
+                                    onClick={() => void handleAddDelegation(slot)}
+                                  >
+                                    {t('workerAccountsDelegateBtn')}
+                                  </Button>
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </Layer>
+                    ) : null}
+
+                    {slotErrorById[slot.id] ? (
+                      <InlineNotification
+                        kind="error"
+                        lowContrast
+                        hideCloseButton
+                        title={slotErrorById[slot.id]}
+                      />
+                    ) : null}
+
+                    {slot.canLogout && isHomeSite ? (
+                      <div className="cb-dir-card-footer-end">
+                        <Button
+                          kind="secondary"
+                          size="sm"
+                          renderIcon={Renew}
+                          onClick={() =>
+                            onOpenLogin({
+                              workerAddress: slot.workerAddress,
+                              harness: slot.harness,
+                              label: slot.label,
+                              reloginSlotId: slot.id,
+                            })
+                          }
+                        >
+                          {t('workerAccountsReloginBtn')}
+                        </Button>
+                        {confirmLogoutSlotId === slot.id ? (
+                          <>
+                            <Button
+                              kind="ghost"
+                              size="sm"
+                              onClick={() => setConfirmLogoutSlotId(null)}
+                            >
+                              {tc('cancel')}
+                            </Button>
+                            <Button
+                              kind="danger"
+                              size="sm"
+                              renderIcon={Logout}
+                              onClick={() => void handleLogout(slot)}
+                            >
+                              {t('workerAccountsLogoutConfirmBtn')}
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            kind="danger--tertiary"
+                            size="sm"
+                            renderIcon={Logout}
+                            disabled={slot.health === 'logged_out'}
+                            onClick={() => setConfirmLogoutSlotId(slot.id)}
+                          >
+                            {t('workerAccountsLogoutBtn')}
+                          </Button>
+                        )}
+                      </div>
+                    ) : null}
+                  </Tile>
+              </li>
             );
           })}
-        </div>
+        </ul>
       ) : (
-        <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+        <div className="cb-modal-helper">
           {normalizedQuery ? t('workerAccountsNoMatch') : t('workerAccountsEmpty')}
         </div>
       )}
-    </div>
+    </section>
   );
 }

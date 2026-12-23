@@ -19,8 +19,8 @@ const TEST_BOOTSTRAP = {
   mailHolds: INITIAL_MAIL_HOLDS,
 };
 
-describe('ThreadTimeline & Composer chromeless UX', () => {
-  it('renders Thread #42 with Discord-clear continuous flow and promotes post #6 leading quote to an under-avatar reference elbow', () => {
+describe('ThreadTimeline & Composer Carbon UX', () => {
+  it('renders Thread #42 with continuous Carbon stream, reference elbow, adjacent reply spine, and docked composer', () => {
     const thread42 = INITIAL_THREADS.find((t) => t.id === 'th-42')!;
     const html = renderToStaticMarkup(
       <I18nProvider>
@@ -33,17 +33,18 @@ describe('ThreadTimeline & Composer chromeless UX', () => {
 
     expect(html).toContain('class="dl-stream"');
     expect(html).toContain('data-devtools-chat-root="true"');
-    // Post #6 in th-42 begins with `> @codex-5.3@laptop (#2) 写道：` and replies non-adjacently to #2 -> promoted to reference elbow!
+    expect(html).toContain('data-devtools-post-seq=');
+    // Post #6 in th-42 promotes its leading quote to an under-avatar reference elbow
     expect(html).toContain('dl-ref-row is-first-ref');
     expect(html).toContain('#2');
-    // Continuous replies (#2 -> #3 -> #4 -> #5 and #6 -> #7) render Connected Avatar Spine (`has-adj-reply-below` + `dl-adj-pill`) without Reddit pagination buttons
-    expect(html).not.toContain('rd-continue-btn');
+    // Continuous replies render Connected Avatar Spine
     expect(html).toContain('has-adj-reply-below');
     expect(html).toContain('is-adj-reply');
     expect(html).toContain('dl-adj-pill');
-    // Silent Docked Composer renders spine-aligned capsule with 0 idle wake chrome
+    // Docked Carbon composer with gl-editor-body hook for DirectoryModal focus
     expect(html).toContain('dl-composer-wrap sc-dock-outer');
     expect(html).toContain('class="sc-capsule"');
+    expect(html).toContain('class="gl-editor-body"');
   });
 
   it('renders Thread #58 high-fan-out and 14-level chain demo with middle fold, collapsed-origin elbows, downstream refs, and coalescing', () => {

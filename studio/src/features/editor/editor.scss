@@ -1,0 +1,949 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+/* ==========================================================================
+   Chobits Studio — Carbon Monaco Editor & Workspace FileBrowser / FileTree
+   ========================================================================== */
+
+.cb-editor-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--cds-background);
+  color: var(--cds-text-primary);
+  overflow: hidden;
+}
+
+/* --------------------------------------------------------------------------
+   1. Editor Tab Strip
+   -------------------------------------------------------------------------- */
+
+.cb-editor-tabs {
+  display: flex;
+  align-items: stretch;
+  min-height: 2.25rem;
+  background: var(--cds-layer-01);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  flex-shrink: 0;
+}
+
+.cb-editor-tab-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-right: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-editor-tab-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-left: $spacing-01;
+}
+
+.cb-editor-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 14rem;
+  min-width: 0;
+  flex-shrink: 0;
+  border-right: 1px solid var(--cds-border-subtle-01);
+  border-top: 2px solid transparent;
+  background: var(--cds-layer-01);
+  color: var(--cds-text-secondary);
+  transition: background-color 70ms ease, color 70ms ease;
+}
+
+.cb-editor-tab:hover {
+  background: var(--cds-layer-hover-01);
+  color: var(--cds-text-primary);
+}
+
+.cb-editor-tab[data-selected] {
+  background: var(--cds-background);
+  color: var(--cds-text-primary);
+  border-top-color: var(--cds-interactive);
+}
+
+.cb-editor-tab[data-preview] .cb-editor-tab-label {
+  font-style: italic;
+}
+
+.cb-editor-tab[data-deleted] .cb-editor-tab-label {
+  text-decoration: line-through;
+  color: var(--cds-text-helper);
+}
+
+.cb-editor-tab[data-git='modified'] .cb-editor-tab-label {
+  color: var(--cds-support-warning);
+}
+
+.cb-editor-tab[data-git='added'] .cb-editor-tab-label,
+.cb-editor-tab[data-git='untracked'] .cb-editor-tab-label {
+  color: var(--cds-support-success);
+}
+
+.cb-editor-tab[data-git='deleted'] .cb-editor-tab-label,
+.cb-editor-tab[data-git='conflict'] .cb-editor-tab-label {
+  color: var(--cds-support-error);
+}
+
+.cb-editor-tab[data-git='renamed'] .cb-editor-tab-label {
+  color: var(--cds-link-primary);
+}
+
+.cb-editor-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  min-width: 0;
+  height: 100%;
+  padding: 0 $spacing-02 0 $spacing-03;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: var(--sans);
+  @include type.type-style('body-compact-01');
+  cursor: pointer;
+}
+
+.cb-editor-tab-btn:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-editor-tab-icon {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+.cb-editor-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-editor-tab-dir {
+  @include type.type-style('label-01');
+  color: var(--cds-text-helper);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+
+.cb-editor-tab-dirty-dot {
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 50%;
+  background: var(--cds-interactive);
+  flex-shrink: 0;
+}
+
+.cb-editor-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+  margin-right: $spacing-02;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--cds-icon-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.cb-editor-tab:hover .cb-editor-tab-close,
+.cb-editor-tab[data-selected] .cb-editor-tab-close,
+.cb-editor-tab-close:focus-visible {
+  opacity: 1;
+}
+
+.cb-editor-tab-close:hover {
+  background: var(--cds-layer-hover-02);
+  color: var(--cds-icon-primary);
+}
+
+.cb-editor-tab-close:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+/* --------------------------------------------------------------------------
+   2. Split Body: FileBrowser + Editor Column
+   -------------------------------------------------------------------------- */
+
+.cb-editor-body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cb-browser-col {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-width: 0;
+  min-height: 0;
+  background: var(--cds-layer-01);
+  border-right: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-editor-col {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: var(--cds-background);
+  overflow: hidden;
+}
+
+/* --------------------------------------------------------------------------
+   3. Editor Action Toolbar & Deleted Notice
+   -------------------------------------------------------------------------- */
+
+.cb-editor-toolbar {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  min-height: 2.25rem;
+  padding: $spacing-01 $spacing-03;
+  background: var(--cds-layer-01);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  flex-shrink: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.cb-editor-file-meta {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex: 1;
+  min-width: 0;
+}
+
+.cb-editor-file-path {
+  @include type.type-style('code-01');
+  color: var(--cds-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+.cb-editor-git-letter {
+  @include type.type-style('code-01');
+  font-weight: 600;
+  padding: 0 $spacing-02;
+  background: var(--cds-layer-02);
+  border: 1px solid var(--cds-border-subtle-01);
+  flex-shrink: 0;
+}
+
+.cb-editor-git-letter[data-git='modified'] {
+  color: var(--cds-support-warning);
+}
+
+.cb-editor-git-letter[data-git='added'],
+.cb-editor-git-letter[data-git='untracked'] {
+  color: var(--cds-support-success);
+}
+
+.cb-editor-git-letter[data-git='deleted'],
+.cb-editor-git-letter[data-git='conflict'] {
+  color: var(--cds-support-error);
+}
+
+.cb-editor-git-letter[data-git='renamed'] {
+  color: var(--cds-link-primary);
+}
+
+.cb-editor-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-01;
+  flex-shrink: 0;
+}
+
+.cb-editor-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-01;
+  padding-right: $spacing-02;
+  margin-right: $spacing-01;
+  border-right: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-editor-conflict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  padding: $spacing-02 $spacing-04;
+  background: var(--cds-notification-background-warning);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  border-left: 3px solid var(--cds-support-warning);
+  color: var(--cds-text-primary);
+  @include type.type-style('body-compact-01');
+  flex-shrink: 0;
+}
+
+/* --------------------------------------------------------------------------
+   4. Monaco Surface, Markdown Preview & Split View
+   -------------------------------------------------------------------------- */
+
+.cb-editor-surface {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: var(--cds-background);
+}
+
+.cb-md-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cb-md-split-editor {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-code-preview {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: auto;
+  padding: $spacing-06;
+  background: var(--cds-background);
+  color: var(--cds-text-primary);
+  font-size: var(--editor-font-size, 0.875rem);
+}
+
+.cb-code-preview-inner {
+  max-width: var(--read-max-width, 76ch);
+  margin: 0 auto;
+}
+
+.cb-editor-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: $spacing-06;
+  background: var(--cds-background);
+}
+
+/* --------------------------------------------------------------------------
+   5. Editor Bottom Status Bar
+   -------------------------------------------------------------------------- */
+
+.cb-editor-status {
+  display: flex;
+  align-items: center;
+  gap: $spacing-04;
+  min-height: 1.75rem;
+  padding: 0 $spacing-04;
+  background: var(--cds-layer-01);
+  border-top: 1px solid var(--cds-border-subtle-01);
+  color: var(--cds-text-secondary);
+  @include type.type-style('code-01');
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow: visible;
+}
+
+.cb-editor-status-dirty {
+  color: var(--cds-support-warning);
+  font-weight: 600;
+}
+
+.cb-editor-status-gap {
+  flex: 1;
+  min-width: $spacing-02;
+}
+
+.cb-status-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  min-height: 1.5rem;
+  padding: 0 $spacing-02;
+  border: none;
+  background: transparent;
+  color: var(--cds-text-secondary);
+  @include type.type-style('code-01');
+  cursor: pointer;
+}
+
+.cb-status-trigger:hover {
+  background: var(--cds-layer-hover-01);
+  color: var(--cds-text-primary);
+}
+
+.cb-status-trigger:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+/* --------------------------------------------------------------------------
+   6. Diff LineCounts
+   -------------------------------------------------------------------------- */
+
+.cb-line-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  @include type.type-style('code-01');
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.cb-line-counts-added {
+  color: var(--cds-support-success);
+}
+
+.cb-line-counts-removed {
+  color: var(--cds-support-error);
+}
+
+/* --------------------------------------------------------------------------
+   7. FileBrowser (PathBar, ContentSwitcher, Toolbar, Changes List)
+   -------------------------------------------------------------------------- */
+
+.cb-file-browser {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: var(--cds-layer-01);
+  color: var(--cds-text-primary);
+}
+
+.cb-path-bar {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  min-height: 2rem;
+  padding: $spacing-02 $spacing-03;
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.cb-crumb-btn {
+  border: none;
+  background: transparent;
+  padding: 0 $spacing-01;
+  min-height: 1.5rem;
+  color: var(--cds-link-primary);
+  @include type.type-style('code-01');
+  cursor: pointer;
+}
+
+.cb-crumb-btn:hover {
+  text-decoration: underline;
+}
+
+.cb-crumb-btn:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: 1px;
+}
+
+.cb-crumb-current {
+  @include type.type-style('code-01');
+  color: var(--cds-text-primary);
+  font-weight: 600;
+}
+
+.cb-browser-switcher {
+  padding: $spacing-03 $spacing-03 $spacing-02;
+  flex-shrink: 0;
+}
+
+.cb-file-toolbar {
+  display: flex;
+  align-items: center;
+  gap: $spacing-01;
+  min-height: 2rem;
+  padding: $spacing-01 $spacing-03;
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  flex-shrink: 0;
+}
+
+.cb-file-toolbar-spacer {
+  flex: 1;
+  min-width: $spacing-02;
+}
+
+/* --------------------------------------------------------------------------
+   8. FileTree & Changes List
+   -------------------------------------------------------------------------- */
+
+.cb-file-tree {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: $spacing-02 0;
+  user-select: none;
+  outline: none;
+}
+
+.cb-file-tree[data-dropping] {
+  background: var(--cds-highlight);
+  outline: 1px dashed var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-file-tree-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  height: var(--row-height, 1.625rem);
+  padding-left: calc(0.5rem + var(--depth, 0) * var(--indent, 0.875rem));
+  padding-right: $spacing-02;
+  color: var(--cds-text-primary);
+  cursor: pointer;
+  white-space: nowrap;
+  border-left: 2px solid transparent;
+  transition: background-color 70ms ease;
+}
+
+.cb-file-tree-row:hover {
+  background: var(--cds-layer-hover-01);
+}
+
+.cb-file-tree-row[aria-selected='true'] {
+  background: var(--cds-layer-selected-01);
+  border-left-color: var(--cds-interactive);
+}
+
+.cb-file-tree-row:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-file-tree-row[data-hidden] {
+  opacity: 0.6;
+}
+
+.cb-file-tree-row[data-dropping] {
+  background: var(--cds-highlight);
+  outline: 1px dashed var(--cds-focus);
+  outline-offset: -1px;
+}
+
+.cb-file-tree-row[data-git='modified'] .cb-file-tree-name,
+.cb-file-tree-row[data-git='modified'] .cb-file-tree-git {
+  color: var(--cds-support-warning);
+}
+
+.cb-file-tree-row[data-git='added'] .cb-file-tree-name,
+.cb-file-tree-row[data-git='added'] .cb-file-tree-git,
+.cb-file-tree-row[data-git='untracked'] .cb-file-tree-name,
+.cb-file-tree-row[data-git='untracked'] .cb-file-tree-git {
+  color: var(--cds-support-success);
+}
+
+.cb-file-tree-row[data-git='deleted'] .cb-file-tree-name,
+.cb-file-tree-row[data-git='deleted'] .cb-file-tree-git,
+.cb-file-tree-row[data-git='conflict'] .cb-file-tree-name,
+.cb-file-tree-row[data-git='conflict'] .cb-file-tree-git {
+  color: var(--cds-support-error);
+}
+
+.cb-file-tree-row[data-git='renamed'] .cb-file-tree-name,
+.cb-file-tree-row[data-git='renamed'] .cb-file-tree-git {
+  color: var(--cds-link-primary);
+}
+
+.cb-file-tree-row[data-git='ignored'] .cb-file-tree-name {
+  color: var(--cds-text-disabled);
+}
+
+.cb-file-tree-twisty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+  color: var(--cds-icon-secondary);
+  transition: transform 90ms ease;
+}
+
+.cb-file-tree-row[aria-expanded='true'] .cb-file-tree-twisty {
+  transform: rotate(90deg);
+}
+
+.cb-file-tree-icon {
+  width: var(--icon, 1rem);
+  height: var(--icon, 1rem);
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+.cb-file-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-file-tree-git {
+  @include type.type-style('code-01');
+  font-weight: 600;
+  flex-shrink: 0;
+  margin-left: $spacing-02;
+}
+
+.cb-file-tree-more {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 70ms ease;
+}
+
+.cb-file-tree-row:hover .cb-file-tree-more,
+.cb-file-tree-row:focus-within .cb-file-tree-more,
+.cb-file-tree-row[aria-selected='true'] .cb-file-tree-more {
+  opacity: 1;
+}
+
+.cb-file-tree-naming {
+  padding-right: $spacing-03;
+}
+
+.cb-file-tree-input {
+  flex: 1;
+  min-width: 0;
+  height: calc(var(--row-height, 1.625rem) - 4px);
+  padding: 0 $spacing-02;
+  background: var(--cds-field-01);
+  color: var(--cds-text-primary);
+  border: 1px solid var(--cds-focus);
+  font-family: var(--sans);
+  @include type.type-style('body-compact-01');
+}
+
+.cb-file-tree-input:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -1px;
+}
+
+.cb-changes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cb-changes-row {
+  padding: 0;
+}
+
+.cb-changes-entry {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  width: 100%;
+  height: 100%;
+  padding: 0 $spacing-03;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cb-changes-entry:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-changes-folder {
+  margin-left: $spacing-02;
+  @include type.type-style('label-01');
+  color: var(--cds-text-helper);
+}
+
+.cb-empty-folder {
+  margin: 0;
+  padding: $spacing-05 $spacing-04;
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+  text-align: center;
+}
+
+/* --------------------------------------------------------------------------
+   9. GitBranchPopover & LanguagePicker
+   -------------------------------------------------------------------------- */
+
+.cb-branch-slot {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.cb-branch-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  min-height: 1.5rem;
+  max-width: 10rem;
+  padding: 0 $spacing-02;
+  border: none;
+  background: transparent;
+  color: var(--cds-text-secondary);
+  @include type.type-style('code-01');
+  cursor: pointer;
+}
+
+.cb-branch-trigger:hover {
+  background: var(--cds-layer-hover-01);
+  color: var(--cds-text-primary);
+}
+
+.cb-branch-trigger:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-branch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-branch-counts {
+  color: var(--cds-link-primary);
+  flex-shrink: 0;
+}
+
+.cb-branch-warning-icon {
+  color: var(--cds-support-warning);
+  flex-shrink: 0;
+}
+
+.cb-branch-popover-content {
+  padding: $spacing-04;
+  min-width: 14rem;
+  max-width: 18rem;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  color: var(--cds-text-primary);
+}
+
+.cb-branch-popover-title {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  margin: 0;
+  @include type.type-style('heading-compact-01');
+  word-break: break-all;
+}
+
+.cb-branch-popover-text {
+  margin: 0;
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-branch-popover-meta {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-branch-popover-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: $spacing-02;
+  margin: 0;
+  @include type.type-style('helper-text-01');
+  color: var(--cds-support-warning);
+}
+
+.cb-lang-picker-content {
+  width: 16rem;
+  padding: $spacing-03;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+}
+
+.cb-lang-picker-list {
+  max-height: 15rem;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.cb-lang-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-02;
+  width: 100%;
+  min-height: 2rem;
+  padding: $spacing-02 $spacing-03;
+  border: none;
+  background: transparent;
+  color: var(--cds-text-primary);
+  @include type.type-style('body-compact-01');
+  text-align: left;
+  cursor: pointer;
+}
+
+.cb-lang-option:hover,
+.cb-lang-option[aria-selected='true'] {
+  background: var(--cds-layer-hover-02);
+}
+
+.cb-lang-option:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-lang-none {
+  margin: 0;
+  padding: $spacing-04 $spacing-03;
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+  text-align: center;
+}
+
+/* --------------------------------------------------------------------------
+   10. Floating Right-Click Context Menu (Carbon Surface Tokens)
+   -------------------------------------------------------------------------- */
+
+.cb-context-menu {
+  position: fixed;
+  z-index: 9500;
+  min-width: 12.5rem;
+  max-width: 18rem;
+  padding: $spacing-01 0;
+  background: var(--cds-layer-02);
+  border: 1px solid var(--cds-border-subtle-02);
+  box-shadow: var(--cds-shadow);
+  display: flex;
+  flex-direction: column;
+}
+
+.cb-context-menu-divider {
+  height: 1px;
+  margin: $spacing-01 0;
+  background: var(--cds-border-subtle-02);
+}
+
+.cb-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  width: 100%;
+  min-height: 2rem;
+  padding: $spacing-02 $spacing-04;
+  border: none;
+  background: transparent;
+  color: var(--cds-text-primary);
+  @include type.type-style('body-compact-01');
+  text-align: left;
+  cursor: pointer;
+}
+
+.cb-context-menu-item:hover:not(:disabled),
+.cb-context-menu-item:focus-visible:not(:disabled) {
+  background: var(--cds-layer-hover-02);
+}
+
+.cb-context-menu-item:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-context-menu-item:disabled {
+  color: var(--cds-text-disabled);
+  cursor: not-allowed;
+}
+
+.cb-context-menu-item.is-danger {
+  color: var(--cds-support-error);
+}
+
+.cb-context-menu-item.is-danger:hover:not(:disabled) {
+  background: var(--cds-button-danger-primary);
+  color: var(--cds-text-on-color);
+}
+
+/* --------------------------------------------------------------------------
+   11. Modals & Screen-Reader Utilities
+   -------------------------------------------------------------------------- */
+
+.cb-modal-desc {
+  margin: 0 0 $spacing-05;
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-editor-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cb-editor-tab,
+  .cb-file-tree-row,
+  .cb-file-tree-twisty,
+  .cb-file-tree-more {
+    transition: none;
+  }
+}

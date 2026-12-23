@@ -1,14 +1,52 @@
-import { useEffect, useEffectEvent, useState } from 'react';
-import { ChevronDown, ChevronRight, Pause, Play, RefreshCw, StepBack, StepForward } from 'lucide-react';
+import { useEffect, useEffectEvent, useState, type ComponentProps } from 'react';
+import {
+  Accordion,
+  AccordionItem,
+  Button,
+  IconButton,
+  InlineLoading,
+  InlineNotification,
+  Layer,
+  Tile,
+  preview__IconIndicator as IconIndicator,
+} from '@carbon/react';
+
+type IconIndicatorKind = ComponentProps<typeof IconIndicator>['kind'];
+import { Pause, Play, Renew, SkipBack, SkipForward } from '@carbon/icons-react';
 import { apiGetTurnActivities, type ActivityPage } from '../../api/httpClient';
 import { translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { formatLocalTime } from '../../lib/localTime';
+import './workbench.scss';
 
 interface ReplayProps {
   turnId: string;
   attemptId: string;
+}
+
+function mapRunStatusToIndicator(status: string): IconIndicatorKind {
+  switch (status) {
+    case 'running':
+      return 'in-progress';
+    case 'completed':
+      return 'succeeded';
+    case 'failed':
+    case 'session_lost':
+    case 'expired':
+      return 'failed';
+    case 'cancelled':
+    case 'uncertain':
+      return 'caution-major';
+    default:
+      return 'informative';
+  }
+}
+
+function mapActivityStatusToIndicator(status?: string): IconIndicatorKind {
+  if (status === 'running') return 'in-progress';
+  if (status === 'error') return 'failed';
+  return 'succeeded';
 }
 
 // Replay is local to the inspector. It never rewinds the live run or its trace.
@@ -76,87 +114,117 @@ export function ActivityReplay({ turnId, attemptId }: ReplayProps) {
 
   const event = current?.event;
   const blocked = loading || failed || !current;
+
   function refresh() {
     setPlaying(false);
     setRequest({ ...request, index: failed || loading ? request.index : position });
   }
 
   return (
-    <details
-      className="dsh-card"
-      onToggle={(e) => {
-        setOpen(e.currentTarget.open);
-        if (!e.currentTarget.open) refresh();
-      }}
-    >
-      <summary className="dsh-card-title" style={{ cursor: 'pointer' }}>
-        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        {tp('replayHistory')}
-      </summary>
-      {open && (
-        <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
-          <div className="dsh-card-head">
-            <button
-              type="button"
-              className="btn-sm"
-              aria-label={tp('replayPrevious')}
-              disabled={blocked || atStart}
-              onClick={() => { setPlaying(false); step(-1); }}
-            >
-              <StepBack size={14} />
-            </button>
-            <button
-              type="button"
-              className="btn-sm"
-              disabled={blocked || atEnd}
-              onClick={() => setPlaying(!playing)}
-            >
-              {playing ? <Pause size={14} /> : <Play size={14} />}
-              {tp(playing ? 'replayPause' : 'replayPlay')}
-            </button>
-            <button
-              type="button"
-              className="btn-sm"
-              aria-label={tp('replayNext')}
-              disabled={blocked || atEnd}
-              onClick={() => { setPlaying(false); step(1); }}
-            >
-              <StepForward size={14} />
-            </button>
-            <button
-              type="button"
-              className="btn-sm"
-              aria-label={tp('refreshBtn')}
-              disabled={loading}
-              onClick={refresh}
-            >
-              <RefreshCw size={14} />
-            </button>
-          </div>
-          {event && current && (
-            <div className="tool-item">
-              <span className="dsh-card-sub mono">
-                #{current.activity_seq} · {formatLocalTime(event.time)}
-              </span>
-              {event.kind === 'run' ? (
-                <strong>{translateRunStatus(event.status, tc)}</strong>
-              ) : (
-                <>
-                  <strong>
-                    {event.status === 'running' ? '●' : event.status === 'error' ? '✕' : '✓'} {event.label}
-                  </strong>
-                  <div className="mono" style={{ overflowWrap: 'anywhere' }}>{event.detail}</div>
-                </>
-              )}
+    <Tile className="cb-wb-replay-card">
+      <Accordion size="sm" align="end">
+        <AccordionItem
+          title={tp('replayHistory')}
+          open={open}
+          onHeadingClick={({ isOpen }) => {
+            setOpen(isOpen);
+            if (!isOpen) refresh();
+          }}
+        >
+          <div className="cb-wb-replay-body">
+            <div className="cb-wb-replay-controls">
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={tp('replayPrevious')}
+                disabled={blocked || atStart}
+                onClick={() => {
+                  setPlaying(false);
+                  step(-1);
+                }}
+              >
+                <SkipBack size={16} />
+              </IconButton>
+
+              <Button
+                kind="tertiary"
+                size="sm"
+                renderIcon={playing ? Pause : Play}
+                disabled={blocked || atEnd}
+                onClick={() => setPlaying((prev) => !prev)}
+              >
+                {tp(playing ? 'replayPause' : 'replayPlay')}
+              </Button>
+
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={tp('replayNext')}
+                disabled={blocked || atEnd}
+                onClick={() => {
+                  setPlaying(false);
+                  step(1);
+                }}
+              >
+                <SkipForward size={16} />
+              </IconButton>
+
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={tp('refreshBtn')}
+                disabled={loading}
+                onClick={refresh}
+              >
+                <Renew size={16} />
+              </IconButton>
             </div>
-          )}
-          {(failed || !event) && (
-            <span role="status" className="dsh-card-sub">
-              {tp(failed ? 'replayError' : loading ? 'replayLoading' : 'replayEmpty')}
-            </span>
-          )}
-        </div>
-      )}
-    </details>
+
+            {loading && <InlineLoading description={tp('replayLoading')} />}
+
+            {failed && (
+              <InlineNotification
+                kind="error"
+                lowContrast
+                hideCloseButton
+                title={tp('replayError')}
+              />
+            )}
+
+            {event && current && (
+              <Layer withBackground>
+                <Tile className="cb-wb-event-card">
+                  <div className="cb-wb-row-between">
+                    <span className="cb-wb-card-sub">
+                      #{current.activity_seq} · {formatLocalTime(event.time)}
+                    </span>
+                  </div>
+                  {event.kind === 'run' ? (
+                    <IconIndicator
+                      kind={mapRunStatusToIndicator(event.status)}
+                      label={translateRunStatus(event.status, tc)}
+                    />
+                  ) : (
+                    <>
+                      <IconIndicator
+                        kind={mapActivityStatusToIndicator(event.status)}
+                        label={event.label}
+                      />
+                      {event.detail && <div className="cb-wb-event-detail">{event.detail}</div>}
+                    </>
+                  )}
+                </Tile>
+              </Layer>
+            )}
+
+            {!loading && !failed && !event && (
+              <p role="status" className="cb-wb-helper">
+                {tp('replayEmpty')}
+              </p>
+            )}
+          </div>
+        </AccordionItem>
+      </Accordion>
+    </Tile>
   );
 }

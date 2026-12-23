@@ -1,27 +1,50 @@
 import {
+  Button,
+  Column,
+  Grid,
+  Layer,
+  RadioTile,
+  Select,
+  SelectItem,
+  StructuredListBody,
+  StructuredListCell,
+  StructuredListHead,
+  StructuredListRow,
+  StructuredListWrapper,
+  Tab,
+  TabList,
+  TabPanel,
+  TabPanels,
+  Tabs,
+  Tag,
+  Tile,
+  TileGroup,
+  preview__IconIndicator as IconIndicator,
+} from '@carbon/react';
+import {
+  Add,
   Archive,
-  Check,
-  History,
-  Languages,
+  ArrowLeft,
   Moon,
-  Plus,
-  ShieldCheck,
-  SlidersHorizontal,
+  RecentlyViewed,
   Sun,
-} from 'lucide-react';
+  Translate,
+} from '@carbon/icons-react';
+import { NoDataEmptyState, PageHeader } from '@carbon/ibm-products';
 import { useStudio } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
-import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
+import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import {
   formatVisibleName,
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import type { ResourceShare, ResourceSharePolicy } from '../../types/models';
+import '../dashboard/dashboard.scss';
 
 const SHARE_POLICIES: ResourceSharePolicy[] = [
   'always_ask',
@@ -32,6 +55,8 @@ const SHARE_POLICIES: ResourceSharePolicy[] = [
   '1y',
   'permanent',
 ];
+
+const SETTINGS_SECTIONS = ['general', 'resources', 'resources-history'] as const;
 
 function sameAddr(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return false;
@@ -52,7 +77,7 @@ function isShareExpired(share: ResourceShare): boolean {
 }
 
 export function UserSettingsPage() {
-  const { locale, setLocale } = useI18n();
+  const { locale, setLocale, tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const tp = useSliceT(PANEL_MESSAGES);
   const {
@@ -77,6 +102,7 @@ export function UserSettingsPage() {
 
   if (centerView !== 'settings') return null;
 
+  const illustrationTheme = theme === 'dark' ? 'dark' : 'light';
   const info = getIdentity(viewer);
   const viewerParsed = parseIdentityAddress(info?.address ?? viewer);
   const siteId = info?.site ?? viewerParsed.site;
@@ -108,9 +134,9 @@ export function UserSettingsPage() {
       (sameAddr(id.creator, viewer) || (!id.creator && id.site === siteId)),
   );
 
-  // Resource control groups only requesters who have already requested (or share records)
-  // for resources granted by / owned by the signed-in viewer.
-  const myShares = resourceShares.filter((s) => sameAddr(s.grantorAddress, viewer));
+  const myShares = resourceShares.filter((s) =>
+    sameAddr(s.grantorAddress, viewer),
+  );
   const sharesByResource = new Map<string, ResourceShare[]>();
   for (const share of myShares) {
     const cur = sharesByResource.get(share.resourceAddress) ?? [];
@@ -125,487 +151,735 @@ export function UserSettingsPage() {
     b.createdAt.localeCompare(a.createdAt),
   );
 
+  const selectedTabIndex = Math.max(
+    0,
+    SETTINGS_SECTIONS.indexOf(settingsSection),
+  );
+
   return (
-    <main className="gl-dashboard">
-      <div className="gl-dash-container">
-        <div className="gl-dash-head">
-          <div>
-            <button
-              type="button"
-              className="btn-subtle"
-              onClick={openDashboard}
-              style={{ marginLeft: -8, marginBottom: 4 }}
-            >
-              {t('settingsBackToDashboard')}
-            </button>
-            <h1>{t('settingsTitle')}</h1>
-            <div style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 2 }}>
-              {t('settingsSubtitlePrefix')} <IdentityBadge address={viewer} alwaysFull />
-            </div>
-          </div>
+    <div className="gl-dashboard">
+      <PageHeader
+        className="cb-page-header"
+        fullWidthGrid
+        breadcrumbs={[
+          {
+            key: 'dashboard',
+            label: t('topbarDashboard'),
+            href: '/',
+            ...({
+              onClick: (e: React.MouseEvent<HTMLElement>) => {
+                e.preventDefault();
+                openDashboard();
+              },
+            } as Record<string, unknown>),
+          },
+        ]}
+        breadcrumbOverflowAriaLabel={t('topbarNavAria')}
+        title={t('settingsTitle')}
+        subtitle={
+          <span className="cb-inline-flex">
+            <span>{t('settingsSubtitlePrefix')}</span>
+            <IdentityBadge address={viewer} alwaysFull />
+          </span>
+        }
+      />
+
+      <Tabs
+        selectedIndex={selectedTabIndex}
+        onChange={({ selectedIndex }) => {
+          const next = SETTINGS_SECTIONS[selectedIndex] ?? 'general';
+          openUserSettings(next);
+        }}
+      >
+        <div className="cb-settings-tabs-bar">
+          <Grid fullWidth>
+            <Column sm={4} md={8} lg={16}>
+              <TabList aria-label={t('settingsTitle')}>
+                <Tab>{t('settingsTabGeneral')}</Tab>
+                <Tab>
+                  {t('settingsTabResources')}
+                  {myShares.length > 0 ? ` (${myShares.length})` : ''}
+                </Tab>
+                <Tab>
+                  {t('settingsTabApprovals')}
+                  {sortedApprovals.length > 0
+                    ? ` (${sortedApprovals.length})`
+                    : ''}
+                </Tab>
+              </TabList>
+            </Column>
+          </Grid>
         </div>
 
-        <nav className="gl-settings-tabs" role="tablist" aria-label={t('settingsTitle')}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={settingsSection === 'general'}
-            className={`gl-settings-tab${settingsSection === 'general' ? ' active' : ''}`}
-            onClick={() => openUserSettings('general')}
-          >
-            <SlidersHorizontal size={14} aria-hidden="true" />
-            <span>{t('settingsTabGeneral')}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={settingsSection === 'resources' || settingsSection === 'resources-history'}
-            className={`gl-settings-tab${
-              settingsSection === 'resources' || settingsSection === 'resources-history'
-                ? ' active'
-                : ''
-            }`}
-            onClick={() => openUserSettings('resources')}
-          >
-            <ShieldCheck size={14} aria-hidden="true" />
-            <span>{t('settingsTabResources')}</span>
-            {myShares.length > 0 && <span className="gl-badge">{myShares.length}</span>}
-          </button>
-        </nav>
-
-        {settingsSection === 'general' && (
-          <>
-            {/* Signed-in identity overview */}
-            <section className="gl-dash-section">
-              <div className="gl-dash-section-head">
-                <div className="gl-dash-section-title">
-                  <span>{t('settingsProfileSection')}</span>
-                </div>
-              </div>
-              <div
-                style={{
-                  padding: 16,
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 14,
-                  flexWrap: 'wrap',
-                }}
-              >
-                <Avatar address={viewer} size="xl" />
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <strong style={{ fontSize: 16 }}>
-                      {info?.displayName ?? formatVisibleName(viewer)}
-                    </strong>
-                    <IdentityBadge address={viewer} alwaysFull />
-                  </div>
-                  {viewerParsed.uuid ? (
-                    <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      ~{viewerParsed.uuid}
-                    </div>
-                  ) : null}
-                  <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                    {t('settingsRoleLabel')}: {info?.role ?? 'Collaborator'}
-                    {siteInfo ? (
-                      <>
-                        {' · '}
-                        {t('settingsHomeSite')}: {siteInfo.label}{' '}
-                        <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                          ({siteInfo.id})
-                        </span>
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            {/* Appearance & Theme settings */}
-            <section className="gl-dash-section">
-              <div className="gl-dash-section-head">
-                <div className="gl-dash-section-title">
-                  <span>{t('settingsAppearanceSection')}</span>
-                </div>
-                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  {t('settingsThemeDesc')}
-                </span>
-              </div>
-              <div style={{ padding: 16 }}>
-                <div
-                  className="gl-settings-grid"
-                  role="radiogroup"
-                  aria-label={t('settingsAppearanceSection')}
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={theme === 'light'}
-                    className={`gl-settings-option ${theme === 'light' ? 'active' : ''}`}
-                    onClick={() => setTheme('light')}
-                  >
-                    <div className="gl-settings-option-head">
-                      <span
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600 }}
+        <TabPanels>
+          {/* Tab 1: General Preferences & Spawned Agents */}
+          <TabPanel>
+            <div className="cb-settings-panel-stack">
+              {/* Logical Group 1: Signed-in Identity Profile */}
+              <Grid fullWidth className="cb-grid-default">
+                <Column sm={4} md={8} lg={16}>
+                  <section aria-labelledby="settings-profile-heading">
+                    <div className="cb-section-header">
+                      <h2
+                        id="settings-profile-heading"
+                        className="cb-section-title"
                       >
-                        <Sun size={15} />
-                        <span>{t('settingsThemeLightTitle')}</span>
-                      </span>
-                      {theme === 'light' && (
-                        <span className="gl-badge blue">
-                          <Check size={12} />
-                          <span>{t('settingsActiveBadge')}</span>
-                        </span>
-                      )}
+                        {t('settingsProfileSection')}
+                      </h2>
                     </div>
-                    <span className="gl-settings-option-desc">{t('settingsThemeLightDesc')}</span>
-                  </button>
 
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={theme === 'dark'}
-                    className={`gl-settings-option ${theme === 'dark' ? 'active' : ''}`}
-                    onClick={() => setTheme('dark')}
-                  >
-                    <div className="gl-settings-option-head">
-                      <span
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600 }}
-                      >
-                        <Moon size={15} />
-                        <span>{t('settingsThemeDarkTitle')}</span>
-                      </span>
-                      {theme === 'dark' && (
-                        <span className="gl-badge blue">
-                          <Check size={12} />
-                          <span>{t('settingsActiveBadge')}</span>
-                        </span>
-                      )}
-                    </div>
-                    <span className="gl-settings-option-desc">{t('settingsThemeDarkDesc')}</span>
-                  </button>
-                </div>
-              </div>
-            </section>
-
-            {/* i18n Language settings */}
-            <section className="gl-dash-section">
-              <div className="gl-dash-section-head">
-                <div className="gl-dash-section-title">
-                  <span>{t('settingsLanguageSection')}</span>
-                </div>
-                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  {t('settingsLanguageDesc')}
-                </span>
-              </div>
-              <div style={{ padding: 16 }}>
-                <div
-                  className="gl-settings-grid"
-                  role="radiogroup"
-                  aria-label={t('settingsLanguageSection')}
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={locale === 'zh-CN'}
-                    className={`gl-settings-option ${locale === 'zh-CN' ? 'active' : ''}`}
-                    onClick={() => setLocale('zh-CN')}
-                  >
-                    <div className="gl-settings-option-head">
-                      <span
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600 }}
-                      >
-                        <Languages size={15} />
-                        <span>{t('settingsLangZhTitle')}</span>
-                      </span>
-                      {locale === 'zh-CN' && (
-                        <span className="gl-badge blue">
-                          <Check size={12} />
-                          <span>{t('settingsActiveBadge')}</span>
-                        </span>
-                      )}
-                    </div>
-                    <span className="gl-settings-option-desc">{t('settingsLangZhDesc')}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={locale === 'en'}
-                    className={`gl-settings-option ${locale === 'en' ? 'active' : ''}`}
-                    onClick={() => setLocale('en')}
-                  >
-                    <div className="gl-settings-option-head">
-                      <span
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600 }}
-                      >
-                        <Languages size={15} />
-                        <span>{t('settingsLangEnTitle')}</span>
-                      </span>
-                      {locale === 'en' && (
-                        <span className="gl-badge blue">
-                          <Check size={12} />
-                          <span>{t('settingsActiveBadge')}</span>
-                        </span>
-                      )}
-                    </div>
-                    <span className="gl-settings-option-desc">{t('settingsLangEnDesc')}</span>
-                  </button>
-                </div>
-              </div>
-            </section>
-
-            {/* Spawned agent mailboxes & archival */}
-            <section className="gl-dash-section">
-              <div className="gl-dash-section-head">
-                <div className="gl-dash-section-title">
-                  <span>{t('settingsSpawnedAgentsHeading')}</span>
-                  <span className="gl-badge">{myAgents.length}</span>
-                </div>
-                <button
-                  type="button"
-                  className="btn-sm btn-confirm"
-                  onClick={(e) => {
-                    void spawnAndOpenAgentProfile(e.currentTarget);
-                  }}
-                >
-                  <Plus size={12} aria-hidden="true" />
-                  <span>{t('settingsSpawnAgentBtn').replace(/^\+\s*/, '')}</span>
-                </button>
-              </div>
-              <div className="gl-settings-section-sub">{t('settingsSpawnedAgentsDesc')}</div>
-
-              {myAgents.length > 0 ? (
-                myAgents.map((agent) => {
-                  const isArchived = Boolean(agent.archived || agent.status === 'archived');
-                  return (
-                    <div key={agent.address} className="gl-dash-row">
-                      <div className="gl-dash-row-main">
-                        <div className="gl-dash-row-content">
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                            <Avatar address={agent.address} size="sm" />
-                            <IdentityBadge address={agent.address} alwaysFull />
-                            <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                              {agent.harness ?? 'agent'} · {agent.model ?? '-'}
-                            </span>
-                            {agent.originThreadId && (
-                              <button
-                                type="button"
-                                className="gl-id-thread-chip"
-                                onClick={() => openThread(agent.originThreadId!)}
-                              >
-                                <span className="mono">#{agent.originThreadIid ?? '?'}</span>
-                                {agent.originThreadTitle ? ` ${agent.originThreadTitle}` : ''}
-                              </button>
-                            )}
+                    <Tile className="cb-profile-tile">
+                      <Avatar address={viewer} size="xl" />
+                      <div className="cb-profile-info">
+                        <div className="cb-profile-name-row">
+                          <h3 className="cb-profile-name">
+                            {info?.displayName ?? formatVisibleName(viewer)}
+                          </h3>
+                          <IdentityBadge address={viewer} alwaysFull />
+                        </div>
+                        {viewerParsed.uuid && (
+                          <div className="cb-mono-meta">
+                            ~{viewerParsed.uuid}
                           </div>
+                        )}
+                        <div className="cb-text-secondary">
+                          {t('settingsRoleLabel')}:{' '}
+                          {info?.role ?? 'Collaborator'}
+                          {siteInfo && (
+                            <>
+                              {' · '}
+                              {t('settingsHomeSite')}: {siteInfo.label}{' '}
+                              <span className="cb-mono-meta">
+                                ({siteInfo.id})
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
-                      <div className="gl-dash-actions">
-                        {isArchived ? (
-                          <span className="gl-badge err">{tp('archivedBadge')}</span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn-sm btn-danger-subtle"
-                            onClick={() => archiveAgent(agent.address)}
-                          >
-                            <Archive size={12} aria-hidden="true" />
-                            <span>{tp('archiveAgentBtn')}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              ) : (
-                <div className="gl-dash-empty">{t('settingsNoSpawnedAgents')}</div>
-              )}
-            </section>
-          </>
-        )}
+                    </Tile>
+                  </section>
+                </Column>
+              </Grid>
 
-        {settingsSection === 'resources' && (
-          <section className="gl-dash-section">
-            <div className="gl-dash-section-head">
-              <div className="gl-dash-section-title">
-                <span>{t('settingsResHeading')}</span>
-                <span className="gl-badge">{myShares.length}</span>
-              </div>
-              <button
-                type="button"
-                className="btn-sm"
-                onClick={() => openUserSettings('resources-history')}
-              >
-                <History size={13} aria-hidden="true" />
-                <span>{t('settingsOpenHistoryBtn', { count: sortedApprovals.length })}</span>
-              </button>
-            </div>
-            <div className="gl-settings-section-sub">{t('settingsResDesc')}</div>
-
-            {resourceGroups.length > 0 ? (
-              resourceGroups.map(([resourceAddr, groupShares]) => {
-                const resIdentity = getIdentity(resourceAddr);
-                const workerMeta = workerResources.find((w) =>
-                  sameAddr(w.address, resourceAddr),
-                );
-                return (
-                  <div key={resourceAddr} className="gl-res-group">
-                    <div className="gl-res-group-head">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        {resIdentity ? (
-                          <IdentityBadge address={resourceAddr} alwaysFull />
-                        ) : (
-                          <strong className="mono" style={{ fontSize: 13 }}>
-                            {workerMeta ? `${workerMeta.name} (${workerMeta.harness}@${workerMeta.site})` : resourceAddr}
-                          </strong>
-                        )}
-                        {resIdentity?.harness && (
-                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                            {resIdentity.harness}
-                            {resIdentity.model ? ` · ${resIdentity.model}` : ''}
-                          </span>
-                        )}
-                      </div>
-                      <span className="gl-badge blue">{t('settingsResOwnerNote')}</span>
+              {/* Logical Group 2: Theme & Language RadioTile Groups */}
+              <Grid fullWidth narrow className="cb-grid-narrow">
+                <Column sm={4} md={8} lg={8}>
+                  <Tile className="cb-settings-card">
+                    <div>
+                      <h2 className="cb-section-title">
+                        {t('settingsAppearanceSection')}
+                      </h2>
+                      <p className="cb-section-subtitle">
+                        {t('settingsThemeDesc')}
+                      </p>
                     </div>
 
-                    {groupShares.map((share) => {
-                      const expired = isShareExpired(share);
-                      const count = share.requestCount ?? 0;
-                      const reqMeta = share.lastRequestedAt
-                        ? t('settingsResRequestsMeta', {
-                            count,
-                            time: formatLocalDateTime(share.lastRequestedAt),
-                          })
-                        : t('settingsResNeverRequested', { count });
-
-                      return (
-                        <div key={`${share.resourceAddress}:${share.granteeAddress}`} className="gl-dash-row">
-                          <div className="gl-dash-row-main">
-                            <div className="gl-dash-row-content">
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                <Avatar address={share.granteeAddress} size="sm" />
-                                <IdentityBadge address={share.granteeAddress} alwaysFull />
-                                {share.expiresAt && (
-                                  <span
-                                    className={`gl-badge ${expired ? 'err' : 'open'}`}
-                                    style={{ fontSize: 11 }}
-                                  >
-                                    {expired
-                                      ? t('settingsResExpiredBadge')
-                                      : t('settingsResExpiresAt', {
-                                          time: formatLocalDateTime(share.expiresAt),
-                                        })}
-                                  </span>
-                                )}
-                              </div>
-                              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                                {reqMeta}
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="gl-dash-actions">
-                            <select
-                              className="gl-res-policy-select"
-                              aria-label={`${t('settingsResPolicyLabel')} · ${share.granteeAddress}`}
-                              value={share.policy}
-                              onChange={(e) =>
-                                setResourceSharePolicy(
-                                  share.resourceAddress,
-                                  share.granteeAddress,
-                                  e.target.value as ResourceSharePolicy,
-                                )
-                              }
-                            >
-                              {SHARE_POLICIES.map((pol) => (
-                                <option key={pol} value={pol}>
-                                  {policyLabel(pol)}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                );
-              })
-            ) : (
-              <div className="gl-dash-empty">{t('settingsResEmpty')}</div>
-            )}
-          </section>
-        )}
-
-        {settingsSection === 'resources-history' && (
-          <section className="gl-dash-section">
-            <div className="gl-dash-section-head">
-              <div className="gl-dash-section-title">
-                <span>{t('settingsApprovalsHeading')}</span>
-                <span className="gl-badge">{sortedApprovals.length}</span>
-              </div>
-              <button
-                type="button"
-                className="btn-sm"
-                onClick={() => openUserSettings('resources')}
-              >
-                {t('settingsBackToResourcesBtn')}
-              </button>
-            </div>
-            <div className="gl-settings-section-sub">{t('settingsApprovalsDesc')}</div>
-
-            {sortedApprovals.length > 0 ? (
-              sortedApprovals.map((rec) => (
-                <div key={rec.id} className="gl-dash-row">
-                  <div className="gl-dash-row-main">
-                    <div className="gl-dash-row-content">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <span
-                          className={`gl-badge ${rec.decision === 'approved' ? 'open' : 'err'}`}
+                    <Layer>
+                      <TileGroup
+                        name="studio-theme-group"
+                        legend={t('settingsAppearanceSection')}
+                        valueSelected={theme}
+                        onChange={(selection) => {
+                          if (selection === 'light' || selection === 'dark') {
+                            setTheme(selection);
+                          }
+                        }}
+                      >
+                        <RadioTile
+                          id="theme-option-light"
+                          value="light"
+                          checked={theme === 'light'}
                         >
-                          {rec.decision === 'approved'
-                            ? t('settingsApprovalApprovedBadge')
-                            : t('settingsApprovalRejectedBadge')}
-                        </span>
-                        <IdentityBadge address={rec.requesterAddress} alwaysFull />
-                        <span className="gl-gate-silent-verb">{t('inboxGateWantsToAccess')}</span>
-                        <IdentityBadge address={rec.resourceAddress} alwaysFull />
-                        {rec.threadId && (
-                          <button
-                            type="button"
-                            className="gl-id-thread-chip"
-                            onClick={() => openThread(rec.threadId!)}
+                          <div className="cb-option-tile-head">
+                            <Sun size={16} aria-hidden="true" />
+                            <span>{t('settingsThemeLightTitle')}</span>
+                          </div>
+                          <span className="cb-option-tile-desc">
+                            {t('settingsThemeLightDesc')}
+                          </span>
+                        </RadioTile>
+
+                        <RadioTile
+                          id="theme-option-dark"
+                          value="dark"
+                          checked={theme === 'dark'}
+                        >
+                          <div className="cb-option-tile-head">
+                            <Moon size={16} aria-hidden="true" />
+                            <span>{t('settingsThemeDarkTitle')}</span>
+                          </div>
+                          <span className="cb-option-tile-desc">
+                            {t('settingsThemeDarkDesc')}
+                          </span>
+                        </RadioTile>
+                      </TileGroup>
+                    </Layer>
+                  </Tile>
+                </Column>
+
+                <Column sm={4} md={8} lg={8}>
+                  <Tile className="cb-settings-card">
+                    <div>
+                      <h2 className="cb-section-title">
+                        {t('settingsLanguageSection')}
+                      </h2>
+                      <p className="cb-section-subtitle">
+                        {t('settingsLanguageDesc')}
+                      </p>
+                    </div>
+
+                    <Layer>
+                      <TileGroup
+                        name="studio-locale-group"
+                        legend={t('settingsLanguageSection')}
+                        valueSelected={locale}
+                        onChange={(selection) => {
+                          if (selection === 'zh-CN' || selection === 'en') {
+                            setLocale(selection);
+                          }
+                        }}
+                      >
+                        <RadioTile
+                          id="locale-option-zh"
+                          value="zh-CN"
+                          checked={locale === 'zh-CN'}
+                        >
+                          <div className="cb-option-tile-head">
+                            <Translate size={16} aria-hidden="true" />
+                            <span>{t('settingsLangZhTitle')}</span>
+                          </div>
+                          <span className="cb-option-tile-desc">
+                            {t('settingsLangZhDesc')}
+                          </span>
+                        </RadioTile>
+
+                        <RadioTile
+                          id="locale-option-en"
+                          value="en"
+                          checked={locale === 'en'}
+                        >
+                          <div className="cb-option-tile-head">
+                            <Translate size={16} aria-hidden="true" />
+                            <span>{t('settingsLangEnTitle')}</span>
+                          </div>
+                          <span className="cb-option-tile-desc">
+                            {t('settingsLangEnDesc')}
+                          </span>
+                        </RadioTile>
+                      </TileGroup>
+                    </Layer>
+                  </Tile>
+                </Column>
+              </Grid>
+
+              {/* Logical Group 3: Spawned Agent Mailboxes */}
+              <Grid fullWidth className="cb-grid-default">
+                <Column sm={4} md={8} lg={16}>
+                  <section aria-labelledby="settings-agents-heading">
+                    <div className="cb-section-header">
+                      <div>
+                        <div className="cb-section-title-group">
+                          <h2
+                            id="settings-agents-heading"
+                            className="cb-section-title"
                           >
-                            <span className="mono">#{rec.threadIid ?? '?'}</span>
-                            {rec.threadTitle ? ` ${rec.threadTitle}` : ''}
-                          </button>
-                        )}
+                            {t('settingsSpawnedAgentsHeading')}
+                          </h2>
+                          <Tag type="cool-gray" size="sm">
+                            {myAgents.length}
+                          </Tag>
+                        </div>
+                        <p className="cb-section-subtitle">
+                          {t('settingsSpawnedAgentsDesc')}
+                        </p>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 12, color: 'var(--text-muted)' }}>
-                        <time className="mono">{formatLocalDateTime(rec.createdAt)}</time>
-                        {rec.policyApplied && (
-                          <span>
-                            {t('settingsApprovalPolicyMeta', {
-                              policy: policyLabel(rec.policyApplied),
-                            })}
-                          </span>
-                        )}
-                        {rec.reason && (
-                          <span>
-                            {prettifyPlainTextMentions(rec.reason, { mode: 'name-only' })}
-                          </span>
-                        )}
+
+                      <div className="cb-section-actions">
+                        <Button
+                          kind="primary"
+                          size="sm"
+                          renderIcon={Add}
+                          onClick={(e) => {
+                            void spawnAndOpenAgentProfile(e.currentTarget);
+                          }}
+                        >
+                          {t('settingsSpawnAgentBtn').replace(/^\+\s*/, '')}
+                        </Button>
                       </div>
                     </div>
-                  </div>
-                </div>
-              ))
-            ) : (
-              <div className="gl-dash-empty">{t('settingsApprovalsEmpty')}</div>
-            )}
-          </section>
-        )}
-      </div>
-    </main>
+
+                    {myAgents.length > 0 ? (
+                      <div className="cb-table-wrap">
+                        <StructuredListWrapper isCondensed>
+                          <StructuredListHead>
+                            <StructuredListRow head>
+                              <StructuredListCell head>
+                                {tc('kindAgent')}
+                              </StructuredListCell>
+                              <StructuredListCell head>
+                                {t('spawnAgentModelLabel')}
+                              </StructuredListCell>
+                              <StructuredListCell head>
+                                {t('sidebarThreads')}
+                              </StructuredListCell>
+                              <StructuredListCell head>
+                                {tc('statusActive')}
+                              </StructuredListCell>
+                              <StructuredListCell head>
+                                {t('topbarSettings')}
+                              </StructuredListCell>
+                            </StructuredListRow>
+                          </StructuredListHead>
+                          <StructuredListBody>
+                            {myAgents.map((agent) => {
+                              const isArchived = Boolean(
+                                agent.archived || agent.status === 'archived',
+                              );
+                              return (
+                                <StructuredListRow key={agent.address}>
+                                  <StructuredListCell>
+                                    <span className="cb-inline-flex">
+                                      <Avatar address={agent.address} size="sm" />
+                                      <IdentityBadge
+                                        address={agent.address}
+                                        alwaysFull
+                                      />
+                                    </span>
+                                  </StructuredListCell>
+                                  <StructuredListCell>
+                                    <span className="cb-mono-meta">
+                                      {agent.harness ?? 'agent'} ·{' '}
+                                      {agent.model ?? '-'}
+                                    </span>
+                                  </StructuredListCell>
+                                  <StructuredListCell>
+                                    {agent.originThreadId ? (
+                                      <Button
+                                        kind="ghost"
+                                        size="sm"
+                                        onClick={() =>
+                                          openThread(agent.originThreadId!)
+                                        }
+                                      >
+                                        #{agent.originThreadIid ?? '?'}
+                                        {agent.originThreadTitle
+                                          ? ` ${agent.originThreadTitle}`
+                                          : ''}
+                                      </Button>
+                                    ) : (
+                                      <span className="cb-text-helper">—</span>
+                                    )}
+                                  </StructuredListCell>
+                                  <StructuredListCell>
+                                    <IconIndicator
+                                      kind={
+                                        isArchived ? 'failed' : 'succeeded'
+                                      }
+                                      label={
+                                        isArchived
+                                          ? tp('archivedBadge')
+                                          : tc('statusActive')
+                                      }
+                                    />
+                                  </StructuredListCell>
+                                  <StructuredListCell>
+                                    {!isArchived ? (
+                                      <Button
+                                        kind="danger--ghost"
+                                        size="sm"
+                                        renderIcon={Archive}
+                                        onClick={() =>
+                                          archiveAgent(agent.address)
+                                        }
+                                      >
+                                        {tp('archiveAgentBtn')}
+                                      </Button>
+                                    ) : (
+                                      <span className="cb-text-helper">
+                                        {tp('archivedBadge')}
+                                      </span>
+                                    )}
+                                  </StructuredListCell>
+                                </StructuredListRow>
+                              );
+                            })}
+                          </StructuredListBody>
+                        </StructuredListWrapper>
+                      </div>
+                    ) : (
+                      <Tile className="cb-empty-tile">
+                        <NoDataEmptyState
+                          size="sm"
+                          illustrationTheme={illustrationTheme}
+                          title={t('settingsSpawnedAgentsHeading')}
+                          subtitle={t('settingsNoSpawnedAgents')}
+                        />
+                      </Tile>
+                    )}
+                  </section>
+                </Column>
+              </Grid>
+            </div>
+          </TabPanel>
+
+          {/* Tab 2: Resource Consumer Access Control */}
+          <TabPanel>
+            <div className="cb-settings-panel-stack">
+              <Grid fullWidth className="cb-grid-default">
+                <Column sm={4} md={8} lg={16}>
+                  <section aria-labelledby="settings-resources-heading">
+                    <div className="cb-section-header">
+                      <div>
+                        <div className="cb-section-title-group">
+                          <h2
+                            id="settings-resources-heading"
+                            className="cb-section-title"
+                          >
+                            {t('settingsResHeading')}
+                          </h2>
+                          <Tag type="cool-gray" size="sm">
+                            {myShares.length}
+                          </Tag>
+                        </div>
+                        <p className="cb-section-subtitle">
+                          {t('settingsResDesc')}
+                        </p>
+                      </div>
+
+                      <div className="cb-section-actions">
+                        <Button
+                          kind="tertiary"
+                          size="sm"
+                          renderIcon={RecentlyViewed}
+                          onClick={() => openUserSettings('resources-history')}
+                        >
+                          {t('settingsOpenHistoryBtn', {
+                            count: sortedApprovals.length,
+                          })}
+                        </Button>
+                      </div>
+                    </div>
+
+                    {resourceGroups.length > 0 ? (
+                      <div className="cb-resource-group-list">
+                        {resourceGroups.map(([resourceAddr, groupShares]) => {
+                          const resIdentity = getIdentity(resourceAddr);
+                          const workerMeta = workerResources.find((w) =>
+                            sameAddr(w.address, resourceAddr),
+                          );
+                          return (
+                            <Tile
+                              key={resourceAddr}
+                              className="cb-resource-group-tile"
+                            >
+                              <div className="cb-resource-group-head">
+                                <div className="cb-inline-flex">
+                                  {resIdentity ? (
+                                    <IdentityBadge
+                                      address={resourceAddr}
+                                      alwaysFull
+                                    />
+                                  ) : (
+                                    <strong className="mono">
+                                      {workerMeta
+                                        ? `${workerMeta.name} (${workerMeta.harness}@${workerMeta.site})`
+                                        : resourceAddr}
+                                    </strong>
+                                  )}
+                                  {resIdentity?.harness && (
+                                    <span className="cb-mono-meta">
+                                      {resIdentity.harness}
+                                      {resIdentity.model
+                                        ? ` · ${resIdentity.model}`
+                                        : ''}
+                                    </span>
+                                  )}
+                                </div>
+                                <Tag type="blue" size="sm">
+                                  {t('settingsResOwnerNote')}
+                                </Tag>
+                              </div>
+
+                              <StructuredListWrapper isCondensed>
+                                <StructuredListHead>
+                                  <StructuredListRow head>
+                                    <StructuredListCell head>
+                                      {t('settingsResRequesterCol')}
+                                    </StructuredListCell>
+                                    <StructuredListCell head>
+                                      {tc('statusActive')}
+                                    </StructuredListCell>
+                                    <StructuredListCell head>
+                                      {t('settingsResPolicyLabel')}
+                                    </StructuredListCell>
+                                  </StructuredListRow>
+                                </StructuredListHead>
+                                <StructuredListBody>
+                                  {groupShares.map((share) => {
+                                    const expired = isShareExpired(share);
+                                    const count = share.requestCount ?? 0;
+                                    const reqMeta = share.lastRequestedAt
+                                      ? t('settingsResRequestsMeta', {
+                                          count,
+                                          time: formatLocalDateTime(
+                                            share.lastRequestedAt,
+                                          ),
+                                        })
+                                      : t('settingsResNeverRequested', {
+                                          count,
+                                        });
+                                    const selectId = `share-policy-${encodeURIComponent(
+                                      `${share.resourceAddress}-${share.granteeAddress}`,
+                                    )}`;
+
+                                    return (
+                                      <StructuredListRow
+                                        key={`${share.resourceAddress}:${share.granteeAddress}`}
+                                      >
+                                        <StructuredListCell>
+                                          <div className="cb-profile-info">
+                                            <span className="cb-inline-flex">
+                                              <Avatar
+                                                address={share.granteeAddress}
+                                                size="sm"
+                                              />
+                                              <IdentityBadge
+                                                address={share.granteeAddress}
+                                                alwaysFull
+                                              />
+                                            </span>
+                                            <span className="cb-text-helper">
+                                              {reqMeta}
+                                            </span>
+                                          </div>
+                                        </StructuredListCell>
+                                        <StructuredListCell>
+                                          {share.expiresAt ? (
+                                            <IconIndicator
+                                              kind={
+                                                expired ? 'failed' : 'succeeded'
+                                              }
+                                              label={
+                                                expired
+                                                  ? t('settingsResExpiredBadge')
+                                                  : t('settingsResExpiresAt', {
+                                                      time: formatLocalDateTime(
+                                                        share.expiresAt,
+                                                      ),
+                                                    })
+                                              }
+                                            />
+                                          ) : (
+                                            <IconIndicator
+                                              kind="normal"
+                                              label={policyLabel(share.policy)}
+                                            />
+                                          )}
+                                        </StructuredListCell>
+                                        <StructuredListCell>
+                                          <Layer>
+                                            <div className="cb-policy-select-wrap">
+                                              <Select
+                                                id={selectId}
+                                                size="sm"
+                                                hideLabel
+                                                labelText={`${t('settingsResPolicyLabel')} · ${share.granteeAddress}`}
+                                                value={share.policy}
+                                                onChange={(e) =>
+                                                  setResourceSharePolicy(
+                                                    share.resourceAddress,
+                                                    share.granteeAddress,
+                                                    e.target
+                                                      .value as ResourceSharePolicy,
+                                                  )
+                                                }
+                                              >
+                                                {SHARE_POLICIES.map((pol) => (
+                                                  <SelectItem
+                                                    key={pol}
+                                                    value={pol}
+                                                    text={policyLabel(pol)}
+                                                  />
+                                                ))}
+                                              </Select>
+                                            </div>
+                                          </Layer>
+                                        </StructuredListCell>
+                                      </StructuredListRow>
+                                    );
+                                  })}
+                                </StructuredListBody>
+                              </StructuredListWrapper>
+                            </Tile>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <Tile className="cb-empty-tile">
+                        <NoDataEmptyState
+                          size="sm"
+                          illustrationTheme={illustrationTheme}
+                          title={t('settingsResHeading')}
+                          subtitle={t('settingsResEmpty')}
+                        />
+                      </Tile>
+                    )}
+                  </section>
+                </Column>
+              </Grid>
+            </div>
+          </TabPanel>
+
+          {/* Tab 3: Approval History */}
+          <TabPanel>
+            <div className="cb-settings-panel-stack">
+              <Grid fullWidth className="cb-grid-default">
+                <Column sm={4} md={8} lg={16}>
+                  <section aria-labelledby="settings-approvals-heading">
+                    <div className="cb-section-header">
+                      <div>
+                        <div className="cb-section-title-group">
+                          <h2
+                            id="settings-approvals-heading"
+                            className="cb-section-title"
+                          >
+                            {t('settingsApprovalsHeading')}
+                          </h2>
+                          <Tag type="cool-gray" size="sm">
+                            {sortedApprovals.length}
+                          </Tag>
+                        </div>
+                        <p className="cb-section-subtitle">
+                          {t('settingsApprovalsDesc')}
+                        </p>
+                      </div>
+
+                      <div className="cb-section-actions">
+                        <Button
+                          kind="tertiary"
+                          size="sm"
+                          renderIcon={ArrowLeft}
+                          onClick={() => openUserSettings('resources')}
+                        >
+                          {t('settingsBackToResourcesBtn').replace(/^←\s*/, '')}
+                        </Button>
+                      </div>
+                    </div>
+
+                    {sortedApprovals.length > 0 ? (
+                      <div className="cb-table-wrap">
+                        <StructuredListWrapper isCondensed>
+                          <StructuredListHead>
+                            <StructuredListRow head>
+                              <StructuredListCell head>
+                                {t('settingsTabApprovals')}
+                              </StructuredListCell>
+                              <StructuredListCell head>
+                                {t('settingsResRequesterCol')}
+                              </StructuredListCell>
+                              <StructuredListCell head>
+                                {t('sidebarThreads')}
+                              </StructuredListCell>
+                              <StructuredListCell head>
+                                {t('settingsResPolicyLabel')}
+                              </StructuredListCell>
+                            </StructuredListRow>
+                          </StructuredListHead>
+                          <StructuredListBody>
+                            {sortedApprovals.map((rec) => (
+                              <StructuredListRow key={rec.id}>
+                                <StructuredListCell>
+                                  <div className="cb-profile-info">
+                                    <IconIndicator
+                                      kind={
+                                        rec.decision === 'approved'
+                                          ? 'succeeded'
+                                          : 'failed'
+                                      }
+                                      label={
+                                        rec.decision === 'approved'
+                                          ? t('settingsApprovalApprovedBadge')
+                                          : t('settingsApprovalRejectedBadge')
+                                      }
+                                    />
+                                    <time className="cb-mono-meta">
+                                      {formatLocalDateTime(rec.createdAt)}
+                                    </time>
+                                  </div>
+                                </StructuredListCell>
+                                <StructuredListCell>
+                                  <div className="cb-profile-info">
+                                    <span className="cb-inline-flex">
+                                      <IdentityBadge
+                                        address={rec.requesterAddress}
+                                        alwaysFull
+                                      />
+                                      <span className="cb-text-helper">
+                                        {t('inboxGateWantsToAccess')}
+                                      </span>
+                                      <IdentityBadge
+                                        address={rec.resourceAddress}
+                                        alwaysFull
+                                      />
+                                    </span>
+                                    {rec.reason && (
+                                      <span className="cb-text-helper">
+                                        {prettifyPlainTextMentions(rec.reason, {
+                                          mode: 'name-only',
+                                        })}
+                                      </span>
+                                    )}
+                                  </div>
+                                </StructuredListCell>
+                                <StructuredListCell>
+                                  {rec.threadId ? (
+                                    <Button
+                                      kind="ghost"
+                                      size="sm"
+                                      onClick={() => openThread(rec.threadId!)}
+                                    >
+                                      #{rec.threadIid ?? '?'}
+                                      {rec.threadTitle
+                                        ? ` ${rec.threadTitle}`
+                                        : ''}
+                                    </Button>
+                                  ) : (
+                                    <span className="cb-text-helper">—</span>
+                                  )}
+                                </StructuredListCell>
+                                <StructuredListCell>
+                                  {rec.policyApplied ? (
+                                    <span className="cb-text-secondary">
+                                      {t('settingsApprovalPolicyMeta', {
+                                        policy: policyLabel(rec.policyApplied),
+                                      })}
+                                    </span>
+                                  ) : (
+                                    <span className="cb-text-helper">—</span>
+                                  )}
+                                </StructuredListCell>
+                              </StructuredListRow>
+                            ))}
+                          </StructuredListBody>
+                        </StructuredListWrapper>
+                      </div>
+                    ) : (
+                      <Tile className="cb-empty-tile">
+                        <NoDataEmptyState
+                          size="sm"
+                          illustrationTheme={illustrationTheme}
+                          title={t('settingsApprovalsHeading')}
+                          subtitle={t('settingsApprovalsEmpty')}
+                        />
+                      </Tile>
+                    )}
+                  </section>
+                </Column>
+              </Grid>
+            </div>
+          </TabPanel>
+        </TabPanels>
+      </Tabs>
+    </div>
   );
 }

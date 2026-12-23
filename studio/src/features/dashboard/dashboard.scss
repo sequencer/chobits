@@ -1,0 +1,807 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+/* ==========================================================================
+   Chobits Studio — Carbon Design System Dashboard, Projects, Wiki & Settings
+   ========================================================================== */
+
+.cb-page-header {
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+}
+
+.cb-page-body {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-06;
+  padding-block: $spacing-06 $spacing-08;
+}
+
+.cb-page-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: $spacing-03;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.cb-inline-flex {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-mono-meta {
+  @include type.type-style('code-01');
+  color: var(--cds-text-helper);
+}
+
+.cb-text-secondary {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-text-helper {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+}
+
+/* ==========================================================================
+   Section Headers & Empty States
+   ========================================================================== */
+
+.cb-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+  margin-bottom: $spacing-04;
+}
+
+.cb-section-title-group {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cb-section-title {
+  @include type.type-style('heading-03');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-section-subtitle {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  margin: $spacing-02 0 0;
+}
+
+.cb-section-actions {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-empty-tile {
+  padding: $spacing-06;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+/* ==========================================================================
+   KPI Metric Tiles & Charts
+   ========================================================================== */
+
+.cb-kpi-tile {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: $spacing-03;
+  border: 1px solid var(--cds-border-subtle-01);
+  padding: $spacing-05;
+}
+
+.cb-kpi-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+}
+
+.cb-kpi-label {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-kpi-icon {
+  color: var(--cds-icon-secondary);
+  flex-shrink: 0;
+}
+
+.cb-kpi-icon.is-interactive {
+  color: var(--cds-interactive);
+}
+
+.cb-kpi-icon.is-warning {
+  color: var(--cds-support-warning);
+}
+
+.cb-kpi-icon.is-info {
+  color: var(--cds-support-info);
+}
+
+.cb-kpi-icon.is-success {
+  color: var(--cds-support-success);
+}
+
+.cb-kpi-value {
+  @include type.type-style('heading-05');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-kpi-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-chart-tile {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+  border: 1px solid var(--cds-border-subtle-01);
+  padding: $spacing-05;
+}
+
+.cb-chart-heading {
+  @include type.type-style('heading-02');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-chart-body {
+  min-width: 0;
+  width: 100%;
+}
+
+/* ==========================================================================
+   Inbox Actionable Lists & Mail Gates
+   ========================================================================== */
+
+.cb-action-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-action-tile {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: $spacing-05;
+  flex-wrap: wrap;
+  padding: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-action-tile-main {
+  flex: 1 1 20rem;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-mention-header {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-mention-snippet-btn,
+.cb-thread-title-btn {
+  display: inline-flex;
+  align-items: baseline;
+  gap: $spacing-02;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: var(--cds-text-primary);
+  @include type.type-style('heading-02');
+  max-width: 100%;
+  transition: color 120ms ease;
+}
+
+.cb-mention-snippet-btn {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-mention-snippet-btn:hover,
+.cb-thread-title-btn:hover {
+  color: var(--cds-link-primary);
+  text-decoration: underline;
+}
+
+.cb-mention-snippet-btn:focus-visible,
+.cb-thread-title-btn:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: 2px;
+}
+
+.cb-mention-source {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-thread-ref-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: var(--cds-link-primary);
+  @include type.type-style('label-01');
+  text-align: left;
+}
+
+.cb-thread-ref-btn:hover {
+  color: var(--cds-link-primary-hover);
+  text-decoration: underline;
+}
+
+.cb-thread-ref-btn:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: 2px;
+}
+
+.cb-action-tile-controls {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+/* ==========================================================================
+   Project Overview Cards (ProductiveCard)
+   ========================================================================== */
+
+.cb-project-card {
+  height: 100%;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-project-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+}
+
+.cb-project-card-desc {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.cb-project-card-meta {
+  display: flex;
+  align-items: center;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-project-card-tags {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+/* ==========================================================================
+   Project Dashboard Feed
+   ========================================================================== */
+
+.cb-project-ident {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  min-width: 0;
+}
+
+.cb-feed-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+}
+
+.cb-feed-switcher {
+  max-width: 32rem;
+}
+
+.cb-thread-card {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  padding: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+  border-left: 3px solid var(--cds-border-subtle-01);
+}
+
+.cb-thread-card.is-pinned {
+  border-left-color: var(--cds-interactive);
+}
+
+.cb-thread-card.is-closed {
+  padding: $spacing-04 $spacing-05;
+  background: var(--cds-layer-01);
+  border-left-color: var(--cds-border-strong-01);
+}
+
+.cb-thread-closed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+}
+
+.cb-thread-closed-main {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  min-width: 0;
+  flex: 1 1 16rem;
+  flex-wrap: wrap;
+}
+
+.cb-thread-meta-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-thread-heading {
+  margin: 0;
+  @include type.type-style('heading-03');
+}
+
+.cb-thread-heading.is-closed {
+  @include type.type-style('heading-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-thread-tags-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-thread-excerpt {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+  max-width: 72ch;
+}
+
+.cb-thread-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+  padding-top: $spacing-03;
+  border-top: 1px solid var(--cds-border-subtle-00);
+}
+
+.cb-thread-stats {
+  display: flex;
+  align-items: center;
+  gap: $spacing-05;
+  flex-wrap: wrap;
+}
+
+.cb-thread-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+/* ==========================================================================
+   Global Wiki Directory
+   ========================================================================== */
+
+.cb-gwiki-project-card {
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-gwiki-project-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+  margin-bottom: $spacing-04;
+}
+
+.cb-gwiki-project-ident {
+  display: flex;
+  align-items: flex-start;
+  gap: $spacing-04;
+  min-width: 0;
+  flex: 1 1 18rem;
+}
+
+.cb-gwiki-project-meta {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  min-width: 0;
+}
+
+.cb-gwiki-groups {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-05;
+  margin-top: $spacing-04;
+}
+
+.cb-gwiki-group {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-gwiki-group-head {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  @include type.type-style('heading-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-gwiki-article-tile {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: $spacing-03;
+  padding: $spacing-04;
+  border: 1px solid var(--cds-border-subtle-01);
+  text-decoration: none;
+}
+
+.cb-gwiki-article-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: $spacing-02;
+  color: var(--cds-text-primary);
+  @include type.type-style('heading-compact-01');
+}
+
+.cb-gwiki-article-meta {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+}
+
+/* ==========================================================================
+   Project Wiki Page (Reader & Split Editor)
+   ========================================================================== */
+
+.cb-wiki-doc-wrap {
+  max-width: 1120px;
+}
+
+.cb-wiki-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+  padding-bottom: $spacing-04;
+  margin-bottom: $spacing-05;
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-wiki-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-wiki-article-head {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+  padding-bottom: $spacing-05;
+  margin-bottom: $spacing-06;
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-wiki-article-title {
+  @include type.type-style('heading-05');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-wiki-article-meta {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-wiki-editor-shell {
+  padding: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-wiki-editor-form {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-05;
+}
+
+.cb-wiki-group-chips {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-wiki-switcher-wrap {
+  max-width: 24rem;
+}
+
+.cb-wiki-editor-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: $spacing-04;
+  min-height: 24rem;
+}
+
+.cb-wiki-editor-stage.mode-split {
+  grid-template-columns:
+    minmax(12rem, var(--wiki-split-left, 50%))
+    auto
+    minmax(12rem, 1fr);
+  gap: 0;
+  align-items: stretch;
+}
+
+.cb-wiki-textarea-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cb-wiki-live-preview {
+  min-width: 0;
+  min-height: 24rem;
+  padding: $spacing-05;
+  background: var(--cds-layer-02);
+  border: 1px solid var(--cds-border-subtle-01);
+  overflow-y: auto;
+}
+
+.cb-wiki-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: $spacing-03;
+  padding-top: $spacing-04;
+  border-top: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-wiki-pager-wrap {
+  margin-top: $spacing-07;
+  padding-top: $spacing-05;
+  border-top: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-wiki-pager-tile {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  padding: $spacing-04 $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+  text-decoration: none;
+}
+
+.cb-wiki-pager-tile.is-next {
+  align-items: flex-end;
+  text-align: right;
+}
+
+.cb-wiki-pager-label {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-wiki-pager-title {
+  @include type.type-style('heading-02');
+  color: var(--cds-text-primary);
+}
+
+/* ==========================================================================
+   User Settings Page
+   ========================================================================== */
+
+.cb-settings-tabs-bar {
+  background: var(--cds-layer-01);
+  border-bottom: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-settings-panel-stack {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-06;
+  padding-block: $spacing-06 $spacing-08;
+}
+
+.cb-profile-tile {
+  display: flex;
+  align-items: center;
+  gap: $spacing-05;
+  flex-wrap: wrap;
+  padding: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-profile-info {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  min-width: 0;
+  flex: 1 1 16rem;
+}
+
+.cb-profile-name-row {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+}
+
+.cb-profile-name {
+  @include type.type-style('heading-03');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-settings-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+  padding: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-settings-card fieldset > legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.cb-option-tile-head {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  @include type.type-style('heading-compact-01');
+  color: var(--cds-text-primary);
+  margin-bottom: $spacing-02;
+}
+
+.cb-option-tile-desc {
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-secondary);
+  display: block;
+}
+
+.cb-resource-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-05;
+}
+
+.cb-resource-group-tile {
+  padding: $spacing-05;
+  border: 1px solid var(--cds-border-subtle-01);
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+}
+
+.cb-resource-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-04;
+  flex-wrap: wrap;
+  padding-bottom: $spacing-03;
+  border-bottom: 1px solid var(--cds-border-subtle-00);
+}
+
+.cb-table-wrap {
+  border: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+  overflow-x: auto;
+}
+
+.cb-policy-select-wrap {
+  min-width: 12rem;
+}
+
+/* ==========================================================================
+   Responsive & Reduced Motion
+   ========================================================================== */
+
+@media (max-width: 48rem) {
+  .cb-wiki-editor-stage.mode-split {
+    grid-template-columns: minmax(0, 1fr);
+    gap: $spacing-04;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cb-mention-snippet-btn,
+  .cb-thread-title-btn {
+    transition: none;
+  }
+}

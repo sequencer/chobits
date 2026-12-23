@@ -1,19 +1,26 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
+  Breadcrumb,
+  BreadcrumbItem,
+  ContentSwitcher,
+  IconButton,
+  Switch,
+} from '@carbon/react';
+import {
   ArrowUp,
-  AtSign,
-  ChevronsDownUp,
+  At,
+  CollapseAll,
+  Compare,
   Copy,
+  DocumentAdd,
   Download,
-  Eye,
-  EyeOff,
-  FilePlus,
+  Edit,
+  FolderAdd,
   FolderOpen,
-  FolderPlus,
-  GitCompareArrows,
-  Pencil,
-  Trash2,
-} from 'lucide-react';
+  TrashCan,
+  View,
+  ViewOff,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { LETTERS, gitMarks, markWords, type GitMark } from '../../files/git';
 import { fileIconName, iconUrl } from '../../files/icons';
@@ -27,10 +34,16 @@ import {
 import { useI18n, useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import type { Thread, WorkspaceFile } from '../../types/models';
-import { DRAGGED_PATHS, FileTree, type Choosing, type MenuParts } from './FileTree';
+import {
+  DRAGGED_PATHS,
+  FileTree,
+  type Choosing,
+  type ContextMenuAction,
+} from './FileTree';
 import { GitBranchPopover } from './GitBranchPopover';
 import { LineCounts } from './LineCounts';
 import { treeMeasures } from './fileTreeMeasures';
+import './editor.scss';
 
 export interface FileBrowserProps {
   thread: Thread;
@@ -62,9 +75,9 @@ async function copyTextSafe(text: string) {
 }
 
 /**
- * Full meka-studio workspace FileBrowser with breadcrumb PathBar, Material icons,
- * live Git status indicators (`M`/`A`/`U`/`R`/`D` + folder `•`), Files / Changes views,
- * Git branch popover, inline create/rename, drag-and-drop move, and context menu actions.
+ * Carbon workspace FileBrowser with Breadcrumb path bar, ContentSwitcher (Files vs Changes),
+ * Carbon IconButton toolbar, GitBranchPopover, Material Icon Theme icons, virtualized FileTree,
+ * inline create/rename, drag-and-drop move, and Carbon OverflowMenu + portal context menu.
  */
 export function FileBrowser({
   thread,
@@ -110,7 +123,6 @@ export function FileBrowser({
   const [dropTarget, setDropTarget] = useState<string | undefined>(undefined);
   const dragged = useRef<string[] | undefined>(undefined);
 
-  // Reset root when switching threads
   useEffect(() => {
     setFolder(repoRoot);
     setCreating(undefined);
@@ -127,7 +139,6 @@ export function FileBrowser({
   );
   const marks = useMemo(() => gitMarks(gitStatus), [gitStatus]);
 
-  // Expand parent folders and select when revealed from Editor / external trigger
   const revealObj = useMemo(() => {
     if (!revealFileRequest || revealFileRequest.threadId !== thread.id) return undefined;
     return {
@@ -157,7 +168,6 @@ export function FileBrowser({
     setFocused(target);
   }, [folder, repoRoot, revealObj]);
 
-  // Sync tree highlight when active editor file changes
   useEffect(() => {
     if (!activeFile) return;
     const abs = join(repoRoot, activeFile);
@@ -169,22 +179,20 @@ export function FileBrowser({
     [repoRoot, files, extraFolders],
   );
 
-  const effectiveHidden = showHidden;
   const rows = useMemo(
     () =>
       treeRows({
         root: folder,
         listings,
         open: openFolders,
-        hidden: effectiveHidden,
+        hidden: showHidden,
         creating,
       }),
-    [folder, listings, openFolders, effectiveHidden, creating],
+    [folder, listings, openFolders, showHidden, creating],
   );
 
   const visibleEntries = useMemo(() => entryRows(rows), [rows]);
 
-  // Precompute git marks Map keyed by absolute tree row path so FileTree lookups stay O(1)
   const rowMarksMap = useMemo(() => {
     const map = new Map<string, GitMark>();
     for (const row of visibleEntries) {
@@ -338,7 +346,7 @@ export function FileBrowser({
     ];
   }, [folder, repoRoot, slug]);
 
-  const menu = (pathsAbs: string[], { Item, Separator }: MenuParts) => {
+  const buildRowMenuActions = (pathsAbs: string[]): ContextMenuAction[] => {
     const firstAbs = pathsAbs[0];
     const firstRow = firstAbs ? visibleEntries.find((r) => r.path === firstAbs) : undefined;
     const single = pathsAbs.length === 1 && firstRow !== undefined;
@@ -347,220 +355,232 @@ export function FileBrowser({
     const canCompare =
       single &&
       !firstRow.folder &&
-      Boolean(
-        mark && mark.kind !== 'ignored' && repo?.headFiles[relPath ?? ''] !== undefined,
-      );
+      Boolean(mark && mark.kind !== 'ignored' && repo?.headFiles[relPath ?? ''] !== undefined);
     const singleFileObj =
       single && !firstRow.folder && relPath
         ? files.find((f) => f.path === relPath)
         : undefined;
 
-    return (
-      <>
-        {single && !firstRow.folder && relPath && (
-          <>
-            <Item
-              className="menu-item"
-              onSelect={() => openWorkspaceFile(thread.id, relPath, { preview: false })}
-            >
-              <FolderOpen size={14} aria-hidden="true" />
-              {t('ctxKeepOpen')}
-            </Item>
-            {canCompare && (
-              <Item
-                className="menu-item"
-                onSelect={() =>
-                  openWorkspaceFile(thread.id, relPath, { preview: false, compare: true })
-                }
-              >
-                <GitCompareArrows size={14} aria-hidden="true" />
-                {t('ctxCompareChanges')}
-              </Item>
-            )}
-          </>
-        )}
-        {single && firstRow.folder && canTalk && (
-          <>
-            <Item className="menu-item" onSelect={() => startCreating(false, firstRow.path)}>
-              <FilePlus size={14} aria-hidden="true" />
-              {t('newFileBtn')}
-            </Item>
-            <Item className="menu-item" onSelect={() => startCreating(true, firstRow.path)}>
-              <FolderPlus size={14} aria-hidden="true" />
-              {t('newFolderBtn')}
-            </Item>
-          </>
-        )}
-        {single && relPath && canTalk && (
-          <Item
-            className="menu-item"
-            onSelect={() => insertTextIntoComposer(thread.id, `chobits-file://${relPath} `)}
-          >
-            <AtSign size={14} aria-hidden="true" />
-            {t('ctxMention')}
-          </Item>
-        )}
-        <Separator className="menu-separator" />
-        {single && canTalk && (
-          <Item
-            className="menu-item"
-            onSelect={() => {
-              setCreating(undefined);
-              setRenaming(firstRow.path);
-            }}
-          >
-            <Pencil size={14} aria-hidden="true" />
-            {t('ctxRename')}
-          </Item>
-        )}
-        {relPath && (
-          <Item className="menu-item" onSelect={() => void copyTextSafe(relPath)}>
-            <Copy size={14} aria-hidden="true" />
-            {t('ctxCopyPath')}
-          </Item>
-        )}
-        {singleFileObj && (
-          <Item
-            className="menu-item"
-            onSelect={() => downloadText(basename(singleFileObj.path), singleFileObj.content)}
-          >
-            <Download size={14} aria-hidden="true" />
-            {t('ctxDownload')}
-          </Item>
-        )}
-        {canTalk && (
-          <>
-            <Separator className="menu-separator" />
-            <Item className="menu-item menu-item-danger" onSelect={() => handleDelete(pathsAbs)}>
-              <Trash2 size={14} aria-hidden="true" />
-              {t('ctxDelete')}
-            </Item>
-          </>
-        )}
-      </>
-    );
+    const actions: ContextMenuAction[] = [];
+
+    if (single && !firstRow.folder && relPath) {
+      actions.push({
+        id: 'keep-open',
+        label: t('ctxKeepOpen'),
+        icon: <FolderOpen size={16} aria-hidden="true" />,
+        onSelect: () => openWorkspaceFile(thread.id, relPath, { preview: false }),
+      });
+      if (canCompare) {
+        actions.push({
+          id: 'compare',
+          label: t('ctxCompareChanges'),
+          icon: <Compare size={16} aria-hidden="true" />,
+          onSelect: () => openWorkspaceFile(thread.id, relPath, { preview: false, compare: true }),
+        });
+      }
+    }
+
+    if (single && firstRow.folder && canTalk) {
+      actions.push({
+        id: 'new-file',
+        label: t('newFileBtn'),
+        icon: <DocumentAdd size={16} aria-hidden="true" />,
+        onSelect: () => startCreating(false, firstRow.path),
+      });
+      actions.push({
+        id: 'new-folder',
+        label: t('newFolderBtn'),
+        icon: <FolderAdd size={16} aria-hidden="true" />,
+        onSelect: () => startCreating(true, firstRow.path),
+      });
+    }
+
+    if (single && relPath && canTalk) {
+      actions.push({
+        id: 'mention',
+        label: t('ctxMention'),
+        icon: <At size={16} aria-hidden="true" />,
+        onSelect: () => insertTextIntoComposer(thread.id, `chobits-file://${relPath} `),
+      });
+    }
+
+    let nextHasDivider = actions.length > 0;
+
+    if (single && canTalk) {
+      actions.push({
+        id: 'rename',
+        label: t('ctxRename'),
+        icon: <Edit size={16} aria-hidden="true" />,
+        hasDivider: nextHasDivider,
+        onSelect: () => {
+          setCreating(undefined);
+          setRenaming(firstRow.path);
+        },
+      });
+      nextHasDivider = false;
+    }
+
+    if (relPath) {
+      actions.push({
+        id: 'copy-path',
+        label: t('ctxCopyPath'),
+        icon: <Copy size={16} aria-hidden="true" />,
+        hasDivider: nextHasDivider,
+        onSelect: () => void copyTextSafe(relPath),
+      });
+      nextHasDivider = false;
+    }
+
+    if (singleFileObj) {
+      actions.push({
+        id: 'download',
+        label: t('ctxDownload'),
+        icon: <Download size={16} aria-hidden="true" />,
+        hasDivider: nextHasDivider,
+        onSelect: () => downloadText(basename(singleFileObj.path), singleFileObj.content),
+      });
+    }
+
+    if (canTalk) {
+      actions.push({
+        id: 'delete',
+        label: t('ctxDelete'),
+        icon: <TrashCan size={16} aria-hidden="true" />,
+        danger: true,
+        hasDivider: actions.length > 0,
+        onSelect: () => handleDelete(pathsAbs),
+      });
+    }
+
+    return actions;
   };
 
-  const rootMenu = ({ Item }: MenuParts) =>
-    canTalk ? (
-      <>
-        <Item className="menu-item" onSelect={() => startCreating(false, folder)}>
-          <FilePlus size={14} aria-hidden="true" />
-          {t('newFileBtn')}
-        </Item>
-        <Item className="menu-item" onSelect={() => startCreating(true, folder)}>
-          <FolderPlus size={14} aria-hidden="true" />
-          {t('newFolderBtn')}
-        </Item>
-      </>
-    ) : null;
+  const buildRootMenuActions = (): ContextMenuAction[] =>
+    canTalk
+      ? [
+          {
+            id: 'root-new-file',
+            label: t('newFileBtn'),
+            icon: <DocumentAdd size={16} aria-hidden="true" />,
+            onSelect: () => startCreating(false, folder),
+          },
+          {
+            id: 'root-new-folder',
+            label: t('newFolderBtn'),
+            icon: <FolderAdd size={16} aria-hidden="true" />,
+            onSelect: () => startCreating(true, folder),
+          },
+        ]
+      : [];
 
   const { style: listMeasures } = treeMeasures(fontSize, false);
   const shownOpenCount = shownFolders(folder, listings, openFolders).length - 1;
 
   return (
-    <aside className="file-browser" aria-label={t('browseWorkdirTitle')}>
-      <div className="path-bar">
+    <aside className="cb-file-browser" aria-label={t('browseWorkdirTitle')}>
+      <div className="cb-path-bar">
         {folder !== repoRoot && (
-          <button
-            type="button"
-            className="file-toolbar-btn"
-            aria-label={t('goParentFolder')}
-            title={t('goParentFolder')}
+          <IconButton
+            kind="ghost"
+            size="sm"
+            label={t('goParentFolder')}
             onClick={() => go(parent(folder))}
           >
-            <ArrowUp size={14} aria-hidden="true" />
-          </button>
+            <ArrowUp size={16} aria-hidden="true" />
+          </IconButton>
         )}
-        <div className="path-trail">
-          {crumbChain.map((crumb, idx) => (
-            <span key={crumb.path} className="crumb-part">
-              {idx > 0 && <span className="crumb-separator">/</span>}
-              <button
-                type="button"
-                className="crumb mono"
-                aria-current={idx === crumbChain.length - 1 ? 'page' : undefined}
-                onClick={() => go(crumb.path)}
-              >
-                {crumb.name}
-              </button>
-            </span>
-          ))}
-        </div>
+        <Breadcrumb noTrailingSlash aria-label={t('browseWorkdirTitle')}>
+          {crumbChain.map((crumb, idx) => {
+            const isCurrent = idx === crumbChain.length - 1;
+            return (
+              <BreadcrumbItem key={crumb.path} isCurrentPage={isCurrent}>
+                {isCurrent ? (
+                  <span className="cb-crumb-current">{crumb.name}</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="cb-crumb-btn"
+                    onClick={() => go(crumb.path)}
+                  >
+                    {crumb.name}
+                  </button>
+                )}
+              </BreadcrumbItem>
+            );
+          })}
+        </Breadcrumb>
       </div>
 
-      <div className="changes-views" role="tablist" aria-label={t('browseWorkdirTitle')}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={browserTab === 'files'}
-          className={`changes-view-tab${browserTab === 'files' ? ' active' : ''}`}
-          onClick={() => setBrowserTab('files')}
+      <div className="cb-browser-switcher">
+        <ContentSwitcher
+          size="sm"
+          selectedIndex={browserTab === 'files' ? 0 : 1}
+          onChange={({ name }) => {
+            if (name === 'files' || name === 'changes') {
+              setBrowserTab(name);
+            }
+          }}
         >
-          <span>{t('filesTabFiles')}</span>
-          <span className="changes-count">{files.length}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={browserTab === 'changes'}
-          className={`changes-view-tab${browserTab === 'changes' ? ' active' : ''}`}
-          onClick={() => setBrowserTab('changes')}
-        >
-          <GitCompareArrows size={12} aria-hidden="true" />
-          <span>{t('filesTabChanges')}</span>
-          {visibleChanges.length > 0 && (
-            <span className="changes-count">{visibleChanges.length}</span>
-          )}
-        </button>
+          <Switch name="files" text={`${t('filesTabFiles')} (${files.length})`} />
+          <Switch
+            name="changes"
+            text={
+              visibleChanges.length > 0
+                ? `${t('filesTabChanges')} (${visibleChanges.length})`
+                : t('filesTabChanges')
+            }
+          />
+        </ContentSwitcher>
       </div>
 
-      <div className="file-toolbar" role="toolbar" aria-label={t('filesTabFiles')}>
+      <div className="cb-file-toolbar" role="toolbar" aria-label={t('filesTabFiles')}>
         {browserTab === 'files' && (
           <>
             {canTalk && (
               <>
-                <button
-                  type="button"
-                  className="file-toolbar-btn"
-                  aria-label={t('newFileBtn')}
-                  title={t('newFileBtn')}
+                <IconButton
+                  kind="ghost"
+                  size="sm"
+                  label={t('newFileBtn')}
                   onClick={() => startCreating(false)}
                 >
-                  <FilePlus size={15} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="file-toolbar-btn"
-                  aria-label={t('newFolderBtn')}
-                  title={t('newFolderBtn')}
+                  <DocumentAdd size={16} aria-hidden="true" />
+                </IconButton>
+                <IconButton
+                  kind="ghost"
+                  size="sm"
+                  label={t('newFolderBtn')}
                   onClick={() => startCreating(true)}
                 >
-                  <FolderPlus size={15} aria-hidden="true" />
-                </button>
+                  <FolderAdd size={16} aria-hidden="true" />
+                </IconButton>
               </>
             )}
-            <button
-              type="button"
-              className={`file-toolbar-btn${showHidden ? ' active' : ''}`}
-              aria-label={showHidden ? t('hideHiddenFiles') : t('showHiddenFiles')}
-              title={showHidden ? t('hideHiddenFiles') : t('showHiddenFiles')}
+            <IconButton
+              kind="ghost"
+              size="sm"
+              label={showHidden ? t('hideHiddenFiles') : t('showHiddenFiles')}
+              isSelected={showHidden}
               onClick={() => setShowHidden((prev) => !prev)}
             >
-              {showHidden ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
-            </button>
-            <button
-              type="button"
-              className="file-toolbar-btn"
-              aria-label={t('collapseFolders')}
-              title={t('collapseFolders')}
+              {showHidden ? (
+                <ViewOff size={16} aria-hidden="true" />
+              ) : (
+                <View size={16} aria-hidden="true" />
+              )}
+            </IconButton>
+            <IconButton
+              kind="ghost"
+              size="sm"
+              label={t('collapseFolders')}
               disabled={shownOpenCount <= 0}
               onClick={() => setOpenFolders(new Set())}
             >
-              <ChevronsDownUp size={15} aria-hidden="true" />
-            </button>
+              <CollapseAll size={16} aria-hidden="true" />
+            </IconButton>
           </>
         )}
+        <span className="cb-file-toolbar-spacer" />
         <GitBranchPopover status={gitStatus} />
       </div>
 
@@ -578,8 +598,8 @@ export function FileBrowser({
           renaming={renaming}
           dropTarget={dropTarget}
           reveal={revealObj}
-          menu={menu}
-          rootMenu={rootMenu}
+          menuActions={buildRowMenuActions}
+          rootMenuActions={buildRootMenuActions}
           onChoose={choose}
           onClear={() => setSelected(new Set())}
           onSelectAll={() => setSelected(new Set(visibleEntries.map((r) => r.path)))}
@@ -612,12 +632,12 @@ export function FileBrowser({
             }
           }}
           onDrop={handleDrop}
-          empty={<p className="empty-folder">{t('emptyWorkdir')}</p>}
+          empty={<p className="cb-empty-folder">{t('emptyWorkdir')}</p>}
         />
       ) : (
-        <div className="file-tree changes-scroll" style={listMeasures}>
+        <div className="cb-file-tree" style={listMeasures}>
           {visibleChanges.length > 0 ? (
-            <ul className="changes-list">
+            <ul className="cb-changes-list">
               {visibleChanges.map((change) => {
                 const currentFile = files.find((f) => f.path === change.path);
                 const headText = repo?.headFiles[change.from ?? change.path];
@@ -630,14 +650,14 @@ export function FileBrowser({
                 return (
                   <li
                     key={change.path}
-                    className="file-tree-row changes-row"
+                    className="cb-file-tree-row cb-changes-row"
                     data-git={change.kind}
                     aria-selected={activeFile === change.path}
                     title={`${change.path} · ${markSaid}`}
                   >
                     <button
                       type="button"
-                      className="changes-entry"
+                      className="cb-changes-entry"
                       onClick={() =>
                         openWorkspaceFile(thread.id, change.path, {
                           preview: false,
@@ -646,19 +666,19 @@ export function FileBrowser({
                       }
                     >
                       <img
-                        className="file-tree-icon"
+                        className="cb-file-tree-icon"
                         src={iconUrl(fileIconName(name), dark)}
                         alt=""
                         draggable={false}
                       />
-                      <span className="file-tree-name">
+                      <span className="cb-file-tree-name">
                         {name}
-                        {dir ? <span className="changes-folder">{dir}</span> : null}
+                        {dir ? <span className="cb-changes-folder">{dir}</span> : null}
                       </span>
                       {(counts.added > 0 || counts.removed > 0) && (
                         <LineCounts added={counts.added} removed={counts.removed} />
                       )}
-                      <span className="file-tree-git" aria-label={markSaid}>
+                      <span className="cb-file-tree-git" aria-label={markSaid}>
                         {LETTERS[change.kind]}
                       </span>
                     </button>
@@ -667,7 +687,7 @@ export function FileBrowser({
               })}
             </ul>
           ) : (
-            <p className="empty-folder">{t('gitCleanState')}</p>
+            <p className="cb-empty-folder">{t('gitCleanState')}</p>
           )}
         </div>
       )}

@@ -1,0 +1,177 @@
+import '../lib/carbonSetup';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  ApiError,
+  apiCreatePost,
+  apiDecideStudioHold,
+  apiGetTurnActivities,
+  apiGetTurnFrames,
+  fetchStudioBootstrap,
+  mapHumanUser,
+  openStudioEventStream,
+  sendWorkerLoginInput,
+  startWorkerLoginSession,
+  type StudioStreamEvent,
+} from '../api/httpClient';
+import { extractDeviceCodes, extractLoginUrls } from '../components/WebCliLoginModal';
+import { DemoOverlay } from './DemoOverlay';
+import { installDemoTransport, type InstalledDemoTransport } from './installDemoTransport';
+import { PromoLandingPage } from './PromoLandingPage';
+import { DemoVirtualServer } from './virtualServer';
+
+describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
+  let server: DemoVirtualServer | null = null;
+  let transport: InstalledDemoTransport | null = null;
+
+  afterEach(() => {
+    transport?.restore();
+    transport = null;
+    server?.dispose();
+    server = null;
+  });
+
+  it('serves full federated bootstrap with accounts, teams, peers, and replay frames through unmodified httpClient', async () => {
+    server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+
+    const bootstrap = await fetchStudioBootstrap();
+    expect(bootstrap.viewer).toBe('alice@laptop');
+    expect(bootstrap.sites).toHaveLength(4);
+    expect(bootstrap.workerAccounts?.length).toBeGreaterThanOrEqual(5);
+    expect(bootstrap.teams?.length).toBeGreaterThanOrEqual(3);
+    expect(bootstrap.peerRequests?.some((r) => r.status === 'pending')).toBe(true);
+
+    const firstRun = bootstrap.threads[0]?.items.find((i) => i.type === 'run');
+    expect(firstRun && firstRun.type === 'run' && firstRun.turnId).toBeTruthy();
+    if (firstRun && firstRun.type === 'run' && firstRun.turnId) {
+      const frames = await apiGetTurnFrames(firstRun.turnId);
+      expect(frames.frames.length).toBeGreaterThan(0);
+
+      const activities = await apiGetTurnActivities(
+        firstRun.turnId,
+        firstRun.attemptId ?? 'att-1',
+        0,
+      );
+      expect(activities.activities.length).toBeGreaterThan(1);
+    }
+  });
+
+  it('streams SSE hello, agent run_frames, run_updated, and reply post_created when mentioning an agent', async () => {
+    server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 10 });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+
+    const received: StudioStreamEvent[] = [];
+    const closeStream = openStudioEventStream((evt) => {
+      received.push(evt);
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(received.some((e) => e.type === 'hello')).toBe(true);
+
+    const postRes = await apiCreatePost('th-42', {
+      body: '@codex-5.3@laptop 请验证 AXI4-Lite 64-beat 突发读写握手边界',
+      inReplyTo: 7,
+    });
+    // Wakes both explicitly mentioned codex-5.3@laptop and auto-subscribed claude-opus@idc
+    expect(postRes.runs?.map((r) => r.agent)).toEqual(
+      expect.arrayContaining(['codex-5.3@laptop', 'claude-opus@idc']),
+    );
+
+    await new Promise((r) => setTimeout(r, 80));
+    closeStream();
+
+    expect(received.some((e) => e.type === 'run_frames')).toBe(true);
+    expect(received.some((e) => e.type === 'run_updated')).toBe(true);
+    expect(received.some((e) => e.type === 'post_created')).toBe(true);
+  });
+
+  it('enforces Mail Gate holds on unshared cross-site calls and wakes the agent upon release', async () => {
+    server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+
+    // gemini-pro@eu-gpu is owned by dave@eu-gpu without an active share for alice@laptop
+    const heldRes = await apiCreatePost('th-41', {
+      body: '@gemini-pro@eu-gpu 请在 8xH100 节点复测 FP8 分块吞吐',
+      inReplyTo: 1,
+    });
+    expect(heldRes.holds?.length).toBe(1);
+    const hold = heldRes.holds![0]!;
+    expect(hold.status).toBe('pending');
+
+    const decisionRes = await apiDecideStudioHold(hold.id, {
+      action: 'release',
+      revision: hold.revision,
+      content_hash: hold.contentHash,
+      recipients_hash: hold.recipientsHash,
+      attachments_hash: hold.attachmentsHash,
+      grant_policy: '1w',
+    });
+    expect(decisionRes.hold?.status).toBe('released');
+    const postsAfter =
+      decisionRes.thread?.items.filter((i) => i.type === 'post') ?? [];
+    expect(postsAfter[postsAfter.length - 1]?.author).toBe('gemini-pro@eu-gpu');
+  });
+
+  it('simulates interactive Web PTY CLI device-code login and commits a ready account slot', async () => {
+    server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+
+    const started = await startWorkerLoginSession({
+      workerAddress: 'codex-runner@laptop',
+      reloginSlotId: 'slot-codex-alice-expired',
+      label: 'Codex 备用槽（已重登）',
+    });
+    expect(started.status).toBe('running');
+    expect(extractLoginUrls(started.screen?.visibleText ?? '').length).toBe(1);
+    expect(extractDeviceCodes(started.screen?.visibleText ?? '').length).toBe(1);
+
+    const completed = await sendWorkerLoginInput(started.id, { key: 'enter' });
+    expect(completed.status).toBe('completed');
+    expect(completed.committedSlot?.health).toBe('ready');
+    expect(completed.committedSlot?.remainingPct).toBe(100);
+  });
+
+  it('supports persona switching and end-to-end OIDC unmapped user onboarding', async () => {
+    server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+
+    server.setPersona('bob@laptop');
+    const asBob = await fetchStudioBootstrap();
+    expect(asBob.viewer).toBe('bob@laptop');
+
+    server.enterOnboardingMode('newcomer@chobits.mesh');
+    let caughtError: unknown;
+    try {
+      await fetchStudioBootstrap();
+    } catch (err) {
+      caughtError = err;
+    }
+    expect(caughtError).toBeInstanceOf(ApiError);
+    expect((caughtError as ApiError).status).toBe(401);
+
+    const mapped = await mapHumanUser({
+      local_name: 'eve',
+      display_name: '陈伊芙',
+    });
+    expect(mapped.address).toBe('eve@laptop');
+
+    const asEve = await fetchStudioBootstrap();
+    expect(asEve.viewer).toBe('eve@laptop');
+  });
+
+  it('renders Carbon DemoOverlay pill, product tour, and PromoLandingPage cleanly in SSR', () => {
+    server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
+    const overlayHtml = renderToStaticMarkup(<DemoOverlay server={server} />);
+    expect(overlayHtml).toContain('cb-demo-dock');
+    expect(overlayHtml).toContain('@alice@laptop');
+
+    const promoHtml = renderToStaticMarkup(
+      <PromoLandingPage onLaunchFullscreenStudio={() => {}} />,
+    );
+    expect(promoHtml).toContain('cb-promo-root');
+    expect(promoHtml).toContain('cds--header');
+    expect(promoHtml).toContain('spiffe://chobits.mesh/site/laptop');
+    expect(promoHtml).toContain('nix build .#chobits-studio-demo');
+  });
+});

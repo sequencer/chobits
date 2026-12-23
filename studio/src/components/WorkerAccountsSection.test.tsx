@@ -296,8 +296,10 @@ describe('WorkerAccountsSection & TeamsSection', () => {
     expect(html).toContain('data-testid="login-account-btn"');
     expect(html).toContain('Codex Local (codex@site-a)');
 
-    // Owned slot: remainingPct, 4-tier policy selector, team checkbox, federation policy & delegation
+    // Owned slot: remainingPct, CarbonQuotaMeter, IconIndicator, 4-tier policy selector, team checkbox, federation policy & delegation
     expect(html).toContain('data-testid="worker-account-card-slot-owned-team"');
+    expect(html).toContain('chart-holder');
+    expect(html).toContain('cds--icon-indicator');
     expect(html).toContain('84%');
     expect(html).toContain('5h: 84% · 7d: 92%');
     expect(html).toContain('data-testid="slot-local-policy-slot-owned-team"');
@@ -422,6 +424,7 @@ describe('WebCliLoginModal', () => {
     );
 
     expect(html).toContain('data-testid="web-cli-login-modal"');
+    expect(html).toContain('cds--icon-indicator');
     expect(html).toContain('data-testid="web-login-terminal"');
     expect(html).toContain('data-testid="web-login-cursor"');
     expect(html).toContain('data-testid="web-login-extracted-helpers"');

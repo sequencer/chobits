@@ -1,5 +1,23 @@
-import { BookOpen, Edit3 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import {
+  Button,
+  IconButton,
+  Layer,
+  Select,
+  SelectItem,
+  Tag,
+  TextArea,
+  Tile,
+} from '@carbon/react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Book,
+  Close,
+  Document,
+  Edit,
+  UserFollow,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -14,21 +32,30 @@ import {
 import { formatLocalDate } from '../../lib/localTime';
 import { InlineMentionText } from '../../lib/markdownLite';
 import type { Project, ProjectPermission } from '../../types/models';
+import './workbench.scss';
 
 export interface ProjectMembersSidebarProps {
   project: Project;
 }
 
+type CarbonTagType = 'blue' | 'purple' | 'teal' | 'warm-gray' | 'cool-gray' | 'gray';
+
 function getViewerProjectRoleMeta(
   isCreator: boolean,
   permission: ProjectPermission | undefined,
   tc: (key: CommonKey) => string,
-): { label: string; cls: string } {
-  if (isCreator) return { label: tc('roleCreator'), cls: 'blue' };
-  if (permission === 'admin') return { label: tc('roleAdmin'), cls: 'purple' };
-  if (permission === 'talk') return { label: tc('permTalk'), cls: 'open' };
-  if (permission === 'read') return { label: tc('permRead'), cls: 'warn' };
-  return { label: tc('roleNoAccess'), cls: 'err' };
+): { label: string; tagType: CarbonTagType } {
+  if (isCreator) return { label: tc('roleCreator'), tagType: 'blue' };
+  if (permission === 'admin') return { label: tc('roleAdmin'), tagType: 'purple' };
+  if (permission === 'talk') return { label: tc('permTalk'), tagType: 'teal' };
+  if (permission === 'read') return { label: tc('permRead'), tagType: 'warm-gray' };
+  return { label: tc('roleNoAccess'), tagType: 'gray' };
+}
+
+function getPermissionTagType(permission: ProjectPermission): CarbonTagType {
+  if (permission === 'admin') return 'purple';
+  if (permission === 'talk') return 'teal';
+  return 'warm-gray';
 }
 
 /**
@@ -97,58 +124,63 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
       : '';
 
   return (
-    <>
-      <div className="gl-side-block">
-        <div className="gl-side-head">
-          <span>{t('projectDescTitle')}</span>
+    <div className="cb-wb-stack">
+      <Tile className="cb-wb-card">
+        <div className="cb-wb-card-head">
+          <span className="cb-wb-card-title">{t('projectDescTitle')}</span>
           {canManage && !editingDesc && (
-            <button
-              type="button"
-              className="btn-subtle"
+            <Button
+              kind="ghost"
+              size="sm"
+              renderIcon={Edit}
               onClick={() => {
                 setDescDraft(prettifyComposerText(project.description));
                 setEditingDesc(true);
               }}
             >
-              <Edit3 size={12} aria-hidden="true" />
-              <span>{t('projectDescEditBtn')}</span>
-            </button>
+              {t('projectDescEditBtn')}
+            </Button>
           )}
         </div>
+
         {editingDesc ? (
-          <div className="gl-side-desc-edit">
-            <textarea
-              className="gl-side-desc-textarea"
-              rows={3}
-              value={descDraft}
-              placeholder={t('projectDescPlaceholder')}
-              onChange={(e) => setDescDraft(prettifyComposerText(e.target.value))}
-            />
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
-              <button
-                type="button"
-                className="btn-sm"
-                onClick={() => {
-                  setDescDraft(prettifyComposerText(project.description));
-                  setEditingDesc(false);
-                }}
-              >
-                {tc('cancel')}
-              </button>
-              <button
-                type="button"
-                className="btn-sm btn-confirm"
-                onClick={() => {
-                  updateProjectDescription(project.id, descDraft);
-                  setEditingDesc(false);
-                }}
-              >
-                {tc('save')}
-              </button>
+          <Layer withBackground>
+            <div className="cb-wb-stack">
+              <TextArea
+                id={`project-desc-input-${project.id}`}
+                labelText={t('projectDescTitle')}
+                hideLabel
+                rows={3}
+                value={descDraft}
+                placeholder={t('projectDescPlaceholder')}
+                onChange={(e) => setDescDraft(prettifyComposerText(e.target.value))}
+              />
+              <div className="cb-wb-actions-end">
+                <Button
+                  kind="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setDescDraft(prettifyComposerText(project.description));
+                    setEditingDesc(false);
+                  }}
+                >
+                  {tc('cancel')}
+                </Button>
+                <Button
+                  kind="primary"
+                  size="sm"
+                  onClick={() => {
+                    updateProjectDescription(project.id, descDraft);
+                    setEditingDesc(false);
+                  }}
+                >
+                  {tc('save')}
+                </Button>
+              </div>
             </div>
-          </div>
+          </Layer>
         ) : (
-          <p className="gl-side-desc-body">
+          <p className="cb-wb-body">
             {project.description.trim() ? (
               <InlineMentionText text={project.description.trim()} />
             ) : (
@@ -156,65 +188,79 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
             )}
           </p>
         )}
-      </div>
+      </Tile>
 
-      <div className="gl-side-block">
-        <div className="gl-side-head">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-            <BookOpen size={13} aria-hidden="true" />
+      <Tile className="cb-wb-card">
+        <div className="cb-wb-card-head">
+          <div className="cb-wb-card-title">
+            <Book size={16} aria-hidden="true" />
             <span>{t('projectWikiTitle')}</span>
-          </span>
-          <span className="gl-badge neutral">{wikiPages.length}</span>
-        </div>
-        <p className="gl-side-desc-body" style={{ marginBottom: '8px' }}>
-          {t('projectWikiDesc', { count: wikiPages.length })}
-        </p>
-        {wikiPages.length > 0 && (
-          <div className="gl-side-wiki-links">
-            {wikiPages.slice(0, 4).map((page) => (
-              <button
-                key={page.slug}
-                type="button"
-                className="gl-side-wiki-link"
-                onClick={() => openProjectWiki(project.id, page.slug)}
-              >
-                {page.title}
-              </button>
-            ))}
           </div>
+          <Tag type="cool-gray" size="sm">
+            {wikiPages.length}
+          </Tag>
+        </div>
+
+        <p className="cb-wb-body">{t('projectWikiDesc', { count: wikiPages.length })}</p>
+
+        {wikiPages.length > 0 && (
+          <ul className="cb-wb-list">
+            {wikiPages.slice(0, 4).map((page) => (
+              <li key={page.slug}>
+                <Button
+                  kind="ghost"
+                  size="sm"
+                  renderIcon={Document}
+                  className="cb-wb-wiki-link-btn"
+                  onClick={() => openProjectWiki(project.id, page.slug)}
+                >
+                  {page.title}
+                </Button>
+              </li>
+            ))}
+          </ul>
         )}
-        <button
-          type="button"
-          className="btn-sm btn-primary gl-side-wiki-cta"
+
+        <Button
+          kind="tertiary"
+          size="sm"
+          renderIcon={centerView === 'project-wiki' ? ArrowLeft : ArrowRight}
+          className="cb-wb-full-btn"
           onClick={() =>
             centerView === 'project-wiki'
               ? openProjectDashboard(project.id)
               : openProjectWiki(project.id)
           }
         >
-          {centerView === 'project-wiki'
+          {(centerView === 'project-wiki'
             ? t('projectWikiBackThreadsBtn')
-            : t('projectWikiOpenBtn')}
-        </button>
-      </div>
+            : t('projectWikiOpenBtn')
+          )
+            .replace(/^[←→]\s*/, '')
+            .replace(/\s*[←→]$/, '')}
+        </Button>
+      </Tile>
 
-      <div className="gl-side-block">
-        <div className="gl-side-head">
-          <span>{t('projectAccessTitle')}</span>
-          <span className={`gl-badge ${roleBadge.cls}`}>{roleBadge.label}</span>
+      <Tile className="cb-wb-card">
+        <div className="cb-wb-card-head">
+          <span className="cb-wb-card-title">{t('projectAccessTitle')}</span>
+          <Tag type={roleBadge.tagType} size="sm">
+            {roleBadge.label}
+          </Tag>
         </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px' }}>
-          <div style={{ color: 'var(--text-secondary)' }}>
+
+        <div className="cb-wb-stack">
+          <p className="cb-wb-body">
             {t('projectCreatorPrefix')} <IdentityBadge address={project.creator} /> ·{' '}
             {t('projectCreatedAt', { date: formatLocalDate(project.createdAt) })}
-          </div>
-          <div style={{ color: 'var(--text-secondary)' }}>
+          </p>
+          <p className="cb-wb-body">
             {t(
               projThreads.length === 1 ? 'projectThreadStatsOne' : 'projectThreadStatsOther',
               { total: projThreads.length, open: openCount, closed: closedCount },
             )}
-          </div>
-          <div style={{ color: 'var(--text-secondary)' }}>
+          </p>
+          <p className="cb-wb-body">
             {t(
               allMemberAddrs.length === 1 ? 'projectMemberStatsOne' : 'projectMemberStatsOther',
               {
@@ -224,193 +270,178 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
                 read: readCount,
               },
             )}
-          </div>
-          <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-            {t('projectCascadeHint')}
-          </div>
+          </p>
+          <p className="cb-wb-helper">{t('projectCascadeHint')}</p>
         </div>
-      </div>
+      </Tile>
 
-      <div className="gl-side-block">
-        <div className="gl-side-head">
-          <span>
+      <Tile className="cb-wb-card">
+        <div className="cb-wb-card-head">
+          <span className="cb-wb-card-title">
             {t(allMemberAddrs.length === 1 ? 'memberCountOne' : 'memberCountOther', {
               count: allMemberAddrs.length,
             })}
           </span>
-          <button
-            type="button"
-            className="btn-subtle"
+          <Button
+            kind="ghost"
+            size="sm"
             aria-expanded={expanded}
             onClick={() => setExpanded((prev) => !prev)}
           >
             {expanded ? t('collapse') : canManage ? t('manage') : t('view')}
-          </button>
+          </Button>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+        <div className="cb-wb-row-wrap">
           <span className="avatar-stack">
             {allMemberAddrs.slice(0, 6).map((addr) => (
               <Avatar key={addr} address={addr} size="sm" />
             ))}
           </span>
           {allMemberAddrs.length > 6 && (
-            <span style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
+            <Tag type="cool-gray" size="sm">
               +{allMemberAddrs.length - 6}
-            </span>
+            </Tag>
           )}
         </div>
 
-        <div className="gl-participants-summary">
+        <p className="cb-wb-helper">
           {t('memberRoleSummary', { admin: adminCount, talk: talkCount, read: readCount })}
-        </div>
+        </p>
 
         {expanded && (
-          <div className="gl-participants-drawer">
-            <div className="gl-sub-section">
-              <div className="gl-sub-section-head">
-                <span>{t('membersHeadingCount', { count: allMemberAddrs.length })}</span>
-                <span
-                  style={{
-                    fontWeight: 400,
-                    textTransform: 'none',
-                    letterSpacing: 0,
-                    color: 'var(--text-muted)',
-                  }}
-                >
-                  {t('accessColumnHeader')}
+          <Layer withBackground>
+            <div className="cb-wb-stack">
+              <div className="cb-wb-section-head">
+                <span className="cb-wb-section-label">
+                  {t('membersHeadingCount', { count: allMemberAddrs.length })}
                 </span>
+                <span className="cb-wb-helper">{t('accessColumnHeader')}</span>
               </div>
 
-              <div className="gl-sub-row">
-                <div className="gl-sub-id">
-                  <Avatar address={project.creator} size="sm" />
-                  <div className="gl-sub-text">
-                    <div className="gl-sub-addr">
-                      <IdentityBadge address={project.creator} />
-                    </div>
-                    <div className="gl-sub-meta">
-                      {creatorInfo
-                        ? `${creatorInfo.displayName} · ${creatorInfo.role}`
-                        : tc('roleCreator')}
-                    </div>
-                  </div>
-                </div>
-                <span className="gl-badge blue">{tc('roleCreator')}</span>
-              </div>
-
-              {memberList.map((member) => {
-                const info = getIdentity(member.address);
-                const permBadgeCls =
-                  member.permission === 'admin'
-                    ? 'purple'
-                    : member.permission === 'talk'
-                      ? 'open'
-                      : 'warn';
-                const permLabel =
-                  member.permission === 'admin'
-                    ? tc('permAdmin')
-                    : member.permission === 'talk'
-                      ? tc('permTalk')
-                      : tc('permRead');
-                return (
-                  <div key={member.address} className="gl-sub-row">
-                    <div className="gl-sub-id">
-                      <Avatar address={member.address} size="sm" />
-                      <div className="gl-sub-text">
-                        <div className="gl-sub-addr">
-                          <IdentityBadge address={member.address} />
-                        </div>
-                        <div className="gl-sub-meta">
-                          {info ? `${info.displayName} · ${info.role}` : tc('kindHuman')}
-                        </div>
+              <ul className="cb-wb-list">
+                <li className="cb-wb-member-row">
+                  <div className="cb-wb-member-id">
+                    <Avatar address={project.creator} size="sm" />
+                    <div className="cb-wb-member-text">
+                      <div className="cb-wb-member-addr">
+                        <IdentityBadge address={project.creator} />
+                      </div>
+                      <div className="cb-wb-member-meta">
+                        {creatorInfo
+                          ? `${creatorInfo.displayName} · ${creatorInfo.role}`
+                          : tc('roleCreator')}
                       </div>
                     </div>
-
-                    {canManage ? (
-                      <div
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '4px',
-                          flexShrink: 0,
-                        }}
-                      >
-                        <select
-                          className="gl-policy-select"
-                          aria-label={t('memberPermissionAria', {
-                            address: formatVisibleAddress(member.address),
-                          })}
-                          value={member.permission}
-                          onChange={(e) =>
-                            updateProjectMemberPermission(
-                              project.id,
-                              member.address,
-                              e.target.value as ProjectPermission,
-                            )
-                          }
-                        >
-                          <option value="admin">{tc('permAdmin')}</option>
-                          <option value="talk">{tc('permTalk')}</option>
-                          <option value="read">{tc('permRead')}</option>
-                        </select>
-                        <button
-                          type="button"
-                          className="btn-subtle"
-                          style={{ padding: '2px 6px', fontSize: '13px', lineHeight: 1 }}
-                          title={t('removeMemberTitle', {
-                            address: formatVisibleAddress(member.address),
-                          })}
-                          aria-label={t('removeMemberTitle', {
-                            address: formatVisibleAddress(member.address),
-                          })}
-                          onClick={() => removeProjectMember(project.id, member.address)}
-                        >
-                          &times;
-                        </button>
-                      </div>
-                    ) : (
-                      <span className={`gl-badge ${permBadgeCls}`}>{permLabel}</span>
-                    )}
                   </div>
-                );
-              })}
-            </div>
+                  <Tag type="blue" size="sm">
+                    {tc('roleCreator')}
+                  </Tag>
+                </li>
 
-            {canManage && (
-              <div className="gl-sub-section">
-                {candidates.length > 0 ? (
-                  <>
-                    <div className="gl-sub-section-head">
-                      <span>{t('addMemberTitle')}</span>
-                    </div>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      <select
-                        aria-label={t('selectHumanAria')}
+                {memberList.map((member) => {
+                  const info = getIdentity(member.address);
+                  const visibleAddr = formatVisibleAddress(member.address);
+                  const permLabel =
+                    member.permission === 'admin'
+                      ? tc('permAdmin')
+                      : member.permission === 'talk'
+                        ? tc('permTalk')
+                        : tc('permRead');
+
+                  return (
+                    <li key={member.address} className="cb-wb-member-row">
+                      <div className="cb-wb-member-id">
+                        <Avatar address={member.address} size="sm" />
+                        <div className="cb-wb-member-text">
+                          <div className="cb-wb-member-addr">
+                            <IdentityBadge address={member.address} />
+                          </div>
+                          <div className="cb-wb-member-meta">
+                            {info ? `${info.displayName} · ${info.role}` : tc('kindHuman')}
+                          </div>
+                        </div>
+                      </div>
+
+                      {canManage ? (
+                        <div className="cb-wb-member-controls">
+                          <Select
+                            id={`member-perm-${project.id}-${member.address}`}
+                            size="sm"
+                            labelText={t('memberPermissionAria', { address: visibleAddr })}
+                            hideLabel
+                            value={member.permission}
+                            onChange={(e) =>
+                              updateProjectMemberPermission(
+                                project.id,
+                                member.address,
+                                e.target.value as ProjectPermission,
+                              )
+                            }
+                          >
+                            <SelectItem value="admin" text={tc('permAdmin')} />
+                            <SelectItem value="talk" text={tc('permTalk')} />
+                            <SelectItem value="read" text={tc('permRead')} />
+                          </Select>
+                          <IconButton
+                            kind="ghost"
+                            size="sm"
+                            label={t('removeMemberTitle', { address: visibleAddr })}
+                            onClick={() => removeProjectMember(project.id, member.address)}
+                          >
+                            <Close size={16} />
+                          </IconButton>
+                        </div>
+                      ) : (
+                        <Tag type={getPermissionTagType(member.permission)} size="sm">
+                          {permLabel}
+                        </Tag>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+
+              {canManage && (
+                <div className="cb-wb-stack">
+                  {candidates.length > 0 ? (
+                    <>
+                      <div className="cb-wb-section-head">
+                        <span className="cb-wb-section-label">{t('addMemberTitle')}</span>
+                      </div>
+                      <Select
+                        id={`add-member-candidate-${project.id}`}
+                        size="sm"
+                        labelText={t('selectHumanAria')}
                         value={effectiveCandidate}
                         onChange={(e) => setSelectedCandidate(e.target.value)}
-                        style={{ width: '100%', padding: '4px 6px', fontSize: '12px' }}
                       >
                         {candidates.map((c) => (
-                          <option key={c.address} value={c.address}>
-                            {formatMentionHandle(c.address)} ({c.displayName})
-                          </option>
+                          <SelectItem
+                            key={c.address}
+                            value={c.address}
+                            text={`${formatMentionHandle(c.address)} (${c.displayName})`}
+                          />
                         ))}
-                      </select>
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        <select
-                          aria-label={t('selectPermissionAria')}
-                          value={selectedPerm}
-                          onChange={(e) => setSelectedPerm(e.target.value as ProjectPermission)}
-                          style={{ flex: 1, minWidth: 0, padding: '4px 6px', fontSize: '12px' }}
-                        >
-                          <option value="admin">{t('permAdminOptionDesc')}</option>
-                          <option value="talk">{t('permTalkOptionDesc')}</option>
-                          <option value="read">{t('permReadOptionDesc')}</option>
-                        </select>
-                        <button
-                          type="button"
-                          className="btn-sm btn-confirm"
+                      </Select>
+                      <div className="cb-wb-form-row">
+                        <div className="cb-wb-form-grow">
+                          <Select
+                            id={`add-member-perm-${project.id}`}
+                            size="sm"
+                            labelText={t('selectPermissionAria')}
+                            value={selectedPerm}
+                            onChange={(e) => setSelectedPerm(e.target.value as ProjectPermission)}
+                          >
+                            <SelectItem value="admin" text={t('permAdminOptionDesc')} />
+                            <SelectItem value="talk" text={t('permTalkOptionDesc')} />
+                            <SelectItem value="read" text={t('permReadOptionDesc')} />
+                          </Select>
+                        </div>
+                        <Button
+                          kind="primary"
+                          size="sm"
+                          renderIcon={UserFollow}
                           disabled={!effectiveCandidate}
                           onClick={() => {
                             if (!effectiveCandidate) return;
@@ -418,21 +449,19 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
                           }}
                         >
                           {t('addButton')}
-                        </button>
+                        </Button>
                       </div>
-                    </div>
-                  </>
-                ) : (
-                  <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                    {t('allHumansAlreadyMembers')}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+                    </>
+                  ) : (
+                    <p className="cb-wb-helper">{t('allHumansAlreadyMembers')}</p>
+                  )}
+                </div>
+              )}
+            </div>
+          </Layer>
         )}
-      </div>
-    </>
+      </Tile>
+    </div>
   );
 }
 

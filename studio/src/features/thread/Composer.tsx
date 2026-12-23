@@ -1,13 +1,4 @@
 import {
-  ArrowRight,
-  AtSign,
-  BellOff,
-  Eye,
-  Paperclip,
-  Quote,
-  Zap,
-} from 'lucide-react';
-import {
   useCallback,
   useEffect,
   useMemo,
@@ -16,6 +7,32 @@ import {
   type ChangeEvent,
   type KeyboardEvent,
 } from 'react';
+import {
+  Button,
+  ContentSwitcher,
+  DismissibleTag,
+  IconButton,
+  InlineNotification,
+  Layer,
+  OperationalTag,
+  Popover,
+  PopoverContent,
+  Switch,
+  Tag,
+} from '@carbon/react';
+import {
+  Add,
+  At,
+  Attachment as AttachmentIcon,
+  Checkmark,
+  Close,
+  Flash,
+  NotificationOff,
+  Quotes,
+  SendAlt,
+  View,
+  ViewOff,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -43,6 +60,7 @@ import type {
   WakeEntry,
   WorkspaceFile,
 } from '../../types/models';
+import './thread.scss';
 
 export interface ComposerProps {
   thread: Thread;
@@ -113,8 +131,8 @@ export function Composer({ thread }: ComposerProps) {
   const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = '24px';
-    const nextHeight = Math.min(196, Math.max(24, el.scrollHeight));
+    el.style.height = '32px';
+    const nextHeight = Math.min(192, Math.max(32, el.scrollHeight));
     el.style.height = `${nextHeight}px`;
   }, []);
 
@@ -129,7 +147,6 @@ export function Composer({ thread }: ComposerProps) {
     syncTextareaHeight();
   }, [draft, editorMode, syncTextareaHeight]);
 
-  // Focus composer without yanking .gl-scroll when user clicks Reply or Quote mid-thread
   useEffect(() => {
     if ((replyTarget || pendingQuotes.length > 0) && access.canTalk) {
       setEditorMode('write');
@@ -201,7 +218,6 @@ export function Composer({ thread }: ComposerProps) {
       !silentMode,
   );
 
-  // Build effective wire markdown (including stacked leading quote headers & implicit `@ ON` reply routing)
   const effectiveWireDraft = useMemo(() => {
     if (pendingQuotes.length > 0 && quoteMode === 'stacked') {
       const stacked = pendingQuotes
@@ -240,10 +256,6 @@ export function Composer({ thread }: ComposerProps) {
     [computeThreadWakePlan, thread, effectiveWireDraft],
   );
 
-  // Zero-Noise Wake Whisper entries:
-  // - Always show active/skipped agents (since LLM wakes spawn compute runs).
-  // - Show humans ONLY when explicitly @mentioned, explicitly replied-to (`replyTarget.author`), or manually muted,
-  //   keeping idle Direct Sends at 0px footer noise!
   const whisperAgents = useMemo(() => {
     if (
       pendingQuotes.length === 0 &&
@@ -282,32 +294,28 @@ export function Composer({ thread }: ComposerProps) {
   if (!access.canTalk) {
     return (
       <div className="dl-composer-wrap sc-dock-outer">
-        <div className="sc-dock-align">
-          <div className="gl-container">
-            <div className="gl-readonly-banner">
-              <div>
-                <strong>{t('readonlyTitle')}</strong> <IdentityBadge address={viewer} />{' '}
-                {access.project ? (
-                  <>
-                    {t('readonlyProjectBefore')} <strong>{access.project.name}</strong>{' '}
-                    {t('readonlyProjectMiddle')}{' '}
-                    <IdentityBadge address={access.project.creator} />
-                    {t('readonlyProjectAfter')}
-                  </>
-                ) : (
-                  t('readonlyNoProject')
-                )}
-              </div>
-              {access.project && (
-                <button
-                  type="button"
-                  className="btn-sm"
-                  onClick={() => openProjectDashboard(access.project!.id)}
-                >
-                  {t('openProjectPermissions')}
-                </button>
-              )}
-            </div>
+        <div className="cb-composer-inner">
+          <div className="cb-composer-readonly">
+            <InlineNotification
+              kind="info"
+              lowContrast
+              hideCloseButton
+              title={t('readonlyTitle')}
+              subtitle={
+                access.project
+                  ? `${formatVisibleAddress(viewer)} ${t('readonlyProjectBefore')} ${access.project.name} ${t('readonlyProjectMiddle')} ${formatVisibleAddress(access.project.creator)}${t('readonlyProjectAfter')}`
+                  : `${formatVisibleAddress(viewer)} ${t('readonlyNoProject')}`
+              }
+            />
+            {access.project && (
+              <Button
+                kind="tertiary"
+                size="sm"
+                onClick={() => openProjectDashboard(access.project!.id)}
+              >
+                {t('openProjectPermissions')}
+              </Button>
+            )}
           </div>
         </div>
       </div>
@@ -446,7 +454,9 @@ export function Composer({ thread }: ComposerProps) {
       setAttachOpen(false);
       if (typeof document !== 'undefined') {
         window.requestAnimationFrame(() => {
-          const scroller = document.querySelector<HTMLElement>('.gl-center > .gl-scroll');
+          const scroller = document.querySelector<HTMLElement>(
+            '.gl-center > .gl-scroll',
+          );
           if (scroller) {
             if (typeof scroller.scrollTo === 'function') {
               scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
@@ -508,9 +518,11 @@ export function Composer({ thread }: ComposerProps) {
     }
   };
 
-  const renderWhisperWakePill = (entry: WakeEntry, kind: 'wake' | 'notify') => {
-    const actionLabel = kind === 'wake' ? t('willWakeAction') : t('willNotifyAction');
+  const renderWhisperWakeTag = (entry: WakeEntry, kind: 'wake' | 'notify') => {
+    const actionLabel =
+      kind === 'wake' ? t('willWakeAction') : t('willNotifyAction');
     const visibleAddress = formatVisibleAddress(entry.address);
+    const visibleName = formatVisibleName(entry.address);
     const isReplyAuthorMuted =
       pendingQuotes.length === 0 &&
       replyTarget?.author === entry.address &&
@@ -525,12 +537,12 @@ export function Composer({ thread }: ComposerProps) {
         })} · ${t('skipTurnTooltip', { address: visibleAddress })}`;
 
     return (
-      <button
+      <OperationalTag
         key={entry.address}
-        type="button"
-        className={`sc-wake-pill${kind === 'wake' ? ' is-agent' : ''}${
-          entry.skipped ? ' is-skipped' : ''
-        }`}
+        size="sm"
+        type={entry.skipped ? 'gray' : kind === 'wake' ? 'purple' : 'blue'}
+        text={entry.skipped ? `+ ${visibleName}` : `${visibleName} ×`}
+        title={tooltip}
         onClick={() => {
           if (isReplyAuthorMuted && replyTarget) {
             setReplyTarget(thread.id, { ...replyTarget, pingAuthor: true });
@@ -538,14 +550,7 @@ export function Composer({ thread }: ComposerProps) {
             toggleSkipWakeTarget(thread.id, entry.address);
           }
         }}
-        title={tooltip}
-      >
-        <Avatar address={entry.address} size="xs" disablePopover />
-        <span>{formatVisibleName(entry.address)}</span>
-        <span className="sc-wake-x" aria-hidden="true">
-          {entry.skipped ? '+' : '\u00d7'}
-        </span>
-      </button>
+      />
     );
   };
 
@@ -563,446 +568,478 @@ export function Composer({ thread }: ComposerProps) {
           : t('composerPlaceholderDirect', { iid: thread.iid });
 
   const hasWhisperItems = whisperAgents.length > 0 || whisperHumans.length > 0;
+  const showModeSwitcher =
+    Boolean(draft.trim()) ||
+    pendingQuotes.length > 0 ||
+    editorMode === 'preview';
 
   return (
-    <div className="dl-composer-wrap sc-dock-outer">
-      <div className="sc-dock-align">
-        <div className="gl-container">
-          <div className={`sc-composer${silentMode ? ' is-silent-mode' : ''}`}>
-            {/* WYSIWYG Under-Avatar `╭─` / `├─` Elbow Stack for Multi-Quote or Single Reply */}
-            {pendingQuotes.length > 0 ? (
-              <div className="dl-refs-stack">
-                {pendingQuotes.map((q, idx) => {
-                  const posCls = idx === 0 ? 'is-first-ref' : 'is-mid-ref';
-                  const isLast = idx === pendingQuotes.length - 1;
-                  return (
-                    <div key={q.id} className={`dl-ref-row ${posCls}`}>
-                      <button
-                        type="button"
-                        className="dl-ref-trigger"
-                        onClick={() => setThreadFocusSeq(q.seq)}
-                        title={t('jumpToSeq', { seq: q.seq })}
-                      >
-                        <Avatar address={q.author} size="xs" disablePopover />
-                        <span className="dl-ref-author">{formatVisibleName(q.author)}</span>
-                        <span className="dl-ref-seq mono">#{q.seq}</span>
-                        <span className="dl-ref-quote-pill">
-                          <span className="dl-ref-quote-mark" aria-hidden="true">
-                            &ldquo;
-                          </span>
-                          <span className="dl-ref-snippet is-explicit-quote">
-                            {prettifyPlainTextMentions(q.excerpt, { mode: 'name-only' })}
-                          </span>
-                          <span className="dl-ref-quote-mark" aria-hidden="true">
-                            &rdquo;
-                          </span>
+    <Layer className="dl-composer-wrap sc-dock-outer">
+      <div className="cb-composer-inner">
+        <div
+          className={`cb-composer-shell${silentMode ? ' is-silent-mode' : ''}`}
+        >
+          {/* Under-avatar elbow stack for Multi-Quote or Single Reply */}
+          {pendingQuotes.length > 0 ? (
+            <div className="dl-refs-stack">
+              {pendingQuotes.map((q, idx) => {
+                const posCls = idx === 0 ? 'is-first-ref' : 'is-mid-ref';
+                const isLast = idx === pendingQuotes.length - 1;
+                return (
+                  <div key={q.id} className={`dl-ref-row ${posCls}`}>
+                    <button
+                      type="button"
+                      className="dl-ref-trigger"
+                      onClick={() => setThreadFocusSeq(q.seq)}
+                      title={t('jumpToSeq', { seq: q.seq })}
+                    >
+                      <Avatar address={q.author} size="xs" disablePopover />
+                      <span className="dl-ref-author">
+                        {formatVisibleName(q.author)}
+                      </span>
+                      <span className="dl-ref-seq mono">#{q.seq}</span>
+                      <span className="dl-ref-quote-pill">
+                        <span className="dl-ref-quote-mark" aria-hidden="true">
+                          &ldquo;
                         </span>
-                      </button>
-                      <div className="sc-ref-controls">
-                        {quoteMode === 'inline' && (
-                          <button
-                            type="button"
-                            className="sc-ref-mini-btn"
+                        <span className="dl-ref-snippet is-explicit-quote">
+                          {prettifyPlainTextMentions(q.excerpt, {
+                            mode: 'name-only',
+                          })}
+                        </span>
+                        <span className="dl-ref-quote-mark" aria-hidden="true">
+                          &rdquo;
+                        </span>
+                      </span>
+                    </button>
+                    <div className="cb-composer-ref-controls">
+                      {quoteMode === 'inline' && (
+                        <Button
+                          kind="ghost"
+                          size="sm"
+                          renderIcon={Add}
+                          onClick={() =>
+                            insertTextIntoComposer(
+                              thread.id,
+                              `${formatQuoteItemBlock(q)}\n\n`,
+                            )
+                          }
+                        >
+                          {t('insertQuoteAtCursor')}
+                        </Button>
+                      )}
+                      {isLast && (
+                        <>
+                          <Button
+                            kind="tertiary"
+                            size="sm"
                             onClick={() =>
-                              insertTextIntoComposer(
+                              setComposerQuoteMode(
                                 thread.id,
-                                `${formatQuoteItemBlock(q)}\n\n`,
+                                quoteMode === 'stacked' ? 'inline' : 'stacked',
+                                formatQuoteItemBlock,
                               )
                             }
+                            title={t('quoteModeSwitchTitle')}
                           >
-                            +{t('insertQuoteAtCursor')}
-                          </button>
-                        )}
-                        {isLast && (
-                          <>
-                            <button
-                              type="button"
-                              className="sc-ref-mini-btn is-active"
-                              onClick={() =>
-                                setComposerQuoteMode(
-                                  thread.id,
-                                  quoteMode === 'stacked' ? 'inline' : 'stacked',
-                                  formatQuoteItemBlock,
-                                )
-                              }
-                              title={t('quoteModeSwitchTitle')}
+                            {quoteMode === 'stacked'
+                              ? t('quoteModeStackedShort')
+                              : t('quoteModeInlineShort')}
+                          </Button>
+                          {pendingQuotes.length > 1 && (
+                            <Button
+                              kind="ghost"
+                              size="sm"
+                              onClick={() => clearComposerQuotes(thread.id)}
                             >
-                              {quoteMode === 'stacked'
-                                ? t('quoteModeStackedShort')
-                                : t('quoteModeInlineShort')}
-                            </button>
-                            {pendingQuotes.length > 1 && (
-                              <button
-                                type="button"
-                                className="sc-ref-mini-btn"
-                                onClick={() => clearComposerQuotes(thread.id)}
-                              >
-                                {t('clearAllQuotes')}
-                              </button>
-                            )}
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="sc-ref-mini-btn"
-                          onClick={() => removeComposerQuote(thread.id, q.id)}
-                          aria-label={t('removeQuoteAria', { seq: q.seq })}
-                          title={t('removeQuoteAria', { seq: q.seq })}
-                        >
-                          &times;
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : replyTarget ? (
-              <div className="dl-refs-stack">
-                <div className="dl-ref-row is-first-ref">
-                  <button
-                    type="button"
-                    className="dl-ref-trigger"
-                    onClick={() => setThreadFocusSeq(replyTarget.seq)}
-                    title={t('jumpToSeq', { seq: replyTarget.seq })}
-                  >
-                    <Avatar address={replyTarget.author} size="xs" disablePopover />
-                    <span className="dl-ref-author">
-                      {formatVisibleName(replyTarget.author)}
-                    </span>
-                    <span className="dl-ref-seq mono">#{replyTarget.seq}</span>
-                    {replySnippet && (
-                      <span className="dl-ref-quote-pill">
-                        <span className="dl-ref-snippet">{replySnippet}</span>
-                      </span>
-                    )}
-                    {replyTarget.seq === maxPostSeq && (
-                      <span className="sc-mode-whisper">
-                        &middot; {t('replyFlowAdjacentHint')}
-                      </span>
-                    )}
-                  </button>
-                  <div className="sc-ref-controls">
-                    {replyTarget.author !== viewer && (
-                      <button
-                        type="button"
-                        className={`sc-ping-pill${replyPingEnabled ? ' is-on' : ''}`}
-                        onClick={handleToggleReplyPing}
-                        title={t('replyPingTooltip', {
-                          name: formatVisibleName(replyTarget.author),
-                        })}
+                              {t('clearAllQuotes')}
+                            </Button>
+                          )}
+                        </>
+                      )}
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={t('removeQuoteAria', { seq: q.seq })}
+                        onClick={() => removeComposerQuote(thread.id, q.id)}
                       >
-                        {replyPingEnabled ? t('replyPingOn') : t('replyPingOff')}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="sc-ref-mini-btn"
-                      onClick={handlePromoteReplyToQuote}
-                      title={t('promoteReplyToQuoteTitle')}
-                    >
-                      <Quote size={10} aria-hidden="true" />
-                      <span>{t('promoteReplyToQuote')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="sc-ref-mini-btn"
-                      onClick={() => setReplyTarget(thread.id, null)}
-                      aria-label={t('clearReplyTarget')}
-                      title={t('clearReplyTarget')}
-                    >
-                      &times;
-                    </button>
+                        <Close size={16} />
+                      </IconButton>
+                    </div>
                   </div>
+                );
+              })}
+            </div>
+          ) : replyTarget ? (
+            <div className="dl-refs-stack">
+              <div className="dl-ref-row is-first-ref">
+                <button
+                  type="button"
+                  className="dl-ref-trigger"
+                  onClick={() => setThreadFocusSeq(replyTarget.seq)}
+                  title={t('jumpToSeq', { seq: replyTarget.seq })}
+                >
+                  <Avatar address={replyTarget.author} size="xs" disablePopover />
+                  <span className="dl-ref-author">
+                    {formatVisibleName(replyTarget.author)}
+                  </span>
+                  <span className="dl-ref-seq mono">#{replyTarget.seq}</span>
+                  {replySnippet && (
+                    <span className="dl-ref-quote-pill">
+                      <span className="dl-ref-snippet">{replySnippet}</span>
+                    </span>
+                  )}
+                  {replyTarget.seq === maxPostSeq && (
+                    <Tag type="cool-gray" size="sm">
+                      {t('replyFlowAdjacentHint')}
+                    </Tag>
+                  )}
+                </button>
+                <div className="cb-composer-ref-controls">
+                  {replyTarget.author !== viewer && (
+                    <Button
+                      kind={replyPingEnabled ? 'tertiary' : 'ghost'}
+                      size="sm"
+                      onClick={handleToggleReplyPing}
+                      title={t('replyPingTooltip', {
+                        name: formatVisibleName(replyTarget.author),
+                      })}
+                    >
+                      {replyPingEnabled ? t('replyPingOn') : t('replyPingOff')}
+                    </Button>
+                  )}
+                  <Button
+                    kind="ghost"
+                    size="sm"
+                    renderIcon={Quotes}
+                    onClick={handlePromoteReplyToQuote}
+                    title={t('promoteReplyToQuoteTitle')}
+                  >
+                    {t('promoteReplyToQuote')}
+                  </Button>
+                  <IconButton
+                    kind="ghost"
+                    size="sm"
+                    label={t('clearReplyTarget')}
+                    onClick={() => setReplyTarget(thread.id, null)}
+                  >
+                    <Close size={16} />
+                  </IconButton>
                 </div>
               </div>
-            ) : null}
+            </div>
+          ) : null}
 
-            <div className="dl-row">
-              <div className="dl-avatar-col">
-                <Avatar address={viewer} size="sm" disablePopover />
-              </div>
+          <div className="dl-row">
+            <div className="dl-avatar-col">
+              <Avatar address={viewer} size="sm" disablePopover />
+            </div>
 
-              <div className="dl-main-col">
-                <div ref={capsuleRef} className="sc-capsule">
-                  {mentionQuery !== null &&
-                    (mentionMatches.length > 0 || activeAgentCount === 0) && (
-                      <div className="sc-up-popover">
-                        {activeAgentCount === 0 && (
-                          <div className="gl-mention-empty-spawn">
-                            <div>
-                              <strong>{t('mentionEmptyNoAgentsTitle')}</strong>
-                              <div className="gl-mention-empty-desc">
-                                {t('mentionEmptyNoAgentsDesc')}
-                              </div>
+            <div className="dl-main-col">
+              <div ref={capsuleRef} className="sc-capsule">
+                {mentionQuery !== null &&
+                  (mentionMatches.length > 0 || activeAgentCount === 0) && (
+                    <div
+                      className="cb-mention-popover"
+                      role="listbox"
+                      aria-label={t('btnMention')}
+                    >
+                      {activeAgentCount === 0 && (
+                        <div className="cb-mention-empty">
+                          <div>
+                            <div className="cb-mention-empty-title">
+                              {t('mentionEmptyNoAgentsTitle')}
                             </div>
-                            <button
-                              type="button"
-                              className="btn-sm btn-confirm"
-                              onClick={(e) => {
-                                const anchor = e.currentTarget;
-                                setMentionQuery(null);
-                                void spawnAndOpenAgentProfile(anchor, {
-                                  originThreadId: thread.id,
-                                  onSpawned: (created) =>
-                                    handleInsertMention(created.address),
-                                });
-                              }}
-                            >
-                              {t('mentionEmptySpawnBtn')}
-                            </button>
+                            <div className="cb-mention-empty-desc">
+                              {t('mentionEmptyNoAgentsDesc')}
+                            </div>
                           </div>
-                        )}
-                        {mentionMatches.map((id) => (
-                          <button
-                            key={id.address}
-                            type="button"
-                            className="mention-option"
-                            onClick={() => handleInsertMention(id.address)}
+                          <Button
+                            kind="primary"
+                            size="sm"
+                            onClick={(e) => {
+                              const anchor = e.currentTarget;
+                              setMentionQuery(null);
+                              void spawnAndOpenAgentProfile(anchor, {
+                                originThreadId: thread.id,
+                                onSpawned: (created) =>
+                                  handleInsertMention(created.address),
+                              });
+                            }}
                           >
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 8,
-                                minWidth: 0,
-                              }}
-                            >
-                              <Avatar address={id.address} size="xs" disablePopover />
-                              <IdentityBadge
-                                address={id.address}
-                                alwaysFull
-                                disablePopover
-                              />
-                              {id.kind === 'agent' && id.originThreadId === thread.id && (
-                                <span className="gl-mention-origin-badge">
-                                  {t('mentionOriginThreadBadge')}
-                                </span>
-                              )}
-                            </span>
-                            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                              {id.kind === 'agent'
-                                ? `${id.harness ?? tc('kindAgent')} · ${id.model ?? ''}`
-                                : id.displayName}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                  {attachOpen && (
-                    <div className="sc-up-popover is-right">
-                      {workspaceFiles.length === 0 ? (
-                        <div
-                          style={{
-                            padding: '6px 10px',
-                            fontSize: 12,
-                            color: 'var(--text-muted)',
-                          }}
-                        >
-                          {t('noWorkspaceFiles')}
+                            {t('mentionEmptySpawnBtn')}
+                          </Button>
                         </div>
-                      ) : (
-                        workspaceFiles.map((wf) => {
-                          const alreadyAttached = attachments.some(
-                            (a) => a.path === wf.path,
-                          );
-                          return (
-                            <button
-                              key={wf.path}
-                              type="button"
-                              className={`viewer-menu-item${alreadyAttached ? ' active' : ''}`}
-                              onClick={() => handleAttachWorkspaceFile(wf)}
-                            >
-                              <code
-                                className="mono"
-                                style={{
-                                  fontSize: 12,
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                }}
-                              >
-                                chobits-file://{wf.path}
-                              </code>
-                            </button>
-                          );
-                        })
                       )}
-                    </div>
-                  )}
-
-                  {attachments.length > 0 && (
-                    <div className="sc-atts-inline">
-                      {attachments.map((att) => (
-                        <span key={att.uri} className="sc-att-pill">
-                          <code className="mono">{att.path}</code>
-                          <button
-                            type="button"
-                            onClick={() => removeComposerAttachment(thread.id, att.uri)}
-                            aria-label={t('removeAttachmentAria', { path: att.path })}
-                            title={t('removeAttachmentAria', { path: att.path })}
-                          >
-                            &times;
-                          </button>
-                        </span>
+                      {mentionMatches.map((id) => (
+                        <button
+                          key={id.address}
+                          type="button"
+                          role="option"
+                          aria-selected={false}
+                          className="cb-mention-option"
+                          onClick={() => handleInsertMention(id.address)}
+                        >
+                          <span className="cb-mention-option-main">
+                            <Avatar
+                              address={id.address}
+                              size="xs"
+                              disablePopover
+                            />
+                            <IdentityBadge
+                              address={id.address}
+                              alwaysFull
+                              disablePopover
+                            />
+                            {id.kind === 'agent' &&
+                              id.originThreadId === thread.id && (
+                                <Tag type="purple" size="sm">
+                                  {t('mentionOriginThreadBadge')}
+                                </Tag>
+                              )}
+                          </span>
+                          <span className="cb-mention-option-meta">
+                            {id.kind === 'agent'
+                              ? `${id.harness ?? tc('kindAgent')} · ${id.model ?? ''}`
+                              : id.displayName}
+                          </span>
+                        </button>
                       ))}
                     </div>
                   )}
 
-                  {editorMode === 'preview' && (
-                    <div className="sc-preview-live gl-note-body">
-                      {effectiveWireDraft.trim() ? (
-                        <MarkdownBody
-                          text={effectiveWireDraft}
-                          attachments={attachments}
-                          mode="streaming"
-                          onOpenFile={(path) => openAttachmentInEditor(thread.id, path)}
-                          onJumpSeq={(seq) => setThreadFocusSeq(seq)}
-                          onOpenChain={(seq) => setThreadFocusSeq(seq)}
-                          openChainLabel={t('viewChain')}
-                        />
-                      ) : (
-                        <span style={{ color: 'var(--text-muted)' }}>
-                          {t('previewEmpty')}
-                        </span>
-                      )}
+                {showModeSwitcher && (
+                  <div className="cb-composer-top-bar">
+                    <div className="cb-composer-mode-switcher">
+                      <ContentSwitcher
+                        size="sm"
+                        selectedIndex={editorMode === 'preview' ? 1 : 0}
+                        onChange={(ev) => {
+                          if (ev.name === 'write' || ev.name === 'preview') {
+                            setEditorMode(ev.name);
+                          }
+                        }}
+                      >
+                        <Switch name="write" text={t('tabWrite')} />
+                        <Switch name="preview" text={t('tabPreview')} />
+                      </ContentSwitcher>
                     </div>
-                  )}
+                    {silentMode && (
+                      <Tag type="warm-gray" size="sm" renderIcon={NotificationOff}>
+                        {t('silentModeLabel')}
+                      </Tag>
+                    )}
+                  </div>
+                )}
 
-                  <div className="sc-input-row">
+                {attachments.length > 0 && (
+                  <div className="cb-composer-atts">
+                    {attachments.map((att) => (
+                      <DismissibleTag
+                        key={att.uri}
+                        size="sm"
+                        type="cool-gray"
+                        text={att.path}
+                        title={t('removeAttachmentAria', { path: att.path })}
+                        dismissTooltipLabel={t('removeAttachmentAria', {
+                          path: att.path,
+                        })}
+                        onClose={() =>
+                          removeComposerAttachment(thread.id, att.uri)
+                        }
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {editorMode === 'preview' && (
+                  <div className="cb-composer-preview">
+                    {effectiveWireDraft.trim() ? (
+                      <MarkdownBody
+                        text={effectiveWireDraft}
+                        attachments={attachments}
+                        mode="streaming"
+                        onOpenFile={(path) =>
+                          openAttachmentInEditor(thread.id, path)
+                        }
+                        onJumpSeq={(seq) => setThreadFocusSeq(seq)}
+                        onOpenChain={(seq) => setThreadFocusSeq(seq)}
+                        openChainLabel={t('viewChain')}
+                      />
+                    ) : (
+                      <span className="cb-composer-preview-empty">
+                        {t('previewEmpty')}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="cb-composer-input-row">
+                  <div className="gl-editor-body">
                     <textarea
                       ref={textareaRef}
-                      className="sc-textarea"
+                      className="cb-composer-textarea"
                       rows={1}
+                      aria-label={placeholderText}
                       value={draft}
                       onChange={handleDraftChange}
                       onKeyDown={handleKeyDown}
                       placeholder={placeholderText}
                     />
+                  </div>
 
-                    <div className="sc-tools">
-                      <button
-                        type="button"
-                        className={`sc-tool-btn${mentionQuery !== null ? ' is-active' : ''}`}
-                        onClick={() => {
-                          setAttachOpen(false);
-                          setMentionQuery((q) => (q === null ? '' : null));
-                        }}
-                        title={t('btnMention')}
-                        aria-label={t('btnMention')}
-                      >
-                        <AtSign size={14} aria-hidden="true" />
-                      </button>
+                  <div className="cb-composer-tools">
+                    <IconButton
+                      kind={mentionQuery !== null ? 'tertiary' : 'ghost'}
+                      size="sm"
+                      label={t('btnMention')}
+                      onClick={() => {
+                        setAttachOpen(false);
+                        setMentionQuery((q) => (q === null ? '' : null));
+                      }}
+                    >
+                      <At size={16} />
+                    </IconButton>
 
-                      <button
-                        type="button"
-                        className={`sc-tool-btn${
-                          attachOpen || attachments.length > 0 ? ' is-active' : ''
-                        }`}
+                    <Popover
+                      open={attachOpen}
+                      align="top-end"
+                      onRequestClose={() => setAttachOpen(false)}
+                    >
+                      <IconButton
+                        kind={
+                          attachOpen || attachments.length > 0
+                            ? 'tertiary'
+                            : 'ghost'
+                        }
+                        size="sm"
+                        label={t('btnAttachWorkspaceFile')}
                         onClick={() => {
                           setMentionQuery(null);
                           setAttachOpen((v) => !v);
                         }}
-                        title={t('btnAttachWorkspaceFile')}
-                        aria-label={t('btnAttachWorkspaceFile')}
                       >
-                        <Paperclip size={14} aria-hidden="true" />
-                      </button>
+                        <AttachmentIcon size={16} />
+                      </IconButton>
+                      <PopoverContent>
+                        <div className="cb-attach-popover-content">
+                          {workspaceFiles.length === 0 ? (
+                            <div className="cb-empty-hint">
+                              {t('noWorkspaceFiles')}
+                            </div>
+                          ) : (
+                            workspaceFiles.map((wf) => {
+                              const alreadyAttached = attachments.some(
+                                (a) => a.path === wf.path,
+                              );
+                              return (
+                                <button
+                                  key={wf.path}
+                                  type="button"
+                                  className={`cb-attach-option${alreadyAttached ? ' is-active' : ''}`}
+                                  onClick={() => handleAttachWorkspaceFile(wf)}
+                                >
+                                  <code className="cb-attach-path mono">
+                                    chobits-file://{wf.path}
+                                  </code>
+                                  {alreadyAttached && (
+                                    <Checkmark size={14} aria-hidden="true" />
+                                  )}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
 
-                      {(Boolean(draft.trim()) ||
-                        pendingQuotes.length > 0 ||
-                        editorMode === 'preview') && (
-                        <button
-                          type="button"
-                          className={`sc-tool-btn${
-                            editorMode === 'preview' ? ' is-active' : ''
-                          }`}
-                          onClick={() =>
-                            setEditorMode((m) => (m === 'write' ? 'preview' : 'write'))
-                          }
-                          title={t('togglePreviewTitle')}
-                          aria-label={t('togglePreviewTitle')}
-                        >
-                          <Eye size={14} aria-hidden="true" />
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className={`sc-tool-btn${silentMode ? ' is-silent-on' : ''}`}
-                        onClick={() => setSilentMode((v) => !v)}
-                        title={t('silentModeTitle')}
-                        aria-label={t('silentModeTitle')}
-                        aria-pressed={silentMode}
+                    {showModeSwitcher && (
+                      <IconButton
+                        kind={editorMode === 'preview' ? 'tertiary' : 'ghost'}
+                        size="sm"
+                        label={t('togglePreviewTitle')}
+                        onClick={() =>
+                          setEditorMode((m) =>
+                            m === 'write' ? 'preview' : 'write',
+                          )
+                        }
                       >
-                        <BellOff size={13} aria-hidden="true" />
-                        {silentMode && <span>{t('silentModeLabel')}</span>}
-                      </button>
+                        {editorMode === 'preview' ? (
+                          <ViewOff size={16} />
+                        ) : (
+                          <View size={16} />
+                        )}
+                      </IconButton>
+                    )}
 
-                      <button
-                        type="button"
-                        className={`sc-send-btn${canSubmit ? ' is-ready' : ''}${
-                          silentMode ? ' is-silent' : ''
-                        }`}
-                        disabled={!canSubmit}
-                        onClick={() => handleSubmit(false)}
-                        title={t('sendMessage')}
-                        aria-label={t('sendMessage')}
-                      >
-                        <ArrowRight size={14} aria-hidden="true" />
-                      </button>
-                    </div>
+                    <IconButton
+                      kind={silentMode ? 'tertiary' : 'ghost'}
+                      size="sm"
+                      label={t('silentModeTitle')}
+                      aria-pressed={silentMode}
+                      onClick={() => setSilentMode((v) => !v)}
+                    >
+                      <NotificationOff size={16} />
+                    </IconButton>
+
+                    <Button
+                      kind="primary"
+                      size="sm"
+                      renderIcon={SendAlt}
+                      disabled={!canSubmit}
+                      onClick={() => handleSubmit(false)}
+                    >
+                      {t('sendMessage')}
+                    </Button>
                   </div>
                 </div>
-
-                {/* Zero-Noise Wake / Routing Whisper Row (0px when idle & no wakes) */}
-                {silentMode ? (
-                  <div className="sc-whisper">
-                    <div className="sc-whisper-left is-silent-notice">
-                      <BellOff size={11} aria-hidden="true" />
-                      <span>{t('silentWhisperNotice')}</span>
-                    </div>
-                    <span className="sc-whisper-hint">{t('silentWhisperShortcut')}</span>
-                  </div>
-                ) : hasWhisperItems ? (
-                  <div className="sc-whisper">
-                    <div className="sc-whisper-left">
-                      {whisperAgents.length > 0 && (
-                        <>
-                          <span className="sc-whisper-tag">
-                            <Zap size={11} aria-hidden="true" />
-                            <span>{t('wakesWhisperLabel')}</span>
-                          </span>
-                          {whisperAgents.map((entry) =>
-                            renderWhisperWakePill(entry, 'wake'),
-                          )}
-                        </>
-                      )}
-                      {whisperAgents.length > 0 && whisperHumans.length > 0 && (
-                        <span className="gl-wake-sep" aria-hidden="true">
-                          &middot;
-                        </span>
-                      )}
-                      {whisperHumans.length > 0 && (
-                        <>
-                          <span className="sc-whisper-tag">
-                            {t('pingsWhisperLabel')}
-                          </span>
-                          {whisperHumans.map((entry) =>
-                            renderWhisperWakePill(entry, 'notify'),
-                          )}
-                        </>
-                      )}
-                    </div>
-                    <span className="sc-whisper-hint">
-                      {t('composerShortcutWhisper')}
-                    </span>
-                  </div>
-                ) : null}
               </div>
+
+              {/* Wake-plan preview bar */}
+              {silentMode ? (
+                <div className="cb-whisper-bar">
+                  <div className="cb-whisper-left is-silent-notice">
+                    <NotificationOff size={14} aria-hidden="true" />
+                    <span>{t('silentWhisperNotice')}</span>
+                  </div>
+                  <span className="cb-whisper-hint">
+                    {t('silentWhisperShortcut')}
+                  </span>
+                </div>
+              ) : hasWhisperItems ? (
+                <div className="cb-whisper-bar">
+                  <div className="cb-whisper-left">
+                    {whisperAgents.length > 0 && (
+                      <>
+                        <span className="cb-whisper-label">
+                          <Flash size={14} aria-hidden="true" />
+                          <span>{t('wakesWhisperLabel')}</span>
+                        </span>
+                        {whisperAgents.map((entry) =>
+                          renderWhisperWakeTag(entry, 'wake'),
+                        )}
+                      </>
+                    )}
+                    {whisperHumans.length > 0 && (
+                      <>
+                        <span className="cb-whisper-label">
+                          {t('pingsWhisperLabel')}
+                        </span>
+                        {whisperHumans.map((entry) =>
+                          renderWhisperWakeTag(entry, 'notify'),
+                        )}
+                      </>
+                    )}
+                  </div>
+                  <span className="cb-whisper-hint">
+                    {t('composerShortcutWhisper')}
+                  </span>
+                </div>
+              ) : null}
             </div>
           </div>
         </div>
       </div>
-    </div>
+    </Layer>
   );
 }

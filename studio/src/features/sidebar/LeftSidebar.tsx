@@ -1,33 +1,40 @@
-import { useState, type CSSProperties, type DragEvent, type ReactNode } from 'react';
 import {
+  useState,
+  type CSSProperties,
+  type ComponentType,
+  type DragEvent,
+  type ReactNode,
+} from 'react';
+import { Button, IconButton, Layer, Search, Tag, TextInput } from '@carbon/react';
+import {
+  Add,
   Archive,
-  BookOpen,
+  Book,
   Bookmark,
-  Bug,
+  Chat,
   ChevronDown,
   ChevronRight,
-  Code2,
-  Cpu,
-  FilePenLine,
-  Flame,
+  Chip,
+  Code,
+  ColorPalette,
+  Debug,
+  Document,
+  Earth,
+  Edit,
+  Fire,
   Folder,
-  FolderKanban,
+  FolderAdd,
+  FolderDetails,
   FolderOpen,
-  FolderPlus,
-  Globe,
-  Inbox,
-  MessageSquare,
-  Palette,
-  Pencil,
+  InProgress,
+  MagicWand,
   Pin,
-  Search,
-  Shield,
-  Sparkles,
+  PinFilled,
+  Security,
   Star,
   Terminal,
-  Trash2,
-  type LucideIcon,
-} from 'lucide-react';
+  TrashCan,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { isVirtualDirDescendantHelper } from '../../api/studioStore';
 import { Avatar } from '../../components/Avatar';
@@ -43,31 +50,33 @@ import type {
   VirtualThreadDirectory,
 } from '../../types/models';
 
-const VDIR_ICON_OPTIONS: readonly { key: VirtualDirIconKey; Icon: LucideIcon }[] = [
+type CarbonIconComp = ComponentType<{ size?: number; style?: CSSProperties; className?: string }>;
+
+const VDIR_ICON_OPTIONS: readonly { key: VirtualDirIconKey; Icon: CarbonIconComp }[] = [
   { key: 'folder', Icon: Folder },
   { key: 'star', Icon: Star },
   { key: 'bookmark', Icon: Bookmark },
-  { key: 'cpu', Icon: Cpu },
+  { key: 'cpu', Icon: Chip },
   { key: 'terminal', Icon: Terminal },
-  { key: 'code', Icon: Code2 },
-  { key: 'bug', Icon: Bug },
-  { key: 'shield', Icon: Shield },
+  { key: 'code', Icon: Code },
+  { key: 'bug', Icon: Debug },
+  { key: 'shield', Icon: Security },
   { key: 'archive', Icon: Archive },
-  { key: 'book', Icon: BookOpen },
-  { key: 'flame', Icon: Flame },
-  { key: 'sparkles', Icon: Sparkles },
+  { key: 'book', Icon: Book },
+  { key: 'flame', Icon: Fire },
+  { key: 'sparkles', Icon: MagicWand },
 ];
 
 const VDIR_COLOR_OPTIONS: readonly (string | null)[] = [
   null,
-  '#3b82f6',
-  '#6366f1',
-  '#a855f7',
-  '#ec4899',
-  '#ef4444',
-  '#f59e0b',
-  '#10b981',
-  '#14b8a6',
+  '#0f62fe',
+  '#4589ff',
+  '#8a3ffc',
+  '#d02670',
+  '#da1e28',
+  '#f1c21b',
+  '#24a148',
+  '#009d9a',
 ];
 
 const DRAFTS_FOLDER_ID = '__drafts__';
@@ -94,7 +103,7 @@ function serializeDragPayload(dt: DataTransfer | null, payload: DragItemPayload)
     dt.setData(VDIR_DRAG_MIME, encoded);
     dt.setData('text/plain', `${VDIR_DRAG_PREFIX}${encoded}`);
   } catch {
-    // Some synthetic DragEvent implementations throw on setData
+    // Ignore synthetic DragEvent environments
   }
 }
 
@@ -113,13 +122,15 @@ function readDragPayload(
       }
       const plainVal = dt.getData('text/plain');
       if (plainVal.startsWith(VDIR_DRAG_PREFIX)) {
-        const parsed = JSON.parse(plainVal.slice(VDIR_DRAG_PREFIX.length)) as Partial<DragItemPayload>;
+        const parsed = JSON.parse(
+          plainVal.slice(VDIR_DRAG_PREFIX.length),
+        ) as Partial<DragItemPayload>;
         if ((parsed.kind === 'thread' || parsed.kind === 'dir') && typeof parsed.id === 'string') {
           return { kind: parsed.kind, id: parsed.id };
         }
       }
     } catch {
-      // Ignore malformed transfer data and fall back to state
+      // Fall back to state
     }
   }
   return fallback;
@@ -137,11 +148,9 @@ function renderFolderIcon(
       : (VDIR_ICON_OPTIONS.find((opt) => opt.key === iconKey)?.Icon ?? Folder);
   return (
     <IconComp
-      size={14}
-      className="gl-vdir-icon"
-      data-dir-icon={iconKey}
-      style={color ? { color } : undefined}
-      aria-hidden="true"
+      size={16}
+      className="cb-vdir-folder-icon"
+      style={color ? ({ '--vdir-color': color } as CSSProperties) : undefined}
     />
   );
 }
@@ -399,38 +408,42 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
   const renderInlineCreateForm = (parentId: string | null, depth: number) => {
     if (creatingParentId !== parentId) return null;
     return (
-      <form
-        className="gl-vdir-inline-form"
-        style={{ paddingLeft: `${12 + depth * 12}px` }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          commitCreateFolder();
-        }}
-      >
-        <input
-          type="text"
-          value={newFolderName}
-          placeholder={t('sidebarFolderNamePlaceholder')}
-          autoFocus
-          onChange={(e) => setNewFolderName(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              setCreatingParentId(undefined);
-              setNewFolderName('');
-            }
+      <Layer>
+        <form
+          className="cb-vdir-inline-form"
+          style={{ '--vdir-indent': `${depth * 12}px` } as CSSProperties}
+          onSubmit={(e) => {
+            e.preventDefault();
+            commitCreateFolder();
           }}
-        />
-        <button type="submit" className="btn-sm btn-confirm" disabled={!newFolderName.trim()}>
-          {t('sidebarCreateConfirm')}
-        </button>
-      </form>
+        >
+          <TextInput
+            id={`vdir-create-${parentId ?? 'root'}`}
+            size="sm"
+            labelText={t('sidebarFolderNamePlaceholder')}
+            hideLabel
+            value={newFolderName}
+            placeholder={t('sidebarFolderNamePlaceholder')}
+            autoFocus
+            onChange={(e) => setNewFolderName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setCreatingParentId(undefined);
+                setNewFolderName('');
+              }
+            }}
+          />
+          <Button type="submit" size="sm" disabled={!newFolderName.trim()}>
+            {t('sidebarCreateConfirm')}
+          </Button>
+        </form>
+      </Layer>
     );
   };
 
   const renderThreadRow = ({ thread, proj }: RankedThreadEntry, depth: number): ReactNode => {
     const isActive = centerView === 'thread' && thread.id === activeThreadId;
-    const isDraggingThread = dragItem?.kind === 'thread' && dragItem.id === thread.id;
     const access = getThreadAccess(thread);
     const unread = getUnreadCountForThread(thread);
     const postCount = thread.items.filter((i) => i.type === 'post').length;
@@ -444,72 +457,14 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
     const canOpenProj = proj !== null && canViewProject(proj);
     const userPinned = isThreadUserPinned(thread.id);
     const isClosed = thread.status === 'closed';
-    const unreadTitle =
-      unread === 1
-        ? t('unreadCountOne', { count: unread })
-        : t('unreadCountMany', { count: unread });
-
-    const hoverActions = (
-      <span className="gl-row-hover-actions">
-        <span
-          role="button"
-          tabIndex={0}
-          data-archive-thread-btn={thread.id}
-          aria-label={t('sidebarArchiveThreadTitle')}
-          title={t('sidebarArchiveThreadTitle')}
-          className="gl-user-pin-btn"
-          onClick={(e) => {
-            e.stopPropagation();
-            toggleUserThreadArchived(thread.id);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              e.stopPropagation();
-              toggleUserThreadArchived(thread.id);
-            }
-          }}
-        >
-          <Archive size={12} aria-hidden="true" />
-        </span>
-        <span
-          role="button"
-          tabIndex={0}
-          aria-pressed={userPinned}
-          aria-label={
-            userPinned ? t('sidebarUnpinThreadTitle') : t('sidebarPinThreadTitle')
-          }
-          title={userPinned ? t('sidebarUnpinThreadTitle') : t('sidebarPinThreadTitle')}
-          className={`gl-user-pin-btn ${userPinned ? 'is-pinned' : ''}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            toggleUserThreadPinned(thread.id);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              e.stopPropagation();
-              toggleUserThreadPinned(thread.id);
-            }
-          }}
-        >
-          <Pin size={12} aria-hidden="true" />
-        </span>
-      </span>
-    );
 
     return (
-      <button
+      <div
         key={thread.id}
-        type="button"
+        className="cb-thread-row-wrap"
         draggable
         data-thread-id={thread.id}
         data-thread-status={thread.status}
-        className={`gl-issue-row ${isActive ? 'active' : ''}${
-          isClosed ? ' is-closed' : ''
-        }${isDraggingThread ? ' is-dragging' : ''}`}
-        style={{ paddingLeft: `${12 + Math.min(depth, 3) * 8}px` }}
-        onClick={() => openThread(thread.id)}
         onDragStart={(e) => {
           e.stopPropagation();
           const payload: DragItemPayload = { kind: 'thread', id: thread.id };
@@ -518,141 +473,103 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
         }}
         onDragEnd={clearDragState}
       >
-        {isClosed ? (
-          <div className="gl-issue-row-compact">
-            <div className="gl-issue-row-title" title={thread.title}>
+        <button
+          type="button"
+          className={`cb-nav-item is-thread-card${isActive ? ' is-active' : ''}${
+            isClosed ? ' is-closed' : ''
+          }`}
+          style={{ '--nav-indent': `${Math.min(depth, 3) * 10}px` } as CSSProperties}
+          onClick={() => openThread(thread.id)}
+        >
+          <div className="cb-row-between">
+            <span className="cb-nav-item-main" title={thread.title}>
+              {userPinned && <PinFilled size={12} className="cb-pin-inline" aria-hidden="true" />}
               {thread.title}
-            </div>
-            <div className="gl-issue-row-compact-right">
-              {unread > 0 && (
-                <span
-                  className="gl-msg-count is-new"
-                  title={unreadTitle}
-                  aria-label={unreadTitle}
-                >
-                  <MessageSquare size={11} aria-hidden="true" />
-                  <span>{unread}</span>
-                </span>
-              )}
-              <span className="gl-badge closed gl-closed-silent-badge">
-                {tc('statusClosed')}
-              </span>
-              {hoverActions}
-            </div>
-          </div>
-        ) : (
-          <>
-            <div className="gl-issue-row-head">
-              <div className="gl-issue-row-title">{thread.title}</div>
-              {hoverActions}
-            </div>
+            </span>
 
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 5,
-                flexWrap: 'wrap',
-              }}
-            >
-              {thread.projectId !== null && proj && (
-                <span
-                  role={canOpenProj ? 'button' : undefined}
-                  tabIndex={canOpenProj ? 0 : undefined}
-                  className={`gl-project-pill ${canOpenProj ? 'is-clickable' : ''}`}
-                  title={
-                    canOpenProj
-                      ? t('sidebarOpenProjectTitle', { name: proj.name })
-                      : proj.name
-                  }
-                  onClick={(e) => {
-                    if (!canOpenProj) return;
-                    e.stopPropagation();
-                    openProjectDashboard(proj.id);
-                  }}
-                  onKeyDown={(e) => {
-                    if (!canOpenProj) return;
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
+            <span className="cb-nav-item-meta">
+              {runningCount > 0 && (
+                <InProgress
+                  size={14}
+                  className="cb-running-icon"
+                  aria-label={tc('runRunning')}
+                />
+              )}
+              {unread > 0 && (
+                <Tag size="sm" type="blue">
+                  {unread}
+                </Tag>
+              )}
+              {isClosed && (
+                <Tag size="sm" type="gray">
+                  {tc('statusClosed')}
+                </Tag>
+              )}
+            </span>
+          </div>
+
+          {!isClosed && (
+            <div className="cb-thread-subrow">
+              <span className="mono cb-flex-1-truncate">
+                #{thread.iid} · {postCount}
+                {proj ? ` · ${proj.name}` : ''}
+                {!access.canTalk ? ` · ${tc('permRead')}` : ''}
+              </span>
+
+              <span className="cb-nav-item-meta">
+                {canOpenProj && proj && (
+                  <span
+                    role="button"
+                    tabIndex={0}
+                    className="cb-proj-jump"
+                    title={t('sidebarOpenProjectTitle', { name: proj.name })}
+                    onClick={(e) => {
                       e.stopPropagation();
                       openProjectDashboard(proj.id);
-                    }
-                  }}
-                >
-                  <FolderKanban size={11} aria-hidden="true" />
-                  <span>{proj.name}</span>
-                </span>
-              )}
-
-              <span
-                className="gl-badge open"
-                style={{ padding: '0 6px', fontSize: 10.5 }}
-              >
-                {tc('statusOpen')}
-              </span>
-
-              {!access.canTalk && (
-                <span
-                  className="gl-badge warn"
-                  style={{ padding: '0 6px', fontSize: 10.5 }}
-                >
-                  {tc('permRead')}
-                </span>
-              )}
-            </div>
-
-            <div className="gl-issue-row-meta">
-              <span className="mono">
-                #{thread.iid} ·{' '}
-                {postCount === 1
-                  ? t('messageCountOne', { count: postCount })
-                  : t('messageCountMany', { count: postCount })}
-              </span>
-
-              <div
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                }}
-              >
-                {runningCount > 0 && (
-                  <span
-                    className="gl-left-silent-running"
-                    data-running-count={runningCount}
-                    title={tc('runRunning')}
-                    aria-label={tc('runRunning')}
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        openProjectDashboard(proj.id);
+                      }
+                    }}
                   >
-                    <span className="gl-silent-dots" aria-hidden="true">
-                      <span />
-                      <span />
-                      <span />
-                    </span>
-                    {runningCount > 1 && <span>{runningCount}</span>}
-                  </span>
-                )}
-                {unread > 0 && (
-                  <span
-                    className="gl-msg-count is-new"
-                    title={unreadTitle}
-                    aria-label={unreadTitle}
-                  >
-                    <MessageSquare size={12} aria-hidden="true" />
-                    <span>{unread}</span>
+                    <FolderDetails size={12} aria-hidden="true" />
                   </span>
                 )}
                 {subscribedAddrs.length > 0 && (
                   <span className="avatar-stack">
                     {subscribedAddrs.map((addr) => (
-                      <Avatar key={addr} address={addr} size="xs" />
+                      <Avatar key={addr} address={addr} size="xs" disablePopover />
                     ))}
                   </span>
                 )}
-              </div>
+              </span>
             </div>
-          </>
-        )}
-      </button>
+          )}
+        </button>
+
+        <div className="cb-thread-quick-actions">
+          <IconButton
+            kind="ghost"
+            size="sm"
+            label={userPinned ? t('sidebarUnpinThreadTitle') : t('sidebarPinThreadTitle')}
+            onClick={() => toggleUserThreadPinned(thread.id)}
+          >
+            {userPinned ? <PinFilled size={14} /> : <Pin size={14} />}
+          </IconButton>
+          <IconButton
+            kind="ghost"
+            size="sm"
+            label={t('sidebarArchiveThreadTitle')}
+            data-archive-thread-btn={thread.id}
+            onClick={() => toggleUserThreadArchived(thread.id)}
+          >
+            <Archive size={14} />
+          </IconButton>
+        </div>
+      </div>
     );
   };
 
@@ -662,26 +579,14 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
     const totalCount = getSubtreeThreadCount(dir.id);
     const isExpanded = trimmedQuery ? true : !dir.collapsed;
     const isDropTarget = dropTarget?.kind === 'dir' && dropTarget.id === dir.id;
-    const isDraggingSelf = dragItem?.kind === 'dir' && dragItem.id === dir.id;
     const isRenaming = renamingDirId === dir.id;
     const isStyling = stylingDirId === dir.id;
 
     return (
-      <div
-        key={dir.id}
-        className={`gl-vdir-node${isDraggingSelf ? ' is-dragging' : ''}`}
-        data-vdir-id={dir.id}
-      >
+      <div key={dir.id} data-vdir-id={dir.id}>
         <div
-          className={`gl-vdir-head${dir.color ? ' has-color' : ''}${
-            isDropTarget ? ' is-drop-target' : ''
-          }`}
-          style={
-            {
-              paddingLeft: `${12 + depth * 12}px`,
-              ...(dir.color ? { '--vdir-accent': dir.color } : {}),
-            } as CSSProperties
-          }
+          className={`cb-vdir-row${isDropTarget ? ' is-drop-target' : ''}`}
+          style={{ '--vdir-indent': `${depth * 12}px` } as CSSProperties}
           draggable={!isRenaming && !isStyling}
           onDragStart={(e) => {
             e.stopPropagation();
@@ -705,160 +610,147 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
           onDrop={(e) => handleDropOnDir(e, dir.id)}
         >
           {isRenaming ? (
-            <form
-              className="gl-vdir-inline-form is-rename"
-              onSubmit={(e) => {
-                e.preventDefault();
-                commitRenameFolder(dir.id);
-              }}
-            >
-              <input
-                type="text"
-                value={renameDraft}
-                autoFocus
-                onChange={(e) => setRenameDraft(e.target.value)}
-                onBlur={() => commitRenameFolder(dir.id)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setRenamingDirId(null);
-                    setRenameDraft('');
-                  }
+            <Layer>
+              <form
+                className="cb-vdir-rename-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  commitRenameFolder(dir.id);
                 }}
-              />
-            </form>
+              >
+                <TextInput
+                  id={`vdir-rename-${dir.id}`}
+                  size="sm"
+                  labelText={t('sidebarRenameFolderTitle')}
+                  hideLabel
+                  value={renameDraft}
+                  autoFocus
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onBlur={() => commitRenameFolder(dir.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setRenamingDirId(null);
+                      setRenameDraft('');
+                    }
+                  }}
+                />
+              </form>
+            </Layer>
           ) : (
             <button
               type="button"
-              className="gl-vdir-toggle"
+              className="cb-nav-item is-flex-1"
               aria-expanded={isExpanded}
               onClick={() => toggleVirtualDirectoryCollapsed(dir.id)}
             >
               {isExpanded ? (
-                <ChevronDown size={13} className="gl-vdir-chevron" aria-hidden="true" />
+                <ChevronDown size={14} aria-hidden="true" />
               ) : (
-                <ChevronRight size={13} className="gl-vdir-chevron" aria-hidden="true" />
+                <ChevronRight size={14} aria-hidden="true" />
               )}
               {renderFolderIcon(dir.icon, isExpanded, dir.color)}
-              <span className="gl-vdir-name" title={dir.name}>
+              <span className="cb-nav-item-main" title={dir.name}>
                 {dir.name}
               </span>
-              <span className="gl-vdir-count mono">{totalCount}</span>
+              <span className="cb-helper-mono">{totalCount}</span>
             </button>
           )}
 
           {!isRenaming && (
-            <div className="gl-vdir-actions">
-              <button
-                type="button"
-                className={`gl-vdir-action-btn${isStyling ? ' is-active' : ''}`}
-                title={t('sidebarCustomizeFolderTitle')}
-                aria-label={t('sidebarCustomizeFolderTitle')}
-                aria-expanded={isStyling}
-                onClick={(e) => {
-                  e.stopPropagation();
+            <div className="cb-vdir-actions">
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('sidebarCustomizeFolderTitle')}
+                onClick={() => {
                   setStylingDirId((prev) => (prev === dir.id ? null : dir.id));
                   setCreatingParentId(undefined);
                   setRenamingDirId(null);
                 }}
               >
-                <Palette size={12} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="gl-vdir-action-btn"
-                title={t('sidebarNewSubfolderTitle')}
-                aria-label={t('sidebarNewSubfolderTitle')}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startCreateFolder(dir.id);
-                }}
+                <ColorPalette size={14} />
+              </IconButton>
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('sidebarNewSubfolderTitle')}
+                onClick={() => startCreateFolder(dir.id)}
               >
-                <FolderPlus size={12} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="gl-vdir-action-btn"
-                title={t('sidebarRenameFolderTitle')}
-                aria-label={t('sidebarRenameFolderTitle')}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startRenameFolder(dir);
-                }}
+                <FolderAdd size={14} />
+              </IconButton>
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('sidebarRenameFolderTitle')}
+                onClick={() => startRenameFolder(dir)}
               >
-                <Pencil size={12} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="gl-vdir-action-btn is-danger"
-                title={t('sidebarDeleteFolderTitle')}
-                aria-label={t('sidebarDeleteFolderTitle')}
-                onClick={(e) => {
-                  e.stopPropagation();
+                <Edit size={14} />
+              </IconButton>
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('sidebarDeleteFolderTitle')}
+                onClick={() => {
                   if (stylingDirId === dir.id) setStylingDirId(null);
                   deleteVirtualDirectory(dir.id);
                 }}
               >
-                <Trash2 size={12} aria-hidden="true" />
-              </button>
+                <TrashCan size={14} />
+              </IconButton>
             </div>
           )}
         </div>
 
         {isStyling && (
           <div
-            className="gl-vdir-style-picker"
             data-vdir-picker={dir.id}
-            style={{ marginLeft: `${12 + depth * 12}px` }}
+            className="cb-vdir-style-popover"
+            style={
+              {
+                '--vdir-indent': `${depth * 12}px`,
+                ...(dir.color ? { '--vdir-color': dir.color } : {}),
+              } as CSSProperties
+            }
           >
-            <div className="gl-vdir-picker-section">
-              <span className="gl-vdir-picker-label">{t('sidebarFolderIconLabel')}</span>
-              <div className="gl-vdir-icon-grid">
-                {VDIR_ICON_OPTIONS.map(({ key, Icon }) => {
-                  const selected = (dir.icon ?? 'folder') === key;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      className={`gl-vdir-icon-opt${selected ? ' is-active' : ''}`}
-                      data-icon-opt={key}
-                      aria-label={key}
-                      aria-pressed={selected}
-                      onClick={() => updateVirtualDirectoryStyle(dir.id, { icon: key })}
-                    >
-                      <Icon
-                        size={13}
-                        style={dir.color ? { color: dir.color } : undefined}
-                        aria-hidden="true"
-                      />
-                    </button>
-                  );
-                })}
-              </div>
+            <div className="cb-vdir-picker-label">{t('sidebarFolderIconLabel')}</div>
+            <div className="cb-vdir-icon-grid">
+              {VDIR_ICON_OPTIONS.map(({ key, Icon }) => {
+                const selected = (dir.icon ?? 'folder') === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    data-icon-opt={key}
+                    aria-label={key}
+                    aria-pressed={selected}
+                    className={`cb-vdir-icon-btn${selected ? ' is-selected' : ''}`}
+                    onClick={() => updateVirtualDirectoryStyle(dir.id, { icon: key })}
+                  >
+                    <Icon size={14} />
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="gl-vdir-picker-section">
-              <span className="gl-vdir-picker-label">{t('sidebarFolderColorLabel')}</span>
-              <div className="gl-vdir-color-row">
-                {VDIR_COLOR_OPTIONS.map((hex) => {
-                  const selected = (dir.color ?? null) === hex;
-                  return (
-                    <button
-                      key={hex ?? 'default'}
-                      type="button"
-                      className={`gl-vdir-color-opt${hex === null ? ' is-default' : ''}${
-                        selected ? ' is-active' : ''
-                      }`}
-                      data-color-opt={hex ?? 'default'}
-                      title={hex ?? t('sidebarColorDefault')}
-                      aria-label={hex ?? t('sidebarColorDefault')}
-                      aria-pressed={selected}
-                      style={hex ? { background: hex } : undefined}
-                      onClick={() => updateVirtualDirectoryStyle(dir.id, { color: hex })}
-                    />
-                  );
-                })}
-              </div>
+            <div className="cb-vdir-picker-label">{t('sidebarFolderColorLabel')}</div>
+            <div className="cb-vdir-color-list">
+              {VDIR_COLOR_OPTIONS.map((hex) => {
+                const selected = (dir.color ?? null) === hex;
+                return (
+                  <button
+                    key={hex ?? 'default'}
+                    type="button"
+                    data-color-opt={hex ?? 'default'}
+                    title={hex ?? t('sidebarColorDefault')}
+                    aria-label={hex ?? t('sidebarColorDefault')}
+                    aria-pressed={selected}
+                    className={`cb-vdir-color-swatch${selected ? ' is-selected' : ''}`}
+                    style={hex ? ({ '--swatch-bg': hex } as CSSProperties) : undefined}
+                    onClick={() => updateVirtualDirectoryStyle(dir.id, { color: hex })}
+                  />
+                );
+              })}
             </div>
           </div>
         )}
@@ -867,7 +759,6 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
 
         {isExpanded && (
           <div
-            className="gl-vdir-children"
             onDragOver={(e) => {
               if (!canDropIntoDir(dragItem, dir.id)) return;
               e.preventDefault();
@@ -879,14 +770,8 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
           >
             {childDirs.map((child) => renderDirectoryNode(child, depth + 1))}
             {dirThreads.map((entry) => renderThreadRow(entry, depth + 1))}
-
             {childDirs.length === 0 && dirThreads.length === 0 && !trimmedQuery && (
-              <div
-                className="gl-vdir-empty-hint"
-                style={{ paddingLeft: `${26 + depth * 12}px` }}
-              >
-                {t('sidebarEmptyFolder')}
-              </div>
+              <div className="cb-empty-hint">{t('sidebarEmptyFolder')}</div>
             )}
           </div>
         )}
@@ -901,74 +786,59 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
     dragItem?.kind === 'dir' &&
       viewerDirs.some((d) => d.id === dragItem.id && d.parentId !== null),
   );
-  const showDefaultFolder = !trimmedQuery || uncategorizedThreads.length > 0 || rootDirs.length === 0;
+  const showDefaultFolder =
+    !trimmedQuery || uncategorizedThreads.length > 0 || rootDirs.length === 0;
   const draftsIsExpanded = Boolean(trimmedQuery) || !draftsDirCollapsed;
   const showDraftsFolder = rankedDrafts.length > 0;
 
   return (
     <aside className="gl-left">
-      <div className="gl-left-head">
-        <div className="gl-left-title-row">
-          <h2>{t('sidebarWorkspace')}</h2>
-          <button
-            type="button"
-            className="btn-confirm btn-sm"
+      <div className="cb-sidebar-header">
+        <div className="cb-row-between">
+          <strong className="cb-sidebar-heading">{t('sidebarWorkspace')}</strong>
+          <Button
+            kind="tertiary"
+            size="sm"
+            renderIcon={Add}
             onClick={() => openNewThreadModal()}
           >
-            {t('sidebarNewThreadBtn')}
-          </button>
+            {t('sidebarNewThreadBtn').replace(/^\+\s*/, '')}
+          </Button>
         </div>
 
-        <div className="gl-left-search-wrap">
-          <span className="gl-left-search-icon">
-            <Search size={13} aria-hidden="true" />
-          </span>
-          <input
-            type="text"
+        <Layer>
+          <Search
+            size="sm"
+            labelText={t('sidebarSearchPlaceholder')}
+            placeholder={t('sidebarSearchPlaceholder')}
+            closeButtonLabelText={t('sidebarClearSearch')}
             value={sidebarSearch}
             onChange={(e) => setSidebarSearch(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && sidebarSearch) {
-                e.preventDefault();
-                e.stopPropagation();
-                setSidebarSearch('');
-              }
-            }}
-            placeholder={t('sidebarSearchPlaceholder')}
-            autoComplete="off"
-            spellCheck={false}
+            onClear={() => setSidebarSearch('')}
           />
-          {sidebarSearch && (
-            <button
-              type="button"
-              className="gl-left-search-clear"
-              title={t('sidebarClearSearch')}
-              aria-label={t('sidebarClearSearch')}
-              onClick={() => setSidebarSearch('')}
-            >
-              ×
-            </button>
-          )}
-        </div>
+        </Layer>
       </div>
 
-      <div className="gl-left-projects-block">
-        <div className="gl-left-section-head">
-          <span className="gl-left-section-label">
-            <span>{t('sidebarProjects')}</span>
-            <span className="gl-badge">{rankedProjects.length}</span>
-          </span>
-          <button
-            type="button"
-            className="btn-subtle"
-            title={t('sidebarCreateProjectTitle')}
-            onClick={() => setNewProjectModalOpen(true)}
-          >
-            {t('sidebarNewProjectBtn')}
-          </button>
-        </div>
+      <div className="cb-sidebar-scroll">
+        {/* Projects Section */}
+        <section className="cb-sidebar-section">
+          <div className="cb-sidebar-section-head">
+            <span className="cb-row-inline">
+              <span>{t('sidebarProjects')}</span>
+              <Tag size="sm" type="gray">
+                {rankedProjects.length}
+              </Tag>
+            </span>
+            <Button
+              kind="ghost"
+              size="sm"
+              hasIconOnly
+              renderIcon={Add}
+              iconDescription={t('sidebarCreateProjectTitle')}
+              onClick={() => setNewProjectModalOpen(true)}
+            />
+          </div>
 
-        <div className="gl-left-proj-list">
           {rankedProjects.length > 0 ? (
             rankedProjects.map(({ proj }) => {
               const isActive =
@@ -977,17 +847,13 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
               const isCreator = proj.creator === viewer;
               const viewerMember = proj.members.find((m) => m.address === viewer);
               const isAdmin = viewerMember?.permission === 'admin';
-              const memberCount = new Set([
-                proj.creator,
-                ...proj.members.map((m) => m.address),
-              ]).size;
-              const threadCount = threads.filter((t) => t.projectId === proj.id).length;
+              const threadCount = threads.filter((th) => th.projectId === proj.id).length;
 
               return (
                 <button
                   key={proj.id}
                   type="button"
-                  className={`gl-left-proj-row ${isActive ? 'active' : ''}`}
+                  className={`cb-nav-item${isActive ? ' is-active' : ''}`}
                   title={
                     proj.description
                       ? prettifyPlainTextMentions(proj.description, { mode: 'name-only' })
@@ -995,190 +861,134 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
                   }
                   onClick={() => openProjectDashboard(proj.id)}
                 >
-                  <div className="gl-left-proj-top">
-                    <span className="gl-left-proj-name">
-                      <FolderKanban size={13} aria-hidden="true" />
-                      <span>{proj.name}</span>
-                    </span>
-                    <span
-                      className={`gl-badge ${isCreator ? 'blue' : isAdmin ? 'purple' : ''}`}
-                      style={{ padding: '0 5px', fontSize: 10 }}
-                    >
+                  <FolderDetails size={16} className="cb-icon-fixed" aria-hidden="true" />
+                  <span className="cb-nav-item-main">{proj.name}</span>
+                  <span className="cb-nav-item-meta">
+                    <Tag size="sm" type={isCreator ? 'blue' : isAdmin ? 'purple' : 'cool-gray'}>
                       {isCreator
                         ? tc('roleCreator')
                         : isAdmin
                           ? tc('roleAdmin')
                           : t('sidebarMemberRole')}
-                    </span>
-                  </div>
-                  <div className="gl-left-proj-meta">
-                    {memberCount === 1
-                      ? t('memberCountOne', { count: memberCount })
-                      : t('memberCountMany', { count: memberCount })}{' '}
-                    ·{' '}
-                    {threadCount === 1
-                      ? t('threadCountOne', { count: threadCount })
-                      : t('threadCountMany', { count: threadCount })}
-                  </div>
+                    </Tag>
+                    <span className="cb-helper-mono">{threadCount}</span>
+                  </span>
                 </button>
               );
             })
           ) : (
-            <div className="gl-left-empty">
-              {trimmedQuery
-                ? t('sidebarNoMatchingProjects')
-                : t('sidebarNoAccessibleProjects')}
+            <div className="cb-empty-hint">
+              {trimmedQuery ? t('sidebarNoMatchingProjects') : t('sidebarNoAccessibleProjects')}
             </div>
           )}
-        </div>
-      </div>
+        </section>
 
-      <div
-        className="gl-left-head"
-        style={{
-          borderBottom: '1px solid var(--border)',
-          paddingTop: 9,
-          paddingBottom: 10,
-        }}
-      >
-        <div className="gl-left-title-row">
-          <span className="gl-left-section-label">
-            <span>{t('sidebarThreads')}</span>
-            <span className="gl-badge">{rankedThreads.length}</span>
-          </span>
-          <button
-            type="button"
-            className="btn-subtle"
-            title={t('sidebarNewFolderTitle')}
-            onClick={() => startCreateFolder(null)}
-          >
-            {t('sidebarNewFolderBtn')}
-          </button>
-        </div>
-      </div>
-
-      <div className="gl-issue-list">
-        {renderInlineCreateForm(null, 0)}
-
-        {showPromoteHint && (
-          <div
-            className={`gl-vdir-promote-zone${isPromoteDropTarget ? ' is-drop-target' : ''}`}
-            onDragOver={(e) => {
-              if (dragItem?.kind !== 'dir') return;
-              e.preventDefault();
-              e.stopPropagation();
-              if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-              if (!isPromoteDropTarget) setDropTarget({ kind: 'promote' });
-            }}
-            onDragLeave={(e) => {
-              if (!e.currentTarget.contains(e.relatedTarget as Node | null) && isPromoteDropTarget) {
-                setDropTarget(null);
-              }
-            }}
-            onDrop={handleDropOnPromote}
-          >
-            {t('sidebarPromoteFolderHint')}
+        {/* Threads & Virtual Directories Section */}
+        <section className="cb-sidebar-section">
+          <div className="cb-sidebar-section-head">
+            <span className="cb-row-inline">
+              <span>{t('sidebarThreads')}</span>
+              <Tag size="sm" type="gray">
+                {rankedThreads.length}
+              </Tag>
+            </span>
+            <Button
+              kind="ghost"
+              size="sm"
+              hasIconOnly
+              renderIcon={FolderAdd}
+              iconDescription={t('sidebarNewFolderTitle')}
+              onClick={() => startCreateFolder(null)}
+            />
           </div>
-        )}
 
-        <div className="gl-vdir-tree">
-          {showDraftsFolder && (
+          {renderInlineCreateForm(null, 0)}
+
+          {showPromoteHint && (
             <div
-              className="gl-vdir-node is-drafts"
-              data-vdir-id={DRAFTS_FOLDER_ID}
+              className={`cb-vdir-row cb-vdir-promote${
+                isPromoteDropTarget ? ' is-drop-target' : ''
+              }`}
+              onDragOver={(e) => {
+                if (dragItem?.kind !== 'dir') return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+                if (!isPromoteDropTarget) setDropTarget({ kind: 'promote' });
+              }}
+              onDragLeave={(e) => {
+                if (
+                  !e.currentTarget.contains(e.relatedTarget as Node | null) &&
+                  isPromoteDropTarget
+                ) {
+                  setDropTarget(null);
+                }
+              }}
+              onDrop={handleDropOnPromote}
             >
-              <div className="gl-vdir-head" style={{ paddingLeft: '12px' }}>
-                <button
-                  type="button"
-                  className="gl-vdir-toggle"
-                  aria-expanded={draftsIsExpanded}
-                  onClick={() => setDraftsDirCollapsed((prev) => !prev)}
-                >
-                  {draftsIsExpanded ? (
-                    <ChevronDown size={13} className="gl-vdir-chevron" aria-hidden="true" />
-                  ) : (
-                    <ChevronRight size={13} className="gl-vdir-chevron" aria-hidden="true" />
-                  )}
-                  <FilePenLine size={14} className="gl-vdir-icon" aria-hidden="true" />
-                  <span className="gl-vdir-name" title={t('sidebarDraftsFolderName')}>
-                    {t('sidebarDraftsFolderName')}
-                  </span>
-                  <span className="gl-vdir-count mono">{rankedDrafts.length}</span>
-                </button>
-              </div>
+              {t('sidebarPromoteFolderHint')}
+            </div>
+          )}
 
-              {draftsIsExpanded && (
-                <div className="gl-vdir-children">
-                  {rankedDrafts.length > 0 ? (
-                    rankedDrafts.map(({ draft, proj }) => {
-                      const hasTitle = Boolean(draft.title.trim());
-                      const previewText = prettifyPlainTextMentions(draft.prompt.trim(), {
-                        mode: 'name-only',
-                      }).replace(/\s+/g, ' ');
-                      return (
-                        <div
-                          key={draft.id}
-                          role="button"
-                          tabIndex={0}
-                          className="gl-draft-row"
-                          data-draft-id={draft.id}
-                          onClick={() => openThreadDraft(draft.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              openThreadDraft(draft.id);
-                            }
-                          }}
+          {/* Drafts Folder */}
+          {showDraftsFolder && (
+            <div data-vdir-id={DRAFTS_FOLDER_ID}>
+              <button
+                type="button"
+                className="cb-nav-item"
+                aria-expanded={draftsIsExpanded}
+                onClick={() => setDraftsDirCollapsed((prev) => !prev)}
+              >
+                {draftsIsExpanded ? (
+                  <ChevronDown size={14} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={14} aria-hidden="true" />
+                )}
+                <Document size={16} aria-hidden="true" />
+                <span className="cb-nav-item-main">{t('sidebarDraftsFolderName')}</span>
+                <span className="cb-helper-mono">{rankedDrafts.length}</span>
+              </button>
+
+              {draftsIsExpanded &&
+                rankedDrafts.map(({ draft, proj }) => {
+                  const hasTitle = Boolean(draft.title.trim());
+                  return (
+                    <div key={draft.id} className="cb-thread-row-wrap" data-draft-id={draft.id}>
+                      <button
+                        type="button"
+                        className="cb-nav-item is-flex-1"
+                        style={{ '--nav-indent': '16px' } as CSSProperties}
+                        onClick={() => openThreadDraft(draft.id)}
+                      >
+                        <span className="cb-nav-item-main">
+                          {hasTitle ? draft.title.trim() : t('sidebarDraftUntitled')}
+                        </span>
+                        <span className="cb-helper-mono">
+                          {proj ? proj.name : formatLocalDateTime(draft.updatedAt)}
+                        </span>
+                      </button>
+                      <div className="cb-thread-quick-actions">
+                        <IconButton
+                          kind="ghost"
+                          size="sm"
+                          label={t('sidebarDeleteDraftTitle')}
+                          onClick={() => deleteThreadDraft(draft.id)}
                         >
-                          <div className="gl-draft-row-head">
-                            <span
-                              className={`gl-draft-row-title${hasTitle ? '' : ' is-untitled'}`}
-                            >
-                              {hasTitle ? draft.title.trim() : t('sidebarDraftUntitled')}
-                            </span>
-                            <button
-                              type="button"
-                              className="gl-draft-delete-btn"
-                              title={t('sidebarDeleteDraftTitle')}
-                              aria-label={t('sidebarDeleteDraftTitle')}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                deleteThreadDraft(draft.id);
-                              }}
-                            >
-                              <Trash2 size={12} aria-hidden="true" />
-                            </button>
-                          </div>
-                          {previewText && (
-                            <div className="gl-draft-row-preview">{previewText}</div>
-                          )}
-                          <div className="gl-draft-row-meta">
-                            <span>{proj ? proj.name : ''}</span>
-                            <span className="mono">{formatLocalDateTime(draft.updatedAt)}</span>
-                          </div>
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <div className="gl-vdir-empty-hint" style={{ paddingLeft: '26px' }}>
-                      {t('sidebarNoDrafts')}
+                          <TrashCan size={14} />
+                        </IconButton>
+                      </div>
                     </div>
-                  )}
-                </div>
-              )}
+                  );
+                })}
             </div>
           )}
 
           {rootDirs.map((dir) => renderDirectoryNode(dir, 0))}
 
           {showDefaultFolder && (
-            <div
-              className="gl-vdir-node is-default"
-              data-vdir-id={DEFAULT_FOLDER_ID}
-            >
+            <div data-vdir-id={DEFAULT_FOLDER_ID}>
               <div
-                className={`gl-vdir-head${isDefaultDropTarget ? ' is-drop-target' : ''}`}
-                style={{ paddingLeft: '12px' }}
+                className={`cb-vdir-row${isDefaultDropTarget ? ' is-drop-target' : ''}`}
                 onDragOver={(e) => {
                   if (!dragItem) return;
                   e.preventDefault();
@@ -1198,26 +1008,23 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
               >
                 <button
                   type="button"
-                  className="gl-vdir-toggle"
+                  className="cb-nav-item is-flex-1"
                   aria-expanded={defaultIsExpanded}
                   onClick={() => setDefaultDirCollapsed((prev) => !prev)}
                 >
                   {defaultIsExpanded ? (
-                    <ChevronDown size={13} className="gl-vdir-chevron" aria-hidden="true" />
+                    <ChevronDown size={14} aria-hidden="true" />
                   ) : (
-                    <ChevronRight size={13} className="gl-vdir-chevron" aria-hidden="true" />
+                    <ChevronRight size={14} aria-hidden="true" />
                   )}
-                  <Inbox size={14} className="gl-vdir-icon" aria-hidden="true" />
-                  <span className="gl-vdir-name" title={t('sidebarDefaultFolderName')}>
-                    {t('sidebarDefaultFolderName')}
-                  </span>
-                  <span className="gl-vdir-count mono">{uncategorizedThreads.length}</span>
+                  <Chat size={16} aria-hidden="true" />
+                  <span className="cb-nav-item-main">{t('sidebarDefaultFolderName')}</span>
+                  <span className="cb-helper-mono">{uncategorizedThreads.length}</span>
                 </button>
               </div>
 
               {defaultIsExpanded && (
                 <div
-                  className="gl-vdir-children"
                   onDragOver={(e) => {
                     if (!dragItem) return;
                     e.preventDefault();
@@ -1230,7 +1037,7 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
                   {uncategorizedThreads.length > 0 ? (
                     uncategorizedThreads.map((entry) => renderThreadRow(entry, 0))
                   ) : (
-                    <div className="gl-vdir-empty-hint" style={{ paddingLeft: '26px' }}>
+                    <div className="cb-empty-hint">
                       {trimmedQuery
                         ? t('sidebarNoMatchingThreads')
                         : rootDirs.length === 0
@@ -1242,33 +1049,27 @@ export function LeftSidebar({ resizeHandle }: LeftSidebarProps) {
               )}
             </div>
           )}
-        </div>
+        </section>
       </div>
 
-      <div className="gl-left-footer">
-        <button
-          type="button"
-          className={`gl-left-footer-icon-btn${directoryOpen ? ' active' : ''}`}
-          title={t('sidebarDirectoryTitle')}
-          aria-label={t('topbarDirectory')}
-          aria-haspopup="dialog"
-          aria-expanded={directoryOpen}
+      <div className="cb-sidebar-footer">
+        <Button
+          kind={directoryOpen ? 'secondary' : 'ghost'}
+          size="sm"
+          renderIcon={Earth}
           onClick={() => setDirectoryOpen(true)}
         >
-          <Globe size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className={`gl-left-footer-icon-btn${archivedThreadsOpen ? ' active' : ''}`}
-          title={t('sidebarArchivedThreadsTitle', { count: archivedCount })}
-          aria-label={t('archivedThreadsModalTitle')}
-          aria-haspopup="dialog"
-          aria-expanded={archivedThreadsOpen}
+          {t('topbarDirectory')}
+        </Button>
+
+        <Button
+          kind={archivedThreadsOpen ? 'secondary' : 'ghost'}
+          size="sm"
+          hasIconOnly
+          renderIcon={Archive}
+          iconDescription={t('sidebarArchivedThreadsTitle', { count: archivedCount })}
           onClick={() => setArchivedThreadsOpen(true)}
-        >
-          <Archive size={15} aria-hidden="true" />
-          {archivedCount > 0 && <span className="gl-footer-dot" aria-hidden="true" />}
-        </button>
+        />
       </div>
       {resizeHandle}
     </aside>

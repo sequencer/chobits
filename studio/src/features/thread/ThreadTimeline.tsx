@@ -1,17 +1,4 @@
 import {
-  Check,
-  ChevronDown,
-  ChevronRight,
-  CornerUpLeft,
-  Download,
-  FileCode2,
-  GitBranch,
-  Image as ImageIcon,
-  Quote,
-  ShieldAlert,
-  X,
-} from 'lucide-react';
-import {
   useCallback,
   useEffect,
   useMemo,
@@ -21,7 +8,39 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
-import { createPortal } from 'react-dom';
+import {
+  ActionableNotification,
+  Button,
+  ComposedModal,
+  ContentSwitcher,
+  IconButton,
+  InlineLoading,
+  Layer,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+  Switch,
+  Tag,
+  TextInput,
+  Tile,
+  preview__IconIndicator as IconIndicator,
+} from '@carbon/react';
+import { SidePanel } from '@carbon/ibm-products';
+import {
+  Branch,
+  Checkmark,
+  ChevronDown,
+  ChevronRight,
+  Close,
+  Code,
+  Download,
+  Image as ImageIcon,
+  Launch,
+  Quotes,
+  Reply,
+  SendAlt,
+  StopFilled,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -64,6 +83,7 @@ import type {
   ThreadRunItem,
 } from '../../types/models';
 import { MailGateHoldCard } from './MailGateHoldCard';
+import './thread.scss';
 
 export interface ThreadTimelineProps {
   thread: Thread;
@@ -76,44 +96,15 @@ interface PendingSelectionQuote {
   left: number;
 }
 
-type PopupLayoutMode = 'modal' | 'drawer';
+type PopupLayoutMode = 'drawer' | 'modal';
 
-function eventIconForAction(action: string): string {
-  const lower = action.toLowerCase();
-  if (
-    lower.includes('unsub') ||
-    lower.includes('remov') ||
-    lower.includes('cancel') ||
-    lower.includes('closed') ||
-    lower.includes('reject')
-  ) {
-    return '−';
-  }
-  if (
-    lower.includes('hop') ||
-    lower.includes('resum') ||
-    lower.includes('mention') ||
-    lower.includes('wake') ||
-    lower.includes('releas')
-  ) {
-    return '>';
-  }
-  if (
-    lower.includes('policy') ||
-    lower.includes('move') ||
-    lower.includes('summar') ||
-    lower.includes('skip') ||
-    lower.includes('hold')
-  ) {
-    return '~';
-  }
-  return '+';
-}
-
-function runStatusBadgeClass(status: ThreadRunItem['status']): string {
-  if (status === 'completed') return 'ok';
-  if (status === 'running' || status === 'uncertain') return 'warn';
-  return 'err';
+function runIndicatorKind(
+  status: ThreadRunItem['status'],
+): 'succeeded' | 'in-progress' | 'caution-minor' | 'failed' {
+  if (status === 'completed') return 'succeeded';
+  if (status === 'running') return 'in-progress';
+  if (status === 'uncertain') return 'caution-minor';
+  return 'failed';
 }
 
 export function ThreadTimeline({ thread }: ThreadTimelineProps) {
@@ -155,7 +146,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
   const [pendingScrollSeq, setPendingScrollSeq] = useState<number | null>(null);
   const [selectionQuote, setSelectionQuote] = useState<PendingSelectionQuote | null>(null);
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
-  const [popupLayout, setPopupLayout] = useState<PopupLayoutMode>('modal');
+  const [popupLayout, setPopupLayout] = useState<PopupLayoutMode>('drawer');
   const [popupDraft, setPopupDraft] = useState<string>('');
 
   const pendingQuotes = composerQuotesByThread[thread.id] ?? [];
@@ -201,7 +192,6 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     postsCount > DEFAULT_VISIBLE_TAIL_TURNS + 2 &&
     (expandAll || tailKeepCount > DEFAULT_VISIBLE_TAIL_TURNS || pinnedSeqs.length > 0);
 
-  // Reset per-thread transient UI state when switching threads
   useEffect(() => {
     setTailKeepCount(DEFAULT_VISIBLE_TAIL_TURNS);
     setExpandAll(false);
@@ -244,7 +234,6 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     setThreadFocusSeq(null);
   }, [setThreadFocusSeq]);
 
-  // Handle incoming scroll requests (e.g. from Dashboard, Devtools, or Composer reply pill)
   useEffect(() => {
     if (!scrollTargetSeq) return;
     if (handledScrollNonceRef.current === scrollTargetSeq.nonce) return;
@@ -262,7 +251,6 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     setPendingScrollSeq(null);
   }, [pendingScrollSeq, units, timelineFilter]);
 
-  // Auto-scroll internal popup container (never main window!) when popup opens or changes target seq
   const popupChainEntries = useMemo(
     () =>
       threadFocusSeq !== null
@@ -280,25 +268,15 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
         scroller.scrollTop = Math.max(0, targetEl.offsetTop - 72);
       }
     };
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.requestAnimationFrame === 'function'
+    ) {
       window.requestAnimationFrame(run);
     } else {
       run();
     }
-  }, [threadFocusSeq, popupChainEntries.length]);
-
-  // Escape key closes Standalone Popup Thread cleanly
-  useEffect(() => {
-    if (threadFocusSeq === null) return undefined;
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeChainPopup();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [threadFocusSeq, closeChainPopup]);
+  }, [threadFocusSeq, popupChainEntries.length, popupLayout]);
 
   const toggleRunExpanded = useCallback((runKey: string) => {
     setExpandedRunIds((prev) => ({
@@ -307,7 +285,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     }));
   }, []);
 
-  // Floating "+ Quote selection" / "+ Add Quote #N" pill listener
+  // Floating text-selection quote pill
   useEffect(() => {
     if (!access.canTalk) {
       setSelectionQuote(null);
@@ -350,17 +328,17 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
         setSelectionQuote(null);
         return;
       }
-      const top = Math.max(8, rect.top - 36);
+      const top = Math.max(8, rect.top - 40);
       const left = Math.min(
-        Math.max(12, rect.left + rect.width / 2 - 64),
-        (window.innerWidth || 900) - 180,
+        Math.max(12, rect.left + rect.width / 2 - 72),
+        (window.innerWidth || 900) - 200,
       );
       setSelectionQuote({ seq, text, top, left });
     };
 
     const handleMouseUp = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target?.dataset.selectionQuoteBtn === 'true') return;
+      if (target?.closest('[data-selection-quote-btn="true"]')) return;
       window.setTimeout(updateSelectionQuote, 0);
     };
     const handleKeyUp = () => {
@@ -464,98 +442,81 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     }
   };
 
-  const mailGateBanner = pendingHolds.length > 0 && (
-    <div className="gl-alert gl-gate-banner">
-      <div className="gl-gate-banner-copy">
-        <ShieldAlert size={15} aria-hidden="true" />
-        <span>
-          <strong>{t('mailGateBannerTitle')}</strong>{' '}
-          {t('mailGateBannerDesc', { count: pendingHolds.length })}
-        </span>
-      </div>
-      <button
-        type="button"
-        className="btn-sm btn-confirm"
-        onClick={() => jumpToPostInMain(pendingHolds[0]!.triggeredBySeq)}
-      >
-        #{pendingHolds[0]!.triggeredBySeq}
-      </button>
-    </div>
-  );
-
   const renderEventRow = (item: ThreadEventItem): ReactNode => (
-    <div key={item.id} className="rd-activity-event" data-devtools-event-id={item.id}>
-      <span className="gl-spine-dot">{eventIconForAction(item.action)}</span>
-      <div className="gl-sys-content">
-        <span>
-          <IdentityBadge address={item.actor} /> <InlineMentionText text={item.action} />
-          {item.detail ? (
-            <>
-              {' '}
-              — <InlineMentionText text={item.detail} />
-            </>
-          ) : null}
-        </span>
-        <span style={{ whiteSpace: 'nowrap', color: 'var(--text-muted)' }}>
-          {formatLocalDateTime(item.createdAt)}
-        </span>
+    <div
+      key={item.id}
+      className="cb-activity-event"
+      data-devtools-event-id={item.id}
+    >
+      <div className="cb-activity-event-main">
+        <IdentityBadge address={item.actor} />
+        <InlineMentionText text={item.action} />
+        {item.detail ? (
+          <>
+            <span aria-hidden="true">&mdash;</span>
+            <InlineMentionText text={item.detail} />
+          </>
+        ) : null}
       </div>
+      <span className="cb-activity-event-time mono">
+        {formatLocalDateTime(item.createdAt)}
+      </span>
     </div>
   );
 
-  const renderInlineStepsList = (run: ThreadRunItem, showFooterActions: boolean): ReactNode => (
-    <div className="rd-live-steps-panel">
-      <div className="rd-live-steps-list">
-        {run.events.map((ev, idx) => {
-          const evStatus = resolveEventStatus(ev, run.status);
-          const durText = formatEventDuration(ev.durationMs);
-          const detailText = ev.detail.trim()
-            ? prettifyPlainTextMentions(ev.detail.trim(), { mode: 'name-only' })
-            : '';
-          return (
-            <div
-              key={ev.id ?? `${run.runId}-ev-${idx}`}
-              className="rd-live-step-row"
-              data-step-kind={ev.kind}
-              data-step-status={evStatus}
-            >
-              <span className={`rd-live-step-status is-${evStatus}`} aria-hidden="true">
-                {evStatus === 'running' ? (
-                  <span className="gl-spinner" />
-                ) : evStatus === 'error' ? (
-                  <X size={11} strokeWidth={2.5} />
-                ) : (
-                  <Check size={11} strokeWidth={2.5} />
-                )}
+  const renderInlineStepsList = (
+    run: ThreadRunItem,
+    showFooterActions: boolean,
+  ): ReactNode => (
+    <div className="cb-live-steps-panel">
+      {run.events.map((ev, idx) => {
+        const evStatus = resolveEventStatus(ev, run.status);
+        const durText = formatEventDuration(ev.durationMs);
+        const detailText = ev.detail.trim()
+          ? prettifyPlainTextMentions(ev.detail.trim(), { mode: 'name-only' })
+          : '';
+        return (
+          <div
+            key={ev.id ?? `${run.runId}-ev-${idx}`}
+            className="cb-live-step-row"
+            data-step-kind={ev.kind}
+            data-step-status={evStatus}
+          >
+            {evStatus === 'running' ? (
+              <InlineLoading status="active" />
+            ) : evStatus === 'error' ? (
+              <Close size={14} aria-hidden="true" />
+            ) : (
+              <Checkmark size={14} aria-hidden="true" />
+            )}
+            <span className="cb-live-step-label">{ev.label}</span>
+            {detailText && (
+              <span className="cb-live-step-detail" title={detailText}>
+                {detailText}
               </span>
-              <span className="rd-live-step-label">{ev.label}</span>
-              {detailText && (
-                <span className="rd-live-step-detail" title={detailText}>
-                  {detailText}
-                </span>
-              )}
-              {durText && <span className="rd-live-step-dur">{durText}</span>}
-            </div>
-          );
-        })}
-      </div>
+            )}
+            {durText && <span className="cb-live-step-dur">{durText}</span>}
+          </div>
+        );
+      })}
       {showFooterActions && (
-        <div className="rd-live-steps-footer">
-          <button
-            type="button"
-            className="btn-sm"
+        <div className="cb-live-steps-footer">
+          <Button
+            kind="ghost"
+            size="sm"
             onClick={() => openRunInspector(run.runId, thread.id)}
           >
             {t('inspectRun')}
-          </button>
+          </Button>
           {access.canTalk && run.status === 'running' && (
-            <button
-              type="button"
-              className="btn-sm btn-danger"
+            <Button
+              kind="danger--tertiary"
+              size="sm"
+              renderIcon={StopFilled}
               onClick={() => cancelAgentRun(thread.id, run.runId)}
             >
               {t('cancelRun')}
-            </button>
+            </Button>
           )}
         </div>
       )}
@@ -563,9 +524,6 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
   );
 
   const renderRunRow = (run: ThreadRunItem, scopePrefix = 'main'): ReactNode => {
-    const dotCls =
-      run.status === 'completed' ? 'ok' : run.status === 'running' ? 'running' : 'err';
-    const badgeCls = runStatusBadgeClass(run.status);
     const activity = summarizeRunActivity(run);
     const hasSteps = activity.steps.length > 0;
     const runKey = `${scopePrefix}:${run.runId}`;
@@ -584,67 +542,61 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
           });
 
     return (
-      <div key={run.id} className="rd-activity-run" data-devtools-run-id={run.runId}>
-        <span className={`gl-spine-dot ${dotCls}`}>
-          {run.status === 'running' ? (
-            <span className="gl-spinner" />
-          ) : run.status === 'completed' ? (
-            '\u2713'
-          ) : (
-            '\u2715'
-          )}
-        </span>
-        <div className="rd-run-widget-wrap">
-          <div className="gl-run-widget">
-            <div className="gl-run-widget-info">
-              <span className={`gl-badge ${badgeCls}`}>
-                {translateRunStatus(run.status, tc)}
-              </span>
+      <Layer key={run.id}>
+        <Tile className="cb-run-tile" data-devtools-run-id={run.runId}>
+          <div className="cb-run-tile-row">
+            <div className="cb-run-tile-info">
+              <IconIndicator
+                kind={runIndicatorKind(run.status)}
+                label={translateRunStatus(run.status, tc)}
+              />
               <Avatar address={run.agent} size="xs" />
               <IdentityBadge address={run.agent} />
-              <span style={{ color: 'var(--text-muted)' }}>{metaText}</span>
+              <span className="cb-run-meta">{metaText}</span>
             </div>
-            <div className="gl-run-widget-actions">
+
+            <div className="cb-run-tile-actions">
               {hasSteps && (
-                <button
-                  type="button"
-                  className="btn-sm rd-run-expand-btn"
+                <Button
+                  kind="ghost"
+                  size="sm"
+                  renderIcon={isExpanded ? ChevronDown : ChevronRight}
                   aria-expanded={isExpanded}
                   onClick={() => toggleRunExpanded(runKey)}
                 >
-                  {isExpanded ? (
-                    <ChevronDown size={12} aria-hidden="true" />
-                  ) : (
-                    <ChevronRight size={12} aria-hidden="true" />
-                  )}
-                  <span>{isExpanded ? t('collapseToolCalls') : t('expandToolCalls')}</span>
-                </button>
+                  {isExpanded ? t('collapseToolCalls') : t('expandToolCalls')}
+                </Button>
               )}
-              <button
-                type="button"
-                className="btn-sm"
+              <Button
+                kind="tertiary"
+                size="sm"
                 onClick={() => openRunInspector(run.runId, thread.id)}
               >
                 {t('inspectRun')}
-              </button>
+              </Button>
               {access.canTalk && run.status === 'running' && (
-                <button
-                  type="button"
-                  className="btn-sm btn-danger"
+                <Button
+                  kind="danger--tertiary"
+                  size="sm"
+                  renderIcon={StopFilled}
                   onClick={() => cancelAgentRun(thread.id, run.runId)}
                 >
                   {t('cancelRun')}
-                </button>
+                </Button>
               )}
             </div>
           </div>
+
           {hasSteps && isExpanded && renderInlineStepsList(run, false)}
-        </div>
-      </div>
+        </Tile>
+      </Layer>
     );
   };
 
-  const renderLiveRunStrip = (run: ThreadRunItem, scopePrefix: string): ReactNode => {
+  const renderLiveRunStrip = (
+    run: ThreadRunItem,
+    scopePrefix: string,
+  ): ReactNode => {
     const activity = summarizeRunActivity(run);
     const stageText =
       run.deliveryStage === 'queued'
@@ -655,20 +607,28 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
             ? t('silentStageReconciling')
             : run.deliveryStage === 'running'
               ? activity.activeSummary
-                ? prettifyPlainTextMentions(activity.activeSummary, { mode: 'name-only' })
+                ? prettifyPlainTextMentions(activity.activeSummary, {
+                    mode: 'name-only',
+                  })
                 : t('silentStageRunning')
               : activity.activeSummary
-                ? prettifyPlainTextMentions(activity.activeSummary, { mode: 'name-only' })
+                ? prettifyPlainTextMentions(activity.activeSummary, {
+                    mode: 'name-only',
+                  })
                 : t('silentStageDispatched');
     const hasSteps = activity.steps.length > 0;
     const runKey = `${scopePrefix}:live:${run.runId}`;
     const isExpanded = Boolean(expandedRunIds[runKey]);
 
     return (
-      <div key={runKey} className="rd-live-run-wrap" data-devtools-run-id={run.runId}>
+      <div
+        key={runKey}
+        className="cb-live-run-wrap"
+        data-devtools-run-id={run.runId}
+      >
         <button
           type="button"
-          className="rd-silent-delivery-row"
+          className="cb-live-run-trigger"
           data-delivery-stage={run.deliveryStage ?? 'dispatched'}
           aria-expanded={hasSteps ? isExpanded : undefined}
           title={
@@ -684,31 +644,35 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
               : openRunInspector(run.runId, thread.id)
           }
         >
+          <IconIndicator
+            kind="in-progress"
+            label={translateRunStatus(run.status, tc)}
+            compact
+          />
           <Avatar address={run.agent} size="xs" disablePopover />
           <IdentityBadge address={run.agent} disablePopover />
-          <span className="gl-silent-dots" aria-hidden="true">
-            <span />
-            <span />
-            <span />
-          </span>
-          <span className="rd-silent-delivery-text">{stageText}</span>
+          <span className="cb-live-run-text">{stageText}</span>
           {activity.toolCount > 0 && (
-            <span className="rd-live-tool-count">
+            <Tag type="blue" size="sm">
               {t('liveToolCount', { count: activity.toolCount })}
-            </span>
+            </Tag>
           )}
-          {hasSteps && (
-            <span className="rd-live-chevron" aria-hidden="true">
-              {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            </span>
-          )}
+          {hasSteps &&
+            (isExpanded ? (
+              <ChevronDown size={16} aria-hidden="true" />
+            ) : (
+              <ChevronRight size={16} aria-hidden="true" />
+            ))}
         </button>
         {hasSteps && isExpanded && renderInlineStepsList(run, true)}
       </div>
     );
   };
 
-  const renderAttachments = (post: ThreadPostItem, displayBody: string): ReactNode => {
+  const renderAttachments = (
+    post: ThreadPostItem,
+    displayBody: string,
+  ): ReactNode => {
     if (post.attachments.length === 0) return null;
     const embeddedShas = extractEmbeddedBlobShas(displayBody);
     const unembeddedImages = post.attachments
@@ -731,88 +695,97 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     return (
       <div className="dl-atts">
         {unembeddedImages.length > 0 && (
-          <div className="gl-note-image-gallery">
+          <div className="cb-image-gallery">
             {unembeddedImages.map(({ att, blobUrl }) => (
               <a
                 key={`img-${att.uri}`}
                 href={blobUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="gl-note-image-card"
+                className="cb-image-card"
                 title={att.name}
               >
                 <img
                   src={blobUrl}
                   alt={att.name}
-                  className="gl-note-image-thumb"
+                  className="cb-image-thumb"
                   loading="lazy"
                 />
               </a>
             ))}
           </div>
         )}
-        {post.attachments.map((att) => {
-          if (att.isText) {
+        <div className="cb-att-list">
+          {post.attachments.map((att) => {
+            if (att.isText) {
+              return (
+                <button
+                  key={att.uri}
+                  type="button"
+                  className="gl-att-chip"
+                  title={t('openAttachmentTitle', { path: att.path })}
+                  onClick={() => openAttachmentInEditor(thread.id, att.path)}
+                >
+                  <Code size={14} aria-hidden="true" />
+                  <strong>{att.path}</strong>
+                  <span className="cb-att-uri">{att.uri}</span>
+                  <Tag type="cool-gray" size="sm">
+                    {att.size}
+                  </Tag>
+                </button>
+              );
+            }
+            const blobUrl = resolveBlobHttpUrl(att.uri);
+            if (att.kind === 'image' && blobUrl) {
+              return (
+                <a
+                  key={att.uri}
+                  href={blobUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="gl-att-chip"
+                  title={att.name}
+                >
+                  <ImageIcon size={14} aria-hidden="true" />
+                  <strong>{att.path}</strong>
+                  <span className="cb-att-uri">{att.uri}</span>
+                  <Tag type="cool-gray" size="sm">
+                    {att.size}
+                  </Tag>
+                </a>
+              );
+            }
+            if (blobUrl) {
+              return (
+                <a
+                  key={att.uri}
+                  href={blobUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  download={att.name}
+                  className="gl-att-chip"
+                  title={att.name}
+                >
+                  <Download size={14} aria-hidden="true" />
+                  <strong>{att.path}</strong>
+                  <span className="cb-att-uri">{att.uri}</span>
+                  <Tag type="cool-gray" size="sm">
+                    {att.size}
+                  </Tag>
+                </a>
+              );
+            }
             return (
-              <button
-                key={att.uri}
-                type="button"
-                className="gl-att-chip is-clickable"
-                title={t('openAttachmentTitle', { path: att.path })}
-                onClick={() => openAttachmentInEditor(thread.id, att.path)}
-              >
-                <FileCode2 size={13} aria-hidden="true" />
+              <span key={att.uri} className="gl-att-chip">
                 <strong>{att.path}</strong>
-                <span className="gl-att-uri">{att.uri}</span>
-                <span className="gl-badge">{att.size}</span>
-                <span className="gl-att-open-hint">{t('openAttachmentHint')}</span>
-              </button>
+                <span className="cb-att-uri">{att.uri}</span>
+                <Tag type="cool-gray" size="sm">
+                  {att.size}
+                </Tag>
+              </span>
             );
-          }
-          const blobUrl = resolveBlobHttpUrl(att.uri);
-          if (att.kind === 'image' && blobUrl) {
-            return (
-              <a
-                key={att.uri}
-                href={blobUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="gl-att-chip is-clickable"
-                title={att.name}
-              >
-                <ImageIcon size={13} aria-hidden="true" />
-                <strong>{att.path}</strong>
-                <span className="gl-att-uri">{att.uri}</span>
-                <span className="gl-badge">{att.size}</span>
-              </a>
-            );
-          }
-          if (blobUrl) {
-            return (
-              <a
-                key={att.uri}
-                href={blobUrl}
-                target="_blank"
-                rel="noreferrer"
-                download={att.name}
-                className="gl-att-chip is-clickable"
-                title={att.name}
-              >
-                <Download size={13} aria-hidden="true" />
-                <strong>{att.path}</strong>
-                <span className="gl-att-uri">{att.uri}</span>
-                <span className="gl-badge">{att.size}</span>
-              </a>
-            );
-          }
-          return (
-            <span key={att.uri} className="gl-att-chip">
-              <strong>{att.path}</strong>
-              <span className="gl-att-uri">{att.uri}</span>
-              <span className="gl-badge">{att.size}</span>
-            </span>
-          );
-        })}
+          })}
+        </div>
       </div>
     );
   };
@@ -826,7 +799,10 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
           const colCls = ref.isOriginCollapsed ? ' is-collapsed-origin' : '';
           const chainCount = computeIsolatedChainEntries(streamData, ref.seq).length;
           return (
-            <div key={`ref-${idx}-${ref.seq}`} className={`dl-ref-row ${posCls}${colCls}`}>
+            <div
+              key={`ref-${idx}-${ref.seq}`}
+              className={`dl-ref-row ${posCls}${colCls}`}
+            >
               <button
                 type="button"
                 className="dl-ref-trigger"
@@ -834,7 +810,9 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
                 title={`${t('viewChain')} (#${ref.seq} @${formatVisibleAddress(ref.author)})`}
               >
                 <Avatar address={ref.author} size="xs" disablePopover />
-                <span className="dl-ref-author">{formatVisibleName(ref.author)}</span>
+                <span className="dl-ref-author">
+                  {formatVisibleName(ref.author)}
+                </span>
                 <span className="dl-ref-seq mono">#{ref.seq}</span>
                 <span className="dl-ref-quote-pill">
                   {ref.isExplicitQuote && (
@@ -855,13 +833,13 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
                 </span>
               </button>
               {chainCount > 1 && (
-                <button
-                  type="button"
-                  className="dl-chain-pill"
+                <Button
+                  kind="ghost"
+                  size="sm"
                   onClick={() => openChainPopup(ref.seq)}
                 >
                   {t('viewChainCount', { count: chainCount })}
-                </button>
+                </Button>
               )}
             </div>
           );
@@ -870,7 +848,10 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     );
   };
 
-  const renderTurnSubItems = (entry: StreamPostEntry, scopePrefix: string): ReactNode => {
+  const renderTurnSubItems = (
+    entry: StreamPostEntry,
+    scopePrefix: string,
+  ): ReactNode => {
     const activeRuns =
       timelineFilter === 'conversation'
         ? entry.runs.filter((r) => r.status === 'running')
@@ -878,7 +859,8 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     const hasHolds = entry.holds.length > 0;
     const hasLiveRuns = activeRuns.length > 0;
     const hasAllItems =
-      timelineFilter === 'all' && (entry.runs.length > 0 || entry.events.length > 0);
+      timelineFilter === 'all' &&
+      (entry.runs.length > 0 || entry.events.length > 0);
 
     if (!hasHolds && !hasLiveRuns && !hasAllItems) return null;
 
@@ -903,264 +885,248 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
     );
   };
 
-  // Standalone Popup Thread Portal (rendered outside .gl-scroll so main page has 0px movement)
-  const popupOverlay =
+  const isChainOpen =
     typeof document !== 'undefined' &&
     threadFocusSeq !== null &&
-    popupChainEntries.length > 0
-      ? createPortal(
-          (() => {
-            const firstSeq = popupChainEntries[0]!.post.seq;
-            const tipEntry = popupChainEntries[popupChainEntries.length - 1]!;
-            const tipSeq = tipEntry.post.seq;
-            const participants = Array.from(
-              new Set(popupChainEntries.map((e) => e.post.author)),
-            );
-            const canReplyInPopup = access.canTalk && thread.status === 'open';
+    popupChainEntries.length > 0;
+
+  const renderChainBody = (isSidePanel: boolean): ReactNode => {
+    if (!isChainOpen) return null;
+    const firstSeq = popupChainEntries[0]!.post.seq;
+    const tipSeq = popupChainEntries[popupChainEntries.length - 1]!.post.seq;
+    const participants = Array.from(
+      new Set(popupChainEntries.map((e) => e.post.author)),
+    );
+    const canReplyInPopup = access.canTalk && thread.status === 'open';
+
+    return (
+      <>
+        <div className="cb-chain-panel-toolbar">
+          <div className="cb-chain-panel-meta">
+            <Tag type="blue" size="sm">
+              {t('popupChainTurnsRange', {
+                count: popupChainEntries.length,
+                start: firstSeq,
+                end: tipSeq,
+              })}
+            </Tag>
+            <span className="avatar-stack">
+              {participants.slice(0, 5).map((addr) => (
+                <Avatar key={addr} address={addr} size="xs" disablePopover />
+              ))}
+            </span>
+          </div>
+
+          <ContentSwitcher
+            size="sm"
+            selectedIndex={popupLayout === 'drawer' ? 0 : 1}
+            onChange={(ev) => {
+              if (ev.name === 'drawer' || ev.name === 'modal') {
+                setPopupLayout(ev.name);
+              }
+            }}
+          >
+            <Switch name="drawer" text={t('popupModeDrawer')} />
+            <Switch name="modal" text={t('popupModeModal')} />
+          </ContentSwitcher>
+        </div>
+
+        <div
+          ref={popupScrollRef}
+          className={`cb-chain-scroll${isSidePanel ? ' is-side-panel' : ''}`}
+        >
+          {popupChainEntries.map((entry, idx) => {
+            const { post, extracted } = entry;
+            const prevEntry = idx > 0 ? (popupChainEntries[idx - 1] ?? null) : null;
+            const nextEntry =
+              idx + 1 < popupChainEntries.length
+                ? (popupChainEntries[idx + 1] ?? null)
+                : null;
+            const omittedCount = prevEntry
+              ? Math.max(0, entry.index - prevEntry.index - 1)
+              : 0;
+            const nextOmittedCount = nextEntry
+              ? Math.max(0, nextEntry.index - entry.index - 1)
+              : 0;
+            const isPopupAdjReply =
+              prevEntry !== null &&
+              omittedCount === 0 &&
+              extracted.stackedQuotes.length === 0 &&
+              post.inReplyTo === prevEntry.post.seq;
+            const isContinuousSame =
+              isPopupAdjReply &&
+              prevEntry !== null &&
+              prevEntry.post.author === post.author &&
+              prevEntry.holds.length === 0 &&
+              prevEntry.runs.length === 0;
+            const hasPopupAdjBelow =
+              nextEntry !== null &&
+              nextOmittedCount === 0 &&
+              nextEntry.extracted.stackedQuotes.length === 0 &&
+              nextEntry.post.inReplyTo === post.seq &&
+              nextEntry.post.author !== post.author;
+            const isFocused = post.seq === threadFocusSeq;
+
+            const popupQuoteRows: PostReferenceRow[] =
+              extracted.stackedQuotes.length > 0
+                ? extracted.stackedQuotes.map((q) => ({
+                    seq: q.seq,
+                    author:
+                      streamData.postsBySeq.get(q.seq)?.author ?? q.author,
+                    snippet: q.excerpt,
+                    isExplicitQuote: true,
+                    isOriginCollapsed: !popupChainEntries.some(
+                      (ce) => ce.post.seq === q.seq,
+                    ),
+                  }))
+                : [];
 
             return (
-              <div
-                className={`sp-popup-overlay ${popupLayout === 'drawer' ? 'is-drawer' : 'is-modal'}`}
-                onClick={(e) => {
-                  if (e.target === e.currentTarget) {
-                    closeChainPopup();
-                  }
-                }}
-              >
-                <div
-                  className="sp-popup-dialog"
-                  role="dialog"
-                  aria-modal="true"
-                  aria-label={t('popupChainTitle')}
-                >
-                  <div className="sp-popup-head">
-                    <div className="sp-popup-head-left">
-                      <strong>{t('popupChainTitle')}</strong>
-                      <span className="gl-badge blue">
-                        {t('popupChainTurnsRange', {
-                          count: popupChainEntries.length,
-                          start: firstSeq,
-                          end: tipSeq,
-                        })}
-                      </span>
-                      <span className="avatar-stack">
-                        {participants.slice(0, 5).map((addr) => (
-                          <Avatar key={addr} address={addr} size="xs" disablePopover />
-                        ))}
-                      </span>
-                    </div>
-                    <div className="sp-popup-head-actions">
-                      <div className="gl-seg-tabs">
-                        <button
-                          type="button"
-                          className={popupLayout === 'modal' ? 'active' : undefined}
-                          onClick={() => setPopupLayout('modal')}
-                        >
-                          {t('popupModeModal')}
-                        </button>
-                        <button
-                          type="button"
-                          className={popupLayout === 'drawer' ? 'active' : undefined}
-                          onClick={() => setPopupLayout('drawer')}
-                        >
-                          {t('popupModeDrawer')}
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        onClick={closeChainPopup}
-                      >
-                        {tc('close')}
-                      </button>
-                    </div>
+              <div key={`popup-${post.id}`}>
+                {omittedCount > 0 && (
+                  <div className="cb-chain-gap">
+                    {omittedCount === 1
+                      ? t('popupOmittedTurnsOne', { count: 1 })
+                      : t('popupOmittedTurnsMany', { count: omittedCount })}
                   </div>
-
-                  <div ref={popupScrollRef} className="sp-popup-scroll">
-                    {popupChainEntries.map((entry, idx) => {
-                      const { post, extracted } = entry;
-                      const prevEntry = idx > 0 ? (popupChainEntries[idx - 1] ?? null) : null;
-                      const nextEntry =
-                        idx + 1 < popupChainEntries.length
-                          ? (popupChainEntries[idx + 1] ?? null)
-                          : null;
-                      const omittedCount = prevEntry
-                        ? Math.max(0, entry.index - prevEntry.index - 1)
-                        : 0;
-                      const nextOmittedCount = nextEntry
-                        ? Math.max(0, nextEntry.index - entry.index - 1)
-                        : 0;
-                      const isPopupAdjReply =
-                        prevEntry !== null &&
-                        omittedCount === 0 &&
-                        extracted.stackedQuotes.length === 0 &&
-                        post.inReplyTo === prevEntry.post.seq;
-                      const isContinuousSame =
-                        isPopupAdjReply &&
-                        prevEntry !== null &&
-                        prevEntry.post.author === post.author &&
-                        prevEntry.holds.length === 0 &&
-                        prevEntry.runs.length === 0;
-                      const hasPopupAdjBelow =
-                        nextEntry !== null &&
-                        nextOmittedCount === 0 &&
-                        nextEntry.extracted.stackedQuotes.length === 0 &&
-                        nextEntry.post.inReplyTo === post.seq &&
-                        nextEntry.post.author !== post.author;
-                      const isFocused = post.seq === threadFocusSeq;
-
-                      // Inside the linearized popup chain, show stacked quote rows ONLY if the post explicitly quoted multiple references
-                      const popupQuoteRows: PostReferenceRow[] =
-                        extracted.stackedQuotes.length > 0
-                          ? extracted.stackedQuotes.map((q) => ({
-                              seq: q.seq,
-                              author:
-                                streamData.postsBySeq.get(q.seq)?.author ?? q.author,
-                              snippet: q.excerpt,
-                              isExplicitQuote: true,
-                              isOriginCollapsed: !popupChainEntries.some(
-                                (ce) => ce.post.seq === q.seq,
-                              ),
-                            }))
-                          : [];
-
-                      return (
-                        <div key={`popup-${post.id}`}>
-                          {omittedCount > 0 && (
-                            <div className="sp-popup-gap">
-                              {omittedCount === 1
-                                ? t('popupOmittedTurnsOne', { count: 1 })
-                                : t('popupOmittedTurnsMany', { count: omittedCount })}
-                            </div>
-                          )}
-                          <div
-                            ref={(el) => {
-                              if (el) {
-                                popupTurnRefs.current.set(post.seq, el);
-                              } else {
-                                popupTurnRefs.current.delete(post.seq);
-                              }
-                            }}
-                            data-post-seq={post.seq}
-                            className={`dl-turn sp-popup-turn${isFocused ? ' is-focus' : ''}${
-                              isPopupAdjReply ? ' is-adj-reply' : ''
-                            }${hasPopupAdjBelow ? ' has-adj-reply-below' : ''}${
-                              isContinuousSame ? ' is-same-speaker' : ''
-                            }`}
-                          >
-                            {renderReferenceStack(popupQuoteRows)}
-                            <div className="dl-row">
-                              <div className="dl-avatar-col">
-                                {isContinuousSame ? (
-                                  <span className="dl-gutter-seq">#{post.seq}</span>
-                                ) : (
-                                  <Avatar address={post.author} size="sm" />
-                                )}
-                              </div>
-                              <div className="dl-main-col">
-                                {!isContinuousSame && (
-                                  <div className="dl-head">
-                                    <div className="dl-author-line">
-                                      <IdentityBadge address={post.author} />
-                                      <span className="dl-meta-time">
-                                        #{post.seq} &middot;{' '}
-                                        {formatLocalDateTime(post.createdAt)}
-                                      </span>
-                                    </div>
-                                    <div className="sp-popup-turn-actions">
-                                      {access.canTalk && (
-                                        <button
-                                          type="button"
-                                          className="btn-subtle"
-                                          onClick={() => {
-                                            handleAddQuoteFromPost(entry);
-                                            closeChainPopup();
-                                          }}
-                                        >
-                                          {t('addQuote')}
-                                        </button>
-                                      )}
-                                      <button
-                                        type="button"
-                                        className="btn-subtle"
-                                        onClick={() => {
-                                          closeChainPopup();
-                                          jumpToPostInMain(post.seq);
-                                        }}
-                                      >
-                                        {t('popupLocateInMain')}
-                                      </button>
-                                    </div>
-                                  </div>
-                                )}
-                                <div className="dl-body dl-turn-prose gl-note-body">
-                                  <MarkdownBody
-                                    text={extracted.displayBody}
-                                    attachments={post.attachments}
-                                    onOpenFile={(path) =>
-                                      openAttachmentInEditor(thread.id, path)
-                                    }
-                                    onJumpSeq={(s) => setThreadFocusSeq(s)}
-                                    onOpenChain={(s) => setThreadFocusSeq(s)}
-                                    openChainLabel={t('viewChain')}
-                                  />
-                                </div>
-                                {renderAttachments(post, extracted.displayBody)}
-                                {renderTurnSubItems(entry, 'popup')}
-                              </div>
-                            </div>
+                )}
+                <div
+                  ref={(el) => {
+                    if (el) {
+                      popupTurnRefs.current.set(post.seq, el);
+                    } else {
+                      popupTurnRefs.current.delete(post.seq);
+                    }
+                  }}
+                  data-post-seq={post.seq}
+                  data-devtools-post-seq={post.seq}
+                  className={`dl-turn${isFocused ? ' is-focus' : ''}${
+                    isPopupAdjReply ? ' is-adj-reply' : ''
+                  }${hasPopupAdjBelow ? ' has-adj-reply-below' : ''}${
+                    isContinuousSame ? ' is-same-speaker' : ''
+                  }`}
+                >
+                  {renderReferenceStack(popupQuoteRows)}
+                  <div className="dl-row">
+                    <div className="dl-avatar-col">
+                      {isContinuousSame ? (
+                        <span className="dl-gutter-seq">#{post.seq}</span>
+                      ) : (
+                        <Avatar address={post.author} size="sm" />
+                      )}
+                    </div>
+                    <div className="dl-main-col">
+                      {!isContinuousSame && (
+                        <div className="dl-head">
+                          <div className="dl-author-line">
+                            <IdentityBadge address={post.author} />
+                            <span className="dl-meta-time">
+                              #{post.seq} &middot;{' '}
+                              {formatLocalDateTime(post.createdAt)}
+                            </span>
+                          </div>
+                          <div className="cb-chain-turn-actions">
+                            {access.canTalk && (
+                              <Button
+                                kind="ghost"
+                                size="sm"
+                                renderIcon={Quotes}
+                                onClick={() => {
+                                  handleAddQuoteFromPost(entry);
+                                  closeChainPopup();
+                                }}
+                              >
+                                {t('addQuote')}
+                              </Button>
+                            )}
+                            <Button
+                              kind="ghost"
+                              size="sm"
+                              renderIcon={Launch}
+                              onClick={() => {
+                                closeChainPopup();
+                                jumpToPostInMain(post.seq);
+                              }}
+                            >
+                              {t('popupLocateInMain')}
+                            </Button>
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
-
-                  {canReplyInPopup && (
-                    <div className="sp-popup-foot">
-                      <Avatar address={viewer} size="xs" disablePopover />
-                      <input
-                        type="text"
-                        value={popupDraft}
-                        onChange={(e) => setPopupDraft(e.target.value)}
-                        onKeyDown={handlePopupKeyDown}
-                        placeholder={t('popupReplyPlaceholder', { seq: tipSeq })}
-                      />
-                      <button
-                        type="button"
-                        className="btn-sm btn-confirm"
-                        disabled={!popupDraft.trim()}
-                        onClick={handleSubmitPopupReply}
-                      >
-                        {t('popupReplySubmit')}
-                      </button>
+                      )}
+                      <div className="dl-turn-prose">
+                        <MarkdownBody
+                          text={extracted.displayBody}
+                          attachments={post.attachments}
+                          onOpenFile={(path) =>
+                            openAttachmentInEditor(thread.id, path)
+                          }
+                          onJumpSeq={(s) => setThreadFocusSeq(s)}
+                          onOpenChain={(s) => setThreadFocusSeq(s)}
+                          openChainLabel={t('viewChain')}
+                        />
+                      </div>
+                      {renderAttachments(post, extracted.displayBody)}
+                      {renderTurnSubItems(entry, 'popup')}
                     </div>
-                  )}
+                  </div>
                 </div>
               </div>
             );
-          })(),
-          document.body,
-        )
-      : null;
+          })}
+        </div>
+
+        {canReplyInPopup && (
+          <div className="cb-chain-reply-bar">
+            <Avatar address={viewer} size="xs" disablePopover />
+            <div className="cb-chain-reply-input">
+              <TextInput
+                id={`chain-reply-${thread.id}`}
+                labelText={t('popupReplyPlaceholder', { seq: tipSeq })}
+                hideLabel
+                size="sm"
+                value={popupDraft}
+                onChange={(e) => setPopupDraft(e.target.value)}
+                onKeyDown={handlePopupKeyDown}
+                placeholder={t('popupReplyPlaceholder', { seq: tipSeq })}
+              />
+            </div>
+            <Button
+              kind="primary"
+              size="sm"
+              renderIcon={SendAlt}
+              disabled={!popupDraft.trim()}
+              onClick={handleSubmitPopupReply}
+            >
+              {t('popupReplySubmit')}
+            </Button>
+          </div>
+        )}
+      </>
+    );
+  };
 
   return (
-    <div ref={timelineWrapRef} data-devtools-chat-root="true">
-      <div className="gl-activity-bar">
-        <h2>{t('activityHeading')}</h2>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+    <div
+      ref={timelineWrapRef}
+      className="cb-timeline-root"
+      data-devtools-chat-root="true"
+    >
+      <div className="cb-activity-bar">
+        <h2 className="cb-activity-heading">{t('activityHeading')}</h2>
+        <div className="cb-activity-controls">
           {hasFoldedUnits && (
-            <button
-              type="button"
-              className="btn-subtle"
+            <Button
+              kind="ghost"
+              size="sm"
               onClick={() => setExpandAll(true)}
             >
               {t('expandAllTurns')}
-            </button>
+            </Button>
           )}
           {canFoldBack && (
-            <button
-              type="button"
-              className="btn-subtle"
+            <Button
+              kind="ghost"
+              size="sm"
               onClick={() => {
                 setExpandAll(false);
                 setTailKeepCount(DEFAULT_VISIBLE_TAIL_TURNS);
@@ -1168,33 +1134,47 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
               }}
             >
               {t('foldEarlierTurns')}
-            </button>
+            </Button>
           )}
 
-          <div className="gl-seg-tabs">
-            <button
-              type="button"
-              className={timelineFilter === 'conversation' ? 'active' : undefined}
-              onClick={() => setTimelineFilter('conversation')}
+          <div className="cb-activity-switcher">
+            <ContentSwitcher
+              size="sm"
+              selectedIndex={timelineFilter === 'all' ? 1 : 0}
+              onChange={(ev) => {
+                if (ev.name === 'conversation' || ev.name === 'all') {
+                  setTimelineFilter(ev.name);
+                }
+              }}
             >
-              {t('tabConversation', { count: postsCount })}
-            </button>
-            <button
-              type="button"
-              className={timelineFilter === 'all' ? 'active' : undefined}
-              onClick={() => setTimelineFilter('all')}
-            >
-              {t('tabAllActivity')}
-            </button>
+              <Switch
+                name="conversation"
+                text={t('tabConversation', { count: postsCount })}
+              />
+              <Switch name="all" text={t('tabAllActivity')} />
+            </ContentSwitcher>
           </div>
         </div>
       </div>
 
-      {mailGateBanner}
+      {pendingHolds.length > 0 && (
+        <ActionableNotification
+          inline
+          role="status"
+          className="cb-gate-banner"
+          kind="warning"
+          lowContrast
+          hideCloseButton
+          title={t('mailGateBannerTitle')}
+          subtitle={t('mailGateBannerDesc', { count: pendingHolds.length })}
+          actionButtonLabel={`#${pendingHolds[0]!.triggeredBySeq}`}
+          onActionButtonClick={() => jumpToPostInMain(pendingHolds[0]!.triggeredBySeq)}
+        />
+      )}
 
       <div className="dl-stream">
         {timelineFilter === 'all' && streamData.leadingEvents.length > 0 && (
-          <div className="rd-activity-stack" style={{ marginBottom: 8 }}>
+          <div className="cb-activity-stack">
             {streamData.leadingEvents.map((ev) => renderEventRow(ev))}
           </div>
         )}
@@ -1203,30 +1183,29 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
           if (unit.kind === 'fold') {
             return (
               <div key={unit.key} className="dl-collapsed-break">
-                <button
-                  type="button"
-                  className="dl-break-btn"
-                  onClick={() =>
-                    setTailKeepCount((cur) => cur + REVEAL_MORE_STEP)
-                  }
-                >
-                  {t('earlierTurnsRange', {
-                    count: unit.entries.length,
-                    start: unit.startSeq,
-                    end: unit.endSeq,
-                  })}{' '}
-                  &middot; {t('showMoreTurns', { count: REVEAL_MORE_STEP })}
-                </button>
-                <span className="dl-break-dot" aria-hidden="true">
-                  &middot;
-                </span>
-                <button
-                  type="button"
-                  className="dl-break-btn is-secondary"
-                  onClick={() => setExpandAll(true)}
-                >
-                  {t('expandAllTurns')}
-                </button>
+                <div className="dl-collapsed-break-actions">
+                  <Button
+                    kind="ghost"
+                    size="sm"
+                    onClick={() =>
+                      setTailKeepCount((cur) => cur + REVEAL_MORE_STEP)
+                    }
+                  >
+                    {t('earlierTurnsRange', {
+                      count: unit.entries.length,
+                      start: unit.startSeq,
+                      end: unit.endSeq,
+                    })}{' '}
+                    &middot; {t('showMoreTurns', { count: REVEAL_MORE_STEP })}
+                  </Button>
+                  <Button
+                    kind="ghost"
+                    size="sm"
+                    onClick={() => setExpandAll(true)}
+                  >
+                    {t('expandAllTurns')}
+                  </Button>
+                </div>
               </div>
             );
           }
@@ -1276,7 +1255,10 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
             if (!access.canTalk) return;
             const target = e.target as HTMLElement | null;
             if (target?.closest('button, a, input, textarea, pre, code')) return;
-            if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+            if (
+              typeof window !== 'undefined' &&
+              typeof window.getSelection === 'function'
+            ) {
               const sel = window.getSelection();
               if (sel && !sel.isCollapsed && sel.toString().trim()) return;
             }
@@ -1295,6 +1277,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
                 }
               }}
               data-post-seq={post.seq}
+              data-devtools-post-seq={post.seq}
               className={turnClass}
               onDoubleClick={handleTurnDoubleClick}
             >
@@ -1303,36 +1286,34 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
               {(access.canTalk || chainCount > 1) && (
                 <div className="dl-actions">
                   {chainCount > 1 && (
-                    <button
-                      type="button"
-                      className="dl-act-btn"
+                    <Button
+                      kind="ghost"
+                      size="sm"
+                      renderIcon={Branch}
                       onClick={() => openChainPopup(post.seq)}
                       title={`${t('viewChain')} (${chainCount})`}
                     >
-                      <GitBranch size={12} aria-hidden="true" />
-                      <span>{chainCount}</span>
-                    </button>
+                      {chainCount}
+                    </Button>
                   )}
                   {access.canTalk && (
                     <>
-                      <button
-                        type="button"
-                        className="dl-act-btn"
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={t('quoteReply')}
                         onClick={() => handleAddQuoteFromPost(entry)}
-                        title={t('quoteReply')}
                       >
-                        <Quote size={11} aria-hidden="true" />
-                        <span>{t('quoteShort')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="dl-act-btn"
+                        <Quotes size={16} />
+                      </IconButton>
+                      <IconButton
+                        kind="ghost"
+                        size="sm"
+                        label={`${t('reply')} (${t('doubleClickToReplyHint')})`}
                         onClick={() => handleReplyToPost(post)}
-                        title={`${t('reply')} (${t('doubleClickToReplyHint')})`}
                       >
-                        <CornerUpLeft size={12} aria-hidden="true" />
-                        <span>{t('reply')}</span>
-                      </button>
+                        <Reply size={16} />
+                      </IconButton>
                     </>
                   )}
                 </div>
@@ -1362,17 +1343,14 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
                             onClick={() => openChainPopup(post.seq)}
                             title={t('adjacentReplyTitle', { seq: post.inReplyTo })}
                           >
-                            <span className="dl-adj-arrow" aria-hidden="true">
-                              &#8627;
-                            </span>
-                            #{post.inReplyTo}
+                            <span aria-hidden="true">&#8627;</span>#{post.inReplyTo}
                           </button>
                         )}
                       </div>
                     </div>
                   )}
 
-                  <div className="dl-body dl-turn-prose gl-note-body">
+                  <div className="dl-turn-prose">
                     <MarkdownBody
                       text={extracted.displayBody}
                       attachments={post.attachments}
@@ -1402,9 +1380,10 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
                                 .join(', '),
                             })}
                       </span>
-                      <button
-                        type="button"
-                        className="dl-chain-pill is-visible"
+                      <Button
+                        kind="ghost"
+                        size="sm"
+                        renderIcon={Branch}
                         onClick={() =>
                           openChainPopup(
                             nonAdjacentChildSeqs[nonAdjacentChildSeqs.length - 1]!,
@@ -1412,7 +1391,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
                         }
                       >
                         {t('viewChain')}
-                      </button>
+                      </Button>
                     </div>
                   )}
                 </div>
@@ -1422,7 +1401,7 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
         })}
 
         {streamData.orphanHolds.length > 0 && (
-          <div className="rd-hold-stack" style={{ marginTop: 8 }}>
+          <div className="cb-activity-stack">
             {streamData.orphanHolds.map((hold) => (
               <MailGateHoldCard
                 key={hold.id}
@@ -1435,39 +1414,79 @@ export function ThreadTimeline({ thread }: ThreadTimelineProps) {
         )}
 
         {timelineFilter === 'all' && streamData.orphanRuns.length > 0 && (
-          <div className="rd-activity-stack" style={{ marginTop: 8 }}>
+          <div className="cb-activity-stack">
             {streamData.orphanRuns.map((run) => renderRunRow(run, 'orphan'))}
           </div>
         )}
       </div>
 
       {selectionQuote && (
-        <button
-          type="button"
-          className="gl-selection-quote-btn"
+        <div
+          className="cb-selection-quote-float"
           data-selection-quote-btn="true"
-          style={{ top: `${selectionQuote.top}px`, left: `${selectionQuote.left}px` }}
-          onClick={(e) => {
-            e.stopPropagation();
-            const entry = streamData.entryBySeq.get(selectionQuote.seq);
-            if (!entry) return;
-            if (typeof window.getSelection === 'function') {
-              const sel = window.getSelection();
-              sel?.removeAllRanges?.();
-            }
-            handleAddQuoteFromPost(entry, selectionQuote.text);
+          style={{
+            top: `${selectionQuote.top}px`,
+            left: `${selectionQuote.left}px`,
           }}
         >
-          {pendingQuotes.length > 0
-            ? t('addQuoteSelectionNext', {
-                index: pendingQuotes.length + 1,
-                seq: selectionQuote.seq,
-              })
-            : t('quoteSelection')}
-        </button>
+          <Button
+            kind="primary"
+            size="sm"
+            renderIcon={Quotes}
+            onClick={(e) => {
+              e.stopPropagation();
+              const entry = streamData.entryBySeq.get(selectionQuote.seq);
+              if (!entry) return;
+              if (typeof window.getSelection === 'function') {
+                const sel = window.getSelection();
+                sel?.removeAllRanges?.();
+              }
+              handleAddQuoteFromPost(entry, selectionQuote.text);
+            }}
+          >
+            {pendingQuotes.length > 0
+              ? t('addQuoteSelectionNext', {
+                  index: pendingQuotes.length + 1,
+                  seq: selectionQuote.seq,
+                })
+              : t('quoteSelection')}
+          </Button>
+        </div>
       )}
 
-      {popupOverlay}
+      {isChainOpen && popupLayout === 'drawer' && (
+        <SidePanel
+          open
+          size="lg"
+          includeOverlay
+          title={t('popupChainTitle')}
+          closeIconDescription={tc('close')}
+          onRequestClose={closeChainPopup}
+        >
+          {renderChainBody(true)}
+        </SidePanel>
+      )}
+
+      {isChainOpen && popupLayout === 'modal' && (
+        <ComposedModal
+          open
+          size="lg"
+          onClose={closeChainPopup}
+          aria-label={t('popupChainTitle')}
+        >
+          <ModalHeader
+            title={t('popupChainTitle')}
+            iconDescription={tc('close')}
+            buttonOnClick={closeChainPopup}
+          />
+          <ModalBody hasScrollingContent>{renderChainBody(false)}</ModalBody>
+          <ModalFooter>
+            <Button kind="secondary" onClick={closeChainPopup}>
+              {tc('close')}
+            </Button>
+          </ModalFooter>
+        </ComposedModal>
+      )}
     </div>
   );
 }

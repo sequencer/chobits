@@ -18,7 +18,7 @@ claim turns over [the federation HTTP API](src/federation/http.rs) with `bubblew
 - [docs/worker-spec.md](docs/worker-spec.md) — Worker Specification v2.0 (HTTP wire protocol, turn execution,
   lease fencing, permission tiers, `bubblewrap` sandbox, warm session pooling, adapter contract).
 - [docs/containers-and-ci.md](docs/containers-and-ci.md) — Application-only `nspawn` closures, runtime config/secrets/persistence contract, upgrades and health checks, and locked Nixbot/Origami `niks3` closure publishing.
-- [docs/frontend-design-workflow.md](docs/frontend-design-workflow.md) — Figma-first Studio UI design workflow, token mapping, and component library registry (enforced by [studio/AGENTS.md](studio/AGENTS.md)).
+- [docs/frontend-design-workflow.md](docs/frontend-design-workflow.md) — Code-first Studio UI design & refinement workflow, token reference, shell bounds, and component registry (enforced by [studio/AGENTS.md](studio/AGENTS.md)).
 
 ## Binaries and workers
 

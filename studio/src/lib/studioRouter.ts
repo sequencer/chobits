@@ -54,12 +54,49 @@ const VALID_PANEL_MODES: ReadonlySet<string> = new Set([
   'devtools',
 ]);
 
+function resolveDefaultBasePath(): string {
+  const raw =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.BASE_URL === 'string'
+      ? import.meta.env.BASE_URL
+      : '/';
+  return normalizeStudioBasePath(raw);
+}
+
+/**
+ * Normalizes a base path (such as Vite `BASE_URL`) to `""` for root or `"/subpath"` without a trailing slash.
+ */
+export function normalizeStudioBasePath(basePath?: string | null): string {
+  if (!basePath) return '';
+  const trimmed = basePath.trim();
+  if (!trimmed || trimmed === '/' || trimmed === '.') return '';
+  const withLead = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  return withLead.replace(/\/+$/, '');
+}
+
+function stripBasePath(pathname: string, basePrefix: string): string {
+  if (!basePrefix) return pathname || '/';
+  if (pathname === basePrefix) return '/';
+  if (pathname.startsWith(`${basePrefix}/`)) {
+    return pathname.slice(basePrefix.length) || '/';
+  }
+  return pathname || '/';
+}
+
+function withBasePath(routePath: string, basePrefix: string): string {
+  if (!basePrefix) return routePath;
+  if (routePath === '/') return `${basePrefix}/`;
+  return `${basePrefix}${routePath}`;
+}
+
 /**
  * Parses `window.location` (pathname + search + hash) into initial Studio view state.
  * Safe in headless Node environments when passed `null` or `undefined`.
  */
 export function parseStudioLocation(
   loc: StudioLocationLike | null | undefined,
+  options?: { basePath?: string },
 ): ParsedStudioRoute {
   if (!loc) {
     return {
@@ -70,7 +107,13 @@ export function parseStudioLocation(
     };
   }
 
-  const segments = (loc.pathname || '/')
+  const basePrefix =
+    options?.basePath !== undefined
+      ? normalizeStudioBasePath(options.basePath)
+      : resolveDefaultBasePath();
+  const relativePathname = stripBasePath(loc.pathname || '/', basePrefix);
+
+  const segments = relativePathname
     .split('/')
     .filter((s) => s.length > 0)
     .map(decodeSegment);
@@ -216,30 +259,43 @@ export function resolveThreadFromRef(
 /**
  * Serializes Studio navigation & sub-panel state into a canonical URL (`pathname + search + hash`).
  */
-export function buildStudioUrl(input: StudioUrlState): string {
+export function buildStudioUrl(
+  input: StudioUrlState,
+  options?: { basePath?: string },
+): string {
+  const basePrefix =
+    options?.basePath !== undefined
+      ? normalizeStudioBasePath(options.basePath)
+      : resolveDefaultBasePath();
+
   switch (input.centerView) {
     case 'dashboard':
-      return '/';
+      return withBasePath('/', basePrefix);
     case 'wiki':
-      return '/wiki';
+      return withBasePath('/wiki', basePrefix);
     case 'settings':
       if (input.settingsSection === 'resources-history') {
-        return '/settings/resources/history';
+        return withBasePath('/settings/resources/history', basePrefix);
       }
       if (input.settingsSection === 'resources') {
-        return '/settings/resources';
+        return withBasePath('/settings/resources', basePrefix);
       }
-      return '/settings';
+      return withBasePath('/settings', basePrefix);
     case 'project':
-      return input.projectId ? `/projects/${encodeURIComponent(input.projectId)}` : '/';
+      return input.projectId
+        ? withBasePath(`/projects/${encodeURIComponent(input.projectId)}`, basePrefix)
+        : withBasePath('/', basePrefix);
     case 'project-wiki':
-      if (!input.projectId) return '/';
+      if (!input.projectId) return withBasePath('/', basePrefix);
       return input.wikiSlug
-        ? `/projects/${encodeURIComponent(input.projectId)}/wiki/${encodeURIComponent(input.wikiSlug)}`
-        : `/projects/${encodeURIComponent(input.projectId)}/wiki`;
+        ? withBasePath(
+            `/projects/${encodeURIComponent(input.projectId)}/wiki/${encodeURIComponent(input.wikiSlug)}`,
+            basePrefix,
+          )
+        : withBasePath(`/projects/${encodeURIComponent(input.projectId)}/wiki`, basePrefix);
     case 'thread': {
-      if (!input.threadId) return '/';
-      const basePath = `/threads/${encodeURIComponent(input.threadId)}`;
+      if (!input.threadId) return withBasePath('/', basePrefix);
+      const basePath = withBasePath(`/threads/${encodeURIComponent(input.threadId)}`, basePrefix);
       const params = new URLSearchParams();
 
       if (!input.rightPanelOpen) {

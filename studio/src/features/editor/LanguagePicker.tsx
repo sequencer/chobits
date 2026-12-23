@@ -1,6 +1,6 @@
-import * as Popover from '@radix-ui/react-popover';
-import { Check } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { Layer, Popover, PopoverContent, Search } from '@carbon/react';
+import { Checkmark } from '@carbon/icons-react';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 
@@ -29,7 +29,7 @@ function matching(
   return [...first, ...found.filter((each) => !first.includes(each))];
 }
 
-/** Status-bar syntax language selector backed by Shiki's bundled grammars. */
+/** Status-bar syntax language selector backed by Shiki's bundled grammars using Carbon Popover + Search. */
 export function LanguagePicker({
   name,
   chosen,
@@ -46,10 +46,17 @@ export function LanguagePicker({
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const listId = useId();
+  const searchId = useId();
   const listRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
 
   const available = open ? languages() : [];
   const options = open ? matching(available, query, t('langAutoDetect')) : [];
+
+  useEffect(() => {
+    if (!open) return;
+    requestAnimationFrame(() => searchRef.current?.focus());
+  }, [open]);
 
   useEffect(() => {
     listRef.current
@@ -64,6 +71,11 @@ export function LanguagePicker({
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      setOpen(false);
+      return;
+    }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       if (!options.length) return;
       event.preventDefault();
@@ -82,74 +94,88 @@ export function LanguagePicker({
   };
 
   return (
-    <Popover.Root
+    <Popover
       open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        if (next) {
-          setQuery('');
-          setActive(0);
-        }
-      }}
+      onRequestClose={() => setOpen(false)}
+      align="top-end"
+      dropShadow
+      border
     >
-      <Popover.Trigger asChild>
-        <button
-          type="button"
-          className="code-status-language"
-          title={t('langPickerTitle')}
-          aria-label={`${name} (${t('langPickerTitle')})`}
-        >
-          {name}
-        </button>
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Content
-          className="language-picker"
-          side="top"
-          align="end"
-          sideOffset={6}
-          collisionPadding={10}
-        >
-          <input
-            type="text"
-            role="combobox"
-            aria-expanded="true"
-            aria-controls={listId}
-            aria-autocomplete="list"
-            aria-activedescendant={options.length ? `${listId}-${active}` : undefined}
-            placeholder={t('langSearchPlaceholder')}
-            value={query}
-            autoFocus
-            autoCapitalize="off"
-            autoComplete="off"
-            autoCorrect="off"
-            spellCheck={false}
-            onChange={(event) => {
-              setQuery(event.target.value);
+      <button
+        type="button"
+        className="cb-status-trigger"
+        title={t('langPickerTitle')}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-label={`${name} (${t('langPickerTitle')})`}
+        onClick={() => {
+          setOpen((prev) => {
+            const next = !prev;
+            if (next) {
+              setQuery('');
               setActive(0);
-            }}
-            onKeyDown={onKeyDown}
-          />
-          <div ref={listRef} id={listId} role="listbox" aria-label={t('langPickerTitle')}>
-            {options.map((option, index) => (
-              <div
-                key={option.id ?? '__auto__'}
-                id={`${listId}-${index}`}
-                role="option"
-                aria-selected={index === active}
-                data-index={index}
-                className="language-option"
-                onPointerMove={() => setActive(index)}
-                onClick={() => choose(option)}
-              >
-                <span>{option.name}</span>
-                {option.id === chosen && <Check size={14} aria-hidden="true" />}
-              </div>
-            ))}
-            {!options.length && <p className="language-none">{t('langNoMatch')}</p>}
+            }
+            return next;
+          });
+        }}
+      >
+        {name}
+      </button>
+      <PopoverContent>
+        <Layer>
+          <div className="cb-lang-picker-content">
+            <Search
+              ref={searchRef}
+              id={searchId}
+              size="sm"
+              labelText={t('langPickerTitle')}
+              placeholder={t('langSearchPlaceholder')}
+              closeButtonLabelText={t('dtFilterClear')}
+              value={query}
+              role="combobox"
+              aria-expanded={open}
+              aria-controls={listId}
+              aria-autocomplete="list"
+              aria-activedescendant={options.length ? `${listId}-${active}` : undefined}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setActive(0);
+              }}
+              onClear={() => {
+                setQuery('');
+                setActive(0);
+              }}
+              onKeyDown={onKeyDown}
+            />
+            <div
+              ref={listRef}
+              id={listId}
+              role="listbox"
+              aria-label={t('langPickerTitle')}
+              className="cb-lang-picker-list"
+            >
+              {options.map((option, index) => (
+                <button
+                  key={option.id ?? '__auto__'}
+                  id={`${listId}-${index}`}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={index === active}
+                  data-index={index}
+                  className="cb-lang-option"
+                  onPointerMove={() => setActive(index)}
+                  onClick={() => choose(option)}
+                >
+                  <span>{option.name}</span>
+                  {option.id === chosen && <Checkmark size={16} aria-hidden="true" />}
+                </button>
+              ))}
+              {!options.length && <p className="cb-lang-none">{t('langNoMatch')}</p>}
+            </div>
           </div>
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
+        </Layer>
+      </PopoverContent>
+    </Popover>
   );
 }

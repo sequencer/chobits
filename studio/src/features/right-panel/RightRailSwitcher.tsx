@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Activity, Bug, Code2, SlidersHorizontal } from 'lucide-react';
+import { Activity, Code, Debug, SettingsAdjust } from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
@@ -10,8 +10,8 @@ export interface RightRailSwitcherProps {
 }
 
 /**
- * meka-studio-style far-right vertical page switcher rail (44px) for toggling
- * between the Thread Inspector, Agent Run Status, Studio Monaco Editor, and DSH DevTools.
+ * Far-right vertical Carbon workbench switcher rail (44px) for toggling between
+ * Thread Inspector, Agent Run Telemetry, Studio Monaco Editor, and DSH DevTools.
  */
 export function RightRailSwitcher({ thread }: RightRailSwitcherProps) {
   const t = useSliceT(PANEL_MESSAGES);
@@ -62,7 +62,7 @@ export function RightRailSwitcher({ thread }: RightRailSwitcherProps) {
         title={t('railInspectorTitle')}
         onClick={() => toggleRightPanelMode('info', thread.id)}
       >
-        <SlidersHorizontal size={18} aria-hidden="true" />
+        <SettingsAdjust size={18} aria-hidden="true" />
       </button>
 
       <button
@@ -101,7 +101,7 @@ export function RightRailSwitcher({ thread }: RightRailSwitcherProps) {
         title={t('railEditorTitle')}
         onClick={() => toggleRightPanelMode('editor', thread.id)}
       >
-        <Code2 size={18} aria-hidden="true" />
+        <Code size={18} aria-hidden="true" />
         {openCount > 0 && (
           <span className="session-rail-count" aria-hidden="true">
             {openCount > 99 ? '99+' : openCount}
@@ -123,7 +123,7 @@ export function RightRailSwitcher({ thread }: RightRailSwitcherProps) {
           data-testid="rail-devtools-btn"
           onClick={() => toggleRightPanelMode('devtools', thread.id)}
         >
-          <Bug size={18} aria-hidden="true" />
+          <Debug size={18} aria-hidden="true" />
         </button>
       </div>
     </aside>

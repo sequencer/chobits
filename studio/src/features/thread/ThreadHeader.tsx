@@ -1,4 +1,18 @@
-import { Archive, ArchiveRestore, Folder, Pin } from 'lucide-react';
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  Button,
+  Tag,
+  preview__IconIndicator as IconIndicator,
+} from '@carbon/react';
+import {
+  Archive,
+  Locked,
+  Pin,
+  PinFilled,
+  Reset,
+  Unlocked,
+} from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -6,12 +20,15 @@ import { translateRoleLabel } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import type { Thread, ThreadAccessInfo } from '../../types/models';
+import './thread.scss';
 
 export interface ThreadHeaderProps {
   thread: Thread;
 }
 
-function roleBadgeClass(roleLabel: ThreadAccessInfo['roleLabel']): string {
+type CarbonTagType = 'blue' | 'purple' | 'teal' | 'warm-gray' | 'red' | 'cool-gray';
+
+function roleTagType(roleLabel: ThreadAccessInfo['roleLabel']): CarbonTagType {
   switch (roleLabel) {
     case 'Creator':
       return 'blue';
@@ -19,11 +36,11 @@ function roleBadgeClass(roleLabel: ThreadAccessInfo['roleLabel']): string {
       return 'purple';
     case 'Member · Talk':
     case 'Public · Talk':
-      return 'open';
+      return 'teal';
     case 'Member · Read-only':
-      return 'warn';
+      return 'warm-gray';
     case 'No access':
-      return 'err';
+      return 'red';
   }
 }
 
@@ -42,98 +59,120 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
   } = useStudio();
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
+
   const access = getThreadAccess(thread);
   const canPin = canPinThread(thread);
   const isProjectPinned = thread.projectId !== null && Boolean(thread.pinned);
   const isSidebarPinned = isThreadUserPinned(thread.id);
   const isSidebarArchived = isThreadUserArchived(thread.id);
-  const project = thread.projectId !== null ? (access.project ?? getProject(thread.projectId)) : null;
+  const project =
+    thread.projectId !== null ? (access.project ?? getProject(thread.projectId)) : null;
 
   return (
-    <div className="gl-issue-header">
-      <div className="gl-issue-title-row">
-        <h1>{thread.title}</h1>
-        <div className="gl-issue-title-actions">
+    <header className="cb-thread-header">
+      {thread.projectId !== null && project && (
+        <div className="cb-thread-breadcrumb">
+          <Breadcrumb noTrailingSlash>
+            <BreadcrumbItem
+              href={`#project-${project.id}`}
+              onClick={(e) => {
+                e.preventDefault();
+                openProjectDashboard(project.id);
+              }}
+              title={t('openProjectDashboard', { name: project.name })}
+            >
+              {project.name}
+            </BreadcrumbItem>
+            <BreadcrumbItem isCurrentPage>
+              {t('threadWord')} #{thread.iid}
+            </BreadcrumbItem>
+          </Breadcrumb>
+        </div>
+      )}
+
+      <div className="cb-thread-title-row">
+        <h1 className="cb-thread-title">{thread.title}</h1>
+
+        <div className="cb-thread-actions">
           {access.canRead && (
-            <button
-              type="button"
-              className={isSidebarPinned ? 'btn-confirm btn-sm' : 'btn-sm'}
+            <Button
+              kind={isSidebarPinned ? 'tertiary' : 'ghost'}
+              size="sm"
+              renderIcon={isSidebarPinned ? PinFilled : Pin}
               onClick={() => toggleUserThreadPinned(thread.id)}
               title={isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')}
             >
-              <Pin size={13} aria-hidden="true" />
-              <span>{isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')}</span>
-            </button>
+              {isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')}
+            </Button>
           )}
           {thread.projectId !== null && canPin && (
-            <button
-              type="button"
-              className={isProjectPinned ? 'btn-confirm btn-sm' : 'btn-sm'}
+            <Button
+              kind={isProjectPinned ? 'tertiary' : 'ghost'}
+              size="sm"
+              renderIcon={isProjectPinned ? PinFilled : Pin}
               onClick={() => toggleThreadPinned(thread.id)}
               title={isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')}
             >
-              <Pin size={13} aria-hidden="true" />
-              <span>{isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')}</span>
-            </button>
+              {isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')}
+            </Button>
           )}
           {access.canRead && (
-            <button
-              type="button"
-              className={isSidebarArchived ? 'btn-confirm btn-sm' : 'btn-sm'}
+            <Button
+              kind={isSidebarArchived ? 'tertiary' : 'ghost'}
+              size="sm"
+              renderIcon={isSidebarArchived ? Reset : Archive}
               onClick={() => toggleUserThreadArchived(thread.id)}
               title={isSidebarArchived ? t('unarchiveThread') : t('archiveThread')}
             >
-              {isSidebarArchived ? (
-                <ArchiveRestore size={13} aria-hidden="true" />
-              ) : (
-                <Archive size={13} aria-hidden="true" />
-              )}
-              <span>{isSidebarArchived ? t('unarchiveThread') : t('archiveThread')}</span>
-            </button>
+              {isSidebarArchived ? t('unarchiveThread') : t('archiveThread')}
+            </Button>
           )}
           {access.canTalk && (
-            <button type="button" onClick={() => toggleThreadStatus(thread.id)}>
+            <Button
+              kind="secondary"
+              size="sm"
+              renderIcon={thread.status === 'open' ? Locked : Unlocked}
+              onClick={() => toggleThreadStatus(thread.id)}
+            >
               {thread.status === 'open' ? t('closeThread') : t('reopenThread')}
-            </button>
+            </Button>
           )}
         </div>
       </div>
-      <div className="gl-issue-meta-row">
+
+      <div className="cb-thread-meta-row">
+        <IconIndicator
+          kind={thread.status === 'open' ? 'succeeded' : 'not-started'}
+          label={thread.status === 'open' ? tc('statusOpen') : tc('statusClosed')}
+        />
+
         {isProjectPinned && (
-          <span className="gl-badge open" style={{ gap: 4 }}>
-            <Pin size={11} aria-hidden="true" />
-            <span>{t('projectPinnedBadge')}</span>
-          </span>
+          <Tag type="cyan" size="sm" renderIcon={PinFilled}>
+            {t('projectPinnedBadge')}
+          </Tag>
         )}
-        <span className={`gl-badge ${thread.status === 'open' ? 'open' : 'closed'}`}>
-          {thread.status === 'open' ? tc('statusOpen') : tc('statusClosed')}
-        </span>
-        {thread.projectId !== null && project && (
-          <button
-            type="button"
-            className="gl-project-pill is-clickable"
-            onClick={() => openProjectDashboard(project.id)}
-            title={t('openProjectDashboard', { name: project.name })}
-          >
-            <Folder size={12} aria-hidden="true" />
-            <span>{project.name}</span>
-          </button>
-        )}
-        <span className={`gl-badge ${roleBadgeClass(access.roleLabel)}`}>
+
+        <Tag type={roleTagType(access.roleLabel)} size="sm">
           {translateRoleLabel(access.roleLabel, tc)}
-        </span>
+        </Tag>
+
         <span>
-          {t('threadWord')} <strong className="mono">#{thread.iid}</strong> {t('startedByBefore')}
+          {t('threadWord')} <strong className="mono">#{thread.iid}</strong>{' '}
+          {t('startedByBefore')}
         </span>
-        <span className="gl-author-inline">
+
+        <span className="cb-thread-author-inline">
           <Avatar address={thread.starter} size="xs" />
           <IdentityBadge address={thread.starter} />
         </span>
+
         {t('startedByAfter') ? <span>{t('startedByAfter')}</span> : null}
-        <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-          {thread.id}
+
+        <span className="cb-thread-meta-sep" aria-hidden="true">
+          &middot;
         </span>
+        <span className="cb-thread-id-code mono">{thread.id}</span>
       </div>
-    </div>
+    </header>
   );
 }
