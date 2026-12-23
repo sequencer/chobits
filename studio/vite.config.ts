@@ -16,12 +16,8 @@ const DEMO_SEO_META = [
   '    <meta name="twitter:description" content="Zero-setup interactive sandbox for cross-site AI agent orchestration with human stop-control." />',
 ].join('\n');
 
-function studioDemoEntryPlugin(base: string, outDir: string): Plugin {
+function studioDemoEntryPlugin(outDir: string): Plugin {
   let resolvedRoot = process.cwd();
-  const cleanPrefix =
-    !base || base === '/' || base === '.'
-      ? ''
-      : `/${base.replace(/^\/+|\/+$/g, '')}`;
 
   return {
     name: 'chobits-studio-demo-entry',
@@ -37,16 +33,14 @@ function studioDemoEntryPlugin(base: string, outDir: string): Plugin {
       },
     },
     closeBundle() {
+      // Cloudflare Pages natively serves index.html (HTTP 200) for all SPA routes
+      // ONLY when no root 404.html or catch-all _redirects is present.
+      // Emit 404.html + .nojekyll only when explicitly targeting GitHub Pages.
+      if (process.env.VITE_GITHUB_PAGES !== '1') return;
       const targetDir = resolve(resolvedRoot, outDir);
       const indexHtml = resolve(targetDir, 'index.html');
       if (!existsSync(indexHtml)) return;
-      // Static-host SPA deep-link fallbacks (GitHub Pages, Cloudflare Pages, Netlify, S3)
       copyFileSync(indexHtml, resolve(targetDir, '404.html'));
-      writeFileSync(
-        resolve(targetDir, '_redirects'),
-        `${cleanPrefix || ''}/* ${cleanPrefix || ''}/index.html 200\n`,
-        'utf8',
-      );
       writeFileSync(resolve(targetDir, '.nojekyll'), '', 'utf8');
     },
   };
@@ -59,9 +53,10 @@ export default defineConfig(({ mode }) => {
 
   return {
     base,
-    plugins: isDemo ? [studioDemoEntryPlugin(base, outDir), react()] : [react()],
+    plugins: isDemo ? [studioDemoEntryPlugin(outDir), react()] : [react()],
     build: {
       outDir,
+      sourcemap: false,
     },
     css: {
       preprocessorOptions: {

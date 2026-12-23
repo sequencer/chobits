@@ -100,6 +100,7 @@
               rustc
               rustfmt
               nodejs_24
+              wrangler
               codex
               bubblewrap
               sqlite
