@@ -1339,6 +1339,12 @@ impl OmpWorkerAdapter {
                             ctrl.instruction
                         };
                         cancel_deadline = Some(Instant::now() + Duration::from_secs_f64(CANCEL_GRACE_SECS));
+                        if initial_cmd_type == "btw" {
+                            let _ = child.send(&json!({
+                                "id": child.next_rpc_id(),
+                                "type": "btw_cancel",
+                            }));
+                        }
                         let _ = child.send(&json!({
                             "id": child.next_rpc_id(),
                             "type": "abort",
@@ -1441,12 +1447,14 @@ impl OmpWorkerAdapter {
                 }
                 if initial_cmd_type == "btw"
                     && let Some(data) = obj.get("data").and_then(Value::as_object)
+                    && data.get("status").and_then(Value::as_str) != Some("running")
                 {
                     let txt = extract_btw_response_text(data);
                     if !txt.is_empty() {
                         last_assistant_text = txt;
                         if data.get("done") == Some(&Value::Bool(true))
                             || data.get("final") == Some(&Value::Bool(true))
+                            || data.get("status").and_then(Value::as_str) == Some("complete")
                         {
                             outcome = if cancel_requested {
                                 TurnState::Cancelled
@@ -1474,6 +1482,56 @@ impl OmpWorkerAdapter {
                     && !delta.is_empty()
                 {
                     streamed_deltas.push(delta.to_owned());
+                }
+                continue;
+            }
+
+            if ev_type == "btw_record" {
+                if let Some(record) = obj.get("record").and_then(Value::as_object) {
+                    let latest_turn = record
+                        .get("followUps")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.last())
+                        .and_then(Value::as_object)
+                        .unwrap_or(record);
+                    let status = latest_turn
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    match status {
+                        "complete" | "completed" => {
+                            let txt = extract_btw_response_text(latest_turn);
+                            if !txt.is_empty() {
+                                last_assistant_text = txt;
+                            }
+                            outcome = if cancel_requested {
+                                TurnState::Cancelled
+                            } else {
+                                TurnState::Completed
+                            };
+                            break;
+                        }
+                        "error" | "failed" => {
+                            outcome = if cancel_requested {
+                                TurnState::Cancelled
+                            } else {
+                                TurnState::Failed
+                            };
+                            summary = latest_turn
+                                .get("error")
+                                .map(value_to_display_string)
+                                .unwrap_or_else(|| "omp /btw side turn failed".to_owned());
+                            cancelled_or_aborted = true;
+                            break;
+                        }
+                        "cancelled" | "interrupted" => {
+                            outcome = TurnState::Cancelled;
+                            cancelled_or_aborted = true;
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
                 continue;
             }
@@ -2666,6 +2724,13 @@ for raw in sys.stdin:
     elif cmd == "btw":
         if mode == "btw_unsupported":
             send({{"id": req_id, "type": "response", "command": "btw", "success": False, "error": "Unknown command: btw"}})
+        elif mode == "btw_record_v19":
+            running_rec = {{"id": "rec-1", "leafId": "leaf-1", "question": msg.get("question", ""), "answer": "", "status": "running", "createdAt": 1, "updatedAt": 1}}
+            send({{"type": "btw_record", "record": running_rec}})
+            send({{"id": req_id, "type": "response", "command": "btw", "success": True, "data": running_rec}})
+            send({{"type": "btw_delta", "recordId": "rec-1", "delta": "OMP v19 "}})
+            done_rec = dict(running_rec, answer=f"OMP v19 BTW RECORD on {{active_sid}}", status="complete", updatedAt=2)
+            send({{"type": "btw_record", "record": done_rec}})
         else:
             send({{"id": req_id, "type": "response", "command": "btw", "success": True, "data": {{}}}})
             send({{"type": "btw_delta", "delta": "Native "}})
@@ -3177,6 +3242,40 @@ for raw in sys.stdin:
         let btw_args = btw_ev["args"].as_array().unwrap();
         assert!(btw_args.iter().any(|a| a == "--tools"));
         assert!(btw_args.iter().any(|a| a == "read,grep,find,ls"));
+
+        // 1b. Real Oh My Pi v19.8+ `btw_record` (`running` -> `btw_delta` -> `complete`) lifecycle.
+        api.clear();
+        let _ = fs::remove_file(&log_path);
+        let fake_v19 =
+            write_fake_omp(tmp.path(), "fake-omp-v19", "btw_record_v19", Some(&log_path), None);
+        let adapter_v19 = Arc::new(BtwWorkerWrapper(OmpWorkerAdapter::with_warm_pool(
+            cfg.clone(),
+            fake_v19.to_string_lossy().into_owned(),
+            Some(sess_dir.clone()),
+            Some(Arc::clone(&pool)),
+        )));
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            sample_claimed_turn(
+                "a-btw-v19",
+                "main-omp-1",
+                "full-access",
+                json!({"studio_wake_mode": "summary_refresh"}),
+                "",
+            ),
+            adapter_v19,
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+        let cps_v19 = api.checkpoints();
+        let term_v19 = cps_v19.last().unwrap();
+        assert_eq!(term_v19["state"], "completed");
+        assert_eq!(term_v19["final_text"], "OMP v19 BTW RECORD on main-omp-1");
+        assert_eq!(term_v19["harness_binding"]["session_id"], "main-omp-1");
 
         // 2. Unsupported `btw` falls back to `fork` + temp .jsonl file cleanup.
         api.clear();

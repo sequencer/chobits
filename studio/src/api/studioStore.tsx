@@ -3537,7 +3537,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
             viewer,
             agentAddress
               ? `将话题摘要智能体设为 ${formatMentionHandle(agentAddress)}`
-              : '停用了自动话题摘要智能体',
+              : '将话题摘要切换为自动跟随活跃会话 (/btw)',
           );
           return {
             ...t,
@@ -3581,15 +3581,19 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       if (!thread || !getThreadAccess(thread).canTalk) return;
       const trimmed = summary.trim();
       setThreads((prev) =>
-        prev.map((t) =>
-          t.id === threadId
-            ? {
-                ...t,
-                summary: trimmed,
-                summaryUpdatedAt: trimmed ? nowTime() : null,
-              }
-            : t,
-        ),
+        prev.map((t) => {
+          if (t.id !== threadId) return t;
+          let maxSeq = 0;
+          for (const item of t.items) {
+            if (item.type === 'post' && item.seq > maxSeq) maxSeq = item.seq;
+          }
+          return {
+            ...t,
+            summary: trimmed,
+            summaryUpdatedAt: trimmed ? nowTime() : null,
+            summaryPostSeq: trimmed ? maxSeq : 0,
+          };
+        }),
       );
       if (backendConnectedRef.current) {
         void apiUpdateThreadSummary(threadId, trimmed)

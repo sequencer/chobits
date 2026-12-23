@@ -311,6 +311,11 @@ impl FedDb {
             ),
             ("fed_peer_requests", "peer_trust_domain", "TEXT"),
             ("fed_peer_requests", "pair_nonce", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "studio_threads",
+                "summary_post_seq",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
         ];
         for (table, column, definition) in migrations {
             let exists: i64 = sqlx::query_scalar(&format!(

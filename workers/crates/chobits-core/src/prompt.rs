@@ -40,6 +40,7 @@ pub struct BtwRequest {
     pub quote: String,
     pub preserve_session: bool,
     pub read_only: bool,
+    pub minimize_effort: bool,
 }
 
 fn is_sha256_lower(s: &str) -> bool {
@@ -520,22 +521,29 @@ pub fn parse_btw_request(claimed: &ClaimedTurn) -> Option<BtwRequest> {
         }
     }
 
+    let minimize_effort = match meta.and_then(|m| m.get("minimize_effort")).and_then(Value::as_bool)
+    {
+        Some(explicit) => explicit,
+        None => matches!(purpose.as_str(), "summary" | "next_prompt"),
+    };
+
     Some(BtwRequest {
         purpose,
         question,
         quote,
         preserve_session: true,
         read_only: true,
+        minimize_effort,
     })
 }
 
 fn btw_purpose_instruction(purpose: &str) -> &'static str {
     match purpose {
         "summary" => {
-            "Provide a concise, factual summary of the conversation, decisions, current status, and open items."
+            "Output ONLY a concise, factual Markdown summary of the conversation (Goal, Progress & Decisions, Open Items) with no conversational preamble or outer code fences. If there is nothing substantive to summarize yet, reply exactly NO_SUMMARY."
         }
         "next_prompt" => {
-            "Suggest concise, practical next prompt(s) the user could send next based on the conversation context."
+            "Suggest concise, practical next prompt(s) the user could send next based on the conversation context. If no confident guess exists, reply exactly NO_PREDICTION."
         }
         "quote_ask" => {
             "Answer the side question focused directly on the quoted excerpt and conversation context."
@@ -978,6 +986,7 @@ mod tests {
         assert!(req.question.contains("Summarize"));
         assert!(req.preserve_session);
         assert!(req.read_only);
+        assert!(req.minimize_effort);
 
         // 3. next_prompt suggestion via metadata
         let guess_turn = sample_claimed_turn("", json!({"studio_wake_mode": "next_prompt"}), "");

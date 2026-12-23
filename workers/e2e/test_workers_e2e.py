@@ -262,15 +262,12 @@ def test_worker_codex_against_live_server(
         for ev in completed_runs[0].get("events", [])
     )
 
-    # Verify /btw summary refresh forks codex-th-001 ephemerally in read-only sandbox.
-    site.api(
-        "PUT",
-        f"/fed/v1/threads/{thread_id}/summary-agent",
-        {"summaryAgent": agent_addr},
-    )
+    # Verify zero-config /btw summary refresh (without manually setting summaryAgent)
+    # automatically forks the active session `codex-th-001` ephemerally in read-only sandbox.
+    assert th_after_2.get("summaryAgent") is None
     site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
     site.wait_for(
-        "codex /btw ephemeral fork summary",
+        "codex zero-config /btw ephemeral fork summary",
         lambda: "CODEX BTW SUMMARY on fork-codex-th-001"
         in site.api("GET", f"/fed/v1/threads/{thread_id}").get("summary", ""),
     )

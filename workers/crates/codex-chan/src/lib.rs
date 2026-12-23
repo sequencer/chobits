@@ -1991,7 +1991,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
         result
     }
 
-    fn execute_btw(&self, ctx: &TurnContext, _btw: &BtwRequest) -> TurnResult {
+    fn execute_btw(&self, ctx: &TurnContext, btw: &BtwRequest) -> TurnResult {
         if self.resolve_binary().is_none() {
             return TurnResult::failed(
                 format!("Codex binary not found: {}", self.codex_bin),
@@ -2136,7 +2136,9 @@ impl HarnessAdapter for CodexWorkerAdapter {
             if let Some(model) = &model_hint {
                 turn_params.insert("model".to_owned(), Value::String(model.clone()));
             }
-            if let Some(effort) = &effort_hint {
+            if btw.minimize_effort {
+                turn_params.insert("effort".to_owned(), Value::String("low".to_owned()));
+            } else if let Some(effort) = &effort_hint {
                 turn_params.insert("effort".to_owned(), Value::String(effort.clone()));
             }
 

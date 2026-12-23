@@ -296,6 +296,9 @@ export function buildThreadStreamData(
       posts.push(item);
       lastSeenPostSeq = item.seq;
     } else if (item.type === 'run') {
+      if (item.kind === 'summary_refresh') {
+        continue;
+      }
       const list = runsBySeq.get(item.triggeredBySeq) ?? [];
       list.push(item);
       runsBySeq.set(item.triggeredBySeq, list);

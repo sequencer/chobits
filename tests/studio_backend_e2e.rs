@@ -2331,3 +2331,249 @@ async fn e2e_studio_word_prediction_learns_threads_and_replies_with_per_user_iso
         h.abort();
     }
 }
+
+#[tokio::test]
+async fn e2e_zero_config_auto_summary_reuses_active_session_agent_via_btw() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(dir.path(), "autosum-site", |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let admin = engine
+        .ensure_human_user("idp", "sub-admin", "admin", "Admin")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&admin.address.as_canonical())
+        .await
+        .unwrap();
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+
+    let worker_addr = Address::new("omp", "autosum-site").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "OMP worker",
+            json!({ "harness": "omp", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let agent_dto = engine
+        .spawn_studio_agent(
+            &alice,
+            chobits::federation::studio_store::SpawnAgentReq {
+                name: Some("solver".into()),
+                display_name: Some("Solver".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: Some("claude-sonnet".into()),
+                reasoning_effort: Some("high".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: None,
+                account_slot_id: None,
+                sponsored_by: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let solver_addr: Address = agent_dto.address.parse().unwrap();
+
+    // 1. Create thread with `summaryAgent: null` (zero manual configuration!).
+    let created: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Zero-config summary thread",
+            "prompt": format!("@{} audit the raft replication state machine", solver_addr.as_canonical()),
+            "summaryAgent": null
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = created["thread"]["id"].as_str().unwrap().to_owned();
+    assert!(created["thread"]["summaryAgent"].is_null());
+
+    // 2. Agent completes Turn 1 and posts reply #2.
+    let worker_client = WorkerClient::new(&url, Some("worker-secret".into())).unwrap();
+    let inst = Uuid::new_v4();
+    let c1 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-omp".into(),
+            worker_instance_id: inst,
+            harness: "omp".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "omp-hot-sess-1".into(),
+                    harness: "omp".into(),
+                    worker_id: "w-omp".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                final_text: "Audited term-leader fencing and verified election safety.".into(),
+                summary: "Audit complete".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Refreshing summary WITHOUT setting `summaryAgent` automatically dispatches an ephemeral
+    //    `/btw` side turn (`minimize_effort: true`, `read-only`) onto `solver` (with `omp-hot-sess-1`!),
+    //    and coalesces concurrent refresh calls single-flight.
+    let r1: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/summary/refresh"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r2: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/summary/refresh"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sum_runs_1 = r1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "run" && it["kind"] == "summary_refresh")
+        .count();
+    let sum_runs_2 = r2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "run" && it["kind"] == "summary_refresh")
+        .count();
+    assert_eq!(sum_runs_1, 1);
+    assert_eq!(sum_runs_2, 1, "duplicate summary refresh must coalesce single-flight");
+
+    let c_btw = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-omp".into(),
+            worker_instance_id: inst,
+            harness: "omp".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected ephemeral /btw summary_refresh turn on active session agent");
+    assert_eq!(
+        c_btw.input_snapshot.permission_auth.authorized_perm,
+        "read-only"
+    );
+    assert_eq!(c_btw.harness_binding.session_id, "omp-hot-sess-1");
+    let meta = c_btw.input_snapshot.payload.metadata.as_object().unwrap();
+    assert_eq!(meta.get("studio_wake_mode").and_then(Value::as_str), Some("summary_refresh"));
+    assert_eq!(meta.get("minimize_effort").and_then(Value::as_bool), Some(true));
+
+    worker_client
+        .checkpoint(
+            c_btw.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "omp-hot-sess-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c_btw.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "omp-hot-sess-1".into(),
+                    harness: "omp".into(),
+                    worker_id: "w-omp".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                final_text: "```markdown\nHere is a summary of the thread:\n- **Goal:** Audit Raft replication\n- **Progress:** Verified leader fencing\n```".into(),
+                summary: "Summary updated".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let th_after: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(th_after["summaryAgent"].is_null());
+    assert_eq!(
+        th_after["summary"],
+        "- **Goal:** Audit Raft replication\n- **Progress:** Verified leader fencing"
+    );
+    assert_eq!(th_after["summaryPostSeq"], 2);
+
+    for h in handles {
+        h.abort();
+    }
+}

@@ -1021,6 +1021,8 @@ pub struct ThreadDto {
     pub summary_agent: Option<String>,
     pub summary: String,
     pub summary_updated_at: Option<String>,
+    #[serde(default)]
+    pub summary_post_seq: i64,
     pub participants: Vec<ParticipantSubscriptionDto>,
     pub items: Vec<ThreadTimelineItemDto>,
 }
@@ -1498,6 +1500,53 @@ fn project_delivery_stage(
         },
         _ => Some("queued".into()),
     }
+}
+
+fn sanitize_summary_reply(raw: &str) -> Option<String> {
+    let mut text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if matches!(
+        text,
+        "[NO_REPLY]" | "[NO_SUMMARY]" | "NO_SUMMARY" | "NO_PREDICTION"
+    ) || text.contains("NO_SUMMARY") && text.len() <= 32
+    {
+        return None;
+    }
+    // Unwrap a single outer ```markdown ... ``` fence if the model wrapped its entire summary.
+    if let Some(rest) = text.strip_prefix("```")
+        && let Some(close_idx) = rest.rfind("```")
+        && rest[close_idx + 3..].trim().is_empty()
+        && let Some(first_nl) = rest[..close_idx].find('\n')
+    {
+        let header = rest[..first_nl].trim().to_ascii_lowercase();
+        if (header.is_empty() || header == "markdown" || header == "md")
+            && !rest[first_nl + 1..close_idx].contains("```")
+        {
+            text = rest[first_nl + 1..close_idx].trim();
+        }
+    }
+    // Strip a leading single-line conversational preamble ending in ':' (e.g. "Here is a summary:").
+    if let Some((first_line, remainder)) = text.split_once('\n') {
+        let fl = first_line.trim();
+        let lower = fl.to_ascii_lowercase();
+        if fl.ends_with(':')
+            && !fl.starts_with('#')
+            && !fl.starts_with('-')
+            && !fl.starts_with('*')
+            && (lower.starts_with("here is ")
+                || lower.starts_with("here's ")
+                || lower.starts_with("below is ")
+                || lower.starts_with("summary of "))
+        {
+            let rest_trimmed = remainder.trim();
+            if !rest_trimmed.is_empty() {
+                text = rest_trimmed;
+            }
+        }
+    }
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn build_thread_summary_markdown(thread: &ThreadDto) -> String {
@@ -6130,7 +6179,7 @@ impl FederationEngine {
             "SELECT id, iid, project_id, host_site, title, status,
                     pinned, pinned_at, pinned_by, starter, labels_json,
                     summary_agent, summary, summary_updated_at,
-                    created_at, updated_at
+                    created_at, updated_at, COALESCE(summary_post_seq, 0)
              FROM studio_threads
              WHERE site_id = $1 AND id = $2",
         )
@@ -6377,6 +6426,7 @@ impl FederationEngine {
             summary_agent: row.get(11),
             summary: row.get(12),
             summary_updated_at: row.get(13),
+            summary_post_seq: row.get(16),
             participants,
             items,
         })
@@ -8324,25 +8374,45 @@ impl FederationEngine {
         .flatten();
 
         if wake_mode == "summary_refresh" {
-            let trimmed = body.trim();
-            if !trimmed.is_empty() && trimmed != "[NO_REPLY]" {
-                sqlx::query(
-                    "UPDATE studio_threads
-                     SET summary = $3, summary_updated_at = $4
-                     WHERE site_id = $1 AND id = $2",
+            if let Some(cleaned) = sanitize_summary_reply(body) {
+                let (cur_sum_seq, cur_max_seq): (i64, i64) = sqlx::query_as(
+                    "SELECT COALESCE(t.summary_post_seq, 0),
+                            COALESCE((SELECT MAX(p.seq) FROM studio_thread_posts p WHERE p.thread_id = t.id), 0)
+                     FROM studio_threads t
+                     WHERE t.site_id = $1 AND t.id = $2",
                 )
                 .bind(self.site_id())
                 .bind(thread_id)
-                .bind(trimmed)
-                .bind(&finished_at)
-                .execute(&mut *tx)
-                .await?;
-                sse_events.push((
-                    "thread_summary_updated".into(),
-                    Some(thread_id.to_owned()),
-                    project_id.clone(),
-                    json!({ "threadId": thread_id, "summary": trimmed }),
-                ));
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or((0, 0));
+
+                let is_stale = triggered_by_seq.is_some_and(|trig| trig < cur_sum_seq);
+                if !is_stale {
+                    let target_seq = triggered_by_seq.unwrap_or(cur_max_seq).max(cur_sum_seq);
+                    sqlx::query(
+                        "UPDATE studio_threads
+                         SET summary = $3, summary_updated_at = $4, summary_post_seq = $5
+                         WHERE site_id = $1 AND id = $2",
+                    )
+                    .bind(self.site_id())
+                    .bind(thread_id)
+                    .bind(&cleaned)
+                    .bind(&finished_at)
+                    .bind(target_seq)
+                    .execute(&mut *tx)
+                    .await?;
+                    sse_events.push((
+                        "thread_summary_updated".into(),
+                        Some(thread_id.to_owned()),
+                        project_id.clone(),
+                        json!({
+                            "threadId": thread_id,
+                            "summary": cleaned,
+                            "summaryPostSeq": target_seq,
+                        }),
+                    ));
+                }
             }
             if let Some(upd) = self
                 .finalize_active_thread_run_tx(&mut *tx, turn_id, "completed", "Summary updated", None, now)
@@ -8644,6 +8714,7 @@ impl FederationEngine {
                     summary_agent: None,
                     summary: String::new(),
                     summary_updated_at: None,
+                    summary_post_seq: 0,
                     participants: Vec::new(),
                     items: Vec::new(),
                 };
@@ -8758,21 +8829,28 @@ impl FederationEngine {
             ));
         }
         let trimmed = req.summary.trim().to_owned();
-        let updated_at = if trimmed.is_empty() {
-            None
+        let (updated_at, summary_seq) = if trimmed.is_empty() {
+            (None, 0i64)
         } else {
-            Some(now_iso())
+            let max_seq: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) FROM studio_thread_posts WHERE thread_id = $1",
+            )
+            .bind(thread_id)
+            .fetch_one(self.db.pool())
+            .await?;
+            (Some(now_iso()), max_seq)
         };
 
         sqlx::query(
             "UPDATE studio_threads
-             SET summary = $3, summary_updated_at = $4
+             SET summary = $3, summary_updated_at = $4, summary_post_seq = $5
              WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
         .bind(thread_id)
         .bind(&trimmed)
         .bind(&updated_at)
+        .bind(summary_seq)
         .execute(self.db.pool())
         .await?;
 
@@ -8784,6 +8862,85 @@ impl FederationEngine {
             &serde_json::to_value(&dto).unwrap_or(Value::Null),
         );
         Ok(dto)
+    }
+
+    /// Resolve the local Active agent session to serve an ephemeral `/btw` `summary_refresh` turn:
+    /// 1. Explicit `thread.summary_agent` if configured and still local + non-archived.
+    /// 2. Zero-config Auto mode (ported from Oh My Pi's `ComposerPredictionController`):
+    ///    piggybacks on the most recent local Active agent participant that authored a post
+    ///    or completed a run in this thread (reusing its live bound session & prompt cache),
+    ///    falling back to any subscribed local Active agent participant in the thread.
+    async fn resolve_effective_summary_agent_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread: &ThreadDto,
+    ) -> FedResult<Option<String>> {
+        if let Some(ref sa_str) = thread.summary_agent
+            && let Ok(sa_addr) = Address::from_str(sa_str)
+            && sa_addr.site == self.site_id()
+        {
+            let is_active: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM studio_agents
+                     WHERE site_id = $1 AND address = $2 AND archived = 0
+                 )",
+            )
+            .bind(self.site_id())
+            .bind(sa_str)
+            .fetch_one(&mut *tx)
+            .await?;
+            if is_active != 0 {
+                return Ok(Some(sa_str.clone()));
+            }
+        }
+
+        if let Some(latest_speaker) = sqlx::query_scalar::<_, String>(
+            "SELECT a.address
+             FROM studio_thread_posts p
+             JOIN studio_agents a ON a.site_id = $1 AND a.address = p.author AND a.archived = 0
+             JOIN studio_thread_participants tp ON tp.thread_id = p.thread_id AND tp.address = a.address
+             WHERE p.thread_id = $2
+             ORDER BY p.seq DESC
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            return Ok(Some(latest_speaker));
+        }
+
+        if let Some(latest_runner) = sqlx::query_scalar::<_, String>(
+            "SELECT a.address
+             FROM studio_thread_runs r
+             JOIN studio_agents a ON a.site_id = $1 AND a.address = r.agent AND a.archived = 0
+             JOIN studio_thread_participants tp ON tp.thread_id = r.thread_id AND tp.address = a.address
+             WHERE r.thread_id = $2 AND r.kind = 'thread_wake'
+             ORDER BY r.rowid DESC
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            return Ok(Some(latest_runner));
+        }
+
+        let enrolled = sqlx::query_scalar::<_, String>(
+            "SELECT a.address
+             FROM studio_thread_participants tp
+             JOIN studio_agents a ON a.site_id = $1 AND a.address = tp.address AND a.archived = 0
+             WHERE tp.thread_id = $2 AND tp.subscribed != 0
+             ORDER BY tp.rowid DESC
+             LIMIT 1",
+        )
+        .bind(self.site_id())
+        .bind(&thread.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(enrolled)
     }
 
     pub async fn refresh_studio_summary(
@@ -8800,22 +8957,33 @@ impl FederationEngine {
             ));
         }
 
-        // If a local Active `summary_agent` is configured, enqueue a `summary_refresh` ThreadRun (`read-only`).
-        if let Some(ref sa_str) = thread.summary_agent
-            && let Ok(sa_addr) = Address::from_str(sa_str)
-            && sa_addr.site == self.site_id()
+        // Single-flight guard: if an ephemeral `/btw` summary_refresh run is already active, coalesce idempotently.
+        {
+            let already_running: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM studio_thread_runs
+                     WHERE thread_id = $1 AND kind = 'summary_refresh' AND status = 'running'
+                 )",
+            )
+            .bind(thread_id)
+            .fetch_one(self.db.pool())
+            .await?;
+            if already_running != 0 {
+                return Ok(thread);
+            }
+        }
+
+        // Resolve either explicit `summary_agent` or zero-config active session agent (`Auto /btw`).
         {
             let now_dt = Utc::now();
             let now_str = dt_to_iso(now_dt);
             let mut tx = self.db.begin_write().await?;
-            let is_active: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM studio_agents WHERE site_id = $1 AND address = $2 AND archived = 0)",
-            )
-            .bind(self.site_id())
-            .bind(sa_str)
-            .fetch_one(&mut *tx)
-            .await?;
-            if is_active != 0 {
+            if let Some(sa_str) = self
+                .resolve_effective_summary_agent_tx(&mut *tx, &thread)
+                .await?
+                && let Ok(sa_addr) = Address::from_str(&sa_str)
+                && sa_addr.site == self.site_id()
+            {
                 let last_seq: i64 = sqlx::query_scalar(
                     "SELECT COALESCE(MAX(seq), 0) FROM studio_thread_posts WHERE thread_id = $1",
                 )
@@ -8839,9 +9007,12 @@ impl FederationEngine {
                     hop_depth: 0,
                 };
                 let prompt = format!(
-                    "Summarize thread #{} ({}) concisely based on its posts and context.",
+                    "Summarize thread #{} ({}) concisely in Markdown: Goal, Decisions & Progress, and Open Items.",
                     thread.iid, thread.title
                 );
+                let mut meta = Map::new();
+                meta.insert("btw_purpose".into(), Value::String("summary".into()));
+                meta.insert("minimize_effort".into(), Value::Bool(true));
                 let payload = Payload {
                     text: prompt,
                     model: None,
@@ -8849,7 +9020,7 @@ impl FederationEngine {
                     outcome: None,
                     turn_id: None,
                     request_message_id: None,
-                    metadata: Value::Object(Map::new()),
+                    metadata: Value::Object(meta),
                 };
                 if let Ok(res) = self
                     .submit_studio_wake_tx(
@@ -8882,7 +9053,7 @@ impl FederationEngine {
                     .bind(&thread.id)
                     .bind(&turn_id_str)
                     .bind(res.pending_request_id.to_string())
-                    .bind(sa_str)
+                    .bind(&sa_str)
                     .bind(last_seq)
                     .bind(&now_str)
                     .bind("Refreshing thread summary")
@@ -8904,21 +9075,28 @@ impl FederationEngine {
             }
         }
 
-        // Synchronous fallback when no summary_agent is set.
+        // Synchronous fallback strictly when zero local Active agents participate in the thread.
         let next_summary = build_thread_summary_markdown(&thread);
         let now = now_iso();
         let summary_actor = thread.summary_agent.clone().unwrap_or(actor_addr);
 
         let mut tx = self.db.begin_write().await?;
+        let last_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) FROM studio_thread_posts WHERE thread_id = $1",
+        )
+        .bind(thread_id)
+        .fetch_one(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE studio_threads
-             SET summary = $3, summary_updated_at = $4
+             SET summary = $3, summary_updated_at = $4, summary_post_seq = $5
              WHERE site_id = $1 AND id = $2",
         )
         .bind(self.site_id())
         .bind(thread_id)
         .bind(&next_summary)
         .bind(&now)
+        .bind(last_seq)
         .execute(&mut *tx)
         .await?;
 

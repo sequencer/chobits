@@ -7,7 +7,11 @@ import {
 } from '../../__tests__/fixtures';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
-import type { Thread } from '../../types/models';
+import {
+  computeSummaryRefreshAnchor,
+  resolveEffectiveSummaryAgent,
+} from '../../lib/threadSummaryController';
+import type { MailGateHold, Thread } from '../../types/models';
 import { ThreadSummaryBox } from './ThreadSummaryBox';
 
 const TEST_BOOTSTRAP = {
@@ -17,30 +21,32 @@ const TEST_BOOTSTRAP = {
   threads: INITIAL_THREADS,
 };
 
-describe('ThreadSummaryBox inline summary agent configurator', () => {
-  it('renders a Carbon tile with inline agent picker trigger when no summary agent is configured', () => {
+describe('ThreadSummaryBox zero-config /btw auto-summary', () => {
+  it('automatically enables Auto (/btw) summary mode when summaryAgent is null without manual setup', () => {
     const base = INITIAL_THREADS[0]!;
-    const unconfigured: Thread = {
+    const autoThread: Thread = {
       ...base,
       summaryAgent: null,
       summary: '',
       summaryUpdatedAt: null,
+      summaryPostSeq: 0,
     };
 
     const html = renderToStaticMarkup(
       <I18nProvider>
         <StudioProvider initialBootstrap={TEST_BOOTSTRAP}>
-          <ThreadSummaryBox thread={unconfigured} />
+          <ThreadSummaryBox thread={autoThread} />
         </StudioProvider>
       </I18nProvider>,
     );
 
-    expect(html).toContain('cb-summary-box is-unconfigured');
-    expect(html).toContain('cb-summary-agent-trigger is-unconfigured');
-    expect(html).toContain('选择摘要智能体');
+    expect(html).not.toContain('is-unconfigured');
+    expect(html).toContain('cb-summary-box');
+    expect(html).toContain('cb-summary-agent-trigger is-selected is-auto');
+    expect(html).toContain('自动');
   });
 
-  it('displays selected summary agent only in bottom-right footer button without duplicating in header', () => {
+  it('displays pinned summary agent in bottom-right footer button without duplicating in header', () => {
     const configured: Thread = {
       ...INITIAL_THREADS[0]!,
       summaryAgent: 'claude-opus@idc',
@@ -58,11 +64,56 @@ describe('ThreadSummaryBox inline summary agent configurator', () => {
     expect(html).toContain('cb-summary-footer');
     expect(html).toContain('cb-summary-agent-trigger is-selected');
     expect(html).toContain('claude-opus');
-    // Top header must not render a duplicate agent pill or raw ISO Z string
     const bodyStart = html.indexOf('<div class="cb-summary-body">');
     expect(bodyStart).toBeGreaterThan(0);
     const headHtml = html.slice(0, bodyStart);
     expect(headHtml).not.toContain('claude-opus');
     expect(headHtml).not.toContain('2026-12-11T09:39:44');
+  });
+
+  it('resolves the latest speaking local active agent and waits for running turns / holds to settle', () => {
+    const base = INITIAL_THREADS[0]!;
+    const resolved = resolveEffectiveSummaryAgent(
+      { ...base, summaryAgent: null },
+      INITIAL_IDENTITIES,
+    );
+    expect(resolved.mode).toBe('auto');
+    expect(resolved.address).toBeTruthy();
+
+    // Settled thread with uncovered agent post -> triggers refresh anchor at maxPostSeq
+    const settledUncovered: Thread = {
+      ...base,
+      summaryAgent: null,
+      summary: '',
+      summaryPostSeq: 0,
+      items: base.items.map((it) =>
+        it.type === 'run' ? { ...it, status: 'completed' } : it,
+      ),
+    };
+    const anchor = computeSummaryRefreshAnchor(
+      settledUncovered,
+      INITIAL_IDENTITIES,
+      [],
+    );
+    expect(anchor).toBeGreaterThan(0);
+
+    // Once summaryPostSeq covers maxPostSeq -> no redundant side turn
+    const covered: Thread = {
+      ...settledUncovered,
+      summary: 'Goal: fixed',
+      summaryPostSeq: anchor!,
+    };
+    expect(computeSummaryRefreshAnchor(covered, INITIAL_IDENTITIES, [])).toBeNull();
+
+    // Pending Mail Gate hold blocks premature auto-summary
+    const pendingHold = {
+      id: 'hold-1',
+      threadId: settledUncovered.id,
+      triggeredBySeq: 1,
+      status: 'pending',
+    } as MailGateHold;
+    expect(
+      computeSummaryRefreshAnchor(settledUncovered, INITIAL_IDENTITIES, [pendingHold]),
+    ).toBeNull();
   });
 });

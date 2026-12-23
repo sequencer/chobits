@@ -286,6 +286,7 @@ export interface Thread {
   summaryAgent: string | null;
   summary: string;
   summaryUpdatedAt: string | null;
+  summaryPostSeq?: number;
   participants: ParticipantSubscription[];
   items: ThreadTimelineItem[];
 }

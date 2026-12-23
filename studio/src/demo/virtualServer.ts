@@ -1358,6 +1358,7 @@ export class DemoVirtualServer {
 
       if (segments[2] === 'summary' && segments[3] === 'refresh' && upper === 'POST') {
         const posts = thread.items.filter((i): i is ThreadPostItem => i.type === 'post');
+        const maxSeq = posts.reduce((m, p) => Math.max(m, p.seq), 0);
         const recent = posts.slice(-3);
         const bullets = recent
           .map(
@@ -1365,15 +1366,47 @@ export class DemoVirtualServer {
               `- **#${p.seq} (${formatMentionHandle(p.author)})：** ${p.body.replace(/\s+/g, ' ').slice(0, 86)}`,
           )
           .join('\n');
-        thread.summary = `**最新自动摘要（共 ${posts.length} 帖 · \`/btw\` 旁路刷新）：**\n\n${bullets}`;
+        let resolvedAgent = thread.summaryAgent;
+        if (!resolvedAgent) {
+          for (let idx = posts.length - 1; idx >= 0; idx -= 1) {
+            const p = posts[idx]!;
+            const isAgent = this.state.identities.some(
+              (id) => id.kind === 'agent' && !id.archived && sameDemoIdentity(id.address, p.author),
+            );
+            if (isAgent) {
+              resolvedAgent = p.author;
+              break;
+            }
+          }
+        }
+        const viaLabel = resolvedAgent
+          ? `${formatMentionHandle(resolvedAgent)} \`/btw\` 旁路会话复用`
+          : '`/btw` 自动汇总';
+        thread.summary = `**最新自动摘要（共 ${posts.length} 帖 · ${viaLabel}）：**\n\n${bullets}`;
         thread.summaryUpdatedAt = nowShortClock();
+        thread.summaryPostSeq = maxSeq;
         this.persist();
+        this.emitSse(
+          'thread_summary_updated',
+          {
+            threadId: thread.id,
+            summary: thread.summary,
+            summaryPostSeq: thread.summaryPostSeq,
+          },
+          thread.id,
+        );
         return { status: 200, body: thread };
       }
 
       if (segments[2] === 'summary' && segments.length === 3 && upper === 'PUT') {
-        thread.summary = String(body.summary ?? '');
-        thread.summaryUpdatedAt = nowShortClock();
+        const trimmed = String(body.summary ?? '').trim();
+        const maxSeq = thread.items.reduce(
+          (m, item) => (item.type === 'post' ? Math.max(m, item.seq) : m),
+          0,
+        );
+        thread.summary = trimmed;
+        thread.summaryUpdatedAt = trimmed ? nowShortClock() : null;
+        thread.summaryPostSeq = trimmed ? maxSeq : 0;
         this.persist();
         return { status: 200, body: thread };
       }
