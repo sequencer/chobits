@@ -898,6 +898,8 @@ for _ in range(40):
         self.assertFalse(watch.stalled(12000))
         watch.step(error, 12001)
         self.assertTrue(watch.stalled(12301))
+        watch.step({"step_type": "text", "text_delta": "continuing"}, 12302)
+        self.assertFalse(watch.stalled(13000))
 
     def test_error_followed_by_exit_requires_a_real_result(self) -> None:
         for recovered in (False, True):

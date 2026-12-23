@@ -64,7 +64,13 @@ class _AgyErrorWatch:
             else:
                 self.active_tools.add(key)
             self.since = None
-        elif kind in ("thought", "thinking", "reasoning", "agent_response", "assistant_message", "response"):
+        elif kind in (
+            "thought", "thinking", "reasoning", "agent_response", "assistant_message",
+            "response", "assistant", "message", "text", "text_delta",
+        ) or any(
+            isinstance(su.get(field), str) and su[field].strip()
+            for field in ("text_delta", "thought_delta", "delta", "response")
+        ):
             self.since = None
 
     def stalled(self, now: float) -> bool:
