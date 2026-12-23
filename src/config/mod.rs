@@ -287,10 +287,11 @@ impl Settings {
         trusted_proxies: Option<&[String]>,
         proxy_socket: Option<&Path>,
         no_proxy_socket: bool,
+        admin_socket: Option<&Path>,
+        no_admin_socket: bool,
         state_dir: Option<&Path>,
         runtime_dir: Option<&Path>,
         site_id: Option<&str>,
-        no_workers: bool,
     ) {
         if let Some(addr) = listen_addr {
             self.site.http.listen_addr = Some(addr.to_owned());
@@ -307,6 +308,12 @@ impl Settings {
         if no_proxy_socket {
             self.site.http.enable_proxy_socket = Some(false);
         }
+        if let Some(sock) = admin_socket {
+            self.site.http.admin_socket = Some(sock.to_path_buf());
+        }
+        if no_admin_socket {
+            self.site.http.enable_admin_socket = Some(false);
+        }
         if let Some(dir) = state_dir {
             self.site.state_dir = Some(dir.to_path_buf());
         }
@@ -315,9 +322,6 @@ impl Settings {
         }
         if let Some(id) = site_id {
             self.site.id = Some(id.to_owned());
-        }
-        if no_workers {
-            self.site.workers.managed = Some(false);
         }
     }
 
@@ -401,6 +405,26 @@ fn detect_hostname() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+/// Suggest a sanitized lowercase site domain derived from system hostname, excluding `localhost`/`local`.
+pub fn detect_default_site_domain() -> Option<String> {
+    let raw = detect_hostname()?;
+    let candidate: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-'))
+        .collect();
+    let trimmed = candidate.trim_matches('.').to_owned();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || matches!(trimmed.as_str(), "local" | "localhost" | "localhost.localdomain")
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 /// Detect static host capabilities (OS, arch, hostname, CPU cores, memory, harnesses) via stdlib.
@@ -524,6 +548,7 @@ mod tests {
     #[test]
     fn workers_accept_mcp_arrays_without_a_database() {
         let settings: Settings = serde_json::from_value(json!({
+            "site": {"domain": "worker-node.example.org"},
             "worker": {"mcp": {"servers": [{"name":"one", "url":"http://localhost/mcp"}]}},
             "sandbox": {"mask_paths": ["/run/one", "/run/with:colon"]},
             "openbao": {"allowed_prefixes": [" ", " secret/data/one/ "]}
@@ -571,8 +596,6 @@ mod tests {
                 "site": {
                     "id": "from-xdg",
                     "workers": {
-                        "managed": true,
-                        "auto_discover": false,
                         "entries": [
                             {"name": "codex", "harness": "codex", "env": {"FOO": "bar"}}
                         ]
@@ -588,8 +611,7 @@ mod tests {
             &explicit_path,
             json!({
                 "site": {
-                    "id": "from-explicit",
-                    "workers": {"managed": false}
+                    "id": "from-explicit"
                 }
             })
             .to_string(),
@@ -609,8 +631,6 @@ mod tests {
             xdg_site.workspaces_dir,
             xdg_data_dir.join("chobits").join("workspaces")
         );
-        assert!(xdg_site.managed_workers);
-        assert!(!xdg_site.auto_discover_workers);
         assert_eq!(xdg_site.worker_entries.len(), 1);
         assert_eq!(xdg_site.worker_entries[0].env.get("FOO").map(String::as_str), Some("bar"));
 
@@ -623,7 +643,7 @@ mod tests {
         .unwrap();
         let explicit_site = explicit_loaded.site().unwrap();
         assert_eq!(explicit_site.site_id, "from-explicit");
-        assert!(!explicit_site.managed_workers);
+        assert!(explicit_site.worker_entries.is_empty());
         assert_eq!(
             explicit_site.state_dir,
             dir.path().join(".local").join("share").join("chobits")
@@ -633,12 +653,22 @@ mod tests {
     #[test]
     fn storage_config_defaults_to_fs_and_supports_s3_and_rejects_unknown() {
         let dir = tempfile::tempdir().unwrap();
+        // Missing site.id is rejected (no silent "local" fallback).
+        let missing_id = Settings::load_with_override(None, |key| match key {
+            "XDG_DATA_HOME" => Some(dir.path().as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(missing_id.site().is_err());
+
         let default_settings = Settings::load_with_override(None, |key| match key {
+            "CHOBITS_SITE_DOMAIN" => Some("fs.example.org".into()),
             "XDG_DATA_HOME" => Some(dir.path().as_os_str().to_owned()),
             _ => None,
         })
         .unwrap();
         let default_site = default_settings.site().unwrap();
+        assert_eq!(default_site.site_id, "fs.example.org");
         assert_eq!(
             default_site.storage,
             crate::federation::blobs::BlobStorageConfig::Fs {
@@ -647,6 +677,7 @@ mod tests {
         );
 
         let s3_settings = Settings::load_with_override(None, |key| match key {
+            "CHOBITS_SITE_ID" => Some("s3.example.org".into()),
             "CHOBITS_STORAGE_BACKEND" => Some("s3".into()),
             "CHOBITS_S3_BUCKET" => Some("chobits-blobs".into()),
             "CHOBITS_S3_PREFIX" => Some("prod/".into()),
@@ -668,6 +699,7 @@ mod tests {
         );
 
         let bad_settings = Settings::load_with_override(None, |key| match key {
+            "CHOBITS_SITE_ID" => Some("bad.example.org".into()),
             "CHOBITS_STORAGE_BACKEND" => Some("bogus".into()),
             _ => None,
         })
@@ -685,7 +717,6 @@ mod tests {
             r#"
 [site]
 id = "fed-node-1"
-admins = ["alice@fed-node-1"]
 
 [[site.agents]]
 name = "reviewer"
@@ -702,12 +733,11 @@ unmatched = "hold"
         .unwrap();
         let site = loaded.site().unwrap();
         assert_eq!(site.site_id, "fed-node-1");
-        assert!(site.site_id_explicit);
-        assert_eq!(site.admins, vec!["alice@fed-node-1"]);
         assert_eq!(site.agents.len(), 1);
         assert_eq!(site.agents[0].address, "reviewer@fed-node-1");
         assert_eq!(site.runtime_dir, PathBuf::from(".chobits/run"));
         assert_eq!(site.proxy_socket, PathBuf::from(".chobits/run/proxy/http.sock"));
+        assert_eq!(site.admin_socket, PathBuf::from(".chobits/run/admin.sock"));
         assert_eq!(
             site.credentials_dir(),
             PathBuf::from(".chobits/credentials")
@@ -743,7 +773,7 @@ harness = "codex"
         let dup_settings = parse_settings_str(dup_toml, Some(Path::new("cfg.toml"))).unwrap();
         assert!(dup_settings.site().is_err());
 
-        let bad_hop = r#"{"site":{"studio":{"max_agent_hop_depth":257}}}"#;
+        let bad_hop = r#"{"site":{"id":"site-a","studio":{"max_agent_hop_depth":257}}}"#;
         let bad_hop_settings = parse_settings_str(bad_hop, Some(Path::new("cfg.json"))).unwrap();
         assert!(bad_hop_settings.site().is_err());
 
@@ -752,6 +782,9 @@ harness = "codex"
         assert!(parse_settings_str(r#"{"federation":{"workspaces_dir":"/tmp/x"}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"federation":{"worker_token":"x"}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"site":{"workers":{"token":"x"}}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"site":{"workers":{"managed":true}}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"site":{"workers":{"auto_discover":true}}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"site":{"admins":["alice@site-a"]}}"#, None).is_err());
         assert!(parse_settings_str("[site.studio]\nbogus = 1\n", Some(Path::new("c.toml"))).is_err());
 
         // Valid v2 config resolves all v2 fields
@@ -875,7 +908,7 @@ token_file = "{}"
         assert!(parse_trusted_proxy_net("gateway.internal").is_err());
 
         let colliding = parse_settings_str(
-            r#"{"site":{"http":{"listen_addr":"127.0.0.1:8787","proxy_listen_addr":"0.0.0.0:8787"}}}"#,
+            r#"{"site":{"id":"site-a","http":{"listen_addr":"127.0.0.1:8787","proxy_listen_addr":"0.0.0.0:8787"}}}"#,
             None,
         )
         .unwrap();

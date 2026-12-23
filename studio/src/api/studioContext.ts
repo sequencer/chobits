@@ -19,7 +19,6 @@ import type {
   MailGatePolicy,
   MultiQuoteMode,
   NewThreadDraft,
-  PeerPairingRequest,
   Project,
   ProjectPermission,
   ProjectWikiPage,
@@ -244,7 +243,7 @@ export interface StudioApi {
   setFileMarkdownPreview(threadId: string, filePath: string, previewing: boolean): void;
   requestRevealInFiles(threadId: string, filePath: string): void;
 
-  // Same-site Resource Shares & SPIFFE Peer Pairing
+  // Same-site Resource Shares
   grantResourceShare(resourceAddress: string, granteeAddress: string): void;
   setResourceSharePolicy(
     resourceAddress: string,
@@ -252,8 +251,6 @@ export interface StudioApi {
     policy: ResourceSharePolicy,
   ): void;
   revokeResourceShare(shareId: string): void;
-  requestPeerPairing(peerEndpoint: string, peerSiteId?: string): void;
-  decidePeerRequest(requestId: string, action: 'approve' | 'reject'): void;
   completeOnboarding(localName: string, displayName: string): Promise<string | null>;
 
   // Worker Account Pool, Web CLI-Login & Teams
@@ -320,7 +317,6 @@ export interface StudioContextValue extends StudioApi {
   workerResources: WorkerResource[];
   workerAccounts: WorkerAccountSlot[];
   teams: StudioTeam[];
-  peerRequests: PeerPairingRequest[];
   theme: ThemeMode;
   viewer: string;
   sites: SiteInfo[];

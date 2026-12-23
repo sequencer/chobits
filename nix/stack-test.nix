@@ -517,7 +517,6 @@ EOF
           siteId = "test-site";
           workerTokenFile = "/etc/chobits/credentials/worker-token";
           studioDist = "${pkgs.chobits-studio}/share/chobits/studio";
-          extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:${kanidmIssuer}|test-admin";
         };
 
         systemd.services = {

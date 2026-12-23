@@ -76,7 +76,6 @@ export function WorkerAccountsSection({
     workerResources,
     workerAccounts,
     teams,
-    peerRequests,
     updateWorkerAccountSlot,
     logoutWorkerAccountSlot,
     requestBorrowWorkerAccountSlot,
@@ -120,13 +119,8 @@ export function WorkerAccountsSection({
     for (const s of sites) {
       if (s.id && s.id !== localSite) set.add(s.id);
     }
-    for (const req of peerRequests) {
-      if (req.status === 'approved' && req.peerSiteId && req.peerSiteId !== localSite) {
-        set.add(req.peerSiteId);
-      }
-    }
     return [...set].sort();
-  }, [localSite, peerRequests, sites]);
+  }, [localSite, sites]);
 
   const remoteHumansBySite = useMemo(() => {
     const map = new Map<string, typeof identities>();

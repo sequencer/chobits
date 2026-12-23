@@ -1125,7 +1125,6 @@ pub struct StudioBootstrapDto {
     pub mail_gate_policy: MailGatePolicyDto,
     pub resource_shares: Vec<Value>,
     pub approval_history: Vec<ApprovalHistoryItemDto>,
-    pub peer_requests: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1604,27 +1603,13 @@ fn build_thread_summary_markdown(thread: &ThreadDto) -> String {
 
 impl FederationEngine {
     async fn count_active_site_admins_tx(&self, tx: &mut SqliteConnection) -> FedResult<usize> {
-        let rows = sqlx::query(
-            "SELECT id, address FROM fed_users WHERE site_id = $1 AND archived = 0",
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fed_users WHERE site_id = $1 AND archived = 0 AND is_admin = 1",
         )
         .bind(self.site_id())
-        .fetch_all(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-        let mut count = 0usize;
-        for r in rows {
-            let uid = parse_uuid(r.get::<&str, _>(0)).ok();
-            if let Ok(addr) = Address::from_str(r.get::<&str, _>(1)) {
-                let candidate = Actor {
-                    address: addr,
-                    is_human: true,
-                    user_id: uid,
-                };
-                if self.is_site_admin_tx(&mut *tx, &candidate).await? {
-                    count += 1;
-                }
-            }
-        }
-        Ok(count)
+        Ok(count.max(0) as usize)
     }
 
     /// Check whether `actor` owns any configured local worker resource (for `/fed/v1/local/workers` RBAC).
@@ -1693,7 +1678,7 @@ impl FederationEngine {
         &self,
         tx: &mut SqliteConnection,
         addr_raw: &str,
-    ) -> FedResult<(Uuid, Address, String, bool, bool)> {
+    ) -> FedResult<(Uuid, Address, String, bool)> {
         let parsed = Address::from_str(addr_raw.trim())
             .map_err(|e| FedError::BadRequest(format!("Invalid user address: {e}")))?;
         if parsed.site != self.site_id() || !parsed.is_account() {
@@ -1703,7 +1688,7 @@ impl FederationEngine {
         }
         let target_id = parsed.discriminator_id().unwrap_or("");
         let rows = sqlx::query(
-            "SELECT id, issuer, subject, address, display_name, archived
+            "SELECT id, address, display_name, archived
              FROM fed_users
              WHERE site_id = $1",
         )
@@ -1713,17 +1698,14 @@ impl FederationEngine {
 
         for row in rows {
             let uid_str: String = row.get(0);
-            let issuer: String = row.get(1);
-            let subject: String = row.get(2);
-            let stored_addr_str: String = row.get(3);
-            let display_name: String = row.get(4);
-            let archived = row.get::<i64, _>(5) != 0;
+            let stored_addr_str: String = row.get(1);
+            let display_name: String = row.get(2);
+            let archived = row.get::<i64, _>(3) != 0;
             if let Ok(stored_addr) = Address::from_str(&stored_addr_str)
                 && stored_addr.discriminator_id() == Some(target_id)
             {
                 let uid = parse_uuid(&uid_str)?;
-                let is_owner = issuer == "local" && subject == "local-owner";
-                return Ok((uid, stored_addr, display_name, archived, is_owner));
+                return Ok((uid, stored_addr, display_name, archived));
             }
         }
         Err(FedError::NotFound(format!(
@@ -1747,7 +1729,7 @@ impl FederationEngine {
         let actor_addr = actor.address.as_canonical();
 
         let mut tx = self.db.begin_write().await?;
-        let (uid, target_addr, display_name, _was_archived, _is_owner) =
+        let (uid, target_addr, display_name, _was_archived) =
             self.lookup_local_human_by_address_tx(&mut *tx, user_address).await?;
         let target_actor = Actor {
             address: target_addr.clone(),
@@ -1862,7 +1844,7 @@ impl FederationEngine {
         }
         let now_ms = dt_to_ms(Utc::now());
         let mut tx = self.db.begin_write().await?;
-        let (uid, target_addr, display_name, _was_archived, _is_owner) =
+        let (uid, target_addr, display_name, _was_archived) =
             self.lookup_local_human_by_address_tx(&mut *tx, user_address).await?;
         let canonical = target_addr.as_canonical();
 
@@ -1920,7 +1902,7 @@ impl FederationEngine {
             .as_canonical();
 
         let mut tx = self.db.begin_write().await?;
-        let (uid, target_addr, _display_name, was_archived, _is_owner) =
+        let (uid, target_addr, _display_name, was_archived) =
             self.lookup_local_human_by_address_tx(&mut *tx, user_address).await?;
         let target_actor = Actor {
             address: target_addr.clone(),
@@ -2306,15 +2288,6 @@ impl FederationEngine {
             .collect::<Result<Vec<Value>, _>>()?;
 
         let is_admin = self.is_site_admin_async(viewer).await?;
-        let peer_requests = if is_admin {
-            self.list_peer_requests(None)
-                .await?
-                .into_iter()
-                .map(|item| serde_json::to_value(item).map_err(anyhow::Error::from))
-                .collect::<Result<Vec<Value>, _>>()?
-        } else {
-            Vec::new()
-        };
 
         Ok(StudioBootstrapDto {
             viewer: viewer_addr,
@@ -2338,7 +2311,6 @@ impl FederationEngine {
             mail_gate_policy,
             resource_shares,
             approval_history,
-            peer_requests,
         })
     }
 
@@ -2561,7 +2533,7 @@ impl FederationEngine {
 
         // 1. Local authenticated humans (`fed_users`).
         let user_rows = sqlx::query(
-            "SELECT issuer, subject, address, display_name, archived, archived_at
+            "SELECT address, display_name, is_admin, archived, archived_at
              FROM fed_users
              WHERE site_id = $1
              ORDER BY created_at ASC",
@@ -2571,15 +2543,14 @@ impl FederationEngine {
         .await?;
 
         for row in user_rows {
-            let issuer: String = row.get(0);
-            let subject: String = row.get(1);
-            let addr_str: String = row.get(2);
-            let display_name: String = row.get(3);
-            let archived = row.get::<i64, _>(4) != 0;
-            let archived_at: Option<String> = row.get(5);
+            let addr_str: String = row.get(0);
+            let display_name: String = row.get(1);
+            let is_admin = row.get::<i64, _>(2) != 0;
+            let archived = row.get::<i64, _>(3) != 0;
+            let archived_at: Option<String> = row.get(4);
             if let Ok(addr) = Address::from_str(&addr_str) {
-                let role = if issuer == "local" && subject == "local-owner" {
-                    "Local Owner"
+                let role = if is_admin {
+                    "Site Admin"
                 } else {
                     "Site Member"
                 };
@@ -6514,7 +6485,7 @@ impl FederationEngine {
         project_id: Option<&str>,
     ) -> FedResult<StudioReadAccess> {
         let row = sqlx::query(
-            "SELECT u.archived, u.issuer, u.subject, t.id IS NOT NULL AS thread_exists,
+            "SELECT u.archived, u.is_admin, t.id IS NOT NULL AS thread_exists,
                     t.project_id IS NOT NULL AS assigned,
                     t.starter IS v.address AS starter, t.summary_agent IS v.address AS summary_agent,
                     tp.address IS NOT NULL AS participant,
@@ -6548,15 +6519,7 @@ impl FederationEngine {
         {
             return Err(FedError::Forbidden("Inactive Studio viewer".into()));
         }
-        // Match the same principal forms as is_site_admin_tx using the active
-        // account already selected above, without scanning fed_users again.
-        let is_admin = self.config.admins.iter().any(|entry| {
-            let entry = entry.trim();
-            match entry.strip_prefix("oidc:") {
-                Some(spec) => spec.split_once('|') == Some((row.get("issuer"), row.get("subject"))),
-                None => actor.address.matches_acl_pattern(entry),
-            }
-        });
+        let is_admin = row.get::<Option<i64>, _>("is_admin") == Some(1);
         let can_read = if is_admin {
             true
         } else if thread_id.is_some() && !row.get::<bool, _>("assigned") {
@@ -10959,13 +10922,12 @@ mod tests {
             .endpoint("http://127.0.0.1:8787")
             .key_path(Some(tmp.path().join("site.key")))
             .workspaces_dir(Some(tmp.path().join("workspaces")))
-            .admins(vec!["owner@alpha~*".into(), "admin@alpha~*".into()])
             .worker_token(Some("test-worker-token".into()))
             .build();
         FederationEngine::open(cfg).await.expect("open test engine")
     }
 
-    async fn test_federation_engine(tmp: &TempDir, admins: Vec<String>) -> FederationEngine {
+    async fn test_federation_engine(tmp: &TempDir) -> FederationEngine {
         let ca_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let leaf_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let snap = crate::spiffe::test_support::make_test_ca_and_svid(
@@ -10983,7 +10945,6 @@ mod tests {
             .endpoint("https://127.0.0.1:8788")
             .key_path(Some(tmp.path().join("site.key")))
             .workspaces_dir(Some(tmp.path().join("workspaces")))
-            .admins(admins)
             .spiffe_svid(spiffe_svid)
             .worker_token(Some("test-worker-token".into()))
             .build();
@@ -11132,6 +11093,10 @@ mod tests {
             .ensure_human_user("https://idp.example", "sub-owner", "owner", "Owner")
             .await
             .unwrap();
+        engine
+            .grant_console_admin(&owner.address.as_canonical())
+            .await
+            .unwrap();
         assert!(owner.address.is_account());
         assert!(owner.user_id.is_some());
 
@@ -11184,9 +11149,13 @@ mod tests {
     async fn studio_event_and_frame_access_follow_live_membership() {
         let tmp = TempDir::new().unwrap();
         let issuer = "https://idp.example";
-        let engine = test_federation_engine(&tmp, vec![format!("oidc:{issuer}|sub-admin")]).await;
+        let engine = test_federation_engine(&tmp).await;
         let admin = engine
             .ensure_human_user(issuer, "sub-admin", "admin", "Admin")
+            .await
+            .unwrap();
+        engine
+            .grant_console_admin(&admin.address.as_canonical())
             .await
             .unwrap();
         let alice = engine
@@ -11332,9 +11301,13 @@ mod tests {
     #[tokio::test]
     async fn unassigned_thread_privacy_and_closed_thread_guard() {
         let tmp = TempDir::new().unwrap();
-        let engine = test_federation_engine(&tmp, vec!["admin@alpha~*".into()]).await;
+        let engine = test_federation_engine(&tmp).await;
         let admin = engine
             .ensure_human_user("https://idp.example", "sub-admin", "admin", "Admin")
+            .await
+            .unwrap();
+        engine
+            .grant_console_admin(&admin.address.as_canonical())
             .await
             .unwrap();
         let alice = engine
@@ -11405,6 +11378,10 @@ mod tests {
         let engine = test_engine(&tmp).await;
         let owner = engine
             .ensure_human_user("https://idp.example", "sub-owner", "owner", "Owner")
+            .await
+            .unwrap();
+        engine
+            .grant_console_admin(&owner.address.as_canonical())
             .await
             .unwrap();
 

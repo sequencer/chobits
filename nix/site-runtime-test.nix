@@ -35,7 +35,7 @@ pkgs.testers.runNixOSTest {
     site.succeed("mkdir -p /run/credstore")
     write(cred, "dummy-worker")
     write(base + "/credentials/extra-secret", "not-loaded")
-    write(native, "[site.http]\nproxy_listen_addr = \"127.0.0.1:8789\"\ntrusted_proxies = [\"127.0.0.1\"]\nenable_proxy_socket = false\n")
+    write(native, "[site]\nid = \"runtime.example.com\"\n[site.http]\nproxy_listen_addr = \"127.0.0.1:8789\"\ntrusted_proxies = [\"127.0.0.1\"]\nenable_proxy_socket = false\n")
     start()
     site.succeed("chobits status --json | jq -e '.healthy'")
     site.succeed("pid=$(systemctl show -p MainPID --value chobits); "
@@ -44,7 +44,7 @@ pkgs.testers.runNixOSTest {
     assert proxy_status() == "200"
 
     # 2. Empty trusted_proxies list denies all requests on the TCP proxy listener (403); chobits status sees gate active.
-    write(native, "[site.http]\nproxy_listen_addr = \"127.0.0.1:8789\"\ntrusted_proxies = []\nenable_proxy_socket = false\n")
+    write(native, "[site]\nid = \"runtime.example.com\"\n[site.http]\nproxy_listen_addr = \"127.0.0.1:8789\"\ntrusted_proxies = []\nenable_proxy_socket = false\n")
     start()
     assert proxy_status() == "403"
     site.succeed("chobits status --json | jq -e '.healthy'")
@@ -58,7 +58,7 @@ pkgs.testers.runNixOSTest {
 
     # 4. An explicit CHOBITS_CONFIG_FILE in /etc/chobits/chobits.env works without a named credential.
     site.succeed("rm " + cred + " " + native)
-    write(base + "/other.json", json.dumps({"site": {"http": {"listen_addr": "127.0.0.1:18877"}}}))
+    write(base + "/other.json", json.dumps({"site": {"domain": "runtime.example.com", "http": {"listen_addr": "127.0.0.1:18877"}}}))
     write(base + "/chobits.env", "CHOBITS_CONFIG_FILE=/etc/chobits/other.json\nCHOBITS_WORKER_TOKEN=dummy-env\n")
     site.succeed("chmod 0600 " + base + "/chobits.env")
     site.succeed("systemctl reset-failed chobits; systemctl start chobits")

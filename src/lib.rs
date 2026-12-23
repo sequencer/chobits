@@ -1,5 +1,6 @@
 //! Chobits federation agent framework library.
 
+pub mod admin_tui;
 pub mod cli;
 pub mod config;
 pub mod federation;

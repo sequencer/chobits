@@ -49,14 +49,8 @@ pub(super) struct SiteStudioOptions {
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct SiteOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", alias = "domain")]
     pub(super) id: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "string_list"
-    )]
-    pub(super) admins: Option<Vec<String>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -204,6 +198,10 @@ pub(super) struct SiteHttpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) enable_proxy_socket: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) admin_socket: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) enable_admin_socket: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) peer_listen_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) allow_non_loopback: Option<bool>,
@@ -223,10 +221,6 @@ pub(super) struct SiteCompactionOptions {
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct SiteWorkersOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) managed: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) auto_discover: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) workspaces_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -464,6 +458,12 @@ pub(crate) struct SpiffeOptions {
         deserialize_with = "string_list"
     )]
     pub(crate) auto_accept_peers: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_list"
+    )]
+    pub(crate) peers: Option<Vec<String>>,
     pub(crate) tls: SpiffeTlsOptions,
 }
 
@@ -505,8 +505,8 @@ impl Settings {
         read: impl Fn(&str) -> Option<OsString>,
     ) -> Result<()> {
         let env = Environment(&read);
+        env.string("CHOBITS_SITE_DOMAIN", &mut self.site.id);
         env.string("CHOBITS_SITE_ID", &mut self.site.id);
-        env.list("CHOBITS_SITE_ADMINS", &mut self.site.admins);
         env.list(
             "CHOBITS_OUTBOUND_APPROVERS",
             &mut self.site.outbound_approvers,
@@ -557,7 +557,6 @@ impl Settings {
                     .context("CHOBITS_MAX_BLOB_BYTES must be a nonnegative byte count")?,
             );
         }
-        env.flag("CHOBITS_MANAGED_WORKERS", &mut self.site.workers.managed);
         env.path(
             "CHOBITS_WORKSPACES_DIR",
             &mut self.site.workers.workspaces_dir,
@@ -579,6 +578,11 @@ impl Settings {
         env.flag(
             "CHOBITS_ENABLE_PROXY_SOCKET",
             &mut self.site.http.enable_proxy_socket,
+        );
+        env.path("CHOBITS_ADMIN_SOCKET", &mut self.site.http.admin_socket);
+        env.flag(
+            "CHOBITS_ENABLE_ADMIN_SOCKET",
+            &mut self.site.http.enable_admin_socket,
         );
         env.string(
             "CHOBITS_PEER_LISTEN_ADDR",
@@ -720,6 +724,7 @@ impl Settings {
             "CHOBITS_SPIFFE_AUTO_ACCEPT_PEERS",
             &mut self.spiffe.auto_accept_peers,
         );
+        env.list("CHOBITS_SPIFFE_PEERS", &mut self.spiffe.peers);
         env.string("CHOBITS_TLS_CERT", &mut self.spiffe.tls.cert);
         env.string("CHOBITS_TLS_KEY", &mut self.spiffe.tls.key);
         env.string("CHOBITS_TLS_BUNDLE", &mut self.spiffe.tls.bundle);

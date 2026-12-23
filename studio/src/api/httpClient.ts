@@ -6,7 +6,6 @@ import type {
   MailGateHold,
   MailGatePolicy,
   NewThreadDraft,
-  PeerPairingRequest,
   Project,
   ProjectPermission,
   ProjectWikiPage,
@@ -79,7 +78,6 @@ export interface StudioBootstrapResponse {
   userThreadDraftsByViewer?: Record<string, NewThreadDraft[]>;
   resourceShares?: ResourceShare[];
   approvalHistory?: ApprovalHistoryItem[];
-  peerRequests?: PeerPairingRequest[];
   preferences?: Partial<UserPreferences>;
   filesByThread?: Record<string, WorkspaceFile[]>;
   foldersByThread?: Record<string, string[]>;
@@ -916,29 +914,6 @@ export function apiSetResourceSharePolicy(input: {
     method: 'PUT',
     body: JSON.stringify(input),
   });
-}
-
-export function apiRequestPeerPairing(input: {
-  peerEndpoint: string;
-  peerSiteId?: string;
-}): Promise<PeerPairingRequest> {
-  return requestJson<PeerPairingRequest>('/fed/v1/peers/pair', {
-    method: 'POST',
-    body: JSON.stringify(input),
-  });
-}
-
-export function apiDecidePeerRequest(
-  requestId: string,
-  action: 'approve' | 'reject',
-): Promise<PeerPairingRequest> {
-  return requestJson<PeerPairingRequest>(
-    `/fed/v1/peers/requests/${enc(requestId)}/decision`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ action }),
-    },
-  );
 }
 
 // ---------------------------------------------------------------------------

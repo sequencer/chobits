@@ -24,7 +24,6 @@ import type {
   MailGateHold,
   MailGatePolicy,
   NewThreadDraft,
-  PeerPairingRequest,
   Project,
   ProjectWikiPage,
   ResourceShare,
@@ -69,7 +68,6 @@ export interface DemoWorldState {
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
   resourceShares: ResourceShare[];
   approvalHistory: ApprovalHistoryItem[];
-  peerRequests: PeerPairingRequest[];
   preferencesByViewer: Record<string, UserPreferences>;
   filesByThread: Record<string, WorkspaceFile[]>;
   foldersByThread: Record<string, string[]>;
@@ -405,35 +403,6 @@ const DEMO_INITIAL_WORKER_ACCOUNTS: WorkerAccountSlot[] = [
   },
 ];
 
-const DEMO_INITIAL_PEER_REQUESTS: PeerPairingRequest[] = [
-  {
-    id: 'peer-req-osaka-01',
-    peerSiteId: 'osaka-fpga',
-    peerSiteUuid: '0193f4c8-7a12-7e00-9b1c-4488aa112233',
-    peerSpiffeId: 'spiffe://chobits.mesh/site/osaka-fpga',
-    peerPublicKeyB64: 'mldsa44+8fK29sLmN4pQ7xR1vT6wZ0yB3cE5gH8jK1mP4sV7xA==',
-    peerEndpoint: 'https://osaka-fpga.chobits.mesh:8443',
-    peerDescription: '大阪 FPGA 原型验证实验室 · 请求建立 SPIFFE X.509-SVID mTLS 与 Envelope v2 联邦互信',
-    direction: 'inbound',
-    status: 'pending',
-    createdAt: '2026-12-23T16:05:00Z',
-  },
-  {
-    id: 'peer-req-idc-00',
-    peerSiteId: 'idc',
-    peerSiteUuid: '0193e110-4b20-7c00-8a44-112233445566',
-    peerSpiffeId: 'spiffe://chobits.mesh/site/idc',
-    peerPublicKeyB64: 'mldsa44+2aB9dC4eF7gH1jK5mN8pQ3rS6tU9vW2xY5zA8bC1dE==',
-    peerEndpoint: 'https://idc.internal:8443',
-    peerDescription: '北京核心机房 · 64 核 Verilator 与 Claude 算力集群',
-    direction: 'outbound',
-    status: 'approved',
-    decidedBy: 'alice@laptop',
-    decidedAt: '2026-12-15T10:12:00Z',
-    createdAt: '2026-12-15T10:10:00Z',
-  },
-];
-
 export function computeTeamForViewer(
   team: StudioTeam,
   viewer: string,
@@ -553,7 +522,6 @@ export function createInitialDemoWorldState(): DemoWorldState {
     userThreadDraftsByViewer: deepClone(INITIAL_USER_THREAD_DRAFTS),
     resourceShares: deepClone(INITIAL_RESOURCE_SHARES),
     approvalHistory: deepClone(INITIAL_APPROVAL_HISTORY),
-    peerRequests: deepClone(DEMO_INITIAL_PEER_REQUESTS),
     preferencesByViewer: {
       'alice@laptop': {
         theme: 'light',
@@ -611,7 +579,6 @@ export function buildBootstrapForWorld(state: DemoWorldState): StudioBootstrapRe
     userThreadDraftsByViewer: state.userThreadDraftsByViewer,
     resourceShares: state.resourceShares,
     approvalHistory: state.approvalHistory,
-    peerRequests: state.peerRequests,
     preferences: prefs,
     filesByThread: state.filesByThread,
     foldersByThread: state.foldersByThread,

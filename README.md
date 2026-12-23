@@ -102,13 +102,16 @@ Inside `nix develop` (provides Rust, SQLite, Node 24, Python 3, `codex`, and `bu
 # Optional static Studio build (or set CHOBITS_STUDIO_DIST)
 (cd studio && npm ci && npm run build)
 
-# Generate a config file or start the site server + dev auth proxy
-cargo run --locked --bin chobits -- configure --site-id workstation
-CHOBITS_WORKER_TOKEN="$(openssl rand -hex 32)" cargo run --locked --bin chobits -- serve --site-id workstation
+# Generate a config file, start the site server + dev auth proxy, then select site admins from console
+cargo run --locked --bin chobits -- configure --domain workstation.example.com
+CHOBITS_WORKER_TOKEN="$(openssl rand -hex 32)" cargo run --locked --bin chobits -- serve
 python3 scripts/dev-auth-proxy.py
+
+# After logging into Studio once, grant site admin privileges from the local console TUI:
+cargo run --locked --bin chobits -- configure --admin
 ```
 
-Pass `--no-workers` to `serve` when running external workers or a standalone directory separately:
+`chobits serve` only spawns local workers explicitly listed in `site.workers.entries` (empty `entries` runs in server-only mode). Run external workers or a standalone directory separately as needed:
 
 ```sh
 cargo run --locked --bin chobits-directory

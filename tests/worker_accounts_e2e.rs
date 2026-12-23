@@ -16,7 +16,7 @@ const WORKER_TOKEN: &str = "test-worker-token-pool";
 
 async fn spawn_test_site(
     site_id: &str,
-    admins: Vec<String>,
+    _admins: Vec<String>,
 ) -> (tempfile::TempDir, FederationEngine, String) {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -33,7 +33,6 @@ async fn spawn_test_site(
         .key_path(Some(dir.path().join(format!("{site_id}.key"))))
         .workspaces_dir(Some(dir.path().join("workspaces")))
         .worker_token(Some(WORKER_TOKEN.into()))
-        .admins(admins)
         .allow_loopback_peers(true)
         .build();
     let engine = FederationEngine::open(cfg).await.unwrap();
@@ -836,8 +835,16 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         .ensure_human_user("idp", "sub-alice", "alice", "Alice")
         .await
         .unwrap();
+    engine_a
+        .grant_console_admin(&_alice.address.as_canonical())
+        .await
+        .unwrap();
     let bob = engine_b
         .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+    engine_b
+        .grant_console_admin(&bob.address.as_canonical())
         .await
         .unwrap();
     let dave = engine_b

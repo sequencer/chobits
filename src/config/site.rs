@@ -73,6 +73,8 @@ pub struct SiteSettings {
     pub trusted_proxies: Vec<TrustedProxyNet>,
     pub proxy_socket: PathBuf,
     pub enable_proxy_socket: bool,
+    pub admin_socket: PathBuf,
+    pub enable_admin_socket: bool,
     pub peer_listen_addr: Option<SocketAddr>,
     pub max_body_bytes: usize,
     pub max_blob_bytes: u64,
@@ -81,8 +83,6 @@ pub struct SiteSettings {
     pub workspaces_dir: PathBuf,
     pub storage: BlobStorageConfig,
     pub studio_dist: Option<PathBuf>,
-    pub managed_workers: bool,
-    pub auto_discover_workers: bool,
     pub worker_entries: Vec<ManagedWorkerSpec>,
     pub default_codex_bin: Option<String>,
     pub default_omp_bin: Option<String>,
@@ -93,8 +93,6 @@ pub struct SiteSettings {
     pub default_omp_permission: Option<String>,
     pub worker_token: Option<String>,
     pub site_id: String,
-    pub site_id_explicit: bool,
-    pub admins: Vec<String>,
     pub outbound_approvers: Vec<String>,
     pub worker_local_owners: std::collections::BTreeMap<String, Vec<String>>,
     pub allow_loopback_peers: bool,
@@ -104,6 +102,7 @@ pub struct SiteSettings {
     pub publish: Vec<AutoPublishSpec>,
     pub agents: Vec<AutoPublishSpec>,
     pub auto_accept_peers: Vec<String>,
+    pub bootstrap_peers: Vec<String>,
     pub auto_wake_on_result: bool,
     pub endpoint: Option<String>,
     pub(crate) database_url: String,
@@ -233,6 +232,7 @@ impl Settings {
             .map(|entry| parse_trusted_proxy_net(&entry))
             .collect::<Result<Vec<_>>>()?;
         let enable_proxy_socket = self.site.http.enable_proxy_socket.unwrap_or(true);
+        let enable_admin_socket = self.site.http.enable_admin_socket.unwrap_or(true);
         let state_dir: PathBuf = self
             .site
             .state_dir
@@ -251,6 +251,13 @@ impl Settings {
             .clone()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| runtime_dir.join("proxy").join("http.sock"));
+        let admin_socket: PathBuf = self
+            .site
+            .http
+            .admin_socket
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| runtime_dir.join("admin.sock"));
         let workspaces_dir: PathBuf = self
             .site
             .workers
@@ -336,11 +343,18 @@ impl Settings {
             .filter(|e| e.enabled.unwrap_or(true))
             .map(|e| e.harness.clone().unwrap_or_else(|| e.name.clone()))
             .collect();
-        let site_id_explicit = self.site.id.trimmed().is_some();
-        let site_id = self.site.id.trimmed().unwrap_or("local").to_owned();
+        let site_id = self
+            .site
+            .id
+            .trimmed()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "site.id (or --domain / CHOBITS_SITE_ID) is required; run `chobits configure --domain <DOMAIN>`"
+                )
+            })?
+            .to_owned();
         validate_site_id(&site_id)?;
 
-        let admins = self.site.admins.clone().unwrap_or_default();
         let outbound_approvers = self
             .site
             .outbound_approvers
@@ -397,6 +411,7 @@ impl Settings {
         };
 
         let auto_accept_peers = self.spiffe.auto_accept_peers.clone().unwrap_or_default();
+        let bootstrap_peers = self.spiffe.peers.clone().unwrap_or_default();
 
         let publish: Vec<AutoPublishSpec> = self
             .site
@@ -430,6 +445,8 @@ impl Settings {
             trusted_proxies,
             proxy_socket,
             enable_proxy_socket,
+            admin_socket,
+            enable_admin_socket,
             peer_listen_addr,
             max_body_bytes: self.site.http.max_body_bytes.unwrap_or(16 * 1024 * 1024),
             max_blob_bytes: self
@@ -442,8 +459,6 @@ impl Settings {
             workspaces_dir,
             storage,
             studio_dist: self.site.studio_dist.clone(),
-            managed_workers: self.site.workers.managed.unwrap_or(true),
-            auto_discover_workers: self.site.workers.auto_discover.unwrap_or(true),
             worker_entries,
             default_codex_bin: self.worker.codex.binary.trimmed_string(),
             default_omp_bin: self.worker.omp.binary.trimmed_string(),
@@ -454,8 +469,6 @@ impl Settings {
             default_omp_permission: self.worker.omp.permission.trimmed_string(),
             worker_token,
             site_id,
-            site_id_explicit,
-            admins,
             outbound_approvers,
             worker_local_owners: self.site.workers.local_owners.clone().unwrap_or_default(),
             allow_loopback_peers,
@@ -465,6 +478,7 @@ impl Settings {
             publish,
             agents,
             auto_accept_peers,
+            bootstrap_peers,
             auto_wake_on_result: self.site.auto_wake_on_result.unwrap_or(true),
             endpoint: self.site.http.public_url.clone(),
             database_url,

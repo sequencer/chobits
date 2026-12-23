@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
 use chobits::cli::{
-    CliCommand, help_text, parse_args, run_configure, run_peer_command, run_share_command,
+    CliCommand, help_text, parse_args, run_configure, run_configure_admin, run_peer_command,
     run_status_command, runtime_wrapper_dirs,
 };
 use chobits::config::Settings;
@@ -66,19 +66,21 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         CliCommand::Configure(args) => {
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            let mut reader = stdin.lock();
-            let mut writer = stdout.lock();
-            run_configure(args, &mut reader, &mut writer)?;
+            if args.admin {
+                let stdout = std::io::stdout();
+                let mut writer = stdout.lock();
+                run_configure_admin(args, &mut writer).await?;
+            } else {
+                let stdin = std::io::stdin();
+                let stdout = std::io::stdout();
+                let mut reader = stdin.lock();
+                let mut writer = stdout.lock();
+                run_configure(args, &mut reader, &mut writer)?;
+            }
             return Ok(());
         }
         CliCommand::Peer(cmd) => {
             run_peer_command(cmd).await?;
-            return Ok(());
-        }
-        CliCommand::Share(cmd) => {
-            run_share_command(cmd).await?;
             return Ok(());
         }
         CliCommand::Status(args) => {
@@ -100,10 +102,11 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         serve_args.trusted_proxies.as_deref(),
         serve_args.proxy_socket.as_deref(),
         serve_args.no_proxy_socket,
+        serve_args.admin_socket.as_deref(),
+        serve_args.no_admin_socket,
         serve_args.state_dir.as_deref(),
         serve_args.runtime_dir.as_deref(),
         serve_args.site_id.as_deref(),
-        serve_args.no_workers,
     );
 
     chobits::init_logging(config.log_filter())?;
@@ -197,10 +200,19 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
     );
     let worker_agent_app = chobits::federation::http::worker_agent_routes(engine.clone())
         .layer(DefaultBodyLimit::max(site.max_body_bytes));
+    let admin_console_app = chobits::federation::http::admin_console_routes(engine.clone())
+        .layer(DefaultBodyLimit::max(site.max_body_bytes));
 
     #[cfg(unix)]
     let proxy_unix_listener = if site.enable_proxy_socket {
-        Some(bind_proxy_unix_socket(&site.proxy_socket)?)
+        Some(bind_unix_socket_with_mode(&site.proxy_socket, 0o750, 0o660)?)
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    let admin_unix_listener = if site.enable_admin_socket {
+        Some(bind_unix_socket_with_mode(&site.admin_socket, 0o750, 0o600)?)
     } else {
         None
     };
@@ -227,6 +239,20 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     };
 
+    #[cfg(unix)]
+    let admin_unix_fut = async {
+        if let Some(listener) = admin_unix_listener {
+            serve_axum_unix_until(listener, admin_console_app, srv_shutdown_rx.clone()).await
+        } else {
+            Ok(())
+        }
+    };
+    #[cfg(not(unix))]
+    let admin_unix_fut = async {
+        let _ = admin_console_app;
+        Ok::<(), anyhow::Error>(())
+    };
+
     match (peer_listener, peer_local_addr, transport.svid) {
         (Some(peer_listener), Some(peer_addr), Some(svid)) => {
             let peer_app = chobits::federation::http::peer_routes(engine)
@@ -235,14 +261,16 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
                 worker_address = %local_addr,
                 proxy_address = ?proxy_tcp_local_addr,
                 proxy_socket = %if site.enable_proxy_socket { site.proxy_socket.display().to_string() } else { "disabled".to_owned() },
+                admin_socket = %if site.enable_admin_socket { site.admin_socket.display().to_string() } else { "disabled".to_owned() },
                 peer_address = %peer_addr,
                 spiffe_id = %svid.current_spiffe_id(),
-                "Site listening (human proxy + worker/agent HTTP + peer SPIFFE mTLS)"
+                "Site listening (human proxy + console admin + worker/agent HTTP + peer SPIFFE mTLS)"
             );
             let mut m_rx = srv_shutdown_rx.clone();
             tokio::try_join!(
                 proxy_tcp_fut,
                 proxy_unix_fut,
+                admin_unix_fut,
                 serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
                 async move {
                     tokio::select! {
@@ -263,12 +291,14 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
                 worker_address = %local_addr,
                 proxy_address = ?proxy_tcp_local_addr,
                 proxy_socket = %if site.enable_proxy_socket { site.proxy_socket.display().to_string() } else { "disabled".to_owned() },
+                admin_socket = %if site.enable_admin_socket { site.admin_socket.display().to_string() } else { "disabled".to_owned() },
                 protocol = "http",
-                "Site listening (human proxy + worker/agent HTTP; peer mTLS inactive)"
+                "Site listening (human proxy + console admin + worker/agent HTTP; peer mTLS inactive)"
             );
             tokio::try_join!(
                 proxy_tcp_fut,
                 proxy_unix_fut,
+                admin_unix_fut,
                 serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
             )?;
         }
@@ -276,7 +306,11 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
 
     #[cfg(unix)]
     if site.enable_proxy_socket {
-        cleanup_proxy_unix_socket(&site.proxy_socket);
+        cleanup_unix_socket(&site.proxy_socket);
+    }
+    #[cfg(unix)]
+    if site.enable_admin_socket {
+        cleanup_unix_socket(&site.admin_socket);
     }
 
     supervisor.shutdown().await;
@@ -284,7 +318,11 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn bind_proxy_unix_socket(path: &Path) -> Result<tokio::net::UnixListener> {
+fn bind_unix_socket_with_mode(
+    path: &Path,
+    parent_mode: u32,
+    socket_mode: u32,
+) -> Result<tokio::net::UnixListener> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     if let Some(parent) = path.parent()
@@ -292,36 +330,36 @@ fn bind_proxy_unix_socket(path: &Path) -> Result<tokio::net::UnixListener> {
         && !parent.exists()
     {
         std::fs::create_dir_all(parent)
-            .with_context(|| format!("Creating proxy socket directory {}", parent.display()))?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750))
+            .with_context(|| format!("Creating socket directory {}", parent.display()))?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(parent_mode))
             .with_context(|| format!("Setting permissions on {}", parent.display()))?;
     }
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_socket() {
                 std::fs::remove_file(path)
-                    .with_context(|| format!("Removing stale proxy socket {}", path.display()))?;
+                    .with_context(|| format!("Removing stale Unix socket {}", path.display()))?;
             } else {
                 anyhow::bail!(
-                    "Refusing to overwrite non-socket path at proxy_socket {}",
+                    "Refusing to overwrite non-socket path at {}",
                     path.display()
                 );
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
-            return Err(err).with_context(|| format!("Inspecting proxy_socket {}", path.display()));
+            return Err(err).with_context(|| format!("Inspecting socket {}", path.display()));
         }
     }
     let listener = tokio::net::UnixListener::bind(path)
-        .with_context(|| format!("Binding proxy Unix socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .with_context(|| format!("Setting permissions on proxy socket {}", path.display()))?;
+        .with_context(|| format!("Binding Unix socket {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(socket_mode))
+        .with_context(|| format!("Setting permissions on Unix socket {}", path.display()))?;
     Ok(listener)
 }
 
 #[cfg(unix)]
-fn cleanup_proxy_unix_socket(path: &Path) {
+fn cleanup_unix_socket(path: &Path) {
     use std::os::unix::fs::FileTypeExt;
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_socket()

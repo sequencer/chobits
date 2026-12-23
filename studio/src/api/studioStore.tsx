@@ -12,7 +12,6 @@ import type {
   MailGatePolicy,
   MultiQuoteMode,
   NewThreadDraft,
-  PeerPairingRequest,
   Project,
   ProjectPermission,
   ProjectWikiPage,
@@ -62,7 +61,6 @@ import {
   apiCreateVirtualDirectory,
   apiCreateWikiPage,
   apiCreateWorkspaceFolder,
-  apiDecidePeerRequest,
   apiDecideStudioHold,
   apiDeleteResourceShare,
   apiDeleteThreadDraft,
@@ -86,7 +84,6 @@ import {
   apiRemoveProjectMember,
   apiRemoveThreadParticipant,
   apiRenameWorkspaceEntry,
-  apiRequestPeerPairing,
   apiResumeGateSender,
   apiSetInboundGatePolicy,
   apiSetResourceSharePolicy,
@@ -831,9 +828,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     () => initialBootstrap?.teams ?? [],
   );
   const loginUpdateListenersRef = useRef<Set<(session: WorkerLoginSession) => void>>(new Set());
-  const [peerRequests, setPeerRequests] = useState<PeerPairingRequest[]>(
-    () => initialBootstrap?.peerRequests ?? [],
-  );
 
   const [theme, setThemeState] = useState<ThemeMode>('light');
   const [viewer, setViewerState] = useState<string>(() => initialBootstrap?.viewer ?? '');
@@ -1104,9 +1098,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     }
     if (Array.isArray(data.approvalHistory)) {
       setApprovalHistory(data.approvalHistory);
-    }
-    if (data.peerRequests) {
-      setPeerRequests(data.peerRequests);
     }
     if (data.filesByThread) {
       setFilesByThread((prev) => ({ ...prev, ...data.filesByThread }));
@@ -1550,7 +1541,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
             const p = innerPayload as {
               thread?: Thread;
               hold?: MailGateHold;
-              peerRequest?: PeerPairingRequest;
               resourceShare?: ResourceShare;
               agent?: Identity;
               workerResources?: WorkerResource[];
@@ -1599,14 +1589,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
                 prev.some((h) => h.id === updatedHold.id)
                   ? prev.map((h) => (h.id === updatedHold.id ? updatedHold : h))
                   : [...prev, updatedHold],
-              );
-            }
-            if (p.peerRequest?.id) {
-              const updatedReq = p.peerRequest;
-              setPeerRequests((prev) =>
-                prev.some((r) => r.id === updatedReq.id)
-                  ? prev.map((r) => (r.id === updatedReq.id ? updatedReq : r))
-                  : [updatedReq, ...prev],
               );
             }
             if (p.resourceShare?.id) {
@@ -5112,77 +5094,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     }
   }, []);
 
-  const requestPeerPairing = useCallback(
-    (peerEndpoint: string, peerSiteId?: string) => {
-      const cleanEndpoint = peerEndpoint.trim();
-      if (!cleanEndpoint) return;
-      const cleanSiteId = peerSiteId?.trim() || undefined;
-
-      const tempId = `pair-${shortHex(6)}`;
-      const optimistic: PeerPairingRequest = {
-        id: tempId,
-        peerSiteId: cleanSiteId ?? cleanEndpoint,
-        peerSiteUuid: '',
-        peerPublicKeyB64: '',
-        peerEndpoint: cleanEndpoint,
-        peerDescription: '',
-        direction: 'outbound',
-        status: 'pending',
-        createdAt: nowTime(),
-      };
-      setPeerRequests((prev) => [optimistic, ...prev]);
-
-      if (backendConnectedRef.current) {
-        void apiRequestPeerPairing({
-          peerEndpoint: cleanEndpoint,
-          peerSiteId: cleanSiteId,
-        })
-          .then((srvReq) => {
-            if (!srvReq?.id) return;
-            setPeerRequests((prev) =>
-              prev.map((r) => (r.id === tempId ? srvReq : r)),
-            );
-          })
-          .catch(() => {});
-      }
-    },
-    [],
-  );
-
-  const decidePeerRequest = useCallback(
-    (requestId: string, action: 'approve' | 'reject') => {
-      if (!isSiteAdmin) return;
-      const target = peerRequests.find((r) => r.id === requestId);
-      if (!target || target.status !== 'pending') return;
-
-      const nextStatus = action === 'approve' ? ('approved' as const) : ('rejected' as const);
-      const decidedAt = nowTime();
-      setPeerRequests((prev) =>
-        prev.map((r) =>
-          r.id === requestId
-            ? { ...r, status: nextStatus, decidedBy: viewer, decidedAt }
-            : r,
-        ),
-      );
-
-      if (backendConnectedRef.current) {
-        void apiDecidePeerRequest(requestId, action)
-          .then((srvReq) => {
-            if (srvReq?.id) {
-              setPeerRequests((prev) =>
-                prev.map((r) => (r.id === requestId ? srvReq : r)),
-              );
-            }
-            if (action === 'approve') {
-              void refreshBootstrapFromBackend();
-            }
-          })
-          .catch(() => {});
-      }
-    },
-    [isSiteAdmin, peerRequests, refreshBootstrapFromBackend, viewer],
-  );
-
   const completeOnboarding = useCallback(
     async (localName: string, displayName: string): Promise<string | null> => {
       try {
@@ -5561,7 +5472,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       isSiteAdmin,
       resourceShares,
       approvalHistory,
-      peerRequests,
       theme,
       viewer,
       sites,
@@ -5741,8 +5651,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       grantResourceShare,
       setResourceSharePolicy,
       revokeResourceShare,
-      requestPeerPairing,
-      decidePeerRequest,
       updateWorkerAccountSlot,
       logoutWorkerAccountSlot,
       requestBorrowWorkerAccountSlot,
@@ -5785,7 +5693,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       isSiteAdmin,
       resourceShares,
       approvalHistory,
-      peerRequests,
       theme,
       viewer,
       sites,
@@ -5965,8 +5872,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       grantResourceShare,
       setResourceSharePolicy,
       revokeResourceShare,
-      requestPeerPairing,
-      decidePeerRequest,
       updateWorkerAccountSlot,
       logoutWorkerAccountSlot,
       requestBorrowWorkerAccountSlot,

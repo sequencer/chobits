@@ -118,6 +118,7 @@ impl FedDb {
         // Idempotent column migrations for existing SQLite databases upgrading to v2.
         let migrations: &[(&str, &str, &str)] = &[
             ("fed_site_config", "site_uuid", "TEXT NOT NULL DEFAULT ''"),
+            ("fed_users", "is_admin", "INTEGER NOT NULL DEFAULT 0"),
             ("fed_users", "archived", "INTEGER NOT NULL DEFAULT 0"),
             ("fed_users", "archived_at", "TEXT"),
             ("fed_users", "archived_by", "TEXT"),

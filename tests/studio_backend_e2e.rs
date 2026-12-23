@@ -187,7 +187,6 @@ async fn spawn_local_site(
         .workspaces_dir(Some(state_dir.join("workspaces")))
         .key_path(Some(state_dir.join("site-ml-dsa-44.key")))
         .worker_token(Some("worker-secret".into()))
-        .admins(vec![format!("owner@{site_id}~*")])
         .build();
     mutate(&mut cfg);
     let engine = FederationEngine::open(cfg).await.unwrap();
@@ -238,10 +237,7 @@ async fn spawn_fed_site(
 #[tokio::test]
 async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_fed_site(tmp.path(), "studio-a", 1, |cfg| {
-        cfg.admins = vec!["admin@studio-a~*".into()];
-    })
-    .await;
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "studio-a", 1, |_cfg| {}).await;
     let http = reqwest::Client::new();
 
     async fn map_user(http: &reqwest::Client, url: &str, issuer: &str, subject: &str, name: &str) -> Address {
@@ -262,6 +258,10 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     }
 
     let _admin = map_user(&http, &url, "idp", "sub-admin", "admin").await;
+    engine
+        .grant_console_admin(&_admin.as_canonical())
+        .await
+        .unwrap();
     let alice = map_user(&http, &url, "idp", "sub-alice", "alice").await;
     let bob = map_user(&http, &url, "idp", "sub-bob", "bob").await;
 
@@ -492,6 +492,10 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_chobits_file_posts()
         .ensure_human_user("idp", "sub-owner", "owner", "Owner")
         .await
         .unwrap();
+    engine
+        .grant_console_admin(&_owner.address.as_canonical())
+        .await
+        .unwrap();
     let http = reqwest::Client::new();
 
     let th: Value = http
@@ -683,7 +687,6 @@ async fn e2e_studio_workspace_openat2_non_executing_git_and_chobits_file_posts()
 async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_depth() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, url, handles) = spawn_fed_site(tmp.path(), "ctx-site", 2, |cfg| {
-        cfg.admins = vec!["admin@ctx-site~*".into()];
         cfg.max_agent_hop_depth = 2;
     })
     .await;
@@ -691,6 +694,10 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
 
     let admin = engine
         .ensure_human_user("idp", "sub-admin", "admin", "Admin")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&admin.address.as_canonical())
         .await
         .unwrap();
     let alice = engine
@@ -1333,14 +1340,15 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
 #[tokio::test]
 async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, url, handles) = spawn_fed_site(tmp.path(), "sse-site", 3, |cfg| {
-        cfg.admins = vec!["admin@sse-site~*".into()];
-    })
-    .await;
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "sse-site", 3, |_cfg| {}).await;
     let http = reqwest::Client::new();
 
     let admin = engine
         .ensure_human_user("idp", "sub-admin", "admin", "Admin")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&admin.address.as_canonical())
         .await
         .unwrap();
     let _alice = engine
@@ -1743,6 +1751,10 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
         .ensure_human_user("idp", "sub-owner", "owner", "Owner")
         .await
         .unwrap();
+    engine
+        .grant_console_admin(&owner.address.as_canonical())
+        .await
+        .unwrap();
     let worker_addr = Address::new("codex", "local").unwrap();
     engine
         .register_correspondent(
@@ -1844,6 +1856,10 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     let http = reqwest::Client::new();
     let owner = engine
         .ensure_human_user("idp", "sub-owner", "owner", "Owner")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&owner.address.as_canonical())
         .await
         .unwrap();
 

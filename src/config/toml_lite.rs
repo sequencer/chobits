@@ -964,7 +964,6 @@ id = "us-site-01" # inline comment
 description = """
 Primary GPU cluster in US-East
 with SPIFFE peering."""
-admins = ["alice@us-site-01", "ops@us-site-01"]
 auto_wake_on_result = true
 
 [site.http]
@@ -974,8 +973,6 @@ allow_non_loopback = true
 max_body_bytes = 33_554_432 # 32 MiB
 
 [site.workers]
-managed = true
-auto_discover = false
 workspaces_dir = '/var/lib/chobits/workspaces'
 
 [[site.workers.entries]]
@@ -992,6 +989,7 @@ auto_accept_peers = [
     "spiffe://corp.example.org/site/us-site-02",
     "spiffe://corp.example.org/site/eu-*", # trailing comment
 ]
+peers = ["https://us-site-02.corp.example.org:8788"]
 
 [[agents]]
 name = "claude-code"
@@ -1010,12 +1008,12 @@ unmatched = "reject"
         let settings: Settings = serde_json::from_value(json_val).unwrap();
         let site = settings.site().unwrap();
         assert_eq!(site.site_id, "us-site-01");
-        assert!(site.site_id_explicit);
-        assert_eq!(site.admins, vec!["alice@us-site-01", "ops@us-site-01"]);
         assert_eq!(site.max_body_bytes, 33_554_432);
-        assert!(site.managed_workers);
-        assert!(!site.auto_discover_workers);
         assert_eq!(site.worker_entries.len(), 1);
+        assert_eq!(
+            site.bootstrap_peers,
+            vec!["https://us-site-02.corp.example.org:8788"]
+        );
         assert_eq!(
             site.worker_entries[0]
                 .env
@@ -1054,7 +1052,6 @@ unmatched = "reject"
                     "listen_addr": "127.0.0.1:8787"
                 },
                 "workers": {
-                    "managed": true,
                     "entries": [
                         {
                             "name": "codex",

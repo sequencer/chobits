@@ -226,6 +226,7 @@ impl WorkerSupervisor {
             })
             .collect();
 
+        let managed = !initial_statuses.is_empty();
         let statuses = Arc::new(RwLock::new(initial_statuses));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::with_capacity(workers.len());
@@ -241,7 +242,7 @@ impl WorkerSupervisor {
 
         Ok(Self {
             view: WorkerSupervisorView {
-                managed: site.managed_workers,
+                managed,
                 workspaces_dir: abs_workspaces_dir.to_string_lossy().into_owned(),
                 statuses,
             },
@@ -826,10 +827,6 @@ pub fn discover_workers_with_env(
     extra_wrapper_dirs: &[PathBuf],
     path_var: Option<&OsStr>,
 ) -> Vec<ResolvedWorker> {
-    if !site.managed_workers {
-        return Vec::new();
-    }
-
     if let Err(err) = validate_worker_entries(&site.worker_entries) {
         tracing::error!(error = %err, "Invalid worker configuration");
         return Vec::new();
@@ -837,7 +834,6 @@ pub fn discover_workers_with_env(
 
     let current_mask_paths = std::env::var("CHOBITS_SANDBOX_MASK_PATHS").ok();
     let mut resolved = Vec::new();
-    let mut seen_harnesses = HashSet::new();
 
     for entry in &site.worker_entries {
         if entry.enabled == Some(false) {
@@ -861,148 +857,48 @@ pub fn discover_workers_with_env(
             continue;
         };
 
-        let harness_bin = entry.harness_bin.as_deref().or_else(|| {
-            if harness_lower == "codex" || harness_lower.starts_with("codex-") {
-                site.default_codex_bin.as_deref()
-            } else if harness_lower == "omp"
-                || harness_lower.starts_with("omp-")
-                || harness_lower == "oh-my-pi"
-                || harness_lower.starts_with("oh-my-pi-")
-            {
-                site.default_omp_bin.as_deref()
-            } else {
-                None
-            }
-        });
+        let resolved_harness_bin = entry
+            .harness_bin
+            .clone()
+            .or_else(|| {
+                if harness_lower == "codex" || harness_lower.starts_with("codex-") {
+                    let q = site.default_codex_bin.as_deref().unwrap_or("codex");
+                    find_executable_with_path(q, path_var, &[])
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .or_else(|| site.default_codex_bin.clone())
+                } else if harness_lower == "omp"
+                    || harness_lower.starts_with("omp-")
+                    || harness_lower == "oh-my-pi"
+                    || harness_lower.starts_with("oh-my-pi-")
+                {
+                    let q = site.default_omp_bin.as_deref().unwrap_or("omp");
+                    find_executable_with_path(q, path_var, &[])
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .or_else(|| site.default_omp_bin.clone())
+                } else if harness_lower == "agy" || harness_lower.starts_with("agy-") {
+                    find_executable_with_path("agy", path_var, &[])
+                        .map(|p| p.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            });
 
         let env = build_worker_env(
             site,
             server_url,
             &entry.name,
             &harness,
-            harness_bin,
+            resolved_harness_bin.as_deref(),
             entry.permission.as_deref(),
             &entry.env,
             current_mask_paths.as_deref(),
         );
-        seen_harnesses.insert(harness_lower);
         resolved.push(ResolvedWorker {
             name: entry.name.clone(),
             harness,
             wrapper_path,
             env,
         });
-    }
-
-    if site.auto_discover_workers {
-        let has_codex = seen_harnesses.contains("codex")
-            || site
-                .worker_entries
-                .iter()
-                .any(|e| e.name == "codex" || e.harness.as_deref() == Some("codex"));
-        if !has_codex
-            && let Some(wrapper_path) =
-                find_executable_with_path("codex-chan", path_var, extra_wrapper_dirs)
-        {
-            let codex_query = site.default_codex_bin.as_deref().unwrap_or("codex");
-            if let Some(codex_bin) = find_executable_with_path(codex_query, path_var, &[]) {
-                let codex_bin_str = codex_bin.to_string_lossy().into_owned();
-                let env = build_worker_env(
-                    site,
-                    server_url,
-                    "codex",
-                    "codex",
-                    Some(&codex_bin_str),
-                    None,
-                    &BTreeMap::new(),
-                    current_mask_paths.as_deref(),
-                );
-                seen_harnesses.insert("codex".into());
-                resolved.push(ResolvedWorker {
-                    name: "codex".into(),
-                    harness: "codex".into(),
-                    wrapper_path,
-                    env,
-                });
-            } else {
-                tracing::info!(
-                    harness_bin = %codex_query,
-                    "Found codex-chan binary, but Codex binary was not found; skipping auto-start"
-                );
-            }
-        }
-
-        let has_omp = seen_harnesses.contains("omp")
-            || seen_harnesses.contains("oh-my-pi")
-            || site.worker_entries.iter().any(|e| {
-                matches!(e.name.as_str(), "omp" | "oh-my-pi")
-                    || matches!(e.harness.as_deref(), Some("omp" | "oh-my-pi"))
-            });
-        if !has_omp
-            && let Some(wrapper_path) =
-                find_executable_with_path("omp-chan", path_var, extra_wrapper_dirs)
-        {
-            let omp_query = site.default_omp_bin.as_deref().unwrap_or("omp");
-            if let Some(omp_bin) = find_executable_with_path(omp_query, path_var, &[]) {
-                let omp_bin_str = omp_bin.to_string_lossy().into_owned();
-                let env = build_worker_env(
-                    site,
-                    server_url,
-                    "omp",
-                    "omp",
-                    Some(&omp_bin_str),
-                    None,
-                    &BTreeMap::new(),
-                    current_mask_paths.as_deref(),
-                );
-                seen_harnesses.insert("omp".into());
-                resolved.push(ResolvedWorker {
-                    name: "omp".into(),
-                    harness: "omp".into(),
-                    wrapper_path,
-                    env,
-                });
-            } else {
-                tracing::info!(
-                    harness_bin = %omp_query,
-                    "Found omp-chan binary, but `omp` binary was not found; skipping auto-start"
-                );
-            }
-        }
-
-        let has_agy = seen_harnesses.contains("agy")
-            || site
-                .worker_entries
-                .iter()
-                .any(|e| e.name == "agy" || e.harness.as_deref() == Some("agy"));
-        if !has_agy
-            && let Some(wrapper_path) =
-                find_executable_with_path("agy-chan", path_var, extra_wrapper_dirs)
-        {
-            if let Some(agy_bin) = find_executable_with_path("agy", path_var, &[]) {
-                let agy_bin_str = agy_bin.to_string_lossy().into_owned();
-                let env = build_worker_env(
-                    site,
-                    server_url,
-                    "agy",
-                    "agy",
-                    Some(&agy_bin_str),
-                    None,
-                    &BTreeMap::new(),
-                    current_mask_paths.as_deref(),
-                );
-                resolved.push(ResolvedWorker {
-                    name: "agy".into(),
-                    harness: "agy".into(),
-                    wrapper_path,
-                    env,
-                });
-            } else {
-                tracing::info!(
-                    "Found agy-chan binary, but `agy` binary was not found; skipping auto-start"
-                );
-            }
-        }
     }
 
     resolved
@@ -1068,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_workers_handles_auto_discovery_explicit_entries_and_disabled_mode() {
+    fn discover_workers_requires_explicit_entries_and_ignores_unconfigured_path_binaries() {
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = dir.path().join("bin");
         let workers_dir = dir.path().join("workers");
@@ -1077,14 +973,16 @@ mod tests {
 
         let wrapper_codex = workers_dir.join("codex-chan");
         make_exec(&wrapper_codex, "#!/bin/sh\nexit 0\n");
+        let codex_bin = bin_dir.join("codex");
+        make_exec(&codex_bin, "#!/bin/sh\nexit 0\n");
 
         let settings: Settings = serde_json::from_value(json!({
-            "site": { "state_dir": dir.path().join("state") }
+            "site": { "id": "test.example.org", "state_dir": dir.path().join("state") }
         }))
         .unwrap();
         let site = settings.site().unwrap();
 
-        // Without `codex` in PATH, auto-discovery skips starting the wrapper.
+        // Even with both `codex-chan` and `codex` on PATH, empty `entries` spawns 0 local workers.
         let none = discover_workers_with_env(
             &site,
             "http://127.0.0.1:8787",
@@ -1093,32 +991,13 @@ mod tests {
         );
         assert!(none.is_empty());
 
-        // Once `codex` is on PATH, auto-discovery resolves it and sets workspaces.
-        let codex_bin = bin_dir.join("codex");
-        make_exec(&codex_bin, "#!/bin/sh\nexit 0\n");
-        let found = discover_workers_with_env(
-            &site,
-            "http://127.0.0.1:8787",
-            std::slice::from_ref(&workers_dir),
-            Some(bin_dir.as_os_str()),
-        );
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].name, "codex");
-        assert_eq!(found[0].wrapper_path, wrapper_codex);
-        assert_eq!(
-            found[0].env.get("CHOBITS_CODEX_BIN").map(String::as_str),
-            Some(codex_bin.to_str().unwrap())
-        );
-        assert!(!found[0].env.contains_key("PYTHONPATH"));
-
-        // Explicit entry overrides harness name, disables auto-discover, or disables management.
+        // Explicit entry resolves wrapper + harness binary and custom env.
         let mut custom_site = settings.site().unwrap();
-        custom_site.auto_discover_workers = false;
         custom_site.worker_entries = vec![ManagedWorkerSpec {
             name: "review".into(),
             wrapper: Some("codex-chan".into()),
             harness: Some("codex-review".into()),
-            harness_bin: Some(codex_bin.to_string_lossy().into_owned()),
+            harness_bin: None,
             permission: None,
             default_agent_policy: None,
             enabled: Some(true),
@@ -1132,12 +1011,18 @@ mod tests {
         );
         assert_eq!(explicit.len(), 1);
         assert_eq!(explicit[0].harness, "codex-review");
+        assert_eq!(explicit[0].wrapper_path, wrapper_codex);
+        assert_eq!(
+            explicit[0].env.get("CHOBITS_CODEX_BIN").map(String::as_str),
+            Some(codex_bin.to_str().unwrap())
+        );
+        assert!(!explicit[0].env.contains_key("PYTHONPATH"));
         assert_eq!(
             explicit[0].env.get("CUSTOM_VAR").map(String::as_str),
             Some("1")
         );
 
-        custom_site.managed_workers = false;
+        custom_site.worker_entries[0].enabled = Some(false);
         assert!(
             discover_workers_with_env(
                 &custom_site,
@@ -1163,10 +1048,9 @@ mod tests {
 
         let settings: Settings = serde_json::from_value(json!({
             "site": {
+                "id": "test.example.org",
                 "state_dir": dir.path().join("state"),
                 "workers": {
-                    "managed": true,
-                    "auto_discover": false,
                     "entries": [
                         {
                             "name": "mock",
@@ -1223,7 +1107,15 @@ mod tests {
 
         let rel_state = PathBuf::from(".tmp-supervisor-test-state");
         let settings: Settings = serde_json::from_value(json!({
-            "site": { "state_dir": &rel_state }
+            "site": {
+                "id": "test.example.org",
+                "state_dir": &rel_state,
+                "workers": {
+                    "entries": [
+                        { "name": "agy", "harness": "agy" }
+                    ]
+                }
+            }
         }))
         .unwrap();
         let site = settings.site().unwrap();
@@ -1263,19 +1155,20 @@ mod tests {
         ];
         assert!(WorkerSupervisor::spawn(&dup_site, "http://127.0.0.1:8787", &[]).await.is_err());
 
-        // Missing worker_token fails spawn
+        // Missing worker_token fails spawn; empty worker_entries starts in zero-worker mode
         let mut tok_site = settings.site().unwrap();
         assert!(WorkerSupervisor::spawn(&tok_site, "http://127.0.0.1:8787", &[]).await.is_err());
         tok_site.worker_token = Some("worker-secret".into());
-        tok_site.managed_workers = false;
-        assert!(WorkerSupervisor::spawn(&tok_site, "http://127.0.0.1:8787", &[]).await.is_ok());
+        tok_site.worker_entries.clear();
+        let sup_empty = WorkerSupervisor::spawn(&tok_site, "http://127.0.0.1:8787", &[]).await.unwrap();
+        assert!(!sup_empty.view().snapshot().await.managed);
     }
 
     #[test]
     fn build_worker_env_exports_sandbox_settings() {
         let dir = tempfile::tempdir().unwrap();
         let settings: Settings = serde_json::from_value(json!({
-            "site": { "state_dir": dir.path().join("state") },
+            "site": { "id": "test.example.org", "state_dir": dir.path().join("state") },
             "sandbox": {
                 "bwrap_bin": "/usr/bin/bwrap",
                 "mask_paths": ["/etc/secrets"],
@@ -1322,7 +1215,15 @@ mod tests {
         make_exec(&omp_bin, "#!/bin/sh\nexit 0\n");
 
         let settings: Settings = serde_json::from_value(json!({
-            "site": { "state_dir": dir.path().join("state") },
+            "site": {
+                "id": "test.example.org",
+                "state_dir": dir.path().join("state"),
+                "workers": {
+                    "entries": [
+                        { "name": "omp", "harness": "omp" }
+                    ]
+                }
+            },
             "worker": {
                 "omp": {
                     "session_dir": session_dir,
@@ -1376,10 +1277,9 @@ mod tests {
 
         let settings: Settings = serde_json::from_value(json!({
             "site": {
+                "id": "test.example.org",
                 "state_dir": dir.path().join("state"),
                 "workers": {
-                    "managed": true,
-                    "auto_discover": false,
                     "entries": [
                         {
                             "name": "codex",

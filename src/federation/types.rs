@@ -71,11 +71,6 @@ pub fn derive_site_uuid(site_pubkey_b64: &str) -> Uuid {
     derive_uuid_v8("chobits/site/v1", site_pubkey_b64, &[])
 }
 
-/// Derive the permanent `local-owner` human UUIDv8 singleton for `local` mode (§1.3).
-pub fn derive_local_owner_uuid(site_pubkey_b64: &str) -> Uuid {
-    derive_uuid_v8("chobits/id/v1", site_pubkey_b64, &["human", "local-owner"])
-}
-
 /// Derive the permanent `deleted@<site>~<deleted_uuid>` sentinel UUIDv8 (§1.3).
 pub fn derive_deleted_uuid(site_pubkey_b64: &str) -> Uuid {
     derive_uuid_v8("chobits/id/v1", site_pubkey_b64, &["system", "deleted"])
@@ -1594,13 +1589,10 @@ mod tests {
     fn derive_uuid_v8_singletons_are_rfc9562_v8() {
         let pk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let site_u = derive_site_uuid(pk);
-        let owner_u = derive_local_owner_uuid(pk);
         let del_u = derive_deleted_uuid(pk);
         assert_eq!(site_u.get_version_num(), 8);
-        assert_eq!(owner_u.get_version_num(), 8);
         assert_eq!(del_u.get_version_num(), 8);
-        assert_ne!(site_u, owner_u);
-        assert_ne!(owner_u, del_u);
+        assert_ne!(site_u, del_u);
         assert_eq!(site_u, derive_site_uuid(pk));
         assert!(is_valid_lowercase_uuid(&site_u.hyphenated().to_string()));
     }

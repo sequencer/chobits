@@ -40,7 +40,6 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(bootstrap.sites).toHaveLength(4);
     expect(bootstrap.workerAccounts?.length).toBeGreaterThanOrEqual(5);
     expect(bootstrap.teams?.length).toBeGreaterThanOrEqual(3);
-    expect(bootstrap.peerRequests?.some((r) => r.status === 'pending')).toBe(true);
 
     const firstRun = bootstrap.threads[0]?.items.find((i) => i.type === 'run');
     expect(firstRun && firstRun.type === 'run' && firstRun.turnId).toBeTruthy();

@@ -729,6 +729,22 @@ in
       description = "Whether to bind `services.chobits.proxySocket` (`CHOBITS_ENABLE_PROXY_SOCKET`).";
     };
 
+    adminSocket = lib.mkOption {
+      type = lib.types.str;
+      default = "${cfg.runtimeDir}/admin.sock";
+      defaultText = lib.literalExpression ''"''${config.services.chobits.runtimeDir}/admin.sock"'';
+      description = ''
+        Local console control Unix domain socket path (`CHOBITS_ADMIN_SOCKET`, mode `0600`)
+        used by `chobits peer` commands without OIDC user credentials.
+      '';
+    };
+
+    enableAdminSocket = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Whether to bind `services.chobits.adminSocket` (`CHOBITS_ENABLE_ADMIN_SOCKET`).";
+    };
+
     proxyGroup = lib.mkOption {
       type = lib.types.str;
       default = "chobits-proxy";
@@ -779,8 +795,8 @@ in
 
     siteId = lib.mkOption {
       type = lib.types.str;
-      default = "local";
-      description = "Federation site identifier (`CHOBITS_SITE_ID`, e.g. `workstation` or `site-a`).";
+      example = "team.example.com";
+      description = "Federation site domain / address suffix (`CHOBITS_SITE_ID`, e.g. `team.example.com` or `site-a`).";
     };
 
     siteEndpoint = lib.mkOption {
@@ -885,6 +901,18 @@ in
         type = lib.types.str;
         default = "/directory";
         description = "Expected SPIFFE URI path when dialing `directoryUrl` (`CHOBITS_DIRECTORY_SPIFFE_PATH`).";
+      };
+
+      autoAcceptPeers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "SPIFFE ID or site patterns automatically accepted for inbound peer pairing (`CHOBITS_SPIFFE_AUTO_ACCEPT_PEERS`).";
+      };
+
+      peers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Declarative peer HTTPS endpoints automatically bootstrapped over SPIFFE mTLS (`CHOBITS_SPIFFE_PEERS`).";
       };
     };
 
@@ -1112,6 +1140,8 @@ in
               CHOBITS_LISTEN_ADDR = "${formatHost cfg.listenAddress}:${toString cfg.port}";
               CHOBITS_PROXY_SOCKET = cfg.proxySocket;
               CHOBITS_ENABLE_PROXY_SOCKET = if cfg.enableProxySocket then "1" else "0";
+              CHOBITS_ADMIN_SOCKET = cfg.adminSocket;
+              CHOBITS_ENABLE_ADMIN_SOCKET = if cfg.enableAdminSocket then "1" else "0";
               CHOBITS_RUNTIME_DIR = cfg.runtimeDir;
               CHOBITS_SITE_ID = cfg.siteId;
               CHOBITS_STATE_DIR = cfg.stateDir;
@@ -1151,8 +1181,11 @@ in
               CHOBITS_REQUIRE_SPIFFE_PEERS = if cfg.spiffe.requireForPeers then "1" else "0";
               CHOBITS_DIRECTORY_SPIFFE_PATH = cfg.spiffe.directorySpiffePath;
             }
-            // {
-              CHOBITS_MANAGED_WORKERS = "0";
+            // lib.optionalAttrs (cfg.spiffe.autoAcceptPeers != [ ]) {
+              CHOBITS_SPIFFE_AUTO_ACCEPT_PEERS = lib.concatStringsSep "," cfg.spiffe.autoAcceptPeers;
+            }
+            // lib.optionalAttrs (cfg.spiffe.peers != [ ]) {
+              CHOBITS_SPIFFE_PEERS = lib.concatStringsSep "," cfg.spiffe.peers;
             }
             // cfg.extraEnvironment;
           serviceConfig =

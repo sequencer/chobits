@@ -278,7 +278,6 @@ EOF
       };
       directoryUrl = "http://directory:8700";
       workerTokenFile = "/etc/chobits/worker-token";
-      extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/team|alice-sub,oidc:https://keycloak.demo/realms/team|admin-b-sub,oidc:https://keycloak.demo/realms/team|admin-c-sub";
 
       codexWorkers = pkgs.lib.mapAttrs (
         _: w:
@@ -379,10 +378,13 @@ EOF
     api(siteA, "POST", "/fed/v1/users/map", {"local_name": "alice", "display_name": "Alice (Site A)"})
     api(siteB, "POST", "/fed/v1/users/map", {"local_name": "admin", "display_name": "Bob Admin (Site B)"})
     api(siteC, "POST", "/fed/v1/users/map", {"local_name": "carol", "display_name": "Carol (Site C)"})
+    siteA.succeed("chobits configure --domain site-a --state-dir /var/lib/chobits --admin alice --non-interactive")
+    siteB.succeed("chobits configure --domain site-b --state-dir /var/lib/chobits --admin admin --non-interactive")
+    siteC.succeed("chobits configure --domain site-c --state-dir /var/lib/chobits --admin carol --non-interactive")
 
     for node, host in [(siteB, "siteB"), (siteC, "siteC")]:
         node.wait_for_open_port(8788)
-        pair = api(siteA, "POST", "/fed/v1/peers/pair", {"peerEndpoint": f"https://{host}:8788"})
+        pair = json.loads(siteA.succeed(f"chobits peer pair https://{host}:8788 --admin-socket /run/chobits/admin.sock"))
         assert pair["status"] == "approved", pair
 
     for node, resources in [
@@ -594,13 +596,14 @@ pkgs.testers.runNixOSTest {
             node.wait_for_unit(u)
         node.wait_for_open_port(8787)
 
-    def account(node, name):
+    def account(node, site_domain, name):
         _, user = api(node, "POST", "/fed/v1/users/map", {"local_name": name, "display_name": name})
+        node.succeed(f"chobits configure --domain {site_domain} --state-dir /var/lib/chobits --admin {name} --non-interactive")
         return user["address"]
 
     def pair(node, host):
         node.wait_for_open_port(8788)
-        _, request = api(siteA, "POST", "/fed/v1/peers/pair", {"peerEndpoint": f"https://{host}:8788"})
+        request = json.loads(siteA.succeed(f"chobits peer pair https://{host}:8788 --admin-socket /run/chobits/admin.sock"))
         assert request["status"] == "approved", request
 
     def agent(node, name, worker, harness, description):
@@ -634,12 +637,12 @@ pkgs.testers.runNixOSTest {
         return next(m["payload"]["text"] for m in mailbox(alice)
                     if m["kind"] == "result" and m["from"] == target and m["in_reply_to"] == mid)
 
-    alice = account(siteA, "alice")
+    alice = account(siteA, "site-a", "alice")
     observer = api(
         siteA, "POST", "/fed/v1/users/map", {"local_name": "observer", "display_name": "Observer"},
         headers={"x-auth-subject": "observer-sub"}
     )[1]["address"]
-    account(siteB, "admin")
+    account(siteB, "site-b", "admin")
     pair(siteB, "siteB")
     planner = agent(siteA, "planner", "work@site-a", "codex-work", "Work account")
     review = agent(siteB, "reviewer", "review@site-b", "codex", "Code review service")

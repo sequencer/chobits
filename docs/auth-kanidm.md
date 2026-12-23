@@ -139,16 +139,20 @@ in
     '';
   };
 
-  # 4. Decoupled Chobits site server
+  # 4. Decoupled Chobits site server (starts with 0 site admins; grant via console after first OIDC login)
   services.chobits = {
     enable = true;
-    siteId = "team-a";
+    siteId = "team-a.example.com";
     workerTokenFile = "/run/secrets/chobits-worker-token";
     studioDist = "${pkgs.chobits-studio}/share/chobits/studio";
-    # Replace <kanidm-sub-uuid> with Alice's OIDC `sub` UUID from Kanidm:
-    extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:${kanidmIssuer}|<kanidm-sub-uuid>";
   };
 }
+```
+
+After Alice logs into Studio once via Kanidm, grant site administrator privileges from the machine console (fuzzy-search multi-select TUI over registered accounts, no raw OIDC `sub` UUID required):
+
+```sh
+sudo -u chobits chobits configure --admin --domain team-a.example.com --state-dir /var/lib/chobits
 ```
 
 ---
@@ -160,8 +164,7 @@ in
 
 ```toml
 [site]
-id = "team-a"
-admins = ["oidc:https://id.team.example.com/oauth2/openid/chobits|<kanidm-sub-uuid>"]
+id = "team-a.example.com"
 
 [site.http]
 listen_addr = "0.0.0.0:8787"
@@ -170,25 +173,4 @@ proxy_listen_addr = "10.233.1.2:8789"
 trusted_proxies = ["10.233.1.1/32"]
 ```
 
-Verify readiness inside the site container with `chobits status --json`.
-
----
-
-## 3. Migrating a Local Development `local-owner` Database to OIDC
-
-If you are moving a local development `site.db` (`local` / `local-owner`) behind OIDC and want to keep ownership of existing projects, threads, and agents:
-
-1. Stop `chobits`.
-2. Back up `<state_dir>/site.db`.
-3. Rebind the `local-owner` row in `fed_users` to your OIDC `(issuer, subject)`:
-
-```sh
-sqlite3 /var/lib/chobits/site.db <<'SQL'
-UPDATE fed_users
-SET issuer = 'https://id.team.example.com/oauth2/openid/chobits',
-    subject = '<kanidm-sub-uuid>'
-WHERE issuer = 'local' AND subject = 'local-owner';
-SQL
-```
-
-4. Add `"oidc:https://id.team.example.com/oauth2/openid/chobits|<kanidm-sub-uuid>"` to `site.admins` / `CHOBITS_SITE_ADMINS` and start `chobits`.
+Verify readiness inside the site container with `chobits status --json`, and manage site admins from the container console via `chobits configure --admin`.

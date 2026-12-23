@@ -459,15 +459,14 @@ impl FederationEngine {
         local_owners.sort();
         local_owners.dedup();
 
-        let mut site_admins: Vec<String> = self
-            .config
-            .admins
-            .iter()
-            .map(|a| a.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        site_admins.sort();
-        site_admins.dedup();
+        let site_admins: Vec<String> = sqlx::query_scalar(
+            "SELECT LOWER(address) FROM fed_users
+             WHERE site_id = $1 AND archived = 0 AND is_admin = 1
+             ORDER BY LOWER(address) ASC",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
+        .await?;
 
         let fingerprint = canonical_hash(&json!({
             "default_worker_permission": default_worker_perm,
@@ -570,24 +569,18 @@ impl FederationEngine {
         if requester.site != self.site_id() {
             return Ok(false);
         }
-        let requester_is_human = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM fed_users WHERE site_id = $1 AND address = $2 AND archived = 0",
+        let admin_flag: Option<i64> = sqlx::query_scalar(
+            "SELECT is_admin FROM fed_users WHERE site_id = $1 AND address = $2 AND archived = 0",
         )
         .bind(self.site_id())
         .bind(requester.as_canonical())
-        .fetch_one(&mut *conn)
-        .await?
-            > 0;
-        if !requester_is_human {
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(is_admin) = admin_flag else {
             return Ok(false);
-        }
-        for admin_pat in &self.config.admins {
-            if self
-                .matches_principal_entry_tx(conn, requester, admin_pat)
-                .await?
-            {
-                return Ok(true);
-            }
+        };
+        if is_admin != 0 {
+            return Ok(true);
         }
         let worker_res = self.load_worker_resource_config(worker_address);
         for owner_pat in &worker_res.local_owners {

@@ -96,7 +96,7 @@ in
       PrivateTmp = true;
       ProtectSystem = "strict";
       ProtectHome = true;
-      ExecStart = "${lib.getExe pkgs.chobits} serve --no-workers";
+      ExecStart = "${lib.getExe pkgs.chobits} serve";
       Restart = "on-failure";
       RestartSec = 3;
     };

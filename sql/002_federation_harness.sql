@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS fed_users (
     subject TEXT NOT NULL,
     address TEXT NOT NULL,
     display_name TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0,
     archived_at TEXT,
     archived_by TEXT,

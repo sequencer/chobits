@@ -118,9 +118,6 @@ pub struct SiteConfig {
     /// Expected SPIFFE path of the shared directory service (default `/directory`).
     #[builder(default = "/directory".to_owned(), setter(into))]
     pub directory_spiffe_path: String,
-    /// Site administrator identity patterns.
-    #[builder(default)]
-    pub admins: Vec<String>,
     /// Site outbound Mail Gate approver patterns.
     #[builder(default)]
     pub outbound_approvers: Vec<String>,
@@ -139,12 +136,12 @@ pub struct SiteConfig {
     /// Configured managed worker entries (`1 worker : 1 harness`).
     #[builder(default)]
     pub worker_entries: Vec<ManagedWorkerSpec>,
-    /// Whether worker processes are managed by the local supervisor (`site.workers.managed`).
-    #[builder(default = true)]
-    pub managed_workers: bool,
     /// SPIFFE ID or site patterns automatically accepted for inbound peer pairing.
     #[builder(default)]
     pub auto_accept_peers: Vec<String>,
+    /// Declarative peer endpoints automatically bootstrapped over SPIFFE mTLS (`spiffe.peers`).
+    #[builder(default)]
+    pub bootstrap_peers: Vec<String>,
     /// Fleet agent specs configured via `[[agents]]` with optional ACL/sharing rules.
     #[builder(default)]
     pub agents: Vec<AutoPublishSpec>,
@@ -184,15 +181,14 @@ impl SiteConfig {
             .spiffe_svid(transport.svid.clone())
             .spiffe_trust_domains(transport.domains.clone())
             .require_spiffe_peers(tls && settings.require_peers)
-            .admins(settings.admins.clone())
             .outbound_approvers(settings.outbound_approvers.clone())
             .worker_local_owners(settings.worker_local_owners.clone())
             .allow_loopback_peers(settings.allow_loopback_peers)
             .max_agent_hop_depth(settings.max_agent_hop_depth)
             .default_worker_permission(settings.default_worker_permission.clone())
             .worker_entries(settings.worker_entries.clone())
-            .managed_workers(settings.managed_workers)
             .auto_accept_peers(settings.auto_accept_peers.clone())
+            .bootstrap_peers(settings.bootstrap_peers.clone())
             .agents(settings.agents.clone());
         match settings.directory_path.as_deref() {
             Some(path) if tls => builder.directory_spiffe_path(path).build(),
@@ -407,6 +403,19 @@ impl FederationEngine {
             account_pool: Arc::new(account_pool::AccountPoolRuntime::new()),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
+
+        let existing_other_site: Option<String> = sqlx::query_scalar(
+            "SELECT site_id FROM fed_site_config WHERE site_id != $1 LIMIT 1",
+        )
+        .bind(engine.site_id())
+        .fetch_optional(engine.db.pool())
+        .await?;
+        if let Some(other) = existing_other_site {
+            anyhow::bail!(
+                "Database is already initialized for site domain '{other}', refusing to open as '{}'",
+                engine.site_id()
+            );
+        }
 
         let site_uuid = engine.identity.site_uuid().hyphenated().to_string();
         sqlx::query(
@@ -804,6 +813,29 @@ impl FederationEngine {
         });
 
         let mut handles = vec![outbox_handle, deadline_handle];
+        if !self.config.bootstrap_peers.is_empty()
+            || (self.config.shared_directory_url.is_some()
+                && !self.config.auto_accept_peers.is_empty())
+        {
+            let boot_engine = self.clone();
+            let boot_handle = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut backoff = Duration::from_secs(2);
+                loop {
+                    let all_paired = boot_engine.reconcile_declarative_peers_once().await;
+                    let wait = if all_paired {
+                        backoff = Duration::from_secs(2);
+                        Duration::from_secs(30)
+                    } else {
+                        let cur = backoff;
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        cur
+                    };
+                    tokio::time::sleep(wait).await;
+                }
+            });
+            handles.push(boot_handle);
+        }
         if self.config.shared_directory_url.is_some() {
             let dir_engine = self.clone();
             let dir_handle = tokio::spawn(async move {

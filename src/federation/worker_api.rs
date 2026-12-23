@@ -431,8 +431,12 @@ impl FederationEngine {
 
         self.reconcile_all_worker_policy_states_tx(&mut *tx, now)
             .await?;
-        if self.config.managed_workers {
-            self.clear_dead_managed_worker_claims_tx(&mut *tx, None, now, &mut effects)
+        for entry in &self.config.worker_entries {
+            if entry.enabled == Some(false) {
+                continue;
+            }
+            let harness = entry.harness.as_deref().unwrap_or(&entry.name);
+            self.clear_dead_managed_worker_claims_tx(&mut *tx, Some(harness), now, &mut effects)
                 .await?;
         }
         self.materialize_expired_state_with_effects_tx(

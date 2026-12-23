@@ -412,24 +412,7 @@ impl FederationEngine {
         Ok(addr.matches_acl_pattern(trimmed))
     }
 
-    /// Check whether `actor` is an authorized administrator for this site.
-    ///
-    /// Requires `actor.is_human`, `actor.address.site == local_site`, and matching
-    /// `site.admins` (supports canonical ACL patterns; use `is_site_admin_tx` for `oidc:` matching).
-    pub fn is_site_admin(&self, actor: &Actor) -> bool {
-        if !actor.is_human || actor.address.site != self.site_id() {
-            return false;
-        }
-        if self.config.admins.is_empty() {
-            return false;
-        }
-        self.config
-            .admins
-            .iter()
-            .any(|pat| actor.address.matches_acl_pattern(pat.trim()))
-    }
-
-    /// Check whether `actor` is an active local site admin (supporting both ACL patterns and `oidc:<issuer>|<subject>`).
+    /// Check whether `actor` is an active local site admin (`fed_users.is_admin = 1` and `archived = 0`).
     pub(crate) async fn is_site_admin_tx(
         &self,
         conn: &mut SqliteConnection,
@@ -438,24 +421,109 @@ impl FederationEngine {
         if !actor.is_human || actor.address.site != self.site_id() {
             return Ok(false);
         }
-        if !self.is_account_active_tx(conn, &actor.address).await? {
-            return Ok(false);
-        }
-        for pat in &self.config.admins {
-            if self
-                .matches_principal_entry_tx(conn, &actor.address, pat)
-                .await?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let is_admin: Option<i64> = sqlx::query_scalar(
+            "SELECT is_admin FROM fed_users WHERE site_id = $1 AND address = $2 AND archived = 0",
+        )
+        .bind(self.site_id())
+        .bind(actor.address.as_canonical())
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(is_admin == Some(1))
     }
 
-    /// Async pool-backed convenience wrapper around [`Self::is_site_admin_tx`] supporting `oidc:` entries.
+    /// Async pool-backed convenience wrapper around [`Self::is_site_admin_tx`].
     pub async fn is_site_admin_async(&self, actor: &Actor) -> FedResult<bool> {
         let mut conn = self.db.pool().acquire().await?;
         self.is_site_admin_tx(&mut *conn, actor).await
+    }
+
+    /// Console/test-only admin privilege setter (never exposed over HTTP routes).
+    /// Accepts a canonical user address, ACL pattern (`alice@site~*`), short name, or `oidc:<issuer>|<subject>`.
+    pub async fn grant_console_admin(&self, principal: &str) -> FedResult<Address> {
+        let trimmed = principal.trim();
+        if trimmed.is_empty() {
+            return Err(FedError::BadRequest("Empty admin principal".into()));
+        }
+        if let Some(oidc_spec) = trimmed.strip_prefix("oidc:")
+            && let Some((issuer, subject)) = oidc_spec.split_once('|')
+        {
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT address FROM fed_users
+                 WHERE site_id = $1 AND issuer = $2 AND subject = $3 AND archived = 0",
+            )
+            .bind(self.site_id())
+            .bind(issuer.trim())
+            .bind(subject.trim())
+            .fetch_optional(self.db.pool())
+            .await?;
+            if existing.is_none() {
+                let sub = subject.trim();
+                let _ = self
+                    .ensure_human_user(issuer.trim(), sub, sub, sub)
+                    .await?;
+            }
+        }
+
+        let mut tx = self.db.begin_write().await?;
+        let rows = sqlx::query(
+            "SELECT id, address, issuer, subject FROM fed_users WHERE site_id = $1 AND archived = 0",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut matched: Option<(String, Address)> = None;
+        for row in rows {
+            let uid: String = row.get(0);
+            let addr_str: String = row.get(1);
+            let issuer: String = row.get(2);
+            let subject: String = row.get(3);
+            let Ok(addr) = Address::from_str(&addr_str) else {
+                continue;
+            };
+            let hit = if let Some(spec) = trimmed.strip_prefix("oidc:") {
+                spec.split_once('|')
+                    .is_some_and(|(i, s)| i.trim() == issuer && s.trim() == subject)
+            } else {
+                addr.as_canonical().eq_ignore_ascii_case(trimmed)
+                    || addr.matches_acl_pattern(trimmed)
+                    || addr.short_name().eq_ignore_ascii_case(trimmed)
+                    || format!("{}@{}", addr.short_name(), addr.site).eq_ignore_ascii_case(trimmed)
+                    || subject == trimmed
+            };
+            if hit {
+                matched = Some((uid, addr));
+                break;
+            }
+        }
+
+        let Some((uid, addr)) = matched else {
+            return Err(FedError::NotFound(format!(
+                "No active registered user matches '{trimmed}' on site '{}'",
+                self.site_id()
+            )));
+        };
+
+        sqlx::query("UPDATE fed_users SET is_admin = 1 WHERE site_id = $1 AND id = $2")
+            .bind(self.site_id())
+            .bind(&uid)
+            .execute(&mut *tx)
+            .await?;
+
+        let now_ms = dt_to_ms(Utc::now());
+        sqlx::query(
+            "UPDATE fed_worker_policy_states
+             SET permission_policy_version = permission_policy_version + 1,
+                 permission_updated_at = $2
+             WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(addr)
     }
 
     /// Check whether `addr` refers to a currently `Active` (non-archived, non-deleted) local account.
@@ -1278,29 +1346,16 @@ impl FederationEngine {
         }
 
         let effective_owners = if owners.is_empty() {
-            let mut fallback = Vec::new();
-            let admins: Vec<Address> = sqlx::query_scalar::<_, String>(
-                "SELECT address FROM fed_users WHERE site_id = $1 AND archived = 0",
+            sqlx::query_scalar::<_, String>(
+                "SELECT address FROM fed_users
+                 WHERE site_id = $1 AND archived = 0 AND is_admin = 1",
             )
             .bind(self.site_id())
             .fetch_all(&mut *conn)
             .await?
             .into_iter()
             .filter_map(|s| Address::from_str(&s).ok())
-            .collect();
-            for admin in admins {
-                let mut is_adm = false;
-                for pat in &self.config.admins {
-                    if self.matches_principal_entry_tx(conn, &admin, pat).await? {
-                        is_adm = true;
-                        break;
-                    }
-                }
-                if is_adm && !fallback.iter().any(|a| same_account_id(a, &admin)) {
-                    fallback.push(admin);
-                }
-            }
-            fallback
+            .collect()
         } else {
             owners
         };
@@ -2125,20 +2180,14 @@ impl FederationEngine {
         Ok(rows.iter().map(peer_request_from_row).collect())
     }
 
-    /// Approve or reject a pending peer pairing request (requires site admin).
+    /// Approve or reject a pending peer pairing request from the local console control socket.
     /// On inbound request decision, transmits `SignedPeerPairAck` over SPIFFE mTLS to `/fed/v1/peer/pair/ack`.
     pub async fn decide_peer_request(
         &self,
-        actor: &Actor,
         request_id: &str,
         approved: bool,
     ) -> FedResult<PeerRequestRecord> {
         let mut tx = self.db.begin_write().await?;
-        if !self.is_site_admin_tx(&mut *tx, actor).await? {
-            return Err(FedError::Forbidden(
-                "Only a site admin may approve or reject peer requests".into(),
-            ));
-        }
 
         let row = sqlx::query(
             "SELECT id, peer_site_id, peer_site_uuid, peer_spiffe_id, peer_trust_domain,
@@ -2164,7 +2213,7 @@ impl FederationEngine {
         let features: SiteFeatures = serde_json::from_str(&features_raw).unwrap_or_default();
 
         let new_status = if approved { "approved" } else { "rejected" };
-        let decided_by = actor.address.as_canonical();
+        let decided_by = "console".to_owned();
         let decided_at = Utc::now().to_rfc3339();
 
         if approved {
@@ -2432,20 +2481,11 @@ impl FederationEngine {
         Ok(())
     }
 
-    /// Initiate outbound peer pairing against `peer_endpoint` (requires site admin, §3.1).
+    /// Initiate outbound peer pairing against `peer_endpoint` over SPIFFE mTLS (console / declarative bootstrap, §3.1).
     pub async fn initiate_peer_pairing(
         &self,
-        actor: &Actor,
         peer_endpoint: &str,
     ) -> FedResult<PeerRequestRecord> {
-        {
-            let mut conn = self.db.pool().acquire().await?;
-            if !self.is_site_admin_tx(&mut conn, actor).await? {
-                return Err(FedError::Forbidden(
-                    "Only a site admin may initiate peer pairing".into(),
-                ));
-            }
-        }
         let endpoint = validate_peer_endpoint_url(peer_endpoint, self.config.allow_loopback_peers)?;
 
         let discovery_client = if let Some(svid) = &self.config.spiffe_svid {
@@ -2768,6 +2808,122 @@ fn row_to_agent_policy(row: &sqlx::sqlite::SqliteRow) -> FedResult<AgentPolicyRu
     })
 }
 
+impl FederationEngine {
+    /// Reconcile declarative `spiffe.peers` bootstrap endpoints and unpinned directory sites
+    /// matching `spiffe.auto_accept_peers`. Returns `true` when all targets are already pinned.
+    pub(crate) async fn reconcile_declarative_peers_once(&self) -> bool {
+        let mut targets: Vec<String> = self
+            .config
+            .bootstrap_peers
+            .iter()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if !self.config.auto_accept_peers.is_empty()
+            && let Ok(rows) = sqlx::query(
+                "SELECT d.site_id, d.endpoint, d.trust_domain
+                 FROM fed_directory_sites d
+                 LEFT JOIN fed_remote_site_pins p
+                   ON p.local_site_id = $1 AND p.peer_site_id = d.site_id
+                 WHERE d.site_id != $1 AND p.peer_site_id IS NULL",
+            )
+            .bind(self.site_id())
+            .fetch_all(self.db.pool())
+            .await
+        {
+            for r in rows {
+                let sid: String = r.get(0);
+                let ep: String = r.get(1);
+                let td: Option<String> = r.get(2);
+                let ep_clean = ep.trim().trim_end_matches('/').to_owned();
+                if ep_clean.is_empty() {
+                    continue;
+                }
+                let synthetic_spiffe = td
+                    .as_deref()
+                    .map(|t| format!("spiffe://{t}/site/{sid}"));
+                if self.matches_auto_accept(
+                    &sid,
+                    synthetic_spiffe.as_deref(),
+                    synthetic_spiffe.is_some(),
+                ) && !targets.contains(&ep_clean)
+                {
+                    targets.push(ep_clean);
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            return true;
+        }
+
+        let pinned_endpoints: Vec<String> = sqlx::query_scalar(
+            "SELECT LOWER(TRIM(TRAILING '/' FROM d.endpoint))
+             FROM fed_directory_sites d
+             JOIN fed_remote_site_pins p
+               ON p.local_site_id = $1 AND p.peer_site_id = d.site_id
+             WHERE d.site_id != $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await
+        .unwrap_or_default();
+
+        let mut all_ok = true;
+        for endpoint in targets {
+            if pinned_endpoints.contains(&endpoint.to_ascii_lowercase()) {
+                continue;
+            }
+            let has_pending: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM fed_peer_requests
+                 WHERE site_id = $1 AND LOWER(TRIM(TRAILING '/' FROM peer_endpoint)) = $2
+                   AND direction = 'outbound' AND status = 'pending'
+                 LIMIT 1",
+            )
+            .bind(self.site_id())
+            .bind(endpoint.to_ascii_lowercase())
+            .fetch_optional(self.db.pool())
+            .await
+            .ok()
+            .flatten();
+            if has_pending.is_some() {
+                all_ok = false;
+                continue;
+            }
+            match self.initiate_peer_pairing(&endpoint).await {
+                Ok(rec) if rec.status == "approved" => {
+                    tracing::info!(
+                        site = self.site_id(),
+                        peer_site = %rec.peer_site_id,
+                        endpoint = %endpoint,
+                        "Declarative SPIFFE peer bootstrap paired cleanly"
+                    );
+                }
+                Ok(rec) => {
+                    all_ok = false;
+                    tracing::info!(
+                        site = self.site_id(),
+                        peer_site = %rec.peer_site_id,
+                        status = %rec.status,
+                        "Declarative SPIFFE peer bootstrap awaiting remote approval"
+                    );
+                }
+                Err(err) => {
+                    all_ok = false;
+                    tracing::debug!(
+                        site = self.site_id(),
+                        endpoint = %endpoint,
+                        error = %err,
+                        "Declarative SPIFFE peer bootstrap attempt deferred"
+                    );
+                }
+            }
+        }
+        all_ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2833,7 +2989,6 @@ mod tests {
     async fn test_engine(
         site_id: &str,
         with_spiffe: bool,
-        admins: Vec<String>,
         auto_accept_peers: Vec<String>,
     ) -> FederationEngine {
         let spiffe_svid = if with_spiffe {
@@ -2854,7 +3009,6 @@ mod tests {
             .site_id(site_id)
             .endpoint("https://127.0.0.1:8788")
             .database_url(":memory:")
-            .admins(admins)
             .auto_accept_peers(auto_accept_peers)
             .allow_loopback_peers(true)
             .spiffe_svid(spiffe_svid)
@@ -2868,7 +3022,6 @@ mod tests {
         let engine = test_engine(
             "site-a",
             true,
-            vec!["alice@site-a~*".into()],
             vec!["spiffe://chobits.test/site/site-b".into()],
         )
         .await;

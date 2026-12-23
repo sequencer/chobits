@@ -426,16 +426,6 @@ fn human_routes_inner() -> Router<FederationEngine> {
             "/fed/v1/resources/shares/{share_id}",
             delete(delete_resource_share),
         )
-        // Peer pairing (local site_admin initiate/list/decide)
-        .route(
-            "/fed/v1/peers/requests",
-            get(list_peer_requests).post(initiate_peer_pairing_req),
-        )
-        .route("/fed/v1/peers/pair", post(local_initiate_peer_pair))
-        .route(
-            "/fed/v1/peers/requests/{request_id}/decision",
-            post(decide_peer_request),
-        )
         // Thread workspace filesystem & non-executing Git status
         .route(
             "/fed/v1/threads/{thread_id}/files",
@@ -502,6 +492,24 @@ pub fn peer_routes(engine: FederationEngine) -> Router {
         .with_state(engine.clone())
         .merge(peer_only_routes(engine))
         .route("/fed/{*rest}", any(api_not_found))
+}
+
+/// Dedicated local console control router exposed strictly on `<runtime_dir>/admin.sock` (mode `0600`).
+pub fn admin_console_routes(engine: FederationEngine) -> Router {
+    Router::new()
+        .merge(operator_probe_routes())
+        .route("/fed/v1/site", get(site_info))
+        .route(
+            "/admin/v1/peers/requests",
+            get(list_peer_requests).post(initiate_peer_pairing_req),
+        )
+        .route("/admin/v1/peers/pair", post(local_initiate_peer_pair))
+        .route(
+            "/admin/v1/peers/requests/{request_id}/decision",
+            post(decide_peer_request),
+        )
+        .with_state(engine)
+        .route("/{*rest}", any(api_not_found))
 }
 
 // ============================================================================
@@ -2975,10 +2983,8 @@ struct ListPeerRequestsQuery {
 
 async fn list_peer_requests(
     State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
     Query(query): Query<ListPeerRequestsQuery>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor).await?;
     let list = engine
         .list_peer_requests(query.status.as_deref())
         .await?;
@@ -2994,29 +3000,23 @@ struct InitiatePairBody {
 
 async fn initiate_peer_pairing_req(
     State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
     Json(body): Json<InitiatePairBody>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor).await?;
-    let rec = engine
-        .initiate_peer_pairing(&actor, &body.peer_endpoint)
-        .await?;
+    let rec = engine.initiate_peer_pairing(&body.peer_endpoint).await?;
     Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
 }
 
 async fn local_initiate_peer_pair(
     State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
     Json(body): Json<Value>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor).await?;
     let endpoint = body
         .get("peerEndpoint")
         .or_else(|| body.get("endpoint"))
         .or_else(|| body.get("peer_endpoint"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let rec = engine.initiate_peer_pairing(&actor, endpoint).await?;
+    let rec = engine.initiate_peer_pairing(endpoint).await?;
     Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
 }
 
@@ -3030,11 +3030,9 @@ struct DecidePeerBody {
 
 async fn decide_peer_request(
     State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
     Path(request_id): Path<String>,
     Json(body): Json<DecidePeerBody>,
 ) -> FedResult<Json<Value>> {
-    require_site_admin(&engine, &actor).await?;
     let approved = match (body.approved, body.action.as_deref()) {
         (Some(b), _) => b,
         (None, Some("approve")) => true,
@@ -3045,9 +3043,7 @@ async fn decide_peer_request(
             ));
         }
     };
-    let rec = engine
-        .decide_peer_request(&actor, &request_id, approved)
-        .await?;
+    let rec = engine.decide_peer_request(&request_id, approved).await?;
     Ok(Json(serde_json::to_value(rec).map_err(anyhow::Error::from)?))
 }
 

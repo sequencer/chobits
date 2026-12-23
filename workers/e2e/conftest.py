@@ -306,8 +306,8 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
             if key.startswith("CHOBITS_"):
                 env.pop(key, None)
         env["CHOBITS_WORKER_TOKEN"] = worker_token
-        env["CHOBITS_SITE_ADMINS"] = f"oidc:{DEFAULT_ISSUER}|{DEFAULT_SUBJECT}"
 
+        admin_socket = proxy_socket.parent / "admin.sock"
         log_fh = server_log.open("w", encoding="utf-8")
         server_proc = subprocess.Popen(
             [
@@ -315,7 +315,7 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
                 "serve",
                 "--config",
                 str(config_file),
-                "--site-id",
+                "--domain",
                 site_id,
                 "--listen",
                 f"127.0.0.1:{port}",
@@ -323,7 +323,8 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
                 str(state_dir),
                 "--proxy-socket",
                 str(proxy_socket),
-                "--no-workers",
+                "--admin-socket",
+                str(admin_socket),
             ],
             env=env,
             stdin=subprocess.DEVNULL,
@@ -364,6 +365,26 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
             {"local_name": "owner", "display_name": "Owner"},
         )
         site.owner_address = mapped["address"]
+        subprocess.run(
+            [
+                str(chobits_bin),
+                "configure",
+                "--config",
+                str(config_file),
+                "--domain",
+                site_id,
+                "--state-dir",
+                str(state_dir),
+                "--admin",
+                site.owner_address,
+                "--non-interactive",
+            ],
+            env=env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
         return site
 
     try:

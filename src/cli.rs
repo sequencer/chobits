@@ -1,16 +1,22 @@
-//! CLI subcommands for `chobits` (`serve`, `status`, `configure`, `peer`, `share`, help, version).
+//! CLI subcommands for `chobits` (`serve`, `status`, `configure`, `peer`, help, version).
 
-use crate::config::{
-    ManagedWorkerSpec, Settings, default_config_path, default_state_dir, detect_site_features,
-    is_trusted_proxy_peer, json_to_toml, parse_settings_str,
+use crate::admin_tui::{
+    TuiOutcome, apply_selected_admins, load_registered_candidates, run_interactive_tty_selector,
 };
+use crate::config::{
+    ManagedWorkerSpec, Settings, default_config_path, default_state_dir,
+    detect_default_site_domain, detect_site_features, is_trusted_proxy_peer, json_to_toml,
+    parse_settings_str,
+};
+use crate::federation::db::FedDb;
 use crate::supervisor::find_executable;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServeArgs {
@@ -20,16 +26,19 @@ pub struct ServeArgs {
     pub trusted_proxies: Option<Vec<String>>,
     pub proxy_socket: Option<PathBuf>,
     pub no_proxy_socket: bool,
+    pub admin_socket: Option<PathBuf>,
+    pub no_admin_socket: bool,
     pub state_dir: Option<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
     pub site_id: Option<String>,
-    pub no_workers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConfigureArgs {
     pub config: Option<PathBuf>,
     pub site_id: Option<String>,
+    pub admin: bool,
+    pub admins: Vec<String>,
     pub description: Option<String>,
     pub public_url: Option<String>,
     pub listen: Option<String>,
@@ -50,35 +59,23 @@ pub struct ConfigureArgs {
 pub enum PeerCommand {
     Pair {
         endpoint: String,
-        server: Option<String>,
+        admin_socket: Option<PathBuf>,
+        config: Option<PathBuf>,
     },
     List {
         status: Option<String>,
-        server: Option<String>,
+        admin_socket: Option<PathBuf>,
+        config: Option<PathBuf>,
     },
     Approve {
         id: String,
-        server: Option<String>,
+        admin_socket: Option<PathBuf>,
+        config: Option<PathBuf>,
     },
     Reject {
         id: String,
-        server: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShareCommand {
-    Grant {
-        resource: String,
-        grantee: String,
-        server: Option<String>,
-    },
-    Revoke {
-        id: String,
-        server: Option<String>,
-    },
-    List {
-        server: Option<String>,
+        admin_socket: Option<PathBuf>,
+        config: Option<PathBuf>,
     },
 }
 
@@ -95,7 +92,6 @@ pub enum CliCommand {
     Status(StatusArgs),
     Configure(ConfigureArgs),
     Peer(PeerCommand),
-    Share(ShareCommand),
     Help,
     Version,
 }
@@ -106,31 +102,32 @@ Usage:
   chobits [serve] [OPTIONS]
   chobits status [--json] [--config <PATH>] [--env-file <PATH>]
   chobits configure [OPTIONS]
+  chobits configure --admin [--config <PATH>] [--state-dir <PATH>]
   chobits peer <pair|list|approve|reject> [ARGS] [OPTIONS]
-  chobits share <grant|revoke|list> [ARGS] [OPTIONS]
 
 Subcommands:
-  serve                Start the Chobits server, embedded WebUI, and local workers (default)
+  serve                Start the Chobits server, embedded WebUI, and configured workers (default)
   status               Validate configuration and probe live site listener readiness
-  configure            Interactive/scripted wizard to write Chobits config JSON/TOML
-  peer                 Manage SPIFFE federation peer pairing requests
-  share                Manage same-site 1-hop resource shares
+  configure            Interactive/scripted wizard to write Chobits config or select site admins
+  peer                 Manage console-only SPIFFE federation peer pairing over admin.sock
 
 Serve Options:
   --config <PATH>            Path to TOML/JSON config file (default: CHOBITS_CONFIG_FILE, XDG config, or /etc/chobits)
+  --domain <DOMAIN>          Site domain name used in @<domain> addresses (alias: --site-id)
   --listen <ADDR>            Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787)
   --proxy-listen <ADDR>      Dedicated human/Studio proxy HTTP listen IP:port
   --trusted-proxy <IP/CIDR>  Trusted proxy peer IP or CIDR (repeatable/comma-separated; default deny)
   --proxy-socket <PATH>      Reverse-proxy Unix socket path (default: <runtime_dir>/proxy/http.sock)
   --no-proxy-socket          Disable the reverse-proxy Unix domain socket
+  --admin-socket <PATH>      Console control Unix socket path (default: <runtime_dir>/admin.sock, mode 0600)
+  --no-admin-socket          Disable the console control Unix domain socket
   --state-dir <PATH>         State/database directory (default: ~/.local/share/chobits)
   --runtime-dir <PATH>       Ephemeral runtime directory (default: $XDG_RUNTIME_DIR/chobits or <state_dir>/run)
-  --site-id <ID>             Site identifier (default: local)
-  --no-workers               Do not spawn or supervise local worker wrappers
 
 Configure Options:
   --config <PATH>            Target config file path (.toml or .json)
-  --site-id <ID>             Local site identifier
+  --domain <DOMAIN>          Site domain name used in @<domain> addresses (alias: --site-id)
+  --admin [<USER>]           Select site administrators from registered users via TUI (or set in --non-interactive)
   --description <TEXT>       Human description of site capabilities for discovery
   --public-url <URL>         Reachable peer HTTP(S) URL advertised to directory
   --listen <ADDR>            Local HTTP listen IP:port
@@ -143,22 +140,18 @@ Configure Options:
   --omp-bin <PATH>           Oh My Pi CLI (`omp`) binary path or name
   --agy-wrapper <PATH>       Antigravity worker wrapper executable or name
   --agy-bin <PATH>           Antigravity CLI (`agy`) binary path or name
-  --non-interactive          Write configuration without interactive prompts
+  --non-interactive          Run without interactive prompts
   --print                    Print generated config to stdout
 
 Peer Subcommands:
-  peer pair <ENDPOINT>       Initiate pairing with a remote peer site
+  peer pair <ENDPOINT>       Initiate SPIFFE pairing with a remote peer site
   peer list [--status <S>]   List inbound/outbound peer pairing requests
   peer approve <ID>          Approve a pending peer pairing request
   peer reject <ID>           Reject a pending peer pairing request
 
-Share Subcommands:
-  share grant <RES> <GRANTEE>  Grant same-site 1-hop access to a resource
-  share revoke <ID>            Revoke an existing resource share
-  share list                   List visible resource shares
-
-Control Options (peer, share):
-  --server <URL>             Chobits proxy or server URL (default: http://127.0.0.1:8787)
+Peer Control Options:
+  --admin-socket <PATH>      Local console control Unix socket (default: <runtime_dir>/admin.sock)
+  --config <PATH>            Config file used to locate admin.sock
 
 General Options:
   -h, --help                 Show this help message
@@ -190,7 +183,6 @@ where
         "serve" => parse_serve(&items[1..]),
         "status" => parse_status(&items[1..]),
         "peer" => parse_peer(&items[1..]),
-        "share" => parse_share(&items[1..]),
         first if first.starts_with('-') => parse_serve(&items),
         other => bail!("Unknown subcommand '{other}'. Run `chobits --help` for usage."),
     }
@@ -219,19 +211,21 @@ fn parse_serve(items: &[String]) -> Result<CliCommand> {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-V" | "--version" => return Ok(CliCommand::Version),
-            "--no-workers" => {
-                parsed.no_workers = true;
-            }
             "--no-proxy-socket" => {
                 parsed.no_proxy_socket = true;
+            }
+            "--no-admin-socket" => {
+                parsed.no_admin_socket = true;
             }
             _ if arg.starts_with("--config")
                 || arg.starts_with("--listen")
                 || arg.starts_with("--proxy-listen")
                 || arg.starts_with("--trusted-proxy")
                 || arg.starts_with("--proxy-socket")
+                || arg.starts_with("--admin-socket")
                 || arg.starts_with("--state-dir")
                 || arg.starts_with("--runtime-dir")
+                || arg.starts_with("--domain")
                 || arg.starts_with("--site-id") =>
             {
                 let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
@@ -248,9 +242,10 @@ fn parse_serve(items: &[String]) -> Result<CliCommand> {
                         }
                     }
                     "--proxy-socket" => parsed.proxy_socket = Some(PathBuf::from(val)),
+                    "--admin-socket" => parsed.admin_socket = Some(PathBuf::from(val)),
                     "--state-dir" => parsed.state_dir = Some(PathBuf::from(val)),
                     "--runtime-dir" => parsed.runtime_dir = Some(PathBuf::from(val)),
-                    "--site-id" => parsed.site_id = Some(val),
+                    "--domain" | "--site-id" => parsed.site_id = Some(val),
                     _ => bail!("Unknown option '{flag}'. Run `chobits --help` for usage."),
                 }
             }
@@ -297,7 +292,26 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
             "-V" | "--version" => return Ok(CliCommand::Version),
             "--non-interactive" => parsed.non_interactive = true,
             "--print" => parsed.print = true,
+            "--admin" => {
+                parsed.admin = true;
+                if let Some(next) = items.get(idx + 1)
+                    && !next.starts_with('-')
+                {
+                    idx += 1;
+                    for part in next.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        parsed.admins.push(part.to_owned());
+                    }
+                }
+            }
+            _ if arg.starts_with("--admin=") => {
+                parsed.admin = true;
+                let (_, val) = arg.split_once('=').unwrap();
+                for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    parsed.admins.push(part.to_owned());
+                }
+            }
             _ if arg.starts_with("--config")
+                || arg.starts_with("--domain")
                 || arg.starts_with("--site-id")
                 || arg.starts_with("--description")
                 || arg.starts_with("--public-url")
@@ -317,7 +331,7 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
                 };
                 match flag.as_str() {
                     "--config" => parsed.config = Some(PathBuf::from(val)),
-                    "--site-id" => parsed.site_id = Some(val),
+                    "--domain" | "--site-id" => parsed.site_id = Some(val),
                     "--description" => parsed.description = Some(val),
                     "--public-url" => parsed.public_url = Some(val),
                     "--listen" => parsed.listen = Some(val),
@@ -348,7 +362,8 @@ fn parse_peer(items: &[String]) -> Result<CliCommand> {
         return Ok(CliCommand::Help);
     }
 
-    let mut server: Option<String> = None;
+    let mut admin_socket: Option<PathBuf> = None;
+    let mut config: Option<PathBuf> = None;
     let mut status: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut idx = 1usize;
@@ -356,12 +371,16 @@ fn parse_peer(items: &[String]) -> Result<CliCommand> {
         let arg = &items[idx];
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
-            _ if arg.starts_with("--server") || arg.starts_with("--status") => {
+            _ if arg.starts_with("--admin-socket")
+                || arg.starts_with("--config")
+                || arg.starts_with("--status") =>
+            {
                 let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
                     unreachable!();
                 };
                 match flag.as_str() {
-                    "--server" => server = Some(val),
+                    "--admin-socket" => admin_socket = Some(PathBuf::from(val)),
+                    "--config" => config = Some(PathBuf::from(val)),
                     "--status" => status = Some(val),
                     _ => bail!("Unknown option '{flag}' for `chobits peer {sub}`."),
                 }
@@ -377,105 +396,46 @@ fn parse_peer(items: &[String]) -> Result<CliCommand> {
     match sub.as_str() {
         "pair" => {
             if positionals.len() != 1 {
-                bail!("Usage: chobits peer pair <ENDPOINT> [--server <URL>]");
+                bail!("Usage: chobits peer pair <ENDPOINT> [--admin-socket <PATH>] [--config <PATH>]");
             }
             Ok(CliCommand::Peer(PeerCommand::Pair {
                 endpoint: positionals.remove(0),
-                server,
+                admin_socket,
+                config,
             }))
         }
         "list" => {
             if !positionals.is_empty() {
-                bail!("Usage: chobits peer list [--status <STATUS>] [--server <URL>]");
+                bail!("Usage: chobits peer list [--status <STATUS>] [--admin-socket <PATH>] [--config <PATH>]");
             }
-            Ok(CliCommand::Peer(PeerCommand::List { status, server }))
+            Ok(CliCommand::Peer(PeerCommand::List {
+                status,
+                admin_socket,
+                config,
+            }))
         }
         "approve" => {
             if positionals.len() != 1 {
-                bail!("Usage: chobits peer approve <ID> [--server <URL>]");
+                bail!("Usage: chobits peer approve <ID> [--admin-socket <PATH>] [--config <PATH>]");
             }
             Ok(CliCommand::Peer(PeerCommand::Approve {
                 id: positionals.remove(0),
-                server,
+                admin_socket,
+                config,
             }))
         }
         "reject" => {
             if positionals.len() != 1 {
-                bail!("Usage: chobits peer reject <ID> [--server <URL>]");
+                bail!("Usage: chobits peer reject <ID> [--admin-socket <PATH>] [--config <PATH>]");
             }
             Ok(CliCommand::Peer(PeerCommand::Reject {
                 id: positionals.remove(0),
-                server,
+                admin_socket,
+                config,
             }))
         }
         other => bail!(
             "Unknown `chobits peer` subcommand '{other}'. Expected `pair`, `list`, `approve`, or `reject`."
-        ),
-    }
-}
-
-fn parse_share(items: &[String]) -> Result<CliCommand> {
-    let Some(sub) = items.first() else {
-        bail!("Missing `chobits share` subcommand (expected `grant`, `revoke`, or `list`).");
-    };
-    if matches!(sub.as_str(), "-h" | "--help" | "help") {
-        return Ok(CliCommand::Help);
-    }
-
-    let mut server: Option<String> = None;
-    let mut positionals: Vec<String> = Vec::new();
-    let mut idx = 1usize;
-    while idx < items.len() {
-        let arg = &items[idx];
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(CliCommand::Help),
-            _ if arg.starts_with("--server") => {
-                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
-                    unreachable!();
-                };
-                match flag.as_str() {
-                    "--server" => server = Some(val),
-                    _ => bail!("Unknown option '{flag}' for `chobits share {sub}`."),
-                }
-            }
-            other if other.starts_with('-') => {
-                bail!("Unknown option '{other}' for `chobits share {sub}`.");
-            }
-            pos => positionals.push(pos.to_owned()),
-        }
-        idx += 1;
-    }
-
-    match sub.as_str() {
-        "grant" => {
-            if positionals.len() != 2 {
-                bail!("Usage: chobits share grant <RESOURCE> <GRANTEE> [--server <URL>]");
-            }
-            let resource = positionals.remove(0);
-            let grantee = positionals.remove(0);
-            Ok(CliCommand::Share(ShareCommand::Grant {
-                resource,
-                grantee,
-                server,
-            }))
-        }
-        "revoke" => {
-            if positionals.len() != 1 {
-                bail!("Usage: chobits share revoke <ID> [--server <URL>]");
-            }
-            Ok(CliCommand::Share(ShareCommand::Revoke {
-                id: positionals.remove(0),
-                server,
-            }))
-        }
-        "list" => {
-            if !positionals.is_empty() {
-                bail!("Usage: chobits share list [--server <URL>]");
-            }
-            Ok(CliCommand::Share(ShareCommand::List { server }))
-        }
-        other => bail!(
-            "Unknown `chobits share` subcommand '{other}'. Expected `grant`, `revoke`, or `list`."
         ),
     }
 }
@@ -634,11 +594,21 @@ pub fn run_configure(
             .unwrap_or_else(|| "unknown".into()),
     )?;
 
-    let mut site_id = args
-        .site_id
-        .clone()
+    let explicit_domain = non_empty(args.site_id.clone())
         .or_else(|| existing_site.as_ref().map(|s| s.site_id.clone()))
-        .unwrap_or_else(|| "local".into());
+        .or_else(|| non_empty(std::env::var("CHOBITS_SITE_DOMAIN").ok()))
+        .or_else(|| non_empty(std::env::var("CHOBITS_SITE_ID").ok()));
+    let mut site_id = if args.non_interactive {
+        explicit_domain.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Site domain is required in non-interactive mode (pass `--domain <DOMAIN>`)"
+            )
+        })?
+    } else {
+        explicit_domain
+            .or_else(detect_default_site_domain)
+            .unwrap_or_default()
+    };
     let mut description = args
         .description
         .clone()
@@ -716,7 +686,28 @@ pub fn run_configure(
         .unwrap_or_default();
 
     if !args.non_interactive {
-        site_id = prompt_value(reader, writer, "Site ID", &site_id)?;
+        loop {
+            let candidate = prompt_value(
+                reader,
+                writer,
+                "Site domain (address suffix, e.g. team.example.com)",
+                &site_id,
+            )?;
+            let clean = candidate.trim();
+            if !clean.is_empty()
+                && clean.len() <= 128
+                && clean
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+            {
+                site_id = clean.to_owned();
+                break;
+            }
+            writeln!(
+                writer,
+                "Invalid site domain '{candidate}'; expected 1..=128 lowercase ASCII [a-z0-9._-] such as team.example.com."
+            )?;
+        }
         description = prompt_value(
             reader,
             writer,
@@ -805,48 +796,83 @@ pub fn run_configure(
     let agy_bin_opt = non_empty(Some(agy_bin));
     let directory_url_opt = non_empty(Some(directory_url));
 
+    let any_explicit_worker_flag = args.codex_bin.is_some()
+        || args.codex_wrapper.is_some()
+        || args.omp_bin.is_some()
+        || args.omp_wrapper.is_some()
+        || args.agy_bin.is_some()
+        || args.agy_wrapper.is_some();
+
+    let is_disabled_token = |s: &str| matches!(s.trim(), "" | "-" | "none" | "false" | "off");
+
     let mut entries: Vec<ManagedWorkerSpec> = Vec::new();
     let mut configured_harnesses = Vec::new();
-    if codex_bin_opt.is_some() || codex_wrapper != "codex-chan" {
+    let include_codex = !is_disabled_token(&codex_wrapper)
+        && (codex_bin_opt.is_some()
+            || codex_wrapper != "codex-chan"
+            || existing_codex.is_some()
+            || (!any_explicit_worker_flag
+                && args.non_interactive
+                && detected_codex_wrapper.is_some()
+                && detected_codex_bin.is_some()));
+    if include_codex {
         entries.push(ManagedWorkerSpec {
             name: "codex".into(),
             wrapper: Some(codex_wrapper),
             harness: Some("codex".into()),
             harness_bin: codex_bin_opt,
-            permission: None,
-            default_agent_policy: None,
+            permission: existing_codex.and_then(|e| e.permission.clone()),
+            default_agent_policy: existing_codex.and_then(|e| e.default_agent_policy.clone()),
             enabled: Some(true),
-            env: Default::default(),
+            env: existing_codex.map(|e| e.env.clone()).unwrap_or_default(),
         });
         configured_harnesses.push("codex".to_owned());
     } else if detected_codex_bin.is_some() {
         configured_harnesses.push("codex".to_owned());
     }
-    if omp_bin_opt.is_some() || omp_wrapper != "omp-chan" {
+
+    let include_omp = !is_disabled_token(&omp_wrapper)
+        && (omp_bin_opt.is_some()
+            || omp_wrapper != "omp-chan"
+            || existing_omp.is_some()
+            || (!any_explicit_worker_flag
+                && args.non_interactive
+                && detected_omp_wrapper.is_some()
+                && detected_omp_bin.is_some()));
+    if include_omp {
         entries.push(ManagedWorkerSpec {
             name: "omp".into(),
             wrapper: Some(omp_wrapper),
             harness: Some("omp".into()),
             harness_bin: omp_bin_opt,
-            permission: None,
-            default_agent_policy: None,
+            permission: existing_omp.and_then(|e| e.permission.clone()),
+            default_agent_policy: existing_omp.and_then(|e| e.default_agent_policy.clone()),
             enabled: Some(true),
-            env: Default::default(),
+            env: existing_omp.map(|e| e.env.clone()).unwrap_or_default(),
         });
         configured_harnesses.push("omp".to_owned());
     } else if detected_omp_bin.is_some() {
         configured_harnesses.push("omp".to_owned());
     }
-    if agy_bin_opt.is_some() || agy_wrapper != "agy-chan" {
+
+    let include_agy = !is_disabled_token(&agy_wrapper)
+        && (agy_bin_opt.is_some()
+            || agy_wrapper != "agy-chan"
+            || existing_agy.is_some()
+            || (!any_explicit_worker_flag
+                && args.non_interactive
+                && detected_agy_wrapper.is_some()
+                && detected_agy_bin.is_some()));
+    if include_agy {
         entries.push(ManagedWorkerSpec {
             name: "agy".into(),
             wrapper: Some(agy_wrapper),
             harness: Some("agy".into()),
             harness_bin: agy_bin_opt,
-            permission: None,
-            default_agent_policy: None,
+            permission: existing_agy.and_then(|e| e.permission.clone()),
+            default_agent_policy: existing_agy.and_then(|e| e.default_agent_policy.clone()),
             enabled: Some(true),
-            env: Default::default(),
+            env: existing_agy.map(|e| e.env.clone()).unwrap_or_default(),
         });
         configured_harnesses.push("agy".to_owned());
     } else if detected_agy_bin.is_some() {
@@ -881,20 +907,29 @@ pub fn run_configure(
     if let Some(dir_url) = directory_url_opt {
         site_obj.insert("directory_url".into(), Value::String(dir_url));
     }
-    if let Some(existing) = existing_site.as_ref()
-        && !existing.publish.is_empty()
-    {
-        site_obj.insert("publish".into(), serde_json::to_value(&existing.publish)?);
+    if let Some(existing) = existing_site.as_ref() {
+        if !existing.publish.is_empty() {
+            site_obj.insert("publish".into(), serde_json::to_value(&existing.publish)?);
+        }
+        if !existing.outbound_approvers.is_empty() {
+            site_obj.insert(
+                "outbound_approvers".into(),
+                serde_json::to_value(&existing.outbound_approvers)?,
+            );
+        }
     }
-    site_obj.insert(
-        "workers".into(),
-        json!({
-            "managed": true,
-            "auto_discover": true,
-            "workspaces_dir": workspaces_dir,
-            "entries": entries,
-        }),
-    );
+    let mut workers_obj = Map::new();
+    workers_obj.insert("workspaces_dir".into(), json!(workspaces_dir));
+    workers_obj.insert("entries".into(), serde_json::to_value(&entries)?);
+    if let Some(existing) = existing_site.as_ref()
+        && !existing.worker_local_owners.is_empty()
+    {
+        workers_obj.insert(
+            "local_owners".into(),
+            serde_json::to_value(&existing.worker_local_owners)?,
+        );
+    }
+    site_obj.insert("workers".into(), Value::Object(workers_obj));
 
     let doc = json!({ "site": site_obj });
     let validated: Settings = serde_json::from_value(doc.clone())
@@ -932,136 +967,309 @@ pub fn run_configure(
     Ok(target_path)
 }
 
-pub fn default_server_url(explicit: Option<&str>) -> String {
-    let raw = explicit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            std::env::var("CHOBITS_SERVER_URL")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned());
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_owned()
-    } else {
-        format!("http://{trimmed}")
+pub async fn run_configure_admin(args: ConfigureArgs, writer: &mut dyn Write) -> Result<()> {
+    let mut settings = Settings::load_from_path(args.config.as_deref())?;
+    settings.apply_cli_serve_overrides(
+        args.listen.as_deref(),
+        None,
+        None,
+        None,
+        false,
+        None,
+        false,
+        args.state_dir.as_deref(),
+        None,
+        args.site_id.as_deref(),
+    );
+    let site = settings.site()?;
+    let db = FedDb::open(&site.database_url).await?;
+    let candidates = load_registered_candidates(&db, &site.site_id).await?;
+
+    if candidates.is_empty() {
+        if !args.admins.is_empty() || args.non_interactive {
+            bail!(
+                "No registered users found for site '{}' in {}. Log into Studio once so your account is registered, then re-run `chobits configure --admin`.",
+                site.site_id,
+                site.database_url
+            );
+        }
+        writeln!(
+            writer,
+            "No registered users found for site '{}' in {}.",
+            site.site_id, site.database_url
+        )?;
+        writeln!(
+            writer,
+            "Log into Studio once so your account is registered, then re-run `chobits configure --admin`."
+        )?;
+        return Ok(());
     }
+
+    let selected_ids: HashSet<String> = if !args.admins.is_empty() || args.non_interactive {
+        let mut chosen = HashSet::new();
+        for query in &args.admins {
+            let matches: Vec<&crate::admin_tui::RegisteredAdminCandidate> = candidates
+                .iter()
+                .filter(|c| c.matches_principal(query))
+                .collect();
+            if matches.is_empty() {
+                bail!(
+                    "No registered active user matches '{}' on site '{}'",
+                    query,
+                    site.site_id
+                );
+            }
+            for m in matches {
+                chosen.insert(m.id.clone());
+            }
+        }
+        chosen
+    } else {
+        match run_interactive_tty_selector(&candidates)? {
+            TuiOutcome::Confirmed(ids) => ids,
+            TuiOutcome::Cancelled => {
+                writeln!(writer, "Cancelled; site administrator list unchanged.")?;
+                return Ok(());
+            }
+        }
+    };
+
+    let active_admins = apply_selected_admins(&db, &site.site_id, &selected_ids).await?;
+    if active_admins.is_empty() {
+        writeln!(
+            writer,
+            "Updated site administrators for '{}': (none — nobody has site admin access)",
+            site.site_id
+        )?;
+    } else {
+        writeln!(
+            writer,
+            "Updated site administrators for '{}' ({} active):",
+            site.site_id,
+            active_admins.len()
+        )?;
+        for addr in active_admins {
+            writeln!(writer, "  - {addr}")?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_admin_socket_path(
+    explicit_socket: Option<&Path>,
+    config_path: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(sock) = explicit_socket {
+        return Ok(sock.to_path_buf());
+    }
+    if let Some(env_sock) = std::env::var_os("CHOBITS_ADMIN_SOCKET")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Ok(env_sock);
+    }
+    let mut settings = Settings::load_from_path(config_path)?;
+    // Allow `chobits peer` to resolve `admin.sock` even if `site.id` was only passed on `serve` CLI.
+    if let Ok(site) = settings.site() {
+        return Ok(site.admin_socket);
+    }
+    settings.apply_cli_serve_overrides(
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        false,
+        None,
+        None,
+        Some("placeholder.local"),
+    );
+    Ok(settings.site()?.admin_socket)
+}
+
+#[cfg(unix)]
+async fn unix_admin_json_request(
+    sock_path: &Path,
+    method: &str,
+    path_and_query: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::net::UnixStream::connect(sock_path),
+    )
+    .await
+    .with_context(|| format!("Timed out connecting to admin socket {}", sock_path.display()))?
+    .with_context(|| {
+        format!(
+            "Failed connecting to admin socket {} (is `chobits serve` running?)",
+            sock_path.display()
+        )
+    })?;
+
+    let payload_bytes = match body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+    let req_head = if body.is_some() {
+        format!(
+            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload_bytes.len()
+        )
+    } else {
+        format!("{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    };
+    stream.write_all(req_head.as_bytes()).await?;
+    if !payload_bytes.is_empty() {
+        stream.write_all(&payload_bytes).await?;
+    }
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let raw_str = String::from_utf8_lossy(&raw);
+    let (head, body_part) = raw_str
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("Malformed HTTP response from {}", sock_path.display()))?;
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("Invalid HTTP status line '{status_line}'"))?;
+
+    let is_chunked = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let decoded_body = if is_chunked {
+        decode_chunked_http_body(body_part.as_bytes())
+    } else {
+        body_part.to_owned()
+    };
+    let parsed: Value = serde_json::from_str(&decoded_body)
+        .unwrap_or_else(|_| json!({ "raw": decoded_body.trim() }));
+    Ok((status_code, parsed))
+}
+
+#[cfg(unix)]
+fn decode_chunked_http_body(mut bytes: &[u8]) -> String {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = bytes.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = String::from_utf8_lossy(&bytes[..pos]);
+        let hex_part = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(len) = usize::from_str_radix(hex_part, 16) else {
+            break;
+        };
+        bytes = &bytes[pos + 2..];
+        if len == 0 || bytes.len() < len {
+            break;
+        }
+        out.extend_from_slice(&bytes[..len]);
+        bytes = &bytes[len..];
+        if bytes.starts_with(b"\r\n") {
+            bytes = &bytes[2..];
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub async fn run_peer_command(cmd: PeerCommand) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-    match cmd {
-        PeerCommand::Pair { endpoint, server } => {
-            let base = default_server_url(server.as_deref());
-            let url = format!("{base}/fed/v1/peers/requests");
-            let req = client.post(&url).json(&json!({ "endpoint": endpoint }));
-            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                bail!("Peer pair failed ({status}): {body}");
-            }
-            println!("{}", serde_json::to_string_pretty(&body)?);
-        }
-        PeerCommand::List { status, server } => {
-            let base = default_server_url(server.as_deref());
-            let url = match status {
-                Some(ref s) => format!("{base}/fed/v1/peers/requests?status={s}"),
-                None => format!("{base}/fed/v1/peers/requests"),
-            };
-            let req = client.get(&url);
-            let resp = req.send().await.with_context(|| format!("GET {url}"))?;
-            let http_status = resp.status();
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !http_status.is_success() {
-                bail!("Peer list failed ({http_status}): {body}");
-            }
-            println!("{}", serde_json::to_string_pretty(&body)?);
-        }
-        PeerCommand::Approve { id, server } => {
-            let base = default_server_url(server.as_deref());
-            let url = format!("{base}/fed/v1/peers/requests/{id}/decision");
-            let req = client.post(&url).json(&json!({ "approved": true }));
-            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                bail!("Peer approve failed ({status}): {body}");
-            }
-            println!("{}", serde_json::to_string_pretty(&body)?);
-        }
-        PeerCommand::Reject { id, server } => {
-            let base = default_server_url(server.as_deref());
-            let url = format!("{base}/fed/v1/peers/requests/{id}/decision");
-            let req = client.post(&url).json(&json!({ "approved": false }));
-            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                bail!("Peer reject failed ({status}): {body}");
-            }
-            println!("{}", serde_json::to_string_pretty(&body)?);
-        }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+        bail!("`chobits peer` console control requires a Unix domain socket (`admin.sock`)");
     }
-    Ok(())
-}
-
-pub async fn run_share_command(cmd: ShareCommand) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-    match cmd {
-        ShareCommand::Grant {
-            resource,
-            grantee,
-            server,
-        } => {
-            let base = default_server_url(server.as_deref());
-            let url = format!("{base}/fed/v1/resources/shares");
-            let req = client.post(&url).json(&json!({
-                "resource_address": resource,
-                "grantee_address": grantee,
-            }));
-            let resp = req.send().await.with_context(|| format!("POST {url}"))?;
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                bail!("Share grant failed ({status}): {body}");
+    #[cfg(unix)]
+    {
+        match cmd {
+            PeerCommand::Pair {
+                endpoint,
+                admin_socket,
+                config,
+            } => {
+                let sock =
+                    resolve_admin_socket_path(admin_socket.as_deref(), config.as_deref())?;
+                let (status, body) = unix_admin_json_request(
+                    &sock,
+                    "POST",
+                    "/admin/v1/peers/pair",
+                    Some(&json!({ "peerEndpoint": endpoint })),
+                )
+                .await?;
+                if !(200..300).contains(&status) {
+                    bail!("Peer pair failed ({status}): {body}");
+                }
+                println!("{}", serde_json::to_string_pretty(&body)?);
             }
-            println!("{}", serde_json::to_string_pretty(&body)?);
-        }
-        ShareCommand::Revoke { id, server } => {
-            let base = default_server_url(server.as_deref());
-            let url = format!("{base}/fed/v1/resources/shares/{id}");
-            let req = client.delete(&url);
-            let resp = req.send().await.with_context(|| format!("DELETE {url}"))?;
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                bail!("Share revoke failed ({status}): {body}");
+            PeerCommand::List {
+                status,
+                admin_socket,
+                config,
+            } => {
+                let sock =
+                    resolve_admin_socket_path(admin_socket.as_deref(), config.as_deref())?;
+                let path = match status {
+                    Some(ref s) => format!("/admin/v1/peers/requests?status={s}"),
+                    None => "/admin/v1/peers/requests".to_owned(),
+                };
+                let (http_status, body) =
+                    unix_admin_json_request(&sock, "GET", &path, None).await?;
+                if !(200..300).contains(&http_status) {
+                    bail!("Peer list failed ({http_status}): {body}");
+                }
+                println!("{}", serde_json::to_string_pretty(&body)?);
             }
-            println!("{}", serde_json::to_string_pretty(&body)?);
-        }
-        ShareCommand::List { server } => {
-            let base = default_server_url(server.as_deref());
-            let url = format!("{base}/fed/v1/resources/shares");
-            let req = client.get(&url);
-            let resp = req.send().await.with_context(|| format!("GET {url}"))?;
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                bail!("Share list failed ({status}): {body}");
+            PeerCommand::Approve {
+                id,
+                admin_socket,
+                config,
+            } => {
+                let sock =
+                    resolve_admin_socket_path(admin_socket.as_deref(), config.as_deref())?;
+                let path = format!("/admin/v1/peers/requests/{id}/decision");
+                let (status, body) = unix_admin_json_request(
+                    &sock,
+                    "POST",
+                    &path,
+                    Some(&json!({ "approved": true })),
+                )
+                .await?;
+                if !(200..300).contains(&status) {
+                    bail!("Peer approve failed ({status}): {body}");
+                }
+                println!("{}", serde_json::to_string_pretty(&body)?);
             }
-            println!("{}", serde_json::to_string_pretty(&body)?);
+            PeerCommand::Reject {
+                id,
+                admin_socket,
+                config,
+            } => {
+                let sock =
+                    resolve_admin_socket_path(admin_socket.as_deref(), config.as_deref())?;
+                let path = format!("/admin/v1/peers/requests/{id}/decision");
+                let (status, body) = unix_admin_json_request(
+                    &sock,
+                    "POST",
+                    &path,
+                    Some(&json!({ "approved": false })),
+                )
+                .await?;
+                if !(200..300).contains(&status) {
+                    bail!("Peer reject failed ({status}): {body}");
+                }
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn parse_dotenv_str(raw: &str) -> std::collections::HashMap<String, String> {
@@ -1344,7 +1552,9 @@ mod tests {
                 OsString::from("serve"),
                 OsString::from("--listen"),
                 OsString::from("127.0.0.1:9000"),
-                OsString::from("--no-workers"),
+                OsString::from("--domain"),
+                OsString::from("eng.example.org"),
+                OsString::from("--no-admin-socket"),
             ])
             .unwrap(),
             CliCommand::Serve(ServeArgs {
@@ -1354,11 +1564,29 @@ mod tests {
                 trusted_proxies: None,
                 proxy_socket: None,
                 no_proxy_socket: false,
+                admin_socket: None,
+                no_admin_socket: true,
                 state_dir: None,
                 runtime_dir: None,
-                site_id: None,
-                no_workers: true,
+                site_id: Some("eng.example.org".into()),
             })
+        );
+        // `--no-workers` and `share` are removed.
+        assert!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("serve"),
+                OsString::from("--no-workers"),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("share"),
+                OsString::from("list"),
+            ])
+            .is_err()
         );
         assert_eq!(
             parse_args([
@@ -1387,11 +1615,42 @@ mod tests {
                 OsString::from("chobits"),
                 OsString::from("configure"),
                 OsString::from("--non-interactive"),
-                OsString::from("--site-id=solo"),
+                OsString::from("--domain=solo.example.org"),
             ])
             .unwrap(),
             CliCommand::Configure(ConfigureArgs {
-                site_id: Some("solo".into()),
+                site_id: Some("solo.example.org".into()),
+                non_interactive: true,
+                ..ConfigureArgs::default()
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("configure"),
+                OsString::from("--admin"),
+                OsString::from("--config=/etc/chobits/config.toml"),
+            ])
+            .unwrap(),
+            CliCommand::Configure(ConfigureArgs {
+                config: Some(PathBuf::from("/etc/chobits/config.toml")),
+                admin: true,
+                admins: Vec::new(),
+                ..ConfigureArgs::default()
+            })
+        );
+        assert_eq!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("configure"),
+                OsString::from("--admin"),
+                OsString::from("alice@solo.example.org"),
+                OsString::from("--non-interactive"),
+            ])
+            .unwrap(),
+            CliCommand::Configure(ConfigureArgs {
+                admin: true,
+                admins: vec!["alice@solo.example.org".into()],
                 non_interactive: true,
                 ..ConfigureArgs::default()
             })
@@ -1474,20 +1733,21 @@ mod tests {
     }
 
     #[test]
-    fn cli_parser_supports_peer_and_share_subcommands() {
+    fn cli_parser_supports_peer_subcommands_over_admin_socket() {
         assert_eq!(
             parse_args([
                 OsString::from("chobits"),
                 OsString::from("peer"),
                 OsString::from("pair"),
                 OsString::from("https://node-2:8788"),
-                OsString::from("--server"),
-                OsString::from("http://127.0.0.1:8787"),
+                OsString::from("--admin-socket"),
+                OsString::from("/run/chobits/admin.sock"),
             ])
             .unwrap(),
             CliCommand::Peer(PeerCommand::Pair {
                 endpoint: "https://node-2:8788".into(),
-                server: Some("http://127.0.0.1:8787".into()),
+                admin_socket: Some(PathBuf::from("/run/chobits/admin.sock")),
+                config: None,
             })
         );
         assert_eq!(
@@ -1501,7 +1761,8 @@ mod tests {
             .unwrap(),
             CliCommand::Peer(PeerCommand::List {
                 status: Some("pending".into()),
-                server: None,
+                admin_socket: None,
+                config: None,
             })
         );
         assert_eq!(
@@ -1514,7 +1775,8 @@ mod tests {
             .unwrap(),
             CliCommand::Peer(PeerCommand::Approve {
                 id: "req-42".into(),
-                server: None,
+                admin_socket: None,
+                config: None,
             })
         );
         assert_eq!(
@@ -1527,41 +1789,9 @@ mod tests {
             .unwrap(),
             CliCommand::Peer(PeerCommand::Reject {
                 id: "req-42".into(),
-                server: None,
+                admin_socket: None,
+                config: None,
             })
-        );
-        assert_eq!(
-            parse_args([
-                OsString::from("chobits"),
-                OsString::from("share"),
-                OsString::from("grant"),
-                OsString::from("claude@us-site-01"),
-                OsString::from("tim@us-site-03"),
-            ])
-            .unwrap(),
-            CliCommand::Share(ShareCommand::Grant {
-                resource: "claude@us-site-01".into(),
-                grantee: "tim@us-site-03".into(),
-                server: None,
-            })
-        );
-        assert_eq!(
-            parse_args([
-                OsString::from("chobits"),
-                OsString::from("share"),
-                OsString::from("revoke"),
-                OsString::from("share-1"),
-            ])
-            .unwrap(),
-            CliCommand::Share(ShareCommand::Revoke {
-                id: "share-1".into(),
-                server: None,
-            })
-        );
-        assert_eq!(
-            parse_args([OsString::from("chobits"), OsString::from("share"), OsString::from("list")])
-                .unwrap(),
-            CliCommand::Share(ShareCommand::List { server: None })
         );
     }
 

@@ -372,12 +372,11 @@ EOF
       siteEndpoint = "https://${hostName}:8788";
       directoryUrl = "https://control:8700";
       workerTokenFile = "/etc/chobits/worker-token";
-      extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:https://keycloak.demo/realms/ops|ops-a,oidc:https://keycloak.demo/realms/ops|sec-admin";
 
-      extraEnvironment.CHOBITS_SPIFFE_AUTO_ACCEPT_PEERS = "spiffe://${trustDomain}/site/site-a";
       spiffe = {
         enable = true;
         trustDomains = [ trustDomain ];
+        autoAcceptPeers = [ "spiffe://${trustDomain}/site/site-a" ];
       };
 
       codexWorkers = pkgs.lib.mapAttrs (
@@ -892,6 +891,7 @@ pkgs.testers.runNixOSTest {
           "local_name": "ops",
           "display_name": "Ops Admin",
       })
+      siteA.succeed("chobits configure --domain site-a --state-dir /var/lib/chobits --admin ops --non-interactive")
       local_api(siteA, "POST", "/fed/v1/directory/publish", {
           "address": "planner@site-a",
           "kind": "conversation",
@@ -904,6 +904,7 @@ pkgs.testers.runNixOSTest {
           "local_name": "secadmin",
           "display_name": "Security Admin",
       })
+      siteB.succeed("chobits configure --domain site-b --state-dir /var/lib/chobits --admin secadmin --non-interactive")
       local_api(siteB, "POST", "/fed/v1/directory/publish", {
           "address": "deploy@site-b",
           "kind": "service",
@@ -912,7 +913,7 @@ pkgs.testers.runNixOSTest {
           "hold_inbound": True,
       })
 
-      _, pairing = local_api(siteA, "POST", "/fed/v1/peers/pair", {"peerEndpoint": "https://siteB:8788"})
+      pairing = json.loads(siteA.succeed("chobits peer pair https://siteB:8788 --admin-socket /run/chobits/admin.sock"))
       assert pairing["status"] == "approved", pairing
       _, deploy = local_api(siteB, "POST", "/fed/v1/studio/agents", {
           "name": "deployer", "workerAddress": "deploy@site-b", "sandboxMode": "workspace-write",

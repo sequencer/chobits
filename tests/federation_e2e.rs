@@ -439,10 +439,7 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
     .unwrap();
     assert!(err_no_worker.to_string().contains("worker_token"));
 
-    let (solo_eng, solo_url, solo_handles) = spawn_local_site("solo", &dir, |cfg| {
-        cfg.admins = vec!["ops@solo~*".into()];
-    })
-    .await;
+    let (solo_eng, solo_url, solo_handles) = spawn_local_site("solo", &dir, |_cfg| {}).await;
     assert!(solo_eng.config.spiffe_svid.is_none());
     assert_eq!(solo_eng.identity.site_uuid(), derive_site_uuid(&solo_eng.public_key_b64()));
     assert_eq!(solo_eng.identity.site_uuid().get_version_num(), 8);
@@ -564,10 +561,7 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
 
     // 3. Full peered site: HTTP auth boundary, smuggling guard, agent_token scoping & DELETE teardown.
     let (fed_eng, fed_local_url, _fed_peer_url, fed_handles) =
-        spawn_federation_site_split("fed-a", &dir, 1, None, |cfg| {
-            cfg.admins = vec!["ops@fed-a~*".into()];
-        })
-        .await;
+        spawn_federation_site_split("fed-a", &dir, 1, None, |_cfg| {}).await;
 
     // Anonymous allowed ONLY on /health and /site.
     assert_eq!(
@@ -629,6 +623,10 @@ async fn e2e_auth_deployment_modes_identity_and_listener_isolation() {
         .unwrap();
     let ops_addr: Address = ops_mapped["address"].as_str().unwrap().parse().unwrap();
     assert_eq!(ops_addr.id_uuid().unwrap().get_version_num(), 4);
+    fed_eng
+        .grant_console_admin(&ops_addr.as_canonical())
+        .await
+        .unwrap();
 
     assert_eq!(
         http.get(format!("{fed_local_url}/fed/v1/studio/bootstrap"))
@@ -1730,7 +1728,6 @@ async fn e2e_execution_metadata_authority_revalidation_and_policy_versions() {
         2,
         None,
         |cfg| {
-            cfg.admins = vec!["admin@meta-site~*".into()];
             cfg.default_worker_permission = Some("workspace-write".into());
         },
     )
@@ -1738,6 +1735,10 @@ async fn e2e_execution_metadata_authority_revalidation_and_policy_versions() {
 
     let admin = engine
         .ensure_human_user("https://idp.example", "sub-admin", "admin", "Admin")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&admin.address.as_canonical())
         .await
         .unwrap();
     let member = engine
@@ -1951,44 +1952,35 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
     let (dir_addr, dir_handle) = spawn_router(dir_svc.router()).await;
     let dir_url = format!("http://{dir_addr}");
 
-    let (eng_a, local_a, peer_a, handles_a) = spawn_federation_site_split(
-        "site-a",
-        &dir,
-        10,
-        Some(dir_url.clone()),
-        |cfg| {
-            cfg.admins = vec!["admin@site-a~*".into()];
-        },
-    )
-    .await;
+    let (eng_a, local_a, peer_a, handles_a) =
+        spawn_federation_site_split("site-a", &dir, 10, Some(dir_url.clone()), |_cfg| {}).await;
     let (eng_b, local_b, peer_b, handles_b) = spawn_federation_site_split(
         "site-b",
         &dir,
         11,
         Some(dir_url.clone()),
         |cfg| {
-            cfg.admins = vec!["admin@site-b~*".into()];
             cfg.auto_accept_peers = vec!["spiffe://chobits.test/site/site-a".into()];
         },
     )
     .await;
-    let (eng_c, _local_c, _peer_c, handles_c) = spawn_federation_site_split(
-        "site-c",
-        &dir,
-        12,
-        Some(dir_url.clone()),
-        |cfg| {
-            cfg.admins = vec!["admin@site-c~*".into()];
-        },
-    )
-    .await;
+    let (eng_c, _local_c, _peer_c, handles_c) =
+        spawn_federation_site_split("site-c", &dir, 12, Some(dir_url.clone()), |_cfg| {}).await;
 
     let admin_a = eng_a
         .ensure_human_user("https://idp.example", "sub-a", "admin", "Admin A")
         .await
         .unwrap();
+    eng_a
+        .grant_console_admin(&admin_a.address.as_canonical())
+        .await
+        .unwrap();
     let admin_b = eng_b
         .ensure_human_user("https://idp.example", "sub-b", "admin", "Admin B")
+        .await
+        .unwrap();
+    eng_b
+        .grant_console_admin(&admin_b.address.as_canonical())
         .await
         .unwrap();
     let alice_a = eng_a
@@ -1997,7 +1989,7 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
         .unwrap();
 
     // 1. Pair site-a -> site-b (auto-accepted via SPIFFE URI SAN match + ML-DSA-44 "chobits/pair/v2").
-    let pair_rec = eng_a.initiate_peer_pairing(&admin_a, &peer_b).await.unwrap();
+    let pair_rec = eng_a.initiate_peer_pairing(&peer_b).await.unwrap();
     assert_eq!(pair_rec.status, "approved");
 
     // 1:1 key pinning rejects rogue key claiming site-b (409).
@@ -2356,19 +2348,15 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
 #[tokio::test]
 async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts() {
     let dir = EphemeralDir::start();
-    let (engine, base_url, _peer_url, handles) = spawn_federation_site_split(
-        "gate-site",
-        &dir,
-        30,
-        None,
-        |cfg| {
-            cfg.admins = vec!["admin@gate-site~*".into()];
-        },
-    )
-    .await;
+    let (engine, base_url, _peer_url, handles) =
+        spawn_federation_site_split("gate-site", &dir, 30, None, |_cfg| {}).await;
 
     let admin = engine
         .ensure_human_user("https://idp.example", "sub-admin", "admin", "Admin")
+        .await
+        .unwrap();
+    engine
+        .grant_console_admin(&admin.address.as_canonical())
         .await
         .unwrap();
     let bob = engine

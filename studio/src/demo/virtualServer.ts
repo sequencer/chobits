@@ -17,7 +17,6 @@ import {
   type Identity,
   type MailGateHold,
   type NewThreadDraft,
-  type PeerPairingRequest,
   type Project,
   type ProjectPermission,
   type ProjectWikiPage,
@@ -1650,60 +1649,6 @@ export class DemoVirtualServer {
         this.state.resourceShares = this.state.resourceShares.filter((s) => s.id !== segments[2]);
         this.persist();
         return { status: 204 };
-      }
-    }
-
-    if (segments[0] === 'peers') {
-      if (segments[1] === 'pair' && upper === 'POST') {
-        const peerEndpoint = String(body.peerEndpoint ?? '').trim();
-        const peerSiteId =
-          String(body.peerSiteId ?? '').trim() ||
-          peerEndpoint.replace(/^https?:\/\//, '').split(/[.:/]/)[0] ||
-          `site-${randomHex(3)}`;
-        const req: PeerPairingRequest = {
-          id: `peer-req-${randomHex(6)}`,
-          peerSiteId,
-          peerSiteUuid: `0193f500-${randomHex(4)}-7a00-8b00-${randomHex(12)}`,
-          peerSpiffeId: `spiffe://chobits.mesh/site/${peerSiteId}`,
-          peerPublicKeyB64: `mldsa44+${randomHex(32)}==`,
-          peerEndpoint,
-          peerDescription: `由 @${this.state.viewer} 发起的跨站点 SPIFFE mTLS 联邦互联请求`,
-          direction: 'outbound',
-          status: 'pending',
-          createdAt: nowIso(),
-        };
-        this.state.peerRequests.unshift(req);
-        this.persist();
-        return { status: 200, body: req };
-      }
-
-      if (
-        segments[1] === 'requests' &&
-        segments[2] &&
-        segments[3] === 'decision' &&
-        upper === 'POST'
-      ) {
-        const req = this.state.peerRequests.find((r) => r.id === segments[2]);
-        if (!req) return { status: 404, body: { error: 'Peer request not found' } };
-        const action = body.action === 'approve' ? 'approved' : 'rejected';
-        req.status = action;
-        req.decidedBy = this.state.viewer;
-        req.decidedAt = nowIso();
-        if (
-          action === 'approved' &&
-          !this.state.sites.some((s) => s.id === req.peerSiteId)
-        ) {
-          this.state.sites.push({
-            id: req.peerSiteId,
-            label: `${req.peerSiteId} · 联邦新接入站点`,
-            trustDomain: req.peerSpiffeId ?? `spiffe://chobits.mesh/site/${req.peerSiteId}`,
-            subnet: req.peerEndpoint,
-            transport: 'SPIFFE mTLS · Envelope v2',
-            status: 'online',
-          });
-        }
-        this.persist();
-        return { status: 200, body: req };
       }
     }
 

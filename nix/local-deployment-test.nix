@@ -46,7 +46,6 @@ pkgs.testers.runNixOSTest {
       environmentFile = "/etc/chobits/local.env";
       extraEnvironment = {
         CHOBITS_CONFIG_FILE = "/etc/chobits/site.json";
-        CHOBITS_SITE_ADMINS = "oidc:chobits://local|owner";
       };
     };
   };
@@ -132,6 +131,10 @@ pkgs.testers.runNixOSTest {
         unix_socket=PROXY_SOCK,
     )
     assert st_map == 200, st_map
+    workstation.succeed(
+        "${chobitsPkg}/bin/chobits configure --config /etc/chobits/site.json "
+        "--domain workstation --state-dir /var/lib/chobits --admin owner --non-interactive"
+    )
 
     # Register and publish a local correspondent to the shared directory.
     status, pub = http_call(
@@ -233,7 +236,7 @@ pkgs.testers.runNixOSTest {
     workstation.succeed(f"python3 -c {shlex.quote(write_py)}")
     workstation.succeed(
         "${chobitsPkg}/bin/chobits configure --non-interactive "
-        "--config /tmp/solo.json --site-id solo --listen 127.0.0.1:18787 "
+        "--config /tmp/solo.json --domain solo --listen 127.0.0.1:18787 "
         "--state-dir /tmp/solo-state --codex-bin /tmp/mock-codex "
         "--codex-wrapper ${pkgs.chobits-workers}/bin/codex-chan"
     )
@@ -245,7 +248,6 @@ pkgs.testers.runNixOSTest {
     SOLO_SOCK = "/tmp/solo-proxy.sock"
     workstation.succeed(
         "CHOBITS_WORKER_TOKEN=solo-worker-secret "
-        "CHOBITS_SITE_ADMINS='oidc:chobits://local|owner' "
         "nohup ${chobitsPkg}/bin/chobits serve --config /tmp/solo.json --proxy-socket /tmp/solo-proxy.sock "
         ">/tmp/solo.log 2>&1 </dev/null & echo $! > /tmp/solo.pid"
     )
@@ -269,6 +271,9 @@ pkgs.testers.runNixOSTest {
         unix_socket=SOLO_SOCK,
     )
     owner_addr = mapped_owner["address"]
+    workstation.succeed(
+        "${chobitsPkg}/bin/chobits configure --config /tmp/solo.json --admin owner --non-interactive"
+    )
 
     worker_pid = None
     snap = None

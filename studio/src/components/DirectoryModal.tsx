@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { FormEvent, JSX } from 'react';
+import type { JSX } from 'react';
 import {
   Button,
   DismissibleTag,
@@ -11,36 +11,26 @@ import {
   TabList,
   Tabs,
   Tag,
-  TextInput,
   Tile,
   Toggle,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { Tearsheet } from '@carbon/ibm-products';
-import { Chat, Checkmark, Close, Link as LinkIcon, Share } from '@carbon/icons-react';
+import { Chat, Share } from '@carbon/icons-react';
 import { useStudio } from '../api/studioContext';
 import { getSameSiteShareTargetsHelper } from '../api/studioStore';
 import { parseIdentityAddress } from '../api/wakePlan';
 import { formatMentionHandle, formatVisibleAddress } from '../lib/identityPrettifier';
-import { formatLocalDateTime } from '../lib/localTime';
 import { translateIdentityStatus, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';
-import type { Identity, PeerPairingRequest, SiteInfo } from '../types/models';
+import type { Identity, SiteInfo } from '../types/models';
 import { Avatar } from './Avatar';
 import { IdentityBadge } from './IdentityBadge';
 import { TeamsSection } from './TeamsSection';
 import { WebCliLoginModal } from './WebCliLoginModal';
 import { WorkerAccountsSection, type OpenWorkerLoginRequest } from './WorkerAccountsSection';
 import '../features/modals/modals.scss';
-
-function peerStatusIndicatorKind(
-  status: PeerPairingRequest['status'],
-): 'succeeded' | 'failed' | 'pending' {
-  if (status === 'approved') return 'succeeded';
-  if (status === 'rejected') return 'failed';
-  return 'pending';
-}
 
 function siteStatusIndicatorKind(
   status: SiteInfo['status'],
@@ -77,8 +67,6 @@ export function DirectoryModal(): JSX.Element | null {
     directoryOpen,
     setDirectoryOpen,
     viewer,
-    peeringEnabled,
-    isSiteAdmin,
     sites,
     identities,
     workerAccounts,
@@ -88,7 +76,6 @@ export function DirectoryModal(): JSX.Element | null {
     centerView,
     mailGatePolicy,
     resourceShares,
-    peerRequests,
     getThreadAccess,
     insertTextIntoComposer,
     openThread,
@@ -96,8 +83,6 @@ export function DirectoryModal(): JSX.Element | null {
     setTargetInboundHold,
     grantResourceShare,
     revokeResourceShare,
-    requestPeerPairing,
-    decidePeerRequest,
   } = useStudio();
   const { tc } = useI18n();
   const t = useSliceT(IDENTITY_MESSAGES);
@@ -105,16 +90,12 @@ export function DirectoryModal(): JSX.Element | null {
   const [activeTab, setActiveTab] = useState(0);
   const [query, setQuery] = useState('');
   const [shareTargetByResource, setShareTargetByResource] = useState<Record<string, string>>({});
-  const [pairEndpoint, setPairEndpoint] = useState('');
-  const [pairSiteId, setPairSiteId] = useState('');
   const [loginModalReq, setLoginModalReq] = useState<OpenWorkerLoginRequest | null>(null);
 
   useEffect(() => {
     if (!directoryOpen) {
       setActiveTab(0);
       setQuery('');
-      setPairEndpoint('');
-      setPairSiteId('');
       setLoginModalReq(null);
     }
   }, [directoryOpen]);
@@ -167,15 +148,6 @@ export function DirectoryModal(): JSX.Element | null {
   const threadAccess = activeThread ? getThreadAccess(activeThread) : null;
   const canTalkInThread = activeThread !== null && Boolean(threadAccess?.canTalk);
   const isViewingThread = centerView === 'thread' && activeThread !== null;
-
-  const handlePairSubmit = (e: FormEvent<HTMLFormElement>): void => {
-    e.preventDefault();
-    const cleanEndpoint = pairEndpoint.trim();
-    if (!cleanEndpoint) return;
-    requestPeerPairing(cleanEndpoint, pairSiteId.trim() || undefined);
-    setPairEndpoint('');
-    setPairSiteId('');
-  };
 
   const handleMention = (address: string): void => {
     if (!activeThread || !canTalkInThread) return;
@@ -418,141 +390,6 @@ export function DirectoryModal(): JSX.Element | null {
     </section>
   );
 
-  const renderPeerPairingSection = () => {
-    if (!peeringEnabled) return null;
-    return (
-      <section className="cb-dir-section">
-        <div className="cb-dir-section-head">
-          <h3 className="cb-dir-section-title">{t('peerPairingHeading')}</h3>
-          <Tag size="sm" type="cool-gray">
-            {peerRequests.length}
-          </Tag>
-        </div>
-
-        <Layer>
-          <form onSubmit={handlePairSubmit} className="cb-wa-toolbar">
-            <div className="cb-dir-inline-field-wide">
-              <TextInput
-                id="cb-dir-pair-endpoint"
-                size="sm"
-                hideLabel
-                labelText={t('pairEndpointAriaLabel')}
-                placeholder={t('pairEndpointPlaceholder')}
-                value={pairEndpoint}
-                onChange={(e) => setPairEndpoint(e.target.value)}
-              />
-            </div>
-            <div className="cb-dir-inline-field">
-              <TextInput
-                id="cb-dir-pair-site-id"
-                size="sm"
-                hideLabel
-                labelText={t('pairSiteIdAriaLabel')}
-                placeholder={t('pairSiteIdPlaceholder')}
-                value={pairSiteId}
-                onChange={(e) => setPairSiteId(e.target.value)}
-              />
-            </div>
-            <Button
-              type="submit"
-              kind="primary"
-              size="sm"
-              renderIcon={LinkIcon}
-              disabled={!pairEndpoint.trim()}
-            >
-              {t('pairSubmitButton')}
-            </Button>
-          </form>
-        </Layer>
-
-        {peerRequests.length > 0 ? (
-          <ul className="cb-dir-grid">
-            {peerRequests.map((req) => (
-              <li key={req.id} className="cb-dir-grid-item">
-                <Tile className="cb-dir-card">
-                    <div className="cb-dir-card-head">
-                      <span className="cb-dir-card-title cb-modal-mono">
-                        {req.peerSiteId}
-                      </span>
-                      <div className="cb-dir-tag-row">
-                        <Tag size="sm" type="cool-gray">
-                          {req.direction === 'inbound'
-                            ? t('pairDirectionInbound')
-                            : t('pairDirectionOutbound')}
-                        </Tag>
-                        <IconIndicator
-                          kind={peerStatusIndicatorKind(req.status)}
-                          label={
-                            req.status === 'approved'
-                              ? t('pairStatusApproved')
-                              : req.status === 'rejected'
-                                ? t('pairStatusRejected')
-                                : t('pairStatusPending')
-                          }
-                        />
-                      </div>
-                    </div>
-
-                    {req.peerDescription ? (
-                      <div className="cb-dir-card-subtitle">{req.peerDescription}</div>
-                    ) : null}
-
-                    <div className="cb-modal-mono cb-dir-card-subtitle">
-                      {req.peerEndpoint}
-                    </div>
-
-                    {req.peerSpiffeId ? (
-                      <div className="cb-modal-mono cb-modal-helper">
-                        {req.peerSpiffeId}
-                      </div>
-                    ) : null}
-
-                    {req.peerPublicKeyB64 ? (
-                      <div className="cb-modal-mono cb-modal-helper">
-                        {`pk:${req.peerPublicKeyB64.slice(0, 16)}...`}
-                      </div>
-                    ) : null}
-
-                    {req.status === 'pending' ? (
-                      isSiteAdmin ? (
-                        <div className="cb-dir-card-footer-end">
-                          <Button
-                            kind="primary"
-                            size="sm"
-                            renderIcon={Checkmark}
-                            onClick={() => decidePeerRequest(req.id, 'approve')}
-                          >
-                            {t('pairApproveBtn')}
-                          </Button>
-                          <Button
-                            kind="danger--tertiary"
-                            size="sm"
-                            renderIcon={Close}
-                            onClick={() => decidePeerRequest(req.id, 'reject')}
-                          >
-                            {t('pairRejectBtn')}
-                          </Button>
-                        </div>
-                      ) : (
-                        <div className="cb-modal-helper">{t('pairAdminOnlyHint')}</div>
-                      )
-                    ) : req.decidedBy ? (
-                      <div className="cb-modal-helper">
-                        {t('pairDecidedBy', { actor: formatVisibleAddress(req.decidedBy) })}
-                        {req.decidedAt ? ` · ${formatLocalDateTime(req.decidedAt)}` : ''}
-                      </div>
-                    ) : null}
-                  </Tile>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <div className="cb-modal-helper">{t('noPeerRequests')}</div>
-        )}
-      </section>
-    );
-  };
-
   const renderCollaboratorsAndAgentsSection = () => (
     <>
       <section className="cb-dir-section">
@@ -649,16 +486,10 @@ export function DirectoryModal(): JSX.Element | null {
               <TeamsSection query={query} />
               {renderSitesSection()}
               {renderCollaboratorsAndAgentsSection()}
-              {renderPeerPairingSection()}
             </>
           ) : null}
 
-          {activeTab === 1 ? (
-            <>
-              {renderSitesSection()}
-              {renderPeerPairingSection()}
-            </>
-          ) : null}
+          {activeTab === 1 ? renderSitesSection() : null}
 
           {activeTab === 2 ? (
             <WorkerAccountsSection query={query} onOpenLogin={setLoginModalReq} />

@@ -50,8 +50,6 @@ async fn spawn_split_site(
         .state_dir(Some(state_dir.to_path_buf()))
         .key_path(state_dir.join("credentials").join("site-ml-dsa-44.key"))
         .worker_token(Some(WORKER_TOKEN.to_owned()))
-        .admins(vec![format!("oidc:{ISSUER}|admin-sub")])
-        .managed_workers(false)
         .build();
     let mut raw_cfg = cfg;
     raw_cfg.require_spiffe_peers = true;
@@ -453,6 +451,7 @@ async fn single_header_identity_validation_local_mapping_and_rbac_authorization(
         .as_str()
         .unwrap()
         .to_owned();
+    site.engine.grant_console_admin(&admin_addr).await.unwrap();
 
     let (c_bob_map, _, bob_map_body) = raw_http_from_ip(
         "127.0.0.1",
@@ -739,14 +738,12 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
             .state_dir(Some(state_dir.clone()))
             .key_path(state_dir.join("credentials").join("site-ml-dsa-44.key"))
             .worker_token(Some(WORKER_TOKEN.to_owned()))
-            .admins(vec![format!("oidc:{ISSUER}|admin-sub")])
-            .managed_workers(false)
             .build();
         let eng = FederationEngine::open(cfg).await.unwrap();
         let pubkey_before = eng.public_key_b64();
         let unix_like_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unix_like_addr = unix_like_listener.local_addr().unwrap();
-        let app = chobits::federation::http::proxy_routes(eng);
+        let app = chobits::federation::http::proxy_routes(eng.clone());
         let srv = tokio::spawn(async move {
             let _ = axum::serve(unix_like_listener, app).await;
         });
@@ -764,6 +761,7 @@ async fn http_upgrade_requests_and_state_upgrade_preserve_security_and_identity(
             .await
             .unwrap();
         let alice_addr = mapped["address"].as_str().unwrap().to_owned();
+        eng.grant_console_admin(&alice_addr).await.unwrap();
 
         let proj_resp = client
             .post(format!("http://{unix_like_addr}/fed/v1/projects"))
@@ -949,7 +947,6 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
             &sock1.to_string_lossy(),
             "--state-dir",
             &state1.to_string_lossy(),
-            "--no-workers",
         ])
         .env("CHOBITS_WORKER_TOKEN_FILE", &tok_file)
         .stdout(std::process::Stdio::null())
@@ -1011,7 +1008,6 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
             "--no-proxy-socket",
             "--state-dir",
             &state2.to_string_lossy(),
-            "--no-workers",
         ])
         .env("CHOBITS_WORKER_TOKEN_FILE", &tok_file)
         .stdout(std::process::Stdio::null())
@@ -1055,8 +1051,7 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
                     "proxy_listen_addr": format!("127.0.0.1:{px_port3}"),
                     "trusted_proxies": ["127.0.0.1"],
                     "enable_proxy_socket": false,
-                },
-                "workers": { "managed": false }
+                }
             },
             "worker": {
                 "token": "dummy-stale-inline-token"
@@ -1082,7 +1077,7 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
     for expected_tok in ["dummy-rotated-token-v1", "dummy-rotated-token-v2"] {
         std::fs::write(&rot_tok_file, format!("{expected_tok}\n")).unwrap();
         let mut child3 = tokio::process::Command::new(bin)
-            .args(["serve", "--config", &stale_cfg.to_string_lossy(), "--no-workers"])
+            .args(["serve", "--config", &stale_cfg.to_string_lossy()])
             .env("CHOBITS_WORKER_TOKEN_FILE", &rot_tok_file)
             .env("CHOBITS_BUILD_REV", "deadbeefcafe1234")
             .stdout(std::process::Stdio::null())
@@ -1138,4 +1133,191 @@ async fn cli_serve_coexists_with_unix_socket_and_supports_tcp_only_proxy_mode() 
         let _ = child3.kill().await;
         let _ = child3.wait().await;
     }
+}
+
+#[tokio::test]
+async fn console_admin_grant_admin_socket_0600_domain_guard_and_web_peering_unmounted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_chobits");
+
+    // 1. Database domain-mismatch guard rejects reopening an initialized DB under a different domain.
+    let db_guard_dir = tmp.path().join("guard-state");
+    let db_path = db_guard_dir.join("site.db").to_string_lossy().into_owned();
+    {
+        let cfg_a = SiteConfig::builder()
+            .site_id("alpha.example.com")
+            .endpoint("http://127.0.0.1:0")
+            .database_url(&db_path)
+            .state_dir(Some(db_guard_dir.clone()))
+            .key_path(db_guard_dir.join("credentials").join("site-ml-dsa-44.key"))
+            .worker_token(Some(WORKER_TOKEN.to_owned()))
+            .build();
+        let _eng_a = FederationEngine::open(cfg_a).await.unwrap();
+    }
+    let cfg_b = SiteConfig::builder()
+        .site_id("beta.example.com")
+        .endpoint("http://127.0.0.1:0")
+        .database_url(&db_path)
+        .state_dir(Some(db_guard_dir.clone()))
+        .key_path(db_guard_dir.join("credentials").join("site-ml-dsa-44.key"))
+        .worker_token(Some(WORKER_TOKEN.to_owned()))
+        .build();
+    let mismatch_err = match FederationEngine::open(cfg_b).await {
+        Ok(_) => panic!("expected domain mismatch error when reopening alpha DB as beta"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        mismatch_err.contains("alpha.example.com") && mismatch_err.contains("beta.example.com"),
+        "unexpected error: {mismatch_err}"
+    );
+
+    // 2. Live `chobits serve` starts with 0 admins, binds 0600 `admin.sock`, unmounts web `/fed/v1/peers/*`,
+    //    serves `chobits peer list` over `admin.sock`, and honors live `chobits configure --admin`.
+    let wk_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let px_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let state_dir = tmp.path().join("live-state");
+    let admin_sock = tmp.path().join("admin.sock");
+    let tok_file = tmp.path().join("wk.tok");
+    std::fs::write(&tok_file, format!("{WORKER_TOKEN}\n")).unwrap();
+
+    let mut srv = tokio::process::Command::new(bin)
+        .args([
+            "serve",
+            "--domain",
+            "console.example.com",
+            "--listen",
+            &format!("127.0.0.1:{wk_port}"),
+            "--proxy-listen",
+            &format!("127.0.0.1:{px_port}"),
+            "--trusted-proxy",
+            "127.0.0.1/32",
+            "--no-proxy-socket",
+            "--admin-socket",
+            &admin_sock.to_string_lossy(),
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+        ])
+        .env("CHOBITS_WORKER_TOKEN_FILE", &tok_file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let px_addr: SocketAddr = format!("127.0.0.1:{px_port}").parse().unwrap();
+    let mut ready = false;
+    for _ in 0..60 {
+        if admin_sock.exists() && tokio::net::TcpStream::connect(px_addr).await.is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "chobits serve did not become ready with admin.sock");
+
+    let mode = std::fs::metadata(&admin_sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "admin.sock must have strict 0600 permissions (got {mode:o})");
+
+    // `chobits peer list` succeeds over `admin.sock` with zero OIDC user accounts.
+    let peer_list_out = tokio::process::Command::new(bin)
+        .args(["peer", "list", "--admin-socket", &admin_sock.to_string_lossy()])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        peer_list_out.status.success(),
+        "chobits peer list failed: {}",
+        String::from_utf8_lossy(&peer_list_out.stderr)
+    );
+    let peer_list_json: Value = serde_json::from_slice(&peer_list_out.stdout).unwrap();
+    assert_eq!(peer_list_json, json!([]));
+
+    // Map Alice over human proxy: initially `isSiteAdmin` is false and `/fed/v1/peers/pair` is 404 on web proxy.
+    let client = reqwest::Client::new();
+    let mapped: Value = client
+        .post(format!("http://{px_addr}/fed/v1/users/map"))
+        .header("X-Auth-Issuer", ISSUER)
+        .header("X-Auth-Subject", "alice-sub")
+        .json(&json!({ "local_name": "alice", "display_name": "Alice Console" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_addr = mapped["address"].as_str().unwrap().to_owned();
+
+    let boot_before: Value = client
+        .get(format!("http://{px_addr}/fed/v1/studio/bootstrap"))
+        .header("X-Auth-Issuer", ISSUER)
+        .header("X-Auth-Subject", "alice-sub")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot_before["isSiteAdmin"], false);
+
+    // Grant admin via `chobits configure --admin` while `chobits serve` is running (no restart).
+    let grant_out = tokio::process::Command::new(bin)
+        .args([
+            "configure",
+            "--domain",
+            "console.example.com",
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+            "--admin",
+            "alice",
+            "--non-interactive",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        grant_out.status.success(),
+        "chobits configure --admin failed: {}",
+        String::from_utf8_lossy(&grant_out.stderr)
+    );
+
+    let boot_after: Value = client
+        .get(format!("http://{px_addr}/fed/v1/studio/bootstrap"))
+        .header("X-Auth-Issuer", ISSUER)
+        .header("X-Auth-Subject", "alice-sub")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot_after["isSiteAdmin"], true);
+    let alice_identity = boot_after["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["address"] == alice_addr)
+        .unwrap();
+    assert_eq!(alice_identity["role"], "Site Admin");
+
+    // Manual peering endpoints remain unmounted (404) on the human web proxy even for site admins.
+    let web_peer_res = client
+        .post(format!("http://{px_addr}/fed/v1/peers/pair"))
+        .header("X-Auth-Issuer", ISSUER)
+        .header("X-Auth-Subject", "alice-sub")
+        .json(&json!({ "peerEndpoint": "https://other.example.com:8788" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_peer_res.status().as_u16(), 404);
+
+    let _ = srv.kill().await;
+    let _ = srv.wait().await;
 }
