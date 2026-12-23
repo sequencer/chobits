@@ -609,6 +609,8 @@ pub struct StudioIdentityDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_slot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator: Option<String>,
     #[serde(default)]
     pub archived: bool,
@@ -1104,6 +1106,10 @@ pub struct StudioBootstrapDto {
     pub sites: Vec<StudioSiteDto>,
     pub identities: Vec<StudioIdentityDto>,
     pub worker_resources: Vec<WorkerResourceDto>,
+    #[serde(default)]
+    pub worker_accounts: Vec<crate::federation::account_pool::WorkerAccountSlotDto>,
+    #[serde(default)]
+    pub teams: Vec<crate::federation::account_pool::StudioTeamDto>,
     pub projects: Vec<ProjectDto>,
     pub threads: Vec<ThreadDto>,
     #[serde(rename = "wikiByProject", alias = "wikisByProject")]
@@ -1265,6 +1271,10 @@ pub struct SpawnAgentReq {
     pub origin_thread_id: Option<String>,
     #[serde(default)]
     pub initial_policy: Option<AgentPolicyRule>,
+    #[serde(default, alias = "account_slot_id")]
+    pub account_slot_id: Option<String>,
+    #[serde(default, alias = "sponsored_by")]
+    pub sponsored_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2056,6 +2066,56 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
+            "UPDATE studio_teams SET creator_address = $1 WHERE site_id = $3 AND creator_address = $2",
+        )
+        .bind(&deleted_addr)
+        .bind(&canonical)
+        .bind(self.site_id())
+        .execute(&mut *tx)
+        .await?;
+        let team_member_rows = sqlx::query(
+            "SELECT m.team_id, m.address
+             FROM studio_team_members m
+             JOIN studio_teams t ON t.id = m.team_id
+             WHERE t.site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
+        .await?;
+        for tmr in team_member_rows {
+            let tid: String = tmr.get(0);
+            let maddr: String = tmr.get(1);
+            if Address::from_str(&maddr).is_ok_and(|a| same_account_id(&a, &target_addr)) {
+                sqlx::query("DELETE FROM studio_team_members WHERE team_id = $1 AND address = $2")
+                    .bind(&tid)
+                    .bind(&maddr)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        let owned_slots = sqlx::query(
+            "SELECT id, owner_address FROM fed_worker_accounts WHERE site_id = $1 AND origin_site = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *tx)
+        .await?;
+        for os in owned_slots {
+            let sid: String = os.get(0);
+            let oaddr: String = os.get(1);
+            if Address::from_str(&oaddr).is_ok_and(|a| same_account_id(&a, &target_addr)) {
+                sqlx::query(
+                    "UPDATE fed_worker_accounts
+                     SET owner_address = $3, health = 'logged_out', remaining_pct = 0.0, external_policy = 'local_only'
+                     WHERE site_id = $1 AND id = $2",
+                )
+                .bind(self.site_id())
+                .bind(&sid)
+                .bind(&deleted_addr)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        sqlx::query(
             "UPDATE studio_approval_history SET approver_address = $1 WHERE site_id = $3 AND approver_address = $2",
         )
         .bind(&deleted_addr)
@@ -2207,6 +2267,8 @@ impl FederationEngine {
         let sites = self.list_studio_sites().await?;
         let mut identities = self.list_studio_identities(workers).await?;
         let worker_resources = self.list_studio_worker_resources(workers).await?;
+        let worker_accounts = self.list_worker_account_slots(viewer).await?;
+        let teams = self.list_studio_teams(viewer).await?;
         let projects = self.list_visible_projects(viewer).await?;
         let threads = self.list_visible_threads(viewer).await?;
         let visible_thread_ids: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
@@ -2262,6 +2324,8 @@ impl FederationEngine {
             sites,
             identities,
             worker_resources,
+            worker_accounts,
+            teams,
             projects,
             threads,
             wikis_by_project,
@@ -2343,6 +2407,14 @@ impl FederationEngine {
         {
             let redacted = self.redact_identity_for_viewer(viewer, identity).await?;
             ev.payload = serde_json::to_value(redacted).unwrap_or(Value::Null);
+        } else if ev.kind == "worker_accounts_updated" {
+            if let Ok(accounts) = self.list_worker_account_slots(viewer).await {
+                ev.payload = json!({ "accounts": accounts });
+            }
+        } else if ev.kind == "teams_updated" {
+            if let Ok(teams) = self.list_studio_teams(viewer).await {
+                ev.payload = json!({ "teams": teams });
+            }
         }
         Ok(ev)
     }
@@ -2531,6 +2603,7 @@ impl FederationEngine {
                         reasoning_effort: None,
                         status: if archived { "archived".into() } else { "online".into() },
                         worker_address: None,
+                        account_slot_id: None,
                         creator: None,
                         archived,
                         archived_at,
@@ -2582,6 +2655,7 @@ impl FederationEngine {
                 reasoning_effort: None,
                 status: if archived { "archived".into() } else { "online".into() },
                 worker_address: None,
+                account_slot_id: None,
                 creator: None,
                 archived,
                 archived_at,
@@ -2654,7 +2728,7 @@ impl FederationEngine {
             "SELECT a.address, a.name, a.display_name, a.worker_address, a.harness,
                     a.workspace_id, a.model, a.reasoning_effort, a.sandbox_mode,
                     a.permission_policy_version, a.creator_address, a.origin_thread_id,
-                    a.archived, a.archived_at, t.iid, t.title
+                    a.archived, a.archived_at, t.iid, t.title, a.account_slot_id
              FROM studio_agents a
              LEFT JOIN studio_threads t ON t.id = a.origin_thread_id
              WHERE a.site_id = $1
@@ -2681,6 +2755,7 @@ impl FederationEngine {
             let archived_at: Option<String> = row.get(13);
             let origin_thread_iid: Option<i64> = row.get(14);
             let origin_thread_title: Option<String> = row.get(15);
+            let account_slot_id: String = row.get::<String, _>(16).trim().to_owned();
 
             let Ok(addr) = Address::from_str(&addr_str) else {
                 continue;
@@ -2732,6 +2807,7 @@ impl FederationEngine {
                     reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
                     status: status.into(),
                     worker_address: (!worker_address.is_empty()).then_some(worker_address),
+                    account_slot_id: (!account_slot_id.is_empty()).then_some(account_slot_id),
                     creator: (!creator_address.is_empty()).then_some(creator_address),
                     archived,
                     archived_at,
@@ -2822,6 +2898,13 @@ impl FederationEngine {
                     worker_address: caps
                         .get("workerAddress")
                         .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    account_slot_id: caps
+                        .get("accountSlotId")
+                        .or_else(|| caps.get("account_slot_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_owned),
                     creator: caps
                         .get("creator")
@@ -3079,7 +3162,7 @@ impl FederationEngine {
     // Agent Spawn, Edit, Rename, Archive/Unarchive & Explicit DELETE (§1.5.3-1.5.5)
     // ========================================================================
 
-    async fn resolve_local_worker_spec(
+    pub(crate) async fn resolve_local_worker_spec(
         &self,
         worker_addr_raw: &str,
         workers: Option<&WorkerSupervisorSnapshot>,
@@ -3099,6 +3182,7 @@ impl FederationEngine {
         &self,
         tx: &mut SqliteConnection,
         actor: &Actor,
+        sponsored_by: Option<&Address>,
         worker_addr: &Address,
         now: DateTime<Utc>,
     ) -> FedResult<()> {
@@ -3143,6 +3227,13 @@ impl FederationEngine {
         if matches_allow {
             return Ok(());
         }
+        if let Some(sponsor) = sponsored_by
+            && _sharable
+            && sponsor.site == actor.address.site
+            && allow.iter().any(|p| sponsor.matches_acl_pattern(p))
+        {
+            return Ok(());
+        }
 
         let has_share = self
             .has_active_local_gate_share_tx(&mut *tx, worker_addr, &actor.address, now)
@@ -3180,7 +3271,7 @@ impl FederationEngine {
     pub async fn spawn_studio_agent_with_idempotency(
         &self,
         actor: &Actor,
-        req: SpawnAgentReq,
+        mut req: SpawnAgentReq,
         workers: Option<&WorkerSupervisorSnapshot>,
         idempotency_key: Option<&str>,
     ) -> FedResult<StudioIdentityDto> {
@@ -3189,6 +3280,8 @@ impl FederationEngine {
                 "Only authenticated humans can spawn agent accounts".into(),
             ));
         }
+        // Never trust client-supplied sponsoredBy on human /fed/v1/studio/agents.
+        req.sponsored_by = None;
         let idem_key = validate_idempotency_key_header(idempotency_key)?;
         let worker_addr_raw = req.worker_address.trim();
         if worker_addr_raw.is_empty() {
@@ -3212,6 +3305,7 @@ impl FederationEngine {
         self.spawn_local_agent_inner(
             actor,
             req,
+            None,
             workers,
             idem_key.as_deref(),
             "/fed/v1/studio/agents",
@@ -3223,6 +3317,7 @@ impl FederationEngine {
         &self,
         actor: &Actor,
         req: SpawnAgentReq,
+        sponsored_by: Option<Address>,
         workers: Option<&WorkerSupervisorSnapshot>,
         idempotency_key: Option<&str>,
         endpoint: &str,
@@ -3232,6 +3327,7 @@ impl FederationEngine {
         let now_str = dt_to_iso(now_dt);
 
         let intent_hash = canonical_hash(&json!({
+            "account_slot_id": req.account_slot_id,
             "actor": actor.address.as_canonical(),
             "display_name": req.display_name,
             "initial_policy": req.initial_policy,
@@ -3377,9 +3473,32 @@ impl FederationEngine {
             }
         }
 
-        // Enforce worker spawn policy & worker_ceiling (§1.5.3).
-        self.evaluate_worker_spawn_policy_tx(&mut *tx, actor, &worker_addr_parsed, now_dt)
+        // Enforce worker spawn policy, account slot pool selection/authorization & worker_ceiling (§1.5.3).
+        self.evaluate_worker_spawn_policy_tx(
+            &mut *tx,
+            actor,
+            sponsored_by.as_ref(),
+            &worker_addr_parsed,
+            now_dt,
+        )
+        .await?;
+
+        let selected_slot = self
+            .select_or_validate_slot_for_spawn_tx(
+                &mut *tx,
+                &actor.address,
+                sponsored_by.as_ref(),
+                &worker_addr_parsed,
+                &harness,
+                req.account_slot_id.as_deref(),
+                false,
+                now_dt,
+            )
             .await?;
+        let bound_slot_id = selected_slot
+            .as_ref()
+            .map(|s| s.slot_id.clone())
+            .unwrap_or_default();
 
         let ceiling = crate::federation::gate::resolve_worker_ceiling(
             worker_res.permission.as_deref(),
@@ -3404,9 +3523,9 @@ impl FederationEngine {
                 (address, site_id, agent_id, name, display_name, worker_address, harness,
                  workspace_id, model, reasoning_effort, sandbox_mode,
                  permission_policy_version, permission_updated_at,
-                 creator_address, origin_thread_id, archived, archived_at, archived_by,
+                 creator_address, account_slot_id, origin_thread_id, archived, archived_at, archived_by,
                  created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, 0, NULL, NULL, $15, $15)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, $15, 0, NULL, NULL, $16, $16)",
         )
         .bind(&canonical)
         .bind(self.site_id())
@@ -3421,6 +3540,7 @@ impl FederationEngine {
         .bind(&sandbox_mode)
         .bind(now_ms)
         .bind(&creator_addr)
+        .bind(&bound_slot_id)
         .bind(&origin_thread_id)
         .bind(&now_str)
         .execute(&mut *tx)
@@ -3438,6 +3558,7 @@ impl FederationEngine {
             "reasoningEffort": (!reasoning_effort.is_empty()).then_some(&reasoning_effort),
             "sandboxMode": (!sandbox_mode.is_empty()).then_some(&sandbox_mode),
             "workerAddress": worker_address,
+            "accountSlotId": (!bound_slot_id.is_empty()).then_some(&bound_slot_id),
             "workspaceId": workspace_id,
             "creator": creator_addr,
             "displayName": display_name,
@@ -3608,6 +3729,7 @@ impl FederationEngine {
             reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort.clone()),
             status: "online".into(),
             worker_address: Some(worker_address.clone()),
+            account_slot_id: (!bound_slot_id.is_empty()).then_some(bound_slot_id.clone()),
             creator: Some(creator_addr.clone()),
             archived: false,
             archived_at: None,
@@ -3670,12 +3792,44 @@ impl FederationEngine {
                     "Remote site '{remote_site}' is not paired and pinned"
                 ))
             })?;
+
+        // Evaluate mirrored peer-delegated slots on this site (e.g. bob@siteB's sub-policy)
+        // and stamp `accountSlotId` + `sponsoredBy = custodian` if delegated.
+        let mut forwarded_req = req.clone();
+        forwarded_req.sponsored_by = None;
+        {
+            let mut conn = self.db.pool().acquire().await?;
+            if let Some(selected) = self
+                .select_or_validate_slot_for_spawn_tx(
+                    &mut conn,
+                    &actor.address,
+                    None,
+                    worker_addr,
+                    worker_addr.short_name(),
+                    req.account_slot_id.as_deref(),
+                    true,
+                    Utc::now(),
+                )
+                .await?
+            {
+                forwarded_req.account_slot_id = Some(selected.slot_id);
+                if let Some(cust) = selected.custodian_address
+                    && !same_account_id(&cust, &actor.address)
+                {
+                    forwarded_req.sponsored_by = Some(cust.as_canonical());
+                }
+            }
+        }
+
         let client = self.http_client_for_pinned_peer(remote_site).await?;
         let url = format!("{}/fed/v1/peer/agents/spawn", pinned.endpoint.trim_end_matches('/'));
-        let mut builder = client.post(&url).json(&json!({
-            "actor": actor.address,
-            "req": req,
-        }));
+        let mut builder = client
+            .post(&url)
+            .header("x-chobits-peer-site", self.site_id())
+            .json(&json!({
+                "actor": actor.address,
+                "req": forwarded_req,
+            }));
         if let Some(key) = idempotency_key {
             builder = builder.header("Idempotency-Key", key);
         }
@@ -3690,6 +3844,44 @@ impl FederationEngine {
         }
         let identity: StudioIdentityDto = serde_json::from_str(&text)
             .map_err(|e| FedError::Internal(anyhow::anyhow!("Invalid remote spawn response: {e}")))?;
+
+        // Cache remote spawned agent (including accountSlotId) in local directory cache so outbound
+        // messages from this site know which delegated slot to sponsor against.
+        if let Ok(parsed_addr) = Address::from_str(&identity.address) {
+            let caps = json!({
+                "harness": identity.harness,
+                "model": identity.model,
+                "reasoningEffort": identity.reasoning_effort,
+                "sandboxMode": identity.sandbox_mode,
+                "workerAddress": identity.worker_address,
+                "accountSlotId": identity.account_slot_id,
+                "workspaceId": identity.workspace_id,
+                "creator": identity.creator,
+                "displayName": identity.display_name,
+            });
+            let _ = sqlx::query(
+                "INSERT INTO fed_directory_resources
+                    (site_id, address, resource_site, kind, description, capabilities,
+                     site_endpoint, site_public_key, blocked, refreshed_at)
+                 VALUES ($1, $2, $3, 'conversation', $4, $5, $6, $7, 0, $8)
+                 ON CONFLICT (site_id, address) DO UPDATE SET
+                    description = excluded.description,
+                    capabilities = excluded.capabilities,
+                    site_endpoint = excluded.site_endpoint,
+                    site_public_key = excluded.site_public_key,
+                    refreshed_at = excluded.refreshed_at",
+            )
+            .bind(self.site_id())
+            .bind(parsed_addr.as_canonical())
+            .bind(remote_site)
+            .bind(&identity.display_name)
+            .bind(to_json(&caps)?)
+            .bind(&pinned.endpoint)
+            .bind(&pinned.public_key_b64)
+            .bind(dt_to_ms(Utc::now()))
+            .execute(self.db.pool())
+            .await;
+        }
         Ok(identity)
     }
 
@@ -3771,10 +3963,34 @@ impl FederationEngine {
                 self.site_id()
             )));
         }
+        let sponsored_by = if let Some(ref sp_raw) = req.sponsored_by
+            && !sp_raw.trim().is_empty()
+        {
+            let sp = Address::from_str(sp_raw.trim())
+                .map_err(|e| FedError::BadRequest(format!("Invalid sponsoredBy address: {e}")))?;
+            if !sp.is_account() || sp.site != actor_addr.site {
+                return Err(FedError::Forbidden(format!(
+                    "sponsoredBy '{}' must be a valid account on caller site '{}'",
+                    sp, actor_addr.site
+                )));
+            }
+            if let Some(ps) = peer_site
+                && sp.site != ps
+            {
+                return Err(FedError::Forbidden(format!(
+                    "Verified SPIFFE site '{ps}' cannot sponsor for '{}'",
+                    sp
+                )));
+            }
+            Some(sp)
+        } else {
+            None
+        };
         let workers = self.worker_supervisor_snapshot().await;
         self.spawn_local_agent_inner(
             &actor,
             req,
+            sponsored_by,
             workers.as_ref(),
             idempotency_key,
             "/fed/v1/peer/agents/spawn",
@@ -8205,6 +8421,7 @@ impl FederationEngine {
                         reasoning_effort: None,
                         status: "online".into(),
                         worker_address: None,
+                        account_slot_id: None,
                         creator: None,
                         archived: false,
                         archived_at: None,
@@ -10276,6 +10493,18 @@ impl FederationEngine {
         if !viewer.is_human {
             return Ok(false);
         }
+        if ev.kind == "worker_login_updated" {
+            let is_creator = ev
+                .payload
+                .get("creatorAddress")
+                .and_then(Value::as_str)
+                .and_then(|s| Address::from_str(s).ok())
+                .is_some_and(|c| same_account_id(&c, &viewer.address));
+            if is_creator {
+                return Ok(true);
+            }
+            return self.is_site_admin_async(viewer).await;
+        }
         let access = self
             .studio_read_access(viewer, ev.thread_id.as_deref(), ev.project_id.as_deref())
             .await?;
@@ -10776,6 +11005,7 @@ mod tests {
             reasoning_effort: None,
             status: "active".to_owned(),
             worker_address: None,
+            account_slot_id: None,
             creator: None,
             archived: false,
             archived_at: None,
@@ -11200,6 +11430,8 @@ mod tests {
             sandbox_mode: Some("read-only".into()),
             origin_thread_id: None,
             initial_policy: None,
+            account_slot_id: None,
+            sponsored_by: None,
         };
         let spawned = engine
             .spawn_studio_agent_with_idempotency(&owner, spawn_req.clone(), None, Some("k-1"))

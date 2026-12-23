@@ -49,6 +49,7 @@ export interface Identity {
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
   status: 'online' | 'idle' | 'busy' | 'archived';
   workerAddress?: string;
+  accountSlotId?: string;
   workspaceId?: string;
   permissionPolicyVersion?: number;
   creator?: string;
@@ -93,6 +94,7 @@ export interface SpawnAgentInput {
   name?: string;
   displayName?: string;
   workerAddress: string;
+  accountSlotId?: string;
   model?: string;
   reasoningEffort?: string;
   sandboxMode?: string;
@@ -437,4 +439,85 @@ export interface UserPreferences {
   locale: 'zh-CN' | 'en';
   editorWordWrap: boolean;
   compareSideBySide: boolean;
+}
+
+export type SlotHealth = 'ready' | 'exhausted' | 'auth_expired' | 'logged_out';
+export type SlotLocalPolicy = 'owner_only' | 'allow_borrow' | 'allow_team' | 'allow_global';
+export type SlotExternalPolicy = 'local_only' | 'share_control';
+
+export interface SlotPeerDelegation {
+  peerSiteId: string;
+  custodianAddress: string;
+}
+
+export interface WorkerAccountSlot {
+  id: string;
+  resourceAddress: string;
+  originSite: string;
+  workerAddress: string;
+  harness: string;
+  ownerAddress: string;
+  custodianAddress?: string | null;
+  label: string;
+  health: SlotHealth;
+  remainingPct: number;
+  resetAt?: string | null;
+  quotaHint?: string | null;
+  localPolicy: SlotLocalPolicy;
+  teamIds: string[];
+  externalPolicy: SlotExternalPolicy;
+  delegations: SlotPeerDelegation[];
+  activeTurnCount: number;
+  boundAgentCount: number;
+  viewerAccess: 'allow' | 'borrowable' | 'denied';
+  canManagePolicy: boolean;
+  canLogout: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StudioTeamMember {
+  address: string;
+  role: 'member' | 'admin';
+  addedAt: string;
+}
+
+export interface StudioTeam {
+  id: string;
+  siteId: string;
+  name: string;
+  description: string;
+  creatorAddress: string;
+  members: StudioTeamMember[];
+  canManage: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkerLoginScreenSnapshot {
+  cols: number;
+  rows: number;
+  visibleLines: string[];
+  visibleText: string;
+  cursorRow: number;
+  cursorCol: number;
+  title?: string | null;
+  altScreen: boolean;
+  exited?: number | null;
+}
+
+export interface WorkerLoginSession {
+  id: string;
+  workerAddress: string;
+  harness: string;
+  creatorAddress: string;
+  targetSlotId: string;
+  isRelogin: boolean;
+  label: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+  screen?: WorkerLoginScreenSnapshot | null;
+  error?: string | null;
+  committedSlot?: WorkerAccountSlot | null;
+  createdAt: string;
+  expiresAt: string;
 }

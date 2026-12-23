@@ -4,8 +4,9 @@ pub use crate::federation::types::SignedReceipt;
 use crate::federation::types::{
     Address, AttachmentManifest, AttachmentUpload, CheckpointRequest, DeliveryReceipt,
     ENVELOPE_VERSION, Envelope, MessageKind, Payload, PeerControlPayload, PeerPairAckPayload,
-    PeerPairRequestPayload, SignedEnvelope, SignedPeerControl, SignedPeerPair, SignedPeerPairAck,
-    WorkerStatusEvent, derive_site_uuid, derive_uuid_v8,
+    PeerPairRequestPayload, PeerSlotSyncPayload, SignedEnvelope, SignedPeerControl,
+    SignedPeerPair, SignedPeerPairAck, SignedPeerSlotSync, WorkerStatusEvent, derive_site_uuid,
+    derive_uuid_v8,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -21,6 +22,7 @@ pub const ENVELOPE_CONTEXT: &[u8] = b"chobits/envelope/v2";
 pub const RECEIPT_CONTEXT: &[u8] = b"chobits/receipt/v2";
 pub const CONTROL_CONTEXT: &[u8] = b"chobits/control/v2";
 pub const PAIR_CONTEXT: &[u8] = b"chobits/pair/v2";
+pub const SLOT_SYNC_CONTEXT: &[u8] = b"chobits/slot-sync/v2";
 
 /// RFC 7493 I-JSON IEEE-754 safe integer bounds `[-(2^53 - 1), 2^53 - 1]`.
 pub const MAX_SAFE_INTEGER: i128 = (1i128 << 53) - 1;
@@ -221,6 +223,25 @@ impl SiteIdentity {
         Ok(SignedPeerPairAck {
             payload,
             signature_b64: self.sign(&canonical, PAIR_CONTEXT)?,
+        })
+    }
+
+    /// Sign a `PeerSlotSyncPayload` under `"chobits/slot-sync/v2"`.
+    pub fn sign_peer_slot_sync(&self, payload: PeerSlotSyncPayload) -> Result<SignedPeerSlotSync> {
+        anyhow::ensure!(
+            payload.version == ENVELOPE_VERSION,
+            "PeerSlotSync version must be {ENVELOPE_VERSION}"
+        );
+        anyhow::ensure!(
+            payload.origin_site == self.site_id,
+            "Cannot sign slot sync for {} with key for {}",
+            payload.origin_site,
+            self.site_id
+        );
+        let canonical = canonical_bytes(&payload)?;
+        Ok(SignedPeerSlotSync {
+            payload,
+            signature_b64: self.sign(&canonical, SLOT_SYNC_CONTEXT)?,
         })
     }
 }
@@ -461,6 +482,44 @@ pub fn verify_signed_peer_pair_ack_verbatim(
         "PeerPairAck site_uuid {} does not match public key derivation {}",
         payload.site_uuid,
         expected_uuid
+    );
+    Ok(payload)
+}
+
+/// Verify a `SignedPeerSlotSync` against the origin site's ML-DSA-44 public key (`chobits/slot-sync/v2`).
+pub fn verify_signed_peer_slot_sync(
+    signed: &SignedPeerSlotSync,
+    public_key_b64: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        signed.payload.version == ENVELOPE_VERSION,
+        "Unsupported PeerSlotSync version: {}",
+        signed.payload.version
+    );
+    verify_signature(
+        public_key_b64,
+        &signed.signature_b64,
+        &canonical_bytes(&signed.payload)?,
+        SLOT_SYNC_CONTEXT,
+    )
+    .context("PeerSlotSync signature verification failed")
+}
+
+/// Verify a `SignedPeerSlotSync` directly from its verbatim wire JSON substring.
+pub fn verify_signed_peer_slot_sync_verbatim(
+    raw_payload_json: &str,
+    signature_b64: &str,
+    public_key_b64: &str,
+) -> Result<PeerSlotSyncPayload> {
+    let canonical = canonical_bytes_from_json_str(raw_payload_json)?;
+    verify_signature(public_key_b64, signature_b64, &canonical, SLOT_SYNC_CONTEXT)
+        .context("PeerSlotSync signature verification failed")?;
+    let payload: PeerSlotSyncPayload =
+        serde_json::from_str(raw_payload_json).context("Deserializing PeerSlotSyncPayload")?;
+    anyhow::ensure!(
+        payload.version == ENVELOPE_VERSION,
+        "Unsupported PeerSlotSync version: {}",
+        payload.version
     );
     Ok(payload)
 }

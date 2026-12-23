@@ -948,6 +948,8 @@ pub struct ClaimedTurn {
     pub harness_binding: HarnessBinding,
     pub agent_token: String,
     pub lease_expires_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_slot_id: Option<String>,
 }
 
 /// Common v1 Working-Status Event ABI emitted by workers and rendered by Studio UI.
@@ -1264,6 +1266,36 @@ pub struct SignedPeerPairAck {
     pub signature_b64: String,
 }
 
+/// Unsigned peer worker account slot sync payload signed under `"chobits/slot-sync/v2"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerSlotSyncPayload {
+    pub version: u32,
+    pub action_id: Uuid,
+    pub origin_site: String,
+    pub target_site: String,
+    pub slot_id: String,
+    pub action: String,
+    pub worker_address: String,
+    pub harness: String,
+    pub owner_address: String,
+    pub custodian_address: String,
+    pub label: String,
+    pub health: String,
+    pub remaining_pct: f64,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+    #[serde(default)]
+    pub quota_hint: Option<String>,
+    pub issued_at: DateTime<Utc>,
+}
+
+/// Signed peer worker account slot sync (`POST /fed/v1/peer/worker-accounts/sync`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignedPeerSlotSync {
+    pub payload: PeerSlotSyncPayload,
+    pub signature_b64: String,
+}
+
 /// Peer inbox envelope delivery payload (`POST /fed/v1/inbox`, §4.1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInboxPayload {
@@ -1371,6 +1403,10 @@ pub enum FedError {
         details: Value,
     },
     Forbidden(String),
+    ForbiddenWithDetails {
+        message: String,
+        details: Value,
+    },
     NotFound(String),
     Conflict {
         message: String,
@@ -1384,6 +1420,13 @@ pub enum FedError {
 impl FedError {
     pub fn unauthorized_with_details(message: impl Into<String>, details: Value) -> Self {
         Self::UnauthorizedWithDetails {
+            message: message.into(),
+            details,
+        }
+    }
+
+    pub fn forbidden_with_details(message: impl Into<String>, details: Value) -> Self {
+        Self::ForbiddenWithDetails {
             message: message.into(),
             details,
         }
@@ -1407,7 +1450,7 @@ impl FedError {
         match self {
             Self::BadRequest(_) => 400,
             Self::Unauthorized(_) | Self::UnauthorizedWithDetails { .. } => 401,
-            Self::Forbidden(_) => 403,
+            Self::Forbidden(_) | Self::ForbiddenWithDetails { .. } => 403,
             Self::NotFound(_) => 404,
             Self::Conflict { .. } => 409,
             Self::PayloadTooLarge(_) => 413,
@@ -1425,7 +1468,8 @@ impl FedError {
             | Self::PayloadTooLarge(m)
             | Self::Unavailable(m) => (m.clone(), None),
             Self::Conflict { message, details } => (message.clone(), details.clone()),
-            Self::UnauthorizedWithDetails { message, details } => {
+            Self::UnauthorizedWithDetails { message, details }
+            | Self::ForbiddenWithDetails { message, details } => {
                 (message.clone(), Some(details.clone()))
             }
             Self::Internal(e) => (format!("{e:#}"), None),
@@ -1444,7 +1488,9 @@ impl fmt::Display for FedError {
             Self::BadRequest(m) => write!(f, "bad request: {m}"),
             Self::Unauthorized(m)
             | Self::UnauthorizedWithDetails { message: m, .. } => write!(f, "unauthorized: {m}"),
-            Self::Forbidden(m) => write!(f, "forbidden: {m}"),
+            Self::Forbidden(m) | Self::ForbiddenWithDetails { message: m, .. } => {
+                write!(f, "forbidden: {m}")
+            }
             Self::NotFound(m) => write!(f, "not found: {m}"),
             Self::Conflict { message, .. } => write!(f, "conflict: {message}"),
             Self::PayloadTooLarge(m) => write!(f, "payload too large: {m}"),

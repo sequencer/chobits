@@ -1,0 +1,479 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import { StudioProvider } from '../api/studioStore';
+import { I18nProvider } from '../i18n';
+import {
+  SpawnAgentFields,
+  getMatchingWorkerAccountSlots,
+  isSlotSelectableForSpawn,
+} from '../features/modals/SpawnAgentModal';
+import type {
+  Identity,
+  SiteInfo,
+  StudioTeam,
+  WorkerAccountSlot,
+  WorkerLoginSession,
+  WorkerResource,
+} from '../types/models';
+import { TeamsSection } from './TeamsSection';
+import {
+  WebCliLoginModal,
+  extractDeviceCodes,
+  extractLoginUrls,
+  mapKeyboardEventToLoginInput,
+} from './WebCliLoginModal';
+import { WorkerAccountsSection } from './WorkerAccountsSection';
+
+const TEST_SITES: SiteInfo[] = [
+  {
+    id: 'site-a',
+    label: 'Site A',
+    trustDomain: 'spiffe://site-a.local',
+    subnet: '10.0.1.0/24',
+    transport: 'mTLS',
+    status: 'online',
+  },
+  {
+    id: 'site-b',
+    label: 'Site B',
+    trustDomain: 'spiffe://site-b.local',
+    subnet: '10.0.2.0/24',
+    transport: 'mTLS',
+    status: 'online',
+  },
+];
+
+const TEST_IDENTITIES: Identity[] = [
+  {
+    address: 'alice@site-a~11111111-2222-4333-8444-555555555555',
+    name: 'alice',
+    site: 'site-a',
+    kind: 'human',
+    displayName: 'Alice',
+    role: 'Engineer',
+    status: 'online',
+  },
+  {
+    address: 'carol@site-a~33333333-2222-4333-8444-555555555555',
+    name: 'carol',
+    site: 'site-a',
+    kind: 'human',
+    displayName: 'Carol',
+    role: 'Engineer',
+    status: 'online',
+  },
+  {
+    address: 'bob@site-b~22222222-3333-4444-8555-666666666666',
+    name: 'bob',
+    site: 'site-b',
+    kind: 'human',
+    displayName: 'Bob',
+    role: 'Partner Lead',
+    status: 'online',
+  },
+];
+
+const TEST_WORKERS: WorkerResource[] = [
+  {
+    id: 'w-codex',
+    address: 'codex@site-a',
+    name: 'Codex Local',
+    site: 'site-a',
+    harness: 'codex',
+    defaultModel: 'gpt-5.3-codex',
+    status: 'online',
+    description: 'Local Codex worker',
+    owners: ['alice@site-a~11111111-2222-4333-8444-555555555555'],
+    sharable: true,
+  },
+  {
+    id: 'w-agy-b',
+    address: 'agy@site-b',
+    name: 'AGY Remote',
+    site: 'site-b',
+    harness: 'agy',
+    defaultModel: 'gemini-pro',
+    status: 'online',
+    description: 'Remote AGY worker',
+    owners: ['bob@site-b~22222222-3333-4444-8555-666666666666'],
+    sharable: true,
+  },
+];
+
+const TEST_TEAMS: StudioTeam[] = [
+  {
+    id: 'team-rtl',
+    siteId: 'site-a',
+    name: 'rtl-core',
+    description: 'Core RTL verification team',
+    creatorAddress: 'alice@site-a~11111111-2222-4333-8444-555555555555',
+    members: [
+      {
+        address: 'alice@site-a~11111111-2222-4333-8444-555555555555',
+        role: 'admin',
+        addedAt: '2026-12-23T00:00:00Z',
+      },
+    ],
+    canManage: true,
+    createdAt: '2026-12-23T00:00:00Z',
+    updatedAt: '2026-12-23T00:00:00Z',
+  },
+  {
+    id: 'team-ro',
+    siteId: 'site-a',
+    name: 'readonly-team',
+    description: 'Managed by someone else',
+    creatorAddress: 'carol@site-a~33333333-2222-4333-8444-555555555555',
+    members: [
+      {
+        address: 'carol@site-a~33333333-2222-4333-8444-555555555555',
+        role: 'admin',
+        addedAt: '2026-12-23T00:00:00Z',
+      },
+    ],
+    canManage: false,
+    createdAt: '2026-12-23T00:00:00Z',
+    updatedAt: '2026-12-23T00:00:00Z',
+  },
+];
+
+const TEST_SLOTS: WorkerAccountSlot[] = [
+  {
+    id: 'slot-owned-team',
+    resourceAddress: 'slot-slot-owned-team@site-a',
+    originSite: 'site-a',
+    workerAddress: 'codex@site-a',
+    harness: 'codex',
+    ownerAddress: 'alice@site-a~11111111-2222-4333-8444-555555555555',
+    custodianAddress: null,
+    label: 'alice-pro',
+    health: 'ready',
+    remainingPct: 84,
+    resetAt: null,
+    quotaHint: '5h: 84% · 7d: 92%',
+    localPolicy: 'allow_team',
+    teamIds: ['team-rtl'],
+    externalPolicy: 'share_control',
+    delegations: [
+      {
+        peerSiteId: 'site-b',
+        custodianAddress: 'bob@site-b~22222222-3333-4444-8555-666666666666',
+      },
+    ],
+    activeTurnCount: 1,
+    boundAgentCount: 3,
+    viewerAccess: 'allow',
+    canManagePolicy: true,
+    canLogout: true,
+    createdAt: '2026-12-23T00:00:00Z',
+    updatedAt: '2026-12-23T01:00:00Z',
+  },
+  {
+    id: 'slot-owner-only',
+    resourceAddress: 'slot-slot-owner-only@site-a',
+    originSite: 'site-a',
+    workerAddress: 'codex@site-a',
+    harness: 'codex',
+    ownerAddress: 'carol@site-a~33333333-2222-4333-8444-555555555555',
+    custodianAddress: null,
+    label: 'carol-private',
+    health: 'ready',
+    remainingPct: 95,
+    resetAt: null,
+    quotaHint: null,
+    localPolicy: 'owner_only',
+    teamIds: [],
+    externalPolicy: 'local_only',
+    delegations: [],
+    activeTurnCount: 0,
+    boundAgentCount: 1,
+    viewerAccess: 'denied',
+    canManagePolicy: false,
+    canLogout: false,
+    createdAt: '2026-12-23T00:00:00Z',
+    updatedAt: '2026-12-23T01:00:00Z',
+  },
+  {
+    id: 'slot-borrowable',
+    resourceAddress: 'slot-slot-borrowable@site-a',
+    originSite: 'site-a',
+    workerAddress: 'codex@site-a',
+    harness: 'codex',
+    ownerAddress: 'carol@site-a~33333333-2222-4333-8444-555555555555',
+    custodianAddress: null,
+    label: 'carol-shared',
+    health: 'ready',
+    remainingPct: 62,
+    resetAt: null,
+    quotaHint: null,
+    localPolicy: 'allow_borrow',
+    teamIds: [],
+    externalPolicy: 'local_only',
+    delegations: [],
+    activeTurnCount: 0,
+    boundAgentCount: 0,
+    viewerAccess: 'borrowable',
+    canManagePolicy: false,
+    canLogout: false,
+    createdAt: '2026-12-23T00:00:00Z',
+    updatedAt: '2026-12-23T01:00:00Z',
+  },
+  {
+    id: 'slot-exhausted',
+    resourceAddress: 'slot-slot-exhausted@site-a',
+    originSite: 'site-a',
+    workerAddress: 'codex@site-a',
+    harness: 'codex',
+    ownerAddress: 'alice@site-a~11111111-2222-4333-8444-555555555555',
+    custodianAddress: null,
+    label: 'alice-backup',
+    health: 'exhausted',
+    remainingPct: 0,
+    resetAt: '2026-12-23T20:00:00Z',
+    quotaHint: '0% left',
+    localPolicy: 'allow_global',
+    teamIds: [],
+    externalPolicy: 'local_only',
+    delegations: [],
+    activeTurnCount: 0,
+    boundAgentCount: 2,
+    viewerAccess: 'allow',
+    canManagePolicy: true,
+    canLogout: true,
+    createdAt: '2026-12-23T00:00:00Z',
+    updatedAt: '2026-12-23T01:00:00Z',
+  },
+  {
+    id: 'slot-delegated',
+    resourceAddress: 'slot-slot-delegated@site-b',
+    originSite: 'site-b',
+    workerAddress: 'agy@site-b',
+    harness: 'agy',
+    ownerAddress: 'bob@site-b~22222222-3333-4444-8555-666666666666',
+    custodianAddress: 'alice@site-a~11111111-2222-4333-8444-555555555555',
+    label: 'bob-delegated-agy',
+    health: 'ready',
+    remainingPct: 77,
+    resetAt: null,
+    quotaHint: null,
+    localPolicy: 'allow_borrow',
+    teamIds: [],
+    externalPolicy: 'local_only',
+    delegations: [],
+    activeTurnCount: 0,
+    boundAgentCount: 0,
+    viewerAccess: 'allow',
+    canManagePolicy: true,
+    canLogout: false,
+    createdAt: '2026-12-23T00:00:00Z',
+    updatedAt: '2026-12-23T01:00:00Z',
+  },
+];
+
+const BASE_BOOTSTRAP = {
+  viewer: 'alice@site-a~11111111-2222-4333-8444-555555555555',
+  peeringEnabled: true,
+  sites: TEST_SITES,
+  identities: TEST_IDENTITIES,
+  workerResources: TEST_WORKERS,
+  workerAccounts: TEST_SLOTS,
+  teams: TEST_TEAMS,
+  projects: [],
+  threads: [],
+};
+
+describe('WorkerAccountsSection & TeamsSection', () => {
+  it('renders account slots with remainingPct meters, owner/custodian badges, 4-tier policy selector, and strict borrow button visibility', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
+          <WorkerAccountsSection query="" onOpenLogin={vi.fn()} />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    // Login account bar for local workers
+    expect(html).toContain('data-testid="login-account-btn"');
+    expect(html).toContain('Codex Local (codex@site-a)');
+
+    // Owned slot: remainingPct, 4-tier policy selector, team checkbox, federation policy & delegation
+    expect(html).toContain('data-testid="worker-account-card-slot-owned-team"');
+    expect(html).toContain('84%');
+    expect(html).toContain('5h: 84% · 7d: 92%');
+    expect(html).toContain('data-testid="slot-local-policy-slot-owned-team"');
+    expect(html).toContain('value="owner_only"');
+    expect(html).toContain('value="allow_borrow"');
+    expect(html).toContain('value="allow_team"');
+    expect(html).toContain('value="allow_global"');
+    expect(html).toContain('rtl-core');
+    expect(html).toContain('data-testid="slot-external-policy-slot-owned-team"');
+    expect(html).toContain('site-b');
+
+    // Non-owner owner_only slot must NOT show Request Borrow button (zero gate spam)
+    expect(html).toContain('data-testid="worker-account-card-slot-owner-only"');
+    expect(html).not.toContain('data-testid="request-borrow-btn-slot-owner-only"');
+
+    // Non-owner allow_borrow slot MUST show Request Borrow button
+    expect(html).toContain('data-testid="request-borrow-btn-slot-borrowable"');
+
+    // Delegated remote slot renders custodian badge and does NOT expose home-site federation external policy
+    expect(html).toContain('data-testid="worker-account-card-slot-delegated"');
+    expect(html).toContain('bob-delegated-agy');
+    expect(html).not.toContain('data-testid="slot-external-policy-slot-delegated"');
+  });
+
+  it('renders TeamsSection with creation form and conditional member/delete management', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
+          <TeamsSection query="" />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    expect(html).toContain('data-testid="teams-section"');
+    expect(html).toContain('data-testid="create-team-btn"');
+    expect(html).toContain('data-testid="team-card-team-rtl"');
+    expect(html).toContain('rtl-core');
+    expect(html).toContain('Core RTL verification team');
+    // Manageable team includes same-site candidate Carol in dropdown
+    expect(html).toContain('Carol (@carol@site-a)');
+    // Read-only team renders card without delete controls
+    const roIdx = html.indexOf('data-testid="team-card-team-ro"');
+    expect(roIdx).toBeGreaterThan(-1);
+    const roSlice = html.slice(roIdx);
+    expect(roSlice).toContain('readonly-team');
+    expect(roSlice).not.toContain('删除团队');
+  });
+});
+
+describe('WebCliLoginModal', () => {
+  it('extracts login URLs and device codes cleanly without false positives', () => {
+    const sample = [
+      'Welcome to Codex CLI (2026-1223)',
+      'Visit https://auth.openai.com/device?code=ABCD-1234. to sign in.',
+      'Then enter one-time code: WXYZ-9876',
+      'Callback URL: http://localhost:1455/auth/callback',
+    ].join('\n');
+
+    expect(extractLoginUrls(sample)).toEqual([
+      'https://auth.openai.com/device?code=ABCD-1234',
+      'http://localhost:1455/auth/callback',
+    ]);
+    // Must not mistake 2026-1223 or the URL query param ABCD-1234 for a standalone code
+    expect(extractDeviceCodes(sample)).toEqual(['WXYZ-9876']);
+  });
+
+  it('maps keyboard events to WorkerLoginInputPayload correctly', () => {
+    expect(mapKeyboardEventToLoginInput({ key: 'Enter' })).toEqual({ key: 'enter' });
+    expect(mapKeyboardEventToLoginInput({ key: 'Tab' })).toEqual({ key: 'tab' });
+    expect(mapKeyboardEventToLoginInput({ key: 'Tab', shiftKey: true })).toEqual({
+      key: 'back_tab',
+    });
+    expect(mapKeyboardEventToLoginInput({ key: 'Backspace' })).toEqual({ key: 'backspace' });
+    expect(mapKeyboardEventToLoginInput({ key: 'Escape' })).toEqual({ key: 'escape' });
+    expect(mapKeyboardEventToLoginInput({ key: 'ArrowUp' })).toEqual({ key: 'up' });
+    expect(mapKeyboardEventToLoginInput({ key: 'ArrowDown' })).toEqual({ key: 'down' });
+    expect(mapKeyboardEventToLoginInput({ key: 'c', ctrlKey: true })).toEqual({ key: 'ctrl_c' });
+    expect(mapKeyboardEventToLoginInput({ key: 'd', ctrlKey: true })).toEqual({ key: 'ctrl_d' });
+    expect(mapKeyboardEventToLoginInput({ key: 'a' })).toEqual({ text: 'a' });
+    expect(mapKeyboardEventToLoginInput({ key: 'Shift' })).toBeNull();
+  });
+
+  it('renders ScreenSnapshot lines, highlighted cursor cell, and auto-extracted URL + device code chips', () => {
+    const session: WorkerLoginSession = {
+      id: 'login-1',
+      workerAddress: 'codex@site-a',
+      harness: 'codex',
+      creatorAddress: 'alice@site-a~11111111-2222-4333-8444-555555555555',
+      targetSlotId: 'slot-new',
+      isRelogin: false,
+      label: 'work-pro',
+      status: 'running',
+      screen: {
+        cols: 80,
+        rows: 4,
+        visibleLines: [
+          'Open https://auth.openai.com/device in your browser',
+          'Enter code: ABCD-5678',
+          '> ',
+        ],
+        visibleText:
+          'Open https://auth.openai.com/device in your browser\nEnter code: ABCD-5678\n> ',
+        cursorRow: 2,
+        cursorCol: 2,
+        altScreen: false,
+      },
+      createdAt: '2026-12-23T00:00:00Z',
+      expiresAt: '2026-12-23T00:10:00Z',
+    };
+
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
+          <WebCliLoginModal
+            workerAddress="codex@site-a"
+            harness="codex"
+            initialSession={session}
+            onClose={vi.fn()}
+          />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    expect(html).toContain('data-testid="web-cli-login-modal"');
+    expect(html).toContain('data-testid="web-login-terminal"');
+    expect(html).toContain('data-testid="web-login-cursor"');
+    expect(html).toContain('data-testid="web-login-extracted-helpers"');
+    expect(html).toContain('href="https://auth.openai.com/device"');
+    expect(html).toContain('ABCD-5678');
+  });
+});
+
+describe('SpawnAgentFields Account Slot Picker', () => {
+  it('filters matching slots and identifies ready allowed slots accurately', () => {
+    const matched = getMatchingWorkerAccountSlots(TEST_SLOTS, 'codex@site-a', TEST_WORKERS);
+    expect(matched.map((s) => s.id)).toEqual([
+      'slot-owned-team',
+      'slot-owner-only',
+      'slot-borrowable',
+      'slot-exhausted',
+    ]);
+    expect(matched.filter(isSlotSelectableForSpawn).map((s) => s.id)).toEqual(['slot-owned-team']);
+  });
+
+  it('renders Auto-balance default with ready count and disables unavailable/unapproved slots', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
+          <SpawnAgentFields
+            workerAddress="codex@site-a"
+            onWorkerAddressChange={vi.fn()}
+            accountSlotId="slot-owned-team"
+            onAccountSlotIdChange={vi.fn()}
+            name=""
+            onNameChange={vi.fn()}
+            model="gpt-5.3-codex"
+            onModelChange={vi.fn()}
+            reasoningEffort=""
+            onReasoningEffortChange={vi.fn()}
+          />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    expect(html).toContain('data-testid="agent-account-slot-select"');
+    // Auto-balance option shows 1 ready allowed slot
+    expect(html).toContain('1 个可用');
+    // Selectable slot is selected and NOT disabled
+    expect(html).toContain('value="slot-owned-team" selected=""');
+    expect(html).toContain('alice-pro · 剩余 84% · @alice');
+    // Borrowable, owner_only, and exhausted slots are disabled with concise reasons
+    expect(html).toContain('value="slot-borrowable" disabled=""');
+    expect(html).toContain('[需在目录中申请借用审批]');
+    expect(html).toContain('value="slot-owner-only" disabled=""');
+    expect(html).toContain('[仅限所有者]');
+    expect(html).toContain('value="slot-exhausted" disabled=""');
+    expect(html).toContain('[限额耗尽]');
+  });
+});

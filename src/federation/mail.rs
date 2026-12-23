@@ -1006,11 +1006,38 @@ impl FederationEngine {
             }
         }
 
-        // 3. Derive sponsored_by strictly from active unarchived ResourceShare rows (never client-supplied).
+        // 3. Derive sponsored_by from delegated peer slot policy or active unarchived ResourceShare rows (never client-supplied).
+        let mut slot_outbound_hold: Option<(Address, String)> = None;
         let sponsored_by = if req.kind == MessageKind::JobRequest {
             if let Some(target) = req.to.first() {
-                self.resolve_outbound_sponsor_tx(&mut *tx, &actor.address, target)
+                match self
+                    .evaluate_outbound_remote_slot_tx(&mut *tx, &actor.address, target, now)
                     .await?
+                {
+                    crate::federation::account_pool::OutboundSlotDecision::Reject(reason) => {
+                        return Err(FedError::Forbidden(reason));
+                    }
+                    crate::federation::account_pool::OutboundSlotDecision::Hold {
+                        approver,
+                        reason,
+                    } => {
+                        slot_outbound_hold = Some((approver, reason));
+                        None
+                    }
+                    crate::federation::account_pool::OutboundSlotDecision::Allow { sponsor } => {
+                        match sponsor {
+                            Some(sp) => Some(sp),
+                            None => {
+                                self.resolve_outbound_sponsor_tx(&mut *tx, &actor.address, target)
+                                    .await?
+                            }
+                        }
+                    }
+                    crate::federation::account_pool::OutboundSlotDecision::NoSlotContext => {
+                        self.resolve_outbound_sponsor_tx(&mut *tx, &actor.address, target)
+                            .await?
+                    }
+                }
             } else {
                 None
             }
@@ -1080,10 +1107,11 @@ impl FederationEngine {
         .fetch_optional(&mut *tx)
         .await?;
 
-        let should_hold = req.hold_outbound || sender_paused.is_some();
+        let should_hold = req.hold_outbound || sender_paused.is_some() || slot_outbound_hold.is_some();
         let hold_reason = req
             .hold_reason
             .clone()
+            .or_else(|| slot_outbound_hold.as_ref().map(|(_, r)| r.clone()))
             .or(sender_paused)
             .unwrap_or_else(|| "Held by outbound stop control".into());
 
@@ -1178,6 +1206,26 @@ impl FederationEngine {
                 .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
+                if let Some((ref approver, _)) = slot_outbound_hold {
+                    let approvers_json = to_json(&vec![approver.as_canonical()])?;
+                    let preview: String = signed.envelope.payload.text.chars().take(160).collect();
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO studio_hold_meta
+                            (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
+                             sender_site, recipient, recipient_harness, recipient_site, scope,
+                             payload_preview, attachment_paths_json, approvers_json)
+                         VALUES ($1, '', NULL, NULL, $2, '', $3, $4, '', $5, 'account-borrow', $6, '[]', $7)",
+                    )
+                    .bind(&hold_id)
+                    .bind(actor.address.as_canonical())
+                    .bind(&actor.address.site)
+                    .bind(&recip_canonical)
+                    .bind(&recipient.site)
+                    .bind(&preview)
+                    .bind(&approvers_json)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             } else if recipient.site == self.site_id() {
                 match self
                     .record_delivery_internal_tx(
@@ -2269,6 +2317,40 @@ impl FederationEngine {
                     .bind(&hold_id_str)
                     .execute(&mut *tx)
                     .await?;
+
+                if let AgentAccessDecision::Hold {
+                    ref approvers,
+                    ref reason,
+                } = access_decision
+                    && !approvers.is_empty()
+                {
+                    let scope = if reason.contains("Account slot") {
+                        "account-borrow"
+                    } else {
+                        "resource-owner"
+                    };
+                    let approvers_json = to_json(approvers)?;
+                    let preview: String = authorized_payload.text.chars().take(160).collect();
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO studio_hold_meta
+                            (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
+                             sender_site, recipient, recipient_harness, recipient_site, scope,
+                             payload_preview, attachment_paths_json, approvers_json)
+                         VALUES ($1, $2, $3, NULL, $4, '', $5, $6, '', $7, $8, $9, '[]', $10)",
+                    )
+                    .bind(&hold_id_str)
+                    .bind(tid_opt.unwrap_or(""))
+                    .bind(tseq_opt)
+                    .bind(effective_caller.as_canonical())
+                    .bind(&effective_caller.site)
+                    .bind(&eff_canonical)
+                    .bind(&effective_recipient.site)
+                    .bind(scope)
+                    .bind(&preview)
+                    .bind(&approvers_json)
+                    .execute(&mut *tx)
+                    .await?;
+                }
 
                 self.cascade_causal_hold_to_waiting_descendants_tx(
                     &mut *tx,

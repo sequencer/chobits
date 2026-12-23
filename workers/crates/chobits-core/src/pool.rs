@@ -15,8 +15,16 @@ pub trait WarmChild: Send + Sync + 'static {
     fn close(&self);
 }
 
-/// Pool lookup key: `((site, id), session_id, perm, canonical_working_dir, model_hint, effort_hint)`.
-pub type WarmPoolKey = ((String, String), String, String, String, String, String);
+/// Pool lookup key: `((site, id), session_id, perm, canonical_working_dir, model_hint, effort_hint, account_slot_id)`.
+pub type WarmPoolKey = (
+    (String, String),
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
 
 struct WarmSlot<C> {
     child: C,
@@ -144,6 +152,18 @@ impl<C: WarmChild> WarmSessionPool<C> {
         model_hint: Option<&str>,
         effort_hint: Option<&str>,
     ) -> WarmPoolKey {
+        Self::make_key_for_slot(addr, session_id, perm, working_dir, model_hint, effort_hint, None)
+    }
+
+    pub fn make_key_for_slot(
+        addr: &ParsedAddress,
+        session_id: &str,
+        perm: &str,
+        working_dir: &Path,
+        model_hint: Option<&str>,
+        effort_hint: Option<&str>,
+        account_slot_id: Option<&str>,
+    ) -> WarmPoolKey {
         let canon_dir = realpath_best_effort(working_dir)
             .to_string_lossy()
             .into_owned();
@@ -154,6 +174,7 @@ impl<C: WarmChild> WarmSessionPool<C> {
             canon_dir,
             model_hint.unwrap_or("").to_owned(),
             effort_hint.unwrap_or("").to_owned(),
+            account_slot_id.unwrap_or("").trim().to_owned(),
         )
     }
 
@@ -172,7 +193,43 @@ impl<C: WarmChild> WarmSessionPool<C> {
     where
         F: FnOnce(&str, &str, &Path, Option<&str>, Option<&str>) -> Result<C, WorkerError>,
     {
-        let key = Self::make_key(addr, session_id, perm, working_dir, model_hint, effort_hint);
+        self.acquire_for_slot(
+            addr,
+            session_id,
+            perm,
+            working_dir,
+            model_hint,
+            effort_hint,
+            None,
+            spawn_fn,
+        )
+    }
+
+    /// Acquire a matching live warm child scoped to `account_slot_id`, or close stale children for the same identity and spawn a new one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_for_slot<F>(
+        &self,
+        addr: &ParsedAddress,
+        session_id: &str,
+        perm: &str,
+        working_dir: &Path,
+        model_hint: Option<&str>,
+        effort_hint: Option<&str>,
+        account_slot_id: Option<&str>,
+        spawn_fn: F,
+    ) -> Result<C, WorkerError>
+    where
+        F: FnOnce(&str, &str, &Path, Option<&str>, Option<&str>) -> Result<C, WorkerError>,
+    {
+        let key = Self::make_key_for_slot(
+            addr,
+            session_id,
+            perm,
+            working_dir,
+            model_hint,
+            effort_hint,
+            account_slot_id,
+        );
         let identity = addr.identity_owned();
         let mut hit: Option<C> = None;
         let mut stale_children: Vec<C> = Vec::new();
@@ -267,6 +324,32 @@ impl<C: WarmChild> WarmSessionPool<C> {
 
     pub fn reap_expired_idle(&self) -> usize {
         self.inner.reap_expired_at(Instant::now())
+    }
+
+    /// Immediately close and evict all pooled warm processes bound to `slot_id`.
+    pub fn evict_slot(&self, slot_id: &str) -> usize {
+        let target = slot_id.trim();
+        if target.is_empty() {
+            return 0;
+        }
+        let mut evicted = Vec::new();
+        {
+            let mut slots = lock_unpoisoned(&self.inner.slots);
+            let mut kept = VecDeque::with_capacity(slots.len());
+            while let Some((key, slot)) = slots.pop_front() {
+                if key.6 == target {
+                    evicted.push(slot.child);
+                } else {
+                    kept.push_back((key, slot));
+                }
+            }
+            *slots = kept;
+        }
+        let count = evicted.len();
+        for child in evicted {
+            child.close();
+        }
+        count
     }
 
     pub fn terminate_all(&self) -> usize {
@@ -475,5 +558,85 @@ mod tests {
         assert!(child.is_closed());
         assert!(pool.is_empty());
         pool.close();
+    }
+
+    #[test]
+    fn slot_keying_and_evict_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool: WarmSessionPool<FakeChild> =
+            WarmSessionPool::new_with_options(4, Duration::from_secs(60), None, false);
+
+        let a1 = parse_address("alice@site~1").unwrap();
+        let a2 = parse_address("bob@site~2").unwrap();
+        let a3 = parse_address("carol@site~3").unwrap();
+
+        let k1 = WarmSessionPool::<FakeChild>::make_key_for_slot(
+            &a1,
+            "s1",
+            "workspace-write",
+            dir.path(),
+            None,
+            None,
+            Some("slot-a"),
+        );
+        let k2 = WarmSessionPool::<FakeChild>::make_key_for_slot(
+            &a2,
+            "s2",
+            "workspace-write",
+            dir.path(),
+            None,
+            None,
+            Some("slot-a"),
+        );
+        let k3 = WarmSessionPool::<FakeChild>::make_key_for_slot(
+            &a3,
+            "s3",
+            "workspace-write",
+            dir.path(),
+            None,
+            None,
+            Some("slot-b"),
+        );
+        let c1 = FakeChild::new(1);
+        let c2 = FakeChild::new(2);
+        let c3 = FakeChild::new(3);
+        pool.release(k1, c1.clone(), TurnState::Completed, false);
+        pool.release(k2, c2.clone(), TurnState::Completed, false);
+        pool.release(k3, c3.clone(), TurnState::Completed, false);
+        assert_eq!(pool.len(), 3);
+
+        // Acquiring same identity with different slot_id must miss & close old child.
+        let c3_switched = pool
+            .acquire_for_slot(
+                &a3,
+                "s3",
+                "workspace-write",
+                dir.path(),
+                None,
+                None,
+                Some("slot-c"),
+                |_, _, _, _, _| Ok(FakeChild::new(99)),
+            )
+            .unwrap();
+        assert_eq!(c3_switched.id, 99);
+        assert!(c3.is_closed());
+        assert_eq!(pool.len(), 2);
+
+        // Put c3_switched back under slot-c, then evict slot-a: only c1 and c2 close.
+        let k3c = WarmSessionPool::<FakeChild>::make_key_for_slot(
+            &a3,
+            "s3",
+            "workspace-write",
+            dir.path(),
+            None,
+            None,
+            Some("slot-c"),
+        );
+        pool.release(k3c, c3_switched.clone(), TurnState::Completed, false);
+        assert_eq!(pool.evict_slot("slot-a"), 2);
+        assert!(c1.is_closed());
+        assert!(c2.is_closed());
+        assert!(!c3_switched.is_closed());
+        assert_eq!(pool.len(), 1);
     }
 }

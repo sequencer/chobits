@@ -1,6 +1,7 @@
 //! Shared Rust runtime for Chobits harness workers, including the
 //! `alacritty_terminal`-backed PTY emulator for interactive harness CLIs.
 
+pub mod account_pool;
 pub mod checkpoint;
 pub mod client;
 pub mod config;
@@ -11,14 +12,25 @@ pub mod runtime;
 pub mod sandbox;
 pub mod types;
 
+pub use account_pool::{
+    AccountControlManager, AccountControlOptions, InspectedSlotAuth, ParsedRateLimit,
+    build_auth_expired_balance_report, build_exhausted_balance_report,
+    build_logged_out_balance_report, decode_base64url, decode_jwt_payload_claims,
+    extract_retry_reset_at, hash_slot_home_contents, inspect_codex_auth_json,
+    is_auth_expired_error, is_local_oauth_callback_url, is_rate_limit_error, mask_email_or_label,
+    parse_codex_rate_limits, parse_terminal_key, promote_staging_home, sha256_hex,
+    sha256_hex_bytes, slot_home_has_credentials, spawn_account_control_loop,
+    try_deliver_local_oauth_callback, wipe_dir_contents_safe,
+};
 pub use checkpoint::AttemptCheckpointer;
 pub use client::{WorkerApi, WorkerClient};
 pub use config::{
-    WorkerConfig, agy_flags_for_permission, codex_sandbox_for_permission, expand_user,
-    is_executable_file, load_file_settings, load_worker_config, load_worker_config_from_env,
-    normalize_permission, omp_flags_for_permission, realpath_best_effort,
-    resolve_effective_permission, resolve_turn_workspace, resolve_workspaces_root,
-    validate_worker_paths, which,
+    WorkerConfig, agy_flags_for_permission, codex_sandbox_for_permission, ensure_slot_home_dir,
+    expand_user, is_executable_file, load_file_settings, load_worker_config,
+    load_worker_config_from_env, normalize_permission, omp_flags_for_permission,
+    realpath_best_effort, resolve_accounts_root, resolve_effective_permission, resolve_slot_dir,
+    resolve_slot_home, resolve_turn_workspace, resolve_workspaces_root, validate_harness_segment,
+    validate_slot_id, validate_worker_paths, which,
 };
 pub use pool::{WarmChild, WarmPoolKey, WarmSessionPool};
 pub use prompt::{
@@ -32,8 +44,9 @@ pub use runtime::{
     worker_claim_loop,
 };
 pub use sandbox::{
-    ProcessSpawner, build_sandboxed_command, deliver_prompt_stdin, get_default_spawner,
-    is_sensitive_sandbox_env, read_stream_lines, scrub_child_environment,
+    BwrapCapability, ProcessSpawner, build_login_sandboxed_command, build_sandboxed_command,
+    build_sandboxed_command_for_slot, deliver_prompt_stdin, get_default_spawner,
+    is_sensitive_sandbox_env, probe_bwrap_capability, read_stream_lines, scrub_child_environment,
     stream_process_pipes, terminate_child_process_group, terminate_process_group,
 };
 pub use types::*;

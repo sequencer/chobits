@@ -243,6 +243,7 @@ CREATE TABLE IF NOT EXISTS studio_agents (
     permission_policy_version INTEGER NOT NULL DEFAULT 1,
     permission_updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
     creator_address TEXT NOT NULL DEFAULT '',
+    account_slot_id TEXT NOT NULL DEFAULT '',
     origin_thread_id TEXT,
     archived INTEGER NOT NULL DEFAULT 0,
     archived_at TEXT,
@@ -311,3 +312,63 @@ CREATE TABLE IF NOT EXISTS studio_run_activities (
     event_json TEXT NOT NULL,
     PRIMARY KEY (attempt_id, activity_seq)
 ) WITHOUT ROWID;
+
+-- First-class site-local Teams for group-level account slot sharing.
+CREATE TABLE IF NOT EXISTS studio_teams (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    creator_address TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (site_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_teams_site
+    ON studio_teams (site_id, name);
+
+CREATE TABLE IF NOT EXISTS studio_team_members (
+    team_id TEXT NOT NULL REFERENCES studio_teams(id) ON DELETE CASCADE,
+    address TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'admin')),
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (team_id, address)
+);
+
+-- Multi-account worker slots (local owned slots & mirrored peer-delegated slots).
+CREATE TABLE IF NOT EXISTS fed_worker_accounts (
+    id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    origin_site TEXT NOT NULL,
+    worker_address TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    owner_address TEXT NOT NULL,
+    custodian_address TEXT,
+    label TEXT NOT NULL,
+    account_fingerprint TEXT NOT NULL DEFAULT '',
+    health TEXT NOT NULL DEFAULT 'ready' CHECK (health IN ('ready', 'exhausted', 'auth_expired', 'logged_out')),
+    remaining_pct REAL NOT NULL DEFAULT 100.0,
+    reset_at TEXT,
+    quota_hint TEXT,
+    local_policy TEXT NOT NULL DEFAULT 'allow_borrow' CHECK (local_policy IN ('owner_only', 'allow_borrow', 'allow_team', 'allow_global')),
+    team_ids_json TEXT NOT NULL DEFAULT '[]',
+    external_policy TEXT NOT NULL DEFAULT 'local_only' CHECK (external_policy IN ('local_only', 'share_control')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (site_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_fed_worker_accounts_worker
+    ON fed_worker_accounts (site_id, worker_address, harness);
+
+-- Strictly 1 custodian per (slot_id, peer_site_id) for federated share_control delegation.
+CREATE TABLE IF NOT EXISTS fed_worker_account_delegations (
+    site_id TEXT NOT NULL,
+    slot_id TEXT NOT NULL,
+    peer_site_id TEXT NOT NULL,
+    custodian_address TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (site_id, slot_id, peer_site_id)
+);

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
+  addStudioTeamMember,
   apiCancelStudioRun,
   apiDecideStudioHold,
   apiGetTurnFrames,
@@ -12,8 +13,21 @@ import {
   apiRenameWorkspaceEntry,
   apiSteerStudioRun,
   apiUpdateStudioAgent,
+  cancelWorkerLoginSession,
+  createStudioTeam,
+  deleteStudioTeam,
+  fetchStudioTeams,
+  fetchWorkerAccounts,
+  getWorkerLoginSession,
+  logoutWorkerAccountSlot,
   mapHumanUser,
   openStudioEventStream,
+  removeStudioTeamMember,
+  requestBorrowWorkerAccountSlot,
+  sendWorkerLoginInput,
+  startWorkerLoginSession,
+  updateStudioTeam,
+  updateWorkerAccountSlot,
 } from './httpClient';
 
 describe('httpClient v2 wire contracts', () => {
@@ -117,6 +131,9 @@ describe('httpClient v2 wire contracts', () => {
       'thread_updated',
       'agent_spawned',
       'account_deleted',
+      'worker_accounts_updated',
+      'worker_login_updated',
+      'teams_updated',
     ]) {
       expect(listeners.has(expectedEvent)).toBe(true);
     }
@@ -318,5 +335,95 @@ describe('httpClient v2 wire contracts', () => {
       local_name: 'alice',
       display_name: 'Alice',
     });
+  });
+
+  it('calls worker accounts, web CLI login session, and teams Studio routes with exact contract paths', async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await fetchWorkerAccounts();
+    await updateWorkerAccountSlot('slot-1', {
+      localPolicy: 'allow_team',
+      teamIds: ['team-1'],
+      externalPolicy: 'share_control',
+      delegations: [{ peerSiteId: 'site-b', custodianAddress: 'bob@site-b~1234' }],
+    });
+    await logoutWorkerAccountSlot('slot-1');
+    await requestBorrowWorkerAccountSlot('slot-1', 'need codex quota');
+    await startWorkerLoginSession({ workerAddress: 'codex@site-a', label: 'pro', cols: 100, rows: 28 });
+    await getWorkerLoginSession('login-1');
+    await sendWorkerLoginInput('login-1', { text: 'http://localhost/cb', key: 'enter' });
+    await cancelWorkerLoginSession('login-1');
+    await fetchStudioTeams();
+    await createStudioTeam({ name: 'rtl', description: 'RTL team' });
+    await updateStudioTeam('team-1', { name: 'rtl-v2' });
+    await addStudioTeamMember('team-1', 'carol@site-a~3333', 'member');
+    await removeStudioTeamMember('team-1', 'carol@site-a~3333');
+    await deleteStudioTeam('team-1');
+
+    const calls = fetchMock.mock.calls.map(([url, init]) => ({
+      url: String(url),
+      method: (init as RequestInit | undefined)?.method ?? 'GET',
+      body: (init as RequestInit | undefined)?.body
+        ? JSON.parse(String((init as RequestInit).body))
+        : undefined,
+    }));
+
+    expect(calls).toEqual([
+      { url: '/fed/v1/studio/worker-accounts', method: 'GET', body: undefined },
+      {
+        url: '/fed/v1/studio/worker-accounts/slot-1',
+        method: 'PATCH',
+        body: {
+          localPolicy: 'allow_team',
+          teamIds: ['team-1'],
+          externalPolicy: 'share_control',
+          delegations: [{ peerSiteId: 'site-b', custodianAddress: 'bob@site-b~1234' }],
+        },
+      },
+      { url: '/fed/v1/studio/worker-accounts/slot-1/logout', method: 'POST', body: undefined },
+      {
+        url: '/fed/v1/studio/worker-accounts/slot-1/borrow',
+        method: 'POST',
+        body: { reason: 'need codex quota' },
+      },
+      {
+        url: '/fed/v1/studio/worker-accounts/login-sessions',
+        method: 'POST',
+        body: { workerAddress: 'codex@site-a', label: 'pro', cols: 100, rows: 28 },
+      },
+      { url: '/fed/v1/studio/worker-accounts/login-sessions/login-1', method: 'GET', body: undefined },
+      {
+        url: '/fed/v1/studio/worker-accounts/login-sessions/login-1/input',
+        method: 'POST',
+        body: { text: 'http://localhost/cb', key: 'enter' },
+      },
+      {
+        url: '/fed/v1/studio/worker-accounts/login-sessions/login-1/cancel',
+        method: 'POST',
+        body: undefined,
+      },
+      { url: '/fed/v1/studio/teams', method: 'GET', body: undefined },
+      { url: '/fed/v1/studio/teams', method: 'POST', body: { name: 'rtl', description: 'RTL team' } },
+      { url: '/fed/v1/studio/teams/team-1', method: 'PATCH', body: { name: 'rtl-v2' } },
+      {
+        url: '/fed/v1/studio/teams/team-1/members',
+        method: 'POST',
+        body: { address: 'carol@site-a~3333', role: 'member' },
+      },
+      {
+        url: '/fed/v1/studio/teams/team-1/members/carol%40site-a~3333',
+        method: 'DELETE',
+        body: undefined,
+      },
+      { url: '/fed/v1/studio/teams/team-1', method: 'DELETE', body: undefined },
+    ]);
   });
 });

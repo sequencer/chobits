@@ -25,6 +25,7 @@ import type {
   SidebarThreadFilter,
   SiteInfo,
   SpawnAgentInput,
+  StudioTeam,
   ThemeMode,
   Thread,
   ThreadAccessInfo,
@@ -38,6 +39,8 @@ import type {
   VirtualDirIconKey,
   VirtualThreadDirectory,
   WakePlan,
+  WorkerAccountSlot,
+  WorkerLoginSession,
   WorkerResource,
   WorkspaceFile,
   WorkspaceGitRepo,
@@ -103,11 +106,29 @@ import {
   apiUpdateVirtualDirectory,
   apiUpsertThreadParticipant,
   apiUpsertWikiPage,
+  addStudioTeamMember as apiAddStudioTeamMember,
+  cancelWorkerLoginSession as apiCancelWorkerLoginSession,
+  createStudioTeam as apiCreateStudioTeam,
+  deleteStudioTeam as apiDeleteStudioTeam,
   fetchStudioBootstrap,
+  fetchStudioTeams as apiFetchStudioTeams,
+  fetchWorkerAccounts as apiFetchWorkerAccounts,
+  getWorkerLoginSession as apiGetWorkerLoginSession,
+  logoutWorkerAccountSlot as apiLogoutWorkerAccountSlot,
   mapHumanUser,
   openStudioEventStream,
+  removeStudioTeamMember as apiRemoveStudioTeamMember,
+  requestBorrowWorkerAccountSlot as apiRequestBorrowWorkerAccountSlot,
+  sendWorkerLoginInput as apiSendWorkerLoginInput,
+  startWorkerLoginSession as apiStartWorkerLoginSession,
+  updateStudioTeam as apiUpdateStudioTeam,
+  updateWorkerAccountSlot as apiUpdateWorkerAccountSlot,
   type AncestorHoldWarningDetails,
+  type BorrowWorkerAccountResponse,
+  type StartWorkerLoginSessionInput,
   type StudioBootstrapResponse,
+  type UpdateWorkerAccountSlotPatch,
+  type WorkerLoginInputPayload,
 } from './httpClient';
 import { createFrameRequests, createStreamRecovery, needsSnapshot, type StudioHello } from './streamRecovery';
 import { contiguousFrameSeq, isStaleRunUpdate, mergeRunFrames, needsRunFrames } from './runStream';
@@ -803,6 +824,13 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   const [workerResources, setWorkerResources] = useState<WorkerResource[]>(
     () => initialBootstrap?.workerResources ?? [],
   );
+  const [workerAccounts, setWorkerAccounts] = useState<WorkerAccountSlot[]>(
+    () => initialBootstrap?.workerAccounts ?? [],
+  );
+  const [teams, setTeams] = useState<StudioTeam[]>(
+    () => initialBootstrap?.teams ?? [],
+  );
+  const loginUpdateListenersRef = useRef<Set<(session: WorkerLoginSession) => void>>(new Set());
   const [peerRequests, setPeerRequests] = useState<PeerPairingRequest[]>(
     () => initialBootstrap?.peerRequests ?? [],
   );
@@ -1024,6 +1052,12 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     }
     if (Array.isArray(data.workerResources)) {
       setWorkerResources(data.workerResources);
+    }
+    if (Array.isArray(data.workerAccounts)) {
+      setWorkerAccounts(data.workerAccounts);
+    }
+    if (Array.isArray(data.teams)) {
+      setTeams(data.teams);
     }
     if (Array.isArray(data.projects)) {
       setProjects(data.projects);
@@ -1450,6 +1484,68 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
             return;
           }
 
+          if (evt.type === 'worker_login_updated' && innerPayload && typeof innerPayload === 'object') {
+            const loginSession = innerPayload as WorkerLoginSession;
+            if (loginSession.id) {
+              for (const listener of loginUpdateListenersRef.current) {
+                try {
+                  listener(loginSession);
+                } catch {
+                  // Ignore listener errors
+                }
+              }
+              if (loginSession.status === 'completed' && loginSession.committedSlot) {
+                const committed = loginSession.committedSlot;
+                setWorkerAccounts((prev) =>
+                  prev.some((s) => s.id === committed.id)
+                    ? prev.map((s) => (s.id === committed.id ? committed : s))
+                    : [committed, ...prev],
+                );
+              }
+            }
+            return;
+          }
+
+          if (evt.type === 'worker_accounts_updated') {
+            const payloadObj =
+              innerPayload && typeof innerPayload === 'object'
+                ? (innerPayload as { accounts?: WorkerAccountSlot[]; workerAccounts?: WorkerAccountSlot[] })
+                : null;
+            if (Array.isArray(payloadObj?.accounts)) {
+              setWorkerAccounts(payloadObj.accounts);
+            } else if (Array.isArray(payloadObj?.workerAccounts)) {
+              setWorkerAccounts(payloadObj.workerAccounts);
+            } else {
+              void apiFetchWorkerAccounts()
+                .then((accounts) => {
+                  if (!cancelled && Array.isArray(accounts)) {
+                    setWorkerAccounts(accounts);
+                  }
+                })
+                .catch(() => {});
+            }
+            return;
+          }
+
+          if (evt.type === 'teams_updated') {
+            const payloadObj =
+              innerPayload && typeof innerPayload === 'object'
+                ? (innerPayload as { teams?: StudioTeam[] })
+                : null;
+            if (Array.isArray(payloadObj?.teams)) {
+              setTeams(payloadObj.teams);
+            } else {
+              void apiFetchStudioTeams()
+                .then((nextTeams) => {
+                  if (!cancelled && Array.isArray(nextTeams)) {
+                    setTeams(nextTeams);
+                  }
+                })
+                .catch(() => {});
+            }
+            return;
+          }
+
           if (innerPayload && typeof innerPayload === 'object') {
             const p = innerPayload as {
               thread?: Thread;
@@ -1458,6 +1554,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
               resourceShare?: ResourceShare;
               agent?: Identity;
               workerResources?: WorkerResource[];
+              workerAccounts?: WorkerAccountSlot[];
+              teams?: StudioTeam[];
               approvalRecord?: ApprovalHistoryItem;
             };
             if (p.agent?.address) {
@@ -1472,6 +1570,12 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
             }
             if (Array.isArray(p.workerResources)) {
               setWorkerResources(p.workerResources);
+            }
+            if (Array.isArray(p.workerAccounts)) {
+              setWorkerAccounts(p.workerAccounts);
+            }
+            if (Array.isArray(p.teams)) {
+              setTeams(p.teams);
             }
             if (p.approvalRecord?.id) {
               const rec = p.approvalRecord;
@@ -5096,6 +5200,356 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     [],
   );
 
+  const subscribeWorkerLoginUpdates = useCallback(
+    (listener: (session: WorkerLoginSession) => void): (() => void) => {
+      loginUpdateListenersRef.current.add(listener);
+      return () => {
+        loginUpdateListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  const updateWorkerAccountSlot = useCallback(
+    async (
+      slotId: string,
+      patch: UpdateWorkerAccountSlotPatch,
+    ): Promise<{ slot?: WorkerAccountSlot; error?: string }> => {
+      if (!backendConnectedRef.current) {
+        let updated: WorkerAccountSlot | undefined;
+        setWorkerAccounts((prev) =>
+          prev.map((slot) => {
+            if (slot.id !== slotId) return slot;
+            updated = {
+              ...slot,
+              ...patch,
+              updatedAt: nowTime(),
+            };
+            return updated;
+          }),
+        );
+        return { slot: updated };
+      }
+      try {
+        const slot = await apiUpdateWorkerAccountSlot(slotId, patch);
+        setWorkerAccounts((prev) =>
+          prev.some((s) => s.id === slot.id)
+            ? prev.map((s) => (s.id === slot.id ? slot : s))
+            : [slot, ...prev],
+        );
+        return { slot };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const logoutWorkerAccountSlot = useCallback(
+    async (slotId: string): Promise<{ slot?: WorkerAccountSlot; error?: string }> => {
+      if (!backendConnectedRef.current) {
+        let updated: WorkerAccountSlot | undefined;
+        setWorkerAccounts((prev) =>
+          prev.map((slot) => {
+            if (slot.id !== slotId) return slot;
+            updated = {
+              ...slot,
+              health: 'logged_out',
+              remainingPct: 0,
+              updatedAt: nowTime(),
+            };
+            return updated;
+          }),
+        );
+        return { slot: updated };
+      }
+      try {
+        const slot = await apiLogoutWorkerAccountSlot(slotId);
+        setWorkerAccounts((prev) =>
+          prev.some((s) => s.id === slot.id)
+            ? prev.map((s) => (s.id === slot.id ? slot : s))
+            : prev,
+        );
+        return { slot };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const requestBorrowWorkerAccountSlot = useCallback(
+    async (
+      slotId: string,
+      reason?: string,
+    ): Promise<{ result?: BorrowWorkerAccountResponse; error?: string }> => {
+      if (!backendConnectedRef.current) {
+        return { result: { status: 'hold_created', holdId: `hold-${shortHex(6)}` } };
+      }
+      try {
+        const result = await apiRequestBorrowWorkerAccountSlot(slotId, reason);
+        return { result };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const startWorkerLoginSession = useCallback(
+    async (
+      input: StartWorkerLoginSessionInput,
+    ): Promise<{ session?: WorkerLoginSession; error?: string }> => {
+      try {
+        const session = await apiStartWorkerLoginSession(input);
+        return { session };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const getWorkerLoginSession = useCallback(
+    async (loginId: string): Promise<{ session?: WorkerLoginSession; error?: string }> => {
+      try {
+        const session = await apiGetWorkerLoginSession(loginId);
+        if (session.status === 'completed' && session.committedSlot) {
+          const committed = session.committedSlot;
+          setWorkerAccounts((prev) =>
+            prev.some((s) => s.id === committed.id)
+              ? prev.map((s) => (s.id === committed.id ? committed : s))
+              : [committed, ...prev],
+          );
+        }
+        return { session };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const sendWorkerLoginInput = useCallback(
+    async (
+      loginId: string,
+      input: WorkerLoginInputPayload,
+    ): Promise<{ session?: WorkerLoginSession; error?: string }> => {
+      try {
+        const session = await apiSendWorkerLoginInput(loginId, input);
+        return { session };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const cancelWorkerLoginSession = useCallback(
+    async (loginId: string): Promise<{ session?: WorkerLoginSession; error?: string }> => {
+      try {
+        const session = await apiCancelWorkerLoginSession(loginId);
+        return { session };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const createTeam = useCallback(
+    async (input: {
+      name: string;
+      description?: string;
+      memberAddresses?: string[];
+    }): Promise<{ team?: StudioTeam; error?: string }> => {
+      const cleanName = input.name.trim();
+      if (!cleanName) return { error: 'Team name is required' };
+      if (!backendConnectedRef.current) {
+        const now = nowTime();
+        const viewerSite =
+          identities.find((id) => sameIdentity(id.address, viewer))?.site ||
+          parseIdentityAddress(viewer).site;
+        const memberSet = Array.from(
+          new Set([viewer, ...(input.memberAddresses ?? [])].filter(Boolean)),
+        );
+        const created: StudioTeam = {
+          id: `team-${shortHex(6)}`,
+          siteId: viewerSite,
+          name: cleanName,
+          description: input.description?.trim() ?? '',
+          creatorAddress: viewer,
+          members: memberSet.map((addr) => ({
+            address: addr,
+            role: sameIdentity(addr, viewer) ? 'admin' : 'member',
+            addedAt: now,
+          })),
+          canManage: true,
+          createdAt: now,
+          updatedAt: now,
+        };
+        setTeams((prev) => [created, ...prev]);
+        return { team: created };
+      }
+      try {
+        const team = await apiCreateStudioTeam({
+          name: cleanName,
+          description: input.description?.trim() ?? '',
+          memberAddresses: input.memberAddresses,
+        });
+        setTeams((prev) =>
+          prev.some((t) => t.id === team.id)
+            ? prev.map((t) => (t.id === team.id ? team : t))
+            : [team, ...prev],
+        );
+        return { team };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [identities, viewer],
+  );
+
+  const updateTeam = useCallback(
+    async (
+      teamId: string,
+      patch: { name?: string; description?: string },
+    ): Promise<{ team?: StudioTeam; error?: string }> => {
+      if (!backendConnectedRef.current) {
+        let updated: StudioTeam | undefined;
+        setTeams((prev) =>
+          prev.map((team) => {
+            if (team.id !== teamId) return team;
+            updated = { ...team, ...patch, updatedAt: nowTime() };
+            return updated;
+          }),
+        );
+        return { team: updated };
+      }
+      try {
+        const team = await apiUpdateStudioTeam(teamId, patch);
+        setTeams((prev) => prev.map((t) => (t.id === team.id ? team : t)));
+        return { team };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const deleteTeam = useCallback(
+    async (teamId: string): Promise<{ deleted?: boolean; error?: string }> => {
+      if (!backendConnectedRef.current) {
+        setTeams((prev) => prev.filter((t) => t.id !== teamId));
+        setWorkerAccounts((prev) =>
+          prev.map((slot) =>
+            slot.teamIds.includes(teamId)
+              ? { ...slot, teamIds: slot.teamIds.filter((id) => id !== teamId) }
+              : slot,
+          ),
+        );
+        return { deleted: true };
+      }
+      try {
+        const res = await apiDeleteStudioTeam(teamId);
+        setTeams((prev) => prev.filter((t) => t.id !== teamId));
+        setWorkerAccounts((prev) =>
+          prev.map((slot) =>
+            slot.teamIds.includes(teamId)
+              ? { ...slot, teamIds: slot.teamIds.filter((id) => id !== teamId) }
+              : slot,
+          ),
+        );
+        return { deleted: Boolean(res?.deleted ?? true) };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const addTeamMember = useCallback(
+    async (
+      teamId: string,
+      address: string,
+      role?: 'member' | 'admin',
+    ): Promise<{ team?: StudioTeam; error?: string }> => {
+      if (!backendConnectedRef.current) {
+        let updated: StudioTeam | undefined;
+        setTeams((prev) =>
+          prev.map((team) => {
+            if (team.id !== teamId) return team;
+            if (team.members.some((m) => sameIdentity(m.address, address))) {
+              updated = team;
+              return team;
+            }
+            updated = {
+              ...team,
+              members: [
+                ...team.members,
+                { address, role: role ?? 'member', addedAt: nowTime() },
+              ],
+              updatedAt: nowTime(),
+            };
+            return updated;
+          }),
+        );
+        return { team: updated };
+      }
+      try {
+        const team = await apiAddStudioTeamMember(teamId, address, role);
+        setTeams((prev) => prev.map((t) => (t.id === team.id ? team : t)));
+        return { team };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
+  const removeTeamMember = useCallback(
+    async (
+      teamId: string,
+      address: string,
+    ): Promise<{ team?: StudioTeam; error?: string }> => {
+      if (!backendConnectedRef.current) {
+        let updated: StudioTeam | undefined;
+        setTeams((prev) =>
+          prev.map((team) => {
+            if (team.id !== teamId) return team;
+            updated = {
+              ...team,
+              members: team.members.filter((m) => !sameIdentity(m.address, address)),
+              updatedAt: nowTime(),
+            };
+            return updated;
+          }),
+        );
+        return { team: updated };
+      }
+      try {
+        const team = await apiRemoveStudioTeamMember(teamId, address);
+        setTeams((prev) => prev.map((t) => (t.id === team.id ? team : t)));
+        return { team };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return { error };
+      }
+    },
+    [],
+  );
+
   const value = useMemo<StudioContextValue>(
     () => ({
       bootstrapSettled,
@@ -5113,6 +5567,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       sites,
       identities,
       workerResources,
+      workerAccounts,
+      teams,
       projects,
       threads,
       centerView,
@@ -5287,6 +5743,19 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       revokeResourceShare,
       requestPeerPairing,
       decidePeerRequest,
+      updateWorkerAccountSlot,
+      logoutWorkerAccountSlot,
+      requestBorrowWorkerAccountSlot,
+      startWorkerLoginSession,
+      getWorkerLoginSession,
+      sendWorkerLoginInput,
+      cancelWorkerLoginSession,
+      subscribeWorkerLoginUpdates,
+      createTeam,
+      updateTeam,
+      deleteTeam,
+      addTeamMember,
+      removeTeamMember,
       getIdentity,
       getProject,
       getThreadAccess,
@@ -5322,6 +5791,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       sites,
       identities,
       workerResources,
+      workerAccounts,
+      teams,
       projects,
       threads,
       centerView,
@@ -5496,6 +5967,19 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       revokeResourceShare,
       requestPeerPairing,
       decidePeerRequest,
+      updateWorkerAccountSlot,
+      logoutWorkerAccountSlot,
+      requestBorrowWorkerAccountSlot,
+      startWorkerLoginSession,
+      getWorkerLoginSession,
+      sendWorkerLoginInput,
+      cancelWorkerLoginSession,
+      subscribeWorkerLoginUpdates,
+      createTeam,
+      updateTeam,
+      deleteTeam,
+      addTeamMember,
+      removeTeamMember,
       getIdentity,
       getProject,
       getThreadAccess,

@@ -1,7 +1,11 @@
 import { createContext, useContext } from 'react';
 import type {
   AncestorHoldWarningDetails,
+  BorrowWorkerAccountResponse,
   HoldHashBinding,
+  StartWorkerLoginSessionInput,
+  UpdateWorkerAccountSlotPatch,
+  WorkerLoginInputPayload,
 } from './httpClient';
 import type {
   AgentTriggerPolicy,
@@ -27,6 +31,7 @@ import type {
   SidebarThreadFilter,
   SiteInfo,
   SpawnAgentInput,
+  StudioTeam,
   ThemeMode,
   Thread,
   ThreadAccessInfo,
@@ -36,6 +41,8 @@ import type {
   VirtualDirIconKey,
   VirtualThreadDirectory,
   WakePlan,
+  WorkerAccountSlot,
+  WorkerLoginSession,
   WorkerResource,
   WorkspaceFile,
   WorkspaceGitRepo,
@@ -248,6 +255,52 @@ export interface StudioApi {
   requestPeerPairing(peerEndpoint: string, peerSiteId?: string): void;
   decidePeerRequest(requestId: string, action: 'approve' | 'reject'): void;
   completeOnboarding(localName: string, displayName: string): Promise<string | null>;
+
+  // Worker Account Pool, Web CLI-Login & Teams
+  updateWorkerAccountSlot(
+    slotId: string,
+    patch: UpdateWorkerAccountSlotPatch,
+  ): Promise<{ slot?: WorkerAccountSlot; error?: string }>;
+  logoutWorkerAccountSlot(
+    slotId: string,
+  ): Promise<{ slot?: WorkerAccountSlot; error?: string }>;
+  requestBorrowWorkerAccountSlot(
+    slotId: string,
+    reason?: string,
+  ): Promise<{ result?: BorrowWorkerAccountResponse; error?: string }>;
+  startWorkerLoginSession(
+    input: StartWorkerLoginSessionInput,
+  ): Promise<{ session?: WorkerLoginSession; error?: string }>;
+  getWorkerLoginSession(
+    loginId: string,
+  ): Promise<{ session?: WorkerLoginSession; error?: string }>;
+  sendWorkerLoginInput(
+    loginId: string,
+    input: WorkerLoginInputPayload,
+  ): Promise<{ session?: WorkerLoginSession; error?: string }>;
+  cancelWorkerLoginSession(
+    loginId: string,
+  ): Promise<{ session?: WorkerLoginSession; error?: string }>;
+  subscribeWorkerLoginUpdates(listener: (session: WorkerLoginSession) => void): () => void;
+  createTeam(input: {
+    name: string;
+    description?: string;
+    memberAddresses?: string[];
+  }): Promise<{ team?: StudioTeam; error?: string }>;
+  updateTeam(
+    teamId: string,
+    patch: { name?: string; description?: string },
+  ): Promise<{ team?: StudioTeam; error?: string }>;
+  deleteTeam(teamId: string): Promise<{ deleted?: boolean; error?: string }>;
+  addTeamMember(
+    teamId: string,
+    address: string,
+    role?: 'member' | 'admin',
+  ): Promise<{ team?: StudioTeam; error?: string }>;
+  removeTeamMember(
+    teamId: string,
+    address: string,
+  ): Promise<{ team?: StudioTeam; error?: string }>;
 }
 
 export type StudioAuthState =
@@ -265,6 +318,8 @@ export interface StudioContextValue extends StudioApi {
   resourceShares: ResourceShare[];
   approvalHistory: ApprovalHistoryItem[];
   workerResources: WorkerResource[];
+  workerAccounts: WorkerAccountSlot[];
+  teams: StudioTeam[];
   peerRequests: PeerPairingRequest[];
   theme: ThemeMode;
   viewer: string;

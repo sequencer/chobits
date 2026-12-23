@@ -3,14 +3,19 @@
 use anyhow::{Result, anyhow};
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::{
-    BtwRequest, ControlKind, HarnessAdapter, MAX_FRAME_LINE_BYTES, TurnContext, TurnResult,
-    TurnState, WarmChild, WarmPoolKey, WarmSessionPool, WorkerConfig, WorkerError,
-    WorkerStatusEvent, build_sandboxed_command, decode_utf8_lossy, expand_user,
-    get_default_spawner, make_status_event, omp_flags_for_permission, resolve_workspaces_root,
-    scrub_child_environment, stream_process_pipes, terminate_child_process_group, which,
+    BtwRequest, ControlKind, HarnessAdapter, InspectedSlotAuth, MAX_FRAME_LINE_BYTES,
+    SlotBalanceReport, SlotHealth, TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey,
+    WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
+    build_auth_expired_balance_report, build_exhausted_balance_report,
+    build_logged_out_balance_report, build_sandboxed_command_for_slot, decode_utf8_lossy,
+    ensure_slot_home_dir, expand_user, get_default_spawner, hash_slot_home_contents,
+    is_auth_expired_error, is_rate_limit_error, make_status_event, omp_flags_for_permission,
+    resolve_accounts_root, resolve_slot_home, resolve_workspaces_root, scrub_child_environment,
+    sha256_hex, slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
+    validate_slot_id, which, wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs;
@@ -53,6 +58,13 @@ const NON_LOST_SESSION_PHRASES: &[&str] = &[
     "permission denied",
     "unauthorized",
     "authentication",
+    "429",
+    "rate limit",
+    "rate_limit",
+    "usage limit",
+    "usage_limit",
+    "quota exceeded",
+    "too many requests",
 ];
 
 const UNSUPPORTED_CMD_PHRASES: &[&str] = &[
@@ -1026,10 +1038,10 @@ pub struct OmpWorkerAdapter {
     pub omp_bin: String,
     pub session_dir: String,
     warm_pool: Option<Arc<WarmSessionPool<OmpRpcProcess>>>,
-    active_aborts: Mutex<std::collections::HashMap<String, AbortCallback>>,
+    active_aborts: Mutex<HashMap<String, (Option<String>, AbortCallback)>>,
     abort_seq: AtomicU64,
     #[cfg(test)]
-    test_source_env: Option<std::collections::HashMap<String, String>>,
+    test_source_env: Option<HashMap<String, String>>,
 }
 
 impl OmpWorkerAdapter {
@@ -1090,18 +1102,48 @@ impl OmpWorkerAdapter {
         }
     }
 
-    fn register_abort(&self, key: String, cb: AbortCallback) {
-        lock_unpoisoned(&self.active_aborts).insert(key, cb);
+    fn register_abort(&self, key: String, slot_id: Option<&str>, cb: AbortCallback) {
+        lock_unpoisoned(&self.active_aborts).insert(key, (slot_id.map(ToOwned::to_owned), cb));
     }
 
     fn unregister_abort(&self, key: &str) {
         lock_unpoisoned(&self.active_aborts).remove(key);
     }
 
+    fn resolve_active_slot_home(&self, ctx: &TurnContext) -> std::result::Result<Option<PathBuf>, String> {
+        let Some(raw_slot) = ctx.account_slot_id.as_deref() else {
+            return Ok(None);
+        };
+        let slot_id = validate_slot_id(raw_slot).map_err(|e| e.to_string())?;
+        let home = resolve_slot_home(&ctx.config, &self.harness_name, slot_id)
+            .map_err(|e| e.to_string())?;
+        if !slot_home_has_credentials(&home) {
+            ctx.report_slot_balance(build_logged_out_balance_report(
+                slot_id,
+                "Account slot credentials missing or logged out",
+            ));
+            return Err(format!("Account slot '{slot_id}' is not logged in"));
+        }
+        let _ = ensure_slot_home_dir(&home);
+        Ok(Some(home))
+    }
+
+    fn report_slot_error_if_needed(ctx: &TurnContext, err_msg: &str) {
+        let Some(slot_id) = ctx.account_slot_id.as_deref() else {
+            return;
+        };
+        if is_rate_limit_error(err_msg) {
+            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
+        } else if is_auth_expired_error(err_msg) {
+            ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        }
+    }
+
     fn resolve_binary(&self) -> Option<String> {
         which(&self.omp_bin).map(|p| p.to_string_lossy().into_owned())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_rpc(
         &self,
         ctx: &TurnContext,
@@ -1110,6 +1152,7 @@ impl OmpWorkerAdapter {
         model_hint: Option<&str>,
         effort_hint: Option<&str>,
         no_session: bool,
+        active_slot_home: Option<&Path>,
     ) -> Result<OmpRpcProcess> {
         let resolved_bin = self
             .resolve_binary()
@@ -1118,6 +1161,11 @@ impl OmpWorkerAdapter {
         raw_cmd.extend(omp_flags_for_permission(Some(effective_perm))?);
         if no_session {
             raw_cmd.push("--no-session".to_owned());
+        } else if let Some(slot_home) = active_slot_home {
+            let slot_sessions = slot_home.join("sessions");
+            fs::create_dir_all(&slot_sessions)?;
+            raw_cmd.push("--session-dir".to_owned());
+            raw_cmd.push(slot_sessions.to_string_lossy().into_owned());
         } else if !self.session_dir.is_empty() {
             fs::create_dir_all(&self.session_dir)?;
             raw_cmd.push("--session-dir".to_owned());
@@ -1135,13 +1183,16 @@ impl OmpWorkerAdapter {
         }
 
         let ws_root = resolve_workspaces_root(&self.cfg);
+        let accounts_root = resolve_accounts_root(&self.cfg);
         let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
-        let cmd = build_sandboxed_command(
+        let cmd = build_sandboxed_command_for_slot(
             &raw_cmd,
             effective_perm,
             working_dir,
             &ws_root,
             state_dir,
+            Some(&accounts_root),
+            active_slot_home,
             self.cfg.bwrap_bin.as_deref(),
             &self.cfg.sandbox_mask_paths,
             &self.cfg.harness_state_dirs,
@@ -1149,12 +1200,17 @@ impl OmpWorkerAdapter {
         )?;
 
         #[cfg(test)]
-        let env = match self.test_source_env.as_ref() {
+        let mut env = match self.test_source_env.as_ref() {
             Some(source_env) => scrub_child_environment(Some(source_env)),
             None => ctx.scrubbed_env(),
         };
         #[cfg(not(test))]
-        let env = ctx.scrubbed_env();
+        let mut env = ctx.scrubbed_env();
+        if let Some(slot_home) = active_slot_home {
+            let home_str = slot_home.to_string_lossy().into_owned();
+            env.insert("HOME".to_owned(), home_str.clone());
+            env.insert("OMP_HOME".to_owned(), home_str);
+        }
         let proc = ctx.spawner().spawn(
             &cmd,
             Some(working_dir),
@@ -1551,13 +1607,14 @@ impl Drop for ExecuteTurnGuard<'_> {
                 && !self.cancelled_or_aborted
                 && !self.aborted_event.load(Ordering::Acquire);
             if let Some(ref p) = self.pool {
-                let final_key = WarmSessionPool::<OmpRpcProcess>::make_key(
+                let final_key = WarmSessionPool::<OmpRpcProcess>::make_key_for_slot(
                     &self.ctx.parsed_address,
                     &self.session_id,
                     &self.effective_perm,
                     &self.working_dir,
                     self.model_hint.as_deref(),
                     self.effort_hint.as_deref(),
+                    self.ctx.account_slot_id.as_deref(),
                 );
                 let release_key = if clean_completed {
                     final_key
@@ -1731,6 +1788,10 @@ impl HarnessAdapter for OmpWorkerAdapter {
         }
 
         let bound_sid = ctx.bound_session_id();
+        let active_slot_home = match self.resolve_active_slot_home(ctx) {
+            Ok(home) => home,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding(&bound_sid)),
+        };
         let effective_perm = ctx.effective_permission.clone();
         let working_dir = ctx.working_dir.clone();
         let model_hint = ctx.model_hint();
@@ -1756,24 +1817,34 @@ impl HarnessAdapter for OmpWorkerAdapter {
         };
 
         let child = if let Some(ref p) = pool {
-            guard.pool_key = Some(WarmSessionPool::<OmpRpcProcess>::make_key(
+            guard.pool_key = Some(WarmSessionPool::<OmpRpcProcess>::make_key_for_slot(
                 &ctx.parsed_address,
                 &bound_sid,
                 &effective_perm,
                 &working_dir,
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
+                ctx.account_slot_id.as_deref(),
             ));
-            match p.acquire(
+            match p.acquire_for_slot(
                 &ctx.parsed_address,
                 &bound_sid,
                 &effective_perm,
                 &working_dir,
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
+                ctx.account_slot_id.as_deref(),
                 |_sid, perm, wdir, model, effort| {
-                    self.spawn_rpc(ctx, wdir, perm, model, effort, false)
-                        .map_err(|e| WorkerError::Transient(e.to_string()))
+                    self.spawn_rpc(
+                        ctx,
+                        wdir,
+                        perm,
+                        model,
+                        effort,
+                        false,
+                        active_slot_home.as_deref(),
+                    )
+                    .map_err(|e| WorkerError::Transient(e.to_string()))
                 },
             ) {
                 Ok(c) => c,
@@ -1793,6 +1864,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
                 false,
+                active_slot_home.as_deref(),
             ) {
                 Ok(c) => c,
                 Err(err) => {
@@ -1813,7 +1885,11 @@ impl HarnessAdapter for OmpWorkerAdapter {
             aborted_for_cb.store(true, Ordering::Release);
             child_for_abort.close();
         });
-        self.register_abort(guard.abort_key.clone(), Arc::clone(&abort_cb));
+        self.register_abort(
+            guard.abort_key.clone(),
+            ctx.account_slot_id.as_deref(),
+            Arc::clone(&abort_cb),
+        );
         ctx.set_abort_handler(Some(abort_cb));
 
         let ctx_for_frame = ctx.clone();
@@ -1838,21 +1914,23 @@ impl HarnessAdapter for OmpWorkerAdapter {
                     }
                     Err(err) => {
                         guard.cancelled_or_aborted = true;
+                        let err_str = err.to_string();
+                        Self::report_slot_error_if_needed(ctx, &err_str);
                         if err.downcast_ref::<OmpRpcError>().is_some() {
-                            if is_missing_session_error(&err.to_string()) {
+                            if !is_rate_limit_error(&err_str) && is_missing_session_error(&err_str) {
                                 guard.outcome = TurnState::SessionLost;
                                 return TurnResult::session_lost(
-                                    err.to_string(),
+                                    err_str,
                                     ctx.make_binding(&bound_sid),
                                 );
                             }
                             return TurnResult::failed(
-                                format!("omp switch_session failed: {err}"),
+                                format!("omp switch_session failed: {err_str}"),
                                 ctx.make_binding(&bound_sid),
                             );
                         }
                         return TurnResult::failed(
-                            format!("omp switch_session error: {err}"),
+                            format!("omp switch_session error: {err_str}"),
                             ctx.make_binding(&bound_sid),
                         );
                     }
@@ -1925,6 +2003,9 @@ impl HarnessAdapter for OmpWorkerAdapter {
         let prompt = ctx.build_prompt();
         match self.run_prompt_loop(&child, ctx, &prompt, &aborted_event, true, None, "prompt") {
             Ok(loop_out) => {
+                if loop_out.state == TurnState::Failed {
+                    Self::report_slot_error_if_needed(ctx, &loop_out.summary);
+                }
                 let harness_binding = ctx.make_binding(&guard.session_id);
                 guard.outcome = loop_out.state;
                 guard.cancelled_or_aborted = loop_out.cancelled_or_aborted;
@@ -1937,8 +2018,10 @@ impl HarnessAdapter for OmpWorkerAdapter {
             }
             Err(err) => {
                 guard.cancelled_or_aborted = true;
+                let err_str = err.to_string();
+                Self::report_slot_error_if_needed(ctx, &err_str);
                 TurnResult::failed(
-                    format!("omp adapter error: {err}"),
+                    format!("omp adapter error: {err_str}"),
                     ctx.make_binding(&guard.session_id),
                 )
             }
@@ -1954,6 +2037,10 @@ impl HarnessAdapter for OmpWorkerAdapter {
         }
 
         let bound_sid = ctx.bound_session_id();
+        let active_slot_home = match self.resolve_active_slot_home(ctx) {
+            Ok(home) => home,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+        };
         let working_dir = ctx.working_dir.clone();
         let model_hint = ctx.model_hint();
         let effort_hint = ctx.reasoning_effort_hint();
@@ -1979,7 +2066,11 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 c.close();
             }
         });
-        self.register_abort(guard.abort_key.clone(), Arc::clone(&abort_cb));
+        self.register_abort(
+            guard.abort_key.clone(),
+            ctx.account_slot_id.as_deref(),
+            Arc::clone(&abort_cb),
+        );
         ctx.set_abort_handler(Some(abort_cb));
 
         let mut loaded_parent = false;
@@ -1991,6 +2082,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
                 false,
+                active_slot_home.as_deref(),
             ) {
                 Ok(c) => c,
                 Err(err) => {
@@ -2026,6 +2118,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
                 true,
+                active_slot_home.as_deref(),
             ) {
                 Ok(c) => c,
                 Err(err) => {
@@ -2145,6 +2238,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
                         model_hint.as_deref(),
                         effort_hint.as_deref(),
                         true,
+                        active_slot_home.as_deref(),
                     ) {
                         Ok(c) => c,
                         Err(err) => {
@@ -2169,20 +2263,29 @@ impl HarnessAdapter for OmpWorkerAdapter {
             None,
             "prompt",
         ) {
-            Ok(loop_out) => TurnResult {
-                state: loop_out.state,
-                final_text: loop_out.final_text,
-                summary: loop_out.summary,
-                harness_binding: ctx.make_binding(""),
-            },
-            Err(err) => TurnResult::failed(format!("omp btw error: {err}"), ctx.make_binding("")),
+            Ok(loop_out) => {
+                if loop_out.state == TurnState::Failed {
+                    Self::report_slot_error_if_needed(ctx, &loop_out.summary);
+                }
+                TurnResult {
+                    state: loop_out.state,
+                    final_text: loop_out.final_text,
+                    summary: loop_out.summary,
+                    harness_binding: ctx.make_binding(""),
+                }
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                Self::report_slot_error_if_needed(ctx, &err_str);
+                TurnResult::failed(format!("omp btw error: {err_str}"), ctx.make_binding(""))
+            }
         }
     }
 
     fn abort_execution(&self) {
         let callbacks: Vec<AbortCallback> = lock_unpoisoned(&self.active_aborts)
             .values()
-            .cloned()
+            .map(|(_, cb)| Arc::clone(cb))
             .collect();
         for cb in callbacks {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
@@ -2192,6 +2295,71 @@ impl HarnessAdapter for OmpWorkerAdapter {
     fn shutdown(&self) {
         if let Some(pool) = &self.warm_pool {
             pool.close();
+        }
+    }
+
+    fn build_login_command(
+        &self,
+        slot_home: &Path,
+    ) -> std::result::Result<(Vec<String>, HashMap<String, String>), WorkerError> {
+        let resolved_bin = self.resolve_binary().ok_or_else(|| {
+            WorkerError::Preflight(format!("omp binary not found: {}", self.omp_bin))
+        })?;
+        let mut cmd = vec![resolved_bin];
+        if let Ok(raw_args) = std::env::var("CHOBITS_OMP_LOGIN_ARGS")
+            && !raw_args.trim().is_empty()
+        {
+            cmd.extend(raw_args.split_whitespace().map(str::to_owned));
+        } else {
+            cmd.push("login".to_owned());
+        }
+        let home_str = slot_home.to_string_lossy().into_owned();
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), home_str.clone());
+        env.insert("OMP_HOME".to_owned(), home_str);
+        Ok((cmd, env))
+    }
+
+    fn verify_and_inspect_slot(
+        &self,
+        slot_home: &Path,
+        slot_id: &str,
+    ) -> std::result::Result<InspectedSlotAuth, WorkerError> {
+        if !slot_home_has_credentials(slot_home) {
+            return Err(WorkerError::Preflight(
+                "omp login verification failed: no credentials found in slot home".to_owned(),
+            ));
+        }
+        let fp = hash_slot_home_contents(slot_home, "omp")
+            .unwrap_or_else(|| sha256_hex(&format!("omp:slot:{slot_id}")));
+        Ok(InspectedSlotAuth {
+            account_fingerprint: fp,
+            suggested_label: None,
+            balance: SlotBalanceReport {
+                slot_id: slot_id.to_owned(),
+                remaining_pct: 100.0,
+                reset_at: None,
+                health: SlotHealth::Ready,
+                quota_hint: None,
+            },
+        })
+    }
+
+    fn wipe_slot_credentials(&self, slot_home: &Path) -> std::result::Result<(), WorkerError> {
+        wipe_dir_contents_safe(slot_home)
+    }
+
+    fn on_slot_logged_out(&self, slot_id: &str) {
+        if let Some(pool) = &self.warm_pool {
+            pool.evict_slot(slot_id);
+        }
+        let callbacks: Vec<AbortCallback> = lock_unpoisoned(&self.active_aborts)
+            .values()
+            .filter(|(s, _)| s.as_deref() == Some(slot_id))
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        for cb in callbacks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
         }
     }
 }
@@ -2257,6 +2425,7 @@ mod tests {
             },
             agent_token: String::new(),
             lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
+            account_slot_id: None,
         }
     }
 
@@ -3005,10 +3174,12 @@ for raw in sys.stdin:
         let ran_cb = Arc::clone(&ran);
         adapter.register_abort(
             "a-panic".to_owned(),
+            None,
             Arc::new(|| panic!("boom in abort callback")),
         );
         adapter.register_abort(
             "a-ok".to_owned(),
+            None,
             Arc::new(move || {
                 ran_cb.store(true, Ordering::Release);
             }),

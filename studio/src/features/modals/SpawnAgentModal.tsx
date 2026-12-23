@@ -1,14 +1,36 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useStudio } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
-import type { SpawnAgentInput } from '../../types/models';
+import type { SpawnAgentInput, WorkerAccountSlot, WorkerResource } from '../../types/models';
+
+export function getMatchingWorkerAccountSlots(
+  workerAccounts: readonly WorkerAccountSlot[],
+  workerAddress: string,
+  workerResources: readonly WorkerResource[],
+): WorkerAccountSlot[] {
+  if (!workerAddress) return [];
+  const selectedWorker = workerResources.find((w) => w.address === workerAddress) ?? null;
+  return workerAccounts.filter(
+    (slot) =>
+      slot.workerAddress === workerAddress ||
+      (selectedWorker !== null &&
+        slot.originSite === selectedWorker.site &&
+        slot.harness === selectedWorker.harness),
+  );
+}
+
+export function isSlotSelectableForSpawn(slot: WorkerAccountSlot): boolean {
+  return slot.health === 'ready' && slot.remainingPct > 0 && slot.viewerAccess === 'allow';
+}
 
 export interface SpawnAgentFieldsProps {
   workerAddress: string;
   onWorkerAddressChange: (addr: string) => void;
   workerReadOnly?: boolean;
+  accountSlotId?: string;
+  onAccountSlotIdChange?: (slotId: string) => void;
   name: string;
   onNameChange: (name: string) => void;
   model: string;
@@ -24,6 +46,8 @@ export function SpawnAgentFields({
   workerAddress,
   onWorkerAddressChange,
   workerReadOnly = false,
+  accountSlotId = '',
+  onAccountSlotIdChange,
   name,
   onNameChange,
   model,
@@ -35,8 +59,28 @@ export function SpawnAgentFields({
   error,
 }: SpawnAgentFieldsProps) {
   const t = useSliceT(SHELL_MESSAGES);
-  const { workerResources } = useStudio();
+  const { workerResources, workerAccounts } = useStudio();
   const selectedWorker = workerResources.find((w) => w.address === workerAddress) ?? null;
+
+  const matchingSlots = useMemo(
+    () => getMatchingWorkerAccountSlots(workerAccounts, workerAddress, workerResources),
+    [workerAccounts, workerAddress, workerResources],
+  );
+  const readyAllowedCount = useMemo(
+    () => matchingSlots.filter(isSlotSelectableForSpawn).length,
+    [matchingSlots],
+  );
+
+  const getSlotDisabledReason = (slot: WorkerAccountSlot): string | null => {
+    if (slot.health === 'logged_out') return t('spawnAgentSlotReasonLoggedOut');
+    if (slot.health === 'auth_expired') return t('spawnAgentSlotReasonAuthExpired');
+    if (slot.health === 'exhausted' || slot.remainingPct <= 0) {
+      return t('spawnAgentSlotReasonExhausted');
+    }
+    if (slot.viewerAccess === 'borrowable') return t('spawnAgentSlotReasonBorrow');
+    if (slot.viewerAccess === 'denied') return t('spawnAgentSlotReasonOwnerOnly');
+    return null;
+  };
 
   if (workerResources.length === 0) {
     return (
@@ -56,6 +100,7 @@ export function SpawnAgentFields({
           onChange={(e) => {
             const nextAddr = e.target.value;
             onWorkerAddressChange(nextAddr);
+            onAccountSlotIdChange?.('');
             const nextWorker = workerResources.find((w) => w.address === nextAddr);
             if (nextWorker?.defaultModel) {
               onModelChange(nextWorker.defaultModel);
@@ -70,6 +115,36 @@ export function SpawnAgentFields({
           ))}
         </select>
       </label>
+
+      {onAccountSlotIdChange && matchingSlots.length > 0 ? (
+        <label className="gl-field-col">
+          <span className="gl-field-label">{t('spawnAgentAccountSlotLabel')}</span>
+          <select
+            data-testid="agent-account-slot-select"
+            value={accountSlotId}
+            onChange={(e) => onAccountSlotIdChange(e.target.value)}
+          >
+            <option value="">
+              {t('spawnAgentAccountSlotAuto', { count: readyAllowedCount })}
+            </option>
+            {matchingSlots.map((slot) => {
+              const selectable = isSlotSelectableForSpawn(slot);
+              const reason = selectable ? null : getSlotDisabledReason(slot);
+              const ownerShort = parseIdentityAddress(slot.ownerAddress).name || slot.ownerAddress;
+              const baseLabel = t('spawnAgentAccountSlotOption', {
+                label: slot.label,
+                pct: Math.max(0, Math.min(100, Math.round(slot.remainingPct))),
+                owner: ownerShort,
+              });
+              return (
+                <option key={slot.id} value={slot.id} disabled={!selectable}>
+                  {reason ? `${baseLabel} ${reason}` : baseLabel}
+                </option>
+              );
+            })}
+          </select>
+        </label>
+      ) : null}
 
       <label className="gl-field-col">
         <span className="gl-field-label">
@@ -157,6 +232,7 @@ export function SpawnAgentModal() {
   } = useStudio();
 
   const [workerAddress, setWorkerAddress] = useState('');
+  const [accountSlotId, setAccountSlotId] = useState('');
   const [name, setName] = useState('');
   const [model, setModel] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState('');
@@ -168,6 +244,7 @@ export function SpawnAgentModal() {
     if (!spawnAgentModalOpen) return;
     const firstWorker = workerResources[0];
     setWorkerAddress(firstWorker?.address ?? '');
+    setAccountSlotId('');
     setName('');
     setModel(firstWorker?.defaultModel ?? '');
     setReasoningEffort('');
@@ -212,6 +289,7 @@ export function SpawnAgentModal() {
 
     const payload: SpawnAgentInput = {
       workerAddress,
+      accountSlotId: accountSlotId || undefined,
       name: cleanName || undefined,
       model: model.trim() || undefined,
       reasoningEffort: reasoningEffort || undefined,
@@ -254,6 +332,8 @@ export function SpawnAgentModal() {
           <SpawnAgentFields
             workerAddress={workerAddress}
             onWorkerAddressChange={setWorkerAddress}
+            accountSlotId={accountSlotId}
+            onAccountSlotIdChange={setAccountSlotId}
             name={name}
             onNameChange={setName}
             model={model}

@@ -2,11 +2,16 @@
 
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::{
-    BtwRequest, ControlKind, HarnessAdapter, TurnContext, TurnResult, TurnState, WarmChild,
-    WarmPoolKey, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
-    build_sandboxed_command, codex_sandbox_for_permission, get_default_spawner, make_status_event,
-    resolve_workspaces_root, scrub_child_environment, stream_process_pipes,
-    terminate_child_process_group, which,
+    BtwRequest, ControlKind, HarnessAdapter, InspectedSlotAuth, SlotBalanceReport, SlotHealth,
+    TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey, WarmSessionPool, WorkerConfig,
+    WorkerError, WorkerStatusEvent, build_auth_expired_balance_report,
+    build_exhausted_balance_report, build_logged_out_balance_report,
+    build_sandboxed_command_for_slot, codex_sandbox_for_permission, ensure_slot_home_dir,
+    get_default_spawner, hash_slot_home_contents, inspect_codex_auth_json, is_auth_expired_error,
+    is_rate_limit_error, make_status_event, parse_codex_rate_limits, resolve_accounts_root,
+    resolve_slot_home, resolve_workspaces_root, scrub_child_environment, sha256_hex,
+    slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
+    validate_slot_id, which, wipe_dir_contents_safe,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -14,7 +19,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak, mpsc};
@@ -51,6 +56,13 @@ const NON_LOST_EXCLUSIONS: &[&str] = &[
     "permission denied",
     "unauthorized",
     "authentication",
+    "429",
+    "rate limit",
+    "rate_limit",
+    "usage limit",
+    "usage_limit",
+    "quota exceeded",
+    "too many requests",
 ];
 
 static MCP_NAME_RE: LazyLock<Regex> =
@@ -987,7 +999,7 @@ pub struct CodexWorkerAdapter {
     pub mcp_args: Vec<String>,
     pub approval_policy: String,
     warm_pool: Option<Arc<WarmSessionPool<CodexAppServerProcess>>>,
-    active_aborts: Mutex<HashMap<String, AbortCallback>>,
+    active_aborts: Mutex<HashMap<String, (Option<String>, AbortCallback)>>,
     #[cfg(test)]
     env_override: Mutex<Option<HashMap<String, String>>>,
 }
@@ -1058,12 +1070,59 @@ impl CodexWorkerAdapter {
         self.warm_pool.as_ref()
     }
 
-    fn register_abort(&self, key: &str, cb: AbortCallback) {
-        lock_unpoisoned(&self.active_aborts).insert(key.to_owned(), cb);
+    fn register_abort(&self, key: &str, slot_id: Option<&str>, cb: AbortCallback) {
+        lock_unpoisoned(&self.active_aborts).insert(
+            key.to_owned(),
+            (slot_id.map(ToOwned::to_owned), cb),
+        );
     }
 
     fn unregister_abort(&self, key: &str) {
         lock_unpoisoned(&self.active_aborts).remove(key);
+    }
+
+    fn resolve_active_slot_home(&self, ctx: &TurnContext) -> Result<Option<PathBuf>, String> {
+        let Some(raw_slot) = ctx.account_slot_id.as_deref() else {
+            return Ok(None);
+        };
+        let slot_id = validate_slot_id(raw_slot).map_err(|e| e.to_string())?;
+        let home = resolve_slot_home(&ctx.config, &self.harness_name, slot_id)
+            .map_err(|e| e.to_string())?;
+        if !home.join("auth.json").is_file() && !slot_home_has_credentials(&home) {
+            ctx.report_slot_balance(build_logged_out_balance_report(
+                slot_id,
+                "Account slot credentials missing or logged out",
+            ));
+            return Err(format!("Account slot '{slot_id}' is not logged in"));
+        }
+        let _ = ensure_slot_home_dir(&home);
+        Ok(Some(home))
+    }
+
+    fn report_slot_error_if_needed(ctx: &TurnContext, err_msg: &str) {
+        let Some(slot_id) = ctx.account_slot_id.as_deref() else {
+            return;
+        };
+        if is_rate_limit_error(err_msg) {
+            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
+        } else if is_auth_expired_error(err_msg) {
+            ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        }
+    }
+
+    fn maybe_report_rate_limits(ctx: &TurnContext, msg: &Value) {
+        let Some(slot_id) = ctx.account_slot_id.as_deref() else {
+            return;
+        };
+        if let Some(parsed) = parse_codex_rate_limits(msg) {
+            ctx.report_slot_balance(SlotBalanceReport {
+                slot_id: slot_id.to_owned(),
+                remaining_pct: parsed.remaining_pct,
+                reset_at: parsed.reset_at,
+                health: parsed.health,
+                quota_hint: parsed.quota_hint,
+            });
+        }
     }
 
     fn resolve_binary(&self) -> Option<String> {
@@ -1199,6 +1258,7 @@ impl CodexWorkerAdapter {
         ctx: &TurnContext,
         working_dir: &Path,
         permission: &str,
+        active_slot_home: Option<&Path>,
     ) -> Result<CodexAppServerProcess, WorkerError> {
         let mut raw_cmd = vec![
             self.codex_bin.clone(),
@@ -1209,19 +1269,29 @@ impl CodexWorkerAdapter {
         raw_cmd.extend(self.mcp_args.iter().cloned());
 
         let ws_root = resolve_workspaces_root(&ctx.config);
+        let accounts_root = resolve_accounts_root(&ctx.config);
         let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
-        let cmd = build_sandboxed_command(
+        let cmd = build_sandboxed_command_for_slot(
             &raw_cmd,
             permission,
             working_dir,
             &ws_root,
             state_dir,
+            Some(&accounts_root),
+            active_slot_home,
             ctx.config.bwrap_bin.as_deref(),
             &ctx.config.sandbox_mask_paths,
             &ctx.config.harness_state_dirs,
             Some(&ctx.config.working_dir),
         )?;
-        let env = self.scrubbed_env(ctx);
+        let mut env = self.scrubbed_env(ctx);
+        if let Some(slot_home) = active_slot_home {
+            env.insert(
+                "CODEX_HOME".to_owned(),
+                slot_home.to_string_lossy().into_owned(),
+            );
+            env.remove("OPENAI_API_KEY");
+        }
         let child = ctx
             .spawner()
             .spawn(
@@ -1352,6 +1422,10 @@ impl HarnessAdapter for CodexWorkerAdapter {
         }
 
         let bound_sid = ctx.bound_session_id();
+        let active_slot_home = match self.resolve_active_slot_home(ctx) {
+            Ok(home) => home,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding(&bound_sid)),
+        };
         let effective_perm = ctx.effective_permission.clone();
         let sandbox = match codex_sandbox_for_permission(Some(&effective_perm)) {
             Ok(s) => s,
@@ -1372,13 +1446,14 @@ impl HarnessAdapter for CodexWorkerAdapter {
         };
 
         let pool_key: Option<WarmPoolKey> = self.warm_pool.as_ref().map(|_| {
-            WarmSessionPool::<CodexAppServerProcess>::make_key(
+            WarmSessionPool::<CodexAppServerProcess>::make_key_for_slot(
                 &ctx.parsed_address,
                 &bound_sid,
                 &effective_perm,
                 &working_dir,
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
+                ctx.account_slot_id.as_deref(),
             )
         });
 
@@ -1389,15 +1464,16 @@ impl HarnessAdapter for CodexWorkerAdapter {
         };
 
         let child = match &self.warm_pool {
-            Some(pool) => match pool.acquire(
+            Some(pool) => match pool.acquire_for_slot(
                 &ctx.parsed_address,
                 &bound_sid,
                 &effective_perm,
                 &working_dir,
                 model_hint.as_deref(),
                 effort_hint.as_deref(),
+                ctx.account_slot_id.as_deref(),
                 |_sid, _perm, wdir, _model, _effort| {
-                    self.spawn_app_server(ctx, wdir, sandbox_perm)
+                    self.spawn_app_server(ctx, wdir, sandbox_perm, active_slot_home.as_deref())
                 },
             ) {
                 Ok(c) => c,
@@ -1408,7 +1484,12 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     );
                 }
             },
-            None => match self.spawn_app_server(ctx, &working_dir, sandbox_perm) {
+            None => match self.spawn_app_server(
+                ctx,
+                &working_dir,
+                sandbox_perm,
+                active_slot_home.as_deref(),
+            ) {
                 Ok(c) => c,
                 Err(err) => {
                     return TurnResult::failed(
@@ -1443,13 +1524,14 @@ impl HarnessAdapter for CodexWorkerAdapter {
                             .take()
                             .unwrap_or((TurnState::Failed, false, String::new()));
                     if let Some(pool) = &self.adapter.warm_pool {
-                        let final_key = WarmSessionPool::<CodexAppServerProcess>::make_key(
+                        let final_key = WarmSessionPool::<CodexAppServerProcess>::make_key_for_slot(
                             &self.ctx.parsed_address,
                             &thread_id,
                             self.effective_perm,
                             self.working_dir,
                             self.model_hint,
                             self.effort_hint,
+                            self.ctx.account_slot_id.as_deref(),
                         );
                         let release_key = if clean_completed {
                             final_key
@@ -1484,7 +1566,11 @@ impl HarnessAdapter for CodexWorkerAdapter {
             abort_flag.store(true, Ordering::Release);
             abort_child.close();
         });
-        self.register_abort(&abort_key, Arc::clone(&abort_cb));
+        self.register_abort(
+            &abort_key,
+            ctx.account_slot_id.as_deref(),
+            Arc::clone(&abort_cb),
+        );
         ctx.set_abort_handler(Some(abort_cb));
 
         let ctx_frames = ctx.clone();
@@ -1535,7 +1621,8 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         Err(CodexRpcCallError::Rpc(err)) => {
                             cancelled_or_aborted = true;
                             let err_str = err.to_string();
-                            if is_missing_session_error(&err_str) {
+                            Self::report_slot_error_if_needed(ctx, &err_str);
+                            if !is_rate_limit_error(&err_str) && is_missing_session_error(&err_str) {
                                 return TurnResult::session_lost(
                                     err_str,
                                     ctx.make_binding(&bound_sid),
@@ -1548,8 +1635,10 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         }
                         Err(err) => {
                             cancelled_or_aborted = true;
+                            let err_str = err.to_string();
+                            Self::report_slot_error_if_needed(ctx, &err_str);
                             return TurnResult::failed(
-                                format!("Codex thread/resume error: {err}"),
+                                format!("Codex thread/resume error: {err_str}"),
                                 ctx.make_binding(&bound_sid),
                             );
                         }
@@ -1566,8 +1655,10 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     Ok(val) => val,
                     Err(err) => {
                         cancelled_or_aborted = true;
+                        let err_str = err.to_string();
+                        Self::report_slot_error_if_needed(ctx, &err_str);
                         return TurnResult::failed(
-                            format!("Codex adapter error: {err}"),
+                            format!("Codex adapter error: {err_str}"),
                             ctx.make_binding(&thread_id),
                         );
                     }
@@ -1753,6 +1844,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                             outcome = TurnState::Cancelled;
                             summary = cancel_reason.clone();
                         } else {
+                            Self::report_slot_error_if_needed(ctx, &err);
                             outcome = TurnState::Failed;
                             summary = err;
                         }
@@ -1778,6 +1870,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         continue;
                     }
                     let params = msg.get("params").unwrap_or(&empty_obj);
+                    Self::maybe_report_rate_limits(ctx, &msg);
                     if let Some(tid_val) = params.get("threadId").filter(|v| !v.is_null())
                         && tid_val.as_str() != Some(thread_id.as_str())
                     {
@@ -1833,6 +1926,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or("Codex turn failed")
                                     .to_owned();
+                                Self::report_slot_error_if_needed(ctx, &summary);
                                 cancelled_or_aborted = true;
                             } else if matches!(status, "interrupted" | "cancelled")
                                 || cancel_requested
@@ -1867,6 +1961,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     outcome = if cancel_requested {
                         TurnState::Cancelled
                     } else {
+                        Self::report_slot_error_if_needed(ctx, &err_msg);
                         TurnState::Failed
                     };
                     summary = err_msg;
@@ -1905,6 +2000,10 @@ impl HarnessAdapter for CodexWorkerAdapter {
         }
 
         let bound_sid = ctx.bound_session_id();
+        let active_slot_home = match self.resolve_active_slot_home(ctx) {
+            Ok(home) => home,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+        };
         let working_dir = ctx.working_dir.clone();
         let model_hint = ctx.model_hint();
         let effort_hint = ctx.reasoning_effort_hint();
@@ -1914,7 +2013,12 @@ impl HarnessAdapter for CodexWorkerAdapter {
             format!("btw-{:?}", thread::current().id())
         };
 
-        let child = match self.spawn_app_server(ctx, &working_dir, "read-only") {
+        let child = match self.spawn_app_server(
+            ctx,
+            &working_dir,
+            "read-only",
+            active_slot_home.as_deref(),
+        ) {
             Ok(c) => c,
             Err(err) => {
                 return TurnResult::failed(
@@ -1956,7 +2060,11 @@ impl HarnessAdapter for CodexWorkerAdapter {
             abort_flag.store(true, Ordering::Release);
             abort_child.close();
         });
-        self.register_abort(&abort_key, Arc::clone(&abort_cb));
+        self.register_abort(
+            &abort_key,
+            ctx.account_slot_id.as_deref(),
+            Arc::clone(&abort_cb),
+        );
         ctx.set_abort_handler(Some(abort_cb));
 
         let ctx_frames = ctx.clone();
@@ -2136,6 +2244,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         continue;
                     }
                     let params = msg.get("params").unwrap_or(&empty_obj);
+                    Self::maybe_report_rate_limits(ctx, &msg);
                     if let Some(tid_val) = params.get("threadId").filter(|v| !v.is_null())
                         && tid_val.as_str() != Some(ephemeral_tid.as_str())
                     {
@@ -2183,6 +2292,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or("Codex BTW turn failed")
                                     .to_owned();
+                                Self::report_slot_error_if_needed(ctx, &summary);
                             } else if matches!(status, "interrupted" | "cancelled")
                                 || cancel_requested
                             {
@@ -2215,6 +2325,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     outcome = if cancel_requested {
                         TurnState::Cancelled
                     } else {
+                        Self::report_slot_error_if_needed(ctx, &err_msg);
                         TurnState::Failed
                     };
                     summary = err_msg;
@@ -2242,7 +2353,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
     fn abort_execution(&self) {
         let callbacks: Vec<AbortCallback> = lock_unpoisoned(&self.active_aborts)
             .values()
-            .cloned()
+            .map(|(_, cb)| Arc::clone(cb))
             .collect();
         for cb in callbacks {
             if let Err(_panic) =
@@ -2256,6 +2367,91 @@ impl HarnessAdapter for CodexWorkerAdapter {
     fn shutdown(&self) {
         if let Some(pool) = &self.warm_pool {
             pool.close();
+        }
+    }
+
+    fn build_login_command(
+        &self,
+        slot_home: &Path,
+    ) -> Result<(Vec<String>, HashMap<String, String>), WorkerError> {
+        let resolved_bin = self.resolve_binary().ok_or_else(|| {
+            WorkerError::Preflight(format!("codex binary not found: {}", self.codex_bin))
+        })?;
+        let mut cmd = vec![resolved_bin];
+        if let Ok(raw_args) = std::env::var("CHOBITS_CODEX_LOGIN_ARGS")
+            && !raw_args.trim().is_empty()
+        {
+            cmd.extend(raw_args.split_whitespace().map(str::to_owned));
+        } else {
+            cmd.push("login".to_owned());
+            cmd.push("--device-auth".to_owned());
+        }
+        let home_str = slot_home.to_string_lossy().into_owned();
+        let mut env = HashMap::new();
+        env.insert("CODEX_HOME".to_owned(), home_str.clone());
+        env.insert("HOME".to_owned(), home_str);
+        env.insert("OPENAI_API_KEY".to_owned(), String::new());
+        Ok((cmd, env))
+    }
+
+    fn verify_and_inspect_slot(
+        &self,
+        slot_home: &Path,
+        slot_id: &str,
+    ) -> Result<InspectedSlotAuth, WorkerError> {
+        let auth_path = slot_home.join("auth.json");
+        if let Some((fp, suggested_label)) = inspect_codex_auth_json(&auth_path) {
+            return Ok(InspectedSlotAuth {
+                account_fingerprint: fp,
+                suggested_label,
+                balance: SlotBalanceReport {
+                    slot_id: slot_id.to_owned(),
+                    remaining_pct: 100.0,
+                    reset_at: None,
+                    health: SlotHealth::Ready,
+                    quota_hint: None,
+                },
+            });
+        }
+
+        let mut env = scrub_child_environment(None);
+        env.insert(
+            "CODEX_HOME".to_owned(),
+            slot_home.to_string_lossy().into_owned(),
+        );
+        env.remove("OPENAI_API_KEY");
+        self.check_launch_preflight_with_env(&env)?;
+
+        let fp = hash_slot_home_contents(slot_home, "codex")
+            .unwrap_or_else(|| sha256_hex(&format!("codex:slot:{slot_id}")));
+        Ok(InspectedSlotAuth {
+            account_fingerprint: fp,
+            suggested_label: None,
+            balance: SlotBalanceReport {
+                slot_id: slot_id.to_owned(),
+                remaining_pct: 100.0,
+                reset_at: None,
+                health: SlotHealth::Ready,
+                quota_hint: None,
+            },
+        })
+    }
+
+    fn wipe_slot_credentials(&self, slot_home: &Path) -> Result<(), WorkerError> {
+        wipe_dir_contents_safe(slot_home)
+    }
+
+    fn on_slot_logged_out(&self, slot_id: &str) {
+        if let Some(pool) = &self.warm_pool {
+            pool.evict_slot(slot_id);
+        }
+        let callbacks: Vec<AbortCallback> = lock_unpoisoned(&self.active_aborts)
+            .values()
+            .filter(|(s, _)| s.as_deref() == Some(slot_id))
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        for cb in callbacks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
         }
     }
 }
@@ -2277,6 +2473,7 @@ mod tests {
 
     struct RecordingApi {
         checkpoints: Mutex<Vec<Value>>,
+        balances: Mutex<Vec<chobits_core::BatchBalanceReportRequest>>,
         next_steers: Mutex<Vec<chobits_core::TurnSteerDirective>>,
         cancel_on_seq: Mutex<Option<u64>>,
         terminate_lease_on_seq: Mutex<Option<u64>>,
@@ -2286,6 +2483,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 checkpoints: Mutex::new(Vec::new()),
+                balances: Mutex::new(Vec::new()),
                 next_steers: Mutex::new(Vec::new()),
                 cancel_on_seq: Mutex::new(None),
                 terminate_lease_on_seq: Mutex::new(None),
@@ -2296,8 +2494,13 @@ mod tests {
             self.checkpoints.lock().unwrap().clone()
         }
 
+        fn balances(&self) -> Vec<chobits_core::BatchBalanceReportRequest> {
+            self.balances.lock().unwrap().clone()
+        }
+
         fn clear(&self) {
             self.checkpoints.lock().unwrap().clear();
+            self.balances.lock().unwrap().clear();
         }
     }
 
@@ -2337,6 +2540,16 @@ mod tests {
                 cancel_requested: cancel_req,
                 cancel_reason: cancel_req.then(|| "User cancelled".to_owned()),
                 steers,
+            })
+        }
+
+        fn report_slot_balances(
+            &self,
+            req: &chobits_core::BatchBalanceReportRequest,
+        ) -> Result<chobits_core::BatchBalanceReportResponse, WorkerError> {
+            self.balances.lock().unwrap().push(req.clone());
+            Ok(chobits_core::BatchBalanceReportResponse {
+                updated: req.reports.len(),
             })
         }
     }
@@ -2388,6 +2601,7 @@ mod tests {
             },
             agent_token: String::new(),
             lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
+            account_slot_id: None,
         }
     }
 
@@ -3829,5 +4043,238 @@ for line in sys.stdin:
             .unwrap()
             .success();
         assert!(!alive, "expected dropped unclosed codex process {pid} to be reaped");
+    }
+
+    #[test]
+    fn test_codex_slot_isolation_rate_limit_fail_fast_and_logout_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let accounts_root = root.join("accounts");
+        let slot_id = "slot-alpha-1";
+        let slot_home = accounts_root.join("codex").join(slot_id).join("home");
+        fs::create_dir_all(&slot_home).unwrap();
+        fs::write(slot_home.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-slot"}"#).unwrap();
+
+        let py = chobits_core::which("python3")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "python3".to_owned());
+        let env_log = root.join("codex_env.log");
+        let fake_ok = root.join("fake_codex_slot_ok.py");
+        fs::write(
+            &fake_ok,
+            format!(
+                r#"#!{py}
+import json, os, sys
+with open({log:?}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"codex_home": os.environ.get("CODEX_HOME"), "api_key": os.environ.get("OPENAI_API_KEY")}}) + "\n")
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    m = json.loads(line)
+    meth = m.get("method")
+    rid = m.get("id")
+    if meth == "initialize":
+        send({{"id": rid, "result": {{}}}})
+    elif meth == "thread/start":
+        send({{"id": rid, "result": {{"thread": {{"id": "thr-slot-1"}}}}}})
+    elif meth == "turn/start":
+        tid = m["params"]["threadId"]
+        send({{"method": "turn/started", "params": {{"threadId": tid, "turn": {{"id": "turn-1"}}}}}})
+        send({{"method": "account/rateLimits/updated", "params": {{"rateLimits": {{"primary": {{"usedPercent": 28.0, "windowDurationMins": 300, "resetsAt": 1798056000}}, "secondary": {{"usedPercent": 9.0, "windowDurationMins": 10080}}}}}}}})
+        send({{"method": "item/completed", "params": {{"threadId": tid, "item": {{"type": "agentMessage", "text": "slot-ok"}}}}}})
+        send({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": "turn-1", "status": "completed"}}}}}})
+"#,
+                log = env_log.to_string_lossy().to_string()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:0");
+        cfg.workspaces_dir = Some(root.join("ws").to_string_lossy().into_owned());
+        cfg.accounts_dir = Some(accounts_root.to_string_lossy().into_owned());
+        cfg.max_warm_sessions = 4;
+
+        let api = RecordingApi::new();
+        let adapter = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_ok.to_string_lossy().into_owned(),
+                "never",
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut turn = sample_claimed_turn(
+            "t-slot-1",
+            "att-slot-1",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "workspace-write",
+            json!({}),
+            None,
+            "hello",
+        );
+        turn.account_slot_id = Some(slot_id.to_owned());
+
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+
+        let term = api.cps().last().unwrap().clone();
+        assert_eq!(term["state"], "completed");
+        assert_eq!(term["final_text"], "slot-ok");
+
+        // Verify CODEX_HOME pointed to slot_home and host OPENAI_API_KEY was stripped
+        let env_line: Value =
+            serde_json::from_str(fs::read_to_string(&env_log).unwrap().trim()).unwrap();
+        assert_eq!(
+            env_line["codex_home"].as_str().unwrap(),
+            slot_home.to_string_lossy()
+        );
+        assert!(env_line["api_key"].is_null());
+
+        // Verify normalized rateLimits notification was reported
+        let bals = api.balances();
+        assert!(!bals.is_empty());
+        let rep = &bals[0].reports[0];
+        assert_eq!(rep.slot_id, slot_id);
+        assert!((rep.remaining_pct - 72.0).abs() < 0.1);
+        assert_eq!(rep.health, SlotHealth::Ready);
+        assert_eq!(
+            rep.quota_hint.as_deref(),
+            Some("5h: 72% left · 7d: 91% left")
+        );
+
+        // Verify warm pool holds the slot process, and on_slot_logged_out evicts it!
+        assert_eq!(adapter.warm_pool().unwrap().len(), 1);
+        adapter.on_slot_logged_out(slot_id);
+        assert_eq!(adapter.warm_pool().unwrap().len(), 0);
+
+        // Now test fail-fast rate limit (429 / usage_limit_reached) -> Failed (NEVER session_lost!) + exhausted report
+        let fake_429 = root.join("fake_codex_429.py");
+        fs::write(
+            &fake_429,
+            format!(
+                r#"#!{py}
+import json, sys
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    m = json.loads(line)
+    meth = m.get("method")
+    rid = m.get("id")
+    if meth == "initialize":
+        send({{"id": rid, "result": {{}}}})
+    elif meth == "thread/resume":
+        send({{"id": rid, "result": {{"thread": {{"id": m["params"]["threadId"]}}}}}})
+    elif meth == "turn/start":
+        tid = m["params"]["threadId"]
+        send({{"method": "turn/started", "params": {{"threadId": tid, "turn": {{"id": "turn-429"}}}}}})
+        send({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": "turn-429", "status": "failed", "error": {{"message": "HTTP 429 usage_limit_reached: try again in 30 minutes"}}}}}}}})
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_429, fs::Permissions::from_mode(0o755)).unwrap();
+
+        api.clear();
+        let adapter_429 = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_429.to_string_lossy().into_owned(),
+                "never",
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut turn_429 = sample_claimed_turn(
+            "t-slot-429",
+            "att-slot-429",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "thr-slot-1",
+            "",
+            "workspace-write",
+            json!({}),
+            None,
+            "hello again",
+        );
+        turn_429.account_slot_id = Some(slot_id.to_owned());
+
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn_429,
+            adapter_429,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+
+        let term_429 = api.cps().last().unwrap().clone();
+        assert_eq!(term_429["state"], "failed");
+        assert!(term_429["summary"].as_str().unwrap().contains("usage_limit_reached"));
+        let bals_429 = api.balances();
+        assert_eq!(bals_429.len(), 1);
+        assert_eq!(bals_429[0].reports[0].remaining_pct, 0.0);
+        assert_eq!(bals_429[0].reports[0].health, SlotHealth::Exhausted);
+        assert!(bals_429[0].reports[0].reset_at.is_some());
+
+        // Wipe credentials and verify immediate logged-out failure
+        api.clear();
+        adapter.wipe_slot_credentials(&slot_home).unwrap();
+        let mut turn_missing = sample_claimed_turn(
+            "t-slot-missing",
+            "att-slot-missing",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "workspace-write",
+            json!({}),
+            None,
+            "hello missing",
+        );
+        turn_missing.account_slot_id = Some(slot_id.to_owned());
+
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn_missing,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+
+        let term_m = api.cps().last().unwrap().clone();
+        assert_eq!(term_m["state"], "failed");
+        assert_eq!(
+            term_m["summary"].as_str().unwrap(),
+            format!("Account slot '{slot_id}' is not logged in")
+        );
+        let bals_m = api.balances();
+        assert_eq!(bals_m.len(), 1);
+        assert_eq!(bals_m[0].reports[0].health, SlotHealth::LoggedOut);
     }
 }

@@ -159,6 +159,7 @@ struct AgentRecord {
     permission_policy_version: i64,
     permission_updated_at: i64,
     creator_address: String,
+    account_slot_id: String,
     origin_thread_id: Option<String>,
     hold_inbound: bool,
     mailbox_cursor: i64,
@@ -227,7 +228,7 @@ async fn load_active_agent_by_identity_tx(
                     sa.workspace_id, sa.model, sa.reasoning_effort, sa.sandbox_mode,
                     sa.permission_policy_version, sa.permission_updated_at,
                     sa.creator_address, sa.origin_thread_id,
-                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding
+                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding, sa.account_slot_id
              FROM studio_agents sa
              JOIN fed_correspondents fc
                ON fc.site_id = sa.site_id AND fc.address = sa.address
@@ -245,7 +246,7 @@ async fn load_active_agent_by_identity_tx(
                     sa.workspace_id, sa.model, sa.reasoning_effort, sa.sandbox_mode,
                     sa.permission_policy_version, sa.permission_updated_at,
                     sa.creator_address, sa.origin_thread_id,
-                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding
+                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding, sa.account_slot_id
              FROM studio_agents sa
              JOIN fed_correspondents fc
                ON fc.site_id = sa.site_id AND fc.address = sa.address
@@ -274,7 +275,7 @@ async fn load_agent_by_identity_any_status_tx(
                     sa.workspace_id, sa.model, sa.reasoning_effort, sa.sandbox_mode,
                     sa.permission_policy_version, sa.permission_updated_at,
                     sa.creator_address, sa.origin_thread_id,
-                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding
+                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding, sa.account_slot_id
              FROM studio_agents sa
              JOIN fed_correspondents fc
                ON fc.site_id = sa.site_id AND fc.address = sa.address
@@ -291,7 +292,7 @@ async fn load_agent_by_identity_any_status_tx(
                     sa.workspace_id, sa.model, sa.reasoning_effort, sa.sandbox_mode,
                     sa.permission_policy_version, sa.permission_updated_at,
                     sa.creator_address, sa.origin_thread_id,
-                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding
+                    fc.hold_inbound, fc.mailbox_cursor, fc.harness_binding, sa.account_slot_id
              FROM studio_agents sa
              JOIN fed_correspondents fc
                ON fc.site_id = sa.site_id AND fc.address = sa.address
@@ -337,6 +338,7 @@ fn parse_agent_record_row(r: sqlx::sqlite::SqliteRow) -> FedResult<AgentRecord> 
         permission_policy_version: r.get(9),
         permission_updated_at: r.get(10),
         creator_address: r.get(11),
+        account_slot_id: r.get::<String, _>(16).trim().to_owned(),
         origin_thread_id: r.get(12),
         hold_inbound: r.get::<i64, _>(13) != 0,
         mailbox_cursor: r.get(14),
@@ -2527,6 +2529,7 @@ impl FederationEngine {
                 effects.push_run_update(upd);
             }
 
+            let account_slot_id = (!conv.account_slot_id.is_empty()).then_some(conv.account_slot_id);
             return Ok(Some(ClaimedTurn {
                 turn_id,
                 attempt_id,
@@ -2538,6 +2541,7 @@ impl FederationEngine {
                 harness_binding: conv.harness_binding,
                 agent_token,
                 lease_expires_at: lease_until,
+                account_slot_id,
             }));
         }
     }
@@ -3601,8 +3605,8 @@ impl FederationEngine {
                 (address, site_id, agent_id, name, display_name, worker_address, harness,
                  workspace_id, model, reasoning_effort, sandbox_mode,
                  permission_policy_version, permission_updated_at,
-                 creator_address, origin_thread_id, archived, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, $16, $16)",
+                 creator_address, account_slot_id, origin_thread_id, archived, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 0, $17, $17)",
         )
         .bind(&new_addr_str)
         .bind(self.site_id())
@@ -3618,6 +3622,7 @@ impl FederationEngine {
         .bind(old_agent.permission_policy_version)
         .bind(old_agent.permission_updated_at)
         .bind(&old_agent.creator_address)
+        .bind(&old_agent.account_slot_id)
         .bind(&old_agent.origin_thread_id)
         .bind(&now_iso)
         .execute(&mut *tx)

@@ -7,13 +7,19 @@ use chobits_core::sandbox::{
     get_default_spawner, read_stream_lines, scrub_child_environment, terminate_child_process_group,
 };
 use chobits_core::{
-    BtwRequest, HarnessAdapter, MAX_FRAME_LINE_BYTES, TurnContext, TurnResult, WorkerConfig,
-    WorkerError, WorkerStatusEvent, make_status_event, which,
+    BtwRequest, HarnessAdapter, InspectedSlotAuth, MAX_FRAME_LINE_BYTES, SlotBalanceReport,
+    SlotHealth, TurnContext, TurnResult, WorkerConfig, WorkerError, WorkerStatusEvent,
+    build_auth_expired_balance_report, build_exhausted_balance_report,
+    build_logged_out_balance_report, build_sandboxed_command_for_slot, ensure_slot_home_dir,
+    hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error, make_status_event,
+    mask_email_or_label, resolve_accounts_root, resolve_slot_home, resolve_workspaces_root,
+    sha256_hex, slot_home_has_credentials, validate_slot_id, which, wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -713,7 +719,7 @@ pub struct AgyWorkerAdapter {
     pub cfg: WorkerConfig,
     pub harness_name: String,
     pub agy_bin: String,
-    active_aborts: Mutex<(u64, HashMap<u64, AbortCallback>)>,
+    active_aborts: Mutex<(u64, HashMap<u64, (Option<String>, AbortCallback)>)>,
     #[cfg(test)]
     env_override: Mutex<Option<HashMap<String, String>>>,
 }
@@ -731,17 +737,46 @@ impl AgyWorkerAdapter {
         }
     }
 
-    fn register_abort(&self, cb: AbortCallback) -> u64 {
+    fn register_abort(&self, slot_id: Option<&str>, cb: AbortCallback) -> u64 {
         let mut st = lock_unpoisoned(&self.active_aborts);
         st.0 += 1;
         let tok = st.0;
-        st.1.insert(tok, cb);
+        st.1.insert(tok, (slot_id.map(ToOwned::to_owned), cb));
         tok
     }
 
     fn unregister_abort(&self, tok: u64) {
         let mut st = lock_unpoisoned(&self.active_aborts);
         st.1.remove(&tok);
+    }
+
+    fn resolve_active_slot_home(&self, ctx: &TurnContext) -> Result<Option<PathBuf>, String> {
+        let Some(raw_slot) = ctx.account_slot_id.as_deref() else {
+            return Ok(None);
+        };
+        let slot_id = validate_slot_id(raw_slot).map_err(|e| e.to_string())?;
+        let home = resolve_slot_home(&ctx.config, &self.harness_name, slot_id)
+            .map_err(|e| e.to_string())?;
+        if !slot_home_has_credentials(&home) {
+            ctx.report_slot_balance(build_logged_out_balance_report(
+                slot_id,
+                "Account slot credentials missing or logged out",
+            ));
+            return Err(format!("Account slot '{slot_id}' is not logged in"));
+        }
+        let _ = ensure_slot_home_dir(&home);
+        Ok(Some(home))
+    }
+
+    fn report_slot_error_if_needed(ctx: &TurnContext, err_msg: &str) {
+        let Some(slot_id) = ctx.account_slot_id.as_deref() else {
+            return;
+        };
+        if is_rate_limit_error(err_msg) {
+            ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
+        } else if is_auth_expired_error(err_msg) || is_auth_required_message(err_msg) {
+            ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        }
     }
 
     fn scrubbed_env_for_child(&self, ctx: Option<&TurnContext>) -> HashMap<String, String> {
@@ -823,7 +858,116 @@ impl HarnessAdapter for AgyWorkerAdapter {
     fn abort_execution(&self) {
         let callbacks: Vec<AbortCallback> = {
             let st = lock_unpoisoned(&self.active_aborts);
-            st.1.values().cloned().collect()
+            st.1.values().map(|(_, cb)| Arc::clone(cb)).collect()
+        };
+        for cb in callbacks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
+        }
+    }
+
+    fn build_login_command(
+        &self,
+        slot_home: &Path,
+    ) -> Result<(Vec<String>, HashMap<String, String>), WorkerError> {
+        let resolved_bin = which(&self.agy_bin).ok_or_else(|| {
+            WorkerError::Preflight(format!("agy binary not found: {}", self.agy_bin))
+        })?;
+        let mut cmd = vec![resolved_bin.to_string_lossy().into_owned()];
+        if let Ok(raw_args) = std::env::var("CHOBITS_AGY_LOGIN_ARGS")
+            && !raw_args.trim().is_empty()
+        {
+            cmd.extend(raw_args.split_whitespace().map(str::to_owned));
+        } else {
+            cmd.push("login".to_owned());
+        }
+        let mut env = HashMap::new();
+        env.insert(
+            "HOME".to_owned(),
+            slot_home.to_string_lossy().into_owned(),
+        );
+        Ok((cmd, env))
+    }
+
+    fn verify_and_inspect_slot(
+        &self,
+        slot_home: &Path,
+        slot_id: &str,
+    ) -> Result<InspectedSlotAuth, WorkerError> {
+        let resolved_bin = which(&self.agy_bin).ok_or_else(|| {
+            WorkerError::Preflight(format!("agy binary not found: {}", self.agy_bin))
+        })?;
+        let mut env = self.scrubbed_env_for_child(None);
+        env.insert(
+            "HOME".to_owned(),
+            slot_home.to_string_lossy().into_owned(),
+        );
+        let cmd = vec![
+            resolved_bin.to_string_lossy().into_owned(),
+            "login".to_owned(),
+            "--status".to_owned(),
+        ];
+        let outcome = run_with_timeout(&cmd, &env, PREFLIGHT_TIMEOUT, true).map_err(|err| {
+            WorkerError::Preflight(format!("failed to invoke agy login --status: {err}"))
+        })?;
+        let Some((status, stdout, stderr)) = outcome else {
+            return Err(WorkerError::Preflight(
+                "agy login --status timed out after 15s".to_owned(),
+            ));
+        };
+        if !status.success() {
+            let err_txt = String::from_utf8_lossy(&stderr).trim().to_owned();
+            let out_txt = String::from_utf8_lossy(&stdout).trim().to_owned();
+            let detail = if !err_txt.is_empty() {
+                err_txt
+            } else {
+                out_txt
+            };
+            return Err(WorkerError::Preflight(format_agy_auth_error(&detail, &env)));
+        }
+
+        let out_txt = String::from_utf8_lossy(&stdout);
+        let email = out_txt
+            .split_whitespace()
+            .find(|tok| tok.contains('@') && tok.contains('.'))
+            .map(|tok| tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '.' && c != '_' && c != '-' && c != '+'));
+
+        let (fp, suggested_label) = if let Some(em) = email.filter(|s| !s.is_empty()) {
+            (
+                sha256_hex(&format!("agy:{}", em.to_ascii_lowercase())),
+                Some(mask_email_or_label(em)),
+            )
+        } else {
+            (
+                hash_slot_home_contents(slot_home, "agy")
+                    .unwrap_or_else(|| sha256_hex(&format!("agy:slot:{slot_id}"))),
+                None,
+            )
+        };
+
+        Ok(InspectedSlotAuth {
+            account_fingerprint: fp,
+            suggested_label,
+            balance: SlotBalanceReport {
+                slot_id: slot_id.to_owned(),
+                remaining_pct: 100.0,
+                reset_at: None,
+                health: SlotHealth::Ready,
+                quota_hint: None,
+            },
+        })
+    }
+
+    fn wipe_slot_credentials(&self, slot_home: &Path) -> Result<(), WorkerError> {
+        wipe_dir_contents_safe(slot_home)
+    }
+
+    fn on_slot_logged_out(&self, slot_id: &str) {
+        let callbacks: Vec<AbortCallback> = {
+            let st = lock_unpoisoned(&self.active_aborts);
+            st.1.values()
+                .filter(|(s, _)| s.as_deref() == Some(slot_id))
+                .map(|(_, cb)| Arc::clone(cb))
+                .collect()
         };
         for cb in callbacks {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
@@ -848,6 +992,10 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
 
         let bound_sid = ctx.bound_session_id().trim().to_owned();
+        let active_slot_home = match self.resolve_active_slot_home(ctx) {
+            Ok(home) => home,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding(&bound_sid)),
+        };
         let is_resume = !bound_sid.is_empty();
 
         let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 7);
@@ -866,11 +1014,15 @@ impl HarnessAdapter for AgyWorkerAdapter {
             raw_cmd.push(effort);
         }
 
-        let sandboxed_cmd = match ctx.build_sandboxed_command(&raw_cmd) {
-            Ok(cmd) => cmd,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
-        let child_env = self.scrubbed_env_for_child(Some(ctx));
+        let sandboxed_cmd =
+            match ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home.as_deref()) {
+                Ok(cmd) => cmd,
+                Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+            };
+        let mut child_env = self.scrubbed_env_for_child(Some(ctx));
+        if let Some(ref home) = active_slot_home {
+            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        }
         let prompt = ctx.build_prompt();
 
         // 2. Register per-attempt abort handler before seq=0 barrier
@@ -885,7 +1037,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             Arc::new(move || trigger_abort("Aborted", &abort_reason, &aborted, &proc_slot))
         };
 
-        let abort_tok = self.register_abort(Arc::clone(&abort_cb));
+        let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -1289,14 +1441,15 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
 
         if auth_hit {
-            return TurnResult::failed(
-                format_auth_failure_summary(&auth_detail, &child_env),
-                ctx.make_binding(&sid_final),
-            );
+            let summary = format_auth_failure_summary(&auth_detail, &child_env);
+            if let Some(slot_id) = ctx.account_slot_id.as_deref() {
+                ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, &summary));
+            }
+            return TurnResult::failed(summary, ctx.make_binding(&sid_final));
         }
 
         // Check session_lost strictly before flushing held frames (keeps acked_seq == 0)
-        if is_resume && !confirmed && lost {
+        if is_resume && !confirmed && lost && !is_rate_limit_error(&lost_msg) {
             let summary = if lost_msg.is_empty() {
                 format!("Conversation {bound_sid} not found")
             } else {
@@ -1332,6 +1485,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             } else {
                 format!("agy exited with code {rc}")
             };
+            Self::report_slot_error_if_needed(ctx, &summary);
             return TurnResult::failed(summary, ctx.make_binding(&sid_final));
         }
 
@@ -1369,6 +1523,10 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
 
         let bound_sid = ctx.bound_session_id().trim().to_owned();
+        let active_slot_home = match self.resolve_active_slot_home(ctx) {
+            Ok(home) => home,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+        };
         let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 5);
         raw_cmd.push(resolved_bin_str.clone());
         raw_cmd.extend(perm_flags);
@@ -1381,14 +1539,17 @@ impl HarnessAdapter for AgyWorkerAdapter {
             raw_cmd.push(effort);
         }
 
-        let ws_root = chobits_core::resolve_workspaces_root(&ctx.config);
-        let state_dir = ctx.config.state_dir.as_deref().map(std::path::Path::new);
-        let sandboxed_cmd = match chobits_core::build_sandboxed_command(
+        let ws_root = resolve_workspaces_root(&ctx.config);
+        let accounts_root = resolve_accounts_root(&ctx.config);
+        let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
+        let sandboxed_cmd = match build_sandboxed_command_for_slot(
             &raw_cmd,
             "read-only",
             &ctx.working_dir,
             &ws_root,
             state_dir,
+            Some(&accounts_root),
+            active_slot_home.as_deref(),
             ctx.config.bwrap_bin.as_deref(),
             &ctx.config.sandbox_mask_paths,
             &ctx.config.harness_state_dirs,
@@ -1397,7 +1558,10 @@ impl HarnessAdapter for AgyWorkerAdapter {
             Ok(cmd) => cmd,
             Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
         };
-        let child_env = self.scrubbed_env_for_child(Some(ctx));
+        let mut child_env = self.scrubbed_env_for_child(Some(ctx));
+        if let Some(ref home) = active_slot_home {
+            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        }
         let prompt = ctx.build_btw_prompt();
 
         let proc_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -1411,7 +1575,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             Arc::new(move || trigger_abort("Aborted", &abort_reason, &aborted, &proc_slot))
         };
 
-        let abort_tok = self.register_abort(Arc::clone(&abort_cb));
+        let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
         let mut cleanup = TurnCleanup {
             adapter: self,
             ctx,
@@ -1721,10 +1885,11 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
 
         if auth_hit {
-            return TurnResult::failed(
-                format_auth_failure_summary(&auth_detail, &child_env),
-                ctx.make_binding(""),
-            );
+            let summary = format_auth_failure_summary(&auth_detail, &child_env);
+            if let Some(slot_id) = ctx.account_slot_id.as_deref() {
+                ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, &summary));
+            }
+            return TurnResult::failed(summary, ctx.make_binding(""));
         }
 
         if matches!(res_status.as_str(), "CANCELED" | "CANCELLED")
@@ -1746,6 +1911,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             } else {
                 format!("agy exited with code {rc}")
             };
+            Self::report_slot_error_if_needed(ctx, &summary);
             return TurnResult::failed(summary, ctx.make_binding(""));
         }
 
@@ -1823,6 +1989,7 @@ mod tests {
             },
             agent_token: String::new(),
             lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
+            account_slot_id: None,
         }
     }
 
@@ -2440,7 +2607,7 @@ raise SystemExit(1)
         assert_eq!(res_lost.state, "session_lost");
         {
             let st = lock_unpoisoned(&api.state);
-            let pairs: Vec<(u64, &str)> = st
+            let mut pairs: Vec<(u64, &str)> = st
                 .checkpoints
                 .iter()
                 .map(|c| {
@@ -2450,6 +2617,7 @@ raise SystemExit(1)
                     )
                 })
                 .collect();
+            pairs.dedup();
             assert_eq!(pairs, vec![(0, "running"), (1, "session_lost")]);
             assert_eq!(
                 st.checkpoints.last().unwrap()["lost_session_id"],

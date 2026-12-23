@@ -354,6 +354,8 @@ async fn spawn_agent_via_engine(
                 sandbox_mode: sandbox_mode.map(str::to_owned),
                 origin_thread_id: None,
                 initial_policy: None,
+                account_slot_id: None,
+                sponsored_by: None,
             },
             None,
         )
@@ -1777,6 +1779,8 @@ async fn e2e_execution_metadata_authority_revalidation_and_policy_versions() {
                     sharable: false,
                     unmatched_action: "reject".into(),
                 }),
+                account_slot_id: None,
+                sponsored_by: None,
             },
             None,
         )
@@ -2404,6 +2408,8 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                     sharable: true,
                     unmatched_action: "reject".into(),
                 }),
+                account_slot_id: None,
+                sponsored_by: None,
             },
             None,
         )

@@ -1,7 +1,7 @@
 //! Environment scrubbing, bubblewrap command wrapping, dedicated OS spawner thread,
 //! process-group cleanup, and bounded lossy-UTF-8 stream line readers.
 
-use crate::config::{expand_user, realpath_best_effort};
+use crate::config::{expand_user, is_executable_file, realpath_best_effort, which};
 use crate::types::{VALID_PERMISSIONS, WorkerError, decode_utf8_lossy, truncate_valid_utf8};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -150,12 +150,48 @@ pub fn build_sandboxed_command(
     harness_state_dirs: &[String],
     process_cwd: Option<&Path>,
 ) -> Result<Vec<String>, WorkerError> {
-    build_sandboxed_command_with_env(
+    build_sandboxed_command_for_slot(
         cmd,
         effective_permission,
         turn_working_dir,
         workspaces_root,
         state_dir,
+        None,
+        None,
+        bwrap_bin,
+        configured_mask_paths,
+        harness_state_dirs,
+        process_cwd,
+    )
+}
+
+/// Wrap `cmd` in `bubblewrap` with per-slot credential isolation:
+/// - `accounts_root` (if it exists) is ALWAYS masked via `--tmpfs` across ALL permission tiers
+///   (`read-only`, `workspace-write`, AND `full-access`).
+/// - When `active_slot_home` is `Some`, ONLY `active_slot_home` is bind-mounted writable
+///   (`--bind <slot_home> <slot_home>`) AFTER all masks, right alongside the active turn workspace.
+#[allow(clippy::too_many_arguments)]
+pub fn build_sandboxed_command_for_slot(
+    cmd: &[String],
+    effective_permission: &str,
+    turn_working_dir: &Path,
+    workspaces_root: &Path,
+    state_dir: Option<&Path>,
+    accounts_root: Option<&Path>,
+    active_slot_home: Option<&Path>,
+    bwrap_bin: Option<&str>,
+    configured_mask_paths: &[String],
+    harness_state_dirs: &[String],
+    process_cwd: Option<&Path>,
+) -> Result<Vec<String>, WorkerError> {
+    build_sandboxed_command_with_env_and_slot(
+        cmd,
+        effective_permission,
+        turn_working_dir,
+        workspaces_root,
+        state_dir,
+        accounts_root,
+        active_slot_home,
         bwrap_bin,
         configured_mask_paths,
         harness_state_dirs,
@@ -164,6 +200,315 @@ pub fn build_sandboxed_command(
     )
 }
 
+/// Wrap an interactive CLI login command in `bubblewrap` with read-only root,
+/// all sensitive roots (`workspaces_root`, `state_dir`, `accounts_root`, `/run/chobits`, etc.)
+/// masked via `--tmpfs`, and ONLY `<staging_home>` bind-mounted writable.
+#[allow(clippy::too_many_arguments)]
+pub fn build_login_sandboxed_command(
+    cmd: &[String],
+    staging_home: &Path,
+    workspaces_root: &Path,
+    state_dir: Option<&Path>,
+    accounts_root: Option<&Path>,
+    bwrap_bin: Option<&str>,
+    configured_mask_paths: &[String],
+    process_cwd: Option<&Path>,
+) -> Result<Vec<String>, WorkerError> {
+    build_login_sandboxed_command_with_env(
+        cmd,
+        staging_home,
+        workspaces_root,
+        state_dir,
+        accounts_root,
+        bwrap_bin,
+        configured_mask_paths,
+        process_cwd,
+        |key| std::env::var(key).ok(),
+    )
+}
+
+/// Runtime capability tier detected for `bubblewrap` (especially inside `systemd-nspawn` containers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BwrapCapability {
+    /// Full PID + `/proc` + mount namespace isolation (`--unshare-pid --dev /dev --proc /proc`).
+    Full,
+    /// Mount-only isolation (`--dev /dev` + `--tmpfs` masks without remounting `/proc`),
+    /// suitable for containers (`systemd-nspawn --private-users=pick`) where masked `/proc` blocks `procfs`.
+    MountOnly,
+    /// `bwrap` binary missing or user/mount namespaces blocked by container seccomp/capabilities.
+    Unavailable,
+}
+
+fn find_probe_noop_command() -> Option<Vec<String>> {
+    for candidate in [
+        "/run/current-system/sw/bin/true",
+        "/usr/bin/true",
+        "/bin/true",
+    ] {
+        let p = Path::new(candidate);
+        if is_executable_file(p) {
+            return Some(vec![candidate.to_owned()]);
+        }
+    }
+    if let Some(p) = which("true") {
+        return Some(vec![p.to_string_lossy().into_owned()]);
+    }
+    for sh in ["/run/current-system/sw/bin/sh", "/bin/sh"] {
+        if is_executable_file(Path::new(sh)) {
+            return Some(vec![sh.to_owned(), "-c".to_owned(), ":".to_owned()]);
+        }
+    }
+    which("sh").map(|p| vec![p.to_string_lossy().into_owned(), "-c".to_owned(), ":".to_owned()])
+}
+
+/// Probe `bwrap_bin` once per binary path and cache the supported isolation tier.
+pub fn probe_bwrap_capability(bwrap_bin: &str) -> BwrapCapability {
+    static CACHE: OnceLock<Mutex<HashMap<String, BwrapCapability>>> = OnceLock::new();
+    let trimmed = bwrap_bin.trim();
+    if trimmed.is_empty() {
+        return BwrapCapability::Unavailable;
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(trimmed)
+    {
+        return cached;
+    }
+
+    let resolved_bwrap = if trimmed.contains('/') {
+        let p = Path::new(trimmed);
+        is_executable_file(p).then(|| trimmed.to_owned())
+    } else {
+        which(trimmed).map(|p| p.to_string_lossy().into_owned())
+    };
+    let Some(bin) = resolved_bwrap else {
+        eprintln!(
+            "[chobits-worker] bwrap binary '{trimmed}' not found; falling back to directory/env isolation"
+        );
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(trimmed.to_owned(), BwrapCapability::Unavailable);
+        return BwrapCapability::Unavailable;
+    };
+    let Some(noop_cmd) = find_probe_noop_command() else {
+        return BwrapCapability::Unavailable;
+    };
+
+    let run_probe = |extra_flags: &[&str]| -> bool {
+        Command::new(&bin)
+            .args(["--ro-bind", "/", "/"])
+            .args(extra_flags)
+            .arg("--")
+            .args(&noop_cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+    };
+
+    let detected = if run_probe(&["--unshare-pid", "--dev", "/dev", "--proc", "/proc"]) {
+        BwrapCapability::Full
+    } else if run_probe(&["--dev", "/dev"]) {
+        eprintln!(
+            "[chobits-worker] bwrap /proc remount blocked by container; falling back to mount-only bwrap (--tmpfs masks active)"
+        );
+        BwrapCapability::MountOnly
+    } else {
+        eprintln!(
+            "[chobits-worker] bwrap unavailable in container environment; falling back to directory/env isolation"
+        );
+        BwrapCapability::Unavailable
+    };
+
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(trimmed.to_owned(), detected);
+    detected
+}
+
+fn resolve_effective_bwrap(bwrap_bin: Option<&str>) -> Option<(String, BwrapCapability)> {
+    let raw = bwrap_bin.map(str::trim).filter(|s| !s.is_empty())?;
+    let auto_target = if raw.eq_ignore_ascii_case("auto") {
+        Some("bwrap")
+    } else if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("auto:") {
+        let rest = raw[5..].trim();
+        Some(if rest.is_empty() { "bwrap" } else { rest })
+    } else {
+        None
+    };
+
+    if let Some(candidate) = auto_target {
+        let resolved = if candidate.contains('/') {
+            candidate.to_owned()
+        } else {
+            match which(candidate) {
+                Some(p) => p.to_string_lossy().into_owned(),
+                None => {
+                    let _ = probe_bwrap_capability(candidate);
+                    return None;
+                }
+            }
+        };
+        match probe_bwrap_capability(&resolved) {
+            BwrapCapability::Full => Some((resolved, BwrapCapability::Full)),
+            BwrapCapability::MountOnly => Some((resolved, BwrapCapability::MountOnly)),
+            BwrapCapability::Unavailable => None,
+        }
+    } else {
+        Some((raw.to_owned(), BwrapCapability::Full))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_login_sandboxed_command_with_env<F>(
+    cmd: &[String],
+    staging_home: &Path,
+    workspaces_root: &Path,
+    state_dir: Option<&Path>,
+    accounts_root: Option<&Path>,
+    bwrap_bin: Option<&str>,
+    configured_mask_paths: &[String],
+    process_cwd: Option<&Path>,
+    get_env: F,
+) -> Result<Vec<String>, WorkerError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some((bwrap, capability)) = resolve_effective_bwrap(bwrap_bin) else {
+        return Ok(cmd.to_vec());
+    };
+    let canon_staging = realpath_best_effort(&abs_norm(staging_home));
+    let cwd_base = match process_cwd {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let cwd_real = realpath_best_effort(&abs_norm(&cwd_base));
+    let broad_roots = collect_broad_roots(&get_env);
+
+    let masks = collect_sandbox_masks(
+        workspaces_root,
+        state_dir,
+        accounts_root,
+        configured_mask_paths,
+        &cwd_real,
+        &broad_roots,
+        &get_env,
+    );
+
+    let mut wrapped: Vec<String> = vec![
+        bwrap,
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+    ];
+    if capability == BwrapCapability::Full {
+        wrapped.extend(
+            ["--unshare-pid", "--dev", "/dev", "--proc", "/proc"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    } else {
+        wrapped.extend(["--dev", "/dev"].into_iter().map(str::to_owned));
+    }
+
+    for m in &masks {
+        let ms = path_to_string(m);
+        if m.is_dir() {
+            wrapped.push("--tmpfs".into());
+            wrapped.push(ms);
+        } else if m.is_file() {
+            wrapped.push("--ro-bind".into());
+            wrapped.push("/dev/null".into());
+            wrapped.push(ms);
+        }
+    }
+
+    let staging_str = path_to_string(&canon_staging);
+    wrapped.push("--bind".into());
+    wrapped.push(staging_str.clone());
+    wrapped.push(staging_str.clone());
+    wrapped.push("--chdir".into());
+    wrapped.push(staging_str);
+    wrapped.push("--die-with-parent".into());
+    wrapped.push("--".into());
+    wrapped.extend(cmd.iter().cloned());
+    Ok(wrapped)
+}
+
+fn collect_sandbox_masks<F>(
+    workspaces_root: &Path,
+    state_dir: Option<&Path>,
+    accounts_root: Option<&Path>,
+    configured_mask_paths: &[String],
+    cwd_real: &Path,
+    broad_roots: &[String],
+    get_env: &F,
+) -> Vec<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut raw_masks: Vec<PathBuf> = configured_mask_paths
+        .iter()
+        .map(|m| expand_user(m))
+        .collect();
+    raw_masks.push(PathBuf::from("/run/spire"));
+    raw_masks.push(PathBuf::from("/run/openbao"));
+    raw_masks.push(PathBuf::from("/run/chobits"));
+    raw_masks.push(expand_user(&path_to_string(workspaces_root)));
+    raw_masks.push(cwd_real.join(".chobits"));
+
+    if let Some(rt) = get_env("CHOBITS_RUNTIME_DIR") {
+        let trimmed = rt.trim();
+        if !trimmed.is_empty() {
+            let expanded_rt = expand_user(trimmed);
+            if is_broad_root_mask(&expanded_rt, broad_roots) {
+                raw_masks.push(expanded_rt.join("proxy"));
+            } else {
+                raw_masks.push(expanded_rt);
+            }
+        }
+    }
+    if let Some(sock) = get_env("CHOBITS_PROXY_SOCKET") {
+        let trimmed = sock.trim();
+        if !trimmed.is_empty() {
+            let expanded_sock = expand_user(trimmed);
+            if let Some(parent) = expanded_sock.parent()
+                && !parent.as_os_str().is_empty()
+                && !is_broad_root_mask(parent, broad_roots)
+            {
+                raw_masks.push(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(sd) = state_dir {
+        raw_masks.push(expand_user(&path_to_string(sd)));
+    }
+    if let Some(ar) = accounts_root {
+        raw_masks.push(expand_user(&path_to_string(ar)));
+    }
+
+    let mut masks: Vec<PathBuf> = Vec::new();
+    let mut seen_masks: HashSet<PathBuf> = HashSet::new();
+    for expanded in raw_masks {
+        if !expanded.exists() {
+            continue;
+        }
+        let canon_m = realpath_best_effort(&abs_norm(&expanded));
+        if canon_m.exists() && seen_masks.insert(canon_m.clone()) {
+            masks.push(canon_m);
+        }
+    }
+    masks
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_sandboxed_command_with_env<F>(
     cmd: &[String],
@@ -180,12 +525,46 @@ fn build_sandboxed_command_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    build_sandboxed_command_with_env_and_slot(
+        cmd,
+        effective_permission,
+        turn_working_dir,
+        workspaces_root,
+        state_dir,
+        None,
+        None,
+        bwrap_bin,
+        configured_mask_paths,
+        harness_state_dirs,
+        process_cwd,
+        get_env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sandboxed_command_with_env_and_slot<F>(
+    cmd: &[String],
+    effective_permission: &str,
+    turn_working_dir: &Path,
+    workspaces_root: &Path,
+    state_dir: Option<&Path>,
+    accounts_root: Option<&Path>,
+    active_slot_home: Option<&Path>,
+    bwrap_bin: Option<&str>,
+    configured_mask_paths: &[String],
+    harness_state_dirs: &[String],
+    process_cwd: Option<&Path>,
+    get_env: F,
+) -> Result<Vec<String>, WorkerError>
+where
+    F: Fn(&str) -> Option<String>,
+{
     if !VALID_PERMISSIONS.contains(&effective_permission) {
         return Err(WorkerError::Config(format!(
             "Invalid effective_permission: {effective_permission:?}"
         )));
     }
-    let Some(bwrap) = bwrap_bin.filter(|s| !s.is_empty()) else {
+    let Some((bwrap, capability)) = resolve_effective_bwrap(bwrap_bin) else {
         return Ok(cmd.to_vec());
     };
 
@@ -197,61 +576,22 @@ where
     let cwd_real = realpath_best_effort(&abs_norm(&cwd_base));
     let broad_roots = collect_broad_roots(&get_env);
 
-    let mut raw_masks: Vec<PathBuf> = configured_mask_paths
-        .iter()
-        .map(|m| expand_user(m))
-        .collect();
-    raw_masks.push(PathBuf::from("/run/spire"));
-    raw_masks.push(PathBuf::from("/run/openbao"));
-    raw_masks.push(PathBuf::from("/run/chobits"));
-    raw_masks.push(expand_user(&path_to_string(workspaces_root)));
-    raw_masks.push(cwd_real.join(".chobits"));
-
-    if let Some(rt) = get_env("CHOBITS_RUNTIME_DIR") {
-        let trimmed = rt.trim();
-        if !trimmed.is_empty() {
-            let expanded_rt = expand_user(trimmed);
-            if is_broad_root_mask(&expanded_rt, &broad_roots) {
-                raw_masks.push(expanded_rt.join("proxy"));
-            } else {
-                raw_masks.push(expanded_rt);
-            }
-        }
-    }
-    if let Some(sock) = get_env("CHOBITS_PROXY_SOCKET") {
-        let trimmed = sock.trim();
-        if !trimmed.is_empty() {
-            let expanded_sock = expand_user(trimmed);
-            if let Some(parent) = expanded_sock.parent()
-                && !parent.as_os_str().is_empty()
-                && !is_broad_root_mask(parent, &broad_roots)
-            {
-                raw_masks.push(parent.to_path_buf());
-            }
-        }
-    }
-    if let Some(sd) = state_dir {
-        raw_masks.push(expand_user(&path_to_string(sd)));
-    }
-
-    let mut masks: Vec<PathBuf> = Vec::new();
-    let mut seen_masks: HashSet<PathBuf> = HashSet::new();
-    for expanded in raw_masks {
-        if !expanded.exists() {
-            continue;
-        }
-        let canon_m = realpath_best_effort(&abs_norm(&expanded));
-        if canon_m.exists() && seen_masks.insert(canon_m.clone()) {
-            masks.push(canon_m);
-        }
-    }
+    let masks = collect_sandbox_masks(
+        workspaces_root,
+        state_dir,
+        accounts_root,
+        configured_mask_paths,
+        &cwd_real,
+        &broad_roots,
+        &get_env,
+    );
 
     // 1. Permission-tiered root filesystem mount
     let mut wrapped: Vec<String> = if effective_permission == "full-access" {
-        vec![bwrap.to_owned(), "--bind".into(), "/".into(), "/".into()]
+        vec![bwrap, "--bind".into(), "/".into(), "/".into()]
     } else {
         vec![
-            bwrap.to_owned(),
+            bwrap,
             "--ro-bind".into(),
             "/".into(),
             "/".into(),
@@ -260,15 +600,22 @@ where
         ]
     };
 
-    // 2. PID & device isolation (--unshare-pid MUST precede --proc /proc)
-    wrapped.extend(
-        ["--unshare-pid", "--dev", "/dev", "--proc", "/proc"]
-            .into_iter()
-            .map(str::to_owned),
-    );
+    // 2. PID & device isolation (--unshare-pid MUST precede --proc /proc; omitted in MountOnly container mode)
+    if capability == BwrapCapability::Full {
+        wrapped.extend(
+            ["--unshare-pid", "--dev", "/dev", "--proc", "/proc"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    } else {
+        wrapped.extend(["--dev", "/dev"].into_iter().map(str::to_owned));
+    }
 
     // 3. Under workspace-write / read-only, bind-mount harness_state_dirs writable
-    if matches!(effective_permission, "workspace-write" | "read-only") {
+    //    (skip global harness_state_dirs when isolated to a dedicated account slot home).
+    if active_slot_home.is_none()
+        && matches!(effective_permission, "workspace-write" | "read-only")
+    {
         let mut seen_state_dirs: HashSet<PathBuf> = HashSet::new();
         for raw_d in harness_state_dirs {
             let expanded = expand_user(raw_d);
@@ -288,7 +635,7 @@ where
         }
     }
 
-    // 4. Mask secrets, site state, and sibling workspaces
+    // 4. Mask secrets, site state, sibling workspaces, and accounts_root (ALL tiers!)
     for m in &masks {
         let ms = path_to_string(m);
         if m.is_dir() {
@@ -301,7 +648,15 @@ where
         }
     }
 
-    // 5. Mount ONLY the active turn's workspace LAST (after masks)
+    // 5. Mount ONLY the active slot home (writable) and active turn's workspace LAST (after masks)
+    if let Some(slot_home) = active_slot_home {
+        let canon_slot = realpath_best_effort(&abs_norm(slot_home));
+        let slot_str = path_to_string(&canon_slot);
+        wrapped.push("--bind".into());
+        wrapped.push(slot_str.clone());
+        wrapped.push(slot_str);
+    }
+
     let turn_str = path_to_string(&canon_turn_dir);
     if effective_permission == "read-only" {
         wrapped.push("--ro-bind".into());
@@ -1178,5 +1533,187 @@ mod tests {
         terminate_process_group(child.id(), Duration::from_secs(2));
         assert!(start.elapsed() < Duration::from_millis(500));
         let _ = child.wait();
+    }
+
+    #[test]
+    fn bwrap_masks_accounts_root_across_all_tiers_and_binds_only_active_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ws_root = root.join("workspaces");
+        let turn_dir = ws_root.join("th-1");
+        fs::create_dir_all(&turn_dir).unwrap();
+        let state_dir = root.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let accounts_root = root.join("accounts");
+        let slot_a = accounts_root.join("codex").join("slot-a").join("home");
+        let slot_b = accounts_root.join("codex").join("slot-b").join("home");
+        fs::create_dir_all(&slot_a).unwrap();
+        fs::create_dir_all(&slot_b).unwrap();
+        let global_codex = root.join("global-codex");
+        fs::create_dir_all(&global_codex).unwrap();
+
+        let canon_accounts = path_to_string(&realpath_best_effort(&accounts_root));
+        let canon_slot_a = path_to_string(&realpath_best_effort(&slot_a));
+        let canon_slot_b = path_to_string(&realpath_best_effort(&slot_b));
+        let canon_global = path_to_string(&realpath_best_effort(&global_codex));
+
+        for tier in ["read-only", "workspace-write", "full-access"] {
+            let cmd = build_sandboxed_command_with_env_and_slot(
+                &["codex".to_owned(), "app-server".to_owned()],
+                tier,
+                &turn_dir,
+                &ws_root,
+                Some(&state_dir),
+                Some(&accounts_root),
+                Some(&slot_a),
+                Some("/usr/bin/bwrap"),
+                &[],
+                &[path_to_string(&global_codex)],
+                Some(root),
+                |_| None,
+            )
+            .unwrap();
+
+            // accounts_root MUST be masked with --tmpfs across ALL tiers (including full-access!)
+            let mask_idx = find_flag_value(&cmd, &canon_accounts)
+                .unwrap_or_else(|| panic!("accounts_root missing on tier {tier}: {cmd:?}"));
+            assert_eq!(cmd[mask_idx - 1], "--tmpfs", "tier {tier}");
+
+            // Active slot A MUST be bind-mounted writable AFTER the accounts_root mask!
+            let slot_a_idx = find_flag_value(&cmd, &canon_slot_a)
+                .unwrap_or_else(|| panic!("slot_a missing on tier {tier}: {cmd:?}"));
+            assert!(
+                slot_a_idx > mask_idx,
+                "active slot bind must come AFTER accounts_root --tmpfs mask on tier {tier}"
+            );
+            assert_eq!(cmd[slot_a_idx - 1], "--bind", "tier {tier}");
+            assert_eq!(cmd[slot_a_idx + 1], canon_slot_a, "tier {tier}");
+
+            // Sibling slot B and global harness state dir must NEVER be bind-mounted!
+            assert!(!cmd.contains(&canon_slot_b), "tier {tier} leaked slot_b");
+            assert!(
+                !cmd.contains(&canon_global),
+                "tier {tier} mounted global harness_state_dir when slot active"
+            );
+        }
+
+        // Login sandbox masks workspaces_root, state_dir, accounts_root and mounts only staging_home.
+        let staging = accounts_root.join("codex").join(".staging-l1").join("home");
+        fs::create_dir_all(&staging).unwrap();
+        let login_cmd = build_login_sandboxed_command_with_env(
+            &["codex".to_owned(), "login".to_owned(), "--device-auth".to_owned()],
+            &staging,
+            &ws_root,
+            Some(&state_dir),
+            Some(&accounts_root),
+            Some("/usr/bin/bwrap"),
+            &[],
+            Some(root),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(&login_cmd[..4], &["/usr/bin/bwrap", "--ro-bind", "/", "/"]);
+        let mask_idx = find_flag_value(&login_cmd, &canon_accounts).unwrap();
+        assert_eq!(login_cmd[mask_idx - 1], "--tmpfs");
+        let canon_staging = path_to_string(&realpath_best_effort(&staging));
+        let st_idx = find_flag_value(&login_cmd, &canon_staging).unwrap();
+        assert!(st_idx > mask_idx);
+        assert_eq!(login_cmd[st_idx - 1], "--bind");
+    }
+
+    #[test]
+    fn bwrap_auto_probe_full_mount_only_and_nspawn_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ws_root = root.join("workspaces");
+        let turn_dir = ws_root.join("th-auto");
+        let accounts_root = root.join("accounts");
+        let slot_a = accounts_root.join("codex").join("slot-a").join("home");
+        fs::create_dir_all(&turn_dir).unwrap();
+        fs::create_dir_all(&slot_a).unwrap();
+
+        let sh_bin = ["/run/current-system/sw/bin/sh", "/bin/sh"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .unwrap_or("/bin/sh");
+
+        // 1. Full bwrap supported
+        let bwrap_full = root.join("fake-bwrap-full.sh");
+        fs::write(&bwrap_full, format!("#!{sh_bin}\nexit 0\n")).unwrap();
+        fs::set_permissions(&bwrap_full, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2. Container with masked /proc (--proc fails EPERM, mount-only succeeds)
+        let bwrap_mount_only = root.join("fake-bwrap-nspawn-mount.sh");
+        fs::write(
+            &bwrap_mount_only,
+            format!(
+                "#!{sh_bin}\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--proc\" ]; then exit 1; fi\ndone\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bwrap_mount_only, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 3. Locked-down container where bwrap namespaces are completely blocked
+        let bwrap_blocked = root.join("fake-bwrap-blocked.sh");
+        fs::write(&bwrap_blocked, format!("#!{sh_bin}\nexit 1\n")).unwrap();
+        fs::set_permissions(&bwrap_blocked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            probe_bwrap_capability(&path_to_string(&bwrap_full)),
+            BwrapCapability::Full
+        );
+        assert_eq!(
+            probe_bwrap_capability(&path_to_string(&bwrap_mount_only)),
+            BwrapCapability::MountOnly
+        );
+        assert_eq!(
+            probe_bwrap_capability(&path_to_string(&bwrap_blocked)),
+            BwrapCapability::Unavailable
+        );
+
+        let raw_cmd = vec!["codex".to_owned(), "app-server".to_owned()];
+
+        // MountOnly omits --unshare-pid and --proc /proc while preserving --tmpfs accounts_root mask!
+        let mount_auto_spec = format!("auto:{}", bwrap_mount_only.display());
+        let cmd_mount = build_sandboxed_command_for_slot(
+            &raw_cmd,
+            "full-access",
+            &turn_dir,
+            &ws_root,
+            None,
+            Some(&accounts_root),
+            Some(&slot_a),
+            Some(&mount_auto_spec),
+            &[],
+            &[],
+            Some(root),
+        )
+        .unwrap();
+        assert_eq!(cmd_mount[0], path_to_string(&bwrap_mount_only));
+        assert!(!cmd_mount.iter().any(|a| a == "--unshare-pid"));
+        assert!(!cmd_mount.iter().any(|a| a == "--proc"));
+        let canon_accounts = path_to_string(&realpath_best_effort(&accounts_root));
+        let mask_idx = find_flag_value(&cmd_mount, &canon_accounts).unwrap();
+        assert_eq!(cmd_mount[mask_idx - 1], "--tmpfs");
+
+        // Unavailable falls back cleanly to unwrapped command without failing startup or turns!
+        let blocked_auto_spec = format!("auto:{}", bwrap_blocked.display());
+        let cmd_fallback = build_sandboxed_command_for_slot(
+            &raw_cmd,
+            "full-access",
+            &turn_dir,
+            &ws_root,
+            None,
+            Some(&accounts_root),
+            Some(&slot_a),
+            Some(&blocked_auto_spec),
+            &[],
+            &[],
+            Some(root),
+        )
+        .unwrap();
+        assert_eq!(cmd_fallback, raw_cmd);
     }
 }

@@ -363,3 +363,140 @@ def test_worker_omp_against_live_server(
         )
         >= 2,
     )
+
+
+def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
+    tmp_path: Path,
+    start_live_site: Callable[[str, str], LiveSite],
+) -> None:
+    site = start_live_site("codex-pool-site", "codex-pool-secret")
+    worker_address = f"codex@{site.site_id}"
+    site.api(
+        "POST",
+        "/fed/v1/directory/publish",
+        {
+            "address": worker_address,
+            "kind": "service",
+            "description": "Codex pooled worker",
+            "capabilities": {"harness": "codex", "permission": "workspace-write"},
+        },
+    )
+
+    fake_codex = make_fake_cli(tmp_path, "fake_codex")
+    site.spawn_worker(
+        "codex-chan",
+        worker_id="w-codex-pool",
+        harness_name="codex",
+        extra_env={
+            "CHOBITS_CODEX_BIN": str(fake_codex),
+            "CHOBITS_BWRAP_BIN": "auto",
+        },
+    )
+
+    # 1. Start Web CLI-Login PTY session and wait for device-auth screen snapshot from codex-chan.
+    session = site.api(
+        "POST",
+        "/fed/v1/studio/worker-accounts/login-sessions",
+        {"workerAddress": worker_address, "label": "alice-pro", "cols": 100, "rows": 28},
+    )
+    login_id = session["id"]
+
+    snap_session = site.wait_for(
+        "live PTY screen snapshot with device-auth URL and code",
+        lambda: (
+            s
+            if (
+                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}"))
+                and s.get("screen")
+                and "ABCD-1234" in (s["screen"].get("visibleText") or "")
+            )
+            else None
+        ),
+    )
+    assert "https://auth.openai.com/codex/device" in snap_session["screen"]["visibleText"]
+
+    # 2. Send Enter keystroke through Web Login API -> fake_codex writes auth.json -> slot commits!
+    site.api(
+        "POST",
+        f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}/input",
+        {"key": "enter"},
+    )
+    completed = site.wait_for(
+        "web CLI-login completion and slot commit",
+        lambda: (
+            s
+            if (
+                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}"))
+                and s.get("status") == "completed"
+            )
+            else None
+        ),
+    )
+    slot_id = completed["committedSlot"]["id"]
+    assert completed["committedSlot"]["localPolicy"] == "allow_borrow"
+    assert completed["committedSlot"]["remainingPct"] == 100.0
+
+    # 3. Spawn agent (auto-balances onto the newly logged-in slot) and execute a turn reporting 82% quota left.
+    agent = site.api(
+        "POST",
+        "/fed/v1/studio/agents",
+        {
+            "name": "pooled-codex",
+            "displayName": "Pooled Codex",
+            "workerAddress": worker_address,
+        },
+    )
+    assert agent["accountSlotId"] == slot_id
+    agent_addr = agent["address"]
+
+    created = site.api(
+        "POST",
+        "/fed/v1/threads",
+        {
+            "title": "Pooled Codex slot E2E",
+            "prompt": f"@{agent_addr} REPORT_QUOTA_82",
+        },
+    )
+    thread_id = created["thread"]["id"]
+    _wait_thread(
+        site,
+        thread_id,
+        "pooled codex turn 1 reply",
+        lambda th: any(
+            it.get("type") == "post" and f"slot={slot_id}" in it.get("body", "")
+            for it in th["items"]
+        ),
+    )
+    site.wait_for(
+        "worker normalized remainingPct updated to 82%",
+        lambda: any(
+            acc["id"] == slot_id and abs(acc["remainingPct"] - 82.0) < 0.01
+            for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+        ),
+    )
+
+    # 4. Trigger rate limit -> turn fails cleanly back to thread (no session_lost) & slot drops to 0% exhausted.
+    site.api(
+        "POST",
+        f"/fed/v1/threads/{thread_id}/posts",
+        {"body": f"@{agent_addr} TRIGGER_RATE_LIMIT"},
+    )
+    _wait_thread(
+        site,
+        thread_id,
+        "rate-limit failed run surfaced in thread without session_lost",
+        lambda th: any(
+            it.get("type") == "run"
+            and it.get("status") == "failed"
+            and "usage_limit_reached" in (it.get("summary") or "")
+            for it in th["items"]
+        ),
+    )
+    site.wait_for(
+        "slot marked exhausted with 0% remaining",
+        lambda: any(
+            acc["id"] == slot_id and acc["health"] == "exhausted" and acc["remainingPct"] == 0.0
+            for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+        ),
+    )
+

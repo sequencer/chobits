@@ -1057,10 +1057,38 @@ impl FederationEngine {
                     return Ok(true);
                 }
             }
+            if let Some(app_json) = sqlx::query_scalar::<_, String>(
+                "SELECT approvers_json FROM studio_hold_meta WHERE hold_id = $1",
+            )
+            .bind(hold.id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+                && let Ok(approvers) = serde_json::from_str::<Vec<String>>(&app_json)
+            {
+                for app in &approvers {
+                    if Address::from_str(app).is_ok_and(|a| same_account_id(&a, &actor.address))
+                        || actor.address.matches_acl_pattern(app)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
             return Ok(false);
         }
 
         let target_conv = self.effective_hold_conversation_tx(conn, hold).await?;
+        if let Some((slot_id, origin_site)) =
+            crate::federation::account_pool::parse_slot_resource_address(&target_conv)
+        {
+            if self.is_site_admin_tx(conn, actor).await? {
+                return Ok(true);
+            }
+            return Ok(self
+                .resolve_slot_local_authority_tx(conn, slot_id, origin_site)
+                .await?
+                .is_some_and(|auth| same_account_id(&auth, &actor.address)));
+        }
+
         let conv = self.load_agent_config_tx(conn, &target_conv).await?;
         let worker_addr = conv
             .as_ref()
@@ -1069,6 +1097,23 @@ impl FederationEngine {
         if self
             .is_worker_owner_or_admin_tx(conn, &actor.address, &worker_addr)
             .await?
+        {
+            return Ok(true);
+        }
+        // If target_conv is bound to an account slot, allow that slot's owner/custodian to approve slot holds.
+        if let Some(agent_id) = target_conv.discriminator_id()
+            && let Some(slot_id) = sqlx::query_scalar::<_, String>(
+                "SELECT account_slot_id FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(agent_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            && !slot_id.trim().is_empty()
+            && self
+                .resolve_slot_local_authority_tx(conn, slot_id.trim(), self.site_id())
+                .await?
+                .is_some_and(|auth| same_account_id(&auth, &actor.address))
         {
             return Ok(true);
         }
@@ -2518,6 +2563,7 @@ impl FederationEngine {
                     &mut *tx,
                     &target_hold,
                     &prefetched_inline,
+                    human,
                     now,
                 )
                 .await?;
@@ -2719,6 +2765,9 @@ impl FederationEngine {
             )
             .await?;
 
+            let is_slot_hold =
+                crate::federation::account_pool::parse_slot_resource_address(&target_conv)
+                    .is_some();
             if let Some(pol) = applied_pol {
                 let grantee = match &share_grantee {
                     Some(g) => Some(g.clone()),
@@ -2727,16 +2776,130 @@ impl FederationEngine {
                 if let Some(g) = grantee
                     && g.site == self.site_id()
                 {
-                    let _ = self
-                        .set_resource_share_policy_tx(
-                            &mut *tx,
-                            human,
-                            &target_conv,
-                            &g,
-                            pol,
-                            now,
-                        )
-                        .await?;
+                    if is_slot_hold && pol == "always_ask" {
+                        // "Approve Once" on a standalone slot borrow hold grants a short 1-hour lease
+                        // so the borrower can immediately spawn without hitting the CHECK constraint.
+                        if !self
+                            .has_active_slot_share_tx(&mut *tx, &target_conv, &g, now)
+                            .await?
+                        {
+                            let once_exp = (now + chrono::Duration::hours(1)).to_rfc3339();
+                            let now_iso = now.to_rfc3339();
+                            sqlx::query(
+                                "INSERT INTO fed_resource_shares
+                                    (id, site_id, resource_address, grantor_address, grantee_address,
+                                     policy, expires_at, last_requested_at, request_count, created_at, updated_at)
+                                 VALUES ($1, $2, $3, $4, $5, '1d', $6, NULL, 1, $7, $7)
+                                 ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
+                                    policy = '1d',
+                                    expires_at = excluded.expires_at,
+                                    updated_at = excluded.updated_at",
+                            )
+                            .bind(Uuid::new_v4().to_string())
+                            .bind(self.site_id())
+                            .bind(target_conv.as_canonical())
+                            .bind(human.address.as_canonical())
+                            .bind(g.as_canonical())
+                            .bind(&once_exp)
+                            .bind(&now_iso)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    } else if is_slot_hold {
+                        let _ = self
+                            .set_resource_share_policy_tx(
+                                &mut *tx,
+                                human,
+                                &target_conv,
+                                &g,
+                                pol,
+                                now,
+                            )
+                            .await?;
+                    } else {
+                        // Agent hold: if bound to a slot and human is slot owner/admin, grant share on slot too.
+                        let mut granted_slot = false;
+                        if let Some(agent_id) = target_conv.discriminator_id()
+                            && let Some(slot_id) = sqlx::query_scalar::<_, String>(
+                                "SELECT account_slot_id FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+                            )
+                            .bind(self.site_id())
+                            .bind(agent_id)
+                            .fetch_optional(&mut *tx)
+                            .await?
+                            && !slot_id.trim().is_empty()
+                            && let Ok(slot_res) =
+                                crate::federation::account_pool::slot_resource_address(
+                                    slot_id.trim(),
+                                    self.site_id(),
+                                )
+                            && (self.is_site_admin_tx(&mut *tx, human).await?
+                                || self
+                                    .resolve_slot_local_authority_tx(
+                                        &mut *tx,
+                                        slot_id.trim(),
+                                        self.site_id(),
+                                    )
+                                    .await?
+                                    .is_some_and(|auth| same_account_id(&auth, &human.address)))
+                        {
+                            let _ = self
+                                .set_resource_share_policy_tx(
+                                    &mut *tx, human, &slot_res, &g, pol, now,
+                                )
+                                .await?;
+                            granted_slot = true;
+                        }
+                        if self
+                            .set_resource_share_policy_tx(
+                                &mut *tx,
+                                human,
+                                &target_conv,
+                                &g,
+                                pol,
+                                now,
+                            )
+                            .await
+                            .is_err()
+                            && !granted_slot
+                        {
+                            return Err(FedError::Forbidden(format!(
+                                "Actor {} is not an authorized owner of resource {}",
+                                human.address, target_conv
+                            )));
+                        }
+                    }
+                }
+            } else if is_slot_hold && h.id == hold_id {
+                // No grant_policy specified ("Approve Once") on a standalone slot borrow hold:
+                // grant a short 1-hour borrow lease if the grantee does not already have one.
+                if let Some(g) = self.resolve_hold_grantee_tx(&mut *tx, &h).await?
+                    && g.site == self.site_id()
+                    && !self
+                        .has_active_slot_share_tx(&mut *tx, &target_conv, &g, now)
+                        .await?
+                {
+                    let once_exp = (now + chrono::Duration::hours(1)).to_rfc3339();
+                    let now_iso = now.to_rfc3339();
+                    sqlx::query(
+                        "INSERT INTO fed_resource_shares
+                            (id, site_id, resource_address, grantor_address, grantee_address,
+                             policy, expires_at, last_requested_at, request_count, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, '1d', $6, NULL, 1, $7, $7)
+                         ON CONFLICT (site_id, resource_address, grantor_address, grantee_address) DO UPDATE SET
+                            policy = '1d',
+                            expires_at = excluded.expires_at,
+                            updated_at = excluded.updated_at",
+                    )
+                    .bind(Uuid::new_v4().to_string())
+                    .bind(self.site_id())
+                    .bind(target_conv.as_canonical())
+                    .bind(human.address.as_canonical())
+                    .bind(g.as_canonical())
+                    .bind(&once_exp)
+                    .bind(&now_iso)
+                    .execute(&mut *tx)
+                    .await?;
                 }
             }
 
@@ -2746,11 +2909,19 @@ impl FederationEngine {
             released_ids.push(h.id);
         }
 
-        let admitted_turn_id: Option<Uuid> = self
-            .admit_next_turn_tx(&mut *tx, &target_conv, now)
-            .await?;
+        let is_slot_hold =
+            crate::federation::account_pool::parse_slot_resource_address(&target_conv).is_some();
+        let admitted_turn_id: Option<Uuid> = if is_slot_hold {
+            None
+        } else {
+            self.admit_next_turn_tx(&mut *tx, &target_conv, now)
+                .await?
+        };
 
         tx.commit().await?;
+        if is_slot_hold {
+            self.publish_studio_event("worker_accounts_updated", None, None, &json!({}));
+        }
         if any_receipt_pushed {
             self.notify_outbox();
         }
@@ -2775,6 +2946,22 @@ impl FederationEngine {
         actor_addr: &Address,
         target_conv: &Address,
     ) -> FedResult<bool> {
+        if let Some((slot_id, origin_site)) =
+            crate::federation::account_pool::parse_slot_resource_address(target_conv)
+        {
+            let tmp_actor = Actor {
+                address: actor_addr.clone(),
+                is_human: true,
+                user_id: actor_addr.id_uuid(),
+            };
+            if self.is_site_admin_tx(conn, &tmp_actor).await? {
+                return Ok(true);
+            }
+            return Ok(self
+                .resolve_slot_local_authority_tx(conn, slot_id, origin_site)
+                .await?
+                .is_some_and(|auth| same_account_id(&auth, actor_addr)));
+        }
         let conv = self.load_agent_config_tx(conn, target_conv).await?;
         let worker_addr = conv
             .as_ref()
@@ -2783,6 +2970,22 @@ impl FederationEngine {
         if self
             .is_worker_owner_or_admin_tx(conn, actor_addr, &worker_addr)
             .await?
+        {
+            return Ok(true);
+        }
+        if let Some(agent_id) = target_conv.discriminator_id()
+            && let Some(slot_id) = sqlx::query_scalar::<_, String>(
+                "SELECT account_slot_id FROM studio_agents WHERE site_id = $1 AND agent_id = $2",
+            )
+            .bind(self.site_id())
+            .bind(agent_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            && !slot_id.trim().is_empty()
+            && self
+                .resolve_slot_local_authority_tx(conn, slot_id.trim(), self.site_id())
+                .await?
+                .is_some_and(|auth| same_account_id(&auth, actor_addr))
         {
             return Ok(true);
         }
@@ -2833,6 +3036,7 @@ impl FederationEngine {
         tx: &mut SqliteConnection,
         hold: &HoldRecord,
         prefetched_inline: &HashMap<String, Vec<u8>>,
+        approver: &Actor,
         _now: DateTime<Utc>,
     ) -> FedResult<(Option<Uuid>, bool)> {
         let Some(del_id) = hold.origin_delivery_id else {
@@ -2862,11 +3066,29 @@ impl FederationEngine {
         let content_hash: String = env_row.get(0);
         let env_json = parse_json(env_row.get::<&str, _>(1))?;
         let signature_b64: String = env_row.get(2);
-        let envelope: Envelope = serde_json::from_value(env_json).map_err(anyhow::Error::from)?;
-        let signed = crate::federation::types::SignedEnvelope {
-            envelope: envelope.clone(),
-            content_hash,
-            signature_b64,
+        let mut envelope: Envelope = serde_json::from_value(env_json).map_err(anyhow::Error::from)?;
+        let hold_scope: Option<String> = sqlx::query_scalar(
+            "SELECT scope FROM studio_hold_meta WHERE hold_id = $1",
+        )
+        .bind(hold.id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let signed = if recip_site != self.site_id()
+            && hold_scope.as_deref() == Some("account-borrow")
+            && envelope.sponsored_by.is_none()
+            && approver.address.site == self.site_id()
+            && !same_account_id(&approver.address, &envelope.from)
+        {
+            envelope.sponsored_by = Some(approver.address.clone());
+            self.identity
+                .sign_envelope(envelope.clone())
+                .map_err(FedError::Internal)?
+        } else {
+            crate::federation::types::SignedEnvelope {
+                envelope: envelope.clone(),
+                content_hash,
+                signature_b64,
+            }
         };
 
         if recip_site == self.site_id() {

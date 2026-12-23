@@ -396,6 +396,7 @@ mod tests {
             },
             agent_token: String::new(),
             lease_expires_at: now,
+            account_slot_id: None,
         }
     }
 

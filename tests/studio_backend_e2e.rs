@@ -736,6 +736,8 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     sharable: false,
                     unmatched_action: "reject".into(),
                 }),
+                account_slot_id: None,
+                sponsored_by: None,
             },
             None,
         )
@@ -1133,6 +1135,8 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     sharable: true,
                     unmatched_action: "allow".into(),
                 }),
+                account_slot_id: None,
+                sponsored_by: None,
             },
             None,
         )
@@ -1159,6 +1163,8 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     sharable: true,
                     unmatched_action: "allow".into(),
                 }),
+                account_slot_id: None,
+                sponsored_by: None,
             },
             None,
         )
@@ -1378,6 +1384,8 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
                     sharable: true,
                     unmatched_action: "allow".into(),
                 }),
+                account_slot_id: None,
+                sponsored_by: None,
             },
             None,
         )
@@ -1759,6 +1767,8 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
                 initial_policy: None,
+                account_slot_id: None,
+                sponsored_by: None,
             },
             None,
         )
@@ -1861,6 +1871,8 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                 sandbox_mode: Some("full-access".into()),
                 origin_thread_id: None,
                 initial_policy: None,
+                account_slot_id: None,
+                sponsored_by: None,
             },
             None,
         )

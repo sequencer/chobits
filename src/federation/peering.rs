@@ -759,6 +759,19 @@ impl FederationEngine {
         conn: &mut SqliteConnection,
         resource: &Address,
     ) -> FedResult<Vec<Address>> {
+        if let Some((slot_id, origin_site)) =
+            crate::federation::account_pool::parse_slot_resource_address(resource)
+        {
+            let mut slot_owners = Vec::new();
+            if let Some(auth) = self
+                .resolve_slot_local_authority_tx(conn, slot_id, origin_site)
+                .await?
+            {
+                slot_owners.push(auth);
+            }
+            return Ok(slot_owners);
+        }
+
         let local_humans: Vec<Address> = sqlx::query_scalar::<_, String>(
             "SELECT address FROM fed_users WHERE site_id = $1 AND archived = 0 ORDER BY created_at ASC",
         )
@@ -870,13 +883,14 @@ impl FederationEngine {
             });
         }
 
-        // Load agent by immutable (site, id) if present, to find worker_address and current canonical address.
+        // Load agent by immutable (site, id) if present, to find worker_address, account_slot_id, and current canonical address.
         let mut conv_address = target_conv.clone();
         let mut worker_address: Option<Address> = None;
+        let mut account_slot_id = String::new();
 
         if let Some(id) = target_conv.discriminator_id() {
             if let Some(row) = sqlx::query(
-                "SELECT address, worker_address FROM studio_agents
+                "SELECT address, worker_address, account_slot_id FROM studio_agents
                  WHERE site_id = $1 AND agent_id = $2",
             )
             .bind(self.site_id())
@@ -886,6 +900,7 @@ impl FederationEngine {
             {
                 let addr_str: String = row.get(0);
                 let worker_str: String = row.get(1);
+                account_slot_id = row.get::<String, _>(2).trim().to_owned();
                 if let Ok(a) = Address::from_str(&addr_str) {
                     conv_address = a;
                 }
@@ -932,8 +947,49 @@ impl FederationEngine {
         if matches!(agent_decision, AgentAccessDecision::Reject { .. }) {
             return Ok(agent_decision);
         }
+
+        // Turn-time bound account slot policy re-evaluation.
+        let mut slot_hold: Option<AgentAccessDecision> = None;
+        if !account_slot_id.is_empty() {
+            let Some(slot) = self
+                .load_worker_account_row_tx(tx, &account_slot_id)
+                .await?
+            else {
+                return Ok(AgentAccessDecision::Reject {
+                    reason: "Bound account slot not found or logged out".into(),
+                });
+            };
+            if slot.health == "logged_out" {
+                return Ok(AgentAccessDecision::Reject {
+                    reason: "Bound account slot has been logged out".into(),
+                });
+            }
+            let effective_caller = invoked_by.unwrap_or(original_from);
+            match self
+                .evaluate_slot_access_tx(tx, &slot, effective_caller, sponsored_by, _now)
+                .await?
+            {
+                crate::federation::account_pool::SlotAccessDecision::Reject(reason) => {
+                    return Ok(AgentAccessDecision::Reject { reason });
+                }
+                crate::federation::account_pool::SlotAccessDecision::Hold { approver, reason } => {
+                    slot_hold = Some(AgentAccessDecision::Hold {
+                        reason,
+                        approvers: vec![approver.as_canonical()],
+                    });
+                }
+                crate::federation::account_pool::SlotAccessDecision::Allow => {}
+            }
+        }
+
         if matches!(worker_decision, AgentAccessDecision::Hold { .. }) {
             return Ok(worker_decision);
+        }
+        if matches!(agent_decision, AgentAccessDecision::Hold { .. }) {
+            return Ok(agent_decision);
+        }
+        if let Some(sh) = slot_hold {
+            return Ok(sh);
         }
         Ok(agent_decision)
     }
@@ -1003,7 +1059,16 @@ impl FederationEngine {
         if !self.is_account_active_tx(conn, grantee).await? {
             return Ok(false);
         }
-        if resource.site == self.site_id() && !self.is_account_active_tx(conn, resource).await? {
+        if let Some((slot_id, origin_site)) =
+            crate::federation::account_pool::parse_slot_resource_address(resource)
+        {
+            if !self
+                .is_slot_resource_active_tx(conn, slot_id, origin_site)
+                .await?
+            {
+                return Ok(false);
+            }
+        } else if resource.site == self.site_id() && !self.is_account_active_tx(conn, resource).await? {
             return Ok(false);
         }
         Ok(true)
@@ -1364,7 +1429,23 @@ impl FederationEngine {
                 self.site_id()
             )));
         }
-        if resource.site == self.site_id() && !self.is_account_active_tx(conn, resource).await? {
+        if let Some((slot_id, origin_site)) =
+            crate::federation::account_pool::parse_slot_resource_address(resource)
+        {
+            if !self
+                .is_slot_resource_active_tx(conn, slot_id, origin_site)
+                .await?
+            {
+                return Err(FedError::Conflict {
+                    message: format!(
+                        "Account slot resource {} is not active on site {}",
+                        resource,
+                        self.site_id()
+                    ),
+                    details: None,
+                });
+            }
+        } else if resource.site == self.site_id() && !self.is_account_active_tx(conn, resource).await? {
             return Err(FedError::Conflict {
                 message: format!("Resource {} is not active on site {}", resource, self.site_id()),
                 details: None,

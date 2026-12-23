@@ -14,7 +14,11 @@ import type {
   ResourceSharePolicy,
   RunToolEvent,
   SiteInfo,
+  SlotExternalPolicy,
+  SlotLocalPolicy,
+  SlotPeerDelegation,
   SpawnAgentInput,
+  StudioTeam,
   Thread,
   ThreadPostItem,
   ThreadRunItem,
@@ -22,6 +26,8 @@ import type {
   UserPreferences,
   VirtualDirIconKey,
   VirtualThreadDirectory,
+  WorkerAccountSlot,
+  WorkerLoginSession,
   WorkerResource,
   WorkspaceFile,
   WorkspaceGitRepo,
@@ -54,6 +60,8 @@ export interface StudioBootstrapResponse {
   sites: SiteInfo[];
   identities: Identity[];
   workerResources?: WorkerResource[];
+  workerAccounts?: WorkerAccountSlot[];
+  teams?: StudioTeam[];
   projects: Project[];
   threads: Thread[];
   wikiByProject?: Record<string, ProjectWikiPage[]>;
@@ -239,6 +247,9 @@ export function openStudioEventStream(
     'account_archived',
     'account_unarchived',
     'account_deleted',
+    'worker_accounts_updated',
+    'worker_login_updated',
+    'teams_updated',
   ];
   function connect() {
     const after = cursor ? '?after=' + enc(cursor) : '';
@@ -1012,4 +1023,157 @@ export function mapHumanUser(req: {
       display_name: req.display_name,
     }),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Worker Account Pool, Web CLI-Login Sessions & Teams
+// ---------------------------------------------------------------------------
+
+export interface UpdateWorkerAccountSlotPatch {
+  label?: string;
+  localPolicy?: SlotLocalPolicy;
+  teamIds?: string[];
+  externalPolicy?: SlotExternalPolicy;
+  delegations?: SlotPeerDelegation[];
+}
+
+export interface BorrowWorkerAccountResponse {
+  status: 'already_allowed' | 'hold_created';
+  holdId?: string;
+}
+
+export interface StartWorkerLoginSessionInput {
+  workerAddress: string;
+  label?: string;
+  reloginSlotId?: string;
+  cols?: number;
+  rows?: number;
+}
+
+export interface WorkerLoginInputPayload {
+  text?: string;
+  key?: string;
+  cols?: number;
+  rows?: number;
+}
+
+export function fetchWorkerAccounts(): Promise<WorkerAccountSlot[]> {
+  return requestJson<WorkerAccountSlot[]>('/fed/v1/studio/worker-accounts');
+}
+
+export function updateWorkerAccountSlot(
+  slotId: string,
+  patch: UpdateWorkerAccountSlotPatch,
+): Promise<WorkerAccountSlot> {
+  return requestJson<WorkerAccountSlot>(`/fed/v1/studio/worker-accounts/${enc(slotId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function logoutWorkerAccountSlot(slotId: string): Promise<WorkerAccountSlot> {
+  return requestJson<WorkerAccountSlot>(`/fed/v1/studio/worker-accounts/${enc(slotId)}/logout`, {
+    method: 'POST',
+  });
+}
+
+export function requestBorrowWorkerAccountSlot(
+  slotId: string,
+  reason?: string,
+): Promise<BorrowWorkerAccountResponse> {
+  return requestJson<BorrowWorkerAccountResponse>(
+    `/fed/v1/studio/worker-accounts/${enc(slotId)}/borrow`,
+    {
+      method: 'POST',
+      body: JSON.stringify(reason !== undefined ? { reason } : {}),
+    },
+  );
+}
+
+export function startWorkerLoginSession(
+  input: StartWorkerLoginSessionInput,
+): Promise<WorkerLoginSession> {
+  return requestJson<WorkerLoginSession>('/fed/v1/studio/worker-accounts/login-sessions', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function getWorkerLoginSession(loginId: string): Promise<WorkerLoginSession> {
+  return requestJson<WorkerLoginSession>(
+    `/fed/v1/studio/worker-accounts/login-sessions/${enc(loginId)}`,
+  );
+}
+
+export function sendWorkerLoginInput(
+  loginId: string,
+  input: WorkerLoginInputPayload,
+): Promise<WorkerLoginSession> {
+  return requestJson<WorkerLoginSession>(
+    `/fed/v1/studio/worker-accounts/login-sessions/${enc(loginId)}/input`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export function cancelWorkerLoginSession(loginId: string): Promise<WorkerLoginSession> {
+  return requestJson<WorkerLoginSession>(
+    `/fed/v1/studio/worker-accounts/login-sessions/${enc(loginId)}/cancel`,
+    {
+      method: 'POST',
+    },
+  );
+}
+
+export function fetchStudioTeams(): Promise<StudioTeam[]> {
+  return requestJson<StudioTeam[]>('/fed/v1/studio/teams');
+}
+
+export function createStudioTeam(input: {
+  name: string;
+  description?: string;
+  memberAddresses?: string[];
+}): Promise<StudioTeam> {
+  return requestJson<StudioTeam>('/fed/v1/studio/teams', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateStudioTeam(
+  teamId: string,
+  patch: { name?: string; description?: string },
+): Promise<StudioTeam> {
+  return requestJson<StudioTeam>(`/fed/v1/studio/teams/${enc(teamId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deleteStudioTeam(teamId: string): Promise<{ deleted: true }> {
+  return requestJson<{ deleted: true }>(`/fed/v1/studio/teams/${enc(teamId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function addStudioTeamMember(
+  teamId: string,
+  address: string,
+  role?: 'member' | 'admin',
+): Promise<StudioTeam> {
+  return requestJson<StudioTeam>(`/fed/v1/studio/teams/${enc(teamId)}/members`, {
+    method: 'POST',
+    body: JSON.stringify(role !== undefined ? { address, role } : { address }),
+  });
+}
+
+export function removeStudioTeamMember(teamId: string, address: string): Promise<StudioTeam> {
+  return requestJson<StudioTeam>(
+    `/fed/v1/studio/teams/${enc(teamId)}/members/${enc(address)}`,
+    {
+      method: 'DELETE',
+    },
+  );
 }

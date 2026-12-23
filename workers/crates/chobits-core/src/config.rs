@@ -248,6 +248,7 @@ pub struct WorkerConfig {
     pub token: Option<String>,
     pub state_dir: Option<String>,
     pub workspaces_dir: Option<String>,
+    pub accounts_dir: Option<String>,
     pub default_permission: String,
     pub harness_permission: Option<String>,
     pub heartbeat_interval_ms: u64,
@@ -273,6 +274,7 @@ impl WorkerConfig {
             token: None,
             state_dir: None,
             workspaces_dir: None,
+            accounts_dir: None,
             default_permission: "full-access".to_owned(),
             harness_permission: None,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -371,6 +373,12 @@ pub fn load_worker_config_from_env(
         trimmed_value(wcfg.get("workspaces_dir"))
     };
 
+    let accounts_dir = if env.contains_key("CHOBITS_ACCOUNTS_DIR") {
+        trimmed_env(env, "CHOBITS_ACCOUNTS_DIR")
+    } else {
+        trimmed_value(wcfg.get("accounts_dir"))
+    };
+
     let file_perm = match wcfg.get("permission") {
         None | Some(Value::Null) => None,
         Some(v) => normalize_permission_value(Some(v))?,
@@ -460,6 +468,7 @@ pub fn load_worker_config_from_env(
         token,
         state_dir,
         workspaces_dir,
+        accounts_dir,
         default_permission,
         harness_permission: None,
         heartbeat_interval_ms,
@@ -599,7 +608,11 @@ pub fn validate_worker_paths(config: &WorkerConfig) -> Result<(), WorkerError> {
                 "Invalid bwrap_bin: contains NUL byte".into(),
             ));
         }
-        if !bwrap.is_empty() {
+        let is_auto = bwrap.eq_ignore_ascii_case("auto")
+            || bwrap
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("auto:"));
+        if !bwrap.is_empty() && !is_auto {
             if bwrap.contains('/') {
                 if !is_executable_file(Path::new(bwrap)) {
                     return Err(WorkerError::Config(format!(
@@ -620,8 +633,13 @@ pub fn validate_worker_paths(config: &WorkerConfig) -> Result<(), WorkerError> {
     if let Some(wd) = config.workspaces_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         validate_dir_or_creatable(wd, "workspaces_dir")?;
     }
+    if let Some(ad) = config.accounts_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_dir_or_creatable(ad, "accounts_dir")?;
+    }
     let ws_root = resolve_workspaces_root(config);
     validate_dir_or_creatable(&ws_root.to_string_lossy(), "workspaces_root")?;
+    let acct_root = resolve_accounts_root(config);
+    validate_dir_or_creatable(&acct_root.to_string_lossy(), "accounts_root")?;
 
     for mp in &config.sandbox_mask_paths {
         if mp.contains('\0') {
@@ -657,6 +675,90 @@ pub fn resolve_workspaces_root(config: &WorkerConfig) -> PathBuf {
         config.working_dir.join(".chobits").join("workspaces")
     };
     realpath_best_effort(&raw)
+}
+
+/// Resolve canonical absolute accounts root directory (`<accounts_dir>` -> `<state_dir>/accounts` -> `<working_dir>/.chobits/accounts`).
+pub fn resolve_accounts_root(config: &WorkerConfig) -> PathBuf {
+    let raw = if let Some(ad) = config.accounts_dir.as_deref().filter(|s| !s.is_empty()) {
+        expand_user(ad)
+    } else if let Some(sd) = config.state_dir.as_deref().filter(|s| !s.is_empty()) {
+        expand_user(sd).join("accounts")
+    } else {
+        config.working_dir.join(".chobits").join("accounts")
+    };
+    realpath_best_effort(&raw)
+}
+
+/// Strictly validate an account slot ID or login ID (`[A-Za-z0-9_-]+`, max 128 chars, never `.`/`..`/`/`).
+pub fn validate_slot_id(raw: &str) -> Result<&str, WorkerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(WorkerError::Config(format!(
+            "Invalid account slot identifier: {raw:?}"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Validate a harness directory segment (`[A-Za-z0-9_-]+`).
+pub fn validate_harness_segment(raw: &str) -> Result<&str, WorkerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(WorkerError::Config(format!(
+            "Invalid harness name for account directory: {raw:?}"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Resolve `<accounts_root>/<harness>/<slot_id>`.
+pub fn resolve_slot_dir(
+    config: &WorkerConfig,
+    harness: &str,
+    slot_id: &str,
+) -> Result<PathBuf, WorkerError> {
+    let h = validate_harness_segment(harness)?;
+    let s = validate_slot_id(slot_id)?;
+    Ok(resolve_accounts_root(config).join(h).join(s))
+}
+
+/// Resolve `<accounts_root>/<harness>/<slot_id>/home`.
+pub fn resolve_slot_home(
+    config: &WorkerConfig,
+    harness: &str,
+    slot_id: &str,
+) -> Result<PathBuf, WorkerError> {
+    Ok(resolve_slot_dir(config, harness, slot_id)?.join("home"))
+}
+
+/// Create `<slot_home>` (and its parent dirs) with `0700` permissions on `<slot_home>` and `<slot_dir>`.
+pub fn ensure_slot_home_dir(slot_home: &Path) -> Result<(), WorkerError> {
+    fs::create_dir_all(slot_home).map_err(|e| {
+        WorkerError::Config(format!(
+            "Failed to create account slot home '{}': {e}",
+            slot_home.display()
+        ))
+    })?;
+    if let Some(parent) = slot_home.parent() {
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    fs::set_permissions(slot_home, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        WorkerError::Config(format!(
+            "Failed to chmod 0700 account slot home '{}': {e}",
+            slot_home.display()
+        ))
+    })?;
+    Ok(())
 }
 
 /// Resolve and create (`0700`) the server-authoritative Turn workspace directory.
@@ -846,5 +948,42 @@ mod tests {
         claimed.input_snapshot.payload.metadata = json!({ "studio_thread_id": "th-abc" });
         let thread = resolve_turn_workspace(&cfg, &claimed).unwrap();
         assert!(thread.ends_with("th-abc"));
+    }
+
+    #[test]
+    fn accounts_root_resolution_and_slot_id_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
+        cfg.working_dir = dir.path().to_path_buf();
+
+        assert_eq!(
+            resolve_accounts_root(&cfg),
+            realpath_best_effort(&dir.path().join(".chobits").join("accounts"))
+        );
+
+        let st = dir.path().join("state");
+        cfg.state_dir = Some(st.to_string_lossy().into_owned());
+        assert_eq!(
+            resolve_accounts_root(&cfg),
+            realpath_best_effort(&st.join("accounts"))
+        );
+
+        let explicit = dir.path().join("custom-accounts");
+        cfg.accounts_dir = Some(explicit.to_string_lossy().into_owned());
+        assert_eq!(resolve_accounts_root(&cfg), realpath_best_effort(&explicit));
+
+        assert_eq!(
+            validate_slot_id("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d").unwrap(),
+            "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+        );
+        assert_eq!(validate_slot_id("slot_A-1").unwrap(), "slot_A-1");
+        for bad in ["", " ", ".", "..", "../escape", "a/b", "a\\b", "slot id", "a\0b"] {
+            assert!(validate_slot_id(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        let home = resolve_slot_home(&cfg, "codex", "slot-1").unwrap();
+        assert!(home.ends_with("codex/slot-1/home"));
+        ensure_slot_home_dir(&home).unwrap();
+        assert_eq!(fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
     }
 }

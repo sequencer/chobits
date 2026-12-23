@@ -427,6 +427,8 @@ pub struct ClaimedTurn {
     pub agent_token: String,
     #[serde(default)]
     pub lease_expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_slot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -678,6 +680,168 @@ pub struct ControlEvent {
     pub kind: ControlKind,
     pub steer_seq: u64,
     pub instruction: String,
+}
+
+// ---------------------------------------------------------------------------
+// Worker Account Pool & Web CLI-Login Wire Types (account_pool_contract §2)
+// ---------------------------------------------------------------------------
+
+fn default_login_cols() -> u16 {
+    100
+}
+
+fn default_login_rows() -> u16 {
+    32
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotHealth {
+    #[default]
+    Ready,
+    Exhausted,
+    AuthExpired,
+    LoggedOut,
+}
+
+impl SlotHealth {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Exhausted => "exhausted",
+            Self::AuthExpired => "auth_expired",
+            Self::LoggedOut => "logged_out",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotBalanceReport {
+    pub slot_id: String,
+    pub remaining_pct: f64,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+    pub health: SlotHealth,
+    #[serde(default)]
+    pub quota_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchBalanceReportRequest {
+    pub harness: String,
+    pub reports: Vec<SlotBalanceReport>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchBalanceReportResponse {
+    #[serde(default)]
+    pub updated: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountControlPollRequest {
+    pub worker_id: String,
+    pub worker_instance_id: Uuid,
+    pub harness: String,
+    pub wait_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkerAccountCommand {
+    StartLogin {
+        login_id: String,
+        target_slot_id: String,
+        #[serde(default)]
+        is_relogin: bool,
+        #[serde(default = "default_login_cols")]
+        cols: u16,
+        #[serde(default = "default_login_rows")]
+        rows: u16,
+    },
+    LoginInput {
+        login_id: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
+    },
+    CancelLogin {
+        login_id: String,
+    },
+    LogoutSlot {
+        slot_id: String,
+    },
+    ProbeSlot {
+        slot_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountControlPollResponse {
+    #[serde(default)]
+    pub commands: Vec<WorkerAccountCommand>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginSnapshotPayload {
+    pub cols: u16,
+    pub rows: u16,
+    pub visible_lines: Vec<String>,
+    pub visible_text: String,
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub alt_screen: bool,
+    #[serde(default)]
+    pub exited: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginSnapshotAck {
+    #[serde(default)]
+    pub cancel_requested: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoginCompletePayload {
+    pub outcome: String,
+    pub target_slot_id: String,
+    #[serde(default)]
+    pub account_fingerprint: Option<String>,
+    #[serde(default)]
+    pub suggested_label: Option<String>,
+    #[serde(default)]
+    pub balance: Option<SlotBalanceReport>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginCompleteAck {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub committed_slot_id: Option<String>,
+    #[serde(default)]
+    pub discard_slot_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutSlotAckPayload {
+    pub harness: String,
+    pub wiped: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutSlotAckResponse {
+    #[serde(default)]
+    pub ok: bool,
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! signed ML-DSA-44 v2 JSON envelopes over HTTP/SPIFFE mTLS, Mail Gate controls, fenced
 //! worker leases, and event-driven deadline materialization.
 
+pub mod account_pool;
 pub mod blobs;
 pub mod crypto;
 pub mod db;
@@ -305,6 +306,7 @@ pub struct FederationEngine {
     studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
     studio_replay: Arc<Mutex<studio_replay::StudioReplay>>,
     workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
+    account_pool: Arc<account_pool::AccountPoolRuntime>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -402,6 +404,7 @@ impl FederationEngine {
             studio_events,
             studio_replay: Arc::default(),
             workers: Arc::new(Mutex::new(None)),
+            account_pool: Arc::new(account_pool::AccountPoolRuntime::new()),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 

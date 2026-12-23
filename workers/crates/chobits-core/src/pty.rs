@@ -1120,6 +1120,37 @@ impl PtySession {
         state.term.snapshot(exited)
     }
 
+    /// Return the monotonically increasing screen generation counter.
+    pub fn screen_generation(&self) -> u64 {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .screen_gen
+    }
+
+    /// Wait up to `timeout` for `screen_gen` to differ from `last_gen`, or for the reader/child to finish.
+    /// Returns `(current_gen, exited_code, reader_done)`.
+    pub fn wait_screen_change(&self, last_gen: u64, timeout: Duration) -> (u64, Option<i32>, bool) {
+        let exited = self.poll_exit_code();
+        let (lock, cvar) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.screen_gen != last_gen || guard.reader_done || exited.is_some() {
+            return (guard.screen_gen, exited.or(guard.exited), guard.reader_done);
+        }
+        let (new_guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |st| {
+                st.screen_gen == last_gen && !st.reader_done && st.exited.is_none()
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        let final_gen = new_guard.screen_gen;
+        let final_done = new_guard.reader_done;
+        let final_exit = new_guard.exited;
+        drop(new_guard);
+        let polled = final_exit.or_else(|| self.poll_exit_code());
+        (final_gen, polled, final_done)
+    }
+
     pub fn visible_text(&self) -> String {
         let state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         state.term.visible_text()

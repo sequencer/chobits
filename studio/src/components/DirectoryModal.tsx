@@ -11,6 +11,9 @@ import { useI18n, useSliceT } from '../i18n/index';
 import type { Identity, PeerPairingRequest, SiteInfo } from '../types/models';
 import { Avatar } from './Avatar';
 import { IdentityBadge } from './IdentityBadge';
+import { TeamsSection } from './TeamsSection';
+import { WebCliLoginModal } from './WebCliLoginModal';
+import { WorkerAccountsSection, type OpenWorkerLoginRequest } from './WorkerAccountsSection';
 
 function peerStatusBadgeClass(status: PeerPairingRequest['status']): string {
   if (status === 'approved') return 'ok';
@@ -74,16 +77,18 @@ export function DirectoryModal(): JSX.Element | null {
   const [shareTargetByResource, setShareTargetByResource] = useState<Record<string, string>>({});
   const [pairEndpoint, setPairEndpoint] = useState('');
   const [pairSiteId, setPairSiteId] = useState('');
+  const [loginModalReq, setLoginModalReq] = useState<OpenWorkerLoginRequest | null>(null);
 
   useEffect(() => {
     if (!directoryOpen) {
       setQuery('');
       setPairEndpoint('');
       setPairSiteId('');
+      setLoginModalReq(null);
       return;
     }
     const handleKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !loginModalReq) {
         e.preventDefault();
         e.stopPropagation();
         setDirectoryOpen(false);
@@ -93,7 +98,7 @@ export function DirectoryModal(): JSX.Element | null {
     return () => {
       document.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [directoryOpen, setDirectoryOpen]);
+  }, [directoryOpen, loginModalReq, setDirectoryOpen]);
 
   const normalizedQuery = query.trim().toLowerCase();
 
@@ -438,6 +443,10 @@ export function DirectoryModal(): JSX.Element | null {
             ) : null}
           </div>
 
+          <WorkerAccountsSection query={query} onOpenLogin={setLoginModalReq} />
+
+          <TeamsSection query={query} />
+
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 600, marginBottom: '8px' }}>
               <span>{t('sitesHeading')}</span>
@@ -612,6 +621,16 @@ export function DirectoryModal(): JSX.Element | null {
           ) : null}
         </div>
       </div>
+
+      {loginModalReq ? (
+        <WebCliLoginModal
+          workerAddress={loginModalReq.workerAddress}
+          harness={loginModalReq.harness}
+          initialLabel={loginModalReq.label}
+          reloginSlotId={loginModalReq.reloginSlotId}
+          onClose={() => setLoginModalReq(null)}
+        />
+      ) : null}
     </div>
   );
 }

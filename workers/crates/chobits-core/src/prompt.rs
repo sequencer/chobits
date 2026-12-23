@@ -683,6 +683,7 @@ mod tests {
                 ..InputSnapshot::default()
             },
             lease_expires_at: String::new(),
+            account_slot_id: None,
         }
     }
 

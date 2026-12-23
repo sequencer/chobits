@@ -1945,6 +1945,7 @@ mod tests {
             },
             agent_token: "agent-secret-tok".into(),
             lease_expires_at: now,
+            account_slot_id: None,
         }
     }
 

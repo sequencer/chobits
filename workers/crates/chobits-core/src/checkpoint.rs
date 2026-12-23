@@ -281,6 +281,11 @@ impl AttemptCheckpointer {
         lock_unpoisoned(&self.state_mu).abort_handler = cb;
     }
 
+    /// Return the underlying [`WorkerApi`] transport handle.
+    pub fn api(&self) -> Arc<dyn WorkerApi> {
+        Arc::clone(&self.client)
+    }
+
     /// Wake the background checkpoint tick loop immediately.
     pub fn wake_tick_loop(&self) {
         self.wake.set();

@@ -1,23 +1,29 @@
 //! Turn execution context, `/btw` wrapper, single-attempt runner, preflight, and claim loop.
 
+use crate::account_pool::{
+    AccountControlOptions, InspectedSlotAuth, sha256_hex, spawn_account_control_loop,
+    wipe_dir_contents_safe,
+};
 use crate::checkpoint::{AbortCallback, AttemptCheckpointer, CheckpointerOptions, FatalCallback};
 use crate::client::WorkerApi;
 use crate::config::{
-    WorkerConfig, resolve_effective_permission, resolve_turn_workspace, resolve_workspaces_root,
+    WorkerConfig, resolve_accounts_root, resolve_effective_permission, resolve_turn_workspace,
+    resolve_workspaces_root,
 };
 use crate::prompt::{BtwRequest, build_btw_prompt, build_turn_prompt, parse_btw_request};
 use crate::sandbox::{
-    ProcessSpawner, build_sandboxed_command, get_default_spawner, scrub_child_environment,
+    ProcessSpawner, build_sandboxed_command_for_slot, get_default_spawner, scrub_child_environment,
 };
 use crate::types::{
-    CheckpointResponse, ClaimTurnRequest, ClaimedTurn, ControlEvent, DEFAULT_WAIT_MS,
-    EXIT_PREFLIGHT_FAILED, HarnessBinding, ParsedAddress, SHUTDOWN_TERMINAL_TIMEOUT_SECS,
-    TurnResult, TurnState, WorkerError, WorkerStatusEvent, parse_address,
+    BatchBalanceReportRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, ControlEvent,
+    DEFAULT_WAIT_MS, EXIT_PREFLIGHT_FAILED, HarnessBinding, ParsedAddress,
+    SHUTDOWN_TERMINAL_TIMEOUT_SECS, SlotBalanceReport, SlotHealth, TurnResult, TurnState,
+    WorkerError, WorkerStatusEvent, parse_address,
 };
 use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
@@ -53,6 +59,44 @@ pub trait HarnessAdapter: Send + Sync {
     fn abort_execution(&self);
 
     fn shutdown(&self) {}
+
+    /// Build the fixed interactive CLI login command and extra environment for a staging slot home.
+    fn build_login_command(
+        &self,
+        _slot_home: &Path,
+    ) -> Result<(Vec<String>, HashMap<String, String>), WorkerError> {
+        Err(WorkerError::Config(format!(
+            "Interactive CLI login is not implemented for harness '{}'",
+            self.harness_name()
+        )))
+    }
+
+    /// Verify credentials inside `slot_home` and return a blinded fingerprint + initial balance.
+    fn verify_and_inspect_slot(
+        &self,
+        _slot_home: &Path,
+        slot_id: &str,
+    ) -> Result<InspectedSlotAuth, WorkerError> {
+        Ok(InspectedSlotAuth {
+            account_fingerprint: sha256_hex(&format!("{}:{slot_id}", self.harness_name())),
+            suggested_label: None,
+            balance: SlotBalanceReport {
+                slot_id: slot_id.to_owned(),
+                remaining_pct: 100.0,
+                reset_at: None,
+                health: SlotHealth::Ready,
+                quota_hint: None,
+            },
+        })
+    }
+
+    /// Wipe credential files from `slot_home` upon logout.
+    fn wipe_slot_credentials(&self, slot_home: &Path) -> Result<(), WorkerError> {
+        wipe_dir_contents_safe(slot_home)
+    }
+
+    /// Evict pooled warm processes and abort active attempts bound to `slot_id`.
+    fn on_slot_logged_out(&self, _slot_id: &str) {}
 }
 
 /// Execution context passed to `HarnessAdapter::execute_turn` and `execute_btw`.
@@ -70,6 +114,7 @@ pub struct TurnContext {
     pub server_url: String,
     pub agent_token: String,
     pub harness: String,
+    pub account_slot_id: Option<String>,
     checkpointer: Arc<AttemptCheckpointer>,
     spawner: &'static ProcessSpawner,
     btw: Option<BtwRequest>,
@@ -97,6 +142,12 @@ impl TurnContext {
         } else {
             claimed.harness_binding.harness.clone()
         };
+        let account_slot_id = claimed
+            .account_slot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         Ok(Self {
             config,
             claimed,
@@ -110,6 +161,7 @@ impl TurnContext {
             server_url,
             agent_token,
             harness,
+            account_slot_id,
             checkpointer,
             spawner: get_default_spawner(),
             btw,
@@ -233,24 +285,44 @@ impl TurnContext {
     }
 
     pub fn build_sandboxed_command(&self, cmd: &[String]) -> Result<Vec<String>, WorkerError> {
+        self.build_sandboxed_command_for_slot(cmd, None)
+    }
+
+    pub fn build_sandboxed_command_for_slot(
+        &self,
+        cmd: &[String],
+        active_slot_home: Option<&Path>,
+    ) -> Result<Vec<String>, WorkerError> {
         let perm = if self.is_btw_fallback {
             "read-only"
         } else {
             self.effective_permission.as_str()
         };
         let ws_root = resolve_workspaces_root(&self.config);
-        let state_dir = self.config.state_dir.as_deref().map(std::path::Path::new);
-        build_sandboxed_command(
+        let accounts_root = resolve_accounts_root(&self.config);
+        let state_dir = self.config.state_dir.as_deref().map(Path::new);
+        build_sandboxed_command_for_slot(
             cmd,
             perm,
             &self.working_dir,
             &ws_root,
             state_dir,
+            Some(&accounts_root),
+            active_slot_home,
             self.config.bwrap_bin.as_deref(),
             &self.config.sandbox_mask_paths,
             &self.config.harness_state_dirs,
             Some(&self.config.working_dir),
         )
+    }
+
+    /// Best-effort report of a single slot's live balance / health back to the site server.
+    pub fn report_slot_balance(&self, report: SlotBalanceReport) {
+        let req = BatchBalanceReportRequest {
+            harness: self.harness.clone(),
+            reports: vec![report],
+        };
+        let _ = self.checkpointer.api().report_slot_balances(&req);
     }
 
     pub fn spawner(&self) -> &'static ProcessSpawner {
@@ -330,6 +402,29 @@ impl<A: HarnessAdapter> HarnessAdapter for BtwWorkerWrapper<A> {
     fn shutdown(&self) {
         self.0.shutdown();
     }
+
+    fn build_login_command(
+        &self,
+        slot_home: &Path,
+    ) -> Result<(Vec<String>, HashMap<String, String>), WorkerError> {
+        self.0.build_login_command(slot_home)
+    }
+
+    fn verify_and_inspect_slot(
+        &self,
+        slot_home: &Path,
+        slot_id: &str,
+    ) -> Result<InspectedSlotAuth, WorkerError> {
+        self.0.verify_and_inspect_slot(slot_home, slot_id)
+    }
+
+    fn wipe_slot_credentials(&self, slot_home: &Path) -> Result<(), WorkerError> {
+        self.0.wipe_slot_credentials(slot_home)
+    }
+
+    fn on_slot_logged_out(&self, slot_id: &str) {
+        self.0.on_slot_logged_out(slot_id);
+    }
 }
 
 /// Options controlling `worker_claim_loop`.
@@ -341,6 +436,8 @@ pub struct ClaimLoopOptions {
     pub shutdown_flag: Option<Arc<AtomicBool>>,
     pub tick_interval: Duration,
     pub checkpointer_options: CheckpointerOptions,
+    pub enable_account_control: bool,
+    pub account_control_options: AccountControlOptions,
 }
 
 impl Default for ClaimLoopOptions {
@@ -352,6 +449,8 @@ impl Default for ClaimLoopOptions {
             shutdown_flag: None,
             tick_interval: Duration::from_millis(100),
             checkpointer_options: CheckpointerOptions::default(),
+            enable_account_control: true,
+            account_control_options: AccountControlOptions::default(),
         }
     }
 }
@@ -824,6 +923,21 @@ where
         config.worker_id, worker_instance_id, config.harness_name, config.server_url, max_conc
     );
 
+    // Spawn background Account Control Manager unless disabled or running bounded unit-test iterations.
+    let acct_stop = Arc::new(AtomicBool::new(false));
+    let acct_thread = if opts.enable_account_control && opts.max_iterations.is_none() {
+        spawn_account_control_loop(
+            config.clone(),
+            worker_instance_id,
+            Arc::clone(&client),
+            Arc::clone(&adapter),
+            Arc::clone(&acct_stop),
+            opts.account_control_options.clone(),
+        )
+    } else {
+        None
+    };
+
     let mut iterations: usize = 0;
     while !stop_flag.load(Ordering::Acquire) {
         if let Some(max_it) = opts.max_iterations
@@ -1019,6 +1133,11 @@ where
     }
 
     // Clean shutdown sequence (worker-spec.md §2.1).
+    acct_stop.store(true, Ordering::Release);
+    if let Some(h) = acct_thread {
+        let _ = h.join();
+    }
+
     // Restore default signal handling before waiting so a second SIGINT/SIGTERM
     // immediately terminates the worker if a child process or HTTP call hangs.
     for id in sig_ids {
@@ -1105,7 +1224,10 @@ where
     Ok(worker_instance_id)
 }
 
-/// Run `adapter.check_launch_preflight()`, exiting with code 78 on failure.
+/// Run `adapter.check_launch_preflight()`.
+///
+/// Missing harness binaries remain fatal (exit code 78), while missing global login credentials
+/// log a warning so the worker boots cleanly and can serve web CLI-login commands for account slots.
 pub fn run_launch_preflight<A: HarnessAdapter>(adapter: &A, harness_name: &str) {
     if let Err(err) = adapter.check_launch_preflight() {
         let label = if harness_name.is_empty() {
@@ -1113,8 +1235,14 @@ pub fn run_launch_preflight<A: HarnessAdapter>(adapter: &A, harness_name: &str) 
         } else {
             harness_name
         };
-        eprintln!("[chobits-worker] preflight failed ({label}): {err}");
-        std::process::exit(EXIT_PREFLIGHT_FAILED);
+        let msg = err.to_string();
+        if msg.to_ascii_lowercase().contains("binary not found") {
+            eprintln!("[chobits-worker] preflight failed ({label}): {err}");
+            std::process::exit(EXIT_PREFLIGHT_FAILED);
+        }
+        eprintln!(
+            "[chobits-worker] preflight warning ({label}): {err}; starting without global login (account-pool web CLI login ready)"
+        );
     }
 }
 

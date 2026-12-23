@@ -5,6 +5,12 @@
 
 use crate::config::{TrustedProxyNet, is_trusted_proxy_peer};
 use crate::federation::FederationEngine;
+use crate::federation::account_pool::{
+    BorrowWorkerAccountReq, CreateTeamReq, LoginSessionInputReq, StartLoginSessionReq,
+    UpdateTeamReq, UpdateWorkerAccountReq, UpsertTeamMemberReq, WorkerAccountPollRequest,
+    WorkerBalanceBatchRequest, WorkerLoginCompleteRequest, WorkerLoginSnapshotRequest,
+    WorkerLogoutAckRequest,
+};
 use crate::federation::blobs::is_blob_authorized_for_peer;
 use crate::federation::directory::{PublishResourceRequest, UpsertDirectoryResource};
 use crate::federation::gate::{HoldDecisionRequest, HoldRecord};
@@ -149,6 +155,23 @@ fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
             "/fed/v1/worker/attempts/{attempt_id}/checkpoint",
             post(worker_checkpoint).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
+        .route("/fed/v1/worker/accounts/poll", post(worker_accounts_poll))
+        .route(
+            "/fed/v1/worker/accounts/login/{login_id}/snapshot",
+            post(worker_login_snapshot),
+        )
+        .route(
+            "/fed/v1/worker/accounts/login/{login_id}/complete",
+            post(worker_login_complete),
+        )
+        .route(
+            "/fed/v1/worker/accounts/logout/{slot_id}/ack",
+            post(worker_logout_ack),
+        )
+        .route(
+            "/fed/v1/worker/accounts/balance",
+            post(worker_accounts_balance),
+        )
         .route_layer(middleware::from_fn_with_state(
             engine,
             verify_worker_token_middleware,
@@ -285,6 +308,54 @@ fn human_routes_inner() -> Router<FederationEngine> {
             put(upsert_thread_participant).delete(remove_thread_participant),
         )
         .route("/fed/v1/studio/workers", get(list_studio_workers))
+        .route(
+            "/fed/v1/studio/worker-accounts",
+            get(list_studio_worker_accounts),
+        )
+        .route(
+            "/fed/v1/studio/worker-accounts/login-sessions",
+            post(start_studio_worker_login_session),
+        )
+        .route(
+            "/fed/v1/studio/worker-accounts/login-sessions/{login_id}",
+            get(get_studio_worker_login_session),
+        )
+        .route(
+            "/fed/v1/studio/worker-accounts/login-sessions/{login_id}/input",
+            post(send_studio_worker_login_input),
+        )
+        .route(
+            "/fed/v1/studio/worker-accounts/login-sessions/{login_id}/cancel",
+            post(cancel_studio_worker_login_session),
+        )
+        .route(
+            "/fed/v1/studio/worker-accounts/{slot_id}",
+            patch(update_studio_worker_account),
+        )
+        .route(
+            "/fed/v1/studio/worker-accounts/{slot_id}/logout",
+            post(logout_studio_worker_account),
+        )
+        .route(
+            "/fed/v1/studio/worker-accounts/{slot_id}/borrow",
+            post(borrow_studio_worker_account),
+        )
+        .route(
+            "/fed/v1/studio/teams",
+            get(list_studio_teams).post(create_studio_team),
+        )
+        .route(
+            "/fed/v1/studio/teams/{team_id}",
+            patch(update_studio_team).delete(delete_studio_team),
+        )
+        .route(
+            "/fed/v1/studio/teams/{team_id}/members",
+            post(upsert_studio_team_member),
+        )
+        .route(
+            "/fed/v1/studio/teams/{team_id}/members/{addr}",
+            delete(remove_studio_team_member),
+        )
         .route("/fed/v1/studio/agents", post(spawn_studio_agent))
         .route(
             "/fed/v1/studio/agents/{addr}",
@@ -411,6 +482,10 @@ fn peer_only_routes(engine: FederationEngine) -> Router {
         .route(
             "/fed/v1/peer/agents/{address}/unarchive",
             post(peer_unarchive_agent),
+        )
+        .route(
+            "/fed/v1/peer/worker-accounts/sync",
+            post(peer_worker_accounts_sync),
         )
         .route_layer(middleware::from_fn_with_state(
             engine.clone(),
@@ -1596,6 +1671,18 @@ async fn peer_delete_agent(
     Ok(Json(resp))
 }
 
+async fn peer_worker_accounts_sync(
+    State(engine): State<FederationEngine>,
+    headers: HeaderMap,
+    verified: Option<Extension<VerifiedPeerInfo>>,
+    body: Bytes,
+) -> FedResult<Json<Value>> {
+    let (peer_site, _, _) =
+        effective_peer_info(&engine, verified.as_ref().map(|v| &v.0), &headers)?;
+    let resp = engine.receive_peer_slot_sync_raw(peer_site, &body).await?;
+    Ok(Json(resp))
+}
+
 // ============================================================================
 // Worker & Turns (§9.2)
 // ============================================================================
@@ -1617,6 +1704,221 @@ async fn worker_checkpoint(
 ) -> FedResult<Json<Value>> {
     let resp = engine.checkpoint(attempt_id, req).await?;
     Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+}
+
+async fn worker_accounts_poll(
+    State(engine): State<FederationEngine>,
+    Json(req): Json<WorkerAccountPollRequest>,
+) -> FedResult<Json<Value>> {
+    let resp = engine.worker_poll_account_commands(req).await?;
+    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+}
+
+async fn worker_login_snapshot(
+    State(engine): State<FederationEngine>,
+    Path(login_id): Path<String>,
+    Json(req): Json<WorkerLoginSnapshotRequest>,
+) -> FedResult<Json<Value>> {
+    let resp = engine.worker_post_login_snapshot(&login_id, req).await?;
+    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+}
+
+async fn worker_login_complete(
+    State(engine): State<FederationEngine>,
+    Path(login_id): Path<String>,
+    Json(req): Json<WorkerLoginCompleteRequest>,
+) -> FedResult<Json<Value>> {
+    let resp = engine.worker_complete_login_session(&login_id, req).await?;
+    Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+}
+
+async fn worker_logout_ack(
+    State(engine): State<FederationEngine>,
+    Path(slot_id): Path<String>,
+    Json(req): Json<WorkerLogoutAckRequest>,
+) -> FedResult<Json<Value>> {
+    let resp = engine.worker_ack_logout(&slot_id, req).await?;
+    Ok(Json(resp))
+}
+
+async fn worker_accounts_balance(
+    State(engine): State<FederationEngine>,
+    Json(req): Json<WorkerBalanceBatchRequest>,
+) -> FedResult<Json<Value>> {
+    let resp = engine.worker_report_balances(req).await?;
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// Studio Worker Accounts, Ephemeral CLI-Login & Teams
+// ============================================================================
+
+async fn list_studio_worker_accounts(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let slots = engine.list_worker_account_slots(&actor).await?;
+    Ok(Json(serde_json::to_value(slots).map_err(anyhow::Error::from)?))
+}
+
+async fn update_studio_worker_account(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(slot_id): Path<String>,
+    Json(req): Json<UpdateWorkerAccountReq>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let slot = engine
+        .update_worker_account_slot(&actor, &slot_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(slot).map_err(anyhow::Error::from)?))
+}
+
+async fn logout_studio_worker_account(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(slot_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let slot = engine.logout_worker_account_slot(&actor, &slot_id).await?;
+    Ok(Json(serde_json::to_value(slot).map_err(anyhow::Error::from)?))
+}
+
+async fn borrow_studio_worker_account(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(slot_id): Path<String>,
+    body: Option<Json<BorrowWorkerAccountReq>>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let resp = engine
+        .request_borrow_worker_account_slot(&actor, &slot_id, req)
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn start_studio_worker_login_session(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<StartLoginSessionReq>,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    require_human(&actor)?;
+    let session = engine.start_worker_login_session(&actor, req).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(session).map_err(anyhow::Error::from)?),
+    ))
+}
+
+async fn get_studio_worker_login_session(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(login_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let session = engine.get_worker_login_session(&actor, &login_id).await?;
+    Ok(Json(
+        serde_json::to_value(session).map_err(anyhow::Error::from)?,
+    ))
+}
+
+async fn send_studio_worker_login_input(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(login_id): Path<String>,
+    Json(req): Json<LoginSessionInputReq>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let session = engine
+        .send_worker_login_input(&actor, &login_id, req)
+        .await?;
+    Ok(Json(
+        serde_json::to_value(session).map_err(anyhow::Error::from)?,
+    ))
+}
+
+async fn cancel_studio_worker_login_session(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(login_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let session = engine
+        .cancel_worker_login_session(&actor, &login_id)
+        .await?;
+    Ok(Json(
+        serde_json::to_value(session).map_err(anyhow::Error::from)?,
+    ))
+}
+
+async fn list_studio_teams(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let teams = engine.list_studio_teams(&actor).await?;
+    Ok(Json(serde_json::to_value(teams).map_err(anyhow::Error::from)?))
+}
+
+async fn create_studio_team(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<CreateTeamReq>,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    require_human(&actor)?;
+    let team = engine.create_studio_team(&actor, req).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(team).map_err(anyhow::Error::from)?),
+    ))
+}
+
+async fn update_studio_team(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(team_id): Path<String>,
+    Json(req): Json<UpdateTeamReq>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let team = engine.update_studio_team(&actor, &team_id, req).await?;
+    Ok(Json(serde_json::to_value(team).map_err(anyhow::Error::from)?))
+}
+
+async fn delete_studio_team(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(team_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let resp = engine.delete_studio_team(&actor, &team_id).await?;
+    Ok(Json(resp))
+}
+
+async fn upsert_studio_team_member(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(team_id): Path<String>,
+    Json(req): Json<UpsertTeamMemberReq>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let team = engine
+        .upsert_studio_team_member(&actor, &team_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(team).map_err(anyhow::Error::from)?))
+}
+
+async fn remove_studio_team_member(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((team_id, addr)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let team = engine
+        .remove_studio_team_member(&actor, &team_id, &addr)
+        .await?;
+    Ok(Json(serde_json::to_value(team).map_err(anyhow::Error::from)?))
 }
 
 async fn reconcile_turn(
