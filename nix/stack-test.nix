@@ -279,6 +279,7 @@ pkgs.testers.runNixOSTest {
 
         networking = {
           nameservers = lib.mkForce [ "127.0.0.1" ];
+          dhcpcd.extraConfig = "nohook resolv.conf";
           firewall = {
             allowedTCPPorts = [
               53
@@ -327,6 +328,7 @@ pkgs.testers.runNixOSTest {
         networking = {
           domain = "example.test";
           nameservers = lib.mkForce [ nodes.acme.networking.primaryIPAddress ];
+          dhcpcd.extraConfig = "nohook resolv.conf";
           firewall.allowedTCPPorts = [
             80
             443
@@ -567,6 +569,18 @@ EOF
         )
 
     site.succeed("curl -sf https://acme.test:15000/roots/0 -o /run/pebble-root.pem && chmod 0644 /run/pebble-root.pem")
+
+    # Pebble sets certificate NotBefore = time.Now() on `acme` without backdating, while
+    # QEMU guests initialize their wall clocks independently from the 1s-resolution CMOS
+    # RTC at boot (`acme` can be ~0.5-1s ahead of `site`). Wait until `site`'s own clock
+    # reaches NotBefore for both issued chains before starting Caddy and oauth2-proxy.
+    for host in ("${domain}", "${idpDomain}"):
+        site.wait_until_succeeds(
+            f"openssl verify -CAfile /run/pebble-root.pem "
+            f"-untrusted /var/lib/acme-lego/certificates/{host}.crt "
+            f"/var/lib/acme-lego/certificates/{host}.crt",
+            timeout=15,
+        )
 
     # 2. Start Caddy and oauth2-proxy against the declarative Kanidm OAuth2 client.
     site.succeed("systemctl start caddy.service")
