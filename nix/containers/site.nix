@@ -43,12 +43,15 @@ in
   ];
 
   users.groups = {
-    chobits = { };
+    chobits = {
+      gid = lib.mkDefault 974;
+    };
     chobits-proxy = { };
   };
 
   users.users.chobits = {
     isSystemUser = true;
+    uid = lib.mkDefault 974;
     group = "chobits";
     home = "/var/lib/chobits";
   };
@@ -67,6 +70,9 @@ in
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
     wantedBy = [ "multi-user.target" ];
+    # Studio's Git panel (`workspace_fs.rs`) shells out to `git`; `gitMinimal`
+    # avoids pulling `python3` into `site-system-closure`.
+    path = [ pkgs.gitMinimal ];
     unitConfig = {
       ConditionPathExists = [
         "|/etc/chobits/config.toml"

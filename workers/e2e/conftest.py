@@ -212,8 +212,11 @@ class LiveSite:
         env = os.environ.copy()
         for scrubbed in (
             "CHOBITS_BWRAP_BIN",
+            "CHOBITS_CONFIG_FILE",
             "CHOBITS_SANDBOX_MASK_PATHS",
             "CHOBITS_PROXY_SOCKET",
+            "CHOBITS_WORKER_TOKEN_FILE",
+            "CREDENTIALS_DIRECTORY",
         ):
             env.pop(scrubbed, None)
         env.update(base_env)
@@ -225,6 +228,8 @@ class LiveSite:
                 "CHOBITS_HARNESS_NAME": harness_name,
                 "CHOBITS_STATE_DIR": str(worker_state),
                 "CHOBITS_WORKSPACES_DIR": str(self.workspaces_dir),
+                "CHOBITS_SYSTEM_CONFIG_DIR": str(worker_state / "etc-chobits"),
+                "XDG_CONFIG_HOME": str(worker_state / "xdg-config"),
                 "CHOBITS_POLL_INTERVAL_MS": "50",
                 "CHOBITS_HEARTBEAT_INTERVAL_MS": "500",
             }

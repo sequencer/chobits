@@ -1,5 +1,6 @@
 //! Worker configuration loading, permission normalization, and workspace resolution.
 
+use crate::toml_lite::parse_toml_to_json;
 use crate::types::{
     ClaimedTurn, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_SECONDS, DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_WARM_SESSIONS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SESSION_IDLE_TTL_SECS,
@@ -25,6 +26,19 @@ pub fn expand_user(raw: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(raw)
+}
+
+fn expand_user_with(raw: &str, env: &HashMap<String, String>) -> PathBuf {
+    if let Some(home) = trimmed_env(env, "HOME") {
+        if raw == "~" {
+            return PathBuf::from(home);
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return PathBuf::from(home).join(rest);
+        }
+        return PathBuf::from(raw);
+    }
+    expand_user(raw)
 }
 
 /// Normalize permission strings into `"read-only" | "workspace-write" | "full-access" | None`.
@@ -217,27 +231,146 @@ fn parse_int_setting(
     Ok(val)
 }
 
-/// Load optional JSON configuration pointed to by `CHOBITS_CONFIG_FILE`.
-pub fn load_file_settings(env: &HashMap<String, String>) -> Result<Map<String, Value>, WorkerError> {
-    let path = env
-        .get("CHOBITS_CONFIG_FILE")
-        .map(|s| s.trim())
-        .unwrap_or("");
-    if path.is_empty() {
-        return Ok(Map::new());
+pub const SYSTEM_CONFIG_FILENAMES: &[&str] = &[
+    "config.toml",
+    "config.json",
+    "chobits.toml",
+    "chobits.json",
+];
+
+fn default_xdg_config_path(env: &HashMap<String, String>) -> Option<PathBuf> {
+    let dir = if let Some(xdg) = trimmed_env(env, "XDG_CONFIG_HOME") {
+        PathBuf::from(xdg).join("chobits")
+    } else if let Some(home) = trimmed_env(env, "HOME") {
+        PathBuf::from(home).join(".config").join("chobits")
+    } else {
+        return None;
+    };
+    let toml_path = dir.join("config.toml");
+    if toml_path.is_file() {
+        return Some(toml_path);
     }
-    let raw = fs::read_to_string(path).map_err(|e| {
-        WorkerError::Config(format!("Failed to read CHOBITS_CONFIG_FILE {path:?}: {e}"))
-    })?;
-    let val: Value = serde_json::from_str(&raw).map_err(|e| {
-        WorkerError::Config(format!("Failed to parse CHOBITS_CONFIG_FILE {path:?}: {e}"))
-    })?;
+    let json_path = dir.join("config.json");
+    json_path.is_file().then_some(json_path)
+}
+
+fn system_config_path_in(dir: &Path) -> Option<PathBuf> {
+    for name in SYSTEM_CONFIG_FILENAMES {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolve active configuration path using the standard Chobits precedence:
+/// 1. `CHOBITS_CONFIG_FILE`
+/// 2. XDG config (`$XDG_CONFIG_HOME/chobits/config.{toml,json}` or `$HOME/.config/chobits/config.{toml,json}`) if present
+/// 3. System config dir (`$CHOBITS_SYSTEM_CONFIG_DIR` or `/etc/chobits` when `allow_default_etc` is true):
+///    `config.toml`, `config.json`, `chobits.toml`, or `chobits.json`
+pub fn resolve_worker_config_path(
+    env: &HashMap<String, String>,
+    allow_default_etc: bool,
+) -> Option<PathBuf> {
+    if let Some(explicit) = trimmed_env(env, "CHOBITS_CONFIG_FILE") {
+        return Some(PathBuf::from(explicit));
+    }
+    if let Some(xdg) = default_xdg_config_path(env) {
+        return Some(xdg);
+    }
+    let sys_dir = trimmed_env(env, "CHOBITS_SYSTEM_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| allow_default_etc.then(|| PathBuf::from("/etc/chobits")));
+    sys_dir.as_deref().and_then(system_config_path_in)
+}
+
+fn parse_config_object(raw: &str, path: &Path) -> Result<Map<String, Value>, WorkerError> {
+    let is_toml_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    let val = if is_toml_ext {
+        parse_toml_to_json(raw).map_err(|e| {
+            WorkerError::Config(format!(
+                "Failed to parse configuration file '{}': {e}",
+                path.display()
+            ))
+        })?
+    } else {
+        match serde_json::from_str::<Value>(raw) {
+            Ok(v) => v,
+            Err(json_err) => {
+                let trimmed = raw.trim_start();
+                let looks_like_toml = !trimmed.starts_with('{')
+                    && raw.lines().any(|line| {
+                        let l = line.trim();
+                        !l.is_empty()
+                            && !l.starts_with('#')
+                            && (l.starts_with('[') || l.contains('='))
+                    });
+                if looks_like_toml {
+                    parse_toml_to_json(raw).map_err(|e| {
+                        WorkerError::Config(format!(
+                            "Failed to parse configuration file '{}': {e}",
+                            path.display()
+                        ))
+                    })?
+                } else {
+                    return Err(WorkerError::Config(format!(
+                        "Failed to parse configuration file '{}': {json_err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    };
     match val {
         Value::Object(map) => Ok(map),
         _ => Err(WorkerError::Config(format!(
-            "CHOBITS_CONFIG_FILE must contain a JSON object: {path}"
+            "Configuration file must contain an object/table: {}",
+            path.display()
         ))),
     }
+}
+
+/// Load optional TOML/JSON configuration resolved from `env` (without implicit `/etc/chobits` fallback).
+pub fn load_file_settings(env: &HashMap<String, String>) -> Result<Map<String, Value>, WorkerError> {
+    load_file_settings_with(env, false)
+}
+
+/// Load optional TOML/JSON configuration resolved from `env`, optionally probing `/etc/chobits`.
+pub fn load_file_settings_with(
+    env: &HashMap<String, String>,
+    allow_default_etc: bool,
+) -> Result<Map<String, Value>, WorkerError> {
+    let Some(path) = resolve_worker_config_path(env, allow_default_etc) else {
+        return Ok(Map::new());
+    };
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        WorkerError::Config(format!(
+            "Failed to read configuration file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    parse_config_object(&raw, &path)
+}
+
+fn read_non_empty_token_file(path: &Path, source_label: &str) -> Result<String, WorkerError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        WorkerError::Config(format!(
+            "Failed to read {source_label} '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(WorkerError::Config(format!(
+            "Worker token file ({source_label}) '{}' is empty",
+            path.display()
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
 #[derive(Debug, Clone)]
@@ -304,14 +437,14 @@ impl WorkerConfig {
     }
 }
 
-/// Resolve configuration from process environment -> `CHOBITS_CONFIG_FILE` -> defaults.
+/// Resolve configuration from process environment -> discovered Chobits config file -> defaults.
 pub fn load_worker_config(
     default_harness: &str,
     default_harness_state_dirs: Option<&[String]>,
 ) -> Result<WorkerConfig, WorkerError> {
     let env: HashMap<String, String> = std::env::vars().collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    load_worker_config_from_env(default_harness, default_harness_state_dirs, &env, cwd)
+    load_worker_config_from_env_with(default_harness, default_harness_state_dirs, &env, cwd, true)
 }
 
 pub fn load_worker_config_from_env(
@@ -320,14 +453,30 @@ pub fn load_worker_config_from_env(
     env: &HashMap<String, String>,
     working_dir: PathBuf,
 ) -> Result<WorkerConfig, WorkerError> {
-    let file_cfg = load_file_settings(env)?;
+    load_worker_config_from_env_with(
+        default_harness,
+        default_harness_state_dirs,
+        env,
+        working_dir,
+        false,
+    )
+}
+
+pub fn load_worker_config_from_env_with(
+    default_harness: &str,
+    default_harness_state_dirs: Option<&[String]>,
+    env: &HashMap<String, String>,
+    working_dir: PathBuf,
+    allow_default_etc: bool,
+) -> Result<WorkerConfig, WorkerError> {
+    let file_cfg = load_file_settings_with(env, allow_default_etc)?;
     let empty_map = Map::new();
     let wcfg = match file_cfg.get("worker") {
         None | Some(Value::Null) => &empty_map,
         Some(Value::Object(m)) => m,
         Some(_) => {
             return Err(WorkerError::Config(
-                "Config file 'worker' section must be a JSON object".into(),
+                "Config file 'worker' section must be a JSON/TOML object".into(),
             ));
         }
     };
@@ -336,10 +485,26 @@ pub fn load_worker_config_from_env(
         Some(Value::Object(m)) => m,
         Some(_) => {
             return Err(WorkerError::Config(
-                "Config file 'sandbox' section must be a JSON object".into(),
+                "Config file 'sandbox' section must be a JSON/TOML object".into(),
             ));
         }
     };
+    let site_cfg = file_cfg
+        .get("site")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let site_workers_cfg = site_cfg
+        .get("workers")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let site_fed_cfg = site_cfg
+        .get("federation")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let fed_cfg = file_cfg
+        .get("federation")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
 
     let harness_name = trimmed_env(env, "CHOBITS_HARNESS_NAME")
         .or_else(|| trimmed_value(wcfg.get("harness_name")))
@@ -355,8 +520,23 @@ pub fn load_worker_config_from_env(
         .trim_end_matches('/')
         .to_owned();
 
+    let cred_token_path = trimmed_env(env, "CREDENTIALS_DIRECTORY")
+        .map(|dir| PathBuf::from(dir).join("worker-token"))
+        .filter(|p| p.is_file());
+
     let token = if env.contains_key("CHOBITS_WORKER_TOKEN") {
         trimmed_env(env, "CHOBITS_WORKER_TOKEN")
+    } else if let Some(raw_path) = trimmed_env(env, "CHOBITS_WORKER_TOKEN_FILE") {
+        let p = expand_user_with(&raw_path, env);
+        Some(read_non_empty_token_file(&p, "CHOBITS_WORKER_TOKEN_FILE")?)
+    } else if let Some(cred_path) = cred_token_path {
+        Some(read_non_empty_token_file(
+            &cred_path,
+            "systemd worker-token credential",
+        )?)
+    } else if let Some(cfg_token_file) = trimmed_value(wcfg.get("token_file")) {
+        let p = expand_user_with(&cfg_token_file, env);
+        Some(read_non_empty_token_file(&p, "worker.token_file")?)
     } else {
         trimmed_value(wcfg.get("token"))
     };
@@ -365,12 +545,14 @@ pub fn load_worker_config_from_env(
         trimmed_env(env, "CHOBITS_STATE_DIR")
     } else {
         trimmed_value(wcfg.get("state_dir"))
+            .or_else(|| trimmed_value(site_cfg.get("state_dir")))
     };
 
     let workspaces_dir = if env.contains_key("CHOBITS_WORKSPACES_DIR") {
         trimmed_env(env, "CHOBITS_WORKSPACES_DIR")
     } else {
         trimmed_value(wcfg.get("workspaces_dir"))
+            .or_else(|| trimmed_value(site_workers_cfg.get("workspaces_dir")))
     };
 
     let accounts_dir = if env.contains_key("CHOBITS_ACCOUNTS_DIR") {
@@ -379,8 +561,22 @@ pub fn load_worker_config_from_env(
         trimmed_value(wcfg.get("accounts_dir"))
     };
 
-    let file_perm = match wcfg.get("permission") {
-        None | Some(Value::Null) => None,
+    let raw_file_perm = wcfg
+        .get("permission")
+        .filter(|v| !v.is_null())
+        .or_else(|| site_cfg.get("default_worker_permission").filter(|v| !v.is_null()))
+        .or_else(|| {
+            site_fed_cfg
+                .get("default_worker_permission")
+                .filter(|v| !v.is_null())
+        })
+        .or_else(|| {
+            fed_cfg
+                .get("default_worker_permission")
+                .filter(|v| !v.is_null())
+        });
+    let file_perm = match raw_file_perm {
+        None => None,
         Some(v) => normalize_permission_value(Some(v))?,
     };
     let env_perm = match env.get("CHOBITS_AGENT_PERMISSION") {
@@ -985,5 +1181,135 @@ mod tests {
         assert!(home.ends_with("codex/slot-1/home"));
         ensure_slot_home_dir(&home).unwrap();
         assert_eq!(fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn toml_discovery_system_dir_xdg_and_token_file_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc_dir = dir.path().join("etc-chobits");
+        let xdg_dir = dir.path().join("xdg");
+        let cred_dir = dir.path().join("creds");
+        let ws_dir = dir.path().join("shared-ws");
+        let st_dir = dir.path().join("state-root");
+        fs::create_dir_all(&etc_dir).unwrap();
+        fs::create_dir_all(xdg_dir.join("chobits")).unwrap();
+        fs::create_dir_all(&cred_dir).unwrap();
+
+        let cfg_token_file = dir.path().join("cfg-token");
+        fs::write(&cfg_token_file, "from-config-token-file\n").unwrap();
+
+        // 1. System config dir TOML discovery (`config.toml`) + `[site]` fallbacks + `worker.token_file`
+        fs::write(
+            etc_dir.join("config.toml"),
+            format!(
+                r#"
+[site]
+id = "alpha.example.com"
+state_dir = "{st}"
+default_worker_permission = "read-only"
+
+[site.workers]
+workspaces_dir = "{ws}"
+
+[worker]
+server_url = "http://10.0.0.1:8787/"
+id = "sys-toml-worker"
+token = "inline-fallback"
+token_file = "{tf}"
+max_concurrency = 3
+
+[worker.codex]
+approval_policy = "never"
+
+[sandbox]
+mask_paths = ["/run/spire", "/run/openbao"]
+"#,
+                st = st_dir.display(),
+                ws = ws_dir.display(),
+                tf = cfg_token_file.display(),
+            ),
+        )
+        .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CHOBITS_SYSTEM_CONFIG_DIR".into(),
+            etc_dir.to_string_lossy().into_owned(),
+        );
+
+        let cfg =
+            load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
+        assert_eq!(cfg.worker_id, "sys-toml-worker");
+        assert_eq!(cfg.server_url, "http://10.0.0.1:8787");
+        assert_eq!(cfg.token.as_deref(), Some("from-config-token-file"));
+        assert_eq!(
+            cfg.state_dir.as_deref(),
+            Some(st_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cfg.workspaces_dir.as_deref(),
+            Some(ws_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(cfg.default_permission, "read-only");
+        assert_eq!(cfg.max_concurrency, 3);
+        assert_eq!(
+            cfg.worker_section()
+                .and_then(|w| w.get("codex"))
+                .and_then(|c| c.get("approval_policy"))
+                .and_then(Value::as_str),
+            Some("never")
+        );
+
+        // 2. Systemd `CREDENTIALS_DIRECTORY/worker-token` overrides `worker.token_file` and inline `worker.token`
+        fs::write(cred_dir.join("worker-token"), "from-systemd-cred\r\n").unwrap();
+        env.insert(
+            "CREDENTIALS_DIRECTORY".into(),
+            cred_dir.to_string_lossy().into_owned(),
+        );
+        let cfg =
+            load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
+        assert_eq!(cfg.token.as_deref(), Some("from-systemd-cred"));
+
+        // 3. `CHOBITS_WORKER_TOKEN_FILE` overrides `CREDENTIALS_DIRECTORY`
+        let env_token_file = dir.path().join("env-token");
+        fs::write(&env_token_file, "from-env-token-file\n").unwrap();
+        env.insert(
+            "CHOBITS_WORKER_TOKEN_FILE".into(),
+            env_token_file.to_string_lossy().into_owned(),
+        );
+        let cfg =
+            load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
+        assert_eq!(cfg.token.as_deref(), Some("from-env-token-file"));
+
+        // 4. `CHOBITS_WORKER_TOKEN` overrides `CHOBITS_WORKER_TOKEN_FILE`
+        env.insert("CHOBITS_WORKER_TOKEN".into(), "from-env-inline".into());
+        let cfg =
+            load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
+        assert_eq!(cfg.token.as_deref(), Some("from-env-inline"));
+
+        // 5. XDG config (`$XDG_CONFIG_HOME/chobits/config.toml`) takes precedence over system config dir
+        fs::write(
+            xdg_dir.join("chobits").join("config.toml"),
+            "[worker]\nid = \"xdg-worker\"\nserver_url = \"http://10.0.0.2:8787\"\n",
+        )
+        .unwrap();
+        env.insert(
+            "XDG_CONFIG_HOME".into(),
+            xdg_dir.to_string_lossy().into_owned(),
+        );
+        let cfg =
+            load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
+        assert_eq!(cfg.worker_id, "xdg-worker");
+        assert_eq!(cfg.server_url, "http://10.0.0.2:8787");
+
+        // 6. Missing explicit `CHOBITS_WORKER_TOKEN_FILE` fails fast
+        env.remove("CHOBITS_WORKER_TOKEN");
+        env.insert(
+            "CHOBITS_WORKER_TOKEN_FILE".into(),
+            dir.path().join("missing-token").to_string_lossy().into_owned(),
+        );
+        assert!(
+            load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).is_err()
+        );
     }
 }

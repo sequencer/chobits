@@ -302,6 +302,10 @@ pub(super) struct WorkerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) workspaces_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) accounts_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) agy_bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) conversation_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) server_spiffe_path: Option<String>,
@@ -320,8 +324,18 @@ pub(super) struct WorkerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) permission: Option<String>,
     pub(super) codex: WorkerCodexOptions,
+    pub(super) agy: WorkerAgyOptions,
     pub(super) omp: WorkerOmpOptions,
     pub(super) mcp: WorkerMcpOptions,
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct WorkerAgyOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) binary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) permission: Option<String>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]

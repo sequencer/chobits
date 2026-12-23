@@ -1135,6 +1135,7 @@ in
             ++ lib.optional dirCfg.enable "chobits-directory.service"
             ++ lib.optional cfg.spiffe.enable "spire-agent.service";
           wantedBy = [ "multi-user.target" ];
+          path = [ pkgs.gitMinimal ];
           environment =
             {
               CHOBITS_LISTEN_ADDR = "${formatHost cfg.listenAddress}:${toString cfg.port}";

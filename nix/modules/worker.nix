@@ -99,9 +99,9 @@ in
     };
 
     environmentFile = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nullOr lib.types.str;
       default = "/etc/chobits/worker.env";
-      description = "Runtime environment file loaded by `chobits-worker@` (`CHOBITS_SERVER_URL`, `CHOBITS_WORKER_TOKEN`, etc.).";
+      description = "Optional runtime environment file loaded by `chobits-worker@` (`CHOBITS_SERVER_URL`, `CHOBITS_WORKER_TOKEN`, etc.).";
     };
 
     extraEnvironment = lib.mkOption {
@@ -117,18 +117,25 @@ in
       ++ cfg.harnessPackages
       ++ cfg.extraSystemPackages;
 
-    users.groups.${cfg.group} = lib.mkIf (cfg.group == "chobits-worker") { };
+    users.groups.${cfg.group} = lib.mkIf (cfg.group == "chobits-worker") {
+      gid = lib.mkDefault 974;
+    };
     users.users.${cfg.user} = lib.mkIf (cfg.user == "chobits-worker") {
       isSystemUser = true;
+      uid = lib.mkDefault 974;
       group = cfg.group;
       home = cfg.stateDir;
     };
 
-    systemd.tmpfiles.rules = [
-      "d '${builtins.dirOf cfg.environmentFile}' 0755 root root -"
-      "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
-      "d '${cfg.workspacesDir}' 0750 ${cfg.user} ${cfg.group} -"
-    ];
+    systemd.tmpfiles.rules =
+      [
+        "d /etc/chobits 0755 root root -"
+        "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
+        "d '${cfg.workspacesDir}' 0750 ${cfg.user} ${cfg.group} -"
+      ]
+      ++ lib.optional (
+        cfg.environmentFile != null && builtins.dirOf cfg.environmentFile != "/etc/chobits"
+      ) "d '${builtins.dirOf cfg.environmentFile}' 0755 root root -";
 
     systemd.services =
       {
@@ -140,23 +147,26 @@ in
           # `/run/current-system/sw/bin` (`environment.systemPackages`) so bumping
           # `llm-agents` never alters this unit derivation or restarts active turns.
           path = [ "/run/current-system/sw" ];
-          unitConfig = {
-            ConditionPathExists = cfg.environmentFile;
-          };
           environment = {
+            CHOBITS_STATE_DIR = cfg.stateDir;
             CHOBITS_WORKSPACES_DIR = cfg.workspacesDir;
             DISABLE_AUTOUPDATER = "1";
             NO_UPDATE_NOTIFIER = "1";
           } // cfg.extraEnvironment;
-          serviceConfig = {
-            User = cfg.user;
-            Group = cfg.group;
-            WorkingDirectory = cfg.workspacesDir;
-            EnvironmentFile = cfg.environmentFile;
-            ExecStart = "${cfg.workersPackage}/bin/%i-chan";
-            Restart = "on-failure";
-            RestartSec = 5;
-          };
+          serviceConfig =
+            {
+              User = cfg.user;
+              Group = cfg.group;
+              WorkingDirectory = cfg.workspacesDir;
+              LoadCredential = [ "worker-token:chobits-worker-token" ];
+              ExecStart = "${cfg.workersPackage}/bin/%i-chan";
+              Restart = "on-failure";
+              RestartPreventExitStatus = [ 78 ];
+              RestartSec = 5;
+            }
+            // lib.optionalAttrs (cfg.environmentFile != null) {
+              EnvironmentFile = [ "-${cfg.environmentFile}" ];
+            };
         };
       }
       // lib.genAttrs (map (inst: "chobits-worker@${inst}") cfg.instances) (_: {
