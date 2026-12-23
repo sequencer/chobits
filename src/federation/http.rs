@@ -6,7 +6,7 @@
 use crate::config::{TrustedProxyNet, is_trusted_proxy_peer};
 use crate::federation::FederationEngine;
 use crate::federation::account_pool::{
-    BorrowWorkerAccountReq, CreateTeamReq, LoginSessionInputReq, StartLoginSessionReq,
+    BorrowWorkerAccountReq, CreateTeamReq, StartLoginSessionReq, SubmitLoginSessionReq,
     UpdateTeamReq, UpdateWorkerAccountReq, UpsertTeamMemberReq, WorkerAccountPollRequest,
     WorkerBalanceBatchRequest, WorkerLoginCompleteRequest, WorkerLoginSnapshotRequest,
     WorkerLogoutAckRequest,
@@ -321,8 +321,8 @@ fn human_routes_inner() -> Router<FederationEngine> {
             get(get_studio_worker_login_session),
         )
         .route(
-            "/fed/v1/studio/worker-accounts/login-sessions/{login_id}/input",
-            post(send_studio_worker_login_input),
+            "/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit",
+            post(submit_studio_worker_login_session),
         )
         .route(
             "/fed/v1/studio/worker-accounts/login-sessions/{login_id}/cancel",
@@ -1832,15 +1832,15 @@ async fn get_studio_worker_login_session(
     ))
 }
 
-async fn send_studio_worker_login_input(
+async fn submit_studio_worker_login_session(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
     Path(login_id): Path<String>,
-    Json(req): Json<LoginSessionInputReq>,
+    Json(req): Json<SubmitLoginSessionReq>,
 ) -> FedResult<Json<Value>> {
     require_human(&actor)?;
     let session = engine
-        .send_worker_login_input(&actor, &login_id, req)
+        .submit_worker_login_session(&actor, &login_id, req)
         .await?;
     Ok(Json(
         serde_json::to_value(session).map_err(anyhow::Error::from)?,

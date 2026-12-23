@@ -879,6 +879,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             cmd.extend(raw_args.split_whitespace().map(str::to_owned));
         } else {
             cmd.push("login".to_owned());
+            cmd.push("--no-browser".to_owned());
         }
         let mut env = HashMap::new();
         env.insert(

@@ -116,16 +116,16 @@ import {
   openStudioEventStream,
   removeStudioTeamMember as apiRemoveStudioTeamMember,
   requestBorrowWorkerAccountSlot as apiRequestBorrowWorkerAccountSlot,
-  sendWorkerLoginInput as apiSendWorkerLoginInput,
   startWorkerLoginSession as apiStartWorkerLoginSession,
+  submitWorkerLoginSession as apiSubmitWorkerLoginSession,
   updateStudioTeam as apiUpdateStudioTeam,
   updateWorkerAccountSlot as apiUpdateWorkerAccountSlot,
   type AncestorHoldWarningDetails,
   type BorrowWorkerAccountResponse,
   type StartWorkerLoginSessionInput,
   type StudioBootstrapResponse,
+  type SubmitWorkerLoginInput,
   type UpdateWorkerAccountSlotPatch,
-  type WorkerLoginInputPayload,
 } from './httpClient';
 import { createFrameRequests, createStreamRecovery, needsSnapshot, type StudioHello } from './streamRecovery';
 import { contiguousFrameSeq, isStaleRunUpdate, mergeRunFrames, needsRunFrames } from './runStream';
@@ -5246,13 +5246,21 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     [],
   );
 
-  const sendWorkerLoginInput = useCallback(
+  const submitWorkerLoginSession = useCallback(
     async (
       loginId: string,
-      input: WorkerLoginInputPayload,
+      input: SubmitWorkerLoginInput,
     ): Promise<{ session?: WorkerLoginSession; error?: string }> => {
       try {
-        const session = await apiSendWorkerLoginInput(loginId, input);
+        const session = await apiSubmitWorkerLoginSession(loginId, input);
+        if (session.status === 'completed' && session.committedSlot) {
+          const committed = session.committedSlot;
+          setWorkerAccounts((prev) =>
+            prev.some((s) => s.id === committed.id)
+              ? prev.map((s) => (s.id === committed.id ? committed : s))
+              : [committed, ...prev],
+          );
+        }
         return { session };
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
@@ -5656,7 +5664,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       requestBorrowWorkerAccountSlot,
       startWorkerLoginSession,
       getWorkerLoginSession,
-      sendWorkerLoginInput,
+      submitWorkerLoginSession,
       cancelWorkerLoginSession,
       subscribeWorkerLoginUpdates,
       createTeam,
@@ -5877,7 +5885,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       requestBorrowWorkerAccountSlot,
       startWorkerLoginSession,
       getWorkerLoginSession,
-      sendWorkerLoginInput,
+      submitWorkerLoginSession,
       cancelWorkerLoginSession,
       subscribeWorkerLoginUpdates,
       createTeam,

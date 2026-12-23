@@ -43,10 +43,27 @@ def _handle_interactive_login() -> int:
     return 0
 
 
+def _handle_api_key_login() -> int:
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    codex_home.mkdir(parents=True, exist_ok=True)
+    api_key = sys.stdin.read().strip()
+    if not api_key:
+        print("Missing API key on stdin", file=sys.stderr, flush=True)
+        return 1
+    (codex_home / "auth.json").write_text(
+        json.dumps({"OPENAI_API_KEY": api_key}),
+        encoding="utf-8",
+    )
+    print("Successfully logged in with API key!", flush=True)
+    return 0
+
+
 def main() -> int:
     if sys.argv[1:3] == ["login", "status"]:
         print("Logged in", flush=True)
         return 0
+    if sys.argv[1:] == ["login", "--with-api-key"]:
+        return _handle_api_key_login()
     if sys.argv[1:2] == ["login"]:
         return _handle_interactive_login()
 

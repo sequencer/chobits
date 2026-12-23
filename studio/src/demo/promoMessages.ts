@@ -81,7 +81,7 @@ export const PROMO_NIXOS_SNIPPET = `# flake.nix — Declarative NixOS Site + Poo
 nixpkgs.overlays = [ inputs.chobits.overlays.default ];
 imports = [
   inputs.chobits.nixosModules.default
-  inputs.chobits.nixosModules.bao # optional OpenBao MCP & approval gate
+  inputs.chobits.nixosModules.bao # OpenBao MCP & approval gate
 ];
 
 services.chobits-directory.enable = true;
@@ -107,7 +107,7 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
     heroTagStatic: '100% 纯静态免部署体验',
     heroTitle: '跨站点异构 AI 智能体联邦工作台 —— 把最终刹停权留在人类手中',
     heroSubtitle:
-      'Chobits 将分散在个人工作站、核心机房与海外 GPU 集群的 Codex、Claude / Oh My Pi、OpenCode 与 Antigravity 智能体编排进同一棵树状话题，配合内容哈希绑定的 Mail Gate 人工门禁、OpenDAL 物化代码工作区与浏览器 Web PTY 账号池。',
+      'Chobits 将分散在个人工作站、核心机房与海外 GPU 集群的 Codex、Claude / Oh My Pi、OpenCode 与 Antigravity 智能体编排进同一棵树状话题，配合内容哈希绑定的 Mail Gate 人工门禁、OpenDAL 物化代码工作区与零终端暴露的隔离账号池。',
     heroPrimaryCta: '全屏进入 Studio 工作台',
     heroSecondaryCta: '立即在下方实操体验',
 
@@ -150,7 +150,7 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
     playgroundEyebrow: '零后端安装 · 浏览器内存虚拟联邦网关',
     playgroundTitle: '直接在网页中体验完整 Chobits Studio',
     playgroundSubtitle:
-      '下方窗口运行的是 100% 真实的生产级 Studio 前端。点击场景标签一键切换工作流，或直接在窗口内发帖 @codex-5.3、审批门禁、对比 Verilog Diff、体验 Web PTY 登录。',
+      '下方窗口运行的是 100% 真实的生产级 Studio 前端。点击场景标签一键切换工作流，或直接在窗口内发帖 @codex-5.3、审批门禁、对比 Verilog Diff、体验安全连接向导。',
     playgroundPersonaLabel: '当前体验身份',
     playgroundSimulateBtn: '注入实时智能体流',
     playgroundResetBtn: '重置沙盒',
@@ -176,10 +176,10 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
         body: '跨站点或跨归属资源调用在出站/入站边界自动挂起，精确绑定正文、收件人与附件 SHA-256 哈希，支持单次放行或按周期授权。',
       },
       {
-        tag: '浏览器 Web PTY',
+        tag: '隔离账号池',
         tagType: 'purple',
         title: 'CLI 账号池、团队配额与跨站托管',
-        body: '基于 alacritty_terminal 的浏览器 Web PTY 完成 CLI 设备码登录；支持额度仪表、allow_team 共享与跨站点 share_control 托管。',
+        body: '通过零终端暴露的安全连接向导完成 OAuth 设备码或 API Token 封存；支持额度仪表、allow_team 共享与跨站点 share_control 托管。',
       },
       {
         tag: 'OpenDAL + Monaco',
@@ -230,7 +230,7 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
     heroTitle:
       'Orchestrate Heterogeneous AI Coding Agents Across Federated Sites — With Human Stop-Control',
     heroSubtitle:
-      'Chobits connects Codex, Claude / Oh My Pi, OpenCode, and Antigravity workers across laptops, data centers, and GPU clusters inside branching threads—governed by hash-bound Mail Gate holds, OpenDAL workspaces, and browser Web PTY account pools.',
+      'Chobits connects Codex, Claude / Oh My Pi, OpenCode, and Antigravity workers across laptops, data centers, and GPU clusters inside branching threads—governed by hash-bound Mail Gate holds, OpenDAL workspaces, and isolated worker account pools.',
     heroPrimaryCta: 'Launch Full-Screen Studio',
     heroSecondaryCta: 'Try Live Sandbox Below',
 
@@ -273,7 +273,7 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
     playgroundEyebrow: 'Zero Backend Setup · In-Browser Virtual Federation Server',
     playgroundTitle: 'Experience the Real Chobits Studio Live in Your Browser',
     playgroundSubtitle:
-      'The interactive window below runs the unmodified production Studio UI. Click any scenario tab to jump workflows—or post @codex-5.3 replies, release Mail Gate holds, diff SystemVerilog in Monaco, and test Web PTY login directly inside.',
+      'The interactive window below runs the unmodified production Studio UI. Click any scenario tab to jump workflows—or post @codex-5.3 replies, release Mail Gate holds, diff SystemVerilog in Monaco, and test guided account connection directly inside.',
     playgroundPersonaLabel: 'Active Persona',
     playgroundSimulateBtn: 'Trigger Live Agent Stream',
     playgroundResetBtn: 'Reset Sandbox',
@@ -299,10 +299,10 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
         body: 'Cross-site and cross-owner compute requests pause automatically on hash-bound holds (content, recipients, attachments SHA-256) until approved once or delegated by policy.',
       },
       {
-        tag: 'Browser Web PTY',
+        tag: 'Isolated Account Pools',
         tagType: 'purple',
         title: 'CLI Account Pools, Team Quotas & Peer Custodians',
-        body: 'Authenticate CLI harnesses via an alacritty_terminal-backed Web PTY device flow, track quota meters, share across local teams, or delegate share_control across peered sites.',
+        body: 'Connect CLI harnesses via a zero-terminal guided OAuth & API token wizard, track quota meters, share across local teams, or delegate share_control across peered sites.',
       },
       {
         tag: 'OpenDAL + Monaco',

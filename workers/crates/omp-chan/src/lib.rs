@@ -1210,6 +1210,32 @@ impl OmpWorkerAdapter {
             let home_str = slot_home.to_string_lossy().into_owned();
             env.insert("HOME".to_owned(), home_str.clone());
             env.insert("OMP_HOME".to_owned(), home_str);
+            let agent_dir = slot_home.join(".omp").join("agent");
+            if agent_dir.is_dir() {
+                let agent_dir_str = agent_dir.to_string_lossy().into_owned();
+                env.insert("OMP_CODING_AGENT_DIR".to_owned(), agent_dir_str.clone());
+                env.insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str);
+            }
+            let auth_file = slot_home.join("auth.json");
+            if let Ok(raw_auth) = fs::read_to_string(&auth_file)
+                && let Ok(Value::Object(auth_map)) = serde_json::from_str::<Value>(&raw_auth)
+            {
+                for (prov, env_key) in [
+                    ("anthropic", "ANTHROPIC_API_KEY"),
+                    ("openai", "OPENAI_API_KEY"),
+                    ("google", "GEMINI_API_KEY"),
+                ] {
+                    if let Some(k) = auth_map
+                        .get(prov)
+                        .and_then(|v| v.get("key"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        env.insert(env_key.to_owned(), k.to_owned());
+                    }
+                }
+            }
         }
         let proc = ctx.spawner().spawn(
             &cmd,
@@ -2318,6 +2344,64 @@ impl HarnessAdapter for OmpWorkerAdapter {
         env.insert("HOME".to_owned(), home_str.clone());
         env.insert("OMP_HOME".to_owned(), home_str);
         Ok((cmd, env))
+    }
+
+    fn authenticate_with_api_key(
+        &self,
+        slot_home: &Path,
+        api_key: &str,
+        provider: Option<&str>,
+    ) -> std::result::Result<(), WorkerError> {
+        use std::os::unix::fs::PermissionsExt;
+        let trimmed = api_key.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 4096
+            || trimmed.chars().any(|c| c.is_ascii_control())
+        {
+            return Err(WorkerError::Config("Invalid API key format".to_owned()));
+        }
+        let prov = match provider.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
+            Some("anthropic" | "claude") => "anthropic",
+            Some("google" | "gemini") => "google",
+            Some("openai") => "openai",
+            Some(other) if !other.is_empty() => {
+                return Err(WorkerError::Config(format!(
+                    "Unsupported Oh My Pi API key provider: {other}"
+                )));
+            }
+            _ => {
+                if trimmed.starts_with("sk-ant-") {
+                    "anthropic"
+                } else if trimmed.starts_with("AIza") {
+                    "google"
+                } else {
+                    "openai"
+                }
+            }
+        };
+        let payload = serde_json::json!({
+            prov: {
+                "type": "api_key",
+                "key": trimmed,
+            }
+        });
+        let serialized = serde_json::to_string_pretty(&payload)
+            .map_err(|e| WorkerError::Config(format!("Failed serializing auth.json: {e}")))?;
+
+        let agent_dir = slot_home.join(".omp").join("agent");
+        fs::create_dir_all(&agent_dir).map_err(|e| {
+            WorkerError::Config(format!("Failed creating omp agent auth dir: {e}"))
+        })?;
+        let _ = fs::set_permissions(&agent_dir, fs::Permissions::from_mode(0o700));
+        for target in [slot_home.join("auth.json"), agent_dir.join("auth.json")] {
+            fs::write(&target, &serialized).map_err(|e| {
+                WorkerError::Config(format!("Failed writing omp credential file: {e}"))
+            })?;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                WorkerError::Config(format!("Failed setting 0600 on omp credential file: {e}"))
+            })?;
+        }
+        Ok(())
     }
 
     fn verify_and_inspect_slot(

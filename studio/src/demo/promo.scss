@@ -16,6 +16,7 @@
   background: var(--cds-background);
   color: var(--cds-text-primary);
   scroll-behavior: smooth;
+  scroll-padding-top: 3.5rem;
 }
 
 .cb-promo-content {
@@ -159,6 +160,7 @@
 .cb-promo-section {
   padding: $spacing-09 0;
   border-bottom: 1px solid var(--cds-border-subtle-01);
+  scroll-margin-top: 3.5rem;
 }
 
 .cb-promo-section--alt {
@@ -199,6 +201,7 @@
   border: 1px solid var(--cds-border-strong-01);
   background: var(--cds-layer-01);
   box-shadow: 0 8px 24px var(--cds-shadow);
+  scroll-margin-top: 3.5rem;
 }
 
 .cb-promo-scenario-tabs {
@@ -255,8 +258,8 @@
 
 .cb-promo-frame-wrap {
   width: 100%;
-  height: min(80vh, 48rem);
-  min-height: 34rem;
+  height: clamp(32rem, calc(100vh - 12.25rem), 48rem);
+  min-height: 32rem;
   background: var(--cds-background);
 }
 

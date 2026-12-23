@@ -1,3 +1,4 @@
+@use '@carbon/react/scss/motion' as *;
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 
@@ -6,6 +7,10 @@
    ========================================================================== */
 
 /* Shared Layout Primitives */
+
+.cb-stacked-modal.cb-stacked-modal {
+  z-index: 9200;
+}
 
 .cb-modal-stack {
   display: flex;
@@ -45,6 +50,38 @@
   flex-direction: column;
   gap: $spacing-06;
   padding: $spacing-05 $spacing-06 $spacing-07;
+}
+
+@media (max-height: 52rem) {
+  .c4p--tearsheet .c4p--tearsheet__container {
+    top: 1.5rem;
+    max-height: calc(100% - 1.5rem);
+  }
+
+  .c4p--tearsheet .c4p--tearsheet__header {
+    padding-block: $spacing-03 $spacing-02;
+  }
+
+  .cb-dir-body {
+    gap: $spacing-03;
+    padding: $spacing-03 $spacing-05 $spacing-05;
+  }
+
+  .cb-wa-section,
+  .cb-teams-section,
+  .cb-dir-section {
+    gap: $spacing-03;
+  }
+
+  .cb-dir-card {
+    gap: $spacing-02;
+    padding: $spacing-03 $spacing-04;
+  }
+
+  .cb-wa-toolbar,
+  .cb-teams-toolbar {
+    padding: $spacing-03;
+  }
 }
 
 .cb-dir-search-bar {
@@ -281,94 +318,243 @@
 }
 
 /* ==========================================================================
-   Web CLI PTY Login Modal
+   IBM Security Connect Guided Harness Login Modal (3-Step Split Layout)
    ========================================================================== */
 
-.cb-cli-header-meta {
-  display: flex;
-  align-items: center;
-  gap: $spacing-03;
-  flex-wrap: wrap;
-  margin-top: $spacing-02;
+.cb-connect-modal-container.cb-connect-modal-container {
+  max-inline-size: 56rem;
+  min-block-size: 35rem;
 }
 
-.cb-cli-helpers {
+.cb-connect-modal-body {
+  grid-row: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  min-block-size: 35rem;
+}
+
+.cb-connect-shell {
+  display: grid;
+  grid-template-columns: 16.5rem minmax(0, 1fr);
+  flex: 1;
+  min-block-size: 35rem;
+}
+
+.cb-connect-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-06;
+  padding: $spacing-07 $spacing-05 $spacing-06;
+  background: var(--cds-background);
+  border-inline-end: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-connect-sidebar-header {
   display: flex;
   flex-direction: column;
   gap: $spacing-03;
-  padding: $spacing-04;
-  background: var(--cds-layer-02);
-  border: 1px solid var(--cds-border-subtle-01);
 }
 
-.cb-cli-helper-row {
+.cb-connect-sidebar-title {
+  @include type.type-style('heading-03');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-connect-setup-time {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-connect-sidebar-badges {
   display: flex;
   align-items: center;
-  gap: $spacing-03;
+  gap: $spacing-02;
   flex-wrap: wrap;
 }
 
-.cb-cli-helper-label {
-  @include type.type-style('heading-compact-01');
-  color: var(--cds-text-primary);
+.cb-connect-progress {
+  margin-block-start: $spacing-02;
 }
 
-.cb-cli-code-chip {
+.cb-connect-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-inline-size: 0;
+  background: var(--cds-layer-01);
+}
+
+.cb-connect-close-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: $spacing-03 $spacing-03 0;
+}
+
+.cb-connect-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-06;
+  padding: $spacing-03 $spacing-08 $spacing-07;
+  overflow-y: auto;
+}
+
+.cb-connect-step-header {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-connect-step-title {
+  @include type.type-style('heading-04');
+  color: var(--cds-text-primary);
+  margin: 0;
+}
+
+.cb-connect-step-desc {
+  @include type.type-style('body-01');
+  color: var(--cds-text-secondary);
+  margin: 0;
+  max-inline-size: 36rem;
+}
+
+.cb-connect-fields {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-05;
+  max-inline-size: 32rem;
+}
+
+.cb-connect-field {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+}
+
+.cb-connect-field-head {
   display: inline-flex;
   align-items: center;
   gap: $spacing-02;
 }
 
-.cb-cli-terminal {
-  @include type.type-style('code-01');
-  background: var(--cds-background-inverse);
-  color: var(--cds-text-inverse);
-  border: 1px solid var(--cds-border-strong-01);
-  padding: $spacing-04;
-  min-height: 16rem;
-  max-height: 24rem;
-  overflow: auto;
-  white-space: pre;
-  cursor: text;
+.cb-connect-field-label {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
 }
 
-.cb-cli-terminal:focus-visible {
+.cb-connect-info-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--cds-icon-secondary);
+  cursor: pointer;
+}
+
+.cb-connect-info-trigger:hover {
+  color: var(--cds-icon-primary);
+}
+
+.cb-connect-info-trigger:focus-visible {
   outline: 2px solid var(--cds-focus);
   outline-offset: 2px;
 }
 
-.cb-cli-term-line {
-  min-height: 1.25em;
-  line-height: 1.35;
-}
-
-.cb-cli-term-placeholder {
-  color: var(--cds-text-on-color-disabled);
-}
-
-.cb-cli-cursor {
-  background: var(--cds-text-inverse);
-  color: var(--cds-background-inverse);
-  font-weight: 600;
-}
-
-.cb-cli-keys-row {
+.cb-connect-status-row {
   display: flex;
   align-items: center;
-  gap: $spacing-02;
-  flex-wrap: wrap;
-}
-
-.cb-cli-paste-form {
-  display: flex;
-  align-items: flex-end;
   gap: $spacing-03;
   flex-wrap: wrap;
 }
 
-.cb-cli-paste-input {
-  flex: 1;
-  min-width: 14rem;
+.cb-connect-challenge-card {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-05;
+  padding: $spacing-05;
+  background: var(--cds-layer-02);
+  border: 1px solid var(--cds-border-subtle-01);
+  max-inline-size: 34rem;
+}
+
+.cb-connect-challenge-block {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-03;
+}
+
+.cb-connect-url-preview {
+  @include type.type-style('code-01');
+  color: var(--cds-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.cb-connect-device-code-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  flex-wrap: wrap;
+  padding: $spacing-03 $spacing-04;
+  background: var(--cds-layer-01);
+  border: 1px solid var(--cds-border-strong-01);
+}
+
+.cb-connect-device-code-value {
+  @include type.type-style('heading-03');
+  font-family: var(--cds-code-02-font-family, monospace);
+  letter-spacing: 0.08em;
+  color: var(--cds-text-primary);
+}
+
+.cb-connect-verified-card {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  padding: $spacing-04 $spacing-05;
+  background: var(--cds-layer-02);
+  border-inline-start: 3px solid var(--cds-support-success);
+  max-inline-size: 32rem;
+}
+
+.cb-connect-verified-meta {
+  @include type.type-style('code-01');
+  color: var(--cds-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.cb-connect-team-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $spacing-03;
+  padding-block-start: $spacing-02;
+}
+
+.cb-connect-footer {
+  margin-block-start: auto;
+}
+
+@media (max-width: 42rem) {
+  .cb-connect-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cb-connect-sidebar {
+    border-inline-end: none;
+    border-block-end: 1px solid var(--cds-border-subtle-01);
+    padding: $spacing-05;
+  }
+
+  .cb-connect-content {
+    padding: $spacing-04 $spacing-05 $spacing-06;
+  }
 }
 
 /* ==========================================================================

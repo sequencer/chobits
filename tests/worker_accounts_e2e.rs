@@ -75,8 +75,6 @@ async fn complete_web_login(
         .json(&json!({
             "workerAddress": worker_address,
             "label": label,
-            "cols": 100,
-            "rows": 32,
         }))
         .send()
         .await
@@ -114,14 +112,10 @@ async fn complete_web_login(
         ))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
-            "cols": 100,
-            "rows": 32,
-            "visible_lines": ["Open https://auth.example/device", "Code: ABCD-1234"],
-            "visible_text": "Open https://auth.example/device\nCode: ABCD-1234",
-            "cursor_row": 1,
-            "cursor_col": 15,
-            "title": null,
-            "alt_screen": false,
+            "phase": "device_code",
+            "auth_url": "https://auth.example/device",
+            "device_code": "ABCD-1234",
+            "awaiting_code": false,
             "exited": null
         }))
         .send()
@@ -192,6 +186,8 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
     let login_id = start_resp["id"].as_str().unwrap().to_owned();
     let slot_id = start_resp["targetSlotId"].as_str().unwrap().to_owned();
     assert_eq!(start_resp["status"], "pending");
+    assert_eq!(start_resp["authMethod"], "oauth");
+    assert!(start_resp.get("screen").is_none());
 
     // Bob cannot view or send input to Alice's private login session (403).
     let bob_get = http
@@ -240,13 +236,11 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
         ))
         .bearer_auth(WORKER_TOKEN)
         .json(&json!({
-            "cols": 100,
-            "rows": 32,
-            "visible_lines": ["Paste callback URL:"],
-            "visible_text": "Paste callback URL:",
-            "cursor_row": 0,
-            "cursor_col": 19,
-            "alt_screen": false
+            "phase": "oauth_code",
+            "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=test",
+            "device_code": null,
+            "awaiting_code": true,
+            "exited": null
         }))
         .send()
         .await
@@ -255,18 +249,91 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
         .await
         .unwrap();
 
-    // Alice sends input -> worker receives login_input.
-    let input_resp = http
+    // GET login session returns sanitized challenge only — never raw terminal screen.
+    let sess_view: Value = http
+        .get(format!(
+            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}"
+        ))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(sess_view.get("screen").is_none());
+    assert_eq!(sess_view["challenge"]["phase"], "oauth_code");
+    assert_eq!(
+        sess_view["challenge"]["authUrl"],
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=test"
+    );
+    assert_eq!(sess_view["challenge"]["awaitingCode"], json!(true));
+    assert_eq!(sess_view["challenge"]["codeSubmitted"], json!(false));
+
+    // Legacy raw terminal /input route is removed (404).
+    let legacy_input = http
         .post(format!(
             "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/input"
         ))
         .header("x-auth-issuer", "idp")
         .header("x-auth-subject", "sub-alice")
-        .json(&json!({ "text": "http://localhost:1455/cb?code=123", "key": "enter" }))
+        .json(&json!({ "key": "enter" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(input_resp.status(), StatusCode::OK);
+    assert_eq!(legacy_input.status(), StatusCode::NOT_FOUND);
+
+    // Malicious multi-line / command injection or non-localhost URLs are rejected (400).
+    let bad_newline = http
+        .post(format!(
+            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
+        ))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "code": "validcode\nrm -rf /" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_newline.status(), StatusCode::BAD_REQUEST);
+
+    let bad_remote_url = http
+        .post(format!(
+            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
+        ))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "code": "https://evil.example/auth/callback?code=123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_remote_url.status(), StatusCode::BAD_REQUEST);
+
+    // Alice submits validated localhost OAuth callback URL once -> worker receives submit_login_code.
+    let submit_resp = http
+        .post(format!(
+            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
+        ))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "code": "http://localhost:1455/auth/callback?code=123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit_resp.status(), StatusCode::OK);
+
+    // Duplicate submission on the same session is rejected (409 Conflict).
+    let dup_submit = http
+        .post(format!(
+            "{url}/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit"
+        ))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "code": "http://localhost:1455/auth/callback?code=456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_submit.status(), StatusCode::CONFLICT);
 
     let poll2: Value = http
         .post(format!("{url}/fed/v1/worker/accounts/poll"))
@@ -283,8 +350,11 @@ async fn web_login_lifecycle_duplicate_guard_and_logout() {
         .json()
         .await
         .unwrap();
-    assert_eq!(poll2["commands"][0]["kind"], "login_input");
-    assert_eq!(poll2["commands"][0]["key"], "enter");
+    assert_eq!(poll2["commands"][0]["kind"], "submit_login_code");
+    assert_eq!(
+        poll2["commands"][0]["code"],
+        "http://localhost:1455/auth/callback?code=123"
+    );
 
     // Worker completes login.
     let fp = "a".repeat(64);

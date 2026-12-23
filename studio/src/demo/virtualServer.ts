@@ -3,9 +3,9 @@ import type {
   BorrowWorkerAccountResponse,
   HoldDecisionRequest,
   StartWorkerLoginSessionInput,
+  SubmitWorkerLoginInput,
   TurnFramesResponse,
   UpdateWorkerAccountSlotPatch,
-  WorkerLoginInputPayload,
 } from '../api/httpClient';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from '../api/wakePlan';
 import { formatMentionHandle } from '../lib/identityPrettifier';
@@ -25,6 +25,7 @@ import {
   type RunToolEvent,
   type SpawnAgentInput,
   type StudioTeam,
+  type SlotLocalPolicy,
   type Thread,
   type ThreadEventItem,
   type ThreadPostItem,
@@ -34,7 +35,9 @@ import {
   type UserPreferences,
   type VirtualDirIconKey,
   type VirtualThreadDirectory,
-  type WorkerLoginScreenSnapshot,
+  type WorkerAccountSlot,
+  type WorkerLoginAuthMethod,
+  type WorkerLoginChallenge,
   type WorkerLoginSession,
   type WorkspaceFile,
   type WorkspaceGitRepo,
@@ -119,26 +122,26 @@ function getMaxPostSeq(thread: Thread): number {
   return max;
 }
 
-function buildPtyScreen(lines: string[], title = 'chobits-pty · device-auth'): WorkerLoginScreenSnapshot {
-  const cols = 86;
-  const rows = 18;
-  const padded = [...lines];
-  while (padded.length < rows) {
-    padded.push('');
+function isValidDemoOAuthCodeSubmission(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (trimmed.includes('://')) {
+    const rest = trimmed.startsWith('http://localhost:')
+      ? trimmed.slice('http://localhost:'.length)
+      : trimmed.startsWith('http://127.0.0.1:')
+        ? trimmed.slice('http://127.0.0.1:'.length)
+        : null;
+    if (!rest) return false;
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx <= 0) return false;
+    const portStr = rest.slice(0, slashIdx);
+    const pathAndQuery = rest.slice(slashIdx);
+    const port = Number(portStr);
+    if (!/^\d+$/.test(portStr) || port < 1 || port > 65535) return false;
+    return pathAndQuery.includes('/auth/callback') || pathAndQuery.includes('code=');
   }
-  const cursorRow = Math.min(rows - 1, lines.length);
-  const lastLine = lines[lines.length - 1] ?? '';
-  return {
-    cols,
-    rows,
-    visibleLines: padded.slice(0, rows),
-    visibleText: lines.join('\n'),
-    cursorRow,
-    cursorCol: Math.min(cols - 1, lastLine.length),
-    title,
-    altScreen: false,
-    exited: null,
-  };
+  return trimmed.length >= 4 && /^[A-Za-z0-9._~+/=\-:@%]+$/.test(trimmed);
 }
 
 export class DemoVirtualServer {
@@ -149,7 +152,10 @@ export class DemoVirtualServer {
   private readonly stateListeners = new Set<DemoStateListener>();
   private readonly runTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
   private readonly runSteers = new Map<string, string[]>();
-  private readonly ptyInputBuffers = new Map<string, string>();
+  private readonly loginInitialAccess = new Map<
+    string,
+    { localPolicy: SlotLocalPolicy; teamIds: string[] }
+  >();
 
   constructor(options?: DemoVirtualServerOptions) {
     this.storageKey =
@@ -305,7 +311,7 @@ export class DemoVirtualServer {
   resetWorld(): void {
     this.clearAllRunTimers();
     this.runSteers.clear();
-    this.ptyInputBuffers.clear();
+    this.loginInitialAccess.clear();
     this.state = createInitialDemoWorldState();
     if (this.storageKey && typeof sessionStorage !== 'undefined') {
       try {
@@ -2188,6 +2194,63 @@ export class DemoVirtualServer {
     return { status: 404, body: { error: 'Unknown worker-accounts route' } };
   }
 
+  private commitDemoLoginSlot(
+    session: WorkerLoginSession,
+    viewer: string,
+    isAdmin: boolean,
+    quotaHint: string,
+    accessOverride?: { localPolicy: SlotLocalPolicy; teamIds: string[] },
+  ): WorkerAccountSlot {
+    let slot = this.state.workerAccounts.find((s) => s.id === session.targetSlotId);
+    if (slot) {
+      slot.health = 'ready';
+      slot.remainingPct = 100;
+      slot.label = session.label || slot.label;
+      slot.quotaHint = quotaHint;
+      if (accessOverride) {
+        slot.localPolicy = accessOverride.localPolicy;
+        slot.teamIds =
+          accessOverride.localPolicy === 'allow_team' ? accessOverride.teamIds : [];
+      }
+      slot.updatedAt = nowIso();
+    } else {
+      const originSite = parseIdentityAddress(session.workerAddress).site || 'laptop';
+      const localPolicy = accessOverride?.localPolicy ?? 'allow_team';
+      const defaultTeams = this.state.teams[0] ? [this.state.teams[0].id] : [];
+      const teamIds =
+        localPolicy === 'allow_team'
+          ? (accessOverride?.teamIds ?? defaultTeams)
+          : [];
+      slot = {
+        id: session.targetSlotId,
+        resourceAddress: `${parseIdentityAddress(session.workerAddress).name}:${session.targetSlotId}@${originSite}`,
+        originSite,
+        workerAddress: session.workerAddress,
+        harness: session.harness,
+        ownerAddress: viewer,
+        custodianAddress: null,
+        label: session.label,
+        health: 'ready',
+        remainingPct: 100,
+        resetAt: new Date(Date.now() + 5 * 3600_000).toISOString(),
+        quotaHint,
+        localPolicy,
+        teamIds,
+        externalPolicy: 'local_only',
+        delegations: [],
+        activeTurnCount: 0,
+        boundAgentCount: 0,
+        viewerAccess: 'allow',
+        canManagePolicy: true,
+        canLogout: true,
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      this.state.workerAccounts.unshift(slot);
+    }
+    return computeAccountSlotForViewer(slot, viewer, this.state.teams, isAdmin);
+  }
+
   private handleWorkerLoginRoute(
     method: string,
     sub: string[],
@@ -2198,27 +2261,87 @@ export class DemoVirtualServer {
 
     if (method === 'POST' && sub.length === 0) {
       const input = body as unknown as StartWorkerLoginSessionInput;
+      const rawMethod = input.authMethod ?? 'oauth';
+      if (rawMethod !== 'oauth' && rawMethod !== 'api_key') {
+        return { status: 400, body: { error: `Unsupported authMethod '${String(rawMethod)}'` } };
+      }
+      const authMethod: WorkerLoginAuthMethod = rawMethod;
       const worker =
         this.state.workerResources.find((w) => w.address === input.workerAddress) ??
         this.state.workerResources[0]!;
       const loginId = `login-${randomHex(6)}`;
       const isRelogin = Boolean(input.reloginSlotId);
       const targetSlotId = input.reloginSlotId || `slot-${worker.harness}-${randomHex(4)}`;
-      const deviceCode = `CHOB-${randomHex(4).toUpperCase()}`;
-      const authUrl = `https://auth.chobits.example/${worker.harness}/device`;
+      const defaultTeams = this.state.teams[0] ? [this.state.teams[0].id] : [];
+      const access = {
+        localPolicy: (input.localPolicy ?? 'allow_team') as SlotLocalPolicy,
+        teamIds: input.teamIds ?? defaultTeams,
+      };
+      const sessionLabel =
+        input.label?.trim() || `${worker.harness.toUpperCase()} · 安全连接槽位`;
 
-      const lines = [
-        `$ ${worker.harness} auth login --device-code`,
-        `[chobits-pty] Allocated isolated bubblewrap credential home for ${targetSlotId}`,
-        '',
-        '  1. Open the verification URL in your browser:',
-        `     ${authUrl}`,
-        '',
-        `  2. Enter one-time device code:  ${deviceCode}`,
-        '',
-        '  [Interactive Demo] Press Enter (or send any token) below to simulate OAuth completion:',
-        '> ',
-      ];
+      if (authMethod === 'api_key') {
+        const apiKey = (input.apiKey ?? '').trim();
+        if (!apiKey || apiKey.length < 4 || /[\r\n\0]/.test(apiKey)) {
+          return { status: 400, body: { error: 'Valid API token is required' } };
+        }
+        const session: WorkerLoginSession = {
+          id: loginId,
+          workerAddress: worker.address,
+          harness: worker.harness,
+          authMethod: 'api_key',
+          creatorAddress: viewer,
+          targetSlotId,
+          isRelogin,
+          label: sessionLabel,
+          status: 'completed',
+          challenge: {
+            phase: 'verifying',
+            awaitingCode: false,
+            codeSubmitted: true,
+            exited: 0,
+          },
+          error: null,
+          committedSlot: null,
+          createdAt: nowIso(),
+          expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        };
+        const computedSlot = this.commitDemoLoginSlot(
+          session,
+          viewer,
+          isAdmin,
+          '刚刚通过 API Token 完成隔离槽位连接 · 额度 100%',
+          access,
+        );
+        session.committedSlot = computedSlot;
+        this.state.loginSessions[loginId] = session;
+        this.emitSse('worker_login_updated', session);
+        this.emitSse('worker_accounts_updated', {
+          accounts: this.state.workerAccounts.map((s) =>
+            computeAccountSlotForViewer(s, viewer, this.state.teams, isAdmin),
+          ),
+        });
+        return { status: 200, body: session };
+      }
+
+      const challenge: WorkerLoginChallenge =
+        worker.harness === 'agy'
+          ? {
+              phase: 'oauth_code',
+              authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=antigravity-demo',
+              deviceCode: null,
+              awaitingCode: true,
+              codeSubmitted: false,
+              exited: null,
+            }
+          : {
+              phase: 'device_code',
+              authUrl: `https://auth.chobits.example/${worker.harness}/device`,
+              deviceCode: `CHOB-${randomHex(4).toUpperCase()}`,
+              awaitingCode: false,
+              codeSubmitted: false,
+              exited: null,
+            };
 
       const session: WorkerLoginSession = {
         id: loginId,
@@ -2227,16 +2350,16 @@ export class DemoVirtualServer {
         creatorAddress: viewer,
         targetSlotId,
         isRelogin,
-        label: input.label?.trim() || `${worker.harness.toUpperCase()} · Web PTY 新授权槽`,
+        label: sessionLabel,
         status: 'running',
-        screen: buildPtyScreen(lines, `${worker.harness} auth login`),
+        challenge,
         error: null,
         committedSlot: null,
         createdAt: nowIso(),
         expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
       };
       this.state.loginSessions[loginId] = session;
-      this.ptyInputBuffers.set(loginId, '');
+      this.loginInitialAccess.set(loginId, access);
       this.emitSse('worker_login_updated', session);
       return { status: 200, body: session };
     }
@@ -2253,90 +2376,67 @@ export class DemoVirtualServer {
 
     if (method === 'POST' && sub[1] === 'cancel') {
       session.status = 'cancelled';
-      this.ptyInputBuffers.delete(session.id);
+      this.loginInitialAccess.delete(session.id);
       this.emitSse('worker_login_updated', session);
       return { status: 200, body: session };
     }
 
-    if (method === 'POST' && sub[1] === 'input') {
-      const payload = body as WorkerLoginInputPayload;
+    if (method === 'POST' && sub[1] === 'submit') {
+      const payload = body as SubmitWorkerLoginInput;
+      if (session.authMethod !== 'oauth') {
+        return { status: 400, body: { error: 'Submit is only valid for OAuth sessions' } };
+      }
       if (session.status !== 'running') {
-        return { status: 200, body: session };
+        return { status: 409, body: { error: 'Login session is not running' } };
       }
-
-      let buf = this.ptyInputBuffers.get(session.id) ?? '';
-      if (payload.key === 'backspace') {
-        buf = buf.slice(0, -1);
-      } else if (payload.key === 'ctrl_c') {
-        session.status = 'cancelled';
-        this.emitSse('worker_login_updated', session);
-        return { status: 200, body: session };
-      } else if (typeof payload.text === 'string') {
-        buf += payload.text;
-      }
-
-      const pressedEnter =
-        payload.key === 'enter' || (typeof payload.text === 'string' && payload.text.includes('\n'));
-
-      if (!pressedEnter) {
-        this.ptyInputBuffers.set(session.id, buf);
-        const prevLines = (session.screen?.visibleText ?? '').split('\n');
-        prevLines[prevLines.length - 1] = `> ${buf}`;
-        session.screen = buildPtyScreen(prevLines, `${session.harness} auth login`);
-        this.emitSse('worker_login_updated', session);
-        return { status: 200, body: session };
-      }
-
-      // Complete OAuth login and commit the account slot!
-      this.ptyInputBuffers.delete(session.id);
-      let slot = this.state.workerAccounts.find((s) => s.id === session.targetSlotId);
-      if (slot) {
-        slot.health = 'ready';
-        slot.remainingPct = 100;
-        slot.label = session.label || slot.label;
-        slot.quotaHint = '刚刚通过浏览器 Web PTY 完成 OAuth 授权 · 额度 100%';
-        slot.updatedAt = nowIso();
-      } else {
-        const originSite = parseIdentityAddress(session.workerAddress).site || 'laptop';
-        slot = {
-          id: session.targetSlotId,
-          resourceAddress: `${parseIdentityAddress(session.workerAddress).name}:${session.targetSlotId}@${originSite}`,
-          originSite,
-          workerAddress: session.workerAddress,
-          harness: session.harness,
-          ownerAddress: viewer,
-          custodianAddress: null,
-          label: session.label,
-          health: 'ready',
-          remainingPct: 100,
-          resetAt: new Date(Date.now() + 5 * 3600_000).toISOString(),
-          quotaHint: '刚刚通过浏览器 Web PTY 完成 OAuth 授权 · 额度 100%',
-          localPolicy: 'allow_team',
-          teamIds: this.state.teams[0] ? [this.state.teams[0].id] : [],
-          externalPolicy: 'local_only',
-          delegations: [],
-          activeTurnCount: 0,
-          boundAgentCount: 0,
-          viewerAccess: 'allow',
-          canManagePolicy: true,
-          canLogout: true,
-          createdAt: nowIso(),
-          updatedAt: nowIso(),
+      if (session.challenge?.codeSubmitted) {
+        return {
+          status: 409,
+          body: { error: 'Login confirmation has already been submitted for this session' },
         };
-        this.state.workerAccounts.unshift(slot);
       }
 
-      const computedSlot = computeAccountSlotForViewer(slot, viewer, this.state.teams, isAdmin);
-      const doneLines = [
-        `$ ${session.harness} auth login --device-code`,
-        `> ${buf.trim() || '[device-token-verified]'}`,
-        '✔ OAuth token verified and sealed into isolated slot keyring.',
-        `✔ Committed ready account slot: ${computedSlot.label} (${computedSlot.resourceAddress})`,
-      ];
+      const hasCode = typeof payload.code === 'string' && payload.code.trim().length > 0;
+      if (!hasCode && !payload.confirm) {
+        return {
+          status: 400,
+          body: { error: 'Either authorization code or confirm=true is required' },
+        };
+      }
+      if (session.challenge?.awaitingCode && !hasCode) {
+        return {
+          status: 400,
+          body: { error: 'Authorization code or localhost callback URL is required' },
+        };
+      }
+      if (hasCode && !isValidDemoOAuthCodeSubmission(payload.code!)) {
+        return {
+          status: 400,
+          body: {
+            error:
+              'Invalid authorization code or callback URL (must be a single token without spaces or control characters)',
+          },
+        };
+      }
+
+      const access = this.loginInitialAccess.get(session.id);
+      this.loginInitialAccess.delete(session.id);
+      const computedSlot = this.commitDemoLoginSlot(
+        session,
+        viewer,
+        isAdmin,
+        '刚刚通过安全连接向导完成 OAuth 授权 · 额度 100%',
+        access,
+      );
+
       session.status = 'completed';
       session.committedSlot = computedSlot;
-      session.screen = {
-        ...buildPtyScreen(doneLines, `${session.harness} auth login`),
+      session.challenge = {
+        phase: 'verifying',
+        authUrl: session.challenge?.authUrl ?? null,
+        deviceCode: session.challenge?.deviceCode ?? null,
+        awaitingCode: false,
+        codeSubmitted: true,
         exited: 0,
       };
 

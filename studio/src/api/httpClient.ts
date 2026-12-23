@@ -1019,17 +1019,18 @@ export interface BorrowWorkerAccountResponse {
 
 export interface StartWorkerLoginSessionInput {
   workerAddress: string;
+  authMethod?: 'oauth' | 'api_key';
+  apiKey?: string;
+  provider?: string;
   label?: string;
   reloginSlotId?: string;
-  cols?: number;
-  rows?: number;
+  localPolicy?: SlotLocalPolicy;
+  teamIds?: string[];
 }
 
-export interface WorkerLoginInputPayload {
-  text?: string;
-  key?: string;
-  cols?: number;
-  rows?: number;
+export interface SubmitWorkerLoginInput {
+  code?: string;
+  confirm?: boolean;
 }
 
 export function fetchWorkerAccounts(): Promise<WorkerAccountSlot[]> {
@@ -1080,12 +1081,12 @@ export function getWorkerLoginSession(loginId: string): Promise<WorkerLoginSessi
   );
 }
 
-export function sendWorkerLoginInput(
+export function submitWorkerLoginSession(
   loginId: string,
-  input: WorkerLoginInputPayload,
+  input: SubmitWorkerLoginInput,
 ): Promise<WorkerLoginSession> {
   return requestJson<WorkerLoginSession>(
-    `/fed/v1/studio/worker-accounts/login-sessions/${enc(loginId)}/input`,
+    `/fed/v1/studio/worker-accounts/login-sessions/${enc(loginId)}/submit`,
     {
       method: 'POST',
       body: JSON.stringify(input),

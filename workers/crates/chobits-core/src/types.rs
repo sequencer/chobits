@@ -686,12 +686,8 @@ pub struct ControlEvent {
 // Worker Account Pool & Web CLI-Login Wire Types (account_pool_contract §2)
 // ---------------------------------------------------------------------------
 
-fn default_login_cols() -> u16 {
-    100
-}
-
-fn default_login_rows() -> u16 {
-    32
+fn default_login_auth_method() -> String {
+    "oauth".to_owned()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -754,21 +750,19 @@ pub enum WorkerAccountCommand {
         target_slot_id: String,
         #[serde(default)]
         is_relogin: bool,
-        #[serde(default = "default_login_cols")]
-        cols: u16,
-        #[serde(default = "default_login_rows")]
-        rows: u16,
+        #[serde(default = "default_login_auth_method")]
+        auth_method: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
     },
-    LoginInput {
+    SubmitLoginCode {
         login_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
         #[serde(default)]
-        text: Option<String>,
-        #[serde(default)]
-        key: Option<String>,
-        #[serde(default)]
-        cols: Option<u16>,
-        #[serde(default)]
-        rows: Option<u16>,
+        confirm: bool,
     },
     CancelLogin {
         login_id: String,
@@ -787,18 +781,18 @@ pub struct AccountControlPollResponse {
     pub commands: Vec<WorkerAccountCommand>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Sanitized structured login challenge extracted internally by the worker.
+/// Raw PTY terminal lines, screen text, and cursor coordinates are NEVER sent over the wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginSnapshotPayload {
-    pub cols: u16,
-    pub rows: u16,
-    pub visible_lines: Vec<String>,
-    pub visible_text: String,
-    pub cursor_row: usize,
-    pub cursor_col: usize,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_code: Option<String>,
     #[serde(default)]
-    pub title: Option<String>,
-    pub alt_screen: bool,
-    #[serde(default)]
+    pub awaiting_code: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exited: Option<i32>,
 }
 

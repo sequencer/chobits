@@ -2394,6 +2394,107 @@ impl HarnessAdapter for CodexWorkerAdapter {
         Ok((cmd, env))
     }
 
+    fn authenticate_with_api_key(
+        &self,
+        slot_home: &Path,
+        api_key: &str,
+        _provider: Option<&str>,
+    ) -> Result<(), WorkerError> {
+        let trimmed = api_key.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 4096
+            || trimmed.chars().any(|c| c.is_ascii_control())
+        {
+            return Err(WorkerError::Config("Invalid API key format".to_owned()));
+        }
+        let resolved_bin = self.resolve_binary().ok_or_else(|| {
+            WorkerError::Preflight(format!("codex binary not found: {}", self.codex_bin))
+        })?;
+        let raw_cmd = vec![
+            resolved_bin,
+            "login".to_owned(),
+            "--with-api-key".to_owned(),
+        ];
+        let ws_root = resolve_workspaces_root(&self.cfg);
+        let accounts_root = resolve_accounts_root(&self.cfg);
+        let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
+        let launch_cmd = chobits_core::build_login_sandboxed_command(
+            &raw_cmd,
+            slot_home,
+            &ws_root,
+            state_dir,
+            Some(&accounts_root),
+            self.cfg.bwrap_bin.as_deref(),
+            &self.cfg.sandbox_mask_paths,
+            Some(&self.cfg.working_dir),
+        )?;
+
+        let mut env = scrub_child_environment(None);
+        let home_str = slot_home.to_string_lossy().into_owned();
+        env.insert("CODEX_HOME".to_owned(), home_str.clone());
+        env.insert("HOME".to_owned(), home_str);
+        env.remove("OPENAI_API_KEY");
+
+        let mut child = get_default_spawner()
+            .spawn(
+                &launch_cmd,
+                Some(slot_home),
+                Some(&env),
+                Stdio::piped(),
+                Stdio::null(),
+                Stdio::piped(),
+            )
+            .map_err(|e| {
+                WorkerError::Preflight(format!("Failed to launch codex login --with-api-key: {e}"))
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin
+                .write_all(format!("{trimmed}\n").as_bytes())
+                .map_err(|e| {
+                    WorkerError::Preflight(format!("Failed writing API key to codex login: {e}"))
+                })?;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    let mut err_buf = String::new();
+                    if let Some(mut stderr) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = stderr.read_to_string(&mut err_buf);
+                    }
+                    let code = status.code().unwrap_or(-1);
+                    let detail = err_buf.trim();
+                    return Err(WorkerError::Preflight(if detail.is_empty() {
+                        format!("codex login --with-api-key exited with code {code}")
+                    } else {
+                        format!("codex login --with-api-key failed ({code}): {detail}")
+                    }));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        terminate_child_process_group(&mut child, Duration::from_millis(300));
+                        return Err(WorkerError::Preflight(
+                            "codex login --with-api-key timed out after 15s".to_owned(),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    terminate_child_process_group(&mut child, Duration::from_millis(300));
+                    return Err(WorkerError::Preflight(format!(
+                        "Failed waiting for codex login --with-api-key: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
     fn verify_and_inspect_slot(
         &self,
         slot_home: &Path,

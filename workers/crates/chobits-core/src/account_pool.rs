@@ -34,10 +34,8 @@ pub const DEFAULT_ACCOUNT_POLL_WAIT_MS: u64 = 20_000;
 pub const DEFAULT_UNSUPPORTED_BACKOFF: Duration = Duration::from_secs(5);
 pub const DEFAULT_COOLDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 
-const MIN_LOGIN_COLS: u16 = 20;
-const MAX_LOGIN_COLS: u16 = 240;
-const MIN_LOGIN_ROWS: u16 = 8;
-const MAX_LOGIN_ROWS: u16 = 100;
+const INTERNAL_LOGIN_PTY_COLS: u16 = 120;
+const INTERNAL_LOGIN_PTY_ROWS: u16 = 32;
 
 fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
     mu.lock().unwrap_or_else(|e| e.into_inner())
@@ -861,6 +859,143 @@ pub fn try_deliver_local_oauth_callback(url: &str) -> bool {
     client.get(url.trim()).send().is_ok()
 }
 
+static AUTH_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"https?://[^\s"'<>()\[\]]+"#).expect("valid auth URL regex")
+});
+
+static DEVICE_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b").expect("valid device code regex")
+});
+
+/// Validate a single-use OAuth authorization code or localhost OAuth callback URL submitted by a user.
+/// Rejects newlines, control bytes, ANSI escapes, spaces, shell metacharacters, and non-localhost HTTP URLs.
+pub fn validate_oauth_login_submission(raw: &str) -> Result<String, WorkerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(WorkerError::Config(
+            "Authorization code or callback URL must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > 2048 {
+        return Err(WorkerError::Config(
+            "Authorization code or callback URL exceeds 2048 bytes".to_owned(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err(WorkerError::Config(
+            "Authorization code must be a single token without spaces or control characters"
+                .to_owned(),
+        ));
+    }
+    if trimmed.contains("://") {
+        if is_local_oauth_callback_url(trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(WorkerError::Config(
+            "Only localhost/127.0.0.1 OAuth callback URLs or authorization codes are accepted"
+                .to_owned(),
+        ));
+    }
+    if trimmed.len() < 4
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b':' | b'@' | b'%'
+                )
+        })
+    {
+        return Err(WorkerError::Config(
+            "Authorization code contains invalid characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Extract ONLY sanitized structured OAuth challenge fields from the worker's internal virtual terminal.
+/// Raw terminal output is never exposed outside the worker process.
+pub fn extract_sanitized_login_challenge(
+    visible_text: &str,
+    exited: Option<i32>,
+) -> LoginSnapshotPayload {
+    let mut https_urls: Vec<String> = Vec::new();
+    let mut fallback_urls: Vec<String> = Vec::new();
+
+    for m in AUTH_URL_RE.find_iter(visible_text) {
+        let cleaned = m
+            .as_str()
+            .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+            .to_owned();
+        if cleaned.is_empty()
+            || cleaned
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_ascii_control())
+        {
+            continue;
+        }
+        if is_local_oauth_callback_url(&cleaned)
+            || cleaned.starts_with("http://localhost:") && cleaned.contains("/auth/callback")
+            || cleaned.starts_with("http://127.0.0.1:") && cleaned.contains("/auth/callback")
+        {
+            continue;
+        }
+        if cleaned.starts_with("https://") {
+            if !https_urls.contains(&cleaned) {
+                https_urls.push(cleaned);
+            }
+        } else if (cleaned.starts_with("http://localhost:")
+            || cleaned.starts_with("http://127.0.0.1:"))
+            && !fallback_urls.contains(&cleaned)
+        {
+            fallback_urls.push(cleaned);
+        }
+    }
+
+    let auth_url = https_urls
+        .into_iter()
+        .next()
+        .or_else(|| fallback_urls.into_iter().next());
+
+    let stripped_urls = AUTH_URL_RE.replace_all(visible_text, " ");
+    let mut device_code: Option<String> = None;
+    for caps in DEVICE_CODE_RE.captures_iter(&stripped_urls) {
+        let candidate = &caps[1];
+        // Exclude all-numeric YYYY-MMDD date strings like 2026-1224
+        if candidate.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            continue;
+        }
+        device_code = Some(candidate.to_owned());
+        break;
+    }
+
+    let lower = visible_text.to_ascii_lowercase();
+    let mentions_code_prompt = lower.contains("authorization code")
+        || lower.contains("paste")
+        || lower.contains("callback")
+        || lower.contains("enter code");
+
+    let (phase, awaiting_code) = if exited.is_some() {
+        ("verifying".to_owned(), false)
+    } else if device_code.is_some() {
+        ("device_code".to_owned(), false)
+    } else if auth_url.is_some() || mentions_code_prompt {
+        ("oauth_code".to_owned(), true)
+    } else {
+        ("initializing".to_owned(), false)
+    };
+
+    LoginSnapshotPayload {
+        phase,
+        auth_url,
+        device_code,
+        awaiting_code,
+        exited,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Inspected Slot Auth & Account Control Manager
 // ---------------------------------------------------------------------------
@@ -895,12 +1030,14 @@ impl Default for AccountControlOptions {
 }
 
 struct ActiveLoginSession {
-    pty: Arc<PtySession>,
+    pty: Option<Arc<PtySession>>,
     cancelled: Arc<AtomicBool>,
+    code_submitted: Arc<AtomicBool>,
+    confirm_submitted: Arc<AtomicBool>,
     monitor_thread: Option<JoinHandle<()>>,
 }
 
-/// Coordinates interactive Web CLI-Login PTY sessions, slot logouts, and slot balance probes.
+/// Coordinates headless OAuth / API-key worker account login sessions, slot logouts, and slot balance probes.
 pub struct AccountControlManager<A, C>
 where
     A: HarnessAdapter + 'static,
@@ -915,17 +1052,7 @@ where
 }
 
 fn snapshot_to_payload(snap: &ScreenSnapshot) -> LoginSnapshotPayload {
-    LoginSnapshotPayload {
-        cols: snap.cols,
-        rows: snap.rows,
-        visible_lines: snap.visible_lines.clone(),
-        visible_text: snap.visible_text.clone(),
-        cursor_row: snap.cursor_row,
-        cursor_col: snap.cursor_col,
-        title: snap.title.clone(),
-        alt_screen: snap.alt_screen,
-        exited: snap.exited,
-    }
+    extract_sanitized_login_challenge(&snap.visible_text, snap.exited)
 }
 
 impl<A, C> AccountControlManager<A, C>
@@ -961,16 +1088,22 @@ where
                 login_id,
                 target_slot_id,
                 is_relogin,
-                cols,
-                rows,
-            } => self.handle_start_login(login_id, target_slot_id, is_relogin, cols, rows),
-            WorkerAccountCommand::LoginInput {
+                auth_method,
+                api_key,
+                provider,
+            } => self.handle_start_login(
                 login_id,
-                text,
-                key,
-                cols,
-                rows,
-            } => self.handle_login_input(&login_id, text.as_deref(), key.as_deref(), cols, rows),
+                target_slot_id,
+                is_relogin,
+                auth_method,
+                api_key,
+                provider,
+            ),
+            WorkerAccountCommand::SubmitLoginCode {
+                login_id,
+                code,
+                confirm,
+            } => self.handle_submit_login_code(&login_id, code.as_deref(), confirm),
             WorkerAccountCommand::CancelLogin { login_id } => self.handle_cancel_login(&login_id),
             WorkerAccountCommand::LogoutSlot { slot_id } => self.handle_logout_slot(&slot_id),
             WorkerAccountCommand::ProbeSlot { slot_id } => self.handle_probe_slot(&slot_id),
@@ -991,13 +1124,15 @@ where
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_start_login(
         self: &Arc<Self>,
         login_id: String,
         target_slot_id: String,
         is_relogin: bool,
-        cols: u16,
-        rows: u16,
+        auth_method: String,
+        api_key: Option<String>,
+        provider: Option<String>,
     ) {
         let valid_login_id = match validate_slot_id(&login_id) {
             Ok(id) => id.to_owned(),
@@ -1020,6 +1155,15 @@ where
                 return;
             }
         };
+        let norm_method = auth_method.trim().to_ascii_lowercase();
+        if !matches!(norm_method.as_str(), "" | "oauth" | "api_key") {
+            self.post_login_failed(
+                &valid_login_id,
+                &valid_slot_id,
+                format!("Unsupported login auth_method: {auth_method}"),
+            );
+            return;
+        }
 
         {
             let logins = lock_unpoisoned(&self.active_logins);
@@ -1046,6 +1190,55 @@ where
         let staging_home = staging_dir.join("home");
         if let Err(err) = ensure_slot_home_dir(&staging_home) {
             self.post_login_failed(&valid_login_id, &valid_slot_id, err.to_string());
+            return;
+        }
+
+        // Non-interactive API-key flow: NEVER spawns a PTY.
+        if norm_method == "api_key" {
+            let Some(raw_key) = api_key.filter(|k| !k.trim().is_empty()) else {
+                let _ = fs::remove_dir_all(&staging_dir);
+                self.post_login_failed(
+                    &valid_login_id,
+                    &valid_slot_id,
+                    "API key is required for api_key authentication".to_owned(),
+                );
+                return;
+            };
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mgr = Arc::clone(self);
+            let cancelled_bg = Arc::clone(&cancelled);
+            let login_id_bg = valid_login_id.clone();
+            let slot_id_bg = valid_slot_id.clone();
+
+            let monitor_thread = thread::Builder::new()
+                .name(format!(
+                    "chobits-keyauth-{}",
+                    valid_login_id.chars().take(8).collect::<String>()
+                ))
+                .spawn(move || {
+                    mgr.run_api_key_login(
+                        login_id_bg,
+                        slot_id_bg,
+                        is_relogin,
+                        staging_dir,
+                        staging_home,
+                        raw_key,
+                        provider,
+                        cancelled_bg,
+                    );
+                })
+                .ok();
+
+            lock_unpoisoned(&self.active_logins).insert(
+                valid_login_id,
+                ActiveLoginSession {
+                    pty: None,
+                    cancelled,
+                    code_submitted: Arc::new(AtomicBool::new(true)),
+                    confirm_submitted: Arc::new(AtomicBool::new(true)),
+                    monitor_thread,
+                },
+            );
             return;
         }
 
@@ -1087,11 +1280,9 @@ where
             }
         };
 
-        let clamped_cols = cols.clamp(MIN_LOGIN_COLS, MAX_LOGIN_COLS);
-        let clamped_rows = rows.clamp(MIN_LOGIN_ROWS, MAX_LOGIN_ROWS);
         let pty_cfg = PtyConfig {
-            cols: clamped_cols,
-            rows: clamped_rows,
+            cols: INTERNAL_LOGIN_PTY_COLS,
+            rows: INTERNAL_LOGIN_PTY_ROWS,
             scrollback: 500,
             working_dir: Some(staging_home.clone()),
             env: extra_env,
@@ -1106,7 +1297,7 @@ where
                 self.post_login_failed(
                     &valid_login_id,
                     &valid_slot_id,
-                    format!("Failed to spawn login PTY: {err}"),
+                    format!("Failed to spawn login driver: {err}"),
                 );
                 return;
             }
@@ -1140,10 +1331,78 @@ where
         lock_unpoisoned(&self.active_logins).insert(
             valid_login_id,
             ActiveLoginSession {
-                pty,
+                pty: Some(pty),
                 cancelled,
+                code_submitted: Arc::new(AtomicBool::new(false)),
+                confirm_submitted: Arc::new(AtomicBool::new(false)),
                 monitor_thread,
             },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_api_key_login(
+        &self,
+        login_id: String,
+        target_slot_id: String,
+        is_relogin: bool,
+        staging_dir: PathBuf,
+        staging_home: PathBuf,
+        api_key: String,
+        provider: Option<String>,
+        cancelled: Arc<AtomicBool>,
+    ) {
+        let _ = self.client.post_login_snapshot(
+            &login_id,
+            &LoginSnapshotPayload {
+                phase: "verifying".to_owned(),
+                auth_url: None,
+                device_code: None,
+                awaiting_code: false,
+                exited: None,
+            },
+        );
+
+        let auth_res = self.adapter.authenticate_with_api_key(
+            &staging_home,
+            &api_key,
+            provider.as_deref(),
+        );
+        drop(api_key);
+
+        {
+            let mut map = lock_unpoisoned(&self.active_logins);
+            map.remove(&login_id);
+        }
+
+        if cancelled.load(Ordering::Acquire) || self.stop_flag.load(Ordering::Acquire) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = self.client.post_login_complete(
+                &login_id,
+                &LoginCompletePayload {
+                    outcome: "cancelled".to_owned(),
+                    target_slot_id,
+                    account_fingerprint: None,
+                    suggested_label: None,
+                    balance: None,
+                    error: Some("Login cancelled".to_owned()),
+                },
+            );
+            return;
+        }
+
+        if let Err(err) = auth_res {
+            let _ = fs::remove_dir_all(&staging_dir);
+            self.post_login_failed(&login_id, &target_slot_id, err.to_string());
+            return;
+        }
+
+        self.finalize_verified_slot(
+            &login_id,
+            &target_slot_id,
+            is_relogin,
+            &staging_dir,
+            &staging_home,
         );
     }
 
@@ -1160,6 +1419,7 @@ where
     ) {
         let deadline = Instant::now() + self.opts.login_timeout;
         let mut last_sent_gen: Option<u64> = None;
+        let mut last_sent_payload: Option<LoginSnapshotPayload> = None;
         let mut timed_out = false;
         let mut exit_code: Option<i32> = None;
 
@@ -1184,17 +1444,19 @@ where
             if last_sent_gen != Some(cur_gen) {
                 let snap = pty.snapshot();
                 last_sent_gen = Some(cur_gen);
-                if let Ok(ack) = self
-                    .client
-                    .post_login_snapshot(&login_id, &snapshot_to_payload(&snap))
-                    && ack.cancel_requested
-                {
-                    cancelled.store(true, Ordering::Release);
-                    pty.terminate(Duration::from_millis(300));
-                    break;
-                }
-                if !self.opts.snapshot_debounce.is_zero() {
-                    thread::sleep(self.opts.snapshot_debounce);
+                let payload = snapshot_to_payload(&snap);
+                if last_sent_payload.as_ref() != Some(&payload) {
+                    last_sent_payload = Some(payload.clone());
+                    if let Ok(ack) = self.client.post_login_snapshot(&login_id, &payload)
+                        && ack.cancel_requested
+                    {
+                        cancelled.store(true, Ordering::Release);
+                        pty.terminate(Duration::from_millis(300));
+                        break;
+                    }
+                    if !self.opts.snapshot_debounce.is_zero() {
+                        thread::sleep(self.opts.snapshot_debounce);
+                    }
                 }
             }
 
@@ -1288,18 +1550,35 @@ where
             return;
         }
 
+        self.finalize_verified_slot(
+            &login_id,
+            &target_slot_id,
+            is_relogin,
+            &staging_dir,
+            &staging_home,
+        );
+    }
+
+    fn finalize_verified_slot(
+        &self,
+        login_id: &str,
+        target_slot_id: &str,
+        is_relogin: bool,
+        staging_dir: &Path,
+        staging_home: &Path,
+    ) {
         let inspected = match self
             .adapter
-            .verify_and_inspect_slot(&staging_home, &target_slot_id)
+            .verify_and_inspect_slot(staging_home, target_slot_id)
         {
             Ok(info) => info,
             Err(err) => {
-                let _ = fs::remove_dir_all(&staging_dir);
+                let _ = fs::remove_dir_all(staging_dir);
                 let _ = self.client.post_login_complete(
-                    &login_id,
+                    login_id,
                     &LoginCompletePayload {
                         outcome: "failed".to_owned(),
-                        target_slot_id,
+                        target_slot_id: target_slot_id.to_owned(),
                         account_fingerprint: None,
                         suggested_label: None,
                         balance: None,
@@ -1311,32 +1590,32 @@ where
         };
 
         let target_slot_dir =
-            match resolve_slot_dir(&self.config, &self.config.harness_name, &target_slot_id) {
+            match resolve_slot_dir(&self.config, &self.config.harness_name, target_slot_id) {
                 Ok(d) => d,
                 Err(err) => {
-                    let _ = fs::remove_dir_all(&staging_dir);
-                    self.post_login_failed(&login_id, &target_slot_id, err.to_string());
+                    let _ = fs::remove_dir_all(staging_dir);
+                    self.post_login_failed(login_id, target_slot_id, err.to_string());
                     return;
                 }
             };
         let target_home = target_slot_dir.join("home");
 
-        if let Err(err) = promote_staging_home(&staging_home, &target_home, is_relogin) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            self.post_login_failed(&login_id, &target_slot_id, err.to_string());
+        if let Err(err) = promote_staging_home(staging_home, &target_home, is_relogin) {
+            let _ = fs::remove_dir_all(staging_dir);
+            self.post_login_failed(login_id, target_slot_id, err.to_string());
             return;
         }
-        let _ = fs::remove_dir_all(&staging_dir);
+        let _ = fs::remove_dir_all(staging_dir);
 
         let complete_payload = LoginCompletePayload {
             outcome: "completed".to_owned(),
-            target_slot_id: target_slot_id.clone(),
+            target_slot_id: target_slot_id.to_owned(),
             account_fingerprint: Some(inspected.account_fingerprint),
             suggested_label: inspected.suggested_label,
             balance: Some(inspected.balance),
             error: None,
         };
-        if let Ok(ack) = self.client.post_login_complete(&login_id, &complete_payload)
+        if let Ok(ack) = self.client.post_login_complete(login_id, &complete_payload)
             && ack.discard_slot_dir
             && !is_relogin
         {
@@ -1344,44 +1623,38 @@ where
         }
     }
 
-    fn handle_login_input(
-        &self,
-        login_id: &str,
-        text: Option<&str>,
-        key: Option<&str>,
-        cols: Option<u16>,
-        rows: Option<u16>,
-    ) {
-        let pty = {
+    fn handle_submit_login_code(&self, login_id: &str, code: Option<&str>, confirm: bool) {
+        let entry = {
             let logins = lock_unpoisoned(&self.active_logins);
-            logins.get(login_id).map(|s| Arc::clone(&s.pty))
+            logins.get(login_id).and_then(|s| {
+                s.pty.as_ref().map(|p| {
+                    (
+                        Arc::clone(p),
+                        Arc::clone(&s.code_submitted),
+                        Arc::clone(&s.confirm_submitted),
+                    )
+                })
+            })
         };
-        let Some(pty) = pty else {
+        let Some((pty, code_submitted, confirm_submitted)) = entry else {
             return;
         };
 
-        if let (Some(c), Some(r)) = (cols, rows) {
-            let cc = c.clamp(MIN_LOGIN_COLS, MAX_LOGIN_COLS);
-            let rr = r.clamp(MIN_LOGIN_ROWS, MAX_LOGIN_ROWS);
-            let _ = pty.resize(cc, rr);
-        }
-
-        let mut delivered_via_loopback = false;
-        if let Some(txt) = text
-            && !txt.is_empty()
-        {
-            if is_local_oauth_callback_url(txt) && try_deliver_local_oauth_callback(txt) {
-                delivered_via_loopback = true;
-            } else {
-                let _ = pty.write_str(txt);
+        if let Some(raw_code) = code.filter(|s| !s.trim().is_empty()) {
+            let Ok(validated) = validate_oauth_login_submission(raw_code) else {
+                return;
+            };
+            if code_submitted.swap(true, Ordering::AcqRel) {
+                return;
             }
-        }
-
-        if let Some(k) = key
-            && !delivered_via_loopback
-            && let Some(tk) = parse_terminal_key(k)
-        {
-            let _ = pty.send_key(tk);
+            if is_local_oauth_callback_url(&validated) && try_deliver_local_oauth_callback(&validated)
+            {
+                return;
+            }
+            let _ = pty.write_str(&validated);
+            let _ = pty.send_key(TerminalKey::Enter);
+        } else if confirm && !confirm_submitted.swap(true, Ordering::AcqRel) {
+            let _ = pty.send_key(TerminalKey::Enter);
         }
     }
 
@@ -1390,11 +1663,13 @@ where
             let logins = lock_unpoisoned(&self.active_logins);
             logins
                 .get(login_id)
-                .map(|s| (Arc::clone(&s.cancelled), Arc::clone(&s.pty)))
+                .map(|s| (Arc::clone(&s.cancelled), s.pty.as_ref().map(Arc::clone)))
         };
-        if let Some((cancelled, pty)) = entry {
+        if let Some((cancelled, maybe_pty)) = entry {
             cancelled.store(true, Ordering::Release);
-            pty.terminate(Duration::from_millis(300));
+            if let Some(pty) = maybe_pty {
+                pty.terminate(Duration::from_millis(300));
+            }
         }
     }
 
@@ -1494,7 +1769,9 @@ where
         };
         for s in &sessions {
             s.cancelled.store(true, Ordering::Release);
-            s.pty.terminate(Duration::from_millis(200));
+            if let Some(ref pty) = s.pty {
+                pty.terminate(Duration::from_millis(200));
+            }
         }
         for mut s in sessions {
             if let Some(h) = s.monitor_thread.take() {
@@ -1756,6 +2033,43 @@ mod tests {
         assert!(!is_local_oauth_callback_url("http://evil.com:1455/auth/callback?code=abc"));
         assert!(!is_local_oauth_callback_url("http://localhost:1455/other"));
         assert!(!is_local_oauth_callback_url("http://localhost:1455/auth/callback?code=a b"));
+
+        assert_eq!(
+            validate_oauth_login_submission("  4/0AeanS0b_example-code  ").unwrap(),
+            "4/0AeanS0b_example-code"
+        );
+        assert_eq!(
+            validate_oauth_login_submission("http://localhost:1455/auth/callback?code=abc").unwrap(),
+            "http://localhost:1455/auth/callback?code=abc"
+        );
+        for bad in [
+            "",
+            "   ",
+            "abc",
+            "code\nrm -rf /",
+            "code with spaces",
+            "code;id",
+            "code`whoami`",
+            "https://evil.example/cb?code=abc",
+            "code\x1b[31m",
+        ] {
+            assert!(
+                validate_oauth_login_submission(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        let challenge = extract_sanitized_login_challenge(
+            "Codex CLI (2026-1224)\nLocal listener http://localhost:1455/auth/callback\nVisit https://auth.openai.com/codex/device. Enter code: WXYZ-9876\n/var/lib/chobits/secret-path",
+            None,
+        );
+        assert_eq!(challenge.phase, "device_code");
+        assert_eq!(
+            challenge.auth_url.as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        assert_eq!(challenge.device_code.as_deref(), Some("WXYZ-9876"));
+        assert!(!challenge.awaiting_code);
     }
 
     #[test]
@@ -1939,11 +2253,12 @@ exit 1
             login_id: login_id.to_owned(),
             target_slot_id: slot_id.to_owned(),
             is_relogin: false,
-            cols: 80,
-            rows: 24,
+            auth_method: "oauth".to_owned(),
+            api_key: None,
+            provider: None,
         });
 
-        // Wait until prompt appears in snapshots (or skip if PTY unavailable in sandbox).
+        // Wait until sanitized oauth_code challenge appears in snapshots (or skip if PTY unavailable in sandbox).
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if !api.completions.lock().unwrap().is_empty() {
@@ -1954,7 +2269,7 @@ exit 1
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|s| s.visible_text.contains("Enter code"))
+                .any(|s| s.awaiting_code && s.phase == "oauth_code")
             {
                 break;
             }
@@ -1967,17 +2282,15 @@ exit 1
             && comp
                 .error
                 .as_deref()
-                .is_some_and(|e| e.contains("Failed to spawn login PTY"))
+                .is_some_and(|e| e.contains("Failed to spawn login driver"))
         {
             return;
         }
 
-        mgr.handle_command(WorkerAccountCommand::LoginInput {
+        mgr.handle_command(WorkerAccountCommand::SubmitLoginCode {
             login_id: login_id.to_owned(),
-            text: Some("GOOD-CODE".to_owned()),
-            key: Some("enter".to_owned()),
-            cols: None,
-            rows: None,
+            code: Some("GOOD-CODE".to_owned()),
+            confirm: false,
         });
 
         let deadline2 = Instant::now() + Duration::from_secs(5);
@@ -2010,8 +2323,9 @@ exit 1
             login_id: relogin_id.to_owned(),
             target_slot_id: slot_id.to_owned(),
             is_relogin: true,
-            cols: 80,
-            rows: 24,
+            auth_method: "oauth".to_owned(),
+            api_key: None,
+            provider: None,
         });
         let dl3 = Instant::now() + Duration::from_secs(5);
         while Instant::now() < dl3 {
@@ -2020,7 +2334,7 @@ exit 1
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|s| s.visible_text.contains("Enter code"))
+                .filter(|s| s.awaiting_code && s.phase == "oauth_code")
                 .count()
                 >= 2
             {
@@ -2028,12 +2342,10 @@ exit 1
             }
             thread::sleep(Duration::from_millis(20));
         }
-        mgr.handle_command(WorkerAccountCommand::LoginInput {
+        mgr.handle_command(WorkerAccountCommand::SubmitLoginCode {
             login_id: relogin_id.to_owned(),
-            text: Some("GOOD-CODE".to_owned()),
-            key: Some("enter".to_owned()),
-            cols: None,
-            rows: None,
+            code: Some("GOOD-CODE".to_owned()),
+            confirm: false,
         });
         let dl4 = Instant::now() + Duration::from_secs(5);
         while Instant::now() < dl4 {

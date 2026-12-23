@@ -4,8 +4,8 @@ import type {
   BorrowWorkerAccountResponse,
   HoldHashBinding,
   StartWorkerLoginSessionInput,
+  SubmitWorkerLoginInput,
   UpdateWorkerAccountSlotPatch,
-  WorkerLoginInputPayload,
 } from './httpClient';
 import type {
   AgentTriggerPolicy,
@@ -271,9 +271,9 @@ export interface StudioApi {
   getWorkerLoginSession(
     loginId: string,
   ): Promise<{ session?: WorkerLoginSession; error?: string }>;
-  sendWorkerLoginInput(
+  submitWorkerLoginSession(
     loginId: string,
-    input: WorkerLoginInputPayload,
+    input: SubmitWorkerLoginInput,
   ): Promise<{ session?: WorkerLoginSession; error?: string }>;
   cancelWorkerLoginSession(
     loginId: string,

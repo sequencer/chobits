@@ -393,36 +393,39 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         },
     )
 
-    # 1. Start Web CLI-Login PTY session and wait for device-auth screen snapshot from codex-chan.
+    # 1. Start guided OAuth login session and wait for sanitized device-code challenge from codex-chan.
     session = site.api(
         "POST",
         "/fed/v1/studio/worker-accounts/login-sessions",
-        {"workerAddress": worker_address, "label": "alice-pro", "cols": 100, "rows": 28},
+        {"workerAddress": worker_address, "label": "alice-pro"},
     )
     login_id = session["id"]
+    assert session.get("authMethod") == "oauth"
+    assert "screen" not in session
 
     snap_session = site.wait_for(
-        "live PTY screen snapshot with device-auth URL and code",
+        "sanitized login challenge with device-auth URL and code",
         lambda: (
             s
             if (
                 (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}"))
-                and s.get("screen")
-                and "ABCD-1234" in (s["screen"].get("visibleText") or "")
+                and s.get("challenge")
+                and s["challenge"].get("deviceCode") == "ABCD-1234"
             )
             else None
         ),
     )
-    assert "https://auth.openai.com/codex/device" in snap_session["screen"]["visibleText"]
+    assert "screen" not in snap_session
+    assert snap_session["challenge"]["authUrl"] == "https://auth.openai.com/codex/device"
 
-    # 2. Send Enter keystroke through Web Login API -> fake_codex writes auth.json -> slot commits!
+    # 2. Submit single browser-completion confirmation -> fake_codex writes auth.json -> slot commits!
     site.api(
         "POST",
-        f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}/input",
-        {"key": "enter"},
+        f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit",
+        {"confirm": True},
     )
     completed = site.wait_for(
-        "web CLI-login completion and slot commit",
+        "guided OAuth login completion and slot commit",
         lambda: (
             s
             if (
@@ -435,6 +438,38 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     slot_id = completed["committedSlot"]["id"]
     assert completed["committedSlot"]["localPolicy"] == "allow_borrow"
     assert completed["committedSlot"]["remainingPct"] == 100.0
+
+    # 2b. Verify direct non-PTY API key login seals a second slot with custom initial access policy and never leaks apiKey.
+    api_login = site.api(
+        "POST",
+        "/fed/v1/studio/worker-accounts/login-sessions",
+        {
+            "workerAddress": worker_address,
+            "authMethod": "api_key",
+            "apiKey": "sk-e2e-direct-secret-9999",
+            "label": "alice-api-key",
+            "localPolicy": "owner_only",
+        },
+    )
+    assert "sk-e2e-direct-secret-9999" not in json.dumps(api_login)
+    api_login_id = api_login["id"]
+    api_completed = site.wait_for(
+        "direct non-PTY API key login completion",
+        lambda: (
+            s
+            if (
+                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{api_login_id}"))
+                and s.get("status") == "completed"
+            )
+            else None
+        ),
+    )
+    assert "sk-e2e-direct-secret-9999" not in json.dumps(api_completed)
+    api_slot_id = api_completed["committedSlot"]["id"]
+    assert api_slot_id != slot_id
+    assert api_completed["committedSlot"]["localPolicy"] == "owner_only"
+    # Log out the secondary API-key slot so step 3 auto-balances deterministically onto slot_id.
+    site.api("POST", f"/fed/v1/studio/worker-accounts/{api_slot_id}/logout")
 
     # 3. Spawn agent (auto-balances onto the newly logged-in slot) and execute a turn reporting 82% quota left.
     agent = site.api(

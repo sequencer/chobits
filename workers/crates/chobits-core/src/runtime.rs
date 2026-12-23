@@ -71,6 +71,19 @@ pub trait HarnessAdapter: Send + Sync {
         )))
     }
 
+    /// Perform non-interactive API-key authentication inside `slot_home` without spawning a PTY.
+    fn authenticate_with_api_key(
+        &self,
+        _slot_home: &Path,
+        _api_key: &str,
+        _provider: Option<&str>,
+    ) -> Result<(), WorkerError> {
+        Err(WorkerError::Config(format!(
+            "Direct API-key authentication is not supported for harness '{}'; use Browser OAuth",
+            self.harness_name()
+        )))
+    }
+
     /// Verify credentials inside `slot_home` and return a blinded fingerprint + initial balance.
     fn verify_and_inspect_slot(
         &self,
@@ -408,6 +421,16 @@ impl<A: HarnessAdapter> HarnessAdapter for BtwWorkerWrapper<A> {
         slot_home: &Path,
     ) -> Result<(Vec<String>, HashMap<String, String>), WorkerError> {
         self.0.build_login_command(slot_home)
+    }
+
+    fn authenticate_with_api_key(
+        &self,
+        slot_home: &Path,
+        api_key: &str,
+        provider: Option<&str>,
+    ) -> Result<(), WorkerError> {
+        self.0
+            .authenticate_with_api_key(slot_home, api_key, provider)
     }
 
     fn verify_and_inspect_slot(

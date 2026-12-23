@@ -429,10 +429,13 @@ export function DirectoryModal(): JSX.Element | null {
       <Tearsheet
         open={directoryOpen}
         onClose={() => {
-          if (!loginModalReq) {
-            setDirectoryOpen(false);
+          if (loginModalReq) {
+            return false;
           }
+          setDirectoryOpen(false);
+          return true;
         }}
+        selectorsFloatingMenus={['.cb-stacked-modal', '.cb-identity-popover']}
         hasCloseIcon
         closeIconDescription={tc('close')}
         label={t('directoryAriaLabel')}

@@ -24,8 +24,8 @@ import {
   openStudioEventStream,
   removeStudioTeamMember,
   requestBorrowWorkerAccountSlot,
-  sendWorkerLoginInput,
   startWorkerLoginSession,
+  submitWorkerLoginSession,
   updateStudioTeam,
   updateWorkerAccountSlot,
 } from './httpClient';
@@ -357,9 +357,17 @@ describe('httpClient v2 wire contracts', () => {
     });
     await logoutWorkerAccountSlot('slot-1');
     await requestBorrowWorkerAccountSlot('slot-1', 'need codex quota');
-    await startWorkerLoginSession({ workerAddress: 'codex@site-a', label: 'pro', cols: 100, rows: 28 });
+    await startWorkerLoginSession({
+      workerAddress: 'codex@site-a',
+      authMethod: 'oauth',
+      label: 'pro',
+      localPolicy: 'allow_team',
+      teamIds: ['team-1'],
+    });
     await getWorkerLoginSession('login-1');
-    await sendWorkerLoginInput('login-1', { text: 'http://localhost/cb', key: 'enter' });
+    await submitWorkerLoginSession('login-1', {
+      code: 'http://localhost:1455/auth/callback?code=abc123',
+    });
     await cancelWorkerLoginSession('login-1');
     await fetchStudioTeams();
     await createStudioTeam({ name: 'rtl', description: 'RTL team' });
@@ -397,13 +405,19 @@ describe('httpClient v2 wire contracts', () => {
       {
         url: '/fed/v1/studio/worker-accounts/login-sessions',
         method: 'POST',
-        body: { workerAddress: 'codex@site-a', label: 'pro', cols: 100, rows: 28 },
+        body: {
+          workerAddress: 'codex@site-a',
+          authMethod: 'oauth',
+          label: 'pro',
+          localPolicy: 'allow_team',
+          teamIds: ['team-1'],
+        },
       },
       { url: '/fed/v1/studio/worker-accounts/login-sessions/login-1', method: 'GET', body: undefined },
       {
-        url: '/fed/v1/studio/worker-accounts/login-sessions/login-1/input',
+        url: '/fed/v1/studio/worker-accounts/login-sessions/login-1/submit',
         method: 'POST',
-        body: { text: 'http://localhost/cb', key: 'enter' },
+        body: { code: 'http://localhost:1455/auth/callback?code=abc123' },
       },
       {
         url: '/fed/v1/studio/worker-accounts/login-sessions/login-1/cancel',

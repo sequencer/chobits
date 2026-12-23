@@ -10,11 +10,10 @@ import {
   fetchStudioBootstrap,
   mapHumanUser,
   openStudioEventStream,
-  sendWorkerLoginInput,
   startWorkerLoginSession,
+  submitWorkerLoginSession,
   type StudioStreamEvent,
 } from '../api/httpClient';
-import { extractDeviceCodes, extractLoginUrls } from '../components/WebCliLoginModal';
 import { DemoOverlay } from './DemoOverlay';
 import { installDemoTransport, type InstalledDemoTransport } from './installDemoTransport';
 import { PromoLandingPage } from './PromoLandingPage';
@@ -112,7 +111,7 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(postsAfter[postsAfter.length - 1]?.author).toBe('gemini-pro@eu-gpu');
   });
 
-  it('simulates interactive Web PTY CLI device-code login and commits a ready account slot', async () => {
+  it('simulates guided OAuth device-code and direct API-token connection flows without exposing raw terminal state', async () => {
     server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
     transport = installDemoTransport(server, { latencyMs: 0 });
 
@@ -122,10 +121,13 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
       label: 'Codex 备用槽（已重登）',
     });
     expect(started.status).toBe('running');
-    expect(extractLoginUrls(started.screen?.visibleText ?? '').length).toBe(1);
-    expect(extractDeviceCodes(started.screen?.visibleText ?? '').length).toBe(1);
+    expect(started.authMethod).toBe('oauth');
+    expect('screen' in started).toBe(false);
+    expect(started.challenge?.phase).toBe('device_code');
+    expect(started.challenge?.authUrl).toContain('https://auth.chobits.example/codex/device');
+    expect(started.challenge?.deviceCode).toMatch(/^CHOB-[A-F0-9]{4}$/);
 
-    const completed = await sendWorkerLoginInput(started.id, { key: 'enter' });
+    const completed = await submitWorkerLoginSession(started.id, { confirm: true });
     expect(completed.status).toBe('completed');
     expect(completed.committedSlot?.health).toBe('ready');
     expect(completed.committedSlot?.remainingPct).toBe(100);

@@ -72,7 +72,7 @@ function buildEmbedIframeSrc(): string {
       ? import.meta.env.BASE_URL
       : '/';
   const prefix = normalizeStudioBasePath(rawBase);
-  return `${prefix}/?studio=1&embed=1&demo_tour=0&demo_ui=0`;
+  return `${prefix}/?studio=1&embed=1&demo_tour=0&demo_ui=0&demo_scenario=mail-gate`;
 }
 
 export function PromoLandingPage({
@@ -409,6 +409,7 @@ export function PromoLandingPage({
                       onLoad={() => {
                         postToEmbed({ type: 'chobits-demo:theme', theme: themeMode });
                         postToEmbed({ type: 'chobits-demo:locale', locale });
+                        postToEmbed({ type: 'chobits-demo:scenario', scenarioId: activeScenarioId });
                       }}
                     />
                   </div>

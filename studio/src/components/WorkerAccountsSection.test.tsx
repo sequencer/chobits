@@ -18,9 +18,10 @@ import type {
 import { TeamsSection } from './TeamsSection';
 import {
   WebCliLoginModal,
-  extractDeviceCodes,
-  extractLoginUrls,
-  mapKeyboardEventToLoginInput,
+  formatHarnessDisplayName,
+  harnessSupportsApiKey,
+  sanitizeExternalAuthUrl,
+  validateOAuthCodeOrCallbackInput,
 } from './WebCliLoginModal';
 import { WorkerAccountsSection } from './WorkerAccountsSection';
 
@@ -349,62 +350,91 @@ describe('WorkerAccountsSection & TeamsSection', () => {
   });
 });
 
-describe('WebCliLoginModal', () => {
-  it('extracts login URLs and device codes cleanly without false positives', () => {
-    const sample = [
-      'Welcome to Codex CLI (2026-1223)',
-      'Visit https://auth.openai.com/device?code=ABCD-1234. to sign in.',
-      'Then enter one-time code: WXYZ-9876',
-      'Callback URL: http://localhost:1455/auth/callback',
-    ].join('\n');
-
-    expect(extractLoginUrls(sample)).toEqual([
-      'https://auth.openai.com/device?code=ABCD-1234',
-      'http://localhost:1455/auth/callback',
-    ]);
-    // Must not mistake 2026-1223 or the URL query param ABCD-1234 for a standalone code
-    expect(extractDeviceCodes(sample)).toEqual(['WXYZ-9876']);
-  });
-
-  it('maps keyboard events to WorkerLoginInputPayload correctly', () => {
-    expect(mapKeyboardEventToLoginInput({ key: 'Enter' })).toEqual({ key: 'enter' });
-    expect(mapKeyboardEventToLoginInput({ key: 'Tab' })).toEqual({ key: 'tab' });
-    expect(mapKeyboardEventToLoginInput({ key: 'Tab', shiftKey: true })).toEqual({
-      key: 'back_tab',
+describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () => {
+  it('validates OAuth codes and localhost callbacks strictly while rejecting command or URL injection', () => {
+    expect(validateOAuthCodeOrCallbackInput('4/0AQSTgQG-valid_oauth_code')).toEqual({
+      ok: true,
+      value: '4/0AQSTgQG-valid_oauth_code',
     });
-    expect(mapKeyboardEventToLoginInput({ key: 'Backspace' })).toEqual({ key: 'backspace' });
-    expect(mapKeyboardEventToLoginInput({ key: 'Escape' })).toEqual({ key: 'escape' });
-    expect(mapKeyboardEventToLoginInput({ key: 'ArrowUp' })).toEqual({ key: 'up' });
-    expect(mapKeyboardEventToLoginInput({ key: 'ArrowDown' })).toEqual({ key: 'down' });
-    expect(mapKeyboardEventToLoginInput({ key: 'c', ctrlKey: true })).toEqual({ key: 'ctrl_c' });
-    expect(mapKeyboardEventToLoginInput({ key: 'd', ctrlKey: true })).toEqual({ key: 'ctrl_d' });
-    expect(mapKeyboardEventToLoginInput({ key: 'a' })).toEqual({ text: 'a' });
-    expect(mapKeyboardEventToLoginInput({ key: 'Shift' })).toBeNull();
+    expect(
+      validateOAuthCodeOrCallbackInput('http://localhost:1455/auth/callback?code=abc123&state=xyz'),
+    ).toEqual({
+      ok: true,
+      value: 'http://localhost:1455/auth/callback?code=abc123&state=xyz',
+    });
+    expect(validateOAuthCodeOrCallbackInput('   ')).toEqual({ ok: false, reason: 'empty' });
+    expect(validateOAuthCodeOrCallbackInput('code\nrm -rf /')).toEqual({
+      ok: false,
+      reason: 'whitespace_or_control',
+    });
+    expect(validateOAuthCodeOrCallbackInput('code with spaces')).toEqual({
+      ok: false,
+      reason: 'whitespace_or_control',
+    });
+    expect(
+      validateOAuthCodeOrCallbackInput('https://evil.example/auth/callback?code=abc'),
+    ).toEqual({
+      ok: false,
+      reason: 'invalid_callback_url',
+    });
   });
 
-  it('renders ScreenSnapshot lines, highlighted cursor cell, and auto-extracted URL + device code chips', () => {
+  it('sanitizes external authorization URLs and harness capability helpers', () => {
+    expect(sanitizeExternalAuthUrl('https://auth.openai.com/codex/device')).toBe(
+      'https://auth.openai.com/codex/device',
+    );
+    expect(sanitizeExternalAuthUrl('javascript:alert(1)')).toBeNull();
+    expect(sanitizeExternalAuthUrl('http://evil.example/device')).toBeNull();
+    expect(formatHarnessDisplayName('codex')).toBe('Codex');
+    expect(formatHarnessDisplayName('agy')).toBe('Antigravity');
+    expect(formatHarnessDisplayName('omp')).toBe('Oh My Pi');
+    expect(harnessSupportsApiKey('codex')).toBe(true);
+    expect(harnessSupportsApiKey('omp')).toBe(true);
+    expect(harnessSupportsApiKey('agy')).toBe(false);
+  });
+
+  it('renders Step 1 IBM Security Connect split sidebar, vertical ProgressIndicator, and configuration fields', () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
+          <WebCliLoginModal
+            workerAddress="codex@site-a"
+            harness="codex"
+            initialLabel="Codex Engineering"
+            onClose={vi.fn()}
+          />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    expect(html).toContain('data-testid="web-cli-login-modal"');
+    expect(html).toContain('data-testid="web-login-sidebar"');
+    expect(html).toContain('cds--progress--vertical');
+    expect(html).toContain('连接到 Codex');
+    expect(html).toContain('Codex Engineering');
+    expect(html).toContain('data-testid="web-login-next-btn"');
+    expect(html).not.toContain('data-testid="web-login-terminal"');
+    expect(html).not.toContain('role="application"');
+  });
+
+  it('renders Step 2 sanitized OAuth device-code challenge without exposing any terminal screen', () => {
     const session: WorkerLoginSession = {
       id: 'login-1',
       workerAddress: 'codex@site-a',
       harness: 'codex',
+      authMethod: 'oauth',
       creatorAddress: 'alice@site-a~11111111-2222-4333-8444-555555555555',
       targetSlotId: 'slot-new',
       isRelogin: false,
       label: 'work-pro',
       status: 'running',
-      screen: {
-        cols: 80,
-        rows: 4,
-        visibleLines: [
-          'Open https://auth.openai.com/device in your browser',
-          'Enter code: ABCD-5678',
-          '> ',
-        ],
-        visibleText:
-          'Open https://auth.openai.com/device in your browser\nEnter code: ABCD-5678\n> ',
-        cursorRow: 2,
-        cursorCol: 2,
-        altScreen: false,
+      challenge: {
+        phase: 'device_code',
+        authUrl: 'https://auth.openai.com/device',
+        deviceCode: 'ABCD-5678',
+        awaitingCode: false,
+        codeSubmitted: false,
+        exited: null,
       },
       createdAt: '2026-12-23T00:00:00Z',
       expiresAt: '2026-12-23T00:10:00Z',
@@ -425,11 +455,53 @@ describe('WebCliLoginModal', () => {
 
     expect(html).toContain('data-testid="web-cli-login-modal"');
     expect(html).toContain('cds--icon-indicator');
-    expect(html).toContain('data-testid="web-login-terminal"');
-    expect(html).toContain('data-testid="web-login-cursor"');
-    expect(html).toContain('data-testid="web-login-extracted-helpers"');
+    expect(html).toContain('data-testid="web-login-challenge-card"');
     expect(html).toContain('href="https://auth.openai.com/device"');
+    expect(html).toContain('data-testid="web-login-device-code"');
     expect(html).toContain('ABCD-5678');
+    expect(html).toContain('data-testid="web-login-verify-btn"');
+    expect(html).not.toContain('data-testid="web-login-terminal"');
+    expect(html).not.toContain('role="application"');
+  });
+
+  it('renders Step 3 access control view when session has committed a verified slot', () => {
+    const session: WorkerLoginSession = {
+      id: 'login-2',
+      workerAddress: 'codex@site-a',
+      harness: 'codex',
+      authMethod: 'api_key',
+      creatorAddress: 'alice@site-a~11111111-2222-4333-8444-555555555555',
+      targetSlotId: 'slot-owned-team',
+      isRelogin: true,
+      label: 'alice-pro',
+      status: 'completed',
+      challenge: {
+        phase: 'verifying',
+        awaitingCode: false,
+        codeSubmitted: true,
+        exited: 0,
+      },
+      committedSlot: TEST_SLOTS[0],
+      createdAt: '2026-12-23T00:00:00Z',
+      expiresAt: '2026-12-23T00:10:00Z',
+    };
+
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={BASE_BOOTSTRAP}>
+          <WebCliLoginModal
+            workerAddress="codex@site-a"
+            harness="codex"
+            initialSession={session}
+            onClose={vi.fn()}
+          />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    expect(html).toContain('data-testid="web-login-verified-slot"');
+    expect(html).toContain('slot-slot-owned-team@site-a');
+    expect(html).toContain('data-testid="web-login-connect-btn"');
   });
 });
 

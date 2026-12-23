@@ -494,15 +494,16 @@ export interface StudioTeam {
   updatedAt: string;
 }
 
-export interface WorkerLoginScreenSnapshot {
-  cols: number;
-  rows: number;
-  visibleLines: string[];
-  visibleText: string;
-  cursorRow: number;
-  cursorCol: number;
-  title?: string | null;
-  altScreen: boolean;
+export type WorkerLoginAuthMethod = 'oauth' | 'api_key';
+
+export type WorkerLoginPhase = 'initializing' | 'device_code' | 'oauth_code' | 'verifying';
+
+export interface WorkerLoginChallenge {
+  phase: WorkerLoginPhase;
+  authUrl?: string | null;
+  deviceCode?: string | null;
+  awaitingCode: boolean;
+  codeSubmitted: boolean;
   exited?: number | null;
 }
 
@@ -510,12 +511,13 @@ export interface WorkerLoginSession {
   id: string;
   workerAddress: string;
   harness: string;
+  authMethod: WorkerLoginAuthMethod;
   creatorAddress: string;
   targetSlotId: string;
   isRelogin: boolean;
   label: string;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
-  screen?: WorkerLoginScreenSnapshot | null;
+  challenge?: WorkerLoginChallenge | null;
   error?: string | null;
   committedSlot?: WorkerAccountSlot | null;
   createdAt: string;

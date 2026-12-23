@@ -87,6 +87,126 @@ pub struct WorkerAccountPollResponse {
     pub commands: Vec<WorkerAccountCommand>,
 }
 
+fn default_login_auth_method() -> String {
+    "oauth".to_owned()
+}
+
+fn is_local_oauth_callback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("http://localhost:")
+        .or_else(|| trimmed.strip_prefix("http://127.0.0.1:"))
+    else {
+        return false;
+    };
+    let Some((port_str, path_and_query)) = rest.split_once('/') else {
+        return false;
+    };
+    if port_str.is_empty() || port_str.contains('@') || port_str.parse::<u16>().is_err() {
+        return false;
+    }
+    let full_path = format!("/{path_and_query}");
+    full_path.contains("/auth/callback") || full_path.contains("code=")
+}
+
+fn validate_oauth_submission_input(raw: &str) -> FedResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FedError::BadRequest(
+            "Authorization code or callback URL must not be empty".into(),
+        ));
+    }
+    if trimmed.len() > 2048 {
+        return Err(FedError::BadRequest(
+            "Authorization code or callback URL exceeds 2048 bytes".into(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err(FedError::BadRequest(
+            "Authorization code must be a single token without spaces or control characters".into(),
+        ));
+    }
+    if trimmed.contains("://") {
+        if is_local_oauth_callback_url(trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(FedError::BadRequest(
+            "Only localhost/127.0.0.1 OAuth callback URLs or authorization codes are accepted"
+                .into(),
+        ));
+    }
+    if trimmed.len() < 4
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b':' | b'@' | b'%'
+                )
+        })
+    {
+        return Err(FedError::BadRequest(
+            "Authorization code contains invalid characters".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_api_key_input(raw: &str) -> FedResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || trimmed.len() > 4096 {
+        return Err(FedError::BadRequest(
+            "API key must be between 4 and 4096 characters".into(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err(FedError::BadRequest(
+            "API key must not contain whitespace or control characters".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_worker_auth_url(raw: Option<String>) -> Option<String> {
+    let s = raw?;
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return None;
+    }
+    let allowed = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://localhost:")
+        || trimmed.starts_with("http://127.0.0.1:");
+    allowed.then(|| trimmed.to_owned())
+}
+
+fn sanitize_worker_device_code(raw: Option<String>) -> Option<String> {
+    let s = raw?;
+    let trimmed = s.trim();
+    if !(4..=24).contains(&trimmed.len()) {
+        return None;
+    }
+    let valid = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
+    valid.then(|| trimmed.to_owned())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkerAccountCommand {
@@ -94,19 +214,19 @@ pub enum WorkerAccountCommand {
         login_id: String,
         target_slot_id: String,
         is_relogin: bool,
-        cols: u16,
-        rows: u16,
+        #[serde(default = "default_login_auth_method")]
+        auth_method: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
     },
-    LoginInput {
+    SubmitLoginCode {
         login_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        key: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cols: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rows: Option<u16>,
+        code: Option<String>,
+        #[serde(default)]
+        confirm: bool,
     },
     CancelLogin {
         login_id: String,
@@ -119,22 +239,16 @@ pub enum WorkerAccountCommand {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkerLoginSnapshotRequest {
-    pub cols: u16,
-    pub rows: u16,
     #[serde(default)]
-    pub visible_lines: Vec<String>,
+    pub phase: String,
     #[serde(default)]
-    pub visible_text: String,
+    pub auth_url: Option<String>,
     #[serde(default)]
-    pub cursor_row: u16,
+    pub device_code: Option<String>,
     #[serde(default)]
-    pub cursor_col: u16,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub alt_screen: bool,
+    pub awaiting_code: bool,
     #[serde(default)]
     pub exited: Option<i32>,
 }
@@ -257,16 +371,14 @@ pub struct StudioTeamDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkerLoginScreenSnapshotDto {
-    pub cols: u16,
-    pub rows: u16,
-    pub visible_lines: Vec<String>,
-    pub visible_text: String,
-    pub cursor_row: u16,
-    pub cursor_col: u16,
+pub struct WorkerLoginChallengeDto {
+    pub phase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub alt_screen: bool,
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_code: Option<String>,
+    pub awaiting_code: bool,
+    pub code_submitted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exited: Option<i32>,
 }
@@ -277,13 +389,14 @@ pub struct WorkerLoginSessionDto {
     pub id: String,
     pub worker_address: String,
     pub harness: String,
+    pub auth_method: String,
     pub creator_address: String,
     pub target_slot_id: String,
     pub is_relogin: bool,
     pub label: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub screen: Option<WorkerLoginScreenSnapshotDto>,
+    pub challenge: Option<WorkerLoginChallengeDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,26 +433,28 @@ pub struct BorrowWorkerAccountReq {
 pub struct StartLoginSessionReq {
     pub worker_address: String,
     #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
     pub relogin_slot_id: Option<String>,
     #[serde(default)]
-    pub cols: Option<u16>,
+    pub local_policy: Option<String>,
     #[serde(default)]
-    pub rows: Option<u16>,
+    pub team_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoginSessionInputReq {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubmitLoginSessionReq {
     #[serde(default)]
-    pub text: Option<String>,
+    pub code: Option<String>,
     #[serde(default)]
-    pub key: Option<String>,
-    #[serde(default)]
-    pub cols: Option<u16>,
-    #[serde(default)]
-    pub rows: Option<u16>,
+    pub confirm: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -463,13 +578,18 @@ struct LoginSessionState {
     id: String,
     worker_address: String,
     harness: String,
+    auth_method: String,
     creator_address: Address,
     target_slot_id: String,
     is_relogin: bool,
     explicit_label: Option<String>,
     label: String,
+    initial_local_policy: Option<String>,
+    initial_team_ids: Option<Vec<String>>,
     status: String,
-    screen: Option<WorkerLoginScreenSnapshotDto>,
+    challenge: Option<WorkerLoginChallengeDto>,
+    code_submitted: bool,
+    confirm_submitted: bool,
     error: Option<String>,
     committed_slot: Option<WorkerAccountSlotDto>,
     cancel_requested: bool,
@@ -487,12 +607,13 @@ impl LoginSessionState {
             id: self.id.clone(),
             worker_address: self.worker_address.clone(),
             harness: self.harness.clone(),
+            auth_method: self.auth_method.clone(),
             creator_address: self.creator_address.as_canonical(),
             target_slot_id: self.target_slot_id.clone(),
             is_relogin: self.is_relogin,
             label: self.label.clone(),
             status: self.status.clone(),
-            screen: self.screen.clone(),
+            challenge: self.challenge.clone(),
             error: self.error.clone(),
             committed_slot: self.committed_slot.clone(),
             created_at: dt_to_iso(self.created_at),
@@ -2417,8 +2538,61 @@ impl FederationEngine {
                 (slot_id, false, lbl, worker_addr.as_canonical(), harness)
             };
 
-        let cols = req.cols.unwrap_or(100).clamp(20, 300);
-        let rows = req.rows.unwrap_or(32).clamp(10, 120);
+        let auth_method = match req
+            .auth_method
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("oauth") => "oauth".to_owned(),
+            Some("api_key") => "api_key".to_owned(),
+            Some(other) => {
+                return Err(FedError::BadRequest(format!(
+                    "Unsupported authMethod '{other}' (expected 'oauth' or 'api_key')"
+                )));
+            }
+        };
+
+        let validated_api_key = if auth_method == "api_key" {
+            let raw = req.api_key.as_deref().ok_or_else(|| {
+                FedError::BadRequest("apiKey is required when authMethod is 'api_key'".into())
+            })?;
+            Some(validate_api_key_input(raw)?)
+        } else {
+            if req
+                .api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err(FedError::BadRequest(
+                    "apiKey must not be supplied when authMethod is 'oauth'".into(),
+                ));
+            }
+            None
+        };
+
+        let normalized_provider = req
+            .provider
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let initial_local_policy = match req.local_policy.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(p) if is_valid_slot_local_policy(p) => Some(p.to_owned()),
+            Some(other) => {
+                return Err(FedError::BadRequest(format!(
+                    "Invalid localPolicy '{other}'"
+                )));
+            }
+        };
+        let initial_team_ids = req.team_ids.map(|ids| {
+            ids.into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        });
+
         let now = Utc::now();
         let expires_at = now + ChronoDuration::seconds(LOGIN_SESSION_TTL_SECS);
         let login_id = Uuid::new_v4().hyphenated().to_string();
@@ -2455,13 +2629,18 @@ impl FederationEngine {
                 id: login_id.clone(),
                 worker_address: effective_worker_addr,
                 harness: effective_harness.clone(),
+                auth_method: auth_method.clone(),
                 creator_address: actor.address.clone(),
                 target_slot_id: target_slot_id.clone(),
                 is_relogin,
                 explicit_label,
                 label: initial_label,
+                initial_local_policy,
+                initial_team_ids,
                 status: "pending".to_owned(),
-                screen: None,
+                challenge: None,
+                code_submitted: auth_method == "api_key",
+                confirm_submitted: auth_method == "api_key",
                 error: None,
                 committed_slot: None,
                 cancel_requested: false,
@@ -2488,8 +2667,9 @@ impl FederationEngine {
                 login_id,
                 target_slot_id,
                 is_relogin,
-                cols,
-                rows,
+                auth_method,
+                api_key: validated_api_key,
+                provider: normalized_provider,
             },
         );
 
@@ -2539,17 +2719,27 @@ impl FederationEngine {
         Ok(dto)
     }
 
-    pub async fn send_worker_login_input(
+    pub async fn submit_worker_login_session(
         &self,
         actor: &Actor,
         login_id: &str,
-        req: LoginSessionInputReq,
+        req: SubmitLoginSessionReq,
     ) -> FedResult<WorkerLoginSessionDto> {
         if !actor.is_human || actor.address.site != self.site_id() {
             return Err(FedError::Forbidden(
-                "Only active local humans may send login input".into(),
+                "Only active local humans may submit login credentials".into(),
             ));
         }
+        let validated_code = match req.code.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(raw) => Some(validate_oauth_submission_input(raw)?),
+            None if req.confirm => None,
+            None => {
+                return Err(FedError::BadRequest(
+                    "Either a valid authorization code / localhost callback URL or confirm=true is required".into(),
+                ));
+            }
+        };
+
         let is_admin = self.is_site_admin_async(actor).await?;
         let now = Utc::now();
         let (harness, dto, expired_events) = {
@@ -2557,11 +2747,12 @@ impl FederationEngine {
             let expired = AccountPoolRuntime::expire_stale_sessions_locked(&mut inner, now);
             let sess = inner
                 .sessions
-                .get(login_id)
+                .get_mut(login_id)
                 .ok_or_else(|| FedError::NotFound(format!("Login session '{login_id}' not found")))?;
             if !same_account_id(&sess.creator_address, &actor.address) && !is_admin {
                 return Err(FedError::Forbidden(
-                    "Only the login session creator or a site admin may send input".into(),
+                    "Only the login session creator or a site admin may submit login credentials"
+                        .into(),
                 ));
             }
             if !sess.is_active() {
@@ -2569,6 +2760,30 @@ impl FederationEngine {
                     "Login session '{login_id}' is no longer active (status: {})",
                     sess.status
                 )));
+            }
+            if sess.auth_method != "oauth" {
+                return Err(FedError::BadRequest(
+                    "Interactive OAuth submission is not valid for api_key login sessions".into(),
+                ));
+            }
+            if validated_code.is_some() {
+                if sess.code_submitted {
+                    return Err(FedError::conflict(
+                        "An authorization code has already been submitted for this login session",
+                    ));
+                }
+                sess.code_submitted = true;
+                if let Some(ch) = sess.challenge.as_mut() {
+                    ch.code_submitted = true;
+                    ch.awaiting_code = false;
+                }
+            } else {
+                if sess.confirm_submitted {
+                    return Err(FedError::conflict(
+                        "Browser confirmation has already been submitted for this login session",
+                    ));
+                }
+                sess.confirm_submitted = true;
             }
             (sess.harness.clone(), sess.to_dto(), expired)
         };
@@ -2583,13 +2798,17 @@ impl FederationEngine {
 
         self.account_pool.enqueue_command(
             &harness,
-            WorkerAccountCommand::LoginInput {
+            WorkerAccountCommand::SubmitLoginCode {
                 login_id: login_id.to_owned(),
-                text: req.text,
-                key: req.key,
-                cols: req.cols,
-                rows: req.rows,
+                code: validated_code,
+                confirm: req.confirm,
             },
+        );
+        self.publish_studio_event(
+            "worker_login_updated",
+            None,
+            None,
+            &serde_json::to_value(&dto).unwrap_or(Value::Null),
         );
         Ok(dto)
     }
@@ -2727,15 +2946,29 @@ impl FederationEngine {
             if sess.status == "pending" {
                 sess.status = "running".to_owned();
             }
-            sess.screen = Some(WorkerLoginScreenSnapshotDto {
-                cols: req.cols,
-                rows: req.rows,
-                visible_lines: req.visible_lines,
-                visible_text: req.visible_text,
-                cursor_row: req.cursor_row,
-                cursor_col: req.cursor_col,
-                title: req.title,
-                alt_screen: req.alt_screen,
+            let phase = match req.phase.trim() {
+                "device_code" => "device_code",
+                "oauth_code" => "oauth_code",
+                "verifying" => "verifying",
+                _ => "initializing",
+            }
+            .to_owned();
+            let sanitized_url = sanitize_worker_auth_url(req.auth_url);
+            let sanitized_code = sanitize_worker_device_code(req.device_code);
+            let prev_url = sess
+                .challenge
+                .as_ref()
+                .and_then(|c| c.auth_url.clone());
+            let prev_code = sess
+                .challenge
+                .as_ref()
+                .and_then(|c| c.device_code.clone());
+            sess.challenge = Some(WorkerLoginChallengeDto {
+                phase,
+                auth_url: sanitized_url.or(prev_url),
+                device_code: sanitized_code.or(prev_code),
+                awaiting_code: req.awaiting_code && !sess.code_submitted,
+                code_submitted: sess.code_submitted,
                 exited: req.exited,
             });
             (sess.cancel_requested || !sess.is_active(), sess.to_dto())
@@ -2920,13 +3153,22 @@ impl FederationEngine {
             .execute(&mut *tx)
             .await?;
         } else {
+            let init_policy = snapshot
+                .initial_local_policy
+                .as_deref()
+                .filter(|p| is_valid_slot_local_policy(p))
+                .unwrap_or("allow_borrow");
+            let init_teams_json = match snapshot.initial_team_ids.as_ref() {
+                Some(ids) if init_policy == "allow_team" => to_json(ids)?,
+                _ => "[]".to_owned(),
+            };
             sqlx::query(
                 "INSERT INTO fed_worker_accounts
                     (id, site_id, origin_site, worker_address, harness, owner_address,
                      custodian_address, label, account_fingerprint, health, remaining_pct,
                      reset_at, quota_hint, local_policy, team_ids_json, external_policy,
                      created_at, updated_at)
-                 VALUES ($1, $2, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11, 'allow_borrow', '[]', 'local_only', $12, $12)",
+                 VALUES ($1, $2, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11, $12, $13, 'local_only', $14, $14)",
             )
             .bind(&snapshot.target_slot_id)
             .bind(self.site_id())
@@ -2939,6 +3181,8 @@ impl FederationEngine {
             .bind(remaining_pct)
             .bind(&reset_at)
             .bind(&quota_hint)
+            .bind(init_policy)
+            .bind(&init_teams_json)
             .bind(&now_str)
             .execute(&mut *tx)
             .await?;
