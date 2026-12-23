@@ -308,6 +308,132 @@ export function parseHarnessFrame(frame: ThreadRunFrame): ParsedHarnessFrame {
       obj.params && typeof obj.params === 'object'
         ? (obj.params as Record<string, unknown>)
         : obj;
+    if (lower.startsWith('claude/')) {
+      const durMs = typeof obj.durationMs === 'number' ? obj.durationMs : null;
+      const durTag =
+        durMs !== null
+          ? durMs < 1000
+            ? ` · ${Math.round(durMs)}ms`
+            : ` · ${(durMs / 1000).toFixed(durMs < 10000 ? 1 : 0)}s`
+          : '';
+      if (lower === 'claude/turn.start') {
+        const sid = typeof obj.sessionId === 'string' ? obj.sessionId.slice(0, 8) : '';
+        const tid = typeof obj.turnId === 'string' ? obj.turnId.slice(0, 8) : '';
+        return {
+          type: 'harness/init',
+          summary: compactPreview(`claude turn ${tid || 'started'}${sid ? ` · session ${sid}` : ''}`),
+          parsed: obj,
+        };
+      }
+      if (lower === 'claude/step.start') {
+        const stepIdx = typeof obj.step === 'number' ? `#${obj.step}` : '';
+        const model = typeof obj.model === 'string' && obj.model ? ` · ${obj.model}` : '';
+        const effort = obj.effort !== undefined && obj.effort !== null ? ` · effort:${String(obj.effort)}` : '';
+        return {
+          type: 'harness/step',
+          summary: compactPreview(`step ${stepIdx}${model}${effort}`),
+          parsed: obj,
+        };
+      }
+      if (lower === 'claude/step.stop') {
+        const stepIdx = typeof obj.step === 'number' ? `#${obj.step}` : '';
+        const stopReason = typeof obj.stopReason === 'string' && obj.stopReason ? ` [${obj.stopReason}]` : '';
+        const usageObj =
+          obj.usage && typeof obj.usage === 'object'
+            ? (obj.usage as Record<string, unknown>)
+            : null;
+        const outTok =
+          usageObj && typeof usageObj.output_tokens === 'number'
+            ? ` · ${usageObj.output_tokens} out`
+            : '';
+        return {
+          type: 'harness/step',
+          summary: compactPreview(`step ${stepIdx}${stopReason}${outTok}${durTag}`),
+          parsed: obj,
+        };
+      }
+      if (lower === 'claude/thinking') {
+        const text = typeof obj.text === 'string' ? obj.text : '';
+        return {
+          type: 'harness/thought',
+          summary: compactPreview(`thinking${durTag}${text ? ` · ${text}` : ''}`),
+          parsed: obj,
+        };
+      }
+      if (lower === 'claude/text') {
+        const text = typeof obj.text === 'string' ? obj.text : '';
+        return {
+          type: 'harness/response',
+          summary: compactPreview(`response${durTag}${text ? ` · ${text}` : ''}`),
+          parsed: obj,
+        };
+      }
+      if (lower === 'claude/tool.start' || lower === 'claude/tool.end') {
+        const toolName = typeof obj.tool === 'string' && obj.tool ? obj.tool : 'tool';
+        const status = typeof obj.status === 'string' && obj.status ? obj.status : lower.endsWith('.start') ? 'running' : 'done';
+        const inputObj =
+          obj.input && typeof obj.input === 'object'
+            ? (obj.input as Record<string, unknown>)
+            : null;
+        const inputHint =
+          (inputObj &&
+            (['command', 'file_path', 'path', 'pattern', 'query', 'url', 'description']
+              .map((k) => inputObj[k])
+              .find((v) => typeof v === 'string' && v.trim()) as string | undefined)) ||
+          '';
+        const errHint =
+          typeof obj.deny === 'string' && obj.deny.trim()
+            ? obj.deny.trim()
+            : typeof obj.error === 'string' && obj.error.trim()
+              ? obj.error.trim()
+              : '';
+        return {
+          type: 'harness/tool',
+          summary: compactPreview(
+            `${toolName} [${status}]${durTag}${inputHint ? ` · ${inputHint}` : ''}${errHint ? ` · ${errHint}` : ''}`,
+          ),
+          parsed: obj,
+        };
+      }
+      if (lower === 'claude/subagent') {
+        const stype = typeof obj.subagentType === 'string' && obj.subagentType ? obj.subagentType : 'subagent';
+        const status = typeof obj.status === 'string' && obj.status ? obj.status : 'running';
+        const desc =
+          (typeof obj.description === 'string' && obj.description) ||
+          (typeof obj.text === 'string' && obj.text) ||
+          '';
+        return {
+          type: 'harness/tool',
+          summary: compactPreview(`subagent:${stype} [${status}]${desc ? ` · ${desc}` : ''}`),
+          parsed: obj,
+        };
+      }
+      if (lower === 'claude/compact') {
+        const status = typeof obj.status === 'string' && obj.status ? obj.status : 'done';
+        const trigger = typeof obj.trigger === 'string' && obj.trigger ? obj.trigger : 'auto';
+        return {
+          type: 'harness/compact',
+          summary: compactPreview(`compact [${status}] · ${trigger}${durTag}`),
+          parsed: obj,
+        };
+      }
+      if (lower === 'claude/turn.complete') {
+        const reason = typeof obj.reason === 'string' && obj.reason ? obj.reason : 'answer';
+        const usageObj =
+          obj.usage && typeof obj.usage === 'object'
+            ? (obj.usage as Record<string, unknown>)
+            : null;
+        const outTok =
+          usageObj && typeof usageObj.output_tokens === 'number'
+            ? ` · ${usageObj.output_tokens} out`
+            : '';
+        return {
+          type: 'harness/result',
+          summary: compactPreview(`[${reason}]${outTok}${durTag}`),
+          parsed: obj,
+        };
+      }
+    }
     if (lower === 'turn/started' || lower === 'thread/started') {
       return {
         type: 'harness/init',

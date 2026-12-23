@@ -146,6 +146,65 @@ describe('dshDevtools models', () => {
     expect(agyRespDelta.type).toBe('harness/response');
     expect(agyRespDelta.summary).toContain('streaming agy response');
 
+    const claudeToolEnd = parseHarnessFrame({
+      frameSeq: 5,
+      rawJson: JSON.stringify({
+        type: 'claude/tool.end',
+        id: 'toolu_1',
+        tool: 'Bash',
+        status: 'error',
+        durationMs: 1420,
+        input: { command: 'cargo test' },
+        error: 'exit code 101',
+      }),
+    });
+    expect(claudeToolEnd.type).toBe('harness/tool');
+    expect(claudeToolEnd.summary).toContain('Bash [error]');
+    expect(claudeToolEnd.summary).toContain('1.4s');
+    expect(claudeToolEnd.summary).toContain('cargo test');
+    expect(claudeToolEnd.summary).toContain('exit code 101');
+
+    const claudeThinking = parseHarnessFrame({
+      frameSeq: 6,
+      rawJson: JSON.stringify({
+        type: 'claude/thinking',
+        step: 0,
+        block: 0,
+        durationMs: 850,
+        text: 'Inspecting failing build target',
+      }),
+    });
+    expect(claudeThinking.type).toBe('harness/thought');
+    expect(claudeThinking.summary).toContain('850ms');
+    expect(claudeThinking.summary).toContain('Inspecting failing build target');
+
+    const claudeStepStop = parseHarnessFrame({
+      frameSeq: 7,
+      rawJson: JSON.stringify({
+        type: 'claude/step.stop',
+        step: 1,
+        stopReason: 'tool_use',
+        durationMs: 2100,
+        usage: { input_tokens: 120, output_tokens: 45 },
+      }),
+    });
+    expect(claudeStepStop.type).toBe('harness/step');
+    expect(claudeStepStop.summary).toContain('[tool_use]');
+    expect(claudeStepStop.summary).toContain('45 out');
+
+    const claudeComplete = parseHarnessFrame({
+      frameSeq: 8,
+      rawJson: JSON.stringify({
+        type: 'claude/turn.complete',
+        reason: 'answer',
+        durationMs: 5200,
+        usage: { output_tokens: 180 },
+      }),
+    });
+    expect(claudeComplete.type).toBe('harness/result');
+    expect(claudeComplete.summary).toContain('[answer]');
+    expect(claudeComplete.summary).toContain('180 out');
+
     const traceThread = {
       ...thread,
       items: [

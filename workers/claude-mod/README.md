@@ -67,9 +67,12 @@ credentials and sessions. Choose a profile appropriate for the worker's access l
 
 The Mod reports the interactive session ID and polls a private Unix socket.
 After the running checkpoint, the worker delivers each prompt once with a random
-ticket. The Mod matches the top-level `turn.start`, reports tool status, and returns
-only the matching `turn.complete` answer. The PTY is continuously drained. Screen
-contents, prompts and tool arguments are excluded from status events and raw frames.
+ticket. The Mod matches the top-level `turn.start`, streams redacted thinking/text
+progress (`turn.step`), tool arguments/duration/errors (`tool.call`), subagent and
+compaction activity, and token/context usage, and returns only the matching
+`turn.complete` answer. The worker emits v1 status events, structured `claude/*`
+debug frames, and real usage metrics while keeping raw PTY screen contents and
+prompts out of checkpoints and raw frames.
 
 A steer is acknowledged once Claude accepts it. Cancellation retracts an undelivered
 prompt or targets the matching native turn and retires the process. The shared pool

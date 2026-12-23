@@ -816,6 +816,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 session_id: "".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -834,6 +835,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "[NO_REPLY]".into(),
                 summary: "[NO_REPLY]".into(),
             },
@@ -1075,6 +1077,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 session_id: "s-ctx-1".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -1093,6 +1096,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "Acknowledged context.".into(),
                 summary: "Done".into(),
             },
@@ -1254,6 +1258,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     session_id: c.harness_binding.session_id.clone(),
                     raw_frames: vec![],
                     status_events: vec![],
+                    usage: None,
                 },
             )
             .await
@@ -1272,6 +1277,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     },
                     raw_frames: vec![],
                     status_events: vec![],
+                    usage: None,
                     final_text: format!("Hop turn #{executed} reply"),
                     summary: "Hop".into(),
                 },
@@ -1546,6 +1552,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
                 session_id: "".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -1560,6 +1567,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
                 session_id: "sid-sse-1".into(),
                 raw_frames: vec![r#"{"delta":"hello"}"#.into()],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -1828,6 +1836,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                 session_id: "".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -1851,6 +1860,16 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                     time: "2026-12-17T12:00:01Z".into(),
                     duration_ms: None,
                 }],
+                usage: Some(misakas::federation::types::WorkerUsageMetrics {
+                    input_tokens: 1200,
+                    cached_input_tokens: 4800,
+                    output_tokens: 180,
+                    reasoning_tokens: 40,
+                    context_used_tokens: 6180,
+                    context_limit_tokens: 200_000,
+                    cost_usd: 0.015,
+                    tokens_per_sec: Some(42.5),
+                }),
             },
         )
         .await
@@ -1893,6 +1912,16 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                     time: "".into(),
                     duration_ms: Some(512),
                 }],
+                usage: Some(misakas::federation::types::WorkerUsageMetrics {
+                    input_tokens: 1500,
+                    cached_input_tokens: 5200,
+                    output_tokens: 340,
+                    reasoning_tokens: 80,
+                    context_used_tokens: 7040,
+                    context_limit_tokens: 200_000,
+                    cost_usd: 0.024,
+                    tokens_per_sec: Some(55.0),
+                }),
                 final_text: "All tests passed.".into(),
                 summary: "Done".into(),
             },
@@ -1923,6 +1952,11 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     assert_eq!(evs[0]["id"], "agy-step-1");
     assert_eq!(evs[0]["status"], "done");
     assert_eq!(evs[0]["durationMs"], 512);
+    assert_eq!(done_run["usage"]["inputTokens"], 1500);
+    assert_eq!(done_run["usage"]["cachedInputTokens"], 5200);
+    assert_eq!(done_run["usage"]["outputTokens"], 340);
+    assert_eq!(done_run["usage"]["contextUsedTokens"], 7040);
+    assert_eq!(done_run["usage"]["contextLimitTokens"], 200_000);
 
     for h in handles {
         h.abort();
@@ -2098,6 +2132,7 @@ async fn finish_mailbox_turn(worker: &WorkerClient, turn: &ClaimedTurn, text: &s
                 session_id: session_id.clone(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -2120,6 +2155,7 @@ async fn finish_mailbox_turn(worker: &WorkerClient, turn: &ClaimedTurn, text: &s
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: text.into(),
                 summary: text.into(),
             },
@@ -2982,6 +3018,7 @@ async fn exercise_studio_worker_replacement(managed: bool, cancel: bool) {
                 session_id: first.harness_binding.session_id.clone(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -3085,6 +3122,7 @@ async fn exercise_studio_worker_replacement(managed: bool, cancel: bool) {
                     session_id: first.harness_binding.session_id.clone(),
                     raw_frames: vec![],
                     status_events: vec![],
+                    usage: None,
                 },
             )
             .await,

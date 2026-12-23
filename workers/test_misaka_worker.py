@@ -1763,6 +1763,76 @@ class TestWorkerClaimLoopIntegration(unittest.TestCase):
             self.assertIsNone(res)
             self.assertIsNone(handle.checkpointer)
 
+    def test_usage_metrics_checkpoint_running_and_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = mw.WorkerConfig(
+                harness_name="claude-code",
+                worker_id="w-claude",
+                server_url="http://127.0.0.1:0",
+                workspaces_dir=td,
+            )
+            claimed = _sample_claimed_turn(
+                attempt_id="att-usage", harness="claude-code", session_id="sid-u"
+            )
+            sent: list[dict] = []
+
+            class CaptureClient(mw.WorkerClient):
+                def __init__(self) -> None:
+                    super().__init__("http://127.0.0.1:0")
+
+                def checkpoint(self, attempt_id, req=None, *, raw_body=None):
+                    payload = json.loads(raw_body) if raw_body is not None else req
+                    sent.append(payload)
+                    return {
+                        "state": payload["state"],
+                        "last_checkpoint_seq": payload["checkpoint_seq"],
+                        "cancel_requested": False,
+                        "steers": [],
+                    }
+
+            class UsageAdapter:
+                harness_name = "claude-code"
+                supports_steer = False
+
+                def execute_turn(self, ctx: mw.TurnContext) -> mw.TurnResult:
+                    self.assertTrue_ok = ctx.enter_running()
+                    ctx.update_usage(
+                        mw.make_usage_metrics(
+                            input_tokens=400,
+                            cached_input_tokens=1600,
+                            output_tokens=80,
+                            context_used_tokens=2080,
+                            context_limit_tokens=200000,
+                            cost_usd=0.012,
+                            tokens_per_sec=40.0,
+                        )
+                    )
+                    ctx.checkpointer.checkpoint_loop_tick()
+                    return mw.TurnResult(
+                        state="completed",
+                        final_text="ok",
+                        harness_binding=ctx.make_binding("sid-u"),
+                        usage=mw.make_usage_metrics(
+                            input_tokens=500,
+                            cached_input_tokens=2000,
+                            output_tokens=150,
+                            context_used_tokens=2650,
+                            context_limit_tokens=200000,
+                            cost_usd=0.02,
+                            tokens_per_sec=50.0,
+                        ),
+                    )
+
+            mw.execute_claimed_attempt(cfg, CaptureClient(), claimed, UsageAdapter())
+            running_with_usage = [
+                p for p in sent if p["state"] == "running" and p.get("usage") is not None
+            ]
+            self.assertEqual(len(running_with_usage), 1)
+            self.assertEqual(running_with_usage[0]["usage"]["inputTokens"], 400)
+            self.assertEqual(sent[-1]["state"], "completed")
+            self.assertEqual(sent[-1]["usage"]["outputTokens"], 150)
+            self.assertEqual(sent[-1]["usage"]["contextUsedTokens"], 2650)
+
 
 if __name__ == "__main__":
     unittest.main()

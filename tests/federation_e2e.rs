@@ -1214,6 +1214,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                     session_id: "".into(),
                     raw_frames: vec![],
                     status_events: vec![],
+                    usage: None,
                 }
             )
             .await
@@ -1264,6 +1265,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                 session_id: "".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -1280,6 +1282,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
         },
         raw_frames: vec![r#"{"step":1}"#.into()],
         status_events: vec![],
+        usage: None,
         final_text: "Answer to first prompt".into(),
         summary: "Done".into(),
     };
@@ -1331,6 +1334,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                 session_id: "t-1".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -1359,6 +1363,7 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
                 session_id: "t-1".into(),
                 raw_frames: vec!["non-json diagnostic stderr line".into()],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -2569,6 +2574,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                 session_id: "".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -2594,6 +2600,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                 session_id: "sid-rev-1".into(),
                 raw_frames: vec!["frame-1".into()],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -2622,6 +2629,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "See misaka-file://out.txt and ignore `misaka-file://code.txt` and bad misaka-file://../escape.txt".into(),
                 summary: "Done with artifact".into(),
             },

@@ -1124,6 +1124,32 @@ fn update_lp_status_events(hasher: &mut Sha256, status_events: &[WorkerStatusEve
     }
 }
 
+fn update_lp_usage(hasher: &mut Sha256, usage: Option<&crate::federation::types::WorkerUsageMetrics>) {
+    let Some(u) = usage else {
+        return;
+    };
+    update_lp_str(hasher, "usage_v1");
+    hasher.update(u.input_tokens.to_be_bytes());
+    hasher.update(u.cached_input_tokens.to_be_bytes());
+    hasher.update(u.output_tokens.to_be_bytes());
+    hasher.update(u.reasoning_tokens.to_be_bytes());
+    hasher.update(u.context_used_tokens.to_be_bytes());
+    hasher.update(u.context_limit_tokens.to_be_bytes());
+    let cost_bits = if u.cost_usd.is_finite() && u.cost_usd > 0.0 {
+        u.cost_usd.to_bits()
+    } else {
+        0.0f64.to_bits()
+    };
+    hasher.update(cost_bits.to_be_bytes());
+    match u.tokens_per_sec.filter(|v| v.is_finite() && *v > 0.0) {
+        Some(tps) => {
+            hasher.update([1u8]);
+            hasher.update(tps.to_bits().to_be_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
 /// Canonical length-prefixed checkpoint digest (`checkpoint_hash(req)`) for idempotent replay (§5.2).
 pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
     let mut hasher = Sha256::new();
@@ -1133,6 +1159,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             session_id,
             raw_frames,
             status_events,
+            usage,
             ..
         } => {
             update_lp_str(&mut hasher, "running");
@@ -1140,12 +1167,14 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             update_lp_str(&mut hasher, session_id);
             update_lp_frames(&mut hasher, raw_frames);
             update_lp_status_events(&mut hasher, status_events);
+            update_lp_usage(&mut hasher, usage.as_ref());
         }
         CheckpointRequest::Completed {
             checkpoint_seq,
             harness_binding,
             raw_frames,
             status_events,
+            usage,
             final_text,
             summary,
             ..
@@ -1155,6 +1184,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             harness_binding,
             raw_frames,
             status_events,
+            usage,
             final_text,
             summary,
             ..
@@ -1164,6 +1194,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             harness_binding,
             raw_frames,
             status_events,
+            usage,
             final_text,
             summary,
             ..
@@ -1178,6 +1209,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             update_lp_str(&mut hasher, final_text);
             update_lp_str(&mut hasher, summary);
             update_lp_status_events(&mut hasher, status_events);
+            update_lp_usage(&mut hasher, usage.as_ref());
         }
         CheckpointRequest::SessionLost {
             checkpoint_seq,
@@ -1379,6 +1411,7 @@ mod tests {
             session_id: "s1".into(),
             raw_frames: vec!["line1".into()],
             status_events: vec![],
+            usage: None,
         };
         let r2 = CheckpointRequest::Running {
             checkpoint_seq: 1,
@@ -1387,6 +1420,7 @@ mod tests {
             session_id: "s1".into(),
             raw_frames: vec!["line1".into()],
             status_events: vec![],
+            usage: None,
         };
         assert_eq!(checkpoint_hash(&r1), checkpoint_hash(&r2));
 
@@ -1401,9 +1435,36 @@ mod tests {
             },
             raw_frames: vec![],
             status_events: vec![],
+            usage: None,
             final_text: "hi".into(),
             summary: "ok".into(),
         };
         assert_ne!(checkpoint_hash(&r1), checkpoint_hash(&c1));
+
+        let c2 = CheckpointRequest::Completed {
+            checkpoint_seq: 2,
+            acked_steer_seq: 0,
+            harness_binding: HarnessBinding {
+                session_id: "s1".into(),
+                harness: "codex".into(),
+                worker_id: "w1".into(),
+                permission: "full-access".into(),
+            },
+            raw_frames: vec![],
+            status_events: vec![],
+            usage: Some(crate::federation::types::WorkerUsageMetrics {
+                input_tokens: 100,
+                cached_input_tokens: 500,
+                output_tokens: 50,
+                reasoning_tokens: 0,
+                context_used_tokens: 650,
+                context_limit_tokens: 200_000,
+                cost_usd: 0.01,
+                tokens_per_sec: Some(40.0),
+            }),
+            final_text: "hi".into(),
+            summary: "ok".into(),
+        };
+        assert_ne!(checkpoint_hash(&c1), checkpoint_hash(&c2));
     }
 }

@@ -983,8 +983,30 @@ pub struct WorkerStatusEvent {
     pub duration_ms: Option<u64>,
 }
 
+/// Optional real token, context window, and cost usage reported by a harness worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerUsageMetrics {
+    #[serde(default, alias = "input_tokens")]
+    pub input_tokens: u64,
+    #[serde(default, alias = "cached_input_tokens")]
+    pub cached_input_tokens: u64,
+    #[serde(default, alias = "output_tokens")]
+    pub output_tokens: u64,
+    #[serde(default, alias = "reasoning_tokens")]
+    pub reasoning_tokens: u64,
+    #[serde(default, alias = "context_used_tokens")]
+    pub context_used_tokens: u64,
+    #[serde(default, alias = "context_limit_tokens")]
+    pub context_limit_tokens: u64,
+    #[serde(default, alias = "cost_usd")]
+    pub cost_usd: f64,
+    #[serde(default, alias = "tokens_per_sec", skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
+}
+
 /// Tagged-union worker checkpoint request (`POST /fed/v1/worker/attempts/{attempt_id}/checkpoint`, §5.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum CheckpointRequest {
     Running {
@@ -995,6 +1017,8 @@ pub enum CheckpointRequest {
         raw_frames: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         status_events: Vec<WorkerStatusEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<WorkerUsageMetrics>,
     },
     Completed {
         checkpoint_seq: u64,
@@ -1003,6 +1027,8 @@ pub enum CheckpointRequest {
         raw_frames: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         status_events: Vec<WorkerStatusEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<WorkerUsageMetrics>,
         final_text: String,
         summary: String,
     },
@@ -1013,6 +1039,8 @@ pub enum CheckpointRequest {
         raw_frames: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         status_events: Vec<WorkerStatusEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<WorkerUsageMetrics>,
         final_text: String,
         summary: String,
     },
@@ -1023,6 +1051,8 @@ pub enum CheckpointRequest {
         raw_frames: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         status_events: Vec<WorkerStatusEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<WorkerUsageMetrics>,
         final_text: String,
         summary: String,
     },
@@ -1615,9 +1645,11 @@ mod tests {
             session_id: "".into(),
             raw_frames: vec![],
             status_events: vec![],
+            usage: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["state"], "running");
+        assert!(v.get("usage").is_none());
         let parsed: CheckpointRequest = serde_json::from_value(v).unwrap();
         assert_eq!(parsed, req);
 
@@ -1632,11 +1664,22 @@ mod tests {
             },
             raw_frames: vec!["{}".into()],
             status_events: vec![],
+            usage: Some(WorkerUsageMetrics {
+                input_tokens: 1200,
+                cached_input_tokens: 8000,
+                output_tokens: 350,
+                reasoning_tokens: 0,
+                context_used_tokens: 9550,
+                context_limit_tokens: 200_000,
+                cost_usd: 0.042,
+                tokens_per_sec: Some(58.5),
+            }),
             final_text: "done".into(),
             summary: "done".into(),
         };
         let tv = serde_json::to_value(&term).unwrap();
         assert_eq!(tv["state"], "completed");
+        assert_eq!(tv["usage"]["inputTokens"], 1200);
         let t_parsed: CheckpointRequest = serde_json::from_value(tv).unwrap();
         assert_eq!(t_parsed, term);
     }
