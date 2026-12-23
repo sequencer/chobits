@@ -9,6 +9,7 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from 'react';
+import { durationModerate01 } from '@carbon/motion';
 import {
   Streamdown,
   defaultComponents,
@@ -424,15 +425,6 @@ const MARKDOWN_COMPONENTS: Components = {
                 #{seq}
               </a>
             </span>
-            {ctx.hasOpenChain && (
-              <button
-                type="button"
-                className="dl-chain-pill is-visible"
-                onClick={() => ctx.callbacksRef.current.onOpenChain?.(seq)}
-              >
-                {ctx.openChainLabel ?? 'View chain'}
-              </button>
-            )}
           </div>
           {hasBody && <div className="dl-inline-quote-text">{children}</div>}
         </div>
@@ -564,7 +556,14 @@ export function MarkdownBody({
 
   const effectiveMode = mode ?? (isStreaming ? 'streaming' : 'static');
   const animatedConfig = useMemo(
-    () => (isStreaming ? ({ animation: 'fadeIn', duration: 140, sep: 'word' } as const) : false),
+    () =>
+      isStreaming
+        ? ({
+            animation: 'fadeIn',
+            duration: Number.parseInt(durationModerate01, 10),
+            sep: 'word',
+          } as const)
+        : false,
     [isStreaming],
   );
 

@@ -2,9 +2,10 @@ import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
   Breadcrumb,
   BreadcrumbItem,
-  ContentSwitcher,
   IconButton,
-  Switch,
+  Tab,
+  TabList,
+  Tabs,
 } from '@carbon/react';
 import {
   ArrowUp,
@@ -512,25 +513,21 @@ export function FileBrowser({
       </div>
 
       <div className="cb-browser-switcher">
-        <ContentSwitcher
-          size="sm"
+        <Tabs
           selectedIndex={browserTab === 'files' ? 0 : 1}
-          onChange={({ name }) => {
-            if (name === 'files' || name === 'changes') {
-              setBrowserTab(name);
-            }
+          onChange={({ selectedIndex }) => {
+            setBrowserTab(selectedIndex === 1 ? 'changes' : 'files');
           }}
         >
-          <Switch name="files" text={`${t('filesTabFiles')} (${files.length})`} />
-          <Switch
-            name="changes"
-            text={
-              visibleChanges.length > 0
+          <TabList aria-label={t('filesTabFiles')} size="sm">
+            <Tab>{`${t('filesTabFiles')} (${files.length})`}</Tab>
+            <Tab>
+              {visibleChanges.length > 0
                 ? `${t('filesTabChanges')} (${visibleChanges.length})`
-                : t('filesTabChanges')
-            }
-          />
-        </ContentSwitcher>
+                : t('filesTabChanges')}
+            </Tab>
+          </TabList>
+        </Tabs>
       </div>
 
       <div className="cb-file-toolbar" role="toolbar" aria-label={t('filesTabFiles')}>

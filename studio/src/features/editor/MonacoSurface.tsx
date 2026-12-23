@@ -446,6 +446,8 @@ export function MonacoCompareSurface({
       ),
       originalEditable: false,
       renderSideBySide: initialRef.current.sideBySide,
+      useInlineViewWhenSpaceIsLimited: true,
+      renderSideBySideInlineBreakpoint: 560,
       hideUnchangedRegions: { enabled: true },
     });
     editorRef.current = made;

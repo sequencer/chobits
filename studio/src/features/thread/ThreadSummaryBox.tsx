@@ -3,7 +3,6 @@ import {
   Button,
   IconButton,
   Layer,
-  Tag,
   TextArea,
   Tile,
 } from '@carbon/react';
@@ -261,9 +260,7 @@ export function ThreadSummaryBox({ thread }: ThreadSummaryBoxProps) {
         <div className="cb-summary-head">
           <div className="cb-summary-head-left">
             <strong className="cb-summary-heading">{t('summaryTitle')}</strong>
-            <Tag type="blue" size="sm">
-              {t('summaryAutoBadge')}
-            </Tag>
+            <span className="cb-summary-badge">{t('summaryAutoBadge')}</span>
             {updatedLabel && (
               <span className="cb-summary-updated">
                 {t('summaryUpdatedAt', { time: updatedLabel })}

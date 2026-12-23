@@ -1,3 +1,4 @@
+@use '@carbon/react/scss/motion' as *;
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 
@@ -37,6 +38,13 @@
   gap: $spacing-02;
   @include type.type-style('heading-compact-01');
   color: var(--cds-text-primary);
+  min-width: 0;
+}
+
+.cb-wb-card-title-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   min-width: 0;
 }
 
@@ -88,6 +96,17 @@
   justify-content: space-between;
   gap: $spacing-03;
   min-width: 0;
+}
+
+.cb-wb-row-between > .cds--btn {
+  max-inline-size: 100%;
+  min-inline-size: 0;
+}
+
+.cb-wb-row-between .cb-row-inline {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cb-wb-row-wrap {
@@ -259,7 +278,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: background-color 80ms ease, color 80ms ease, border-color 80ms ease;
+  transition:
+    background-color $duration-fast-01 motion(standard, productive),
+    color $duration-fast-01 motion(standard, productive),
+    border-color $duration-fast-01 motion(standard, productive);
 }
 
 .cb-wb-toc-link:hover {
@@ -395,8 +417,12 @@
 
 .cb-wb-breakdown-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: $spacing-02 $spacing-03;
+
+  @container gl-right (min-width: 25rem) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .cb-wb-breakdown-item {
@@ -580,11 +606,13 @@
 }
 
 .cb-dt-switcher {
-  min-width: 11rem;
+  width: auto;
+  min-width: 0;
 }
 
 .cb-dt-net-switcher {
-  min-width: 14rem;
+  width: auto;
+  min-width: 0;
 }
 
 .cb-dt-search-box {

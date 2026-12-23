@@ -1,3 +1,4 @@
+@use '@carbon/react/scss/motion' as *;
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 
@@ -60,7 +61,9 @@
   border-top: 2px solid transparent;
   background: var(--cds-layer-01);
   color: var(--cds-text-secondary);
-  transition: background-color 70ms ease, color 70ms ease;
+  transition:
+    background-color $duration-fast-01 motion(standard, productive),
+    color $duration-fast-01 motion(standard, productive);
 }
 
 .cb-editor-tab:hover {
@@ -490,8 +493,34 @@
 }
 
 .cb-browser-switcher {
-  padding: $spacing-03 $spacing-03 $spacing-02;
+  padding: 0;
+  border-bottom: 1px solid var(--cds-border-subtle-01);
   flex-shrink: 0;
+}
+
+.cb-browser-switcher .cds--tabs {
+  inline-size: 100%;
+}
+
+.cb-browser-switcher .cds--tab--list {
+  inline-size: 100%;
+}
+
+.cb-browser-switcher .cds--tabs__nav-item {
+  flex: 1 1 0%;
+  min-inline-size: 0;
+}
+
+.cb-browser-switcher .cds--tabs__nav-link {
+  inline-size: 100%;
+  max-inline-size: none;
+  padding-inline: $spacing-03;
+  justify-content: center;
+  text-align: center;
+}
+
+.cb-browser-switcher .cds--tab--overflow-nav-button {
+  display: none;
 }
 
 .cb-file-toolbar {
@@ -542,7 +571,7 @@
   cursor: pointer;
   white-space: nowrap;
   border-left: 2px solid transparent;
-  transition: background-color 70ms ease;
+  transition: background-color $duration-fast-01 motion(standard, productive);
 }
 
 .cb-file-tree-row:hover {
@@ -605,7 +634,7 @@
   height: 1rem;
   flex-shrink: 0;
   color: var(--cds-icon-secondary);
-  transition: transform 90ms ease;
+  transition: transform $duration-fast-02 motion(standard, productive);
 }
 
 .cb-file-tree-row[aria-expanded='true'] .cb-file-tree-twisty {
@@ -639,7 +668,7 @@
   align-items: center;
   flex-shrink: 0;
   opacity: 0;
-  transition: opacity 70ms ease;
+  transition: opacity $duration-fast-01 motion(standard, productive);
 }
 
 .cb-file-tree-row:hover .cb-file-tree-more,
@@ -722,7 +751,15 @@
   display: inline-flex;
   align-items: center;
   margin-left: auto;
+  flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
+}
+
+.cb-branch-slot > .cds--popover-container {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .cb-branch-trigger {
@@ -730,7 +767,8 @@
   align-items: center;
   gap: $spacing-02;
   min-height: 1.5rem;
-  max-width: 10rem;
+  min-width: 0;
+  max-width: 100%;
   padding: 0 $spacing-02;
   border: none;
   background: transparent;

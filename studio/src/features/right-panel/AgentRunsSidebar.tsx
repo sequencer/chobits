@@ -3,12 +3,13 @@ import {
   Accordion,
   AccordionItem,
   Button,
-  ContentSwitcher,
   InlineNotification,
   Layer,
   Select,
   SelectItem,
-  Switch,
+  Tab,
+  TabList,
+  Tabs,
   Tag,
   TextInput,
   Tile,
@@ -524,14 +525,17 @@ export function AgentRunsSidebar({ thread }: AgentRunsSidebarProps) {
           </div>
         </div>
 
-        <ContentSwitcher
-          size="sm"
+        <Tabs
           selectedIndex={timelineMode === 'total' ? 0 : 1}
-          onChange={({ index }) => setTimelineMode(index === 1 ? 'delta' : 'total')}
+          onChange={({ selectedIndex }) =>
+            setTimelineMode(selectedIndex === 1 ? 'delta' : 'total')
+          }
         >
-          <Switch name="total" text={tp('dshModeTotal')} />
-          <Switch name="delta" text={tp('dshModeDelta')} />
-        </ContentSwitcher>
+          <TabList aria-label={tp('dshTimelineTitle')} size="sm">
+            <Tab>{tp('dshModeTotal')}</Tab>
+            <Tab>{tp('dshModeDelta')}</Tab>
+          </TabList>
+        </Tabs>
 
         {timelineBarData.length > 0 && (
           <div className="cb-wb-chart-box">

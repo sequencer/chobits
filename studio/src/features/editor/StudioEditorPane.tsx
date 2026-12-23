@@ -268,9 +268,16 @@ export function StudioEditorPane({
   };
 
   useEffect(() => {
-    tabStripRef.current
-      ?.querySelector('.cb-editor-tab[data-selected]')
-      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const strip = tabStripRef.current;
+    const activeTab = strip?.querySelector<HTMLElement>('.cb-editor-tab[data-selected]');
+    if (!strip || !activeTab) return;
+    const tabLeft = activeTab.offsetLeft;
+    const tabRight = tabLeft + activeTab.offsetWidth;
+    if (tabLeft < strip.scrollLeft) {
+      strip.scrollLeft = tabLeft;
+    } else if (tabRight > strip.scrollLeft + strip.clientWidth) {
+      strip.scrollLeft = tabRight - strip.clientWidth;
+    }
   }, [activePath]);
 
   useEffect(() => {

@@ -1,15 +1,16 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
+  type FocusEvent,
   type KeyboardEvent,
 } from 'react';
 import {
   Button,
-  ContentSwitcher,
   DismissibleTag,
   IconButton,
   InlineNotification,
@@ -17,7 +18,6 @@ import {
   OperationalTag,
   Popover,
   PopoverContent,
-  Switch,
   Tag,
 } from '@carbon/react';
 import {
@@ -29,14 +29,21 @@ import {
   Flash,
   NotificationOff,
   Quotes,
+  Return,
   SendAlt,
-  View,
-  ViewOff,
 } from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
-import { IdentityBadge } from '../../components/IdentityBadge';
-import { useI18n, useSliceT } from '../../i18n/index';
+import {
+  MentionCompletionMenu,
+  useMentionCompletionWizard,
+} from '../../components/MentionCompletionWizard';
+import {
+  GhostMirrorOverlay,
+  useGhostWordCompletion,
+  type GhostWordCompletionBinding,
+} from '../../components/useGhostWordCompletion';
+import { useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import {
   formatMentionHandle,
@@ -46,6 +53,12 @@ import {
   prettifyComposerText,
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
+import {
+  findBlockIndexAtOffset,
+  replaceBlockInDraft,
+  splitMarkdownBlocks,
+  type LiveMarkdownBlock,
+} from '../../lib/liveMarkdownBlocks';
 import { MarkdownBody } from '../../lib/markdownLite';
 import {
   extractPlainSnippet,
@@ -79,10 +92,12 @@ function formatByteSize(text: string): string {
   return `${kb.toFixed(1)} KB`;
 }
 
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
 export function Composer({ thread }: ComposerProps) {
   const {
     viewer,
-    identities,
     filesByThread,
     composerDraftByThread,
     composerAttachmentsByThread,
@@ -105,18 +120,22 @@ export function Composer({ thread }: ComposerProps) {
     submitPost,
     openProjectDashboard,
     openAttachmentInEditor,
+    threadFocusSeq,
     setThreadFocusSeq,
-    spawnAndOpenAgentProfile,
   } = useStudio();
-  const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
 
   const access = getThreadAccess(thread);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const capsuleRef = useRef<HTMLDivElement | null>(null);
+  const ghostCompletionRef = useRef<GhostWordCompletionBinding | null>(null);
+  const isComposingRef = useRef(false);
+  const pointerDownInCapsuleRef = useRef(false);
+  const pendingLocalCaretRef = useRef<number | null>(null);
 
-  const [editorMode, setEditorMode] = useState<'write' | 'preview'>('write');
-  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [activeBlockIndex, setActiveBlockIndex] = useState<number>(0);
+  const [isEditorFocused, setIsEditorFocused] = useState<boolean>(false);
+  const [composingRawOverride, setComposingRawOverride] = useState<string | null>(null);
   const [attachOpen, setAttachOpen] = useState(false);
   const [silentMode, setSilentMode] = useState(false);
 
@@ -128,28 +147,147 @@ export function Composer({ thread }: ComposerProps) {
   const workspaceFiles = filesByThread[thread.id] ?? [];
   const skippedMap = skippedWakeByThread[thread.id];
 
+  const blocks = useMemo(() => splitMarkdownBlocks(draft), [draft]);
+  const clampedActiveIndex = Math.min(
+    Math.max(0, activeBlockIndex),
+    blocks.length - 1,
+  );
+  const activeBlock: LiveMarkdownBlock = blocks[clampedActiveIndex]!;
+  const isDraftEmpty = draft.trim().length === 0;
+  // When empty or actively focused, render the active block as editable textarea;
+  // when blurred with content, render all non-empty blocks via Streamdown and keep a dormant textarea for focus hooks.
+  const showActiveBlockAsTextarea = isDraftEmpty || isEditorFocused;
+  const activeTextareaValue = composingRawOverride ?? activeBlock.raw;
+  const isActiveCodeFence = /^\s*(`{3,}|~{3,}|\$\$)/.test(activeTextareaValue);
+
+  const applyActiveBlockText = useCallback(
+    (nextBlockRaw: string, localCursor?: number) => {
+      const { nextDraft, nextGlobalOffset } = replaceBlockInDraft(
+        draft,
+        activeBlock,
+        nextBlockRaw,
+      );
+      if (isComposingRef.current) {
+        setComposingRawOverride(nextBlockRaw);
+        setComposerDraft(thread.id, nextDraft);
+        return;
+      }
+      setComposingRawOverride(null);
+      const globalPos = nextGlobalOffset(localCursor ?? nextBlockRaw.length);
+      const nextBlocks = splitMarkdownBlocks(nextDraft);
+      const nextIdx = findBlockIndexAtOffset(nextBlocks, globalPos);
+      const targetBlock = nextBlocks[nextIdx]!;
+      const nextLocalPos = Math.max(
+        0,
+        Math.min(globalPos - targetBlock.start, targetBlock.raw.length),
+      );
+      setActiveBlockIndex(nextIdx);
+      pendingLocalCaretRef.current = nextLocalPos;
+      setComposerDraft(thread.id, nextDraft);
+    },
+    [activeBlock, draft, setComposerDraft, thread.id],
+  );
+
+  const mentionWizard = useMentionCompletionWizard({
+    text: activeTextareaValue,
+    onChangeText: (nextBlockValue) => applyActiveBlockText(nextBlockValue),
+    textareaRef,
+    anchorContainerRef: capsuleRef,
+    placement: 'above-container',
+    originThread: thread,
+    active: access.canTalk && threadFocusSeq === null,
+    onBeforeOpen: () => {
+      ghostCompletionRef.current?.clearGhost();
+      setAttachOpen(false);
+      setIsEditorFocused(true);
+    },
+    onCaretRestored: () => {
+      ghostCompletionRef.current?.handleSelect();
+    },
+  });
+
+  const ghostCompletion = useGhostWordCompletion({
+    text: activeTextareaValue,
+    viewerScope: viewer,
+    textareaRef,
+    disabled:
+      mentionWizard.isOpen ||
+      mentionWizard.spawningAgent ||
+      attachOpen ||
+      !showActiveBlockAsTextarea ||
+      threadFocusSeq !== null,
+    onApplyText: (nextBlockValue, nextLocalCursor) => {
+      applyActiveBlockText(nextBlockValue, nextLocalCursor);
+      mentionWizard.scheduleCaret(nextLocalCursor);
+    },
+  });
+  ghostCompletionRef.current = ghostCompletion;
+
   const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (!showActiveBlockAsTextarea) {
+      el.style.height = '0px';
+      return;
+    }
     el.style.height = '32px';
-    const nextHeight = Math.min(192, Math.max(32, el.scrollHeight));
+    const nextHeight = Math.min(208, Math.max(32, el.scrollHeight));
     el.style.height = `${nextHeight}px`;
-  }, []);
+  }, [showActiveBlockAsTextarea]);
 
   useEffect(() => {
-    setEditorMode('write');
-    setMentionQuery(null);
+    setActiveBlockIndex(0);
+    setIsEditorFocused(false);
+    setComposingRawOverride(null);
+    isComposingRef.current = false;
+    pendingLocalCaretRef.current = null;
+    mentionWizard.closeReset();
     setAttachOpen(false);
     setSilentMode(false);
+    // Reset local composer UI state when switching threads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [thread.id]);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     syncTextareaHeight();
-  }, [draft, editorMode, syncTextareaHeight]);
+    const el = textareaRef.current;
+    if (!el || !showActiveBlockAsTextarea) return;
+    if (
+      isEditorFocused &&
+      typeof document !== 'undefined' &&
+      document.activeElement !== el
+    ) {
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+    }
+    if (pendingLocalCaretRef.current !== null) {
+      const pos = Math.max(
+        0,
+        Math.min(pendingLocalCaretRef.current, el.value.length),
+      );
+      pendingLocalCaretRef.current = null;
+      try {
+        el.setSelectionRange(pos, pos);
+      } catch {
+        // Ignore non-interactive SSR / synthetic environments
+      }
+      ghostCompletionRef.current?.handleSelect();
+    }
+  }, [
+    activeTextareaValue,
+    clampedActiveIndex,
+    isEditorFocused,
+    showActiveBlockAsTextarea,
+    syncTextareaHeight,
+  ]);
 
   useEffect(() => {
     if ((replyTarget || pendingQuotes.length > 0) && access.canTalk) {
-      setEditorMode('write');
+      setIsEditorFocused(true);
+      setActiveBlockIndex(Math.max(0, blocks.length - 1));
       const el = textareaRef.current;
       if (el) {
         try {
@@ -159,19 +297,25 @@ export function Composer({ thread }: ComposerProps) {
         }
       }
     }
-  }, [replyTarget?.seq, replyTarget?.quoteText, pendingQuotes.length, access.canTalk]);
+  }, [
+    replyTarget?.seq,
+    replyTarget?.quoteText,
+    pendingQuotes.length,
+    access.canTalk,
+    blocks.length,
+  ]);
 
   useEffect(() => {
-    if (!attachOpen && mentionQuery === null) return;
+    if (!attachOpen && !mentionWizard.isOpen) return;
     const handleDocClick = (e: MouseEvent) => {
       if (capsuleRef.current && !capsuleRef.current.contains(e.target as Node)) {
         setAttachOpen(false);
-        setMentionQuery(null);
+        mentionWizard.closeReset();
       }
     };
     document.addEventListener('mousedown', handleDocClick);
     return () => document.removeEventListener('mousedown', handleDocClick);
-  }, [attachOpen, mentionQuery]);
+  }, [attachOpen, mentionWizard]);
 
   const maxPostSeq = useMemo(() => {
     let max = 0;
@@ -180,36 +324,6 @@ export function Composer({ thread }: ComposerProps) {
     }
     return max;
   }, [thread.items]);
-
-  const activeAgentCount = useMemo(
-    () =>
-      identities.filter(
-        (id) => id.kind === 'agent' && !id.archived && id.status !== 'archived',
-      ).length,
-    [identities],
-  );
-
-  const mentionMatches = useMemo(() => {
-    if (mentionQuery === null) return [];
-    const q = mentionQuery.toLowerCase();
-    const participantAddrs = new Set(
-      thread.participants.filter((p) => p.subscribed).map((p) => p.address),
-    );
-    const filtered = identities.filter(
-      (id) =>
-        !(id.kind === 'agent' && (id.archived || id.status === 'archived')) &&
-        (id.address.toLowerCase().includes(q) ||
-          id.displayName.toLowerCase().includes(q) ||
-          (id.model ?? '').toLowerCase().includes(q)),
-    );
-    const rank = (id: (typeof identities)[number]) => {
-      if (id.kind === 'agent' && id.originThreadId === thread.id) return 0;
-      if (id.kind === 'agent' && participantAddrs.has(id.address)) return 1;
-      if (id.kind === 'agent') return 2;
-      return 3;
-    };
-    return [...filtered].sort((a, b) => rank(a) - rank(b));
-  }, [identities, mentionQuery, thread.id, thread.participants]);
 
   const replyPingEnabled = Boolean(
     replyTarget &&
@@ -291,10 +405,53 @@ export function Composer({ thread }: ComposerProps) {
     [pendingQuotes.length, replyTarget, skippedMap, viewer, wakePlan.humans],
   );
 
+  const isChainMode = threadFocusSeq !== null;
+
+  useEffect(() => {
+    if (!isChainMode) return undefined;
+    mentionWizard.closeReset();
+    setAttachOpen(false);
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setThreadFocusSeq(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isChainMode, setThreadFocusSeq]);
+
+  const chainExitDock = (
+    <div
+      className="cb-chain-exit-dock"
+      data-carbon-surface-state={isChainMode ? 'enter' : 'exit'}
+      aria-hidden={!isChainMode}
+    >
+      <Button
+        kind="primary"
+        size="2xl"
+        className="cb-chain-exit-btn"
+        renderIcon={Return}
+        tabIndex={isChainMode ? 0 : -1}
+        title={t('exitReplyChainHint')}
+        onClick={() => setThreadFocusSeq(null)}
+      >
+        {t('exitReplyChain')}
+      </Button>
+    </div>
+  );
+
   if (!access.canTalk) {
     return (
-      <div className="dl-composer-wrap sc-dock-outer">
-        <div className="cb-composer-inner">
+      <div
+        className={`dl-composer-wrap sc-dock-outer${
+          isChainMode ? ' is-chain-mode' : ''
+        }`}
+      >
+        <div className="cb-composer-dock-shelf" aria-hidden="true" />
+        <div className="cb-composer-inner" aria-hidden={isChainMode}>
           <div className="cb-composer-readonly">
             <InlineNotification
               kind="info"
@@ -318,6 +475,7 @@ export function Composer({ thread }: ComposerProps) {
             )}
           </div>
         </div>
+        {chainExitDock}
       </div>
     );
   }
@@ -344,52 +502,52 @@ export function Composer({ thread }: ComposerProps) {
   const handleDraftChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     const rawVal = e.target.value;
     const rawCursor = e.target.selectionStart ?? rawVal.length;
-    const prettified = prettifyComposerChange(rawVal, rawCursor);
-    const val = prettified.value;
-    setComposerDraft(thread.id, val);
-    if (val !== rawVal && textareaRef.current) {
-      const targetEl = textareaRef.current;
-      window.requestAnimationFrame(() => {
-        targetEl.setSelectionRange(prettified.cursor, prettified.cursor);
-      });
+    if (isComposingRef.current) {
+      setComposingRawOverride(rawVal);
+      const { nextDraft } = replaceBlockInDraft(draft, activeBlock, rawVal);
+      setComposerDraft(thread.id, nextDraft);
+      return;
     }
-    const beforeCursor = val.slice(0, prettified.cursor);
-    const match = beforeCursor.match(/(?:^|\s)@([A-Za-z0-9._-]*)$/);
-    if (match) {
-      setMentionQuery(match[1] ?? '');
-      setAttachOpen(false);
-    } else {
-      setMentionQuery(null);
+    if (mentionWizard.interceptTextareaChange(rawVal, rawCursor)) {
+      return;
     }
+    const settled = ghostCompletion.preprocessChange(rawVal, rawCursor);
+    const prettified = prettifyComposerChange(settled.value, settled.cursor);
+    applyActiveBlockText(prettified.value, prettified.cursor);
   };
 
-  const handleInsertMention = (address: string) => {
-    const el = textareaRef.current;
-    const snippet = `${formatMentionHandle(address)} `;
-    setEditorMode('write');
+  const activateBlock = (idx: number, placeAt: 'start' | 'end' = 'end') => {
+    const safeIdx = Math.max(0, Math.min(idx, blocks.length - 1));
+    const target = blocks[safeIdx]!;
+    ghostCompletion.clearGhost();
+    mentionWizard.closeReset();
+    setComposingRawOverride(null);
+    setActiveBlockIndex(safeIdx);
+    setIsEditorFocused(true);
+    pendingLocalCaretRef.current = placeAt === 'start' ? 0 : target.raw.length;
+  };
 
-    if (el) {
-      const start = el.selectionStart ?? draft.length;
-      const end = el.selectionEnd ?? draft.length;
-      const before = draft.slice(0, start);
-      const replacedBefore = before.replace(/@[A-Za-z0-9._-]*$/, '');
-      const nextValue = replacedBefore + snippet + draft.slice(end);
-      setComposerDraft(thread.id, nextValue);
-      setMentionQuery(null);
-      window.requestAnimationFrame(() => {
-        try {
-          el.focus({ preventScroll: true });
-        } catch {
-          el.focus();
-        }
-        const pos = replacedBefore.length + snippet.length;
-        el.setSelectionRange(pos, pos);
-      });
-    } else {
-      const sep = draft.length === 0 || /[\s\n]$/.test(draft) ? '' : ' ';
-      setComposerDraft(thread.id, draft + sep + snippet);
-      setMentionQuery(null);
+  const handleTextareaFocus = () => {
+    if (!isEditorFocused) {
+      setIsEditorFocused(true);
     }
+    ghostCompletion.handleFocus();
+  };
+
+  const handleTextareaBlur = (e: FocusEvent<HTMLTextAreaElement>) => {
+    ghostCompletion.handleBlur();
+    if (pointerDownInCapsuleRef.current) {
+      return;
+    }
+    const nextFocused = e.relatedTarget as Node | null;
+    if (nextFocused && capsuleRef.current?.contains(nextFocused)) {
+      return;
+    }
+    if (mentionWizard.isOpen || mentionWizard.spawningAgent) {
+      return;
+    }
+    setComposingRawOverride(null);
+    setIsEditorFocused(false);
   };
 
   const handleToggleReplyPing = () => {
@@ -446,11 +604,13 @@ export function Composer({ thread }: ComposerProps) {
     Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0;
 
   const handleSubmit = (forceSilent = false) => {
-    if (!canSubmit) return;
+    if (!canSubmit || mentionWizard.spawningAgent) return;
     const sent = submitPost(thread.id, { silent: forceSilent || silentMode });
     if (sent) {
-      setEditorMode('write');
-      setMentionQuery(null);
+      ghostCompletion.clearGhost();
+      mentionWizard.closeReset();
+      setComposingRawOverride(null);
+      setActiveBlockIndex(0);
       setAttachOpen(false);
       if (typeof document !== 'undefined') {
         window.requestAnimationFrame(() => {
@@ -470,6 +630,12 @@ export function Composer({ thread }: ComposerProps) {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionWizard.handleTextareaKeyDown(e)) {
+      return;
+    }
+    if (ghostCompletion.handleKeyDown(e)) {
+      return;
+    }
     if (e.altKey && e.key === 'Enter') {
       e.preventDefault();
       if (canSubmit) {
@@ -484,16 +650,60 @@ export function Composer({ thread }: ComposerProps) {
       handleSubmit(false);
       return;
     }
-    if (e.key === 'Escape') {
-      if (mentionQuery !== null) {
+    const el = e.currentTarget;
+    const selStart = el.selectionStart ?? 0;
+    const selEnd = el.selectionEnd ?? selStart;
+    if (
+      !isComposingRef.current &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey
+    ) {
+      if (
+        e.key === 'Backspace' &&
+        selStart === 0 &&
+        selEnd === 0 &&
+        clampedActiveIndex > 0 &&
+        activeBlock.start > 0
+      ) {
         e.preventDefault();
-        setMentionQuery(null);
-      } else if (attachOpen) {
+        ghostCompletion.clearGhost();
+        const deleteAt = activeBlock.start - 1;
+        const nextDraft = draft.slice(0, deleteAt) + draft.slice(activeBlock.start);
+        const nextBlocks = splitMarkdownBlocks(nextDraft);
+        const nextIdx = findBlockIndexAtOffset(nextBlocks, deleteAt);
+        const target = nextBlocks[nextIdx]!;
+        setActiveBlockIndex(nextIdx);
+        pendingLocalCaretRef.current = Math.max(0, deleteAt - target.start);
+        setComposerDraft(thread.id, nextDraft);
+        return;
+      }
+      if (
+        e.key === 'ArrowUp' &&
+        selStart === selEnd &&
+        clampedActiveIndex > 0 &&
+        !activeTextareaValue.slice(0, selStart).includes('\n')
+      ) {
+        e.preventDefault();
+        activateBlock(clampedActiveIndex - 1, 'end');
+        return;
+      }
+      if (
+        e.key === 'ArrowDown' &&
+        selStart === selEnd &&
+        clampedActiveIndex < blocks.length - 1 &&
+        !activeTextareaValue.slice(selStart).includes('\n')
+      ) {
+        e.preventDefault();
+        activateBlock(clampedActiveIndex + 1, 'start');
+        return;
+      }
+    }
+    if (e.key === 'Escape') {
+      if (attachOpen) {
         e.preventDefault();
         setAttachOpen(false);
-      } else if (editorMode === 'preview') {
-        e.preventDefault();
-        setEditorMode('write');
       } else if (replyTarget) {
         e.preventDefault();
         setReplyTarget(thread.id, null);
@@ -503,6 +713,10 @@ export function Composer({ thread }: ComposerProps) {
       } else if (silentMode) {
         e.preventDefault();
         setSilentMode(false);
+      } else if (!isDraftEmpty && isEditorFocused) {
+        e.preventDefault();
+        el.blur();
+        setIsEditorFocused(false);
       }
     }
   };
@@ -540,7 +754,7 @@ export function Composer({ thread }: ComposerProps) {
       <OperationalTag
         key={entry.address}
         size="sm"
-        type={entry.skipped ? 'gray' : kind === 'wake' ? 'purple' : 'blue'}
+        type={entry.skipped ? 'gray' : 'cool-gray'}
         text={entry.skipped ? `+ ${visibleName}` : `${visibleName} ×`}
         title={tooltip}
         onClick={() => {
@@ -568,16 +782,19 @@ export function Composer({ thread }: ComposerProps) {
           : t('composerPlaceholderDirect', { iid: thread.iid });
 
   const hasWhisperItems = whisperAgents.length > 0 || whisperHumans.length > 0;
-  const showModeSwitcher =
-    Boolean(draft.trim()) ||
-    pendingQuotes.length > 0 ||
-    editorMode === 'preview';
 
   return (
-    <Layer className="dl-composer-wrap sc-dock-outer">
-      <div className="cb-composer-inner">
+    <Layer
+      className={`dl-composer-wrap sc-dock-outer${
+        isChainMode ? ' is-chain-mode' : ''
+      }`}
+    >
+      <div className="cb-composer-dock-shelf" aria-hidden="true" />
+      <div className="cb-composer-inner" aria-hidden={isChainMode}>
         <div
-          className={`cb-composer-shell${silentMode ? ' is-silent-mode' : ''}`}
+          className={`cb-composer-shell${
+            silentMode ? ' is-silent-mode' : ''
+          }`}
         >
           {/* Under-avatar elbow stack for Multi-Quote or Single Reply */}
           {pendingQuotes.length > 0 ? (
@@ -736,101 +953,24 @@ export function Composer({ thread }: ComposerProps) {
             </div>
 
             <div className="dl-main-col">
-              <div ref={capsuleRef} className="sc-capsule">
-                {mentionQuery !== null &&
-                  (mentionMatches.length > 0 || activeAgentCount === 0) && (
-                    <div
-                      className="cb-mention-popover"
-                      role="listbox"
-                      aria-label={t('btnMention')}
-                    >
-                      {activeAgentCount === 0 && (
-                        <div className="cb-mention-empty">
-                          <div>
-                            <div className="cb-mention-empty-title">
-                              {t('mentionEmptyNoAgentsTitle')}
-                            </div>
-                            <div className="cb-mention-empty-desc">
-                              {t('mentionEmptyNoAgentsDesc')}
-                            </div>
-                          </div>
-                          <Button
-                            kind="primary"
-                            size="sm"
-                            onClick={(e) => {
-                              const anchor = e.currentTarget;
-                              setMentionQuery(null);
-                              void spawnAndOpenAgentProfile(anchor, {
-                                originThreadId: thread.id,
-                                onSpawned: (created) =>
-                                  handleInsertMention(created.address),
-                              });
-                            }}
-                          >
-                            {t('mentionEmptySpawnBtn')}
-                          </Button>
-                        </div>
-                      )}
-                      {mentionMatches.map((id) => (
-                        <button
-                          key={id.address}
-                          type="button"
-                          role="option"
-                          aria-selected={false}
-                          className="cb-mention-option"
-                          onClick={() => handleInsertMention(id.address)}
-                        >
-                          <span className="cb-mention-option-main">
-                            <Avatar
-                              address={id.address}
-                              size="xs"
-                              disablePopover
-                            />
-                            <IdentityBadge
-                              address={id.address}
-                              alwaysFull
-                              disablePopover
-                            />
-                            {id.kind === 'agent' &&
-                              id.originThreadId === thread.id && (
-                                <Tag type="purple" size="sm">
-                                  {t('mentionOriginThreadBadge')}
-                                </Tag>
-                              )}
-                          </span>
-                          <span className="cb-mention-option-meta">
-                            {id.kind === 'agent'
-                              ? `${id.harness ?? tc('kindAgent')} · ${id.model ?? ''}`
-                              : id.displayName}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                {showModeSwitcher && (
-                  <div className="cb-composer-top-bar">
-                    <div className="cb-composer-mode-switcher">
-                      <ContentSwitcher
-                        size="sm"
-                        selectedIndex={editorMode === 'preview' ? 1 : 0}
-                        onChange={(ev) => {
-                          if (ev.name === 'write' || ev.name === 'preview') {
-                            setEditorMode(ev.name);
-                          }
-                        }}
-                      >
-                        <Switch name="write" text={t('tabWrite')} />
-                        <Switch name="preview" text={t('tabPreview')} />
-                      </ContentSwitcher>
-                    </div>
-                    {silentMode && (
-                      <Tag type="warm-gray" size="sm" renderIcon={NotificationOff}>
-                        {t('silentModeLabel')}
-                      </Tag>
-                    )}
-                  </div>
-                )}
+              <div
+                ref={capsuleRef}
+                className="sc-capsule"
+                onMouseDownCapture={() => {
+                  pointerDownInCapsuleRef.current = true;
+                  if (typeof window !== 'undefined') {
+                    window.setTimeout(() => {
+                      pointerDownInCapsuleRef.current = false;
+                    }, 0);
+                  } else {
+                    pointerDownInCapsuleRef.current = false;
+                  }
+                }}
+              >
+                <MentionCompletionMenu
+                  {...mentionWizard.menuProps}
+                  testIdPrefix="reply-completion"
+                />
 
                 {attachments.length > 0 && (
                   <div className="cb-composer-atts">
@@ -852,50 +992,157 @@ export function Composer({ thread }: ComposerProps) {
                   </div>
                 )}
 
-                {editorMode === 'preview' && (
-                  <div className="cb-composer-preview">
-                    {effectiveWireDraft.trim() ? (
-                      <MarkdownBody
-                        text={effectiveWireDraft}
-                        attachments={attachments}
-                        mode="streaming"
-                        onOpenFile={(path) =>
-                          openAttachmentInEditor(thread.id, path)
-                        }
-                        onJumpSeq={(seq) => setThreadFocusSeq(seq)}
-                        onOpenChain={(seq) => setThreadFocusSeq(seq)}
-                        openChainLabel={t('viewChain')}
-                      />
-                    ) : (
-                      <span className="cb-composer-preview-empty">
-                        {t('previewEmpty')}
-                      </span>
-                    )}
-                  </div>
-                )}
+                <div
+                  className={`cb-composer-input-row${
+                    blocks.length > 1 || draft.includes('\n')
+                      ? ' is-multiline'
+                      : ''
+                  }`}
+                >
+                  <div
+                    className="gl-editor-body"
+                    onClick={(e) => {
+                      if (e.target === e.currentTarget && !showActiveBlockAsTextarea) {
+                        activateBlock(blocks.length - 1, 'end');
+                      }
+                    }}
+                  >
+                    {blocks.map((blk) => {
+                      const isActiveBlk =
+                        showActiveBlockAsTextarea && blk.index === clampedActiveIndex;
+                      if (isActiveBlk) {
+                        return (
+                          <div
+                            key="active-editor-block"
+                            className="cb-live-active-block"
+                          >
+                            <GhostMirrorOverlay
+                              text={activeTextareaValue}
+                              cursor={ghostCompletion.cursor}
+                              ghostSuffix={ghostCompletion.ghostSuffix}
+                              mirrorRef={ghostCompletion.mirrorRef}
+                              className={`cb-composer-ghost-mirror${
+                                isActiveCodeFence ? ' is-code-fence' : ''
+                              }`}
+                              testId="reply-composer-ghost"
+                            />
+                            <textarea
+                              ref={textareaRef}
+                              data-composer-input="true"
+                              className={`cb-composer-textarea${
+                                isActiveCodeFence ? ' is-code-fence' : ''
+                              }`}
+                              rows={1}
+                              aria-label={placeholderText}
+                              value={activeTextareaValue}
+                              onMouseDown={() => {
+                                if (mentionWizard.isOpen) {
+                                  mentionWizard.closeReset();
+                                }
+                              }}
+                              onChange={handleDraftChange}
+                              onKeyDown={handleKeyDown}
+                              onSelect={ghostCompletion.handleSelect}
+                              onFocus={handleTextareaFocus}
+                              onBlur={handleTextareaBlur}
+                              onCompositionStart={() => {
+                                isComposingRef.current = true;
+                                ghostCompletion.handleCompositionStart();
+                              }}
+                              onCompositionEnd={(e) => {
+                                isComposingRef.current = false;
+                                ghostCompletion.handleCompositionEnd();
+                                const val = e.currentTarget.value;
+                                const cur =
+                                  e.currentTarget.selectionStart ?? val.length;
+                                const prettified = prettifyComposerChange(val, cur);
+                                applyActiveBlockText(
+                                  prettified.value,
+                                  prettified.cursor,
+                                );
+                              }}
+                              onScroll={ghostCompletion.handleScroll}
+                              placeholder={
+                                blk.index === 0 && blocks.length === 1
+                                  ? placeholderText
+                                  : ''
+                              }
+                            />
+                          </div>
+                        );
+                      }
 
-                <div className="cb-composer-input-row">
-                  <div className="gl-editor-body">
-                    <textarea
-                      ref={textareaRef}
-                      className="cb-composer-textarea"
-                      rows={1}
-                      aria-label={placeholderText}
-                      value={draft}
-                      onChange={handleDraftChange}
-                      onKeyDown={handleKeyDown}
-                      placeholder={placeholderText}
-                    />
+                      if (!blk.raw.trim()) {
+                        return null;
+                      }
+
+                      return (
+                        <div
+                          key={`md-block-${blk.index}-${blk.start}`}
+                          className="cb-live-md-block"
+                          data-live-md-block={blk.index}
+                          onClick={(e) => {
+                            const targetEl = e.target as HTMLElement | null;
+                            if (targetEl?.closest('a, button')) {
+                              return;
+                            }
+                            if (
+                              typeof window !== 'undefined' &&
+                              (window.getSelection()?.toString().length ?? 0) > 0
+                            ) {
+                              return;
+                            }
+                            activateBlock(blk.index, 'end');
+                          }}
+                        >
+                          <MarkdownBody
+                            text={blk.raw}
+                            attachments={attachments}
+                            mode="streaming"
+                            onOpenFile={(path) =>
+                              openAttachmentInEditor(thread.id, path)
+                            }
+                            onJumpSeq={(seq) => setThreadFocusSeq(seq)}
+                            onOpenChain={(seq) => setThreadFocusSeq(seq)}
+                            openChainLabel={t('viewChain')}
+                          />
+                        </div>
+                      );
+                    })}
+
+                    {!showActiveBlockAsTextarea && (
+                      <div className="cb-live-active-block is-dormant">
+                        <textarea
+                          ref={textareaRef}
+                          data-composer-input="true"
+                          className="cb-composer-textarea"
+                          rows={1}
+                          aria-label={placeholderText}
+                          value={activeTextareaValue}
+                          onChange={handleDraftChange}
+                          onKeyDown={handleKeyDown}
+                          onFocus={handleTextareaFocus}
+                          onBlur={handleTextareaBlur}
+                        />
+                      </div>
+                    )}
                   </div>
 
                   <div className="cb-composer-tools">
                     <IconButton
-                      kind={mentionQuery !== null ? 'tertiary' : 'ghost'}
+                      kind={mentionWizard.isOpen ? 'tertiary' : 'ghost'}
                       size="sm"
                       label={t('btnMention')}
                       onClick={() => {
                         setAttachOpen(false);
-                        setMentionQuery((q) => (q === null ? '' : null));
+                        if (!showActiveBlockAsTextarea) {
+                          activateBlock(blocks.length - 1, 'end');
+                          window.requestAnimationFrame(() => {
+                            mentionWizard.toggleAtCursor();
+                          });
+                        } else {
+                          mentionWizard.toggleAtCursor();
+                        }
                       }}
                     >
                       <At size={16} />
@@ -915,7 +1162,7 @@ export function Composer({ thread }: ComposerProps) {
                         size="sm"
                         label={t('btnAttachWorkspaceFile')}
                         onClick={() => {
-                          setMentionQuery(null);
+                          mentionWizard.closeReset();
                           setAttachOpen((v) => !v);
                         }}
                       >
@@ -952,25 +1199,6 @@ export function Composer({ thread }: ComposerProps) {
                         </div>
                       </PopoverContent>
                     </Popover>
-
-                    {showModeSwitcher && (
-                      <IconButton
-                        kind={editorMode === 'preview' ? 'tertiary' : 'ghost'}
-                        size="sm"
-                        label={t('togglePreviewTitle')}
-                        onClick={() =>
-                          setEditorMode((m) =>
-                            m === 'write' ? 'preview' : 'write',
-                          )
-                        }
-                      >
-                        {editorMode === 'preview' ? (
-                          <ViewOff size={16} />
-                        ) : (
-                          <View size={16} />
-                        )}
-                      </IconButton>
-                    )}
 
                     <IconButton
                       kind={silentMode ? 'tertiary' : 'ghost'}
@@ -1040,6 +1268,7 @@ export function Composer({ thread }: ComposerProps) {
           </div>
         </div>
       </div>
+      {chainExitDock}
     </Layer>
   );
 }

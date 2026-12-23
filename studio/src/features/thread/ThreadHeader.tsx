@@ -1,8 +1,7 @@
 import {
   Breadcrumb,
   BreadcrumbItem,
-  Button,
-  Tag,
+  IconButton,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import {
@@ -18,30 +17,13 @@ import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { translateRoleLabel } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
+import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
-import type { Thread, ThreadAccessInfo } from '../../types/models';
+import { UNCATEGORIZED_PROJECT_ID, type Thread } from '../../types/models';
 import './thread.scss';
 
 export interface ThreadHeaderProps {
   thread: Thread;
-}
-
-type CarbonTagType = 'blue' | 'purple' | 'teal' | 'warm-gray' | 'red' | 'cool-gray';
-
-function roleTagType(roleLabel: ThreadAccessInfo['roleLabel']): CarbonTagType {
-  switch (roleLabel) {
-    case 'Creator':
-      return 'blue';
-    case 'Admin':
-      return 'purple';
-    case 'Member · Talk':
-    case 'Public · Talk':
-      return 'teal';
-    case 'Member · Read-only':
-      return 'warm-gray';
-    case 'No access':
-      return 'red';
-  }
 }
 
 export function ThreadHeader({ thread }: ThreadHeaderProps) {
@@ -59,6 +41,7 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
   } = useStudio();
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
+  const ts = useSliceT(SHELL_MESSAGES);
 
   const access = getThreadAccess(thread);
   const canPin = canPinThread(thread);
@@ -70,75 +53,89 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
 
   return (
     <header className="cb-thread-header">
-      {thread.projectId !== null && project && (
+      <div className="cb-thread-eyebrow-row">
         <div className="cb-thread-breadcrumb">
           <Breadcrumb noTrailingSlash>
-            <BreadcrumbItem
-              href={`#project-${project.id}`}
-              onClick={(e) => {
-                e.preventDefault();
-                openProjectDashboard(project.id);
-              }}
-              title={t('openProjectDashboard', { name: project.name })}
-            >
-              {project.name}
-            </BreadcrumbItem>
+            {thread.projectId !== null && project ? (
+              <BreadcrumbItem
+                href={`#project-${project.id}`}
+                onClick={(e) => {
+                  e.preventDefault();
+                  openProjectDashboard(project.id);
+                }}
+                title={t('openProjectDashboard', { name: project.name })}
+              >
+                {project.name}
+              </BreadcrumbItem>
+            ) : (
+              <BreadcrumbItem
+                href={`#project-${UNCATEGORIZED_PROJECT_ID}`}
+                onClick={(e) => {
+                  e.preventDefault();
+                  openProjectDashboard(UNCATEGORIZED_PROJECT_ID);
+                }}
+                title={t('openProjectDashboard', { name: ts('sidebarDefaultFolderName') })}
+              >
+                {ts('sidebarDefaultFolderName')}
+              </BreadcrumbItem>
+            )}
             <BreadcrumbItem isCurrentPage>
-              {t('threadWord')} #{thread.iid}
+              <span className="mono">#{thread.iid}</span>
             </BreadcrumbItem>
           </Breadcrumb>
         </div>
-      )}
-
-      <div className="cb-thread-title-row">
-        <h1 className="cb-thread-title">{thread.title}</h1>
 
         <div className="cb-thread-actions">
           {access.canRead && (
-            <Button
-              kind={isSidebarPinned ? 'tertiary' : 'ghost'}
+            <IconButton
+              kind="ghost"
               size="sm"
-              renderIcon={isSidebarPinned ? PinFilled : Pin}
+              className={isSidebarPinned ? 'is-toggled' : undefined}
+              aria-pressed={isSidebarPinned}
+              label={isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')}
               onClick={() => toggleUserThreadPinned(thread.id)}
-              title={isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')}
             >
-              {isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')}
-            </Button>
+              {isSidebarPinned ? <PinFilled size={16} /> : <Pin size={16} />}
+            </IconButton>
           )}
           {thread.projectId !== null && canPin && (
-            <Button
-              kind={isProjectPinned ? 'tertiary' : 'ghost'}
+            <IconButton
+              kind="ghost"
               size="sm"
-              renderIcon={isProjectPinned ? PinFilled : Pin}
+              className={isProjectPinned ? 'is-toggled' : undefined}
+              aria-pressed={isProjectPinned}
+              label={isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')}
               onClick={() => toggleThreadPinned(thread.id)}
-              title={isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')}
             >
-              {isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')}
-            </Button>
+              {isProjectPinned ? <PinFilled size={16} /> : <Pin size={16} />}
+            </IconButton>
           )}
           {access.canRead && (
-            <Button
-              kind={isSidebarArchived ? 'tertiary' : 'ghost'}
+            <IconButton
+              kind="ghost"
               size="sm"
-              renderIcon={isSidebarArchived ? Reset : Archive}
+              className={isSidebarArchived ? 'is-toggled' : undefined}
+              aria-pressed={isSidebarArchived}
+              label={isSidebarArchived ? t('unarchiveThread') : t('archiveThread')}
               onClick={() => toggleUserThreadArchived(thread.id)}
-              title={isSidebarArchived ? t('unarchiveThread') : t('archiveThread')}
             >
-              {isSidebarArchived ? t('unarchiveThread') : t('archiveThread')}
-            </Button>
+              {isSidebarArchived ? <Reset size={16} /> : <Archive size={16} />}
+            </IconButton>
           )}
           {access.canTalk && (
-            <Button
-              kind="secondary"
+            <IconButton
+              kind="ghost"
               size="sm"
-              renderIcon={thread.status === 'open' ? Locked : Unlocked}
+              label={thread.status === 'open' ? t('closeThread') : t('reopenThread')}
               onClick={() => toggleThreadStatus(thread.id)}
             >
-              {thread.status === 'open' ? t('closeThread') : t('reopenThread')}
-            </Button>
+              {thread.status === 'open' ? <Locked size={16} /> : <Unlocked size={16} />}
+            </IconButton>
           )}
         </div>
       </div>
+
+      <h1 className="cb-thread-title">{thread.title}</h1>
 
       <div className="cb-thread-meta-row">
         <IconIndicator
@@ -146,32 +143,29 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
           label={thread.status === 'open' ? tc('statusOpen') : tc('statusClosed')}
         />
 
-        {isProjectPinned && (
-          <Tag type="cyan" size="sm" renderIcon={PinFilled}>
-            {t('projectPinnedBadge')}
-          </Tag>
-        )}
-
-        <Tag type={roleTagType(access.roleLabel)} size="sm">
-          {translateRoleLabel(access.roleLabel, tc)}
-        </Tag>
-
-        <span>
-          {t('threadWord')} <strong className="mono">#{thread.iid}</strong>{' '}
-          {t('startedByBefore')}
-        </span>
-
-        <span className="cb-thread-author-inline">
-          <Avatar address={thread.starter} size="xs" />
-          <IdentityBadge address={thread.starter} />
-        </span>
-
-        {t('startedByAfter') ? <span>{t('startedByAfter')}</span> : null}
-
         <span className="cb-thread-meta-sep" aria-hidden="true">
           &middot;
         </span>
-        <span className="cb-thread-id-code mono">{thread.id}</span>
+
+        <span className="cb-thread-starter-byline">
+          {t('startedByBefore') ? <span>{t('startedByBefore')}</span> : null}
+          <span className="cb-thread-author-inline">
+            <Avatar address={thread.starter} size="xs" />
+            <IdentityBadge address={thread.starter} />
+          </span>
+          {t('startedByAfter') ? <span>{t('startedByAfter')}</span> : null}
+        </span>
+
+        {!access.canTalk && (
+          <>
+            <span className="cb-thread-meta-sep" aria-hidden="true">
+              &middot;
+            </span>
+            <span className="cb-thread-readonly-role">
+              {translateRoleLabel(access.roleLabel, tc)}
+            </span>
+          </>
+        )}
       </div>
     </header>
   );

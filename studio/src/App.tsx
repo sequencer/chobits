@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, JSX } from 'react';
 import {
   Button,
@@ -50,6 +50,7 @@ import {
   PANEL_SIZE_BOUNDS,
   usePanelSizes,
 } from './lib/panelSizing';
+import { isUncategorizedProjectId } from './types/models';
 
 function StudioShell(): JSX.Element {
   const {
@@ -63,6 +64,7 @@ function StudioShell(): JSX.Element {
     threads,
     rightPanelOpen,
     rightPanelMode,
+    threadFocusSeq,
     fileBrowserOpen,
     archivedThreadsOpen,
     directoryOpen,
@@ -82,8 +84,11 @@ function StudioShell(): JSX.Element {
   const isMobile = isMobileViewport(viewportWidth);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [mobileAuxRightOpen, setMobileAuxRightOpen] = useState(false);
+  const [dashboardNavExpanded, setDashboardNavExpanded] = useState(false);
 
-  const activeProject = getProject(activeProjectId);
+  const isUncategorizedOverview =
+    centerView === 'project' && isUncategorizedProjectId(activeProjectId);
+  const activeProject = isUncategorizedOverview ? null : getProject(activeProjectId);
   const visibleThreads = getVisibleThreads();
   const matchedThread = threads.find(
     (t) => t.id === activeThreadId || String(t.iid) === activeThreadId,
@@ -92,10 +97,11 @@ function StudioShell(): JSX.Element {
     matchedThread ?? (bootstrapSettled ? (visibleThreads[0] ?? threads[0]) : undefined);
 
   const isThreadView = centerView === 'thread' && Boolean(activeThread);
-  const isProjectOverview = centerView === 'project' && Boolean(activeProject);
+  const isProjectOverview =
+    centerView === 'project' && (Boolean(activeProject) || isUncategorizedOverview);
   const isProjectWikiView = centerView === 'project-wiki' && Boolean(activeProject);
   const hasAuxRightTarget =
-    (isProjectOverview && Boolean(activeProject)) ||
+    (centerView === 'project' && Boolean(activeProject)) ||
     (isProjectWikiView && Boolean(activeProject));
   const hasThreadRightOpen = isThreadView && Boolean(activeThread) && rightPanelOpen;
   const isMobileRightOpen = isThreadView
@@ -119,14 +125,20 @@ function StudioShell(): JSX.Element {
   useEffect(() => {
     setMobileNavOpen(false);
     setMobileAuxRightOpen(false);
+    setDashboardNavExpanded(false);
   }, [centerView, activeProjectId, activeThreadId]);
 
+  const prevIsMobileRef = useRef(isMobile);
   useEffect(() => {
+    const crossedToMobile = !prevIsMobileRef.current && isMobile;
+    prevIsMobileRef.current = isMobile;
     if (!isMobile) {
       setMobileNavOpen(false);
       setMobileAuxRightOpen(false);
+    } else if (crossedToMobile && isThreadView && activeThread && rightPanelOpen) {
+      toggleRightPanelMode(rightPanelMode, activeThread.id);
     }
-  }, [isMobile]);
+  }, [activeThread, isMobile, isThreadView, rightPanelMode, rightPanelOpen, toggleRightPanelMode]);
 
   useEffect(() => {
     if (isMobile && isMobileRightOpen) {
@@ -165,10 +177,14 @@ function StudioShell(): JSX.Element {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [closeMobilePanels, isMobile, isMobileRightOpen, mobileNavOpen]);
 
+  const isDashboardView = centerView === 'dashboard';
+  const isLeftRail = !isMobile && isDashboardView && !dashboardNavExpanded;
+
   const { leftWidth, rightWidth } = computeEffectiveShellWidths(sizes, viewportWidth, {
     hasRightPane,
     isWideRight: hasRightWide,
     hasRail: isThreadView,
+    isLeftRail,
   });
 
   const leftBounds = PANEL_SIZE_BOUNDS.leftWidth;
@@ -203,6 +219,7 @@ function StudioShell(): JSX.Element {
 
   const shellCls = [
     'gl-shell',
+    isLeftRail ? 'has-left-rail' : '',
     hasRightPane ? 'has-right-pane' : '',
     isThreadView ? 'has-session-rail' : '',
     hasRightWide ? 'has-right-wide' : '',
@@ -388,7 +405,16 @@ function StudioShell(): JSX.Element {
           {isProjectWikiView && activeProject ? (
             <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} />
           ) : (
-            <LeftSidebar resizeHandle={leftResizeHandle} />
+            <LeftSidebar
+              collapsed={isLeftRail}
+              onExpand={() => setDashboardNavExpanded(true)}
+              onCollapse={
+                isDashboardView && !isMobile && dashboardNavExpanded
+                  ? () => setDashboardNavExpanded(false)
+                  : undefined
+              }
+              resizeHandle={isLeftRail ? undefined : leftResizeHandle}
+            />
           )}
 
           {centerView === 'dashboard' && <InboxDashboard />}
@@ -402,13 +428,21 @@ function StudioShell(): JSX.Element {
           )}
           {centerView === 'settings' && <UserSettingsPage />}
           {centerView === 'thread' && (
-            <div className="gl-center">
+            <div
+              className={`gl-center${
+                activeThread && threadFocusSeq !== null ? ' is-chain-page' : ''
+              }`}
+            >
               <div className={`gl-scroll${activeThread ? ' has-docked-composer' : ''}`}>
                 <div className="gl-container">
                   {activeThread ? (
                     <>
-                      <ThreadHeader thread={activeThread} />
-                      <ThreadSummaryBox thread={activeThread} />
+                      {threadFocusSeq === null && (
+                        <div className="cb-main-thread-chromes">
+                          <ThreadHeader thread={activeThread} />
+                          <ThreadSummaryBox thread={activeThread} />
+                        </div>
+                      )}
                       <ThreadTimeline thread={activeThread} />
                     </>
                   ) : (

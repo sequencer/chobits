@@ -13,14 +13,12 @@ import {
   Button,
   Checkbox,
   CodeSnippet,
-  ContentSwitcher,
   IconButton,
   InlineNotification,
   Layer,
   Popover,
   PopoverContent,
   Search,
-  Switch,
   Tab,
   TabList,
   TabPanel,
@@ -740,19 +738,22 @@ export function DshDevtoolsSidebar({
               <div className="cb-dt-toolbar">
                 <div className="cb-dt-toolbar-group">
                   <div className="cb-dt-switcher" data-testid="dt-presentation-select">
-                    <ContentSwitcher
-                      size="sm"
+                    <Tabs
                       selectedIndex={presentation === 'session-log' ? 0 : 1}
-                      onChange={({ index }) => {
-                        setPresentation(index === 1 ? 'chat-node' : 'session-log');
+                      onChange={({ selectedIndex }) => {
+                        setPresentation(
+                          selectedIndex === 1 ? 'chat-node' : 'session-log',
+                        );
                         setSelectedRowKey(null);
                         setBreadcrumbs([]);
                         setPicking(false);
                       }}
                     >
-                      <Switch name="session-log" text={t('dtRawLogOption')} />
-                      <Switch name="chat-node" text={t('dtChatGroupOption')} />
-                    </ContentSwitcher>
+                      <TabList aria-label={t('dtRawLogOption')} size="sm">
+                        <Tab>{t('dtRawLogOption')}</Tab>
+                        <Tab>{t('dtChatGroupOption')}</Tab>
+                      </TabList>
+                    </Tabs>
                   </div>
 
                   <Tag type="cool-gray" size="sm" title={t('dtRowsCount')}>
@@ -1270,16 +1271,22 @@ export function DshDevtoolsSidebar({
                               : t('dtSummaryTokens')}
                           </span>
                         </div>
-                        <ContentSwitcher
-                          size="sm"
+                        <Tabs
                           selectedIndex={profilerChartMetric === 'latency' ? 0 : 1}
-                          onChange={({ index }) =>
-                            setProfilerChartMetric(index === 1 ? 'tokens' : 'latency')
+                          onChange={({ selectedIndex }) =>
+                            setProfilerChartMetric(
+                              selectedIndex === 1 ? 'tokens' : 'latency',
+                            )
                           }
                         >
-                          <Switch name="latency" text={t('dtSummaryPerformance')} />
-                          <Switch name="tokens" text={t('dtSummaryTokens')} />
-                        </ContentSwitcher>
+                          <TabList
+                            aria-label={t('dtSummaryPerformance')}
+                            size="sm"
+                          >
+                            <Tab>{t('dtSummaryPerformance')}</Tab>
+                            <Tab>{t('dtSummaryTokens')}</Tab>
+                          </TabList>
+                        </Tabs>
                         <div className="cb-wb-chart-box">
                           <CarbonStackedBarChart data={profilerChartData} height="190px" />
                         </div>
@@ -1492,23 +1499,22 @@ export function DshDevtoolsSidebar({
             <TabPanel className="cb-dt-tab-panel">
               <div className="cb-dt-toolbar">
                 <div className="cb-dt-net-switcher">
-                  <ContentSwitcher
-                    size="sm"
+                  <Tabs
                     selectedIndex={activeNetIndex}
-                    onChange={({ index }) => {
-                      const next = NETWORK_FILTERS[index ?? 0];
+                    onChange={({ selectedIndex }) => {
+                      const next = NETWORK_FILTERS[selectedIndex ?? 0];
                       if (next) setNetworkFilter(next);
                     }}
                   >
-                    <Switch name="all" text={t('dtNetAll')} data-testid="dt-net-filter-all" />
-                    <Switch name="fetch" text="Fetch" data-testid="dt-net-filter-fetch" />
-                    <Switch name="sse" text="SSE" data-testid="dt-net-filter-sse" />
-                    <Switch
-                      name="state"
-                      text={t('dtHostStateTab')}
-                      data-testid="dt-net-filter-state"
-                    />
-                  </ContentSwitcher>
+                    <TabList aria-label={t('dtNetAll')} size="sm">
+                      <Tab data-testid="dt-net-filter-all">{t('dtNetAll')}</Tab>
+                      <Tab data-testid="dt-net-filter-fetch">Fetch</Tab>
+                      <Tab data-testid="dt-net-filter-sse">SSE</Tab>
+                      <Tab data-testid="dt-net-filter-state">
+                        {t('dtHostStateTab')}
+                      </Tab>
+                    </TabList>
+                  </Tabs>
                 </div>
 
                 {networkFilter !== 'state' && (

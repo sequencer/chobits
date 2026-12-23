@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
@@ -6,10 +7,20 @@ import {
   INITIAL_PROJECTS,
   INITIAL_THREADS,
 } from '../../__tests__/fixtures';
+import { StudioContext, useStudio } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
 import { I18nProvider } from '../../i18n';
 import { Composer } from './Composer';
 import { ThreadTimeline } from './ThreadTimeline';
+
+function WithFocusedSeq({ seq, children }: { seq: number; children: ReactNode }) {
+  const ctx = useStudio();
+  return (
+    <StudioContext.Provider value={{ ...ctx, threadFocusSeq: seq }}>
+      {children}
+    </StudioContext.Provider>
+  );
+}
 
 const TEST_BOOTSTRAP = {
   viewer: 'alice@laptop',
@@ -63,5 +74,27 @@ describe('ThreadTimeline & Composer Carbon UX', () => {
     expect(html).toContain('is-same-speaker');
     expect(html).toContain('dl-downstream');
     expect(html).toContain('is-mid-ref');
+  });
+
+  it('replaces main thread stream in-place with centralized reply chain and morphs composer into right-side exit button', () => {
+    const thread58 = INITIAL_THREADS.find((t) => t.id === 'th-58')!;
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={TEST_BOOTSTRAP}>
+          <WithFocusedSeq seq={17}>
+            <ThreadTimeline thread={thread58} />
+            <Composer thread={thread58} />
+          </WithFocusedSeq>
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    expect(html).toContain('is-central-chain');
+    expect(html).toContain('cb-chain-gap');
+    expect(html).toContain('dl-composer-wrap sc-dock-outer is-chain-mode');
+    expect(html).toContain('cb-chain-exit-btn');
+    expect(html).toContain('2xl');
+    expect(html).not.toContain('cds--side-panel');
+    expect(html).not.toContain('cds--modal');
   });
 });
