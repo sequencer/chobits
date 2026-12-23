@@ -378,9 +378,9 @@ EOF
     api(siteA, "POST", "/fed/v1/users/map", {"local_name": "alice", "display_name": "Alice (Site A)"})
     api(siteB, "POST", "/fed/v1/users/map", {"local_name": "admin", "display_name": "Bob Admin (Site B)"})
     api(siteC, "POST", "/fed/v1/users/map", {"local_name": "carol", "display_name": "Carol (Site C)"})
-    siteA.succeed("chobits configure --domain site-a --state-dir /var/lib/chobits --admin alice --non-interactive")
-    siteB.succeed("chobits configure --domain site-b --state-dir /var/lib/chobits --admin admin --non-interactive")
-    siteC.succeed("chobits configure --domain site-c --state-dir /var/lib/chobits --admin carol --non-interactive")
+    siteA.succeed("runuser -u chobits -- chobits configure --admin alice --non-interactive")
+    siteB.succeed("runuser -u chobits -- chobits configure --admin admin --non-interactive")
+    siteC.succeed("runuser -u chobits -- chobits configure --admin carol --non-interactive")
 
     for node, host in [(siteB, "siteB"), (siteC, "siteC")]:
         node.wait_for_open_port(8788)
@@ -596,9 +596,9 @@ pkgs.testers.runNixOSTest {
             node.wait_for_unit(u)
         node.wait_for_open_port(8787)
 
-    def account(node, site_domain, name):
+    def account(node, name):
         _, user = api(node, "POST", "/fed/v1/users/map", {"local_name": name, "display_name": name})
-        node.succeed(f"chobits configure --domain {site_domain} --state-dir /var/lib/chobits --admin {name} --non-interactive")
+        node.succeed(f"runuser -u chobits -- chobits configure --admin {name} --non-interactive")
         return user["address"]
 
     def pair(node, host):
@@ -637,12 +637,12 @@ pkgs.testers.runNixOSTest {
         return next(m["payload"]["text"] for m in mailbox(alice)
                     if m["kind"] == "result" and m["from"] == target and m["in_reply_to"] == mid)
 
-    alice = account(siteA, "site-a", "alice")
+    alice = account(siteA, "alice")
     observer = api(
         siteA, "POST", "/fed/v1/users/map", {"local_name": "observer", "display_name": "Observer"},
         headers={"x-auth-subject": "observer-sub"}
     )[1]["address"]
-    account(siteB, "site-b", "admin")
+    account(siteB, "admin")
     pair(siteB, "siteB")
     planner = agent(siteA, "planner", "work@site-a", "codex-work", "Work account")
     review = agent(siteB, "reviewer", "review@site-b", "codex", "Code review service")

@@ -1096,6 +1096,50 @@ in
 
     users.groups.${cfg.proxyGroup} = lib.mkIf (cfg.enable && cfg.enableProxySocket && cfg.createProxyGroup) { };
 
+    # Materialize non-secret declarative `services.chobits` defaults at `/etc/chobits/chobits.json`
+    # (lowest-precedence system config fallback beneath `--config`, `CHOBITS_CONFIG_FILE`, XDG config,
+    # and `/etc/chobits/{config.toml,config.json,chobits.toml}`) so console subcommands (`chobits status`,
+    # `chobits configure --admin`, `chobits peer`) work out-of-the-box on declarative NixOS hosts.
+    environment.etc."chobits/chobits.json" = lib.mkIf cfg.enable {
+      text = lib.mkDefault (
+        builtins.toJSON {
+          site =
+            {
+              id = cfg.siteId;
+              state_dir = cfg.stateDir;
+              runtime_dir = cfg.runtimeDir;
+              http =
+                {
+                  listen_addr = "${formatHost cfg.listenAddress}:${toString cfg.port}";
+                  proxy_socket = cfg.proxySocket;
+                  enable_proxy_socket = cfg.enableProxySocket;
+                  admin_socket = cfg.adminSocket;
+                  enable_admin_socket = cfg.enableAdminSocket;
+                  allow_non_loopback = cfg.allowNonLoopback;
+                }
+                // lib.optionalAttrs (cfg.proxyListenAddress != null) {
+                  proxy_listen_addr = "${formatHost cfg.proxyListenAddress}:${toString cfg.proxyPort}";
+                }
+                // lib.optionalAttrs (cfg.trustedProxies != [ ]) {
+                  trusted_proxies = cfg.trustedProxies;
+                }
+                // lib.optionalAttrs (effectivePeerListenAddress != null) {
+                  peer_listen_addr = "${formatHost effectivePeerListenAddress}:${toString cfg.peerPort}";
+                }
+                // lib.optionalAttrs (cfg.siteEndpoint != null) {
+                  public_url = cfg.siteEndpoint;
+                };
+            }
+            // lib.optionalAttrs (cfg.directoryUrl != null) {
+              directory_url = cfg.directoryUrl;
+            }
+            // lib.optionalAttrs (cfg.databasePath != null) {
+              database_url = cfg.databasePath;
+            };
+        }
+      );
+    };
+
     systemd.tmpfiles.rules =
       lib.optional (cfg.enable && cfg.stateDir != "/var/lib/chobits")
         "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
