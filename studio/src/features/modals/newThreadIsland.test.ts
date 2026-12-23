@@ -1,12 +1,18 @@
 import { describe, expect, it } from 'vitest';
+import type { Identity, Thread } from '../../types/models';
 import {
+  bestFuzzyScore,
   buildOrderedMentionKeys,
+  buildRootMentionGroups,
   computeAutoGrowHeight,
   computeCenteredIslandRect,
   computeInlineDialogSize,
   computeMentionPlacement,
   computeSymmetricResize,
   findMentionToken,
+  fuzzyMatchScore,
+  getSupportedModelsForHarness,
+  getThinkingEffortsForModel,
   NT_AUTO_GROW_LINES,
   NT_DEFAULT_HEIGHT,
   NT_DEFAULT_WIDTH,
@@ -115,5 +121,206 @@ describe('newThreadIsland helpers', () => {
       'b@local',
       'create',
     ]);
+  });
+
+  it('scores fuzzy search queries across exact, prefix, substring, and subsequence matches', () => {
+    const exact = fuzzyMatchScore('codex', 'codex')!;
+    const prefix = fuzzyMatchScore('cod', 'codex-runner')!;
+    const substring = fuzzyMatchScore('opus', 'claude-opus-4.5')!;
+    const subseq = fuzzyMatchScore('c45', 'claude-opus-4.5')!;
+    expect(exact).toBeGreaterThan(prefix);
+    expect(prefix).toBeGreaterThan(substring);
+    expect(substring).toBeGreaterThan(subseq);
+    expect(subseq).toBeGreaterThan(0);
+
+    expect(fuzzyMatchScore('g54', 'gpt-5.4')).not.toBeNull();
+    expect(fuzzyMatchScore('xh', 'xhigh')).not.toBeNull();
+    expect(fuzzyMatchScore('zzz', 'gpt-5.4')).toBeNull();
+
+    expect(bestFuzzyScore('ompi', ['Oh My Pi', 'omp'])).not.toBeNull();
+    expect(bestFuzzyScore('nope', ['Codex', 'Claude Code'])).toBeNull();
+  });
+
+  it('resolves supported models per harness with worker defaultModel placed first', () => {
+    const codexModels = getSupportedModelsForHarness('codex', 'gpt-5.3-codex', [
+      'gpt-5.4',
+      'codex-custom-rtl',
+    ]);
+    expect(codexModels[0]).toEqual({ id: 'gpt-5.3-codex', isDefault: true });
+    expect(codexModels.map((m) => m.id)).toContain('gpt-5.4');
+    expect(codexModels.map((m) => m.id)).toContain('codex-custom-rtl');
+
+    const claudeModels = getSupportedModelsForHarness('claude', 'claude-opus-4.5');
+    expect(claudeModels[0]).toEqual({ id: 'claude-opus-4.5', isDefault: true });
+    expect(claudeModels.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it('returns worker-valid thinking effort options tailored to each harness and model', () => {
+    const validAgy = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+    for (const opt of getThinkingEffortsForModel('agy', 'gemini-2.5-pro')) {
+      expect(validAgy.has(opt.value)).toBe(true);
+    }
+    for (const opt of getThinkingEffortsForModel('agy', 'gemini-2.5-flash')) {
+      expect(validAgy.has(opt.value)).toBe(true);
+    }
+
+    const validOmp = new Set([
+      'off',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'auto',
+    ]);
+    for (const opt of getThinkingEffortsForModel('omp', 'gemini-2.5-pro')) {
+      expect(validOmp.has(opt.value)).toBe(true);
+    }
+    for (const opt of getThinkingEffortsForModel('omp', 'gemini-2.5-flash')) {
+      expect(validOmp.has(opt.value)).toBe(true);
+    }
+
+    const codexEfforts = getThinkingEffortsForModel('codex', 'gpt-5.4');
+    expect(codexEfforts.map((e) => e.value)).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(codexEfforts.find((e) => e.isRecommended)?.value).toBe('high');
+  });
+
+  it('orders New Thread vs Thread Reply root @ completion groups accurately', () => {
+    const mockIdentities: Identity[] = [
+      {
+        address: 'alice@laptop',
+        name: 'alice',
+        site: 'laptop',
+        kind: 'human',
+        displayName: 'Alice',
+        role: 'Lead',
+        status: 'online',
+      },
+      {
+        address: 'bob@laptop',
+        name: 'bob',
+        site: 'laptop',
+        kind: 'human',
+        displayName: 'Bob',
+        role: 'Engineer',
+        status: 'online',
+      },
+      {
+        address: 'dave@eu-gpu',
+        name: 'dave',
+        site: 'eu-gpu',
+        kind: 'human',
+        displayName: 'Dave',
+        role: 'GPU Lead',
+        status: 'online',
+      },
+      {
+        address: 'codex-42@laptop',
+        name: 'codex-42',
+        site: 'laptop',
+        kind: 'agent',
+        displayName: 'Codex 42',
+        role: 'Agent',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        originThreadId: 'th-42',
+        originThreadIid: 42,
+        status: 'online',
+      },
+      {
+        address: 'gemini-41@eu-gpu',
+        name: 'gemini-41',
+        site: 'eu-gpu',
+        kind: 'agent',
+        displayName: 'Gemini 41',
+        role: 'Agent',
+        harness: 'omp',
+        model: 'gemini-2.5-pro',
+        originThreadId: 'th-41',
+        originThreadIid: 41,
+        status: 'online',
+      },
+    ];
+
+    // New Thread: Create -> Humans -> Agents in other threads
+    const newThreadRes = buildRootMentionGroups({
+      query: '',
+      identities: mockIdentities,
+      viewer: 'alice@laptop',
+      localSite: 'laptop',
+      originThread: null,
+      createKeywords: ['create new agent'],
+    });
+    expect(newThreadRes.groups.map((g) => g.map((e) => e.key))).toEqual([
+      ['create'],
+      ['human:bob@laptop', 'human:dave@eu-gpu', 'human:alice@laptop'],
+      ['agent:codex-42@laptop', 'agent:gemini-41@eu-gpu'],
+    ]);
+    expect(newThreadRes.bestActiveKey).toBe('create');
+
+    // Thread Reply: Thread Attendees -> Create -> Other Humans -> Other Agents in other threads
+    const mockThread: Thread = {
+      id: 'th-42',
+      iid: 42,
+      projectId: null,
+      hostSite: 'laptop',
+      title: 'Thread 42',
+      status: 'open',
+      starter: 'alice@laptop',
+      createdAt: '2026-12-23T00:00:00Z',
+      updatedAt: '2026-12-23T00:00:00Z',
+      labels: [],
+      summaryAgent: null,
+      summary: '',
+      summaryUpdatedAt: null,
+      participants: [
+        { address: 'alice@laptop', subscribed: true },
+        { address: 'bob@laptop', subscribed: true },
+        { address: 'codex-42@laptop', subscribed: true },
+      ],
+      items: [
+        {
+          type: 'post',
+          id: 'p1',
+          seq: 1,
+          author: 'bob@laptop',
+          createdAt: '2026-12-23T00:00:00Z',
+          inReplyTo: null,
+          body: 'hi',
+          mentions: [],
+          attachments: [],
+          triggeredRuns: [],
+        },
+        {
+          type: 'post',
+          id: 'p2',
+          seq: 2,
+          author: 'codex-42@laptop',
+          createdAt: '2026-12-23T00:01:00Z',
+          inReplyTo: 1,
+          body: 'done',
+          mentions: [],
+          attachments: [],
+          triggeredRuns: [],
+        },
+      ],
+    };
+
+    const replyRes = buildRootMentionGroups({
+      query: '',
+      identities: mockIdentities,
+      viewer: 'alice@laptop',
+      localSite: 'laptop',
+      originThread: mockThread,
+      createKeywords: ['create new agent'],
+    });
+    expect(replyRes.groups.map((g) => g.map((e) => e.key))).toEqual([
+      ['agent:codex-42@laptop', 'human:bob@laptop', 'human:alice@laptop'],
+      ['create'],
+      ['human:dave@eu-gpu'],
+      ['agent:gemini-41@eu-gpu'],
+    ]);
+    expect(replyRes.bestActiveKey).toBe('agent:codex-42@laptop');
   });
 });

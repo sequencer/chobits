@@ -1,3 +1,6 @@
+import { parseIdentityAddress } from '../../api/wakePlan';
+import type { Identity, Thread } from '../../types/models';
+
 export const NT_LINE_HEIGHT = 22;
 export const NT_MIN_WIDTH = 300;
 export const NT_MIN_HEIGHT = 180;
@@ -150,4 +153,450 @@ export function buildOrderedMentionKeys(
   matchAddresses: string[],
 ): string[] {
   return placement === 'below' ? ['create', ...matchAddresses] : [...matchAddresses, 'create'];
+}
+
+export interface HarnessModelOption {
+  id: string;
+  isDefault: boolean;
+}
+
+export interface ThinkingEffortOption {
+  value: string;
+  isRecommended: boolean;
+}
+
+const HARNESS_SUPPORTED_MODELS: Record<string, readonly string[]> = {
+  codex: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.4-mini', 'o3', 'o4-mini'],
+  claude: [
+    'claude-opus-4.6',
+    'claude-sonnet-4.6',
+    'claude-opus-4.5',
+    'claude-sonnet-4.5',
+    'claude-haiku-4.5',
+  ],
+  omp: [
+    'gemini-2.5-pro',
+    'gemini-2.5-flash',
+    'claude-opus-4.6',
+    'claude-sonnet-4.6',
+    'gpt-5.4',
+  ],
+  opencode: [
+    'qwen3-coder-480b',
+    'deepseek-v3.2',
+    'deepseek-r1',
+    'claude-sonnet-4.6',
+    'gpt-5.4',
+  ],
+  agy: ['gemini-2.5-pro', 'gemini-2.5-flash', 'claude-opus-4.6', 'claude-sonnet-4.6'],
+};
+
+const WORD_BOUNDARY_CHARS = new Set(['-', '_', '.', '@', '/', ':', ' ']);
+
+/**
+ * Computes a case-insensitive fuzzy match score (exact > prefix > substring > subsequence),
+ * or returns `null` when not all characters of `query` match in order.
+ */
+export function fuzzyMatchScore(query: string, candidate: string): number | null {
+  const q = query.trim().toLowerCase();
+  if (!q) return 1;
+  const target = candidate.toLowerCase();
+  if (!target) return null;
+
+  if (target === q) {
+    return 1000;
+  }
+  if (target.startsWith(q)) {
+    return 850 - Math.min(200, target.length);
+  }
+  const subIdx = target.indexOf(q);
+  if (subIdx !== -1) {
+    const boundaryBonus =
+      subIdx === 0 || WORD_BOUNDARY_CHARS.has(target[subIdx - 1] ?? '') ? 60 : 0;
+    return 650 + boundaryBonus - subIdx * 4 - Math.min(120, target.length);
+  }
+
+  let qi = 0;
+  let score = 200;
+  let prevMatchIdx = -2;
+  for (let ti = 0; ti < target.length && qi < q.length; ti += 1) {
+    if (target[ti] === q[qi]) {
+      if (ti === prevMatchIdx + 1) {
+        score += 20;
+      } else if (prevMatchIdx >= 0) {
+        score -= Math.min(24, (ti - prevMatchIdx - 1) * 2);
+      }
+      if (ti === 0 || WORD_BOUNDARY_CHARS.has(target[ti - 1] ?? '')) {
+        score += 26;
+      }
+      prevMatchIdx = ti;
+      qi += 1;
+    }
+  }
+
+  if (qi < q.length) {
+    return null;
+  }
+  return Math.max(1, score - Math.min(80, target.length));
+}
+
+/**
+ * Returns the highest fuzzy match score across multiple searchable fields, or `null` if none match.
+ */
+export function bestFuzzyScore(
+  query: string,
+  fields: readonly (string | null | undefined)[],
+): number | null {
+  const q = query.trim();
+  if (!q) return 1;
+  let best: number | null = null;
+  for (const field of fields) {
+    if (!field) continue;
+    const s = fuzzyMatchScore(q, field);
+    if (s !== null && (best === null || s > best)) {
+      best = s;
+    }
+  }
+  return best;
+}
+
+/**
+ * Returns the ordered list of models supported by a harness, placing `defaultModel` first.
+ */
+export function getSupportedModelsForHarness(
+  harness: string,
+  defaultModel?: string | null,
+  extraKnownModels: readonly string[] = [],
+): HarnessModelOption[] {
+  const normHarness = harness.trim().toLowerCase();
+  const baseCatalog = HARNESS_SUPPORTED_MODELS[normHarness] ?? [
+    'gpt-5.4',
+    'claude-sonnet-4.6',
+    'gemini-2.5-pro',
+  ];
+  const trimmedDefault = defaultModel?.trim() ?? '';
+  const seen = new Set<string>();
+  const result: HarnessModelOption[] = [];
+
+  const pushUnique = (modelId: string, isDefault: boolean) => {
+    const clean = modelId.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    result.push({ id: clean, isDefault });
+  };
+
+  if (trimmedDefault) {
+    pushUnique(trimmedDefault, true);
+  }
+  for (const m of baseCatalog) {
+    pushUnique(m, !trimmedDefault && result.length === 0);
+  }
+  for (const m of extraKnownModels) {
+    pushUnique(m, false);
+  }
+  return result;
+}
+
+/**
+ * Returns valid thinking/reasoning effort options for `(harness, model)` matching Rust worker validation.
+ */
+export function getThinkingEffortsForModel(
+  harness: string,
+  model: string,
+): ThinkingEffortOption[] {
+  const normHarness = harness.trim().toLowerCase();
+  const normModel = model.trim().toLowerCase();
+  const isLightModel =
+    normModel.includes('flash') ||
+    normModel.includes('mini') ||
+    normModel.includes('haiku');
+
+  let levels: readonly string[];
+  switch (normHarness) {
+    case 'agy':
+      levels = isLightModel
+        ? ['none', 'low', 'medium', 'high']
+        : ['low', 'medium', 'high', 'xhigh', 'max'];
+      break;
+    case 'omp':
+      levels = isLightModel
+        ? ['off', 'low', 'medium', 'high', 'auto']
+        : ['low', 'medium', 'high', 'xhigh', 'max'];
+      break;
+    case 'claude':
+      levels = isLightModel
+        ? ['low', 'medium', 'high']
+        : ['low', 'medium', 'high', 'max'];
+      break;
+    case 'codex':
+      levels =
+        normModel === 'o3' || normModel === 'o4-mini'
+          ? ['low', 'medium', 'high']
+          : ['low', 'medium', 'high', 'xhigh'];
+      break;
+    case 'opencode':
+      levels = normModel.includes('r1')
+        ? ['low', 'medium', 'high', 'xhigh']
+        : ['low', 'medium', 'high'];
+      break;
+    default:
+      levels = ['low', 'medium', 'high'];
+      break;
+  }
+
+  const preferred = isLightModel ? 'medium' : 'high';
+  return levels.map((value) => ({
+    value,
+    isRecommended: value === preferred,
+  }));
+}
+
+export interface RootMentionGroupEntry {
+  kind: 'create' | 'human' | 'agent';
+  key: string;
+  score: number;
+  identity?: Identity;
+  isThreadAttendee?: boolean;
+}
+
+function normalizeAddrKey(raw: string): string {
+  const parsed = parseIdentityAddress(raw);
+  return (parsed.shortAtSite || parsed.canonical).toLowerCase();
+}
+
+/**
+ * Builds ordered, non-empty Stage-0 (`root`) completion groups:
+ * - New Thread (`originThread === null`): `[Create]`, `[Humans]`, `[Agents in other threads]`
+ * - Thread Reply (`originThread !== null`): `[Thread attendees]`, `[Create]`, `[Other humans]`, `[Other agents in other threads]`
+ */
+export function buildRootMentionGroups(params: {
+  query: string;
+  identities: readonly Identity[];
+  viewer: string;
+  localSite: string;
+  originThread: Thread | null;
+  createKeywords: readonly string[];
+  formatHandle?: (address: string) => string;
+}): {
+  groups: RootMentionGroupEntry[][];
+  flatItems: RootMentionGroupEntry[];
+  bestActiveKey: string;
+} {
+  const {
+    query,
+    identities,
+    viewer,
+    localSite,
+    originThread,
+    createKeywords,
+    formatHandle,
+  } = params;
+  const q = query.trim();
+  const viewerKey = normalizeAddrKey(viewer);
+
+  const createScore = bestFuzzyScore(q, createKeywords);
+  const createEntry: RootMentionGroupEntry | null =
+    !q || createScore !== null
+      ? { kind: 'create', key: 'create', score: q ? (createScore ?? 1) : 1 }
+      : null;
+
+  const activeIdentities = identities.filter(
+    (id) => !(id.kind === 'agent' && (id.archived || id.status === 'archived')),
+  );
+
+  const scoreIdentity = (id: Identity): number | null =>
+    bestFuzzyScore(q, [
+      id.displayName,
+      id.name,
+      id.address,
+      formatHandle ? formatHandle(id.address) : id.address,
+      id.kind === 'human' ? id.role : id.harness,
+      id.model,
+      id.originThreadTitle,
+    ]);
+
+  if (!originThread) {
+    const humans = activeIdentities
+      .filter((id) => id.kind === 'human')
+      .map((id) => ({ id, score: scoreIdentity(id) }))
+      .filter((x): x is { id: Identity; score: number } => x.score !== null)
+      .sort((a, b) => {
+        if (q && b.score !== a.score) return b.score - a.score;
+        const aViewer = normalizeAddrKey(a.id.address) === viewerKey ? 1 : 0;
+        const bViewer = normalizeAddrKey(b.id.address) === viewerKey ? 1 : 0;
+        if (aViewer !== bViewer) return aViewer - bViewer;
+        return a.id.displayName.localeCompare(b.id.displayName);
+      })
+      .map<RootMentionGroupEntry>(({ id, score }) => ({
+        kind: 'human',
+        key: `human:${id.address}`,
+        score,
+        identity: id,
+      }));
+
+    const agents = activeIdentities
+      .filter((id) => id.kind === 'agent')
+      .map((id) => ({ id, score: scoreIdentity(id) }))
+      .filter((x): x is { id: Identity; score: number } => x.score !== null)
+      .sort((a, b) => {
+        if (q && b.score !== a.score) return b.score - a.score;
+        const aLocal = a.id.site === localSite ? 0 : 1;
+        const bLocal = b.id.site === localSite ? 0 : 1;
+        if (aLocal !== bLocal) return aLocal - bLocal;
+        return a.id.displayName.localeCompare(b.id.displayName);
+      })
+      .map<RootMentionGroupEntry>(({ id, score }) => ({
+        kind: 'agent',
+        key: `agent:${id.address}`,
+        score,
+        identity: id,
+      }));
+
+    const groups = [
+      createEntry ? [createEntry] : [],
+      humans,
+      agents,
+    ].filter((g) => g.length > 0);
+    const flatItems = groups.flat();
+
+    let bestActiveKey = flatItems[0]?.key ?? '';
+    if (q && flatItems.length > 0) {
+      const nonCreate = [...humans, ...agents].sort((a, b) => b.score - a.score)[0];
+      if (nonCreate && (!createEntry || nonCreate.score >= createEntry.score)) {
+        bestActiveKey = nonCreate.key;
+      } else if (createEntry) {
+        bestActiveKey = createEntry.key;
+      }
+    }
+
+    return { groups, flatItems, bestActiveKey };
+  }
+
+  // Thread Reply mode:
+  // 1. Thread attendees (first place)
+  // 2. Create new agent (next)
+  // 3. Other humans
+  // 4. Other agents in other threads
+  const attendeeKeys = new Set<string>();
+  const lastActivityIdx = new Map<string, number>();
+
+  if (originThread.starter) {
+    attendeeKeys.add(normalizeAddrKey(originThread.starter));
+  }
+  for (const p of originThread.participants) {
+    if (p.subscribed) {
+      attendeeKeys.add(normalizeAddrKey(p.address));
+    }
+  }
+  originThread.items.forEach((item, idx) => {
+    if (item.type === 'post') {
+      const k = normalizeAddrKey(item.author);
+      attendeeKeys.add(k);
+      lastActivityIdx.set(k, idx);
+    } else if (item.type === 'run') {
+      const k = normalizeAddrKey(item.agent);
+      attendeeKeys.add(k);
+      lastActivityIdx.set(k, idx);
+    }
+  });
+
+  const isThreadAttendee = (id: Identity): boolean => {
+    if (attendeeKeys.has(normalizeAddrKey(id.address))) return true;
+    if (id.originThreadId === originThread.id) return true;
+    if (id.workingThreads?.some((wt) => wt.id === originThread.id)) return true;
+    return false;
+  };
+
+  const attendees: { id: Identity; score: number }[] = [];
+  const otherHumans: { id: Identity; score: number }[] = [];
+  const otherAgents: { id: Identity; score: number }[] = [];
+
+  for (const id of activeIdentities) {
+    const score = scoreIdentity(id);
+    if (score === null) continue;
+    if (isThreadAttendee(id)) {
+      attendees.push({ id, score });
+    } else if (id.kind === 'human') {
+      otherHumans.push({ id, score });
+    } else {
+      otherAgents.push({ id, score });
+    }
+  }
+
+  attendees.sort((a, b) => {
+    if (q && b.score !== a.score) return b.score - a.score;
+    const aKey = normalizeAddrKey(a.id.address);
+    const bKey = normalizeAddrKey(b.id.address);
+    const aViewer = aKey === viewerKey ? 1 : 0;
+    const bViewer = bKey === viewerKey ? 1 : 0;
+    if (aViewer !== bViewer) return aViewer - bViewer;
+    const aAct = lastActivityIdx.get(aKey) ?? -1;
+    const bAct = lastActivityIdx.get(bKey) ?? -1;
+    if (bAct !== aAct) return bAct - aAct;
+    const aLocal = a.id.site === localSite ? 0 : 1;
+    const bLocal = b.id.site === localSite ? 0 : 1;
+    if (aLocal !== bLocal) return aLocal - bLocal;
+    return a.id.displayName.localeCompare(b.id.displayName);
+  });
+
+  otherHumans.sort((a, b) => {
+    if (q && b.score !== a.score) return b.score - a.score;
+    const aViewer = normalizeAddrKey(a.id.address) === viewerKey ? 1 : 0;
+    const bViewer = normalizeAddrKey(b.id.address) === viewerKey ? 1 : 0;
+    if (aViewer !== bViewer) return aViewer - bViewer;
+    return a.id.displayName.localeCompare(b.id.displayName);
+  });
+
+  otherAgents.sort((a, b) => {
+    if (q && b.score !== a.score) return b.score - a.score;
+    const aLocal = a.id.site === localSite ? 0 : 1;
+    const bLocal = b.id.site === localSite ? 0 : 1;
+    if (aLocal !== bLocal) return aLocal - bLocal;
+    return a.id.displayName.localeCompare(b.id.displayName);
+  });
+
+  const attendeeGroup: RootMentionGroupEntry[] = attendees.map(({ id, score }) => ({
+    kind: id.kind,
+    key: `${id.kind}:${id.address}`,
+    score,
+    identity: id,
+    isThreadAttendee: true,
+  }));
+  const otherHumanGroup: RootMentionGroupEntry[] = otherHumans.map(({ id, score }) => ({
+    kind: 'human',
+    key: `human:${id.address}`,
+    score,
+    identity: id,
+    isThreadAttendee: false,
+  }));
+  const otherAgentGroup: RootMentionGroupEntry[] = otherAgents.map(({ id, score }) => ({
+    kind: 'agent',
+    key: `agent:${id.address}`,
+    score,
+    identity: id,
+    isThreadAttendee: false,
+  }));
+
+  const groups = [
+    attendeeGroup,
+    createEntry ? [createEntry] : [],
+    otherHumanGroup,
+    otherAgentGroup,
+  ].filter((g) => g.length > 0);
+  const flatItems = groups.flat();
+
+  let bestActiveKey = flatItems[0]?.key ?? '';
+  if (q && flatItems.length > 0) {
+    let best = flatItems[0]!;
+    for (const entry of flatItems) {
+      if (entry.score > best.score) {
+        best = entry;
+      }
+    }
+    bestActiveKey = best.key;
+  }
+
+  return { groups, flatItems, bestActiveKey };
 }

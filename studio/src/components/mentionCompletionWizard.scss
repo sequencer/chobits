@@ -1,0 +1,231 @@
+@use '@carbon/react/scss/motion' as *;
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/type';
+
+/* ==========================================================================
+   Shared Floating Multi-Stage @ Mention & Agent Creation Wizard
+   (Used by NewThreadModal and Thread Reply Composer)
+   ========================================================================== */
+
+.cb-nt-completion-menu {
+  position: absolute;
+  z-index: 9250;
+  inline-size: min(23rem, calc(100vw - #{$spacing-07}));
+  background: var(--cds-background);
+  border: 1px solid var(--cds-border-subtle-01);
+  box-shadow: 0 12px 32px var(--cds-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.cb-nt-completion-menu--above {
+  inset-block-end: calc(100% + #{$spacing-02});
+  inset-block-start: auto;
+}
+
+.cb-nt-completion-head {
+  display: flex;
+  align-items: center;
+  gap: $spacing-03;
+  padding: $spacing-02 $spacing-04;
+  border-block-end: 1px solid var(--cds-border-subtle-00);
+  background: var(--cds-layer-01);
+}
+
+.cb-nt-completion-stage-label {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cb-nt-completion-search {
+  flex: 1;
+  min-inline-size: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  padding: $spacing-01 0;
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-nt-completion-search::placeholder {
+  color: var(--cds-text-placeholder);
+}
+
+.cb-nt-completion-list {
+  display: flex;
+  flex-direction: column;
+  max-block-size: 16rem;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding-block: $spacing-01;
+}
+
+.cb-nt-completion-row {
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+  will-change: transform, opacity;
+}
+
+.cb-nt-completion-sep {
+  block-size: 1px;
+  background: var(--cds-border-subtle-00);
+  margin: $spacing-01 0;
+  flex-shrink: 0;
+}
+
+.cb-nt-completion-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  inline-size: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: $spacing-03 $spacing-04;
+  color: var(--cds-text-primary);
+  cursor: pointer;
+  min-block-size: 2.375rem;
+  transition: background-color $duration-fast-01 motion(standard, productive);
+}
+
+.cb-nt-completion-option:hover,
+.cb-nt-completion-option.is-active {
+  background: var(--cds-layer-hover-01);
+}
+
+.cb-nt-completion-option:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+/* Staggered Right-to-Left Swipe Transitions (Carbon Motion) */
+
+.cb-nt-completion-list--exiting {
+  pointer-events: none;
+}
+
+.cb-nt-completion-list--exiting > .cb-nt-completion-row {
+  transform: translate3d(-3.25rem, 0, 0);
+  opacity: 0;
+  transition:
+    transform $duration-fast-02 motion(exit, productive),
+    opacity $duration-fast-02 motion(exit, productive);
+}
+
+@keyframes cb-nt-row-enter-rtl {
+  from {
+    opacity: 0;
+    transform: translate3d(1.5rem, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.cb-nt-completion-list--entering > .cb-nt-completion-row {
+  animation: cb-nt-row-enter-rtl $duration-moderate-01 motion(entrance, productive) both;
+}
+
+@for $i from 1 through 18 {
+  .cb-nt-completion-list--exiting > .cb-nt-completion-row:nth-child(#{$i}) {
+    transition-delay: #{min($i - 1, 7) * 28}ms;
+  }
+  .cb-nt-completion-list--entering > .cb-nt-completion-row:nth-child(#{$i}) {
+    animation-delay: #{min($i - 1, 7) * 20}ms;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cb-nt-completion-list--exiting > .cb-nt-completion-row,
+  .cb-nt-completion-list--entering > .cb-nt-completion-row {
+    transition: none;
+    animation: none;
+    transform: none;
+  }
+}
+
+.cb-nt-completion-main {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-03;
+  min-inline-size: 0;
+}
+
+.cb-nt-completion-icon-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 1.25rem;
+  block-size: 1.25rem;
+  color: var(--cds-icon-secondary);
+  flex-shrink: 0;
+}
+
+.cb-nt-completion-text-col {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-inline-size: 0;
+}
+
+.cb-nt-completion-title {
+  @include type.type-style('body-compact-01');
+  font-weight: 600;
+  color: var(--cds-text-primary);
+}
+
+.cb-nt-completion-sub {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-nt-completion-mono {
+  @include type.type-style('code-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-nt-completion-right {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-shrink: 0;
+  color: var(--cds-icon-secondary);
+}
+
+.cb-nt-completion-meta {
+  @include type.type-style('label-01');
+  color: var(--cds-text-helper);
+}
+
+.cb-nt-completion-key {
+  @include type.type-style('code-01');
+  color: var(--cds-text-helper);
+}
+
+.cb-nt-completion-empty,
+.cb-nt-completion-status {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+  padding: $spacing-03 $spacing-04;
+}
+
+.cb-nt-completion-error {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-support-error);
+  padding: $spacing-02 $spacing-04 $spacing-03;
+  border-block-start: 1px solid var(--cds-border-subtle-00);
+}
+
+@media (max-width: 42rem) {
+  .cb-nt-completion-menu {
+    left: $spacing-03 !important;
+    right: $spacing-03;
+    inline-size: auto;
+  }
+}
