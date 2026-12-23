@@ -86,6 +86,17 @@ pub fn build_sandboxed_command(
     raw_masks.push(PathBuf::from("/run/spire"));
     raw_masks.push(PathBuf::from("/run/openbao"));
     raw_masks.push(PathBuf::from("/run/chobits"));
+    raw_masks.push(PathBuf::from("/run/credentials"));
+    for cred_var in ["CREDENTIALS_DIRECTORY", "CHOBITS_WORKER_TOKEN_FILE"] {
+        if let Some(val) = std::env::var_os(cred_var)
+            && !val.is_empty()
+        {
+            let p = PathBuf::from(val);
+            if !is_broad_root_mask(&p) {
+                raw_masks.push(p);
+            }
+        }
+    }
     if let Some(runtime_dir) = std::env::var_os("CHOBITS_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
@@ -200,7 +211,9 @@ pub fn is_sensitive_sandbox_env(key: &str) -> bool {
             upper.as_str(),
             "CHOBITS_CONFIG_FILE"
                 | "CHOBITS_WORKER_TOKEN"
+                | "CHOBITS_WORKER_TOKEN_FILE"
                 | "CHOBITS_AUTH_PROXY_TOKEN"
+                | "CREDENTIALS_DIRECTORY"
                 | "DATABASE_URL"
         )
 }
@@ -226,8 +239,11 @@ mod tests {
             "CHOBITS_BAO_URL",
             "CHOBITS_MCP_SERVERS",
             "CHOBITS_WORKER_TOKEN",
+            "CHOBITS_WORKER_TOKEN_FILE",
             "CHOBITS_AUTH_PROXY_TOKEN",
             "chobits_auth_proxy_token",
+            "CREDENTIALS_DIRECTORY",
+            "credentials_directory",
             "CHOBITS_TLS_KEY",
             "CHOBITS_DATABASE_URL",
             "BAO_TOKEN",

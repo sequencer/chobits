@@ -36,7 +36,9 @@ pub fn is_sensitive_sandbox_env(key: &str) -> bool {
             u.as_str(),
             "CHOBITS_CONFIG_FILE"
                 | "CHOBITS_WORKER_TOKEN"
+                | "CHOBITS_WORKER_TOKEN_FILE"
                 | "CHOBITS_AUTH_PROXY_TOKEN"
+                | "CREDENTIALS_DIRECTORY"
                 | "DATABASE_URL"
         )
 }
@@ -461,8 +463,21 @@ where
     raw_masks.push(PathBuf::from("/run/spire"));
     raw_masks.push(PathBuf::from("/run/openbao"));
     raw_masks.push(PathBuf::from("/run/chobits"));
+    raw_masks.push(PathBuf::from("/run/credentials"));
     raw_masks.push(expand_user(&path_to_string(workspaces_root)));
     raw_masks.push(cwd_real.join(".chobits"));
+
+    for cred_var in ["CREDENTIALS_DIRECTORY", "CHOBITS_WORKER_TOKEN_FILE"] {
+        if let Some(raw_val) = get_env(cred_var) {
+            let trimmed = raw_val.trim();
+            if !trimmed.is_empty() {
+                let expanded = expand_user(trimmed);
+                if !is_broad_root_mask(&expanded, broad_roots) {
+                    raw_masks.push(expanded);
+                }
+            }
+        }
+    }
 
     if let Some(rt) = get_env("CHOBITS_RUNTIME_DIR") {
         let trimmed = rt.trim();
@@ -1088,7 +1103,9 @@ mod tests {
             ("CHOBITS_DATABASE_PASS", "pw"),
             ("CHOBITS_CONFIG_FILE", "/etc/chobits.json"),
             ("CHOBITS_WORKER_TOKEN", "wk-tok"),
+            ("CHOBITS_WORKER_TOKEN_FILE", "/etc/chobits/worker-token"),
             ("CHOBITS_AUTH_PROXY_TOKEN", "proxy-tok"),
+            ("CREDENTIALS_DIRECTORY", "/run/credentials/chobits-worker@codex.service"),
             ("DATABASE_URL", "sqlite://db"),
         ] {
             env.insert(k.to_owned(), v.to_owned());
@@ -1105,6 +1122,8 @@ mod tests {
         assert!(is_sensitive_sandbox_env("spire_endpoint"));
         assert!(is_sensitive_sandbox_env("bao_role_id"));
         assert!(is_sensitive_sandbox_env("chobits_worker_token"));
+        assert!(is_sensitive_sandbox_env("chobits_worker_token_file"));
+        assert!(is_sensitive_sandbox_env("credentials_directory"));
         assert!(!is_sensitive_sandbox_env("ANTHROPIC_API_KEY"));
     }
 
