@@ -4,7 +4,7 @@ import { isDeletedSentinelAddress } from '../api/wakePlan';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { getAvatarDataUri } from '../lib/superformulaAvatar';
 
-export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
+export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl';
 
 export interface AvatarProps {
   address: string;
@@ -22,6 +22,7 @@ const SIZE_PX: Record<AvatarSize, number> = {
   md: 32,
   lg: 36,
   xl: 44,
+  '2xl': 80,
 };
 
 export function Avatar({

@@ -5,6 +5,7 @@ import {
   computeEffectiveShellWidths,
   DEFAULT_PANEL_SIZES,
   isMobileViewport,
+  LEFT_RAIL_WIDTH_PX,
   MOBILE_BREAKPOINT_PX,
   PANEL_SIZE_BOUNDS,
   sanitizePanelSizes,
@@ -47,6 +48,15 @@ describe('panelSizing helpers', () => {
     });
     expect(standardViewport.leftWidth).toBe(DEFAULT_PANEL_SIZES.leftWidth);
     expect(standardViewport.rightWidth).toBe(DEFAULT_PANEL_SIZES.rightWideWidth);
+
+    const dashboardRailViewport = computeEffectiveShellWidths(DEFAULT_PANEL_SIZES, 1440, {
+      hasRightPane: false,
+      isWideRight: false,
+      hasRail: false,
+      isLeftRail: true,
+    });
+    expect(dashboardRailViewport.leftWidth).toBe(LEFT_RAIL_WIDTH_PX);
+    expect(dashboardRailViewport.rightWidth).toBe(0);
   });
 
   it('keeps at least 200px for Monaco when FileBrowser is resized inside narrow editor widths', () => {

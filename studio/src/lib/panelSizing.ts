@@ -49,6 +49,7 @@ export function isMobileViewport(viewportWidth: number): boolean {
 }
 
 const RAIL_WIDTH_PX = 44;
+export const LEFT_RAIL_WIDTH_PX = 48;
 const MIN_CENTER_PX = 280;
 const MIN_EDITOR_SURFACE_PX = 200;
 const MIN_EFFECTIVE_BROWSER_PX = 150;
@@ -107,6 +108,7 @@ export interface EffectiveShellWidthOptions {
   hasRightPane: boolean;
   isWideRight: boolean;
   hasRail: boolean;
+  isLeftRail?: boolean;
 }
 
 export interface EffectiveShellWidths {
@@ -128,7 +130,10 @@ export function computeEffectiveShellWidths(
     ? PANEL_SIZE_BOUNDS.rightWideWidth
     : PANEL_SIZE_BOUNDS.rightNarrowWidth;
 
-  let leftWidth = clampPanelSize(Math.round(sizes.leftWidth), leftBound.min, leftBound.max);
+  let leftWidth =
+    options.isLeftRail && Number.isFinite(viewportWidth) && viewportWidth > MOBILE_BREAKPOINT_PX
+      ? LEFT_RAIL_WIDTH_PX
+      : clampPanelSize(Math.round(sizes.leftWidth), leftBound.min, leftBound.max);
   let rightWidth = options.hasRightPane
     ? clampPanelSize(
         Math.round(options.isWideRight ? sizes.rightWideWidth : sizes.rightNarrowWidth),
@@ -145,6 +150,9 @@ export function computeEffectiveShellWidths(
   const maxCombined = Math.max(0, Math.floor(viewportWidth - railPx - MIN_CENTER_PX));
 
   if (!options.hasRightPane) {
+    if (options.isLeftRail) {
+      return { leftWidth: LEFT_RAIL_WIDTH_PX, rightWidth: 0 };
+    }
     leftWidth = Math.min(leftWidth, Math.max(leftBound.min, maxCombined));
     return { leftWidth, rightWidth: 0 };
   }
