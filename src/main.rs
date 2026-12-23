@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use axum::extract::DefaultBodyLimit;
 use chobits::cli::{
     CliCommand, help_text, parse_args, run_configure, run_peer_command, run_share_command,
-    runtime_wrapper_dirs,
+    run_status_command, runtime_wrapper_dirs,
 };
 use chobits::config::Settings;
 use chobits::spiffe::SpiffeTransport;
@@ -79,6 +79,10 @@ async fn main() -> Result<()> {
         }
         CliCommand::Share(cmd) => {
             run_share_command(cmd).await?;
+            return Ok(());
+        }
+        CliCommand::Status(args) => {
+            run_status_command(args).await?;
             return Ok(());
         }
         CliCommand::Serve(serve_args) => {

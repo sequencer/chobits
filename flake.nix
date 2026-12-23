@@ -52,7 +52,6 @@
         nixosModules = {
           chobits = ./nix/modules/chobits.nix;
           worker = ./nix/modules/worker.nix;
-          stack = ./nix/modules/stack.nix;
           bao = ./nix/modules/bao.nix;
           site-container = ./nix/containers/site.nix;
           worker-container = ./nix/containers/worker.nix;
@@ -78,7 +77,6 @@
               chobits
               chobits-studio
               chobits-workers
-              chobitsctl
               ;
             default = pkgs.chobits;
           };

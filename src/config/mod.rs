@@ -73,6 +73,56 @@ pub fn default_config_path_with(env: impl Fn(&str) -> Option<OsString>) -> Optio
     Some(dir.join("config.json"))
 }
 
+pub const SYSTEM_CONFIG_FILENAMES: &[&str] = &[
+    "config.toml",
+    "config.json",
+    "chobits.toml",
+    "chobits.json",
+];
+
+pub fn system_config_path_in(dir: &Path) -> Option<PathBuf> {
+    for name in SYSTEM_CONFIG_FILENAMES {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolve the active config file path using precedence:
+/// 1. Explicit `--config <PATH>`
+/// 2. `CHOBITS_CONFIG_FILE`
+/// 3. XDG config (`$XDG_CONFIG_HOME/chobits/config.{toml,json}` or `~/.config/chobits/config.{toml,json}`) if present
+/// 4. System config dir (`$CHOBITS_SYSTEM_CONFIG_DIR` or `/etc/chobits` when `allow_default_etc` is true):
+///    `config.toml`, `config.json`, `chobits.toml`, or `chobits.json`
+pub fn resolve_active_config_path_with(
+    explicit_config: Option<&Path>,
+    env: impl Fn(&str) -> Option<OsString>,
+    allow_default_etc: bool,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit_config {
+        return Some(p.to_path_buf());
+    }
+    if let Some(env_cfg) = env("CHOBITS_CONFIG_FILE")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(env_cfg));
+    }
+    if let Some(xdg) = default_config_path_with(&env).filter(|p| p.is_file()) {
+        return Some(xdg);
+    }
+    let sys_dir = env("CHOBITS_SYSTEM_CONFIG_DIR")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| allow_default_etc.then(|| PathBuf::from("/etc/chobits")));
+    sys_dir.as_deref().and_then(system_config_path_in)
+}
+
 pub fn default_config_path() -> Option<PathBuf> {
     default_config_path_with(|key| std::env::var_os(key))
 }
@@ -147,7 +197,7 @@ impl Settings {
     }
 
     pub fn load_from_path(explicit_config: Option<&Path>) -> Result<Self> {
-        Self::load_with_override(explicit_config, |key| std::env::var_os(key))
+        Self::load_inner(explicit_config, |key| std::env::var_os(key), true)
     }
 
     pub fn load_with(env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
@@ -158,14 +208,60 @@ impl Settings {
         explicit_config: Option<&Path>,
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self> {
-        let env_config = env("CHOBITS_CONFIG_FILE")
-            .and_then(|v| v.into_string().ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let default_config = default_config_path_with(&env).filter(|p| p.is_file());
+        Self::load_inner(explicit_config, env, false)
+    }
 
-        let mut settings: Settings = match explicit_config.or(env_config.as_deref()).or(default_config.as_deref()) {
+    pub fn load_for_status(
+        explicit_config: Option<&Path>,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<(Self, Option<PathBuf>)> {
+        let resolved_config = resolve_active_config_path_with(explicit_config, &env, true);
+        let mut settings: Settings = match resolved_config.as_deref() {
+            Some(path) => {
+                let raw = std::fs::read_to_string(path)
+                    .with_context(|| format!("Reading configuration file {}", path.display()))?;
+                parse_settings_str(&raw, Some(path))
+                    .with_context(|| format!("Parsing configuration file {}", path.display()))?
+            }
+            None => Settings::default(),
+        };
+        settings.apply_environment(&env)?;
+        if let Some(ref tf) = settings.worker.token_file
+            && tf.starts_with("/run/credentials")
+            && !tf.exists()
+        {
+            settings.worker.token_file = None;
+        }
+        if settings.site.state_dir.is_none() {
+            settings.site.state_dir = default_state_dir_with(&env);
+        }
+        if settings.site.runtime_dir.is_none() {
+            let sys_rt = PathBuf::from("/run/chobits");
+            let xdg_rt = default_runtime_dir_with(&env);
+            if sys_rt.join("proxy").join("http.sock").exists() {
+                settings.site.runtime_dir = Some(sys_rt);
+            } else if let Some(xdg) = xdg_rt
+                .as_ref()
+                .filter(|d| d.join("proxy").join("http.sock").exists())
+            {
+                settings.site.runtime_dir = Some(xdg.clone());
+            } else if sys_rt.is_dir() {
+                settings.site.runtime_dir = Some(sys_rt);
+            } else {
+                settings.site.runtime_dir = xdg_rt;
+            }
+        }
+        Ok((settings, resolved_config))
+    }
+
+    fn load_inner(
+        explicit_config: Option<&Path>,
+        env: impl Fn(&str) -> Option<OsString>,
+        allow_default_etc: bool,
+    ) -> Result<Self> {
+        let resolved_config = resolve_active_config_path_with(explicit_config, &env, allow_default_etc);
+
+        let mut settings: Settings = match resolved_config.as_deref() {
             Some(path) => {
                 let raw = std::fs::read_to_string(path)
                     .with_context(|| format!("Reading configuration file {}", path.display()))?;
@@ -824,11 +920,10 @@ token_file = "{}"
             Some("dummy-file-token-v2")
         );
 
-        // 2. Systemd CREDENTIALS_DIRECTORY (both `worker-token` and `chobits_worker-token`)
-        //    also overrides stale inline worker.token.
+        // 2. Systemd CREDENTIALS_DIRECTORY (`worker-token`) also overrides stale inline worker.token.
         let cred_dir = dir.path().join("creds");
         std::fs::create_dir_all(&cred_dir).unwrap();
-        std::fs::write(cred_dir.join("chobits_worker-token"), "dummy-cred-dir-token\n").unwrap();
+        std::fs::write(cred_dir.join("worker-token"), "dummy-cred-dir-token\n").unwrap();
         let from_cred = Settings::load_with_override(Some(&cfg_path), |k| match k {
             "CREDENTIALS_DIRECTORY" => Some(cred_dir.clone().into_os_string()),
             _ => None,

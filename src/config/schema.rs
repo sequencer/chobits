@@ -639,15 +639,11 @@ impl Settings {
         } else if let Some(cred_dir) = env.text("CREDENTIALS_DIRECTORY") {
             let trimmed = cred_dir.trim();
             if !trimmed.is_empty() {
-                let base = std::path::Path::new(trimmed);
-                for name in ["worker-token", "chobits_worker-token"] {
-                    let candidate = base.join(name);
-                    if candidate.is_file() {
-                        // Systemd LoadCredential overrides any stale inline config token.
-                        self.worker.token_file = Some(candidate);
-                        self.worker.token = None;
-                        break;
-                    }
+                let candidate = std::path::Path::new(trimmed).join("worker-token");
+                if candidate.is_file() {
+                    // Systemd LoadCredential overrides any stale inline config token.
+                    self.worker.token_file = Some(candidate);
+                    self.worker.token = None;
                 }
             }
         }

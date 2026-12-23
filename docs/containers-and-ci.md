@@ -1,6 +1,7 @@
 # Containers and CI
 
-Chobits requires an OIDC frontend for human access.
+Chobits is an application-only site server paired with external worker nodes.
+Human access requires an OIDC frontend reverse proxy (see [auth-kanidm.md](auth-kanidm.md) for an example workload).
 
 ## Build the containers
 
@@ -16,23 +17,23 @@ nix build .#site-system-closure .#worker-system-closure
 | Site | `site-system-closure` | `site-container-tarball` | `site-container` |
 | Worker | `worker-system-closure` | `worker-container-tarball` | `worker-container` |
 
-The site closure runs Chobits and Studio. The worker closure includes the
+The site closure runs `chobits` and embeds the compiled Studio SPA without bundling
+an ingress proxy, IdP, or Python runtime. The worker closure includes the
 `chobits-worker@<adapter>.service` template and harness tools.
 
 ## Site configuration
 
-The service and `chobitsctl status` select the first matching configuration
-in the following order.
+`chobits serve` and `chobits status` select the first matching configuration in
+the following order.
 
-1. The native file specified by `CHOBITS_CONFIG_FILE`.
-2. `/etc/chobits/config.toml`, `config.json`, `chobits.toml`, or `chobits.json`, in that order.
-3. `/etc/chobits/stack.toml`. Startup validates the stack and renders
-   `/etc/chobits/generated/chobits.json`. Invalid settings stop startup.
-4. An existing `/etc/chobits/generated/chobits.json` when no other source is present.
+1. Explicit `--config <PATH>`.
+2. `CHOBITS_CONFIG_FILE`.
+3. XDG configuration (`$XDG_CONFIG_HOME/chobits/config.{toml,json}` or `~/.config/chobits/config.{toml,json}`).
+4. `/etc/chobits/config.toml`, `config.json`, `chobits.toml`, or `chobits.json`, in that order.
 
-The service reads optional environment overrides from `/etc/chobits/chobits.env`.
-Run `chobitsctl status` as root to include settings in a root-only environment file.
-An empty `trusted_proxies` list denies all requests to the HTTP proxy listener.
+The systemd unit reads optional environment overrides from `/etc/chobits/chobits.env`.
+Run `chobits status` as root to include settings from a root-only environment file.
+An empty `trusted_proxies` list denies all requests to the TCP HTTP proxy listener.
 Restart the service after configuration or credential changes.
 
 ### Worker token
@@ -48,7 +49,7 @@ The server checks sources in descending priority.
 
 1. `CHOBITS_WORKER_TOKEN`
 2. `CHOBITS_WORKER_TOKEN_FILE`
-3. The systemd worker credential
+3. The systemd worker credential (`$CREDENTIALS_DIRECTORY/worker-token`)
 4. `worker.token_file` in the native configuration
 5. An existing inline `worker.token`
 
@@ -61,12 +62,7 @@ Back up `/etc/chobits` and persist `/var/lib/chobits` across upgrades. Stop the
 service before copying the database, blobs, site identity key and workspaces.
 The runtime directory `/run/chobits` is ephemeral.
 
-When upgrading a legacy stack, preview changes with
-`chobitsctl --mode app migrate --strict --dry-run`. Migration backs up a
-writable stack before rewriting it. A native configuration takes precedence
-and skips automatic stack migration.
-
-Check the running site with `chobitsctl status --json`. The default worker
+Check the running site with `chobits status --json`. The default worker
 listener at `http://127.0.0.1:8787` provides `/healthz` for liveness, `/readyz`
 for readiness, and `/version` for the build version and available Git revision.
 

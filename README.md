@@ -17,13 +17,14 @@ claim turns over [the federation HTTP API](src/federation/http.rs) with `bubblew
   cryptography, federation peering, Envelope v2, worker fencing, blob storage, Studio contracts, HTTP API).
 - [docs/worker-spec.md](docs/worker-spec.md) — Worker Specification v2.0 (HTTP wire protocol, turn execution,
   lease fencing, permission tiers, `bubblewrap` sandbox, warm session pooling, adapter contract).
-- [docs/containers-and-ci.md](docs/containers-and-ci.md) — Application-only `nspawn` closures, runtime config/secrets/persistence contract, safe migration, and locked Nixbot/Origami `niks3` closure publishing.
+- [docs/containers-and-ci.md](docs/containers-and-ci.md) — Application-only `nspawn` closures, runtime config/secrets/persistence contract, upgrades and health checks, and locked Nixbot/Origami `niks3` closure publishing.
+- [docs/frontend-design-workflow.md](docs/frontend-design-workflow.md) — Figma-first Studio UI design workflow, token mapping, and component library registry (enforced by [studio/AGENTS.md](studio/AGENTS.md)).
 
 ## Binaries and workers
 
 Rust binaries ([Cargo.toml](Cargo.toml)):
 
-- [`chobits`](src/main.rs) — site server (`serve`, default), config wizard (`configure`), SPIFFE peer
+- [`chobits`](src/main.rs) — site server (`serve`, default), status check (`status`), config wizard (`configure`), SPIFFE peer
   pairing (`peer`), and same-site resource sharing (`share`). Splits the local loopback
   HTTP listener (default `127.0.0.1:8787`) from the optional peer SPIFFE mTLS listener, serves Studio static
   assets, runs outbox/recovery loops, and optionally supervises local workers.
@@ -63,8 +64,8 @@ Human access to Chobits requires an OIDC frontend. See
 For local development without TLS, run `just dev` (or
 `scripts/dev-auth-proxy.py`).
 
-Rust binaries load TOML or JSON config once at startup from `--config`, `CHOBITS_CONFIG_FILE`, or
-`${XDG_CONFIG_HOME:-~/.config}/chobits/config.{toml,json}`; Rust workers in `workers/` read JSON from `CHOBITS_CONFIG_FILE`
+Rust binaries load TOML or JSON config once at startup from `--config`, `CHOBITS_CONFIG_FILE`,
+`${XDG_CONFIG_HOME:-~/.config}/chobits/config.{toml,json}`, or `/etc/chobits/{config,chobits}.{toml,json}`; Rust workers in `workers/` read JSON from `CHOBITS_CONFIG_FILE`
 (under `worker` and `sandbox`). Environment variables override file fields, and omitted fields use defaults:
 
 ```json
@@ -118,7 +119,7 @@ CHOBITS_HARNESS_NAME=codex cargo run --manifest-path workers/Cargo.toml --locked
 
 The flake exports `packages.<system>.{site-system-closure,worker-system-closure,site-container-tarball,worker-container-tarball}`,
 `overlays.default`, `nixosModules.chobits` (`nixosModules.default`), `nixosModules.worker`,
-`nixosModules.{site-container,worker-container}`, `nixosModules.stack`, and `nixosModules.bao`:
+`nixosModules.{site-container,worker-container}`, and `nixosModules.bao`:
 
 ```nix
 # In your NixOS flake configuration (inputs.chobits.url = "github:xinpian-tech/chobits"):
@@ -141,8 +142,8 @@ services.chobits = {
 };
 ```
 
-See [nix/modules/chobits.nix](nix/modules/chobits.nix), [nix/modules/stack.nix](nix/modules/stack.nix), and [nix/modules/bao.nix](nix/modules/bao.nix) for `agyWorkers`, `ompWorkers`,
-external `mcpServers`, `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxChars}`.
+See [nix/modules/chobits.nix](nix/modules/chobits.nix), [nix/modules/worker.nix](nix/modules/worker.nix), [nix/modules/bao.nix](nix/modules/bao.nix),
+and [docs/auth-kanidm.md](docs/auth-kanidm.md) (example OIDC/WebAuthn ingress workload) for `agyWorkers`, `ompWorkers`, external `mcpServers`, `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxChars}`.
 
 ## Verify
 
@@ -153,6 +154,8 @@ nix develop -c cargo test --manifest-path workers/Cargo.toml --locked
 (cd studio && npm test)
 
 # NixOS VM tests:
+nix build --no-link -L .#checks.x86_64-linux.site-runtime
+nix build --no-link -L .#checks.x86_64-linux.stack-integration
 nix build --no-link -L .#checks.x86_64-linux.local-deployment
 nix build --no-link -L .#checks.x86_64-linux.federation-demo
 nix build --no-link -L .#checks.x86_64-linux.spiffe-openbao

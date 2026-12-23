@@ -1058,7 +1058,8 @@ in
           || (enabledOmpWorkers != { });
         codexPkg = agentPkgs.codex or pkgs.codex;
       in
-      lib.optional needsSystemCodex codexPkg
+      lib.optional cfg.enable cfg.package
+      ++ lib.optional needsSystemCodex codexPkg
       ++ lib.optional (needsSystemAgy && (agentPkgs ? antigravity-cli)) agentPkgs.antigravity-cli
       ++ lib.optional (needsSystemOmp && (agentPkgs ? omp)) agentPkgs.omp
       ++ lib.optionals anyWorkerEnabled cfg.extraHarnessPackages;

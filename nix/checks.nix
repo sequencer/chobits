@@ -14,7 +14,6 @@
         pkg-chobits = pkgs.chobits;
         pkg-chobits-studio = pkgs.chobits-studio;
         pkg-chobits-workers = pkgs.chobits-workers;
-        pkg-chobitsctl = pkgs.chobitsctl;
 
         workers-e2e = pkgs.callPackage ../workers/e2e/package.nix { };
 
@@ -34,7 +33,6 @@
           pkgs.runCommand "chobits-site-closure-minimal-check" { } ''
             set -euo pipefail
             test -x "${siteClosure}/sw/bin/chobits"
-            test -x "${siteClosure}/sw/bin/chobitsctl"
             test -e "${siteClosure}/etc/systemd/system/chobits.service"
 
             for removed_unit in \
@@ -50,7 +48,7 @@
               fi
             done
 
-            for removed_pkg in caddy lego oauth2-proxy kanidm; do
+            for removed_pkg in caddy lego oauth2-proxy kanidm python3 chobitsctl; do
               if grep -E "/nix/store/[0-9a-z]{32}-''${removed_pkg}(-|$)" ${refs} >&2; then
                 echo "Minimal site closure must not include bundled $removed_pkg" >&2
                 exit 1
@@ -80,7 +78,7 @@
 
         stack-integration = import ./stack-test.nix {
           inherit pkgs;
-          stackModule = self.nixosModules.stack;
+          chobitsModule = self.nixosModules.chobits;
         };
       };
     };

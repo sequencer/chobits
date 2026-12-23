@@ -1,8 +1,8 @@
-//! CLI subcommands for `chobits` (`serve`, `configure`, `peer`, `share`, help, version).
+//! CLI subcommands for `chobits` (`serve`, `status`, `configure`, `peer`, `share`, help, version).
 
 use crate::config::{
     ManagedWorkerSpec, Settings, default_config_path, default_state_dir, detect_site_features,
-    json_to_toml, parse_settings_str,
+    is_trusted_proxy_peer, json_to_toml, parse_settings_str,
 };
 use crate::supervisor::find_executable;
 use anyhow::{Context, Result, bail};
@@ -82,9 +82,17 @@ pub enum ShareCommand {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatusArgs {
+    pub config: Option<PathBuf>,
+    pub env_file: Option<PathBuf>,
+    pub json: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Serve(ServeArgs),
+    Status(StatusArgs),
     Configure(ConfigureArgs),
     Peer(PeerCommand),
     Share(ShareCommand),
@@ -96,18 +104,20 @@ pub fn help_text() -> &'static str {
     "\
 Usage:
   chobits [serve] [OPTIONS]
+  chobits status [--json] [--config <PATH>] [--env-file <PATH>]
   chobits configure [OPTIONS]
   chobits peer <pair|list|approve|reject> [ARGS] [OPTIONS]
   chobits share <grant|revoke|list> [ARGS] [OPTIONS]
 
 Subcommands:
   serve                Start the Chobits server, embedded WebUI, and local workers (default)
+  status               Validate configuration and probe live site listener readiness
   configure            Interactive/scripted wizard to write Chobits config JSON/TOML
   peer                 Manage SPIFFE federation peer pairing requests
   share                Manage same-site 1-hop resource shares
 
 Serve Options:
-  --config <PATH>            Path to TOML/JSON config file (default: CHOBITS_CONFIG_FILE or XDG config)
+  --config <PATH>            Path to TOML/JSON config file (default: CHOBITS_CONFIG_FILE, XDG config, or /etc/chobits)
   --listen <ADDR>            Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787)
   --proxy-listen <ADDR>      Dedicated human/Studio proxy HTTP listen IP:port
   --trusted-proxy <IP/CIDR>  Trusted proxy peer IP or CIDR (repeatable/comma-separated; default deny)
@@ -178,6 +188,7 @@ where
         "-V" | "--version" => Ok(CliCommand::Version),
         "configure" => parse_configure(&items[1..]),
         "serve" => parse_serve(&items[1..]),
+        "status" => parse_status(&items[1..]),
         "peer" => parse_peer(&items[1..]),
         "share" => parse_share(&items[1..]),
         first if first.starts_with('-') => parse_serve(&items),
@@ -248,6 +259,32 @@ fn parse_serve(items: &[String]) -> Result<CliCommand> {
         idx += 1;
     }
     Ok(CliCommand::Serve(parsed))
+}
+
+fn parse_status(items: &[String]) -> Result<CliCommand> {
+    let mut parsed = StatusArgs::default();
+    let mut idx = 0usize;
+    while idx < items.len() {
+        let arg = &items[idx];
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "-V" | "--version" => return Ok(CliCommand::Version),
+            "--json" => parsed.json = true,
+            _ if arg.starts_with("--config") || arg.starts_with("--env-file") => {
+                let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
+                    unreachable!();
+                };
+                match flag.as_str() {
+                    "--config" => parsed.config = Some(PathBuf::from(val)),
+                    "--env-file" => parsed.env_file = Some(PathBuf::from(val)),
+                    _ => bail!("Unknown option '{flag}' for `chobits status`."),
+                }
+            }
+            other => bail!("Unknown option '{other}' for `chobits status`."),
+        }
+        idx += 1;
+    }
+    Ok(CliCommand::Status(parsed))
 }
 
 fn parse_configure(items: &[String]) -> Result<CliCommand> {
@@ -1027,6 +1064,269 @@ pub async fn run_share_command(cmd: ShareCommand) -> Result<()> {
     Ok(())
 }
 
+fn parse_dotenv_str(raw: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((key, val_raw)) = body.split_once('=') else {
+            continue;
+        };
+        let k = key.trim();
+        if k.is_empty() {
+            continue;
+        }
+        let mut v = val_raw.trim();
+        if ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
+            && v.len() >= 2
+        {
+            v = &v[1..v.len() - 1];
+        }
+        out.insert(k.to_owned(), v.to_owned());
+    }
+    out
+}
+
+fn connect_target_for_bind_addr(addr: SocketAddr) -> SocketAddr {
+    let ip = match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        }
+        other => other,
+    };
+    SocketAddr::new(ip, addr.port())
+}
+
+async fn probe_tcp_http_status(addr: SocketAddr, path: &str) -> Result<u16, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let timeout = std::time::Duration::from_secs(2);
+    let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("tcp://{addr}{path}: connect timed out"))?
+        .map_err(|e| format!("tcp://{addr}{path}: {e}"))?;
+    let host_hdr = match addr.ip() {
+        std::net::IpAddr::V6(_) => format!("[{}]:{}", addr.ip(), addr.port()),
+        std::net::IpAddr::V4(_) => addr.to_string(),
+    };
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| format!("tcp://{addr}{path}: write timed out"))?
+        .map_err(|e| format!("tcp://{addr}{path}: {e}"))?;
+    let mut buf = [0u8; 256];
+    let n = tokio::time::timeout(timeout, stream.read(&mut buf))
+        .await
+        .map_err(|_| format!("tcp://{addr}{path}: read timed out"))?
+        .map_err(|e| format!("tcp://{addr}{path}: {e}"))?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let status_line = head.lines().next().unwrap_or("");
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("tcp://{addr}{path}: invalid HTTP response '{status_line}'"))
+}
+
+#[cfg(unix)]
+async fn probe_unix_http_status(sock_path: &std::path::Path, path: &str) -> Result<u16, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if !sock_path.exists() {
+        return Err(format!("socket missing: {}", sock_path.display()));
+    }
+    let timeout = std::time::Duration::from_secs(2);
+    let mut stream = tokio::time::timeout(timeout, tokio::net::UnixStream::connect(sock_path))
+        .await
+        .map_err(|_| format!("unix://{}{path}: connect timed out", sock_path.display()))?
+        .map_err(|e| format!("unix://{}{path}: {e}", sock_path.display()))?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| format!("unix://{}{path}: write timed out", sock_path.display()))?
+        .map_err(|e| format!("unix://{}{path}: {e}", sock_path.display()))?;
+    let mut buf = [0u8; 256];
+    let n = tokio::time::timeout(timeout, stream.read(&mut buf))
+        .await
+        .map_err(|_| format!("unix://{}{path}: read timed out", sock_path.display()))?
+        .map_err(|e| format!("unix://{}{path}: {e}", sock_path.display()))?;
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let status_line = head.lines().next().unwrap_or("");
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            format!(
+                "unix://{}{path}: invalid HTTP response '{status_line}'",
+                sock_path.display()
+            )
+        })
+}
+
+pub async fn run_status_command(args: StatusArgs) -> Result<()> {
+    let file_env = match args.env_file.as_deref() {
+        Some(explicit_env) => {
+            let raw = std::fs::read_to_string(explicit_env)
+                .with_context(|| format!("Reading environment file {}", explicit_env.display()))?;
+            parse_dotenv_str(&raw)
+        }
+        None => std::fs::read_to_string("/etc/chobits/chobits.env")
+            .map(|raw| parse_dotenv_str(&raw))
+            .unwrap_or_default(),
+    };
+    let merged_env = |key: &str| -> Option<OsString> {
+        std::env::var_os(key).or_else(|| file_env.get(key).map(OsString::from))
+    };
+
+    let (settings, active_cfg_path) =
+        Settings::load_for_status(args.config.as_deref(), &merged_env)?;
+    let site = settings.site()?;
+
+    let mut checks: Vec<Value> = Vec::new();
+    let mut healthy = true;
+
+    let worker_target = connect_target_for_bind_addr(site.listen_addr);
+    match probe_tcp_http_status(worker_target, "/readyz").await {
+        Ok(code) if (200..300).contains(&code) => {
+            checks.push(json!({
+                "name": "worker_listener",
+                "ok": true,
+                "detail": format!("http://{worker_target}/readyz -> {code}")
+            }));
+        }
+        Ok(code) => {
+            healthy = false;
+            checks.push(json!({
+                "name": "worker_listener",
+                "ok": false,
+                "detail": format!("http://{worker_target}/readyz -> {code}")
+            }));
+        }
+        Err(err) => {
+            healthy = false;
+            checks.push(json!({
+                "name": "worker_listener",
+                "ok": false,
+                "detail": err
+            }));
+        }
+    }
+
+    #[cfg(unix)]
+    if site.enable_proxy_socket {
+        match probe_unix_http_status(&site.proxy_socket, "/readyz").await {
+            Ok(code) if (200..300).contains(&code) => {
+                checks.push(json!({
+                    "name": "proxy_socket",
+                    "ok": true,
+                    "detail": format!("unix://{}/readyz -> {code}", site.proxy_socket.display())
+                }));
+            }
+            Ok(code) => {
+                healthy = false;
+                checks.push(json!({
+                    "name": "proxy_socket",
+                    "ok": false,
+                    "detail": format!("unix://{}/readyz -> {code}", site.proxy_socket.display())
+                }));
+            }
+            Err(err) => {
+                healthy = false;
+                checks.push(json!({
+                    "name": "proxy_socket",
+                    "ok": false,
+                    "detail": err
+                }));
+            }
+        }
+    }
+
+    if let Some(proxy_bind) = site.proxy_listen_addr {
+        let proxy_target = connect_target_for_bind_addr(proxy_bind);
+        let loopback_trusted = is_trusted_proxy_peer(&site.trusted_proxies, proxy_target.ip());
+        match probe_tcp_http_status(proxy_target, "/readyz").await {
+            Ok(code) if loopback_trusted && (200..300).contains(&code) => {
+                checks.push(json!({
+                    "name": "proxy_listener",
+                    "ok": true,
+                    "detail": format!("http://{proxy_target}/readyz -> {code}")
+                }));
+            }
+            Ok(403) if !loopback_trusted => {
+                checks.push(json!({
+                    "name": "proxy_listener",
+                    "ok": true,
+                    "detail": format!("http://{proxy_target}/readyz -> 403 (trusted-peer gate active)")
+                }));
+            }
+            Ok(code) => {
+                healthy = false;
+                checks.push(json!({
+                    "name": "proxy_listener",
+                    "ok": false,
+                    "detail": format!("http://{proxy_target}/readyz -> {code}")
+                }));
+            }
+            Err(err) => {
+                healthy = false;
+                checks.push(json!({
+                    "name": "proxy_listener",
+                    "ok": false,
+                    "detail": err
+                }));
+            }
+        }
+    }
+
+    let payload = json!({
+        "healthy": healthy,
+        "site_id": site.site_id,
+        "config_path": active_cfg_path.as_ref().map(|p| p.display().to_string()),
+        "listen_addr": site.listen_addr.to_string(),
+        "proxy_socket": site.enable_proxy_socket.then(|| site.proxy_socket.display().to_string()),
+        "proxy_listen_addr": site.proxy_listen_addr.map(|a| a.to_string()),
+        "checks": checks,
+    });
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "site={} healthy={} config={}",
+            site.site_id,
+            healthy,
+            active_cfg_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<defaults/env>".into())
+        );
+        if let Some(arr) = payload["checks"].as_array() {
+            for item in arr {
+                let prefix = if item["ok"].as_bool().unwrap_or(false) {
+                    "[OK]  "
+                } else {
+                    "[FAIL]"
+                };
+                println!(
+                    "{prefix} {}: {}",
+                    item["name"].as_str().unwrap_or("check"),
+                    item["detail"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+
+    if !healthy {
+        bail!("Site status check failed");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,5 +1688,39 @@ mod tests {
             site.worker_entries[0].harness_bin.as_deref(),
             Some("/opt/omp")
         );
+    }
+
+    #[test]
+    fn cli_parser_supports_status_and_system_config_precedence() {
+        use crate::config::resolve_active_config_path_with;
+        assert_eq!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("status"),
+                OsString::from("--json"),
+                OsString::from("--config=/etc/chobits/config.toml"),
+            ])
+            .unwrap(),
+            CliCommand::Status(StatusArgs {
+                config: Some(PathBuf::from("/etc/chobits/config.toml")),
+                env_file: None,
+                json: true,
+            })
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let sys_dir = dir.path().join("etc-chobits");
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::write(sys_dir.join("chobits.json"), r#"{"site":{"id":"s-json"}}"#).unwrap();
+        std::fs::write(sys_dir.join("config.toml"), "[site]\nid = \"s-toml\"\n").unwrap();
+        let resolved = resolve_active_config_path_with(
+            None,
+            |key| match key {
+                "CHOBITS_SYSTEM_CONFIG_DIR" => Some(sys_dir.clone().into_os_string()),
+                _ => None,
+            },
+            false,
+        );
+        assert_eq!(resolved, Some(sys_dir.join("config.toml")));
     }
 }

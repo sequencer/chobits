@@ -17,7 +17,6 @@ pkgs.testers.runNixOSTest {
 
     site.wait_for_unit("multi-user.target")
     base = "/etc/chobits"
-    stack = base + "/stack.toml"
     native = base + "/config.toml"
     cred = "/run/credstore/chobits-worker-token"
     proxy = "http://127.0.0.1:8789/readyz"
@@ -32,40 +31,38 @@ pkgs.testers.runNixOSTest {
     def proxy_status():
         return site.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' {proxy}").strip()
 
-    # Dummy credentials only. The service must receive exactly the worker token.
+    # 1. Systemd credential supplies strictly worker-token; native /etc/chobits/config.toml is discovered automatically.
     site.succeed("mkdir -p /run/credstore")
     write(cred, "dummy-worker")
-    write(base + "/credentials/dns-token", "dummy-dns")
-    write(base + "/credentials/oauth2-proxy.env", "dummy-oauth")
-    write(stack, "invalid [")
+    write(base + "/credentials/extra-secret", "not-loaded")
     write(native, "[site.http]\nproxy_listen_addr = \"127.0.0.1:8789\"\ntrusted_proxies = [\"127.0.0.1\"]\nenable_proxy_socket = false\n")
     start()
-    site.succeed("chobitsctl status --json | jq -e '.healthy'")
-    site.succeed("test ! -e /etc/chobits/generated/chobits.json")
+    site.succeed("chobits status --json | jq -e '.healthy'")
     site.succeed("pid=$(systemctl show -p MainPID --value chobits); "
                  "cd /proc/$pid/root/run/credentials/chobits.service && "
                  "test \"$(ls -A)\" = worker-token && cmp worker-token " + cred)
     assert proxy_status() == "200"
 
-    # A stack change must replace the active list even when the new list is empty.
-    site.succeed("rm " + native)
-    config = 'mode = "app"\n[site]\nenable_proxy_socket = false\nproxy_listen_addr = "127.0.0.1:8789"\n'
-    write(stack, config + 'trusted_proxies = ["127.0.0.1"]\n')
-    start()
-    assert proxy_status() == "200"
-    write(stack, config + "trusted_proxies = []\n")
+    # 2. Empty trusted_proxies list denies all requests on the TCP proxy listener (403); chobits status sees gate active.
+    write(native, "[site.http]\nproxy_listen_addr = \"127.0.0.1:8789\"\ntrusted_proxies = []\nenable_proxy_socket = false\n")
     start()
     assert proxy_status() == "403"
-    write(stack, 'mode = "app"\n[site]\nenable_proxy_socket = false\n')
-    site.fail("systemctl restart chobits")
-    site.fail("systemctl is-active chobits")
+    site.succeed("chobits status --json | jq -e '.healthy'")
 
-    # An explicit native configuration works without a named credential.
-    site.succeed("rm " + cred)
+    # 3. Malformed configuration stops startup cleanly.
+    write(native, "invalid [\n")
+    site.fail("chobits status --json")
+    site.succeed("systemctl restart chobits")
+    site.wait_until_fails("systemctl is-active chobits")
+    assert site.succeed("systemctl is-failed chobits || true").strip() == "failed"
+
+    # 4. An explicit CHOBITS_CONFIG_FILE in /etc/chobits/chobits.env works without a named credential.
+    site.succeed("rm " + cred + " " + native)
     write(base + "/other.json", json.dumps({"site": {"http": {"listen_addr": "127.0.0.1:18877"}}}))
     write(base + "/chobits.env", "CHOBITS_CONFIG_FILE=/etc/chobits/other.json\nCHOBITS_WORKER_TOKEN=dummy-env\n")
+    site.succeed("chmod 0600 " + base + "/chobits.env")
     site.succeed("systemctl reset-failed chobits; systemctl start chobits")
     site.wait_until_succeeds("curl -fsS http://127.0.0.1:18877/readyz", timeout=30)
-    site.succeed("chobitsctl status --json | jq -e '.healthy'")
+    site.succeed("chobits status --json | jq -e '.healthy'")
   '';
 }

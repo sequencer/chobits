@@ -1,16 +1,21 @@
-# Offline NixOS VM integration test for `services.chobits.stack` (`nix/modules/stack.nix`)
-# and `chobitsctl`:
-#   - Uses nixpkgs' `pebble` ACME server + `pebble-challtestsrv` DNS-01 challenge responder
-#   - Exercises `chobitsctl configure` (0700 dir, 0600 DNS token, worker token generation, config
-#     rendering, ACME renewal), `chobits-acme.service` (`lego` DNS-01 issuance + idempotent renewal
-#     + Caddy reload), Kanidm provisioning, oauth2-proxy `/ping` + `forward_auth` gating, Caddy
-#     header stripping, Chobits Unix-socket vs. TCP listener isolation, and a full Chromium CDP
-#     authenticator WebAuthn passkey enrollment + OIDC login round-trip.
-{ pkgs, stackModule }:
+# Offline NixOS VM integration test exercising the documented example OIDC/WebAuthn
+# ingress workload (`docs/auth-kanidm.md`) using standard nixpkgs modules:
+#   - `services.kanidm` (declarative `provision` of `chobits_users`, `alice`, and OAuth2 client)
+#   - `services.oauth2-proxy` (`forward_auth` OIDC relying party)
+#   - `services.caddy` (TLS termination, `request_header -x-auth-*` anti-spoofing, Unix socket proxy)
+#   - `nixosModules.chobits` (Unix proxy socket vs. TCP worker listener isolation + `chobits status`)
+#   - Pebble ACME server + `lego` DNS-01 certificate issuance + Chromium CDP virtual WebAuthn passkey login
+{ pkgs, chobitsModule }:
 
 let
+  inherit (pkgs) lib;
   domain = "chobits.example.test";
   idpDomain = "id.example.test";
+  kanidmIssuer = "https://${idpDomain}/oauth2/openid/chobits";
+
+  oauth2ClientSecret = "chobits-test-oauth2-client-secret-0123456789abcdef";
+  oauth2CookieSecret = "0123456789abcdef0123456789abcdef";
+  idmAdminPassword = "chobits-test-idm-admin-password-0123456789";
 
   dnsHook = pkgs.writeShellScript "chobits-pebble-dns-hook" ''
     set -euo pipefail
@@ -23,6 +28,69 @@ EOF
 {"host": "$2"}
 EOF
     fi
+  '';
+
+  createResetUrlScript = pkgs.writeText "kanidm-create-reset-url.py" ''
+    import json
+    import ssl
+    import sys
+    import urllib.request
+
+    idp_url = "https://127.0.0.1:8443"
+    idm_pw = sys.argv[1]
+    person = sys.argv[2]
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    def req(method, path, payload=None, headers=None):
+        hdrs = {"Accept": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        r = urllib.request.Request(idp_url + path, data=data, headers=hdrs, method=method)
+        with urllib.request.urlopen(r, context=ctx, timeout=15) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.headers, (json.loads(raw) if raw.strip() else {})
+
+    hdrs1, _ = req(
+        "POST",
+        "/v1/auth",
+        {"step": {"init2": {"username": "idm_admin", "issue": "token", "privileged": True}}},
+    )
+    session_hdr = hdrs1.get("x-kanidm-auth-session-id")
+    if not session_hdr:
+        raise RuntimeError("Missing x-kanidm-auth-session-id header from /v1/auth init2")
+    auth_hdrs = {"x-kanidm-auth-session-id": session_hdr}
+    req(
+        "POST",
+        "/v1/auth",
+        {"step": {"begin": "password"}},
+        headers=auth_hdrs,
+    )
+    _, body2 = req(
+        "POST",
+        "/v1/auth",
+        {"step": {"cred": {"password": idm_pw}}},
+        headers=auth_hdrs,
+    )
+    bearer = body2.get("state", {}).get("success")
+    if not bearer:
+        raise RuntimeError(f"Kanidm idm_admin auth failed: {body2}")
+
+    _, intent = req(
+        "GET",
+        f"/v1/person/{person}/_credential/_update_intent/600",
+        headers={"Authorization": f"Bearer {bearer}"},
+    )
+    token = intent.get("token")
+    if not token:
+        raise RuntimeError(f"Missing credential reset token: {intent}")
+    print(f"https://${idpDomain}/ui/reset?token={token}")
   '';
 
   webauthnScript = pkgs.writeText "test-webauthn.py" ''
@@ -151,7 +219,6 @@ EOF
                 timeout=5000,
             )
 
-            # Handle OAuth2 consent screen if displayed, then wait for redirect back to domain
             for _ in range(5):
                 if page.url.startswith("https://${domain}/") and "/oauth2/" not in page.url:
                     break
@@ -240,9 +307,16 @@ pkgs.testers.runNixOSTest {
         nodes,
         ...
       }:
+      let
+        certDir = "/var/lib/acme-lego";
+        appCrt = "${certDir}/certificates/${domain}.crt";
+        appKey = "${certDir}/certificates/${domain}.key";
+        idpCrt = "${certDir}/certificates/${idpDomain}.crt";
+        idpKey = "${certDir}/certificates/${idpDomain}.key";
+      in
       {
         imports = [
-          stackModule
+          chobitsModule
         ];
 
         virtualisation = {
@@ -262,75 +336,194 @@ pkgs.testers.runNixOSTest {
         security.pki.certificateFiles = [ nodes.acme.test-support.acme.caCert ];
 
         environment.systemPackages = [
+          pkgs.chobits
           pkgs.chromium
           pkgs.curl
           pkgs.jq
-          pkgs.kanidmWithSecretProvisioning_1_12
-          pkgs.kanidm-provision
           pkgs.lego
-          pkgs.chobitsctl
           pkgs.nssTools
           pkgs.openssl
           pkgs.util-linux
           (pkgs.python3.withPackages (p: [ p.playwright ]))
         ];
 
-        environment.etc."chobits/worker-token" = {
-          mode = "0600";
-          text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        systemd.tmpfiles.rules = [
+          "d /etc/chobits 0755 root root -"
+          "d /etc/chobits/credentials 0700 root root -"
+          "d /etc/chobits/kanidm 0750 root kanidm -"
+          "d ${certDir} 0750 root ${config.services.caddy.group} -"
+        ];
+
+        # Runtime secrets materialized outside /nix/store before services start.
+        systemd.services.chobits-test-secrets = {
+          description = "Materialize test credentials and Kanidm loopback TLS cert";
+          wantedBy = [
+            "kanidm.service"
+            "chobits.service"
+          ];
+          before = [
+            "kanidm.service"
+            "chobits.service"
+            "oauth2-proxy.service"
+          ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+          };
+          script = ''
+            set -euo pipefail
+            install -d -m 0700 /etc/chobits/credentials
+            printf '%s' '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' > /etc/chobits/credentials/worker-token
+            chmod 0600 /etc/chobits/credentials/worker-token
+            install -d -m 0750 -o root -g kanidm /etc/chobits/kanidm
+            printf '%s' ${lib.escapeShellArg idmAdminPassword} > /etc/chobits/kanidm/idm-admin-password
+            chmod 0600 /etc/chobits/kanidm/idm-admin-password
+            chown kanidm:kanidm /etc/chobits/kanidm/idm-admin-password
+            printf '%s' ${lib.escapeShellArg oauth2ClientSecret} > /etc/chobits/kanidm/oauth2-client-secret
+            chmod 0600 /etc/chobits/kanidm/oauth2-client-secret
+            chown kanidm:kanidm /etc/chobits/kanidm/oauth2-client-secret
+            cat > /etc/chobits/credentials/oauth2-proxy.env <<'EOF'
+OAUTH2_PROXY_CLIENT_SECRET=${oauth2ClientSecret}
+OAUTH2_PROXY_COOKIE_SECRET=${oauth2CookieSecret}
+EOF
+            chmod 0600 /etc/chobits/credentials/oauth2-proxy.env
+
+            if [ ! -f /etc/chobits/kanidm/loopback.crt ]; then
+              ${lib.getExe pkgs.openssl} req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                -days 3650 -nodes -subj "/CN=${idpDomain}" \
+                -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+                -keyout /etc/chobits/kanidm/loopback.key \
+                -out /etc/chobits/kanidm/loopback.crt
+              chmod 0644 /etc/chobits/kanidm/loopback.crt
+              chmod 0640 /etc/chobits/kanidm/loopback.key
+              chown root:kanidm /etc/chobits/kanidm/loopback.key
+            fi
+          '';
         };
 
-        environment.etc."chobits/stack-test-base.toml".source =
-          (pkgs.formats.toml { }).generate "chobits-stack.toml" {
-            inherit domain;
-            idp_domain = idpDomain;
-            site = {
-              id = "test-site";
-              admins = [ "oidc:https://${idpDomain}/oauth2/openid/chobits|test-admin" ];
-            };
-            acme = {
-              email = "admin@example.test";
-              provider = "exec";
-              token_env_var = "EXEC_PATH";
-              server = "https://${nodes.acme.test-support.acme.caDomain}/dir";
-              resolvers = [ "${nodes.acme.networking.primaryIPAddress}:53" ];
-              propagation_wait = "1s";
+        # 1. Standard nixpkgs Kanidm with declarative OAuth2 & passkey user provisioning
+        services.kanidm = {
+          package = pkgs.kanidmWithSecretProvisioning_1_12;
+          server = {
+            enable = true;
+            settings = {
+              domain = idpDomain;
+              origin = "https://${idpDomain}";
+              bindaddress = "127.0.0.1:8443";
+              tls_chain = "/etc/chobits/kanidm/loopback.crt";
+              tls_key = "/etc/chobits/kanidm/loopback.key";
             };
           };
+          provision = {
+            enable = true;
+            idmAdminPasswordFile = "/etc/chobits/kanidm/idm-admin-password";
+            groups.chobits_users = { };
+            persons.alice = {
+              displayName = "Alice";
+              mailAddresses = [ "alice@example.test" ];
+              groups = [ "chobits_users" ];
+            };
+            systems.oauth2.chobits = {
+              displayName = "Chobits Studio";
+              originUrl = "https://${domain}/oauth2/callback";
+              originLanding = "https://${domain}/";
+              basicSecretFile = "/etc/chobits/kanidm/oauth2-client-secret";
+              scopeMaps.chobits_users = [
+                "openid"
+                "profile"
+                "email"
+              ];
+            };
+          };
+        };
 
-        services.chobits.stack = {
+        # 2. Standard nixpkgs oauth2-proxy
+        services.oauth2-proxy = {
           enable = true;
-          inherit domain idpDomain;
-          site = {
-            id = "test-site";
-            workerTokenFile = "/etc/chobits/worker-token";
-            admins = [ "oidc:https://${idpDomain}/oauth2/openid/chobits|test-admin" ];
+          provider = "oidc";
+          oidcIssuerUrl = kanidmIssuer;
+          clientID = "chobits";
+          keyFile = "/etc/chobits/credentials/oauth2-proxy.env";
+          httpAddress = "127.0.0.1:4180";
+          reverseProxy = true;
+          trustedProxyIP = [
+            "127.0.0.1"
+            "::1"
+          ];
+          setXauthrequest = true;
+          email.domains = [ "*" ];
+          scope = "openid profile email";
+          cookie.secure = true;
+          extraConfig = {
+            code-challenge-method = "S256";
+            cookie-samesite = "lax";
+            skip-provider-button = true;
           };
-          acme = {
-            email = "admin@example.test";
-            provider = "exec";
-            tokenEnvVar = "EXEC_PATH";
-            server = "https://${nodes.acme.test-support.acme.caDomain}/dir";
-            resolvers = [ "${nodes.acme.networking.primaryIPAddress}:53" ];
-            propagationWait = "1s";
+        };
+
+        # 3. Standard nixpkgs Caddy terminating TLS and proxying to Chobits Unix socket
+        users.users.${config.services.caddy.user}.extraGroups = [
+          config.services.chobits.proxyGroup
+        ];
+
+        services.caddy = {
+          enable = true;
+          globalConfig = ''
+            auto_https off
+          '';
+          virtualHosts = {
+            ${idpDomain}.extraConfig = ''
+              tls ${idpCrt} ${idpKey}
+              reverse_proxy https://127.0.0.1:8443 {
+                transport http {
+                  tls_insecure_skip_verify
+                }
+              }
+            '';
+            ${domain}.extraConfig = ''
+              tls ${appCrt} ${appKey}
+              request_header -x-chobits-*
+              request_header -x-auth-*
+
+              handle /oauth2/* {
+                reverse_proxy 127.0.0.1:4180
+              }
+
+              handle {
+                forward_auth 127.0.0.1:4180 {
+                  uri /oauth2/auth
+                  copy_headers X-Auth-Request-User X-Auth-Request-Email
+                  @unauthorized status 401
+                  handle_response @unauthorized {
+                    redir * /oauth2/start?rd={uri}
+                  }
+                }
+
+                reverse_proxy unix/${config.services.chobits.proxySocket} {
+                  header_up X-Auth-Issuer "${kanidmIssuer}"
+                  header_up X-Auth-Subject {http.request.header.X-Auth-Request-User}
+                  flush_interval -1
+                }
+              }
+            '';
           };
-          kanidm.package = pkgs.kanidmWithSecretProvisioning_1_12;
+        };
+
+        # 4. Decoupled Chobits application server
+        services.chobits = {
+          enable = true;
+          siteId = "test-site";
+          workerTokenFile = "/etc/chobits/credentials/worker-token";
+          studioDist = "${pkgs.chobits-studio}/share/chobits/studio";
+          extraEnvironment.CHOBITS_SITE_ADMINS = "oidc:${kanidmIssuer}|test-admin";
         };
 
         systemd.services = {
-          # Defer Caddy and oauth2-proxy until initial ACME certs & Pebble root CA are ready.
+          # Defer Caddy and oauth2-proxy until Pebble issues DNS-01 certs.
           caddy.wantedBy = lib.mkForce [ ];
           oauth2-proxy = {
             wantedBy = lib.mkForce [ ];
             environment.SSL_CERT_FILE = "/run/pebble-root.pem";
-          };
-          chobits-acme.environment = {
-            LEGO_CA_CERTIFICATES = "${nodes.acme.test-support.acme.caCert}";
-            LEGO_DNS_PROPAGATION_DISABLE_ANS = "true";
-            LEGO_DNS_PROPAGATION_DISABLE_RNS = "true";
-            EXEC_POLLING_INTERVAL = "1";
-            EXEC_PROPAGATION_TIMEOUT = "10";
-            EXEC_SEQUENCE_INTERVAL = "1";
           };
         };
       };
@@ -345,70 +538,48 @@ pkgs.testers.runNixOSTest {
     acme.wait_for_open_port(8055, timeout=30)
 
     site.wait_for_unit("multi-user.target")
-
-    # 1. Configure stack via `chobitsctl configure` (using stack-test-base.toml defaults, storing
-    #    DNS hook token with 0700/0600 permissions, generating worker_token, rendering configs, and
-    #    issuing real DNS-01 certificates via lego + Pebble + pebble-challtestsrv).
-    site.succeed("install -m 0600 /etc/chobits/stack-test-base.toml /etc/chobits/stack.toml")
-    out = site.succeed(
-        "printf '\\n\\n\\n\\n\\n\\nn\\n${dnsHook}\\ny\\n' | "
-        "LEGO_CA_CERTIFICATES='${nodes.acme.test-support.acme.caCert}' "
-        "LEGO_DNS_PROPAGATION_DISABLE_ANS=true "
-        "LEGO_DNS_PROPAGATION_DISABLE_RNS=true "
-        "EXEC_POLLING_INTERVAL=1 EXEC_PROPAGATION_TIMEOUT=10 EXEC_SEQUENCE_INTERVAL=1 "
-        "chobitsctl configure"
-    )
-    assert "${dnsHook}" not in out
-    assert site.succeed("stat -c '%a' /etc/chobits/credentials").strip() == "700"
-    assert site.succeed("stat -c '%a' /etc/chobits/credentials/dns-token").strip() == "600"
-    gen_worker_tok = site.succeed("chobitsctl get site.worker_token").strip()
-    assert len(gen_worker_tok) == 64 and all(c in "0123456789abcdef" for c in gen_worker_tok)
-    assert site.succeed("jq -r '.worker.token' /etc/chobits/generated/chobits.json").strip() == gen_worker_tok
-
-    # 2. Verify issued DNS-01 certificates & permissions (also exercise chobits-acme.service).
-    site.succeed("systemctl start chobits-acme.service")
-    for host in ("${domain}", "${idpDomain}"):
-        site.succeed(f"test -s /var/lib/chobits-acme/certificates/{host}.crt")
-        site.succeed(f"test -s /var/lib/chobits-acme/certificates/{host}.key")
-        assert site.succeed(f"stat -c '%a' /var/lib/chobits-acme/certificates/{host}.crt").strip() == "644"
-        assert site.succeed(f"stat -c '%a %G' /var/lib/chobits-acme/certificates/{host}.key").strip() == "640 caddy"
-
-    # Fetch Pebble's issued root CA so curl, Chromium, and oauth2-proxy trust the issued certs.
-    site.succeed("curl -sf https://acme.test:15000/roots/0 -o /run/pebble-root.pem && chmod 0644 /run/pebble-root.pem")
-
-    # 3. Verify Kanidm + Chobits units & credentials layout (no auto-generated worker-token file).
     site.wait_for_unit("kanidm.service")
     site.wait_for_open_port(8443, timeout=30)
     site.wait_for_unit("chobits.service")
     site.wait_for_open_port(8787, timeout=30)
 
-    assert site.succeed("stat -c '%a' /var/lib/chobits/credentials").strip() == "700"
-    assert site.succeed("stat -c '%a' /var/lib/chobits/credentials/site-ml-dsa-44.key").strip() == "600"
-    site.fail("test -e /var/lib/chobits/credentials/worker-token")
+    # 1. Issue DNS-01 certificates via lego against Pebble for both domain and idpDomain.
+    for host in ("${domain}", "${idpDomain}"):
+        site.succeed(
+            "LEGO_CA_CERTIFICATES='${nodes.acme.test-support.acme.caCert}' "
+            "LEGO_DNS_PROPAGATION_DISABLE_ANS=true "
+            "LEGO_DNS_PROPAGATION_DISABLE_RNS=true "
+            "LEGO_DNS_PROPAGATION_WAIT=1s "
+            "EXEC_PATH='${dnsHook}' "
+            "EXEC_POLLING_INTERVAL=1 EXEC_PROPAGATION_TIMEOUT=10 EXEC_SEQUENCE_INTERVAL=1 "
+            f"lego run --accept-tos --no-random-sleep --email admin@example.test "
+            f"--path /var/lib/acme-lego --dns exec "
+            f"--dns.resolvers '${nodes.acme.networking.primaryIPAddress}:53' "
+            f"--server 'https://${nodes.acme.test-support.acme.caDomain}/dir' "
+            f"--domains '{host}'"
+        )
+        site.succeed(
+            f"chmod 0750 /var/lib/acme-lego /var/lib/acme-lego/certificates && "
+            f"chgrp caddy /var/lib/acme-lego /var/lib/acme-lego/certificates && "
+            f"chmod 0644 /var/lib/acme-lego/certificates/{host}.crt && "
+            f"chmod 0640 /var/lib/acme-lego/certificates/{host}.key && "
+            f"chgrp caddy /var/lib/acme-lego/certificates/{host}.key"
+        )
 
-    # 4. Start Caddy and verify Kanidm TLS termination.
+    site.succeed("curl -sf https://acme.test:15000/roots/0 -o /run/pebble-root.pem && chmod 0644 /run/pebble-root.pem")
+
+    # 2. Start Caddy and oauth2-proxy against the declarative Kanidm OAuth2 client.
     site.succeed("systemctl start caddy.service")
     site.wait_for_open_port(443, timeout=30)
     assert site.succeed("curl -s --cacert /run/pebble-root.pem -o /dev/null -w '%{http_code}' https://${idpDomain}/status").strip() == "200"
 
-    # 5. Provision OAuth2 client declaratively via chobitsctl (kanidm-provision) and start oauth2-proxy.
-    site.succeed("chobitsctl bootstrap-kanidm")
-    assert site.succeed("stat -c '%a' /etc/chobits/credentials/oauth2-client-secret").strip() == "600"
-    assert site.succeed("stat -c '%a' /etc/chobits/credentials/oauth2-proxy.env").strip() == "600"
-    secret1 = site.succeed("cat /etc/chobits/credentials/oauth2-client-secret").strip()
-    assert len(secret1) > 0
-    env_text = site.succeed("cat /etc/chobits/credentials/oauth2-proxy.env")
-    assert "OAUTH2_PROXY_COOKIE_SECRET=" in env_text
-    assert f"OAUTH2_PROXY_CLIENT_SECRET={secret1}" in env_text
-    # Verify idempotency (same client secret preserved, alice stays in chobits_users)
-    site.succeed("chobitsctl bootstrap-kanidm")
-    assert site.succeed("cat /etc/chobits/credentials/oauth2-client-secret").strip() == secret1
     site.succeed("systemctl start oauth2-proxy.service")
     site.wait_for_unit("oauth2-proxy.service")
     site.wait_for_open_port(4180, timeout=30)
     assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:4180/ping").strip() == "200"
 
-    # 6. Verify Chobits listener isolation (TCP vs. Unix proxy socket).
+    # 3. Verify `chobits status --json` and listener isolation (TCP vs. Unix proxy socket).
+    site.succeed("chobits status --json | jq -e '.healthy'")
     assert site.succeed("curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/health").strip() == "200"
     tcp_studio = site.succeed("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/fed/v1/studio/bootstrap").strip()
     assert tcp_studio != "200", f"Expected non-200 on worker TCP listener, got {tcp_studio}"
@@ -417,22 +588,22 @@ pkgs.testers.runNixOSTest {
     assert site.succeed("stat -c '%a' /run/chobits/proxy/http.sock").strip() == "660"
     assert site.succeed("curl -sf --unix-socket /run/chobits/proxy/http.sock -o /dev/null -w '%{http_code}' http://localhost/fed/v1/health").strip() == "200"
 
-    # 7. Verify Caddy forward_auth gating & anti-spoofing header stripping.
+    # 4. Verify Caddy forward_auth gating & anti-spoofing header stripping.
     unauth_code = site.succeed("curl -s --cacert /run/pebble-root.pem -o /dev/null -w '%{http_code}' https://${domain}/").strip()
     assert unauth_code == "302", f"Expected 302 redirect to oauth2/start, got {unauth_code}"
     spoof_headers = site.succeed(
         "curl -s -D - --cacert /run/pebble-root.pem -o /dev/null "
-        "-H 'X-Auth-Issuer: https://${idpDomain}/oauth2/openid/chobits' "
+        "-H 'X-Auth-Issuer: ${kanidmIssuer}' "
         "-H 'X-Auth-Subject: test-admin' "
         "-H 'X-Chobits-Actor: alice@test-site' "
         "https://${domain}/fed/v1/studio/bootstrap"
     )
     assert "302" in spoof_headers.splitlines()[0], spoof_headers
 
-    # 8. Verify Chobits Unix-socket proxy auth contract directly.
+    # 5. Verify Chobits Unix-socket proxy auth contract directly.
     unmapped_resp = site.succeed(
         "curl -s --unix-socket /run/chobits/proxy/http.sock -w '\\n%{http_code}' "
-        "-H 'X-Auth-Issuer: https://${idpDomain}/oauth2/openid/chobits' "
+        "-H 'X-Auth-Issuer: ${kanidmIssuer}' "
         "-H 'X-Auth-Subject: alice-sub' "
         "http://localhost/fed/v1/studio/bootstrap"
     )
@@ -446,28 +617,16 @@ pkgs.testers.runNixOSTest {
     ).strip()
     assert smuggle_code == "400", f"Expected 400 on legacy actor smuggling, got {smuggle_code}"
 
-    # 9. Create alice via chobitsctl REST API and run Chromium CDP WebAuthn enrollment + OIDC login.
+    # 6. Obtain credential reset link for provisioned `alice` and run Chromium CDP WebAuthn passkey login.
     site.succeed(
         "mkdir -p /root/.pki/nssdb && "
         "certutil -d sql:/root/.pki/nssdb -N --empty-password && "
         "certutil -d sql:/root/.pki/nssdb -A -t 'C,,' -n pebble -i /run/pebble-root.pem"
     )
-    create_out = site.succeed(
-        "chobitsctl user create alice --display-name Alice --email alice@example.test --admin"
-    )
-    assert "Created user 'alice'." in create_out, create_out
-    assert "Granted admin role: oidc:https://${idpDomain}/oauth2/openid/chobits|" in create_out, create_out
-    site.wait_for_open_port(8787, timeout=30)
-    create_out2 = site.succeed(
-        "chobitsctl user create alice --display-name Alice --email alice@example.test --admin"
-    )
-    assert "User 'alice' already exists." in create_out2, create_out2
-    reset_url = site.succeed("chobitsctl user reset alice --ttl 600").strip().splitlines()[-1]
+    reset_url = site.succeed(
+        "python3 ${createResetUrlScript} ${lib.escapeShellArg idmAdminPassword} alice"
+    ).strip()
     assert reset_url.startswith("https://${idpDomain}/ui/reset?token="), reset_url
     site.succeed(f"HOME=/root PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 python3 ${webauthnScript} '{reset_url}'")
-
-    # 10. Verify idempotent ACME renewal + ExecStartPost reload of caddy.service.
-    site.succeed("systemctl start chobits-acme.service")
-    assert site.succeed("systemctl is-active caddy.service").strip() == "active"
   '';
 }
