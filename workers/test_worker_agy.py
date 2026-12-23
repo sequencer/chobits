@@ -843,6 +843,87 @@ time.sleep(30)
         self.assertEqual(res["state"], "failed")
         self.assertIn("authentication required", self.server.checkpoints[-1]["summary"].lower())
 
+    def test_stalled_error_stream_fails_despite_worker_heartbeats(self) -> None:
+        fake = _write_fake_agy(
+            self.root / "fake-agy-stalled",
+            """
+import json, sys, time
+sys.stdin.read()
+print(json.dumps({"event":"init","conversation_id":"sid-stalled"}), flush=True)
+print(json.dumps({"event":"step_update","step_update":{"step_type":"response","response":"partial"}}), flush=True)
+for idx in range(9):
+    print(json.dumps({"event":"step_update","step_update":{"step_type":"error_message","state":"DONE","step_index":idx}}), flush=True)
+for _ in range(40):
+    print("background activity", file=sys.stderr, flush=True)
+    time.sleep(0.05)
+""",
+        )
+        cfg = self._make_cfg()
+        with unittest.mock.patch.object(agy_mod, "ERROR_STALL_SECONDS", 0.55):
+            result = mw.execute_claimed_attempt(
+                cfg,
+                mw.WorkerClient(self.server.url),
+                _sample_claimed_turn(),
+                agy_mod.AgyWorkerAdapter(cfg, str(fake)),
+                spawner=self.spawner,
+                tick_interval_secs=0.02,
+            )
+        self.assertEqual(result["state"], "failed")
+        final = self.server.checkpoints[-1]
+        self.assertEqual(final["final_text"], "")
+        self.assertIn("no progress", final["summary"])
+        self.assertEqual(final["harness_binding"]["session_id"], "sid-stalled")
+        self.assertTrue(any(
+            ev["status"] == "error" and ev["label"] == "AGY error"
+            for cp in self.server.checkpoints for ev in cp.get("status_events", [])
+        ))
+        self.assertEqual(final["state"], "failed")
+
+    def test_error_watch_ignores_healthy_silence_and_protects_active_tools(self) -> None:
+        watch = agy_mod._AgyErrorWatch()
+        error = {"step_type": "error_message", "state": "DONE"}
+        self.assertFalse(watch.stalled(3600))
+        watch.step(error, 4000)
+        watch.step(error, 4200)
+        self.assertFalse(watch.stalled(4299))
+        self.assertTrue(watch.stalled(4300))
+        watch.step({"step_type": "agent_response", "text_delta": "recovered"}, 4301)
+        self.assertFalse(watch.stalled(5000))
+        for idx in [1, 2]:
+            watch.step({"step_type": "tool", "step_index": idx, "state": "ACTIVE"}, 5001)
+        watch.step({"step_type": "tool", "step_index": 1, "state": "DONE"}, 5002)
+        watch.step(error, 5003)
+        self.assertFalse(watch.stalled(9000))
+        watch.step({"step_type": "tool", "step_index": 2, "state": "DONE"}, 9001)
+        self.assertFalse(watch.stalled(12000))
+        watch.step(error, 12001)
+        self.assertTrue(watch.stalled(12301))
+
+    def test_error_followed_by_exit_requires_a_real_result(self) -> None:
+        for recovered in (False, True):
+            fake = _write_fake_agy(
+                self.root / "fake-agy-early-exit",
+                f"""
+import json, sys
+sys.stdin.read()
+print(json.dumps({{"event":"step_update","step_update":{{"step_type":"response","response":"partial"}}}}))
+print(json.dumps({{"event":"step_update","step_update":{{"step_type":"error_message","state":"DONE"}}}}))
+if {recovered!r}:
+    print(json.dumps({{"event":"result","result":{{"status":"COMPLETED","response":"recovered"}}}}))
+""",
+            )
+            cfg = self._make_cfg()
+            mw.execute_claimed_attempt(
+                cfg,
+                mw.WorkerClient(self.server.url),
+                _sample_claimed_turn(attempt_id=f"exit-{recovered}"),
+                agy_mod.AgyWorkerAdapter(cfg, str(fake)),
+                spawner=self.spawner,
+            )
+            final = self.server.checkpoints[-1]
+            self.assertEqual(final["state"], "completed" if recovered else "failed")
+            self.assertEqual(final["final_text"], "recovered" if recovered else "")
+
     def test_step_update_translates_to_working_status_abi(self) -> None:
         ev_active = agy_mod._translate_agy_step_update(
             {

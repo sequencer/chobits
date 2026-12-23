@@ -838,6 +838,8 @@ function resolve_effective_permission(config: WorkerConfig, claimed: ClaimedTurn
 
 *(For `agy`, resume turns append `--conversation <session_id>`, and the rendered prompt is always written to `stdin` followed by EOF. Bare `--print` is omitted because `agy` 1.5.29 parses `--print` as `--print="<prompt>"`, which consumes `--output-format` and rejects stdin when empty; `--input-format text --output-format stream-json` enters headless print mode cleanly. Harnesses MUST NOT pass internal network-blocking flags such as `agy --sandbox` by default, because agent `bash` tools require HTTP access to the local Site Server and external tooling inside the outer worker `bwrap` sandbox.)*
 
+An AGY `error_message` step starts a five-minute recovery window for that attempt. Repeated errors, diagnostic output and lease heartbeats do not extend the window. New model output, a tool step or a result clears the timer. The worker leaves active tools alone and otherwise stops only the affected process group if the window expires. It reports `failed` with an empty final response and preserves the session binding. Exiting successfully with an unresolved error also fails the attempt so that partial text cannot become a final post. This guard does not impose a time limit on healthy turns.
+
 ---
 
 ## 6. Concurrency & Warm Session Pool
