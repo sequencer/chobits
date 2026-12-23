@@ -5,6 +5,7 @@ import json
 import os
 import pty
 import queue
+import re
 import select
 import shutil
 import socket
@@ -56,6 +57,180 @@ fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 os.execv(sys.argv[1], sys.argv[1:])
 """
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
+_CRITICAL_MOD_KINDS = frozenset({"hello", "start", "end", "ack", "failure", "tool"})
+_DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000
+
+
+def _short_path(raw_path):
+    if not isinstance(raw_path, str):
+        return ""
+    p = raw_path.strip().rstrip("/")
+    if not p:
+        return ""
+    parts = [seg for seg in p.split("/") if seg]
+    return "/".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else p)
+
+
+def _first_nonempty_line(text):
+    if not isinstance(text, str):
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _summarize_tool_args(tool_name, args):
+    if not isinstance(args, dict) or not args:
+        return ""
+    lower = str(tool_name or "").strip().lower()
+    if lower in ("bash", "shell", "exec"):
+        cmd = args.get("command") or args.get("cmd")
+        desc = args.get("description")
+        if isinstance(cmd, str) and cmd.strip():
+            return " ".join(cmd.split())
+        if isinstance(desc, str) and desc.strip():
+            return " ".join(desc.split())
+    if lower in ("read", "edit", "write", "multiedit", "notebookedit"):
+        for key in ("file_path", "notebook_path", "path"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                short = _short_path(val)
+                offset = args.get("offset")
+                if isinstance(offset, int) and offset > 0:
+                    return f"{short}:L{offset}"
+                return short
+    if lower in ("glob", "grep"):
+        pat = args.get("pattern")
+        path = args.get("path")
+        pat_s = pat.strip() if isinstance(pat, str) and pat.strip() else ""
+        path_s = _short_path(path) if isinstance(path, str) and path.strip() else ""
+        if pat_s and path_s:
+            return f"{pat_s} in {path_s}"
+        return pat_s or path_s
+    if lower in ("websearch", "webfetch"):
+        for key in ("query", "url"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if lower in ("agent", "task"):
+        for key in ("description", "subagent_type", "prompt"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())
+    for key in ("command", "cmd", "file_path", "path", "pattern", "query", "url", "description"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return " ".join(val.split())
+    for val in args.values():
+        if isinstance(val, str) and val.strip():
+            return " ".join(val.split())
+    return ""
+
+
+def _format_tool_detail(event):
+    name = str(event.get("name") or "")
+    base = _summarize_tool_args(name, event.get("args"))
+    if event.get("agentId"):
+        base = f"[subagent] {base}".strip() if base else "[subagent]"
+    if event.get("status") == "error":
+        err = _first_nonempty_line(event.get("deny") or event.get("error") or "")
+        if err:
+            if base:
+                return f"{base} — {err}"
+            return err
+    return base
+
+
+def _emit_frame(ctx, payload):
+    try:
+        ctx.emit_frames([json.dumps(payload, separators=(",", ":"), ensure_ascii=False)])
+    except Exception:
+        pass
+
+
+def _extract_cost_usd(session_usage):
+    if isinstance(session_usage, dict):
+        val = session_usage.get("costUsd")
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return float(val)
+    return None
+
+
+def _extract_context_info(session_usage):
+    if not isinstance(session_usage, dict):
+        return (None, None)
+    ctx_obj = session_usage.get("context")
+    if not isinstance(ctx_obj, dict):
+        return (None, None)
+    used = ctx_obj.get("tokens")
+    window = ctx_obj.get("window")
+    used_int = int(used) if isinstance(used, (int, float)) and not isinstance(used, bool) and used >= 0 else None
+    win_int = int(window) if isinstance(window, (int, float)) and not isinstance(window, bool) and window > 0 else None
+    return (used_int, win_int)
+
+
+def _safe_int(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def _build_usage_metrics(totals, session_usage, baseline_cost_usd, duration_ms):
+    fresh_input = totals["input_tokens"] + totals["cache_creation_input_tokens"]
+    cached_input = totals["cache_read_input_tokens"]
+    output_tokens = totals["output_tokens"]
+    reasoning_tokens = totals["reasoning_tokens"]
+    ctx_used, ctx_limit = _extract_context_info(session_usage)
+    if ctx_used is None:
+        ctx_used = fresh_input + cached_input + output_tokens
+    if ctx_limit is None:
+        ctx_limit = _DEFAULT_CLAUDE_CONTEXT_WINDOW
+    cur_cost = _extract_cost_usd(session_usage)
+    if cur_cost is not None:
+        base_cost = baseline_cost_usd if baseline_cost_usd is not None else 0.0
+        cost_usd = max(0.0, cur_cost - base_cost)
+    else:
+        cost_usd = 0.0
+    tps = None
+    if isinstance(duration_ms, (int, float)) and duration_ms > 0 and output_tokens > 0:
+        tps = output_tokens / (duration_ms / 1000.0)
+    if (
+        fresh_input == 0
+        and cached_input == 0
+        and output_tokens == 0
+        and ctx_used == 0
+        and cost_usd == 0.0
+    ):
+        return None
+    return mw.make_usage_metrics(
+        input_tokens=fresh_input,
+        cached_input_tokens=cached_input,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+        context_used_tokens=ctx_used,
+        context_limit_tokens=ctx_limit,
+        cost_usd=cost_usd,
+        tokens_per_sec=tps,
+    )
+
+
+def _classify_pty_hint(tail_lines):
+    joined = "\n".join(tail_lines).lower()
+    if not joined:
+        return ""
+    if "trust" in joined and ("folder" in joined or "workspace" in joined or "directory" in joined):
+        return "workspace trust confirmation required"
+    if any(k in joined for k in ("not logged in", "please login", "claude login", "authentication", "sign in")):
+        return "Claude Code login required"
+    if any(k in joined for k in ("usage limit", "rate limit", "too many requests", "429")):
+        return "rate or usage limit reached"
+    if any(k in joined for k in ("unknown option", "unknown flag", "invalid option")):
+        return "unsupported Claude CLI flag"
+    return ""
+
 
 class ModHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -85,7 +260,7 @@ class Bridge(socketserver.UnixStreamServer):
     """A single-use command slot per child. Never replay an ambiguous delivery."""
 
     def __init__(self, path):
-        self.events = queue.Queue(maxsize=256)
+        self.events = queue.Queue(maxsize=4096)
         self.lock = threading.Lock()
         self.pending = None
         self.peer = None
@@ -127,8 +302,13 @@ class Bridge(socketserver.UnixStreamServer):
             return False
 
     def exchange(self, event):
-        if event["kind"] != "poll":
-            self.events.put_nowait(event)
+        kind = event["kind"]
+        if kind != "poll":
+            try:
+                self.events.put_nowait(event)
+            except queue.Full:
+                if kind in _CRITICAL_MOD_KINDS:
+                    raise
             return
         with self.lock:
             self.last_poll = time.monotonic()
@@ -214,6 +394,8 @@ class ClaudeSession:
     def __init__(self, ctx, binary):
         self.session = ""
         self.resume_missing = False
+        self._pty_tail_lock = threading.Lock()
+        self._pty_tail = deque(maxlen=20)
         with ExitStack() as resources:
             directory = resources.enter_context(tempfile.TemporaryDirectory(dir="/tmp", prefix="misaka-cc-"))
             path = Path(directory) / "mod.sock"
@@ -248,8 +430,9 @@ class ClaudeSession:
             self.reader.join(timeout=1)
 
     def _drain(self, master, resume_id):
-        # Only recognize the exact CLI diagnostic for a failed --resume.
-        # Discard the screen. All turn data arrives via the Mod.
+        # Recognize the exact CLI diagnostic for a failed --resume and keep a
+        # small stripped-ANSI tail in memory strictly for failure classification.
+        # Raw screen text is never forwarded to checkpoints or frames.
         diagnostic = f"No conversation found with session ID: {resume_id}".encode()
         tail = b""
         try:
@@ -265,8 +448,19 @@ class ClaudeSession:
                     if diagnostic in tail + data:
                         self.resume_missing = True
                     tail = (tail + data)[-len(diagnostic):]
+                if not self.session:
+                    cleaned = _ANSI_ESCAPE_RE.sub("", data.decode("utf-8", errors="replace"))
+                    lines = [ln.strip() for ln in cleaned.replace("\r", "\n").splitlines() if ln.strip()]
+                    if lines:
+                        with self._pty_tail_lock:
+                            for ln in lines[-20:]:
+                                self._pty_tail.append(ln[:240])
         except OSError:
             return
+
+    def failure_hint(self):
+        with self._pty_tail_lock:
+            return _classify_pty_hint(list(self._pty_tail))
 
     def is_alive(self):
         return self.proc.poll() is None and time.monotonic() - self.bridge.last_poll < POLL_TIMEOUT
@@ -280,10 +474,23 @@ def drive(ctx, child, aborted):
     sid = ctx.bound_session_id()
     ticket = uuid.uuid4().hex
     turn = None
+    turn_started_mono = None
     steers = deque()
     awaiting_ack = False
     cancelling = False
     deadline = time.monotonic() + START_TIMEOUT
+    baseline_cost_usd = None
+    last_session_usage = None
+    compact_seq = 0
+    subagent_seq = 0
+    usage_totals = {
+        "input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+    latest_usage = None
 
     def submit():
         prompt = ctx.build_prompt()
@@ -293,6 +500,41 @@ def drive(ctx, child, aborted):
 
     def send_control(kind, **fields):
         bridge.offer(dict(kind=kind, session=child.session, ticket=ticket, turn=turn, **fields))
+
+    def record_usage(raw_usage, session_usage, duration_ms=None, *, replace_totals=False):
+        nonlocal last_session_usage, latest_usage, baseline_cost_usd
+        if isinstance(session_usage, dict):
+            last_session_usage = session_usage
+            if baseline_cost_usd is None:
+                baseline_cost_usd = _extract_cost_usd(session_usage)
+        if isinstance(raw_usage, dict):
+            in_tok = _safe_int(raw_usage.get("input_tokens"))
+            cc_tok = _safe_int(raw_usage.get("cache_creation_input_tokens"))
+            cr_tok = _safe_int(raw_usage.get("cache_read_input_tokens"))
+            out_tok = _safe_int(raw_usage.get("output_tokens"))
+            details = raw_usage.get("output_tokens_details")
+            think_tok = _safe_int(details.get("thinking_tokens")) if isinstance(details, dict) else 0
+            if replace_totals:
+                usage_totals["input_tokens"] = in_tok
+                usage_totals["cache_creation_input_tokens"] = cc_tok
+                usage_totals["cache_read_input_tokens"] = cr_tok
+                usage_totals["output_tokens"] = out_tok
+                usage_totals["reasoning_tokens"] = think_tok
+            else:
+                usage_totals["input_tokens"] += in_tok
+                usage_totals["cache_creation_input_tokens"] += cc_tok
+                usage_totals["cache_read_input_tokens"] += cr_tok
+                usage_totals["output_tokens"] += out_tok
+                usage_totals["reasoning_tokens"] += think_tok
+        elapsed_ms = duration_ms
+        if elapsed_ms is None and turn_started_mono is not None:
+            elapsed_ms = int(round((time.monotonic() - turn_started_mono) * 1000))
+        metrics = _build_usage_metrics(usage_totals, last_session_usage, baseline_cost_usd, elapsed_ms)
+        if metrics is not None:
+            latest_usage = metrics
+            if hasattr(ctx, "update_usage") and callable(ctx.update_usage):
+                ctx.update_usage(metrics)
+        return metrics
 
     if child.session:
         submit()
@@ -317,14 +559,20 @@ def drive(ctx, child, aborted):
         if child.proc.poll() is not None:
             if cancelling:
                 break
+            child.reader.join(timeout=1)
             if sid and not child.session and child.proc.returncode != 0:
-                child.reader.join(timeout=1)
                 if child.resume_missing:
                     return mw.TurnResult("session_lost", summary="Claude session not found")
-            raise RuntimeError("Claude Code exited before completing the turn")
+            hint = child.failure_hint()
+            rc = child.proc.returncode
+            suffix = f" ({hint})" if hint else (f" (exit code {rc})" if rc is not None else "")
+            raise RuntimeError(f"Claude Code exited before completing the turn{suffix}")
         if time.monotonic() >= deadline:
             if cancelling:
                 break
+            hint = child.failure_hint()
+            if hint:
+                raise RuntimeError(f"Claude Mod startup timed out ({hint})")
             raise RuntimeError("Claude Mod startup timed out. Check login, workspace trust and Mod support.")
         if turn and not cancelling and time.monotonic() - bridge.last_busy > POLL_TIMEOUT:
             raise RuntimeError("Claude Mod lost the active turn or is waiting for user input")
@@ -348,7 +596,16 @@ def drive(ctx, child, aborted):
             raise RuntimeError("Claude Mod rejected the delivery")
         if kind == "start" and not turn and event.get("turn"):
             turn = event["turn"]
-            bridge.last_busy = time.monotonic()
+            turn_started_mono = time.monotonic()
+            bridge.last_busy = turn_started_mono
+            if isinstance(event.get("sessionUsage"), dict):
+                last_session_usage = event["sessionUsage"]
+                baseline_cost_usd = _extract_cost_usd(last_session_usage)
+            _emit_frame(ctx, {
+                "type": "claude/turn.start",
+                "sessionId": child.session,
+                "turnId": turn,
+            })
             if cancelling:
                 send_control("cancel")
             else:
@@ -357,21 +614,174 @@ def drive(ctx, child, aborted):
         if not turn or event.get("turn") != turn:
             raise RuntimeError("Unexpected Claude turn")
         if kind == "tool":
-            ctx.emit_status_event(mw.make_status_event(event["id"], "tool", event["status"], event["name"]))
+            status = event.get("status") or "running"
+            name = str(event.get("name") or "tool")
+            ev_id = event.get("id")
+            dur = event.get("durationMs")
+            duration_ms = int(dur) if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0 else None
+            detail = _format_tool_detail(event)
+            ctx.emit_status_event(mw.make_status_event(ev_id, "tool", status, name, detail, duration_ms=duration_ms))
+            frame = {
+                "type": "claude/tool.start" if status == "running" else "claude/tool.end",
+                "id": ev_id,
+                "tool": name,
+                "status": status,
+            }
+            if event.get("agentId"):
+                frame["agentId"] = event["agentId"]
+            if isinstance(event.get("args"), dict) and event["args"]:
+                frame["input"] = event["args"]
+            if duration_ms is not None:
+                frame["durationMs"] = duration_ms
+            if event.get("deny"):
+                frame["deny"] = event["deny"]
+            if event.get("error"):
+                frame["error"] = event["error"]
+            if event.get("output"):
+                frame["output"] = event["output"]
+            _emit_frame(ctx, frame)
+        elif kind == "step_start":
+            frame = {
+                "type": "claude/step.start",
+                "step": event.get("step", 0),
+                "model": event.get("model"),
+                "effort": event.get("effort"),
+                "messageCount": event.get("messageCount"),
+            }
+            _emit_frame(ctx, frame)
+        elif kind == "step_block":
+            step_idx = event.get("step", 0)
+            block_idx = event.get("block", 0)
+            block_kind = event.get("blockKind")
+            status = event.get("status") or "running"
+            text = event.get("text") if isinstance(event.get("text"), str) else ""
+            dur = event.get("durationMs")
+            duration_ms = int(dur) if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0 else None
+            if block_kind == "thinking":
+                ev_id = f"claude-step-{step_idx}-think-{block_idx}"
+                ctx.emit_status_event(mw.make_status_event(ev_id, "thought", status, "thinking", text, duration_ms=duration_ms))
+                if status == "done" and text.strip():
+                    _emit_frame(ctx, {
+                        "type": "claude/thinking",
+                        "step": step_idx,
+                        "block": block_idx,
+                        "durationMs": duration_ms,
+                        "text": text,
+                    })
+            elif block_kind == "text":
+                ev_id = f"claude-step-{step_idx}-text-{block_idx}"
+                ctx.emit_status_event(mw.make_status_event(ev_id, "response", status, "responding", text, duration_ms=duration_ms))
+                if status == "done" and text.strip():
+                    _emit_frame(ctx, {
+                        "type": "claude/text",
+                        "step": step_idx,
+                        "block": block_idx,
+                        "durationMs": duration_ms,
+                        "text": text,
+                    })
+        elif kind == "step_end":
+            dur = event.get("durationMs")
+            duration_ms = int(dur) if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0 else None
+            record_usage(event.get("usage"), event.get("sessionUsage"))
+            frame = {
+                "type": "claude/step.stop",
+                "step": event.get("step", 0),
+                "model": event.get("model"),
+                "effort": event.get("effort"),
+                "stopReason": event.get("stopReason"),
+                "durationMs": duration_ms,
+                "usage": event.get("usage"),
+            }
+            if isinstance(event.get("sessionUsage"), dict):
+                frame["context"] = event["sessionUsage"].get("context")
+                if "costUsd" in event["sessionUsage"]:
+                    frame["costUsd"] = event["sessionUsage"]["costUsd"]
+            _emit_frame(ctx, frame)
+        elif kind == "subagent":
+            subagent_seq += 1
+            status = event.get("status") or "running"
+            stype = str(event.get("subagentType") or "subagent")
+            ev_id = event.get("id") or event.get("agentId") or f"claude-subagent-{subagent_seq}"
+            detail = event.get("description") or event.get("text") or ""
+            ctx.emit_status_event(mw.make_status_event(str(ev_id), "tool", status, f"subagent:{stype}", detail))
+            _emit_frame(ctx, {
+                "type": "claude/subagent",
+                "id": ev_id,
+                "status": status,
+                "subagentType": stype,
+                "description": event.get("description") or "",
+                "text": event.get("text") or "",
+            })
+        elif kind == "compact":
+            status = event.get("status") or "running"
+            if status == "running":
+                compact_seq += 1
+            ev_id = f"claude-compact-{compact_seq or 1}"
+            trigger = str(event.get("trigger") or "auto")
+            dur = event.get("durationMs")
+            duration_ms = int(dur) if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0 else None
+            ctx.emit_status_event(mw.make_status_event(ev_id, "tool", status, "compact", trigger, duration_ms=duration_ms))
+            _emit_frame(ctx, {
+                "type": "claude/compact",
+                "status": status,
+                "trigger": trigger,
+                "skipped": bool(event.get("skipped")),
+                "durationMs": duration_ms,
+            })
         elif kind == "ack" and awaiting_ack and event.get("seq") == steers[0].steer_seq:
             ctx.ack_steer(steers.popleft().steer_seq)
             awaiting_ack = False
         elif kind == "end":
-            if cancelling or event.get("reason") == "aborted":
+            dur = event.get("durationMs")
+            duration_ms = int(dur) if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0 else None
+            final_usage = record_usage(
+                event.get("usage"),
+                event.get("sessionUsage"),
+                duration_ms=duration_ms,
+                replace_totals=isinstance(event.get("usage"), dict),
+            )
+            reason = event.get("reason")
+            refusal = event.get("refusal") if isinstance(event.get("refusal"), dict) else None
+            end_frame = {
+                "type": "claude/turn.complete",
+                "turnId": turn,
+                "reason": reason,
+                "durationMs": duration_ms,
+                "usage": event.get("usage"),
+            }
+            if isinstance(event.get("sessionUsage"), dict):
+                end_frame["context"] = event["sessionUsage"].get("context")
+                if "costUsd" in event["sessionUsage"]:
+                    end_frame["costUsd"] = event["sessionUsage"]["costUsd"]
+            if refusal:
+                end_frame["refusal"] = refusal
+            _emit_frame(ctx, end_frame)
+            if cancelling or reason == "aborted":
                 break
             if steers:
                 raise RuntimeError("Claude ended before confirming a steer")
-            if event.get("reason") != "answer" or not isinstance(event.get("answer"), str):
-                raise RuntimeError("Claude ended without a normal answer")
-            return mw.TurnResult("completed", event["answer"], harness_binding=ctx.make_binding(child.session))
+            if reason != "answer" or not isinstance(event.get("answer"), str):
+                detail_parts = []
+                if isinstance(reason, str) and reason:
+                    detail_parts.append(f"reason={reason}")
+                if refusal:
+                    cat = refusal.get("category")
+                    exp = refusal.get("explanation")
+                    if cat:
+                        detail_parts.append(f"category={cat}")
+                    if exp:
+                        detail_parts.append(str(exp))
+                suffix = f" ({'; '.join(detail_parts)})" if detail_parts else ""
+                raise RuntimeError(f"Claude ended without a normal answer{suffix}")
+            return mw.TurnResult(
+                "completed",
+                event["answer"],
+                harness_binding=ctx.make_binding(child.session),
+                usage=final_usage or latest_usage,
+            )
         else:
             raise RuntimeError("Unexpected Claude Mod event")
-    return mw.TurnResult("cancelled", summary="Interrupted", harness_binding=ctx.make_binding())
+    return mw.TurnResult("cancelled", summary="Interrupted", harness_binding=ctx.make_binding(), usage=latest_usage)
 
 
 class ClaudeWorkerAdapter:

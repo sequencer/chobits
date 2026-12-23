@@ -187,6 +187,49 @@ def make_status_event(
     return ev
 
 
+def make_usage_metrics(
+    *,
+    input_tokens: int = 0,
+    cached_input_tokens: int = 0,
+    output_tokens: int = 0,
+    reasoning_tokens: int = 0,
+    context_used_tokens: int = 0,
+    context_limit_tokens: int = 0,
+    cost_usd: float = 0.0,
+    tokens_per_sec: float | None = None,
+) -> dict[str, Any]:
+    """Build a normalized RunUsageMetrics payload for worker checkpoints."""
+    import math
+
+    def _u64(val: Any) -> int:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return 0
+        if not math.isfinite(val) or val <= 0:
+            return 0
+        return int(val)
+
+    def _f64(val: Any) -> float:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return 0.0
+        f = float(val)
+        return f if (math.isfinite(f) and f > 0.0) else 0.0
+
+    usage: dict[str, Any] = {
+        "inputTokens": _u64(input_tokens),
+        "cachedInputTokens": _u64(cached_input_tokens),
+        "outputTokens": _u64(output_tokens),
+        "reasoningTokens": _u64(reasoning_tokens),
+        "contextUsedTokens": _u64(context_used_tokens),
+        "contextLimitTokens": _u64(context_limit_tokens),
+        "costUsd": round(_f64(cost_usd), 6),
+    }
+    if tokens_per_sec is not None:
+        tps = _f64(tokens_per_sec)
+        if tps > 0.0:
+            usage["tokensPerSec"] = round(tps, 2)
+    return usage
+
+
 # ---------------------------------------------------------------------------
 # Identity & workspace helpers
 # ---------------------------------------------------------------------------
@@ -1415,6 +1458,7 @@ class TurnResult:
     final_text: str = ""
     summary: str = ""
     harness_binding: HarnessBinding = field(default_factory=HarnessBinding)
+    usage: dict[str, Any] | None = None
 
 
 @dataclass
@@ -1503,6 +1547,7 @@ class AttemptCheckpointer:
         self.pending_frames: collections.deque[str] = collections.deque()
         self.pending_frame_bytes: int = 0
         self.pending_status_events: list[dict[str, Any]] = []
+        self.pending_usage: dict[str, Any] | None = None
         self.last_ack_at: float = self._time_fn()
         self.last_cancel_reason: str | None = None
         self.cancel_enqueued: bool = False
@@ -1620,12 +1665,41 @@ class AttemptCheckpointer:
             if self.phase == "running":
                 self._wake_event.set()
 
+    def update_usage(self, usage: dict[str, Any] | None) -> None:
+        if not isinstance(usage, dict):
+            return
+        norm = make_usage_metrics(
+            input_tokens=usage.get("inputTokens", usage.get("input_tokens", 0)),
+            cached_input_tokens=usage.get(
+                "cachedInputTokens", usage.get("cached_input_tokens", 0)
+            ),
+            output_tokens=usage.get("outputTokens", usage.get("output_tokens", 0)),
+            reasoning_tokens=usage.get(
+                "reasoningTokens", usage.get("reasoning_tokens", 0)
+            ),
+            context_used_tokens=usage.get(
+                "contextUsedTokens", usage.get("context_used_tokens", 0)
+            ),
+            context_limit_tokens=usage.get(
+                "contextLimitTokens", usage.get("context_limit_tokens", 0)
+            ),
+            cost_usd=usage.get("costUsd", usage.get("cost_usd", 0.0)),
+            tokens_per_sec=usage.get("tokensPerSec", usage.get("tokens_per_sec")),
+        )
+        with self._state_cond:
+            if self.phase == "terminated":
+                return
+            self.pending_usage = norm
+            if self.phase == "running":
+                self._wake_event.set()
+
     def _has_pending_data(self) -> bool:
         with self.state_mu:
             return (
                 self.pending_session_id is not None
                 or len(self.pending_frames) > 0
                 or len(self.pending_status_events) > 0
+                or self.pending_usage is not None
             )
 
     def _apply_ack_steers_locked(self, resp: dict[str, Any]) -> None:
@@ -1772,6 +1846,8 @@ class AttemptCheckpointer:
         removed_bytes = sum(len(x.encode("utf-8")) for x in batch)
         self.pending_frame_bytes = max(0, self.pending_frame_bytes - removed_bytes)
         self.pending_session_id = None
+        usage_payload = self.pending_usage
+        self.pending_usage = None
         self._state_cond.notify_all()
 
         req = {
@@ -1784,6 +1860,8 @@ class AttemptCheckpointer:
         }
         if status_batch:
             req["status_events"] = status_batch
+        if usage_payload is not None:
+            req["usage"] = usage_payload
         raw_bytes = encode_checkpoint_json(req)
         self.sealed_inflight = req
         self.sealed_inflight_bytes = raw_bytes
@@ -1976,6 +2054,7 @@ class AttemptCheckpointer:
                 self.pending_frames.clear()
                 self.pending_frame_bytes = 0
                 self.pending_status_events.clear()
+                self.pending_usage = None
                 self._state_cond.notify_all()
             self._invoke_abort()
             return False
@@ -1992,6 +2071,7 @@ class AttemptCheckpointer:
                 self.pending_frames.clear()
                 self.pending_frame_bytes = 0
                 self.pending_status_events.clear()
+                self.pending_usage = None
                 self._state_cond.notify_all()
                 raced_shutdown = True
             else:
@@ -2003,6 +2083,7 @@ class AttemptCheckpointer:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
                     self.pending_status_events.clear()
+                    self.pending_usage = None
                 self.phase = "running"
                 self._state_cond.notify_all()
 
@@ -2040,6 +2121,7 @@ class AttemptCheckpointer:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
                     self.pending_status_events.clear()
+                    self.pending_usage = None
                     self._state_cond.notify_all()
                 return False
             if flush_res == "cancelled":
@@ -2047,6 +2129,7 @@ class AttemptCheckpointer:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
                     self.pending_status_events.clear()
+                    self.pending_usage = None
                     self._state_cond.notify_all()
                     cur_binding = HarnessBinding(
                         session_id=self.session_id,
@@ -2069,6 +2152,7 @@ class AttemptCheckpointer:
                 (self.pending_session_id is not None)
                 or (len(self.pending_frames) > 0)
                 or (len(self.pending_status_events) > 0)
+                or (self.pending_usage is not None)
             )
             idle_due = (
                 (self._time_fn() - self.last_ack_at) * 1000.0
@@ -2133,6 +2217,7 @@ class AttemptCheckpointer:
         final_text: str,
         summary: str,
         *,
+        usage: dict[str, Any] | None = None,
         retry_timeout_secs: float | None = None,
     ) -> dict[str, Any] | None:
         """Drain pending data if running and commit terminal checkpoint within 4 MiB wire cap."""
@@ -2160,6 +2245,7 @@ class AttemptCheckpointer:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
                     self.pending_status_events.clear()
+                    self.pending_usage = None
                     self._state_cond.notify_all()
 
         # Drain excess frames via RunningCheckpoint batches when running and non-cancelled
@@ -2208,6 +2294,7 @@ class AttemptCheckpointer:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
                     self.pending_status_events.clear()
+                    self.pending_usage = None
                     self._state_cond.notify_all()
                 break
 
@@ -2238,12 +2325,15 @@ class AttemptCheckpointer:
                     self.pending_frames.clear()
                     self.pending_frame_bytes = 0
                     self.pending_status_events.clear()
+                    self.pending_usage = None
 
             trailing = list(self.pending_frames)
             self.pending_frames.clear()
             self.pending_frame_bytes = 0
             trailing_status = list(self.pending_status_events)
             self.pending_status_events.clear()
+            trailing_usage = usage if usage is not None else self.pending_usage
+            self.pending_usage = None
             self._state_cond.notify_all()
 
             req: dict[str, Any] = {
@@ -2257,6 +2347,8 @@ class AttemptCheckpointer:
             }
             if trailing_status:
                 req["status_events"] = trailing_status
+            if trailing_usage is not None:
+                req["usage"] = trailing_usage
             raw_body = encode_checkpoint_json(req)
             if len(raw_body) > MAX_CHECKPOINT_BODY_BYTES:
                 req = {
@@ -2302,6 +2394,7 @@ class AttemptCheckpointer:
                 self.pending_frames.clear()
                 self.pending_frame_bytes = 0
                 self.pending_status_events.clear()
+                self.pending_usage = None
                 self._state_cond.notify_all()
                 action = "unstarted"
             elif self.phase == "running":
@@ -2427,6 +2520,9 @@ class TurnContext:
 
     def emit_status_event(self, event: dict[str, Any]) -> None:
         self.checkpointer.emit_status_event(event)
+
+    def update_usage(self, usage: dict[str, Any] | None) -> None:
+        self.checkpointer.update_usage(usage)
 
     def set_abort_handler(self, fn: Callable[[], None] | None) -> None:
         self.checkpointer.set_abort_handler(fn)
@@ -2701,6 +2797,7 @@ def _normalize_turn_result(raw: Any, ctx: TurnContext) -> TurnResult:
             final_text=str(raw.get("final_text") or ""),
             summary=str(raw.get("summary") or ""),
             harness_binding=binding,
+            usage=raw.get("usage") if isinstance(raw.get("usage"), dict) else None,
         )
     raise TypeError(f"Unsupported TurnResult from adapter: {type(raw)!r}")
 
@@ -2838,6 +2935,7 @@ def execute_claimed_attempt(
         binding,
         result.final_text,
         result.summary,
+        usage=result.usage,
     )
 
 

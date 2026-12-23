@@ -81,8 +81,28 @@ while True:
         while not (root / "cancelled").exists():
             time.sleep(.01)
         time.sleep(.1)
-    post("start", **tag)
-    post("tool", **tag, id="tool-id", name="Read", status="done")
+    post("start", **tag, sessionUsage={"context": {"tokens": 1000, "window": 200000, "percent": 1}, "costUsd": 0.05})
+    if case == "rich":
+        post("step_start", **tag, step=0, model="claude-sonnet-4-6", effort="high", messageCount=2)
+        post("step_block", **tag, step=0, block=0, blockKind="thinking", status="running", text="Checking repo")
+        post("step_block", **tag, step=0, block=0, blockKind="thinking", status="done", text="Checking repo status", durationMs=210)
+        post("step_block", **tag, step=0, block=1, blockKind="text", status="done", text="I will inspect the file.", durationMs=90)
+        post("tool", **tag, id="tool-bash", name="Bash", status="running", args={"command": "cargo test --lib"})
+        post("tool", **tag, id="tool-bash", name="Bash", status="error", args={"command": "cargo test --lib"}, durationMs=420, error="exit code 101\nassertion failed", output="exit code 101\nassertion failed")
+        post("tool", **tag, id="tool-read", name="Read", status="done", args={"file_path": "/repo/src/lib.rs", "offset": 42}, durationMs=15, output="fn main() {}")
+        post("subagent", **tag, id="sub-1", status="running", subagentType="Explore", description="Scan tests")
+        post("subagent", **tag, id="sub-1", status="done", subagentType="Explore", text="Found 3 files")
+        post("compact", **tag, status="running", trigger="auto")
+        post("compact", **tag, status="done", trigger="auto", skipped=False, durationMs=310)
+        post("step_end", **tag, step=0, model="claude-sonnet-4-6", effort="high", stopReason="tool_use", durationMs=800,
+             usage={"input_tokens": 500, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 3000, "output_tokens": 120},
+             sessionUsage={"context": {"tokens": 4200, "window": 200000, "percent": 2}, "costUsd": 0.08})
+    elif case == "refusal":
+        post("end", **tag, reason="refusal", answer="", durationMs=150,
+             refusal={"category": "policy", "explanation": "Cannot comply with request"})
+        continue
+    else:
+        post("tool", **tag, id="tool-id", name="Read", status="done", args={"file_path": "/tmp/ws/README.md"}, durationMs=12)
     if case == "cancel":
         control = poll(state="busy", **tag)
         assert control["kind"] == "cancel" and control["turn"] == tag["turn"]
@@ -96,7 +116,9 @@ while True:
             post("ack", **tag, seq=seq)
     if case == "stale":
         tag["turn"] = "unrelated"
-    post("end", **tag, reason="answer", answer="structured answer")
+    post("end", **tag, reason="answer", answer="structured answer", durationMs=1000,
+         usage={"input_tokens": 500, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 3000, "output_tokens": 200} if case == "rich" else None,
+         sessionUsage={"context": {"tokens": 4500, "window": 200000, "percent": 2}, "costUsd": 0.11} if case == "rich" else None)
 '''
 
 
@@ -252,6 +274,55 @@ class TestClaudeWorker(unittest.TestCase):
                 self.assertFalse(result["final_text"])
                 self.assertFalse(self.pool.slots)
 
+    def test_rich_debug_events_frames_usage_and_refusal(self):
+        result = self.attempt("rich")
+        self.assertEqual(result["state"], "completed", result)
+        events = [e for req in self.sent for e in req.get("status_events", [])]
+        by_id = {e["id"]: e for e in events if e.get("id")}
+        self.assertEqual(by_id["claude-step-0-think-0"]["kind"], "thought")
+        self.assertEqual(by_id["claude-step-0-think-0"]["detail"], "Checking repo status")
+        self.assertEqual(by_id["claude-step-0-think-0"]["durationMs"], 210)
+        self.assertEqual(by_id["claude-step-0-text-1"]["kind"], "response")
+        self.assertEqual(by_id["claude-step-0-text-1"]["detail"], "I will inspect the file.")
+        self.assertEqual(by_id["tool-bash"]["status"], "error")
+        self.assertIn("cargo test --lib", by_id["tool-bash"]["detail"])
+        self.assertIn("exit code 101", by_id["tool-bash"]["detail"])
+        self.assertEqual(by_id["tool-bash"]["durationMs"], 420)
+        self.assertEqual(by_id["tool-read"]["detail"], "src/lib.rs:L42")
+        self.assertEqual(by_id["sub-1"]["label"], "subagent:Explore")
+        self.assertEqual(by_id["claude-compact-1"]["label"], "compact")
+
+        frames = [json.loads(line) for req in self.sent for line in req.get("raw_frames", [])]
+        frame_types = [f["type"] for f in frames]
+        for expected in (
+            "claude/turn.start",
+            "claude/step.start",
+            "claude/thinking",
+            "claude/text",
+            "claude/tool.start",
+            "claude/tool.end",
+            "claude/subagent",
+            "claude/compact",
+            "claude/step.stop",
+            "claude/turn.complete",
+        ):
+            self.assertIn(expected, frame_types, frame_types)
+
+        usage = result.get("usage")
+        self.assertIsNotNone(usage)
+        self.assertEqual(usage["inputTokens"], 700)
+        self.assertEqual(usage["cachedInputTokens"], 3000)
+        self.assertEqual(usage["outputTokens"], 200)
+        self.assertEqual(usage["contextUsedTokens"], 4500)
+        self.assertEqual(usage["contextLimitTokens"], 200000)
+        # Cost is turn-scoped delta (0.11 - 0.05 = 0.06), not cumulative session cost.
+        self.assertAlmostEqual(usage["costUsd"], 0.06, places=4)
+
+        refusal = self.attempt("refusal")
+        self.assertEqual(refusal["state"], "failed")
+        self.assertIn("reason=refusal", refusal["summary"])
+        self.assertIn("Cannot comply with request", refusal["summary"])
+
     def test_only_explicit_missing_session_resets_binding(self):
         sid = str(uuid.uuid4())
         for case in ("wrong-session", "error", "dialog", "missing"):
@@ -269,6 +340,8 @@ class TestClaudeWorker(unittest.TestCase):
         requests = []
         systems = []
 
+        test_root = self.root
+
         class Model(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -279,6 +352,11 @@ class TestClaudeWorker(unittest.TestCase):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append(payload["messages"])
                 systems.append(payload.get("system"))
+                has_tool_result = any(
+                    isinstance(m.get("content"), list)
+                    and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in m["content"])
+                    for m in payload["messages"]
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -292,11 +370,29 @@ class TestClaudeWorker(unittest.TestCase):
                     model=payload["model"], stop_reason=None, stop_sequence=None,
                     usage=dict(input_tokens=20, output_tokens=1),
                 ))
-                emit("content_block_start", index=0, content_block=dict(type="text", text=""))
-                emit("content_block_delta", index=0, delta=dict(type="text_delta", text="loopback reply"))
-                emit("content_block_stop", index=0)
-                emit("message_delta", delta=dict(stop_reason="end_turn", stop_sequence=None),
-                     usage=dict(output_tokens=4))
+                if not has_tool_result and len(requests) == 1:
+                    ws_dir = next(p for p in test_root.glob("conv-*") if p.is_dir())
+                    sample_file = ws_dir / "probe.txt"
+                    sample_file.write_text("hello-from-probe\n", encoding="utf-8")
+                    emit("content_block_start", index=0, content_block=dict(type="thinking", thinking=""))
+                    emit("content_block_delta", index=0, delta=dict(type="thinking_delta", thinking="Inspecting probe file"))
+                    emit("content_block_stop", index=0)
+                    emit("content_block_start", index=1, content_block=dict(
+                        type="tool_use", id="toolu_probe_read", name="Read", input={},
+                    ))
+                    emit("content_block_delta", index=1, delta=dict(
+                        type="input_json_delta",
+                        partial_json=json.dumps({"file_path": str(sample_file)}),
+                    ))
+                    emit("content_block_stop", index=1)
+                    emit("message_delta", delta=dict(stop_reason="tool_use", stop_sequence=None),
+                         usage=dict(output_tokens=12))
+                else:
+                    emit("content_block_start", index=0, content_block=dict(type="text", text=""))
+                    emit("content_block_delta", index=0, delta=dict(type="text_delta", text="loopback reply"))
+                    emit("content_block_stop", index=0)
+                    emit("message_delta", delta=dict(stop_reason="end_turn", stop_sequence=None),
+                         usage=dict(output_tokens=4))
                 emit("message_stop")
 
         server = self.enterContext(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model))
@@ -325,6 +421,21 @@ class TestClaudeWorker(unittest.TestCase):
                          "language":"Chinese", "autoMemoryEnabled":False,"promptPrefix":"Turn preamble"}
         first = self.attempt()
         self.assertEqual(first["final_text"], "loopback reply", first)
+        first_events = [e for req in self.sent for e in req.get("status_events", [])]
+        read_evs = [e for e in first_events if e.get("label") == "Read" and e.get("status") == "done"]
+        self.assertTrue(read_evs, first_events)
+        self.assertIn("probe.txt", read_evs[-1]["detail"])
+        self.assertIsNotNone(read_evs[-1].get("durationMs"))
+        think_evs = [e for e in first_events if e.get("kind") == "thought"]
+        self.assertTrue(any("Inspecting probe file" in e.get("detail", "") for e in think_evs), first_events)
+        first_frames = [json.loads(line) for req in self.sent for line in req.get("raw_frames", [])]
+        first_types = {f.get("type") for f in first_frames}
+        self.assertTrue(
+            {"claude/turn.start", "claude/step.start", "claude/step.stop", "claude/tool.start", "claude/tool.end", "claude/turn.complete"}.issubset(first_types),
+            first_types,
+        )
+        self.assertIsNotNone(first.get("usage"), first)
+        self.assertGreater(first["usage"]["outputTokens"], 0)
         self.assertIn("Custom initial instructions", str(systems))
         self.assertIn("Append this note", str(systems))
         self.assertIn("Turn preamble", str(requests))

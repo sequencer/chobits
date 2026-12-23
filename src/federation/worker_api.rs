@@ -2972,12 +2972,15 @@ impl FederationEngine {
                 session_id,
                 raw_frames,
                 status_events,
+                usage,
                 ..
             } = &req
             {
                 let is_dup_replay = att_last_seq >= 1 && raw_hash == att_last_hash;
-                let is_idle_or_start =
-                    raw_frames.is_empty() && status_events.is_empty() && session_id == &att_sid;
+                let is_idle_or_start = raw_frames.is_empty()
+                    && status_events.is_empty()
+                    && usage.is_none()
+                    && session_id == &att_sid;
                 if is_dup_replay || is_idle_or_start {
                     if matches!(att_status.as_str(), "claimed" | "expired_reconciling") {
                         sqlx::query("UPDATE fed_turn_attempts SET status = 'running' WHERE id = $1")
@@ -3059,6 +3062,7 @@ impl FederationEngine {
             session_id,
             raw_frames,
             status_events,
+            usage,
         } = &req
         {
             let existing_sid = non_empty_trimmed(Some(att_sid.as_str()))
@@ -3066,6 +3070,7 @@ impl FederationEngine {
             let incoming_sid = session_id.trim();
             if (raw_frames.is_empty()
                 && status_events.is_empty()
+                && usage.is_none()
                 && (incoming_sid.is_empty() || incoming_sid == att_sid))
                 || (existing_sid.is_some() && incoming_sid.is_empty())
                 || (existing_sid.is_some() && existing_sid != Some(incoming_sid))
@@ -3165,9 +3170,16 @@ impl FederationEngine {
                 }
             }
 
-            if !status_events.is_empty()
+            if (!status_events.is_empty() || usage.is_some())
                 && let Some(upd) = self
-                    .apply_run_status_events_tx(&mut *tx, turn_id, status_events, now, false)
+                    .apply_run_status_events_tx(
+                        &mut *tx,
+                        turn_id,
+                        status_events,
+                        usage.as_ref(),
+                        now,
+                        false,
+                    )
                     .await?
             {
                 effects.push_run_update(upd);
@@ -3201,6 +3213,7 @@ impl FederationEngine {
                 harness_binding,
                 raw_frames,
                 status_events,
+                usage,
                 final_text,
                 summary,
             }
@@ -3210,6 +3223,7 @@ impl FederationEngine {
                 harness_binding,
                 raw_frames,
                 status_events,
+                usage,
                 final_text,
                 summary,
             }
@@ -3219,6 +3233,7 @@ impl FederationEngine {
                 harness_binding,
                 raw_frames,
                 status_events,
+                usage,
                 final_text,
                 summary,
             } => {
@@ -3343,9 +3358,16 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
 
-                if !status_events.is_empty() {
+                if !status_events.is_empty() || usage.is_some() {
                     let _ = self
-                        .apply_run_status_events_tx(&mut *tx, turn_id, &status_events, now, true)
+                        .apply_run_status_events_tx(
+                            &mut *tx,
+                            turn_id,
+                            &status_events,
+                            usage.as_ref(),
+                            now,
+                            true,
+                        )
                         .await?;
                 }
 
@@ -4164,15 +4186,16 @@ impl FederationEngine {
         tx: &mut SqliteConnection,
         turn_id: Uuid,
         status_events: &[WorkerStatusEvent],
+        usage: Option<&crate::federation::types::WorkerUsageMetrics>,
         now: DateTime<Utc>,
         is_terminal: bool,
     ) -> FedResult<Option<StudioRunUpdate>> {
-        if status_events.is_empty() {
+        if status_events.is_empty() && usage.is_none() {
             return Ok(None);
         }
         let turn_id_str = turn_id.to_string();
         let row = sqlx::query(
-            "SELECT run_id, events_json
+            "SELECT run_id, events_json, stream_preview, usage_json
              FROM studio_thread_runs
              WHERE turn_id = $1
              LIMIT 1",
@@ -4184,24 +4207,58 @@ impl FederationEngine {
             return Ok(None);
         };
         let run_id: String = r.get(0);
-        let mut events: Vec<RunToolEventDto> =
-            serde_json::from_str(r.get::<&str, _>(1)).unwrap_or_default();
-        let fallback_time = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-        merge_status_events(&mut events, status_events, &fallback_time);
-        let events_json = to_json(&events)?;
-        let stream_preview = if is_terminal {
-            None
+        let existing_events_json: String = r.get(1);
+        let existing_preview: Option<String> = r.get(2);
+        let existing_usage_json: Option<String> = r.get(3);
+
+        let (events_json, stream_preview) = if !status_events.is_empty() {
+            let mut events: Vec<RunToolEventDto> =
+                serde_json::from_str(&existing_events_json).unwrap_or_default();
+            let fallback_time = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            merge_status_events(&mut events, status_events, &fallback_time);
+            let next_events_json = to_json(&events)?;
+            let next_preview = if is_terminal {
+                None
+            } else {
+                derive_stream_preview(&events)
+            };
+            (next_events_json, next_preview)
         } else {
-            derive_stream_preview(&events)
+            (
+                existing_events_json,
+                if is_terminal { None } else { existing_preview },
+            )
         };
+
+        let next_usage_json = if let Some(u) = usage {
+            let dto = crate::federation::studio_store::RunUsageMetricsDto {
+                input_tokens: u.input_tokens,
+                cached_input_tokens: u.cached_input_tokens,
+                output_tokens: u.output_tokens,
+                reasoning_tokens: u.reasoning_tokens,
+                context_used_tokens: u.context_used_tokens,
+                context_limit_tokens: u.context_limit_tokens,
+                cost_usd: if u.cost_usd.is_finite() && u.cost_usd >= 0.0 {
+                    u.cost_usd
+                } else {
+                    0.0
+                },
+                tokens_per_sec: u.tokens_per_sec.filter(|v| v.is_finite() && *v > 0.0),
+            };
+            Some(to_json(&dto)?)
+        } else {
+            existing_usage_json
+        };
+
         sqlx::query(
             "UPDATE studio_thread_runs
-             SET events_json = $2, stream_preview = $3
+             SET events_json = $2, stream_preview = $3, usage_json = $4
              WHERE run_id = $1",
         )
         .bind(&run_id)
         .bind(&events_json)
         .bind(&stream_preview)
+        .bind(&next_usage_json)
         .execute(&mut *tx)
         .await?;
 
