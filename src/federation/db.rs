@@ -267,6 +267,8 @@ impl FedDb {
                 "TEXT NOT NULL DEFAULT 'thread_wake'",
             ),
             ("studio_thread_runs", "hop_depth", "INTEGER NOT NULL DEFAULT 0"),
+            ("studio_projects", "icon", "TEXT"),
+            ("studio_projects", "color", "TEXT"),
             (
                 "studio_hold_meta",
                 "approvers_json",

@@ -10,7 +10,14 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     fileModified: '已修改',
 
     // ProjectMembersSidebar
+    projectRenameBtn: '重命名项目',
+    projectNameLabel: '项目名称',
+    projectNamePlaceholder: '输入项目名称...',
     projectDescTitle: '项目简介',
+    projectCustomizeIconBtn: '自定义图标',
+    projectIconLabel: '图标',
+    projectColorLabel: '颜色',
+    projectColorDefault: '默认',
     projectDescEditBtn: '编辑简介',
     projectDescPlaceholder: '填写该项目的工作范围、协作规范与访问说明...',
     projectDescEmpty: '暂无项目简介。',
@@ -41,6 +48,11 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     permReadOptionDesc: '只读',
     addButton: '添加',
     allHumansAlreadyMembers: '通讯录中的所有成员均已加入。',
+    deleteProjectTitle: '删除项目',
+    deleteProjectDesc: '删除项目将移除其成员权限与 Wiki 文档，项目下的所有话题将保留并移至「未分类」。',
+    deleteProjectBtn: '删除此项目',
+    deleteProjectConfirmPrompt: '确认永久删除项目「{name}」？',
+    deleteProjectConfirmBtn: '确认删除',
 
     // WikiTocSidebar
     wikiTocTitle: '本页目录',
@@ -54,7 +66,7 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     // ThreadInfoSidebar
     projectAndAccessTitle: '所属项目与权限',
     openProjectDashboardTitle: '打开项目面板：{name}',
-    noProjectOpen: '无所属项目（公开）',
+    noProjectOpen: '未分类（直接参与者）',
     membersLabel: '成员',
     projectSharedHint: '权限共享给此项目下的所有话题',
     unassignedThreadHint: '未归属任何项目，对参与者公开。',
@@ -355,7 +367,14 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     fileModified: 'Modified',
 
     // ProjectMembersSidebar
+    projectRenameBtn: 'Rename project',
+    projectNameLabel: 'Project name',
+    projectNamePlaceholder: 'Enter project name...',
     projectDescTitle: 'Project Description',
+    projectCustomizeIconBtn: 'Customize icon',
+    projectIconLabel: 'Icon',
+    projectColorLabel: 'Color',
+    projectColorDefault: 'Default',
     projectDescEditBtn: 'Edit description',
     projectDescPlaceholder: 'Describe workspace scope, rules, and access policy...',
     projectDescEmpty: 'No project description yet.',
@@ -389,6 +408,12 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     permReadOptionDesc: 'Read only',
     addButton: 'Add',
     allHumansAlreadyMembers: 'All directory humans are already members.',
+    deleteProjectTitle: 'Delete Project',
+    deleteProjectDesc:
+      'Deleting this project permanently removes its member ACLs and Wiki pages. Existing threads are preserved and moved to Uncategorized.',
+    deleteProjectBtn: 'Delete project',
+    deleteProjectConfirmPrompt: 'Permanently delete project "{name}"?',
+    deleteProjectConfirmBtn: 'Confirm delete',
 
     // WikiTocSidebar
     wikiTocTitle: 'On this page',
@@ -402,7 +427,7 @@ export const PANEL_MESSAGES = defineSliceCatalog(
     // ThreadInfoSidebar
     projectAndAccessTitle: 'Project & Access',
     openProjectDashboardTitle: 'Open project dashboard: {name}',
-    noProjectOpen: 'No project (open)',
+    noProjectOpen: 'Uncategorized',
     membersLabel: 'Members',
     projectSharedHint: 'shared across all project threads',
     unassignedThreadHint: 'Unassigned thread; open to participants.',

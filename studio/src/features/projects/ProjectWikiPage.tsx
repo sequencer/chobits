@@ -5,11 +5,12 @@ import {
   Button,
   ClickableTile,
   Column,
-  ContentSwitcher,
   Grid,
   Layer,
   SelectableTag,
-  Switch,
+  Tab,
+  TabList,
+  Tabs,
   Tag,
   TextArea,
   TextInput,
@@ -198,6 +199,25 @@ export function ProjectWikiPage({
                       {t('wikiReadOnlyHint')}
                     </Tag>
                   )}
+                  {canEdit && wikiDraftMode !== 'view' && (
+                    <>
+                      <Button
+                        kind="secondary"
+                        size="sm"
+                        onClick={cancelWikiPageEdit}
+                      >
+                        {tc('cancel')}
+                      </Button>
+                      <Button
+                        type="submit"
+                        form="cb-wiki-editor-form"
+                        kind="primary"
+                        size="sm"
+                      >
+                        {tc('save')}
+                      </Button>
+                    </>
+                  )}
                   {canEdit && wikiDraftMode === 'view' && activePage && (
                     <Button
                       kind="tertiary"
@@ -250,6 +270,7 @@ export function ProjectWikiPage({
                   <Tile className="cb-wiki-editor-shell">
                     <Layer>
                       <form
+                        id="cb-wiki-editor-form"
                         className="cb-wiki-editor-form"
                         onSubmit={handleSave}
                       >
@@ -295,23 +316,22 @@ export function ProjectWikiPage({
                       )}
 
                       <div className="cb-wiki-switcher-wrap">
-                        <ContentSwitcher
-                          size="sm"
-                          selectedIndex={EDITOR_TABS.indexOf(editorTab)}
-                          onChange={({ name }) => {
-                            if (
-                              name === 'write' ||
-                              name === 'split' ||
-                              name === 'preview'
-                            ) {
-                              setEditorTab(name);
-                            }
+                        <Tabs
+                          selectedIndex={Math.max(
+                            0,
+                            EDITOR_TABS.indexOf(editorTab),
+                          )}
+                          onChange={({ selectedIndex }) => {
+                            const next = EDITOR_TABS[selectedIndex];
+                            if (next) setEditorTab(next);
                           }}
                         >
-                          <Switch name="write" text={t('wikiTabWrite')} />
-                          <Switch name="split" text={t('wikiTabSplit')} />
-                          <Switch name="preview" text={t('wikiTabPreview')} />
-                        </ContentSwitcher>
+                          <TabList aria-label={t('wikiTabWrite')} size="sm">
+                            <Tab>{t('wikiTabWrite')}</Tab>
+                            <Tab>{t('wikiTabSplit')}</Tab>
+                            <Tab>{t('wikiTabPreview')}</Tab>
+                          </TabList>
+                        </Tabs>
                       </div>
 
                       <div

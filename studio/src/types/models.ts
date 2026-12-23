@@ -116,14 +116,46 @@ export interface ProjectMember {
   addedAt: string;
 }
 
+export type ProjectIconKey =
+  | 'folder'
+  | 'star'
+  | 'bookmark'
+  | 'cpu'
+  | 'terminal'
+  | 'code'
+  | 'bug'
+  | 'shield'
+  | 'archive'
+  | 'book'
+  | 'flame'
+  | 'sparkles';
+
+export type ProjectColorKey =
+  | 'blue'
+  | 'cyan'
+  | 'purple'
+  | 'magenta'
+  | 'red'
+  | 'amber'
+  | 'green'
+  | 'teal';
+
 export interface Project {
   id: string;
   name: string;
   description: string;
+  icon?: ProjectIconKey;
+  color?: ProjectColorKey;
   status: 'active' | 'archived';
   creator: string;
   createdAt: string;
   members: ProjectMember[];
+}
+
+export const UNCATEGORIZED_PROJECT_ID = 'uncategorized';
+
+export function isUncategorizedProjectId(projectId?: string | null): boolean {
+  return projectId === UNCATEGORIZED_PROJECT_ID;
 }
 
 export interface Attachment {
@@ -371,29 +403,6 @@ export interface ThreadAccessInfo {
   roleLabel: 'Creator' | 'Admin' | 'Member · Talk' | 'Member · Read-only' | 'Public · Talk' | 'No access';
   isCreator: boolean;
   project: Project | null;
-}
-
-export type VirtualDirIconKey =
-  | 'folder'
-  | 'star'
-  | 'bookmark'
-  | 'cpu'
-  | 'terminal'
-  | 'code'
-  | 'bug'
-  | 'shield'
-  | 'archive'
-  | 'book'
-  | 'flame'
-  | 'sparkles';
-
-export interface VirtualThreadDirectory {
-  id: string;
-  name: string;
-  parentId: string | null;
-  collapsed?: boolean;
-  icon?: VirtualDirIconKey;
-  color?: string;
 }
 
 export interface NewThreadDraft {

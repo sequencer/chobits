@@ -3,6 +3,7 @@ import {
   Accordion,
   AccordionItem,
   Button,
+  IconButton,
   Layer,
   Select,
   SelectItem,
@@ -17,6 +18,7 @@ import { Add, ArrowRight, Folder, TrashCan, UserMultiple } from '@carbon/icons-r
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
+import { ProjectIcon } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
 import { translateRoleLabel } from '../../i18n/common';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
@@ -26,34 +28,16 @@ import {
 } from '../../lib/identityPrettifier';
 import { summarizeRunActivity } from '../../lib/runStatus';
 import {
+  UNCATEGORIZED_PROJECT_ID,
   normalizeTriggerPolicy,
   type AgentTriggerPolicy,
   type Thread,
-  type ThreadAccessInfo,
   type ThreadRunItem,
 } from '../../types/models';
 import './workbench.scss';
 
 export interface ThreadInfoSidebarProps {
   thread: Thread;
-}
-
-type AccessTagType = 'blue' | 'purple' | 'teal' | 'warm-gray' | 'gray';
-
-function getAccessTagType(roleLabel: ThreadAccessInfo['roleLabel']): AccessTagType {
-  switch (roleLabel) {
-    case 'Creator':
-      return 'blue';
-    case 'Admin':
-      return 'purple';
-    case 'Member · Talk':
-    case 'Public · Talk':
-      return 'teal';
-    case 'Member · Read-only':
-      return 'warm-gray';
-    case 'No access':
-      return 'gray';
-  }
 }
 
 function getAgentStatusIndicatorKind(
@@ -82,7 +66,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
     projects,
     getIdentity,
     getThreadAccess,
-    canManageProject,
     openProjectDashboard,
     setNewProjectModalOpen,
     moveThreadToProject,
@@ -102,7 +85,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
   }, [thread.id]);
 
   const access = getThreadAccess(thread);
-  const accessTagType = getAccessTagType(access.roleLabel);
 
   const talkableProjects = projects.filter(
     (project) =>
@@ -115,7 +97,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
   const projMemberCount = access.project
     ? 1 + access.project.members.filter((m) => m.address !== access.project?.creator).length
     : 0;
-  const canManageActiveProject = access.project ? canManageProject(access.project) : false;
 
   const viewerSub = thread.participants.find((p) => p.address === viewer);
   const viewerIsSubscribed = Boolean(viewerSub && viewerSub.subscribed);
@@ -145,7 +126,7 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
       <Tile className="cb-wb-card">
         <div className="cb-wb-card-head">
           <span className="cb-wb-card-title">{t('projectAndAccessTitle')}</span>
-          <Tag type={accessTagType} size="sm">
+          <Tag type="cool-gray" size="sm">
             {translateRoleLabel(access.roleLabel, tc)}
           </Tag>
         </div>
@@ -155,7 +136,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
             <Button
               kind="ghost"
               size="sm"
-              renderIcon={Folder}
               title={t('openProjectDashboardTitle', { name: access.project.name })}
               onClick={() => {
                 if (access.project) {
@@ -163,35 +143,32 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
                 }
               }}
             >
-              {access.project.name}
+              <span className="cb-row-inline">
+                <ProjectIcon
+                  icon={access.project.icon}
+                  color={access.project.color}
+                  size={16}
+                  fallbackDetails
+                />
+                <span>
+                  {access.project.name} ({projMemberCount})
+                </span>
+              </span>
             </Button>
           ) : (
-            <Tag type="cool-gray" size="sm">
-              {t('noProjectOpen')}
-            </Tag>
-          )}
-
-          {access.project && (
             <Button
-              kind="tertiary"
+              kind="ghost"
               size="sm"
-              onClick={() => {
-                if (access.project) {
-                  openProjectDashboard(access.project.id);
-                }
-              }}
+              renderIcon={Folder}
+              title={t('openProjectDashboardTitle', { name: t('noProjectOpen') })}
+              onClick={() => openProjectDashboard(UNCATEGORIZED_PROJECT_ID)}
             >
-              {canManageActiveProject ? t('manage') : t('membersLabel')} ({projMemberCount})
+              {t('noProjectOpen')}
             </Button>
           )}
         </div>
 
-        {access.project ? (
-          <p className="cb-wb-helper">
-            {t('projectCreatorPrefix')} <IdentityBadge address={access.project.creator} /> ·{' '}
-            {t('projectSharedHint')}
-          </p>
-        ) : (
+        {!access.project && (
           <p className="cb-wb-helper">{t('unassignedThreadHint')}</p>
         )}
 
@@ -213,15 +190,14 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
               </Select>
             </div>
             {access.canTalk && (
-              <Button
-                kind="tertiary"
+              <IconButton
+                kind="ghost"
                 size="sm"
-                renderIcon={Add}
-                title={t('createNewProjectTitle')}
+                label={t('createNewProjectTitle')}
                 onClick={() => setNewProjectModalOpen(true)}
               >
-                {t('newProjectBtn')}
-              </Button>
+                <Add size={16} />
+              </IconButton>
             )}
           </div>
         </Layer>
@@ -231,7 +207,6 @@ export function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
       <Tile className="cb-wb-card">
         <div className="cb-wb-card-head">
           <span className="cb-wb-card-title">{t('notificationsTitle')}</span>
-          <IdentityBadge address={viewer} />
         </div>
         <Toggle
           id={`thread-notif-toggle-${thread.id}`}

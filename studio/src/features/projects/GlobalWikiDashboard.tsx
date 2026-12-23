@@ -21,7 +21,7 @@ import {
   ProductiveCard,
 } from '@carbon/ibm-products';
 import { useStudio } from '../../api/studioContext';
-import { Avatar } from '../../components/Avatar';
+import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { translateRoleLabel, type CommonKey } from '../../i18n/common';
@@ -225,13 +225,7 @@ export function GlobalWikiDashboard() {
                   >
                     <div className="cb-gwiki-project-head">
                       <div className="cb-gwiki-project-ident">
-                        <Avatar
-                          address={`project:${proj.id}`}
-                          size="lg"
-                          disablePopover
-                          alt={proj.name}
-                          title={proj.name}
-                        />
+                        <ProjectIconBadge project={proj} size="lg" />
                         <div className="cb-gwiki-project-meta">
                           <div className="cb-inline-flex">
                             <Tag type={badge.tagType} size="sm">

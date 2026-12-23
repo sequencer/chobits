@@ -11,7 +11,7 @@ import {
   FolderOpen,
 } from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
-import { Avatar } from '../../components/Avatar';
+import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { groupWikiPages } from '../../lib/wikiToc';
@@ -105,7 +105,7 @@ export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps)
         </div>
 
         <div className="cb-row-between">
-          <Avatar address={`project:${project.id}`} size="sm" disablePopover alt={project.name} />
+          <ProjectIconBadge project={project} size="sm" />
           <strong className="cb-sidebar-heading cb-flex-1-truncate">{project.name}</strong>
           <Tag size="sm" type="blue">
             Wiki · {pages.length}

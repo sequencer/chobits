@@ -686,6 +686,10 @@ pub struct ProjectDto {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     pub status: String,
     pub creator: String,
     pub created_at: String,
@@ -1073,20 +1077,6 @@ pub struct MailGatePolicyDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VirtualThreadDirectoryDto {
-    pub id: String,
-    pub name: String,
-    pub parent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collapsed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct NewThreadDraftDto {
     pub id: String,
     pub title: String,
@@ -1118,8 +1108,6 @@ pub struct StudioBootstrapDto {
     pub user_pinned_ids: Vec<String>,
     #[serde(default, rename = "userArchivedThreads", alias = "userArchivedIds")]
     pub user_archived_ids: Vec<String>,
-    pub user_virtual_dirs: Vec<VirtualThreadDirectoryDto>,
-    pub user_thread_dirs: BTreeMap<String, String>,
     pub user_thread_drafts: Vec<NewThreadDraftDto>,
     pub mail_holds: Vec<MailGateHoldDto>,
     pub mail_gate_policy: MailGatePolicyDto,
@@ -1218,12 +1206,16 @@ pub struct UpsertMemberReq {
     pub permission: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateProjectReq {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
     #[serde(default)]
     pub initial_members: Vec<UpsertMemberReq>,
 }
@@ -1237,6 +1229,10 @@ pub struct UpdateProjectReq {
     pub description: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub icon: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub color: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1373,35 +1369,6 @@ pub struct UpdateParticipantReq {
     pub subscribed: Option<bool>,
     #[serde(default)]
     pub trigger_policy: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateVirtualDirReq {
-    pub name: String,
-    #[serde(default)]
-    pub parent_id: Option<String>,
-    #[serde(default)]
-    pub icon: Option<String>,
-    #[serde(default)]
-    pub color: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateVirtualDirReq {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub parent_id: Option<Option<String>>,
-    #[serde(default)]
-    pub collapsed: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub icon: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub color: Option<Option<String>>,
-    #[serde(default)]
-    pub sort_order: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2053,8 +2020,6 @@ impl FederationEngine {
         for tbl in [
             "studio_user_pins",
             "studio_user_archives",
-            "studio_user_virtual_dirs",
-            "studio_user_thread_dirs",
             "studio_user_thread_drafts",
         ] {
             let q = format!("DELETE FROM {tbl} WHERE site_id = $1 AND viewer_address = $2");
@@ -2333,13 +2298,6 @@ impl FederationEngine {
             .into_iter()
             .filter(|tid| visible_thread_ids.contains(tid))
             .collect();
-        let user_virtual_dirs = self.list_user_virtual_dirs(viewer).await?;
-        let user_thread_dirs = self
-            .list_user_thread_dirs(viewer)
-            .await?
-            .into_iter()
-            .filter(|(tid, _)| visible_thread_ids.contains(tid))
-            .collect();
         let user_thread_drafts = self.list_user_thread_drafts(viewer).await?;
         let mail_holds = self.list_studio_holds(viewer, None).await?;
         let mail_gate_policy = self.get_studio_gate_policy().await?;
@@ -2368,8 +2326,6 @@ impl FederationEngine {
             wikis_by_project,
             user_pinned_ids,
             user_archived_ids,
-            user_virtual_dirs,
-            user_thread_dirs,
             user_thread_drafts,
             mail_holds,
             mail_gate_policy,
@@ -4926,8 +4882,6 @@ impl FederationEngine {
         for tbl in [
             "studio_user_pins",
             "studio_user_archives",
-            "studio_user_virtual_dirs",
-            "studio_user_thread_dirs",
             "studio_user_thread_drafts",
         ] {
             let q = format!("DELETE FROM {tbl} WHERE site_id = $1 AND viewer_address = $2");
@@ -5365,7 +5319,7 @@ impl FederationEngine {
 
     async fn load_project_by_id(&self, project_id: &str) -> FedResult<ProjectDto> {
         let row = sqlx::query(
-            "SELECT id, name, description, status, creator, created_at
+            "SELECT id, name, description, status, creator, created_at, icon, color
              FROM studio_projects
              WHERE site_id = $1 AND id = $2",
         )
@@ -5398,6 +5352,8 @@ impl FederationEngine {
             id: row.get(0),
             name: row.get(1),
             description: row.get(2),
+            icon: row.get(6),
+            color: row.get(7),
             status: row.get(3),
             creator: row.get(4),
             created_at: row.get(5),
@@ -5425,7 +5381,7 @@ impl FederationEngine {
         let is_admin = self.is_site_admin_async(viewer).await?;
         let rows = if is_admin {
             sqlx::query(
-                "SELECT id, name, description, status, creator, created_at
+                "SELECT id, name, description, status, creator, created_at, icon, color
                  FROM studio_projects p
                  WHERE p.site_id = $1
                  ORDER BY p.created_at DESC, p.id ASC",
@@ -5435,7 +5391,7 @@ impl FederationEngine {
             .await?
         } else {
             sqlx::query(
-                "SELECT id, name, description, status, creator, created_at
+                "SELECT id, name, description, status, creator, created_at, icon, color
                  FROM studio_projects p
                  WHERE p.site_id = $1
                    AND (
@@ -5477,6 +5433,8 @@ impl FederationEngine {
                 id: pid,
                 name: row.get(1),
                 description: row.get(2),
+                icon: row.get(6),
+                color: row.get(7),
                 status: row.get(3),
                 creator: row.get(4),
                 created_at: row.get(5),
@@ -5508,6 +5466,18 @@ impl FederationEngine {
         } else {
             req.description.trim().to_owned()
         };
+        let icon = req
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let color = req
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let created_at = now_iso();
         let project_id = format!("proj-{}", short_hex(8));
 
@@ -5528,13 +5498,15 @@ impl FederationEngine {
         let mut tx = self.db.begin_write().await?;
         sqlx::query(
             "INSERT INTO studio_projects
-                (id, site_id, name, description, status, creator, created_at)
-             VALUES ($1, $2, $3, $4, 'active', $5, $6)",
+                (id, site_id, name, description, icon, color, status, creator, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8)",
         )
         .bind(&project_id)
         .bind(self.site_id())
         .bind(&name)
         .bind(&description)
+        .bind(&icon)
+        .bind(&color)
         .bind(&creator)
         .bind(&created_at)
         .execute(&mut *tx)
@@ -5617,9 +5589,26 @@ impl FederationEngine {
             None => project.status,
         };
 
+        let next_icon = match req.icon {
+            Some(opt) => opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            None => project.icon,
+        };
+        let next_color = match req.color {
+            Some(opt) => opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            None => project.color,
+        };
+
         sqlx::query(
             "UPDATE studio_projects
-             SET name = $3, description = $4, status = $5,
+             SET name = $3, description = $4, status = $5, icon = $6, color = $7,
                  updated_at = CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)
              WHERE site_id = $1 AND id = $2",
         )
@@ -5628,6 +5617,8 @@ impl FederationEngine {
         .bind(&next_name)
         .bind(&next_desc)
         .bind(&next_status)
+        .bind(&next_icon)
+        .bind(&next_color)
         .execute(self.db.pool())
         .await?;
 
@@ -5893,17 +5884,6 @@ impl FederationEngine {
         )
         .bind(&target_addr)
         .bind(self.site_id())
-        .bind(project_id)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "DELETE FROM studio_user_thread_dirs
-             WHERE site_id = $1 AND viewer_address = $2
-               AND thread_id IN (SELECT id FROM studio_threads WHERE site_id = $1 AND project_id = $3)",
-        )
-        .bind(self.site_id())
-        .bind(&target_addr)
         .bind(project_id)
         .execute(&mut *tx)
         .await?;
@@ -9990,413 +9970,6 @@ impl FederationEngine {
         self.list_user_pinned_threads(viewer).await
     }
 
-    pub async fn list_user_virtual_dirs(
-        &self,
-        viewer: &Actor,
-    ) -> FedResult<Vec<VirtualThreadDirectoryDto>> {
-        let rows = sqlx::query(
-            "SELECT id, name, parent_id, collapsed, icon, color
-             FROM studio_user_virtual_dirs
-             WHERE site_id = $1 AND viewer_address = $2
-             ORDER BY sort_order ASC, rowid ASC",
-        )
-        .bind(self.site_id())
-        .bind(viewer.address.as_canonical())
-        .fetch_all(self.db.pool())
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let collapsed = r.get::<i64, _>(3) != 0;
-                VirtualThreadDirectoryDto {
-                    id: r.get(0),
-                    name: r.get(1),
-                    parent_id: r.get(2),
-                    collapsed: Some(collapsed),
-                    icon: r.get(4),
-                    color: r.get(5),
-                }
-            })
-            .collect())
-    }
-
-    pub async fn list_user_thread_dirs(
-        &self,
-        viewer: &Actor,
-    ) -> FedResult<BTreeMap<String, String>> {
-        let rows = sqlx::query(
-            "SELECT thread_id, dir_id
-             FROM studio_user_thread_dirs
-             WHERE site_id = $1 AND viewer_address = $2",
-        )
-        .bind(self.site_id())
-        .bind(viewer.address.as_canonical())
-        .fetch_all(self.db.pool())
-        .await?;
-
-        let mut map = BTreeMap::new();
-        for r in rows {
-            let tid: String = r.get(0);
-            if self.authorize_thread_read_for_actor(viewer, &tid).await.is_ok() {
-                map.insert(tid, r.get(1));
-            }
-        }
-        Ok(map)
-    }
-
-    pub async fn create_user_virtual_dir(
-        &self,
-        viewer: &Actor,
-        req: CreateVirtualDirReq,
-    ) -> FedResult<Vec<VirtualThreadDirectoryDto>> {
-        let name = req.name.trim();
-        if name.is_empty() {
-            return Err(FedError::BadRequest(
-                "Virtual directory name cannot be empty".into(),
-            ));
-        }
-        let viewer_addr = viewer.address.as_canonical();
-        let dir_id = format!("vdir-{}", short_hex(8));
-        let parent_id = req
-            .parent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        let mut tx = self.db.begin_write().await?;
-        if let Some(ref pid) = parent_id {
-            let exists: bool = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS (
-                    SELECT 1 FROM studio_user_virtual_dirs
-                    WHERE site_id = $1 AND viewer_address = $2 AND id = $3
-                )",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_addr)
-            .bind(pid)
-            .fetch_one(&mut *tx)
-            .await?
-                != 0;
-            if !exists {
-                return Err(FedError::NotFound(format!(
-                    "Parent directory '{pid}' not found"
-                )));
-            }
-            sqlx::query(
-                "UPDATE studio_user_virtual_dirs
-                 SET collapsed = 0
-                 WHERE site_id = $1 AND viewer_address = $2 AND id = $3",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_addr)
-            .bind(pid)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        let next_sort: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1
-             FROM studio_user_virtual_dirs
-             WHERE site_id = $1 AND viewer_address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&viewer_addr)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO studio_user_virtual_dirs
-                (id, site_id, viewer_address, name, parent_id, collapsed, icon, color, sort_order)
-             VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8)",
-        )
-        .bind(&dir_id)
-        .bind(self.site_id())
-        .bind(&viewer_addr)
-        .bind(name)
-        .bind(&parent_id)
-        .bind(&req.icon)
-        .bind(&req.color)
-        .bind(next_sort)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-
-        self.list_user_virtual_dirs(viewer).await
-    }
-
-    pub async fn update_user_virtual_dir(
-        &self,
-        viewer: &Actor,
-        dir_id: &str,
-        req: UpdateVirtualDirReq,
-    ) -> FedResult<Vec<VirtualThreadDirectoryDto>> {
-        let viewer_addr = viewer.address.as_canonical();
-        let mut tx = self.db.begin_write().await?;
-
-        let rows = sqlx::query(
-            "SELECT id, name, parent_id, collapsed, icon, color, sort_order
-             FROM studio_user_virtual_dirs
-             WHERE site_id = $1 AND viewer_address = $2",
-        )
-        .bind(self.site_id())
-        .bind(&viewer_addr)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut parent_by_id: HashMap<String, Option<String>> = HashMap::new();
-        let mut target_row = None;
-        for r in rows {
-            let id: String = r.get(0);
-            let p: Option<String> = r.get(2);
-            parent_by_id.insert(id.clone(), p.clone());
-            if id == dir_id {
-                target_row = Some((
-                    r.get::<String, _>(1),
-                    p,
-                    r.get::<i64, _>(3) != 0,
-                    r.get::<Option<String>, _>(4),
-                    r.get::<Option<String>, _>(5),
-                    r.get::<i64, _>(6),
-                ));
-            }
-        }
-        let Some((cur_name, cur_parent, cur_collapsed, cur_icon, cur_color, cur_sort)) =
-            target_row
-        else {
-            return Err(FedError::NotFound(format!(
-                "Virtual directory '{dir_id}' not found"
-            )));
-        };
-
-        let next_name = match req.name {
-            Some(n) => {
-                let t = n.trim();
-                if t.is_empty() {
-                    return Err(FedError::BadRequest(
-                        "Virtual directory name cannot be empty".into(),
-                    ));
-                }
-                t.to_owned()
-            }
-            None => cur_name,
-        };
-
-        let next_parent = match req.parent_id {
-            Some(new_parent_opt) => {
-                let normalized = new_parent_opt
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                if let Some(ref target_pid) = normalized {
-                    if target_pid == dir_id {
-                        return Err(FedError::BadRequest(
-                            "Cannot move a virtual directory into itself".into(),
-                        ));
-                    }
-                    if !parent_by_id.contains_key(target_pid) {
-                        return Err(FedError::NotFound(format!(
-                            "Target parent directory '{target_pid}' not found"
-                        )));
-                    }
-                    let mut cursor = Some(target_pid.clone());
-                    let mut visited = HashSet::new();
-                    while let Some(cur) = cursor {
-                        if !visited.insert(cur.clone()) {
-                            break;
-                        }
-                        let next = parent_by_id.get(&cur).cloned().flatten();
-                        if next.as_deref() == Some(dir_id) {
-                            return Err(FedError::BadRequest(
-                                "Cannot move a virtual directory into its own descendant".into(),
-                            ));
-                        }
-                        cursor = next;
-                    }
-                    sqlx::query(
-                        "UPDATE studio_user_virtual_dirs
-                         SET collapsed = 0
-                         WHERE site_id = $1 AND viewer_address = $2 AND id = $3",
-                    )
-                    .bind(self.site_id())
-                    .bind(&viewer_addr)
-                    .bind(target_pid)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                normalized
-            }
-            None => cur_parent,
-        };
-
-        let next_collapsed = req.collapsed.unwrap_or(cur_collapsed);
-        let next_icon = req.icon.unwrap_or(cur_icon);
-        let next_color = req.color.unwrap_or(cur_color);
-        let next_sort = req.sort_order.unwrap_or(cur_sort);
-
-        sqlx::query(
-            "UPDATE studio_user_virtual_dirs
-             SET name = $4, parent_id = $5, collapsed = $6, icon = $7, color = $8, sort_order = $9
-             WHERE site_id = $1 AND viewer_address = $2 AND id = $3",
-        )
-        .bind(self.site_id())
-        .bind(&viewer_addr)
-        .bind(dir_id)
-        .bind(&next_name)
-        .bind(&next_parent)
-        .bind(next_collapsed)
-        .bind(&next_icon)
-        .bind(&next_color)
-        .bind(next_sort)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-
-        self.list_user_virtual_dirs(viewer).await
-    }
-
-    pub async fn delete_user_virtual_dir(
-        &self,
-        viewer: &Actor,
-        dir_id: &str,
-    ) -> FedResult<(Vec<VirtualThreadDirectoryDto>, BTreeMap<String, String>)> {
-        let viewer_addr = viewer.address.as_canonical();
-        let mut tx = self.db.begin_write().await?;
-
-        let parent_row = sqlx::query(
-            "SELECT parent_id
-             FROM studio_user_virtual_dirs
-             WHERE site_id = $1 AND viewer_address = $2 AND id = $3",
-        )
-        .bind(self.site_id())
-        .bind(&viewer_addr)
-        .bind(dir_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| FedError::NotFound(format!("Virtual directory '{dir_id}' not found")))?;
-
-        let fallback_parent_id: Option<String> = parent_row.get(0);
-
-        sqlx::query(
-            "UPDATE studio_user_virtual_dirs
-             SET parent_id = $4
-             WHERE site_id = $1 AND viewer_address = $2 AND parent_id = $3",
-        )
-        .bind(self.site_id())
-        .bind(&viewer_addr)
-        .bind(dir_id)
-        .bind(&fallback_parent_id)
-        .execute(&mut *tx)
-        .await?;
-
-        if let Some(ref fallback) = fallback_parent_id {
-            sqlx::query(
-                "UPDATE studio_user_thread_dirs
-                 SET dir_id = $4
-                 WHERE site_id = $1 AND viewer_address = $2 AND dir_id = $3",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_addr)
-            .bind(dir_id)
-            .bind(fallback)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query(
-                "DELETE FROM studio_user_thread_dirs
-                 WHERE site_id = $1 AND viewer_address = $2 AND dir_id = $3",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_addr)
-            .bind(dir_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        sqlx::query(
-            "DELETE FROM studio_user_virtual_dirs
-             WHERE site_id = $1 AND viewer_address = $2 AND id = $3",
-        )
-        .bind(self.site_id())
-        .bind(&viewer_addr)
-        .bind(dir_id)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-
-        let dirs = self.list_user_virtual_dirs(viewer).await?;
-        let thread_dirs = self.list_user_thread_dirs(viewer).await?;
-        Ok((dirs, thread_dirs))
-    }
-
-    pub async fn assign_thread_virtual_dir(
-        &self,
-        viewer: &Actor,
-        thread_id: &str,
-        dir_id: Option<&str>,
-    ) -> FedResult<BTreeMap<String, String>> {
-        let _ = self.require_thread_access(viewer, thread_id, false).await?;
-        let viewer_addr = viewer.address.as_canonical();
-        let target_dir = dir_id.map(str::trim).filter(|s| !s.is_empty());
-        let mut tx = self.db.begin_write().await?;
-        if let Some(did) = target_dir {
-            let exists: bool = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS (
-                    SELECT 1 FROM studio_user_virtual_dirs
-                    WHERE site_id = $1 AND viewer_address = $2 AND id = $3
-                )",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_addr)
-            .bind(did)
-            .fetch_one(&mut *tx)
-            .await?
-                != 0;
-            if !exists {
-                return Err(FedError::NotFound(format!(
-                    "Virtual directory '{did}' not found"
-                )));
-            }
-            sqlx::query(
-                "UPDATE studio_user_virtual_dirs
-                 SET collapsed = 0
-                 WHERE site_id = $1 AND viewer_address = $2 AND id = $3",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_addr)
-            .bind(did)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                "INSERT INTO studio_user_thread_dirs (site_id, viewer_address, thread_id, dir_id)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (site_id, viewer_address, thread_id) DO UPDATE SET
-                    dir_id = excluded.dir_id",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_addr)
-            .bind(thread_id)
-            .bind(did)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query(
-                "DELETE FROM studio_user_thread_dirs
-                 WHERE site_id = $1 AND viewer_address = $2 AND thread_id = $3",
-            )
-            .bind(self.site_id())
-            .bind(&viewer_addr)
-            .bind(thread_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        self.list_user_thread_dirs(viewer).await
-    }
-
     pub async fn list_user_thread_drafts(
         &self,
         viewer: &Actor,
@@ -10434,6 +10007,7 @@ impl FederationEngine {
                 summary_agent: r.get(4),
                 updated_at: r.get(5),
             });
+            break;
         }
         Ok(out)
     }
@@ -10462,16 +10036,20 @@ impl FederationEngine {
             }
         }
 
+        let mut tx = self.db.begin_write().await?;
+        sqlx::query(
+            "DELETE FROM studio_user_thread_drafts
+             WHERE site_id = $1 AND viewer_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&viewer_addr)
+        .execute(&mut *tx)
+        .await?;
+
         sqlx::query(
             "INSERT INTO studio_user_thread_drafts
                 (id, site_id, viewer_address, title, prompt, project_id, summary_agent, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (id) DO UPDATE SET
-                title = excluded.title,
-                prompt = excluded.prompt,
-                project_id = excluded.project_id,
-                summary_agent = excluded.summary_agent,
-                updated_at = excluded.updated_at",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(&draft_id)
         .bind(self.site_id())
@@ -10481,8 +10059,9 @@ impl FederationEngine {
         .bind(&req.project_id)
         .bind(&req.summary_agent)
         .bind(&updated_at)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(NewThreadDraftDto {
             id: draft_id,
@@ -10497,11 +10076,10 @@ impl FederationEngine {
     pub async fn delete_user_thread_draft(&self, viewer: &Actor, draft_id: &str) -> FedResult<()> {
         let deleted = sqlx::query(
             "DELETE FROM studio_user_thread_drafts
-             WHERE site_id = $1 AND viewer_address = $2 AND id = $3",
+             WHERE site_id = $1 AND viewer_address = $2",
         )
         .bind(self.site_id())
         .bind(viewer.address.as_canonical())
-        .bind(draft_id)
         .execute(self.db.pool())
         .await?
         .rows_affected();
@@ -11241,6 +10819,8 @@ mod tests {
                 CreateProjectReq {
                     name: "Members".into(),
                     description: String::new(),
+                    icon: None,
+                    color: None,
                     initial_members: vec![UpsertMemberReq {
                         address: bob.address.as_canonical(),
                         permission: "read".into(),

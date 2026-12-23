@@ -4,9 +4,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ApiError,
   apiCreatePost,
+  apiCreateThreadDraft,
   apiDecideStudioHold,
+  apiDeleteProject,
+  apiDeleteThreadDraft,
   apiGetTurnActivities,
   apiGetTurnFrames,
+  apiUpdateProject,
+  completeWordPrediction,
   fetchStudioBootstrap,
   mapHumanUser,
   openStudioEventStream,
@@ -174,5 +179,59 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     expect(promoHtml).toContain('cds--header');
     expect(promoHtml).toContain('spiffe://chobits.mesh/site/laptop');
     expect(promoHtml).toContain('nix build .#chobits-studio-demo');
+  });
+
+  it('renames, customizes icon/color, and deletes a project in virtualServer while moving its threads to Uncategorized', async () => {
+    server = new DemoVirtualServer({ storageKey: null, stepDelayMs: 0 });
+    transport = installDemoTransport(server, { latencyMs: 0 });
+
+    const renamed = await apiUpdateProject('proj-axi', {
+      name: 'AXI 2.0 Verification',
+      icon: 'flame',
+      color: 'amber',
+    });
+    expect(renamed.name).toBe('AXI 2.0 Verification');
+    expect(renamed.icon).toBe('flame');
+    expect(renamed.color).toBe('amber');
+
+    const clearedColor = await apiUpdateProject('proj-axi', { color: null });
+    expect(clearedColor.icon).toBe('flame');
+    expect(clearedColor.color).toBeUndefined();
+
+    await apiDeleteProject('proj-axi');
+    const after = await fetchStudioBootstrap();
+    expect(after.projects.some((p) => p.id === 'proj-axi')).toBe(false);
+    const th42 = after.threads.find((t) => t.id === 'th-42');
+    expect(th42?.projectId).toBeNull();
+    expect(th42?.pinned).toBe(false);
+
+    // One-time draft buffer: saving replaces previous draft, abandoning permanently deletes it
+    const d1 = await apiCreateThreadDraft({
+      title: 'First Draft',
+      prompt: 'First prompt',
+      projectId: 'proj-fed',
+      summaryAgent: null,
+    });
+    const d2 = await apiCreateThreadDraft({
+      title: 'Second Draft',
+      prompt: 'Second prompt',
+      projectId: null,
+      summaryAgent: null,
+    });
+    expect(d1.id).not.toBe(d2.id);
+    const withDraft = await fetchStudioBootstrap();
+    expect(withDraft.userThreadDrafts).toHaveLength(1);
+    expect(withDraft.userThreadDrafts?.[0]?.prompt).toBe('Second prompt');
+
+    await apiDeleteThreadDraft(d2.id);
+    const afterDiscard = await fetchStudioBootstrap();
+    expect(afterDiscard.userThreadDrafts).toEqual([]);
+
+    const wordPred = await completeWordPrediction({
+      before: 'Can you help me figure ',
+      prefix: 'o',
+    });
+    expect(wordPred.suffix).toBe('ut');
+    expect(wordPred.confidence).toBeGreaterThanOrEqual(0.15);
   });
 });

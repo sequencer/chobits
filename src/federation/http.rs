@@ -394,7 +394,7 @@ fn human_routes_inner() -> Router<FederationEngine> {
             post(mark_mention_handled),
         )
         .route("/fed/v1/inbox/mentions/handle-all", post(handle_all_mentions))
-        // Personal sidebar (pins, virtual directories, thread drafts)
+        // Personal sidebar (pins, archives, thread drafts)
         .route(
             "/fed/v1/me/pinned-threads/{thread_id}",
             put(pin_user_thread).delete(unpin_user_thread),
@@ -402,15 +402,6 @@ fn human_routes_inner() -> Router<FederationEngine> {
         .route(
             "/fed/v1/me/archived-threads/{thread_id}",
             put(archive_user_thread).delete(unarchive_user_thread),
-        )
-        .route("/fed/v1/me/directories", post(create_virtual_dir))
-        .route(
-            "/fed/v1/me/directories/{dir_id}",
-            patch(update_virtual_dir).delete(delete_virtual_dir),
-        )
-        .route(
-            "/fed/v1/me/directories/assignments/{thread_id}",
-            put(assign_thread_dir),
         )
         .route("/fed/v1/me/thread-drafts", post(create_thread_draft))
         .route(
@@ -2786,67 +2777,6 @@ async fn unarchive_user_thread(
 ) -> FedResult<StatusCode> {
     engine
         .set_user_archived_thread(&actor, &thread_id, false)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn create_virtual_dir(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Json(req): Json<CreateVirtualDirReq>,
-) -> FedResult<Json<Value>> {
-    let dirs = engine.create_user_virtual_dir(&actor, req).await?;
-    let created = dirs
-        .into_iter()
-        .last()
-        .ok_or_else(|| FedError::Internal(anyhow::anyhow!("Created directory missing")))?;
-    Ok(Json(
-        serde_json::to_value(created).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn update_virtual_dir(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(dir_id): Path<String>,
-    Json(req): Json<UpdateVirtualDirReq>,
-) -> FedResult<Json<Value>> {
-    let dirs = engine
-        .update_user_virtual_dir(&actor, &dir_id, req)
-        .await?;
-    let updated = dirs
-        .into_iter()
-        .find(|d| d.id == dir_id)
-        .ok_or_else(|| FedError::NotFound(format!("Virtual directory '{dir_id}' not found")))?;
-    Ok(Json(
-        serde_json::to_value(updated).map_err(anyhow::Error::from)?,
-    ))
-}
-
-async fn delete_virtual_dir(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(dir_id): Path<String>,
-) -> FedResult<StatusCode> {
-    engine.delete_user_virtual_dir(&actor, &dir_id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AssignThreadDirBody {
-    #[serde(default, alias = "dir_id")]
-    directory_id: Option<String>,
-}
-
-async fn assign_thread_dir(
-    State(engine): State<FederationEngine>,
-    Extension(actor): Extension<Actor>,
-    Path(thread_id): Path<String>,
-    Json(body): Json<AssignThreadDirBody>,
-) -> FedResult<StatusCode> {
-    engine
-        .assign_thread_virtual_dir(&actor, &thread_id, body.directory_id.as_deref())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

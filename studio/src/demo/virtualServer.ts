@@ -18,6 +18,8 @@ import {
   type MailGateHold,
   type NewThreadDraft,
   type Project,
+  type ProjectColorKey,
+  type ProjectIconKey,
   type ProjectPermission,
   type ProjectWikiPage,
   type ResourceShare,
@@ -33,8 +35,6 @@ import {
   type ThreadRunItem,
   type UpdateAgentInput,
   type UserPreferences,
-  type VirtualDirIconKey,
-  type VirtualThreadDirectory,
   type WorkerAccountSlot,
   type WorkerLoginAuthMethod,
   type WorkerLoginChallenge,
@@ -969,65 +969,8 @@ export class DemoVirtualServer {
       return { status: 204 };
     }
 
-    if (segments[0] === 'me' && segments[1] === 'directories') {
-      const viewer = this.state.viewer;
-      const dirs = this.state.userVirtualDirsByViewer[viewer] ?? [];
-      if (upper === 'POST' && segments.length === 2) {
-        const created: VirtualThreadDirectory = {
-          id: `vdir-${randomHex(6)}`,
-          name: String(body.name ?? '新建目录'),
-          parentId: (body.parentId as string | null | undefined) ?? null,
-          collapsed: false,
-          icon: 'folder',
-        };
-        this.state.userVirtualDirsByViewer[viewer] = [...dirs, created];
-        this.persist();
-        return { status: 200, body: created };
-      }
-      if (segments[2] === 'assignments' && segments[3] && upper === 'PUT') {
-        const threadId = segments[3];
-        const directoryId = (body.directoryId as string | null | undefined) ?? null;
-        const map = { ...(this.state.userThreadDirByViewer[viewer] ?? {}) };
-        if (!directoryId) {
-          delete map[threadId];
-        } else {
-          map[threadId] = directoryId;
-        }
-        this.state.userThreadDirByViewer[viewer] = map;
-        this.persist();
-        return { status: 204 };
-      }
-      if (segments[2] && upper === 'PATCH') {
-        const dirId = segments[2];
-        let updated: VirtualThreadDirectory | undefined;
-        this.state.userVirtualDirsByViewer[viewer] = dirs.map((d) => {
-          if (d.id !== dirId) return d;
-          updated = {
-            ...d,
-            ...(typeof body.name === 'string' ? { name: body.name } : {}),
-            ...('parentId' in body ? { parentId: (body.parentId as string | null) ?? null } : {}),
-            ...(typeof body.collapsed === 'boolean' ? { collapsed: body.collapsed } : {}),
-            ...(typeof body.icon === 'string' ? { icon: body.icon as VirtualDirIconKey } : {}),
-            ...('color' in body
-              ? { color: body.color === null ? undefined : String(body.color) }
-              : {}),
-          };
-          return updated;
-        });
-        this.persist();
-        return updated ? { status: 200, body: updated } : { status: 404, body: { error: 'Directory not found' } };
-      }
-      if (segments[2] && upper === 'DELETE') {
-        const dirId = segments[2];
-        this.state.userVirtualDirsByViewer[viewer] = dirs.filter((d) => d.id !== dirId);
-        this.persist();
-        return { status: 204 };
-      }
-    }
-
     if (segments[0] === 'me' && segments[1] === 'thread-drafts') {
       const viewer = this.state.viewer;
-      const drafts = this.state.userThreadDraftsByViewer[viewer] ?? [];
       if (upper === 'POST' && segments.length === 2) {
         const created: NewThreadDraft = {
           id: `draft-${randomHex(6)}`,
@@ -1037,7 +980,7 @@ export class DemoVirtualServer {
           summaryAgent: (body.summaryAgent as string | null) ?? null,
           updatedAt: nowShortClock(),
         };
-        this.state.userThreadDraftsByViewer[viewer] = [created, ...drafts];
+        this.state.userThreadDraftsByViewer[viewer] = [created];
         this.persist();
         return { status: 200, body: created };
       }
@@ -1051,15 +994,12 @@ export class DemoVirtualServer {
           summaryAgent: (body.summaryAgent as string | null) ?? null,
           updatedAt: nowShortClock(),
         };
-        this.state.userThreadDraftsByViewer[viewer] = [
-          updated,
-          ...drafts.filter((d) => d.id !== draftId),
-        ];
+        this.state.userThreadDraftsByViewer[viewer] = [updated];
         this.persist();
         return { status: 200, body: updated };
       }
       if (segments[2] && upper === 'DELETE') {
-        this.state.userThreadDraftsByViewer[viewer] = drafts.filter((d) => d.id !== segments[2]);
+        this.state.userThreadDraftsByViewer[viewer] = [];
         this.persist();
         return { status: 204 };
       }
@@ -1108,6 +1048,12 @@ export class DemoVirtualServer {
           id: projectId,
           name: String(body.name ?? '新建项目'),
           description: String(body.description ?? ''),
+          ...(typeof body.icon === 'string' && body.icon
+            ? { icon: body.icon as ProjectIconKey }
+            : {}),
+          ...(typeof body.color === 'string' && body.color
+            ? { color: body.color as ProjectColorKey }
+            : {}),
           status: 'active',
           creator: this.state.viewer,
           createdAt: nowShortClock(),
@@ -1143,8 +1089,49 @@ export class DemoVirtualServer {
         if (typeof body.name === 'string') project.name = body.name;
         if (typeof body.description === 'string') project.description = body.description;
         if (body.status === 'active' || body.status === 'archived') project.status = body.status;
+        if ('icon' in body) {
+          if (typeof body.icon === 'string' && body.icon) {
+            project.icon = body.icon as ProjectIconKey;
+          } else if (body.icon === null || body.icon === '') {
+            delete project.icon;
+          }
+        }
+        if ('color' in body) {
+          if (typeof body.color === 'string' && body.color) {
+            project.color = body.color as ProjectColorKey;
+          } else if (body.color === null || body.color === '') {
+            delete project.color;
+          }
+        }
         this.persist();
         return { status: 200, body: project };
+      }
+
+      if (segments.length === 2 && upper === 'DELETE') {
+        const isAdmin = isDemoViewerSiteAdmin(this.state.viewer);
+        if (!isAdmin && !sameDemoIdentity(project.creator, this.state.viewer)) {
+          return { status: 403, body: { error: 'Only project creator or site_admin may delete a project' } };
+        }
+        this.state.projects = this.state.projects.filter((p) => p.id !== project.id);
+        delete this.state.wikiByProject[project.id];
+        this.state.threads = this.state.threads.map((t) =>
+          t.projectId === project.id
+            ? {
+                ...t,
+                projectId: null,
+                pinned: false,
+                pinnedAt: undefined,
+                pinnedBy: undefined,
+              }
+            : t,
+        );
+        for (const [viewerKey, drafts] of Object.entries(this.state.userThreadDraftsByViewer)) {
+          this.state.userThreadDraftsByViewer[viewerKey] = drafts.map((d) =>
+            d.projectId === project.id ? { ...d, projectId: null } : d,
+          );
+        }
+        this.persist();
+        return { status: 204 };
       }
 
       if (segments[2] === 'members') {
@@ -2323,6 +2310,14 @@ export class DemoVirtualServer {
       const worker =
         this.state.workerResources.find((w) => w.address === input.workerAddress) ??
         this.state.workerResources[0]!;
+
+      if (authMethod === 'api_key' && worker.harness === 'agy') {
+        return {
+          status: 400,
+          body: { error: "Harness 'agy' only supports OAuth authentication" },
+        };
+      }
+
       const loginId = `login-${randomHex(6)}`;
       const isRelogin = Boolean(input.reloginSlotId);
       const targetSlotId = input.reloginSlotId || `slot-${worker.harness}-${randomHex(4)}`;
@@ -2401,6 +2396,7 @@ export class DemoVirtualServer {
         id: loginId,
         workerAddress: worker.address,
         harness: worker.harness,
+        authMethod: 'oauth',
         creatorAddress: viewer,
         targetSlotId,
         isRelogin,

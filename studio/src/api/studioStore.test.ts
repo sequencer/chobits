@@ -7,31 +7,31 @@ import {
   INITIAL_SITES,
   INITIAL_THREADS,
   INITIAL_USER_PINNED_THREADS,
-  INITIAL_USER_THREAD_DIRS,
-  INITIAL_USER_VIRTUAL_DIRS,
+  INITIAL_USER_THREAD_DRAFTS,
   INITIAL_WIKI_BY_PROJECT,
 } from '../__tests__/fixtures';
 import {
-  assignThreadToVirtualDirHelper,
   buildCreatePostWirePayloadHelper,
   buildCreateThreadWirePayloadHelper,
+  canDeleteProjectHelper,
   canManageProjectHelper,
+  canMoveThreadToProjectHelper,
   canPinProjectThreadHelper,
   canViewProjectHelper,
+  deleteProjectFromStateHelper,
   deleteThreadDraftHelper,
-  deleteVirtualDirHelper,
   getSameSiteShareTargetsHelper,
   getThreadAccessHelper,
   getThreadWorkspaceSlugHelper,
   isThreadUserPinnedHelper,
-  isVirtualDirDescendantHelper,
   mergeThreadPreservingLiveRuns,
-  moveVirtualDirHelper,
   resolveSelectedRunHelper,
+  toggleProjectFolderCollapsedHelper,
   toggleUserPinnedListHelper,
-  updateVirtualDirStyleHelper,
+  updateProjectStyleHelper,
   upsertThreadDraftHelper,
 } from './studioStore';
+import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId } from '../types/models';
 import { prettifyComposerText } from '../lib/identityPrettifier';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from './wakePlan';
 
@@ -504,76 +504,113 @@ describe('project & thread access helpers', () => {
     expect(resolveSelectedRunHelper(th19, null)).toBeNull();
   });
 
-  it('manages per-user virtual directories: move threads, nest/promote dirs, reject cycles, and reparent on delete', () => {
-    const aliceDirs = INITIAL_USER_VIRTUAL_DIRS['alice@laptop'] ?? [];
-    const aliceMap = INITIAL_USER_THREAD_DIRS['alice@laptop'] ?? {};
+  it('manages project folders: collapse state, thread drag-move RBAC, delete project -> uncategorized cascade', () => {
+    const projAxi = requireItem(
+      INITIAL_PROJECTS.find((p) => p.id === 'proj-axi'),
+      'proj-axi',
+    );
+    const projFed = requireItem(
+      INITIAL_PROJECTS.find((p) => p.id === 'proj-fed'),
+      'proj-fed',
+    );
+    const th42 = requireItem(
+      INITIAL_THREADS.find((t) => t.id === 'th-42'),
+      'th-42',
+    );
+    const th37 = requireItem(
+      INITIAL_THREADS.find((t) => t.id === 'th-37'),
+      'th-37',
+    );
 
-    // Assign unfiled thread th-37 into vdir-alice-hw, and unassign th-42 back to root
-    const withTh37 = assignThreadToVirtualDirHelper(aliceMap, 'th-37', 'vdir-alice-hw');
-    expect(withTh37['th-37']).toBe('vdir-alice-hw');
-    const backToRoot = assignThreadToVirtualDirHelper(withTh37, 'th-42', null);
-    expect(backToRoot['th-42']).toBeUndefined();
+    expect(isUncategorizedProjectId(UNCATEGORIZED_PROJECT_ID)).toBe(true);
+    expect(isUncategorizedProjectId('proj-axi')).toBe(false);
+    expect(isUncategorizedProjectId(null)).toBe(false);
 
-    // Nest vdir-alice-arch under vdir-alice-hw
-    const nestedDirs = moveVirtualDirHelper(aliceDirs, 'vdir-alice-arch', 'vdir-alice-hw');
-    expect(nestedDirs.find((d) => d.id === 'vdir-alice-arch')?.parentId).toBe('vdir-alice-hw');
-    expect(isVirtualDirDescendantHelper(nestedDirs, 'vdir-alice-arch', 'vdir-alice-hw')).toBe(true);
+    // Toggle collapse state for project folders & Uncategorized independently
+    const c1 = toggleProjectFolderCollapsedHelper({}, 'proj-axi');
+    expect(c1['proj-axi']).toBe(true);
+    const c2 = toggleProjectFolderCollapsedHelper(c1, UNCATEGORIZED_PROJECT_ID);
+    expect(c2['proj-axi']).toBe(true);
+    expect(c2[UNCATEGORIZED_PROJECT_ID]).toBe(true);
+    const c3 = toggleProjectFolderCollapsedHelper(c2, 'proj-axi');
+    expect(c3['proj-axi']).toBe(false);
+    expect(c3[UNCATEGORIZED_PROJECT_ID]).toBe(true);
 
-    // Reject cycles (moving parent into self or descendant)
-    const selfCycle = moveVirtualDirHelper(nestedDirs, 'vdir-alice-hw', 'vdir-alice-hw');
-    expect(selfCycle.find((d) => d.id === 'vdir-alice-hw')?.parentId).toBeNull();
-    const descendantCycle = moveVirtualDirHelper(nestedDirs, 'vdir-alice-hw', 'vdir-alice-arch');
-    expect(descendantCycle.find((d) => d.id === 'vdir-alice-hw')?.parentId).toBeNull();
+    // Only project creator or site_admin may delete a project
+    expect(canDeleteProjectHelper(projAxi, 'alice@laptop', false)).toBe(true);
+    expect(canDeleteProjectHelper(projAxi, 'bob@laptop', false)).toBe(false);
+    expect(canDeleteProjectHelper(projAxi, 'bob@laptop', true)).toBe(true);
 
-    // Deleting nested parent reparents its threads & child folders to its parent cleanly
-    const withSubchild = [
-      ...nestedDirs,
-      { id: 'vdir-leaf', name: 'Leaf', parentId: 'vdir-alice-arch', collapsed: false },
+    // Moving threads between projects and Uncategorized
+    expect(
+      canMoveThreadToProjectHelper(th42, projAxi, projAxi, 'proj-axi', 'alice@laptop'),
+    ).toBe(false);
+    expect(
+      canMoveThreadToProjectHelper(th42, projAxi, projFed, 'proj-fed', 'alice@laptop'),
+    ).toBe(true);
+    expect(
+      canMoveThreadToProjectHelper(th42, projAxi, null, null, 'alice@laptop'),
+    ).toBe(true);
+    expect(
+      canMoveThreadToProjectHelper(th37, null, projAxi, 'proj-axi', 'alice@laptop'),
+    ).toBe(true);
+    // Read-only / unauthorized users cannot move threads
+    expect(
+      canMoveThreadToProjectHelper(th37, null, projAxi, 'proj-axi', 'dave@eu-gpu'),
+    ).toBe(false);
+
+    // Deleting a project moves all its threads and buffered draft into Uncategorized (projectId = null) and clears project pins
+    const aliceDrafts = [
+      {
+        id: 'draft-alice-01',
+        title: 'SPIFFE Draft',
+        prompt: 'Draft prompt',
+        projectId: 'proj-fed',
+        summaryAgent: 'codex-5.3@laptop',
+        updatedAt: '16:22:10',
+      },
     ];
-    const mapWithNested = { ...withTh37, 'th-37': 'vdir-alice-arch' };
-    const afterDelete = deleteVirtualDirHelper(withSubchild, mapWithNested, 'vdir-alice-arch');
-    expect(afterDelete.dirs.some((d) => d.id === 'vdir-alice-arch')).toBe(false);
-    expect(afterDelete.dirs.find((d) => d.id === 'vdir-leaf')?.parentId).toBe('vdir-alice-hw');
-    expect(afterDelete.threadDirMap['th-37']).toBe('vdir-alice-hw');
-    expect(afterDelete.threadDirMap['th-19']).toBe('vdir-alice-hw');
-
-    // Deleting a root folder unfiles its direct threads without losing them
-    const afterRootDelete = deleteVirtualDirHelper(
-      afterDelete.dirs,
-      afterDelete.threadDirMap,
-      'vdir-alice-hw',
+    const afterDelete = deleteProjectFromStateHelper(
+      INITIAL_PROJECTS,
+      INITIAL_THREADS,
+      aliceDrafts,
+      'proj-fed',
     );
-    expect(afterRootDelete.dirs.find((d) => d.id === 'vdir-leaf')?.parentId).toBeNull();
-    expect(afterRootDelete.threadDirMap['th-42']).toBeUndefined();
-    expect(afterRootDelete.threadDirMap['th-37']).toBeUndefined();
+    expect(afterDelete.projects.some((p) => p.id === 'proj-fed')).toBe(false);
+    const movedThread = requireItem(
+      afterDelete.threads.find((t) => t.projectId === null && INITIAL_THREADS.find((orig) => orig.id === t.id)?.projectId === 'proj-fed'),
+      'thread moved from proj-fed to uncategorized',
+    );
+    expect(movedThread.projectId).toBeNull();
+    expect(movedThread.pinned).toBe(false);
+    expect(afterDelete.drafts.find((d) => d.id === 'draft-alice-01')?.projectId).toBeNull();
   });
 
-  it('updates virtual directory icon and color cleanly with reset support', () => {
-    const aliceDirs = INITIAL_USER_VIRTUAL_DIRS['alice@laptop'] ?? [];
-    const withIcon = updateVirtualDirStyleHelper(aliceDirs, 'vdir-alice-hw', {
+  it('customizes project icon and color with default color reset support', () => {
+    const withFlame = updateProjectStyleHelper(INITIAL_PROJECTS, 'proj-axi', {
       icon: 'flame',
-      color: '#ef4444',
+      color: 'amber',
     });
-    const updatedHw = requireItem(
-      withIcon.find((d) => d.id === 'vdir-alice-hw'),
-      'vdir-alice-hw updated',
+    const axi = requireItem(
+      withFlame.find((p) => p.id === 'proj-axi'),
+      'proj-axi styled',
     );
-    expect(updatedHw.icon).toBe('flame');
-    expect(updatedHw.color).toBe('#ef4444');
-    // Unrelated directory stays untouched
-    expect(withIcon.find((d) => d.id === 'vdir-alice-arch')?.icon).toBe('archive');
+    expect(axi.icon).toBe('flame');
+    expect(axi.color).toBe('amber');
+    expect(withFlame.find((p) => p.id === 'proj-fed')?.icon).toBe('terminal');
 
-    // Passing color: null resets color back to default (undefined) while keeping icon
-    const clearedColor = updateVirtualDirStyleHelper(withIcon, 'vdir-alice-hw', { color: null });
-    const resetHw = requireItem(
-      clearedColor.find((d) => d.id === 'vdir-alice-hw'),
-      'vdir-alice-hw cleared color',
+    const clearedColor = updateProjectStyleHelper(withFlame, 'proj-axi', { color: null });
+    const resetAxi = requireItem(
+      clearedColor.find((p) => p.id === 'proj-axi'),
+      'proj-axi cleared color',
     );
-    expect(resetHw.icon).toBe('flame');
-    expect(resetHw.color).toBeUndefined();
+    expect(resetAxi.icon).toBe('flame');
+    expect(resetAxi.color).toBeUndefined();
   });
 
-  it('manages per-user new-thread drafts: prepend new, update & move existing to top, and delete', () => {
+  it('enforces a single one-time new-thread draft buffer: save overwrites previous and discard clears permanently', () => {
+    expect(INITIAL_USER_THREAD_DRAFTS).toEqual({});
+
     const first = {
       id: 'draft-1',
       title: 'Draft One',
@@ -592,16 +629,15 @@ describe('project & thread access helpers', () => {
     };
 
     const list1 = upsertThreadDraftHelper([], first);
+    expect(list1).toEqual([first]);
+
     const list2 = upsertThreadDraftHelper(list1, second);
-    expect(list2.map((d) => d.id)).toEqual(['draft-2', 'draft-1']);
+    expect(list2).toHaveLength(1);
+    expect(list2[0]?.id).toBe('draft-2');
+    expect(list2[0]?.prompt).toBe('Prompt two');
 
-    const updatedFirst = { ...first, title: 'Draft One Edited', updatedAt: '10:10:00' };
-    const list3 = upsertThreadDraftHelper(list2, updatedFirst);
-    expect(list3.map((d) => d.id)).toEqual(['draft-1', 'draft-2']);
-    expect(list3[0]?.title).toBe('Draft One Edited');
-
-    const afterDelete = deleteThreadDraftHelper(list3, 'draft-1');
-    expect(afterDelete.map((d) => d.id)).toEqual(['draft-2']);
+    const afterAbandon = deleteThreadDraftHelper(list2, 'draft-2');
+    expect(afterAbandon).toEqual([]);
   });
 });
 

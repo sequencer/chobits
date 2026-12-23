@@ -13,6 +13,8 @@ import type {
   MultiQuoteMode,
   NewThreadDraft,
   Project,
+  ProjectColorKey,
+  ProjectIconKey,
   ProjectPermission,
   ProjectWikiPage,
   ReplyTarget,
@@ -35,8 +37,6 @@ import type {
   ThreadTimelineItem,
   TimelineFilter,
   UpdateAgentInput,
-  VirtualDirIconKey,
-  VirtualThreadDirectory,
   WakePlan,
   WorkerAccountSlot,
   WorkerLoginSession,
@@ -44,27 +44,29 @@ import type {
   WorkspaceFile,
   WorkspaceGitRepo,
 } from '../types/models';
-import { normalizeTriggerPolicy } from '../types/models';
+import {
+  UNCATEGORIZED_PROJECT_ID,
+  isUncategorizedProjectId,
+  normalizeTriggerPolicy,
+} from '../types/models';
 import { formatStructuredQuoteBlock } from '../lib/threadStream';
 import {
   ApiError,
   apiAddProjectMember,
   apiArchiveStudioAgent,
   apiArchiveUserThread,
-  apiAssignThreadDirectory,
   apiCancelStudioRun,
   apiCreatePost,
   apiCreateProject,
   apiCreateResourceShare,
   apiCreateThread,
   apiCreateThreadDraft,
-  apiCreateVirtualDirectory,
   apiCreateWikiPage,
   apiCreateWorkspaceFolder,
   apiDecideStudioHold,
+  apiDeleteProject,
   apiDeleteResourceShare,
   apiDeleteThreadDraft,
-  apiDeleteVirtualDirectory,
   apiDeleteWikiPage,
   apiDeleteWorkspaceEntries,
   apiGetThread,
@@ -100,7 +102,6 @@ import {
   apiUpdateThread,
   apiUpdateThreadDraft,
   apiUpdateThreadSummary,
-  apiUpdateVirtualDirectory,
   apiUpsertThreadParticipant,
   apiUpsertWikiPage,
   addStudioTeamMember as apiAddStudioTeamMember,
@@ -475,118 +476,108 @@ export function toggleUserPinnedListHelper(
     : [threadId, ...currentIds];
 }
 
-export function isVirtualDirDescendantHelper(
-  dirs: readonly VirtualThreadDirectory[],
-  candidateDescendantId: string,
-  ancestorId: string,
+export function canDeleteProjectHelper(
+  project: Project,
+  viewerAddr: string,
+  isSiteAdmin = false,
 ): boolean {
-  const byId = new Map(dirs.map((d) => [d.id, d]));
-  let cur = byId.get(candidateDescendantId);
-  const visited = new Set<string>();
-  while (cur && cur.parentId) {
-    if (cur.parentId === ancestorId) return true;
-    if (visited.has(cur.parentId)) break;
-    visited.add(cur.parentId);
-    cur = byId.get(cur.parentId);
-  }
-  return false;
+  if (isSiteAdmin) return true;
+  return sameIdentity(project.creator, viewerAddr);
 }
 
-export function assignThreadToVirtualDirHelper(
-  threadDirMap: Record<string, string>,
-  threadId: string,
-  targetDirId: string | null,
-): Record<string, string> {
-  if (targetDirId === null) {
-    if (!(threadId in threadDirMap)) return threadDirMap;
-    const next = { ...threadDirMap };
-    delete next[threadId];
-    return next;
+export function canMoveThreadToProjectHelper(
+  thread: Thread,
+  sourceProject: Project | null,
+  targetProject: Project | null,
+  targetProjectId: string | null,
+  viewerAddr: string,
+  isSiteAdmin = false,
+): boolean {
+  if (thread.projectId === targetProjectId) return false;
+  if (!getThreadAccessHelper(thread, sourceProject, viewerAddr, isSiteAdmin).canTalk) {
+    return false;
   }
-  if (threadDirMap[threadId] === targetDirId) return threadDirMap;
-  return { ...threadDirMap, [threadId]: targetDirId };
+  if (targetProjectId === null) {
+    return true;
+  }
+  if (!targetProject) return false;
+  return (
+    isSiteAdmin ||
+    sameIdentity(targetProject.creator, viewerAddr) ||
+    targetProject.members.some(
+      (m) =>
+        sameIdentity(m.address, viewerAddr) &&
+        (m.permission === 'talk' || m.permission === 'admin'),
+    )
+  );
 }
 
-export function moveVirtualDirHelper(
-  dirs: readonly VirtualThreadDirectory[],
-  dirId: string,
-  targetParentId: string | null,
-): VirtualThreadDirectory[] {
-  if (targetParentId === dirId) return [...dirs];
-  if (targetParentId !== null) {
-    if (!dirs.some((d) => d.id === targetParentId)) return [...dirs];
-    if (isVirtualDirDescendantHelper(dirs, targetParentId, dirId)) return [...dirs];
-  }
-  return dirs.map((d) => {
-    if (d.id === dirId) {
-      return { ...d, parentId: targetParentId };
-    }
-    if (targetParentId !== null && d.id === targetParentId && d.collapsed) {
-      return { ...d, collapsed: false };
-    }
-    return d;
-  });
+export function toggleProjectFolderCollapsedHelper(
+  current: Record<string, boolean>,
+  projectId: string,
+): Record<string, boolean> {
+  return {
+    ...current,
+    [projectId]: !current[projectId],
+  };
 }
 
-export function deleteVirtualDirHelper(
-  dirs: readonly VirtualThreadDirectory[],
-  threadDirMap: Record<string, string>,
-  dirId: string,
-): {
-  dirs: VirtualThreadDirectory[];
-  threadDirMap: Record<string, string>;
-} {
-  const target = dirs.find((d) => d.id === dirId);
-  if (!target) {
-    return { dirs: [...dirs], threadDirMap };
-  }
-  const fallbackParentId = target.parentId;
-  const nextDirs = dirs
-    .filter((d) => d.id !== dirId)
-    .map((d) => (d.parentId === dirId ? { ...d, parentId: fallbackParentId } : d));
-
-  const nextMap: Record<string, string> = {};
-  for (const [thId, assignedId] of Object.entries(threadDirMap)) {
-    if (assignedId === dirId) {
-      if (fallbackParentId !== null) {
-        nextMap[thId] = fallbackParentId;
-      }
-    } else {
-      nextMap[thId] = assignedId;
-    }
-  }
-  return { dirs: nextDirs, threadDirMap: nextMap };
-}
-
-export function updateVirtualDirStyleHelper(
-  dirs: readonly VirtualThreadDirectory[],
-  dirId: string,
-  patch: { icon?: VirtualDirIconKey; color?: string | null },
-): VirtualThreadDirectory[] {
-  return dirs.map((d) => {
-    if (d.id !== dirId) return d;
+export function updateProjectStyleHelper(
+  projects: readonly Project[],
+  projectId: string,
+  patch: { icon?: ProjectIconKey; color?: ProjectColorKey | null },
+): Project[] {
+  return projects.map((p) => {
+    if (p.id !== projectId) return p;
     const nextColor =
-      patch.color === undefined ? d.color : patch.color === null ? undefined : patch.color;
+      patch.color === undefined ? p.color : patch.color === null ? undefined : patch.color;
     return {
-      ...d,
-      icon: patch.icon !== undefined ? patch.icon : d.icon,
+      ...p,
+      icon: patch.icon !== undefined ? patch.icon : p.icon,
       color: nextColor,
     };
   });
 }
 
+export function deleteProjectFromStateHelper(
+  projects: readonly Project[],
+  threads: readonly Thread[],
+  drafts: readonly NewThreadDraft[],
+  projectId: string,
+): {
+  projects: Project[];
+  threads: Thread[];
+  drafts: NewThreadDraft[];
+} {
+  return {
+    projects: projects.filter((p) => p.id !== projectId),
+    threads: threads.map((t) =>
+      t.projectId === projectId
+        ? {
+            ...t,
+            projectId: null,
+            pinned: false,
+            pinnedAt: undefined,
+            pinnedBy: undefined,
+          }
+        : t,
+    ),
+    drafts: drafts.map((d) => (d.projectId === projectId ? { ...d, projectId: null } : d)),
+  };
+}
+
 export function upsertThreadDraftHelper(
-  current: readonly NewThreadDraft[],
+  _current: readonly NewThreadDraft[],
   draft: NewThreadDraft,
 ): NewThreadDraft[] {
-  return [draft, ...current.filter((item) => item.id !== draft.id)];
+  return [draft];
 }
 
 export function deleteThreadDraftHelper(
-  current: readonly NewThreadDraft[],
-  draftId: string,
+  _current: readonly NewThreadDraft[],
+  _draftId?: string,
 ): NewThreadDraft[] {
-  return current.filter((item) => item.id !== draftId);
+  return [];
 }
 
 export function getThreadAccessHelper(
@@ -951,16 +942,19 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   );
   const [userArchivedByViewer, setUserArchivedByViewer] = useState<Record<string, string[]>>({});
   const [archivedThreadsOpen, setArchivedThreadsOpenState] = useState<boolean>(false);
-  const [userVirtualDirsByViewer, setUserVirtualDirsByViewer] = useState<
-    Record<string, VirtualThreadDirectory[]>
-  >(() => initialBootstrap?.userVirtualDirsByViewer ?? {});
-  const [userThreadDirByViewer, setUserThreadDirByViewer] = useState<
-    Record<string, Record<string, string>>
-  >(() => initialBootstrap?.userThreadDirByViewer ?? {});
+  const [collapsedProjectsByViewer, setCollapsedProjectsByViewer] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
   const [userThreadDraftsByViewer, setUserThreadDraftsByViewer] = useState<
     Record<string, NewThreadDraft[]>
-  >(() => initialBootstrap?.userThreadDraftsByViewer ?? {});
-  const [editingThreadDraftId, setEditingThreadDraftId] = useState<string | null>(null);
+  >(() => {
+    const raw = initialBootstrap?.userThreadDraftsByViewer ?? {};
+    const clamped: Record<string, NewThreadDraft[]> = {};
+    for (const [k, list] of Object.entries(raw)) {
+      clamped[k] = list.slice(0, 1);
+    }
+    return clamped;
+  });
   const [mailHolds, setMailHolds] = useState<MailGateHold[]>(
     () => initialBootstrap?.mailHolds ?? [],
   );
@@ -1055,6 +1049,14 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     }
     if (Array.isArray(data.projects)) {
       setProjects(data.projects);
+      setActiveProjectId((curPid) => {
+        if (!curPid || isUncategorizedProjectId(curPid)) return curPid;
+        if (data.projects.some((p) => p.id === curPid)) return curPid;
+        setCenterView((curView) =>
+          curView === 'project' || curView === 'project-wiki' ? 'project' : curView,
+        );
+        return UNCATEGORIZED_PROJECT_ID;
+      });
     }
     if (Array.isArray(data.threads)) {
       const normalizedThreads = data.threads.map((t) => ({
@@ -1120,22 +1122,16 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         setUserArchivedByViewer((prev) => ({ ...prev, [data.viewer]: data.userArchivedThreads! }));
       }
     }
-    if (data.userVirtualDirsByViewer) {
-      setUserVirtualDirsByViewer(data.userVirtualDirsByViewer);
-    } else if (data.userVirtualDirs && data.viewer) {
-      setUserVirtualDirsByViewer((prev) => ({ ...prev, [data.viewer]: data.userVirtualDirs! }));
-    }
-    if (data.userThreadDirByViewer) {
-      setUserThreadDirByViewer(data.userThreadDirByViewer);
-    } else if (data.userThreadDirs && data.viewer) {
-      setUserThreadDirByViewer((prev) => ({ ...prev, [data.viewer]: data.userThreadDirs! }));
-    }
     if (data.userThreadDraftsByViewer) {
-      setUserThreadDraftsByViewer(data.userThreadDraftsByViewer);
+      const clamped: Record<string, NewThreadDraft[]> = {};
+      for (const [k, list] of Object.entries(data.userThreadDraftsByViewer)) {
+        clamped[k] = list.slice(0, 1);
+      }
+      setUserThreadDraftsByViewer(clamped);
     } else if (data.userThreadDrafts && data.viewer) {
       setUserThreadDraftsByViewer((prev) => ({
         ...prev,
-        [data.viewer]: data.userThreadDrafts!,
+        [data.viewer]: data.userThreadDrafts!.slice(0, 1),
       }));
     }
     if (data.preferences?.theme) {
@@ -1258,12 +1254,17 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
           setCenterView('dashboard');
         }
       } else if (init.centerView === 'project' || init.centerView === 'project-wiki') {
-        const proj = init.projectId
-          ? authProjects.find((p) => p.id === init.projectId)
-          : undefined;
-        if (!proj || !canViewProjectHelper(proj, authViewer, authAdmin)) {
-          setCenterView('dashboard');
-          setActiveProjectId(null);
+        if (isUncategorizedProjectId(init.projectId)) {
+          setActiveProjectId(UNCATEGORIZED_PROJECT_ID);
+          setCenterView('project');
+        } else {
+          const proj = init.projectId
+            ? authProjects.find((p) => p.id === init.projectId)
+            : undefined;
+          if (!proj || !canViewProjectHelper(proj, authViewer, authAdmin)) {
+            setCenterView('dashboard');
+            setActiveProjectId(null);
+          }
         }
       }
       setBootstrapSettled(true);
@@ -1720,6 +1721,12 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       setThreadFocusSeqState(null);
 
       if (route.centerView === 'project' || route.centerView === 'project-wiki') {
+        if (isUncategorizedProjectId(route.projectId)) {
+          setActiveProjectId(UNCATEGORIZED_PROJECT_ID);
+          setWikiDraftMode('view');
+          setCenterView('project');
+          return;
+        }
         if (!bootstrapSettledRef.current && route.projectId) {
           setActiveProjectId(route.projectId);
           if (route.wikiSlug) {
@@ -1906,6 +1913,29 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     (project: Project, viewerAddr?: string): boolean =>
       canManageProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
     [isSiteAdmin, viewer],
+  );
+
+  const canDeleteProject = useCallback(
+    (project: Project, viewerAddr?: string): boolean =>
+      canDeleteProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
+    [isSiteAdmin, viewer],
+  );
+
+  const canMoveThreadToProject = useCallback(
+    (thread: Thread, targetProjectId: string | null, viewerAddr?: string): boolean => {
+      const target = viewerAddr ?? viewer;
+      const srcProj = getProject(thread.projectId);
+      const dstProj = getProject(targetProjectId);
+      return canMoveThreadToProjectHelper(
+        thread,
+        srcProj,
+        dstProj,
+        targetProjectId,
+        target,
+        isSiteAdmin,
+      );
+    },
+    [getProject, isSiteAdmin, viewer],
   );
 
   const canPinThread = useCallback(
@@ -2311,6 +2341,13 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
 
   const openProjectDashboard = useCallback(
     (projectId: string) => {
+      if (isUncategorizedProjectId(projectId)) {
+        userNavigatedRef.current = true;
+        setActiveProjectId(UNCATEGORIZED_PROJECT_ID);
+        setWikiDraftMode('view');
+        setCenterView('project');
+        return;
+      }
       const proj = projects.find((p) => p.id === projectId);
       if (!proj || !canViewProjectHelper(proj, viewer, isSiteAdmin)) return;
       userNavigatedRef.current = true;
@@ -2415,20 +2452,12 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   }, []);
 
   const openNewThreadModal = useCallback((defaultProjectId?: string | null) => {
-    setEditingThreadDraftId(null);
     setNewThreadDefaultProjectId(defaultProjectId ?? null);
     setNewThreadModalOpen(true);
   }, []);
 
   const closeNewThreadModal = useCallback(() => {
     setNewThreadModalOpen(false);
-    setEditingThreadDraftId(null);
-  }, []);
-
-  const openThreadDraft = useCallback((draftId: string) => {
-    setEditingThreadDraftId(draftId);
-    setNewThreadDefaultProjectId(null);
-    setNewThreadModalOpen(true);
   }, []);
 
   const saveThreadDraft = useCallback(
@@ -2439,7 +2468,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       projectId: string | null;
       summaryAgent: string | null;
     }): string => {
-      const id = input.id || `draft-${shortHex(6)}`;
+      const existingId = input.id || userThreadDraftsByViewer[viewer]?.[0]?.id || null;
+      const id = existingId || `draft-${shortHex(6)}`;
       const draft: NewThreadDraft = {
         id,
         title: input.title,
@@ -2459,39 +2489,41 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
           projectId: input.projectId,
           summaryAgent: input.summaryAgent,
         };
-        const req = input.id
-          ? apiUpdateThreadDraft(input.id, payload)
+        const req = existingId
+          ? apiUpdateThreadDraft(existingId, payload)
           : apiCreateThreadDraft(payload);
         void req
           .then((srv) => {
             if (!srv?.id) return;
             setUserThreadDraftsByViewer((prev) => ({
               ...prev,
-              [viewer]: upsertThreadDraftHelper(
-                (prev[viewer] ?? []).filter((item) => item.id !== id),
-                srv,
-              ),
+              [viewer]: upsertThreadDraftHelper(prev[viewer] ?? [], srv),
             }));
           })
           .catch(() => {});
       }
       return id;
     },
-    [viewer],
+    [userThreadDraftsByViewer, viewer],
   );
 
   const deleteThreadDraft = useCallback(
-    (draftId: string) => {
+    (draftId?: string) => {
+      const existingIds = (userThreadDraftsByViewer[viewer] ?? []).map((d) => d.id);
+      const targets = draftId
+        ? Array.from(new Set([draftId, ...existingIds]))
+        : existingIds;
       setUserThreadDraftsByViewer((prev) => ({
         ...prev,
         [viewer]: deleteThreadDraftHelper(prev[viewer] ?? [], draftId),
       }));
-      setEditingThreadDraftId((prev) => (prev === draftId ? null : prev));
       if (backendConnectedRef.current) {
-        void apiDeleteThreadDraft(draftId).catch(() => {});
+        for (const tid of targets) {
+          void apiDeleteThreadDraft(tid).catch(() => {});
+        }
       }
     },
-    [viewer],
+    [userThreadDraftsByViewer, viewer],
   );
 
   const setNewProjectModalOpen = useCallback((open: boolean) => {
@@ -2621,6 +2653,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     (input: {
       name: string;
       description: string;
+      icon?: ProjectIconKey;
+      color?: ProjectColorKey | null;
       initialMembers?: { address: string; permission: ProjectPermission }[];
     }): string | null => {
       const id = `proj-${shortHex(5)}`;
@@ -2643,6 +2677,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         name: input.name.trim() || '未命名项目',
         description:
           input.description.trim() || `由 ${formatMentionHandle(viewer)} 管理的共享协作工作区`,
+        ...(input.icon ? { icon: input.icon } : {}),
+        ...(input.color ? { color: input.color } : {}),
         status: 'active',
         creator: viewer,
         createdAt,
@@ -2672,6 +2708,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         void apiCreateProject({
           name: newProj.name,
           description: newProj.description,
+          ...(input.icon ? { icon: input.icon } : {}),
+          ...(input.color ? { color: input.color } : {}),
           initialMembers: members.map((m) => ({
             address: m.address,
             permission: m.permission,
@@ -2700,6 +2738,108 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       }
 
       return id;
+    },
+    [viewer],
+  );
+
+  const renameProject = useCallback(
+    (projectId: string, name: string) => {
+      const proj = projects.find((p) => p.id === projectId);
+      if (!proj || !canManageProjectHelper(proj, viewer, isSiteAdmin)) return;
+      const cleanName = name.trim();
+      if (!cleanName || cleanName === proj.name) return;
+      setProjects((prev) =>
+        prev.map((p) => (p.id === projectId ? { ...p, name: cleanName } : p)),
+      );
+      if (backendConnectedRef.current) {
+        void apiUpdateProject(projectId, { name: cleanName })
+          .then((srvProj) => {
+            if (srvProj?.id) {
+              setProjects((prev) => prev.map((p) => (p.id === projectId ? srvProj : p)));
+            }
+          })
+          .catch(() => {
+            void refreshBootstrapFromBackend();
+          });
+      }
+    },
+    [isSiteAdmin, projects, refreshBootstrapFromBackend, viewer],
+  );
+
+  const updateProjectStyle = useCallback(
+    (
+      projectId: string,
+      patch: { icon?: ProjectIconKey; color?: ProjectColorKey | null },
+    ) => {
+      const proj = projects.find((p) => p.id === projectId);
+      if (!proj || !canManageProjectHelper(proj, viewer, isSiteAdmin)) return;
+      setProjects((prev) => updateProjectStyleHelper(prev, projectId, patch));
+      if (backendConnectedRef.current) {
+        void apiUpdateProject(projectId, patch)
+          .then((srvProj) => {
+            if (srvProj?.id) {
+              setProjects((prev) => prev.map((p) => (p.id === projectId ? srvProj : p)));
+            }
+          })
+          .catch(() => {
+            void refreshBootstrapFromBackend();
+          });
+      }
+    },
+    [isSiteAdmin, projects, refreshBootstrapFromBackend, viewer],
+  );
+
+  const deleteProject = useCallback(
+    (projectId: string) => {
+      const proj = projects.find((p) => p.id === projectId);
+      if (!proj || !canDeleteProjectHelper(proj, viewer, isSiteAdmin)) return;
+      const next = deleteProjectFromStateHelper(
+        projects,
+        threads,
+        userThreadDraftsByViewer[viewer] ?? [],
+        projectId,
+      );
+      setProjects(next.projects);
+      setThreads(next.threads);
+      setUserThreadDraftsByViewer((prev) => ({
+        ...prev,
+        [viewer]: next.drafts,
+      }));
+      setWikiByProject((prev) => {
+        const copy = { ...prev };
+        delete copy[projectId];
+        return copy;
+      });
+      if ((centerView === 'project' || centerView === 'project-wiki') && activeProjectId === projectId) {
+        userNavigatedRef.current = true;
+        setActiveProjectId(UNCATEGORIZED_PROJECT_ID);
+        setWikiDraftMode('view');
+        setCenterView('project');
+      }
+      if (backendConnectedRef.current) {
+        void apiDeleteProject(projectId).catch(() => {
+          void refreshBootstrapFromBackend();
+        });
+      }
+    },
+    [
+      activeProjectId,
+      centerView,
+      isSiteAdmin,
+      projects,
+      refreshBootstrapFromBackend,
+      threads,
+      userThreadDraftsByViewer,
+      viewer,
+    ],
+  );
+
+  const toggleProjectFolderCollapsed = useCallback(
+    (projectId: string) => {
+      setCollapsedProjectsByViewer((prev) => ({
+        ...prev,
+        [viewer]: toggleProjectFolderCollapsedHelper(prev[viewer] ?? {}, projectId),
+      }));
     },
     [viewer],
   );
@@ -3036,6 +3176,16 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
 
       if (thread.projectId === projectId) return;
 
+      setCollapsedProjectsByViewer((prev) => {
+        const folderKey = projectId ?? UNCATEGORIZED_PROJECT_ID;
+        const cur = prev[viewer] ?? {};
+        if (!cur[folderKey]) return prev;
+        return {
+          ...prev,
+          [viewer]: { ...cur, [folderKey]: false },
+        };
+      });
+
       setThreads((prev) =>
         prev.map((t) => {
           if (t.id !== threadId) return t;
@@ -3064,10 +3214,12 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
               setThreads((prev) => prev.map((t) => (t.id === threadId ? srv : t)));
             }
           })
-          .catch(() => {});
+          .catch(() => {
+            void refreshBootstrapFromBackend();
+          });
       }
     },
-    [getProject, isSiteAdmin, threads, viewer],
+    [getProject, isSiteAdmin, refreshBootstrapFromBackend, threads, viewer],
   );
 
   // Threads & subscriptions
@@ -3337,160 +3489,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       userArchivedByViewer,
       viewer,
     ],
-  );
-
-  const createVirtualDirectory = useCallback(
-    (name: string, parentId: string | null = null): string | null => {
-      const cleanName = name.trim();
-      if (!cleanName) return null;
-      const newId = `vdir-${shortHex(6)}`;
-      const curDirs = userVirtualDirsByViewer[viewer] ?? [];
-      const validParentId =
-        parentId && curDirs.some((d) => d.id === parentId) ? parentId : null;
-      setUserVirtualDirsByViewer((prev) => {
-        const cur = prev[viewer] ?? [];
-        const resolvedParent =
-          parentId && cur.some((d) => d.id === parentId) ? parentId : null;
-        const expandedCur = resolvedParent
-          ? cur.map((d) => (d.id === resolvedParent ? { ...d, collapsed: false } : d))
-          : cur;
-        return {
-          ...prev,
-          [viewer]: [
-            ...expandedCur,
-            { id: newId, name: cleanName, parentId: resolvedParent, collapsed: false },
-          ],
-        };
-      });
-      if (backendConnectedRef.current) {
-        void apiCreateVirtualDirectory({ name: cleanName, parentId: validParentId })
-          .then((srvDir) => {
-            if (!srvDir?.id || srvDir.id === newId) return;
-            setUserVirtualDirsByViewer((prev) => ({
-              ...prev,
-              [viewer]: (prev[viewer] ?? []).map((d) => {
-                if (d.id === newId) return srvDir;
-                if (d.parentId === newId) return { ...d, parentId: srvDir.id };
-                return d;
-              }),
-            }));
-            setUserThreadDirByViewer((prev) => {
-              const curMap = prev[viewer] ?? {};
-              const nextMap: Record<string, string> = {};
-              for (const [k, v] of Object.entries(curMap)) {
-                nextMap[k] = v === newId ? srvDir.id : v;
-              }
-              return { ...prev, [viewer]: nextMap };
-            });
-          })
-          .catch(() => {});
-      }
-      return newId;
-    },
-    [userVirtualDirsByViewer, viewer],
-  );
-
-  const renameVirtualDirectory = useCallback(
-    (dirId: string, name: string) => {
-      const cleanName = name.trim();
-      if (!cleanName) return;
-      setUserVirtualDirsByViewer((prev) => {
-        const cur = prev[viewer] ?? [];
-        return {
-          ...prev,
-          [viewer]: cur.map((d) => (d.id === dirId ? { ...d, name: cleanName } : d)),
-        };
-      });
-      if (backendConnectedRef.current) {
-        void apiUpdateVirtualDirectory(dirId, { name: cleanName }).catch(() => {});
-      }
-    },
-    [viewer],
-  );
-
-  const deleteVirtualDirectory = useCallback(
-    (dirId: string) => {
-      const currentDirs = userVirtualDirsByViewer[viewer] ?? [];
-      const currentMap = userThreadDirByViewer[viewer] ?? {};
-      const res = deleteVirtualDirHelper(currentDirs, currentMap, dirId);
-      setUserVirtualDirsByViewer((prev) => ({ ...prev, [viewer]: res.dirs }));
-      setUserThreadDirByViewer((prev) => ({ ...prev, [viewer]: res.threadDirMap }));
-      if (backendConnectedRef.current) {
-        void apiDeleteVirtualDirectory(dirId).catch(() => {});
-      }
-    },
-    [userThreadDirByViewer, userVirtualDirsByViewer, viewer],
-  );
-
-  const toggleVirtualDirectoryCollapsed = useCallback(
-    (dirId: string) => {
-      const target = (userVirtualDirsByViewer[viewer] ?? []).find((d) => d.id === dirId);
-      const nextCollapsed = target ? !target.collapsed : true;
-      setUserVirtualDirsByViewer((prev) => {
-        const cur = prev[viewer] ?? [];
-        return {
-          ...prev,
-          [viewer]: cur.map((d) => (d.id === dirId ? { ...d, collapsed: !d.collapsed } : d)),
-        };
-      });
-      if (backendConnectedRef.current) {
-        void apiUpdateVirtualDirectory(dirId, { collapsed: nextCollapsed }).catch(() => {});
-      }
-    },
-    [userVirtualDirsByViewer, viewer],
-  );
-
-  const moveThreadToVirtualDirectory = useCallback(
-    (threadId: string, targetDirId: string | null) => {
-      if (targetDirId !== null) {
-        const curDirs = userVirtualDirsByViewer[viewer] ?? [];
-        if (!curDirs.some((d) => d.id === targetDirId)) return;
-        setUserVirtualDirsByViewer((prev) => {
-          const list = prev[viewer] ?? [];
-          if (!list.some((d) => d.id === targetDirId && d.collapsed)) return prev;
-          return {
-            ...prev,
-            [viewer]: list.map((d) =>
-              d.id === targetDirId ? { ...d, collapsed: false } : d,
-            ),
-          };
-        });
-      }
-      setUserThreadDirByViewer((prev) => ({
-        ...prev,
-        [viewer]: assignThreadToVirtualDirHelper(prev[viewer] ?? {}, threadId, targetDirId),
-      }));
-      if (backendConnectedRef.current) {
-        void apiAssignThreadDirectory(threadId, targetDirId).catch(() => {});
-      }
-    },
-    [userVirtualDirsByViewer, viewer],
-  );
-
-  const moveVirtualDirectory = useCallback(
-    (dirId: string, targetParentId: string | null) => {
-      setUserVirtualDirsByViewer((prev) => ({
-        ...prev,
-        [viewer]: moveVirtualDirHelper(prev[viewer] ?? [], dirId, targetParentId),
-      }));
-      if (backendConnectedRef.current) {
-        void apiUpdateVirtualDirectory(dirId, { parentId: targetParentId }).catch(() => {});
-      }
-    },
-    [viewer],
-  );
-
-  const updateVirtualDirectoryStyle = useCallback(
-    (dirId: string, patch: { icon?: VirtualDirIconKey; color?: string | null }) => {
-      setUserVirtualDirsByViewer((prev) => ({
-        ...prev,
-        [viewer]: updateVirtualDirStyleHelper(prev[viewer] ?? [], dirId, patch),
-      }));
-      if (backendConnectedRef.current) {
-        void apiUpdateVirtualDirectory(dirId, patch).catch(() => {});
-      }
-    },
-    [viewer],
   );
 
   const toggleThreadStatus = useCallback(
@@ -5216,6 +5214,14 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     ): Promise<{ session?: WorkerLoginSession; error?: string }> => {
       try {
         const session = await apiStartWorkerLoginSession(input);
+        if (session.status === 'completed' && session.committedSlot) {
+          const committed = session.committedSlot;
+          setWorkerAccounts((prev) =>
+            prev.some((s) => s.id === committed.id)
+              ? prev.map((s) => (s.id === committed.id ? committed : s))
+              : [committed, ...prev],
+          );
+        }
         return { session };
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
@@ -5532,8 +5538,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       userPinnedByViewer,
       userArchivedByViewer,
       archivedThreadsOpen,
-      userVirtualDirsByViewer,
-      userThreadDirByViewer,
+      collapsedProjectsByViewer,
       userThreadDraftsByViewer,
       mailHolds,
       mailGatePolicy,
@@ -5544,7 +5549,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       spawnAgentModalOpen,
       spawnAgentOriginThreadId,
       lastAgentRename,
-      editingThreadDraftId,
       newProjectModalOpen,
       setTheme,
       openDashboard,
@@ -5561,7 +5565,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       setDirectoryOpen,
       openNewThreadModal,
       closeNewThreadModal,
-      openThreadDraft,
       saveThreadDraft,
       deleteThreadDraft,
       setNewProjectModalOpen,
@@ -5572,6 +5575,10 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       markThreadRead,
       markAllThreadsRead,
       createProject,
+      renameProject,
+      updateProjectStyle,
+      deleteProject,
+      toggleProjectFolderCollapsed,
       addProjectMember,
       updateProjectMemberPermission,
       removeProjectMember,
@@ -5588,13 +5595,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       toggleUserThreadPinned,
       toggleUserThreadArchived,
       setArchivedThreadsOpen,
-      createVirtualDirectory,
-      renameVirtualDirectory,
-      deleteVirtualDirectory,
-      toggleVirtualDirectoryCollapsed,
-      moveThreadToVirtualDirectory,
-      moveVirtualDirectory,
-      updateVirtualDirectoryStyle,
       createThread,
       toggleThreadStatus,
       setThreadSummaryAgent,
@@ -5677,6 +5677,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       getThreadAccess,
       canViewProject,
       canManageProject,
+      canDeleteProject,
+      canMoveThreadToProject,
       canPinThread,
       isThreadUserPinned,
       isThreadUserArchived,
@@ -5753,8 +5755,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       userPinnedByViewer,
       userArchivedByViewer,
       archivedThreadsOpen,
-      userVirtualDirsByViewer,
-      userThreadDirByViewer,
+      collapsedProjectsByViewer,
       userThreadDraftsByViewer,
       mailHolds,
       mailGatePolicy,
@@ -5765,7 +5766,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       spawnAgentModalOpen,
       spawnAgentOriginThreadId,
       lastAgentRename,
-      editingThreadDraftId,
       newProjectModalOpen,
       setTheme,
       openDashboard,
@@ -5782,7 +5782,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       setDirectoryOpen,
       openNewThreadModal,
       closeNewThreadModal,
-      openThreadDraft,
       saveThreadDraft,
       deleteThreadDraft,
       setNewProjectModalOpen,
@@ -5793,6 +5792,10 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       markThreadRead,
       markAllThreadsRead,
       createProject,
+      renameProject,
+      updateProjectStyle,
+      deleteProject,
+      toggleProjectFolderCollapsed,
       addProjectMember,
       updateProjectMemberPermission,
       removeProjectMember,
@@ -5809,13 +5812,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       toggleUserThreadPinned,
       toggleUserThreadArchived,
       setArchivedThreadsOpen,
-      createVirtualDirectory,
-      renameVirtualDirectory,
-      deleteVirtualDirectory,
-      toggleVirtualDirectoryCollapsed,
-      moveThreadToVirtualDirectory,
-      moveVirtualDirectory,
-      updateVirtualDirectoryStyle,
       createThread,
       toggleThreadStatus,
       setThreadSummaryAgent,
@@ -5898,6 +5894,8 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       getThreadAccess,
       canViewProject,
       canManageProject,
+      canDeleteProject,
+      canMoveThreadToProject,
       canPinThread,
       isThreadUserPinned,
       isThreadUserArchived,

@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react';
 import {
   Button,
   IconButton,
+  InlineNotification,
   Layer,
   Select,
   SelectItem,
   Tag,
   TextArea,
+  TextInput,
   Tile,
 } from '@carbon/react';
 import {
@@ -14,13 +16,19 @@ import {
   ArrowRight,
   Book,
   Close,
+  ColorPalette,
   Document,
   Edit,
+  TrashCan,
   UserFollow,
 } from '@carbon/icons-react';
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
+import {
+  ProjectIconBadge,
+  ProjectIconStylePicker,
+} from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
 import type { CommonKey } from '../../i18n/common';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
@@ -72,9 +80,13 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
     wikiByProject,
     getIdentity,
     canManageProject,
+    canDeleteProject,
     openProjectWiki,
     openProjectDashboard,
+    renameProject,
+    updateProjectStyle,
     updateProjectDescription,
+    deleteProject,
     addProjectMember,
     updateProjectMemberPermission,
     removeProjectMember,
@@ -83,16 +95,25 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
   const [expanded, setExpanded] = useState(false);
   const [selectedCandidate, setSelectedCandidate] = useState('');
   const [selectedPerm, setSelectedPerm] = useState<ProjectPermission>('talk');
+  const [editingRename, setEditingRename] = useState(false);
   const [editingDesc, setEditingDesc] = useState(false);
+  const [editingIcon, setEditingIcon] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [nameDraft, setNameDraft] = useState(project.name);
   const [descDraft, setDescDraft] = useState(project.description);
 
   useEffect(() => {
+    setEditingRename(false);
     setEditingDesc(false);
+    setEditingIcon(false);
+    setConfirmingDelete(false);
+    setNameDraft(project.name);
     setDescDraft(project.description);
-  }, [project.id, project.description]);
+  }, [project.id, project.name, project.description]);
 
   const isCreator = project.creator === viewer;
   const canManage = canManageProject(project);
+  const canDelete = canDeleteProject(project);
   const memberList = project.members.filter((m) => m.address !== project.creator);
   const viewerMember = memberList.find((m) => m.address === viewer);
   const roleBadge = getViewerProjectRoleMeta(isCreator, viewerMember?.permission, tc);
@@ -127,7 +148,111 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
     <div className="cb-wb-stack">
       <Tile className="cb-wb-card">
         <div className="cb-wb-card-head">
-          <span className="cb-wb-card-title">{t('projectDescTitle')}</span>
+          <div className="cb-wb-card-title">
+            <ProjectIconBadge project={project} size="sm" />
+            <span className="cb-wb-card-title-truncate" title={project.name}>
+              {project.name}
+            </span>
+          </div>
+          {canManage && (
+            <div className="cb-wb-inline-group">
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('projectCustomizeIconBtn')}
+                data-project-customize-icon-btn={project.id}
+                onClick={() => {
+                  setEditingRename(false);
+                  setEditingIcon((prev) => !prev);
+                }}
+              >
+                <ColorPalette size={16} />
+              </IconButton>
+              <IconButton
+                kind="ghost"
+                size="sm"
+                label={t('projectRenameBtn')}
+                data-project-rename-btn={project.id}
+                onClick={() => {
+                  setNameDraft(project.name);
+                  setEditingIcon(false);
+                  setEditingRename((prev) => !prev);
+                }}
+              >
+                <Edit size={16} />
+              </IconButton>
+            </div>
+          )}
+        </div>
+
+        {canManage && editingIcon && (
+          <Layer withBackground>
+            <ProjectIconStylePicker
+              dataPickerId={`project-settings-${project.id}`}
+              icon={project.icon}
+              color={project.color}
+              iconLabel={t('projectIconLabel')}
+              colorLabel={t('projectColorLabel')}
+              defaultColorLabel={t('projectColorDefault')}
+              onSelectIcon={(nextIcon) => updateProjectStyle(project.id, { icon: nextIcon })}
+              onSelectColor={(nextColor) => updateProjectStyle(project.id, { color: nextColor })}
+            />
+          </Layer>
+        )}
+
+        {canManage && editingRename && (
+          <Layer withBackground>
+            <form
+              className="cb-wb-stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!nameDraft.trim()) return;
+                renameProject(project.id, nameDraft);
+                setEditingRename(false);
+              }}
+            >
+              <TextInput
+                id={`project-name-input-${project.id}`}
+                size="sm"
+                labelText={t('projectNameLabel')}
+                placeholder={t('projectNamePlaceholder')}
+                value={nameDraft}
+                autoFocus
+                onChange={(e) => setNameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setNameDraft(project.name);
+                    setEditingRename(false);
+                  }
+                }}
+              />
+              <div className="cb-wb-actions-end">
+                <Button
+                  kind="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setNameDraft(project.name);
+                    setEditingRename(false);
+                  }}
+                >
+                  {tc('cancel')}
+                </Button>
+                <Button
+                  type="submit"
+                  kind="primary"
+                  size="sm"
+                  disabled={!nameDraft.trim()}
+                >
+                  {tc('save')}
+                </Button>
+              </div>
+            </form>
+          </Layer>
+        )}
+
+        <div className="cb-wb-section-head">
+          <span className="cb-wb-section-label">{t('projectDescTitle')}</span>
           {canManage && !editingDesc && (
             <Button
               kind="ghost"
@@ -461,6 +586,58 @@ export function ProjectMembersSidebar({ project }: ProjectMembersSidebarProps) {
           </Layer>
         )}
       </Tile>
+
+      {canDelete && centerView === 'project' && (
+        <Tile className="cb-wb-card" data-project-danger-zone={project.id}>
+          <div className="cb-wb-card-head">
+            <span className="cb-wb-card-title">{t('deleteProjectTitle')}</span>
+          </div>
+          <p className="cb-wb-helper">{t('deleteProjectDesc')}</p>
+
+          {confirmingDelete ? (
+            <Layer withBackground>
+              <div className="cb-wb-stack">
+                <InlineNotification
+                  kind="warning"
+                  lowContrast
+                  hideCloseButton
+                  title={t('deleteProjectConfirmPrompt', { name: project.name })}
+                />
+                <div className="cb-wb-actions-end">
+                  <Button
+                    kind="secondary"
+                    size="sm"
+                    onClick={() => setConfirmingDelete(false)}
+                  >
+                    {tc('cancel')}
+                  </Button>
+                  <Button
+                    kind="danger"
+                    size="sm"
+                    renderIcon={TrashCan}
+                    onClick={() => {
+                      setConfirmingDelete(false);
+                      deleteProject(project.id);
+                    }}
+                  >
+                    {t('deleteProjectConfirmBtn')}
+                  </Button>
+                </div>
+              </div>
+            </Layer>
+          ) : (
+            <Button
+              kind="danger--tertiary"
+              size="sm"
+              renderIcon={TrashCan}
+              className="cb-wb-full-btn"
+              onClick={() => setConfirmingDelete(true)}
+            >
+              {t('deleteProjectBtn')}
+            </Button>
+          )}
+        </Tile>
+      )}
     </div>
   );
 }

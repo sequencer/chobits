@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS studio_projects (
     site_id TEXT NOT NULL,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    icon TEXT,
+    color TEXT,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
     creator TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -141,26 +143,6 @@ CREATE TABLE IF NOT EXISTS studio_user_archives (
     viewer_address TEXT NOT NULL,
     thread_id TEXT NOT NULL,
     archived_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)),
-    PRIMARY KEY (site_id, viewer_address, thread_id)
-);
-
-CREATE TABLE IF NOT EXISTS studio_user_virtual_dirs (
-    id TEXT PRIMARY KEY,
-    site_id TEXT NOT NULL,
-    viewer_address TEXT NOT NULL,
-    name TEXT NOT NULL,
-    parent_id TEXT,
-    collapsed INTEGER NOT NULL DEFAULT 0,
-    icon TEXT,
-    color TEXT,
-    sort_order INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS studio_user_thread_dirs (
-    site_id TEXT NOT NULL,
-    viewer_address TEXT NOT NULL,
-    thread_id TEXT NOT NULL,
-    dir_id TEXT NOT NULL,
     PRIMARY KEY (site_id, viewer_address, thread_id)
 );
 

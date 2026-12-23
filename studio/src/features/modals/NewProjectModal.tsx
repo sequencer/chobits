@@ -13,10 +13,15 @@ import {
 import { useStudio } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
+import { ProjectIconStylePicker } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleAddress } from '../../lib/identityPrettifier';
-import type { ProjectPermission } from '../../types/models';
+import type {
+  ProjectColorKey,
+  ProjectIconKey,
+  ProjectPermission,
+} from '../../types/models';
 import './modals.scss';
 
 export function NewProjectModal() {
@@ -33,6 +38,8 @@ export function NewProjectModal() {
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [icon, setIcon] = useState<ProjectIconKey>('folder');
+  const [color, setColor] = useState<ProjectColorKey | null>(null);
   const [memberPermissions, setMemberPermissions] = useState<
     Record<string, ProjectPermission>
   >({});
@@ -41,6 +48,8 @@ export function NewProjectModal() {
     if (!newProjectModalOpen) return;
     setName('');
     setDescription('');
+    setIcon('folder');
+    setColor(null);
     setMemberPermissions({});
   }, [newProjectModalOpen]);
 
@@ -79,6 +88,8 @@ export function NewProjectModal() {
     const createdId = createProject({
       name: trimmedName,
       description: description.trim(),
+      icon,
+      color,
       initialMembers,
     });
 
@@ -123,6 +134,19 @@ export function NewProjectModal() {
             value={description}
             onChange={(e) => setDescription(e.target.value)}
           />
+
+          <FormGroup legendText={t('sidebarCustomizeProjectTitle')}>
+            <ProjectIconStylePicker
+              dataPickerId="new-project"
+              icon={icon}
+              color={color}
+              iconLabel={t('projectIconLabel')}
+              colorLabel={t('projectColorLabel')}
+              defaultColorLabel={t('projectColorDefault')}
+              onSelectIcon={setIcon}
+              onSelectColor={setColor}
+            />
+          </FormGroup>
 
           <FormGroup
             legendText={`${t('newProjectMembersLabel')} ${t('newProjectMembersHint')}`}

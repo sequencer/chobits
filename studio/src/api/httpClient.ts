@@ -7,6 +7,8 @@ import type {
   MailGatePolicy,
   NewThreadDraft,
   Project,
+  ProjectColorKey,
+  ProjectIconKey,
   ProjectPermission,
   ProjectWikiPage,
   ResourceShare,
@@ -23,8 +25,6 @@ import type {
   ThreadRunItem,
   UpdateAgentInput,
   UserPreferences,
-  VirtualDirIconKey,
-  VirtualThreadDirectory,
   WorkerAccountSlot,
   WorkerLoginSession,
   WorkerResource,
@@ -70,10 +70,6 @@ export interface StudioBootstrapResponse {
   userPinnedByViewer?: Record<string, string[]>;
   userArchivedThreads?: string[];
   userArchivedByViewer?: Record<string, string[]>;
-  userVirtualDirs?: VirtualThreadDirectory[];
-  userVirtualDirsByViewer?: Record<string, VirtualThreadDirectory[]>;
-  userThreadDirs?: Record<string, string>;
-  userThreadDirByViewer?: Record<string, Record<string, string>>;
   userThreadDrafts?: NewThreadDraft[];
   userThreadDraftsByViewer?: Record<string, NewThreadDraft[]>;
   resourceShares?: ResourceShare[];
@@ -297,6 +293,8 @@ export function apiUpdatePreferences(
 export function apiCreateProject(input: {
   name: string;
   description: string;
+  icon?: ProjectIconKey;
+  color?: ProjectColorKey | null;
   initialMembers?: { address: string; permission: ProjectPermission }[];
 }): Promise<{ project: Project; wiki?: ProjectWikiPage[] }> {
   return requestJson<{ project: Project; wiki?: ProjectWikiPage[] }>('/fed/v1/projects', {
@@ -307,11 +305,23 @@ export function apiCreateProject(input: {
 
 export function apiUpdateProject(
   projectId: string,
-  patch: Partial<Pick<Project, 'name' | 'description' | 'status'>>,
+  patch: Partial<{
+    name: string;
+    description: string;
+    status: Project['status'];
+    icon: ProjectIconKey | null;
+    color: ProjectColorKey | null;
+  }>,
 ): Promise<Project> {
   return requestJson<Project>(`/fed/v1/projects/${enc(projectId)}`, {
     method: 'PATCH',
     body: JSON.stringify(patch),
+  });
+}
+
+export function apiDeleteProject(projectId: string): Promise<void> {
+  return requestJson<void>(`/fed/v1/projects/${enc(projectId)}`, {
+    method: 'DELETE',
   });
 }
 
@@ -680,7 +690,7 @@ export function apiHandleAllMentions(watermarks?: Record<string, number>): Promi
 }
 
 // ---------------------------------------------------------------------------
-// Personal Sidebar (Pins, Virtual Directories, Drafts)
+// Personal Sidebar (Pins, Archives, Drafts)
 // ---------------------------------------------------------------------------
 
 export function apiPinUserThread(threadId: string): Promise<void> {
@@ -704,48 +714,6 @@ export function apiArchiveUserThread(threadId: string): Promise<void> {
 export function apiUnarchiveUserThread(threadId: string): Promise<void> {
   return requestJson<void>(`/fed/v1/me/archived-threads/${enc(threadId)}`, {
     method: 'DELETE',
-  });
-}
-
-export function apiCreateVirtualDirectory(input: {
-  name: string;
-  parentId?: string | null;
-}): Promise<VirtualThreadDirectory> {
-  return requestJson<VirtualThreadDirectory>('/fed/v1/me/directories', {
-    method: 'POST',
-    body: JSON.stringify(input),
-  });
-}
-
-export function apiUpdateVirtualDirectory(
-  dirId: string,
-  patch: Partial<{
-    name: string;
-    parentId: string | null;
-    collapsed: boolean;
-    icon: VirtualDirIconKey;
-    color: string | null;
-  }>,
-): Promise<VirtualThreadDirectory> {
-  return requestJson<VirtualThreadDirectory>(`/fed/v1/me/directories/${enc(dirId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(patch),
-  });
-}
-
-export function apiDeleteVirtualDirectory(dirId: string): Promise<void> {
-  return requestJson<void>(`/fed/v1/me/directories/${enc(dirId)}`, {
-    method: 'DELETE',
-  });
-}
-
-export function apiAssignThreadDirectory(
-  threadId: string,
-  directoryId: string | null,
-): Promise<void> {
-  return requestJson<void>(`/fed/v1/me/directories/assignments/${enc(threadId)}`, {
-    method: 'PUT',
-    body: JSON.stringify({ directoryId }),
   });
 }
 

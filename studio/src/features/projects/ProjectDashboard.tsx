@@ -2,10 +2,11 @@ import { useState } from 'react';
 import {
   Button,
   Column,
-  ContentSwitcher,
   Grid,
   InlineNotification,
-  Switch,
+  Tab,
+  TabList,
+  Tabs,
   Tag,
   Tile,
   preview__IconIndicator as IconIndicator,
@@ -14,6 +15,7 @@ import {
   Add,
   Attachment,
   Book,
+  Bot,
   Chat,
   Pin,
   PinFilled,
@@ -27,12 +29,17 @@ import {
   CarbonSimpleBarChart,
 } from '../../components/CarbonCharts';
 import { IdentityBadge } from '../../components/IdentityBadge';
+import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
 import { translateRoleLabel, type CommonKey } from '../../i18n/common';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import type { Project, ThreadPostItem } from '../../types/models';
+import {
+  isUncategorizedProjectId,
+  type Project,
+  type ThreadPostItem,
+} from '../../types/models';
 import '../dashboard/dashboard.scss';
 
 type FeedSortMode = 'hot' | 'new' | 'open' | 'closed';
@@ -111,6 +118,8 @@ export function ProjectDashboard() {
     openProjectWiki,
     openThread,
     openNewThreadModal,
+    getIdentity,
+    getVisibleThreads,
     canManageProject,
     canPinThread,
     toggleThreadPinned,
@@ -122,23 +131,29 @@ export function ProjectDashboard() {
 
   const [sortMode, setSortMode] = useState<FeedSortMode>('hot');
 
-  const activeProject = getProject(activeProjectId);
+  const isUncategorized = isUncategorizedProjectId(activeProjectId);
+  const activeProject = isUncategorized ? null : getProject(activeProjectId);
   if (
     centerView !== 'project' ||
-    !activeProject ||
-    !canViewProject(activeProject)
+    (!isUncategorized && (!activeProject || !canViewProject(activeProject)))
   ) {
     return null;
   }
 
   const illustrationTheme = theme === 'dark' ? 'dark' : 'light';
-  const role = getViewerProjectRole(activeProject, viewer, tc);
-  const canManage = canManageProject(activeProject);
-  const wikiPages = wikiByProject[activeProject.id] ?? [];
+  const role: { label: string; tagType: CarbonTagType; canTalk: boolean } = isUncategorized
+    ? {
+        label: t('uncategorizedScopeTag'),
+        tagType: 'teal',
+        canTalk: true,
+      }
+    : getViewerProjectRole(activeProject!, viewer, tc);
+  const canManage = activeProject ? canManageProject(activeProject) : false;
+  const wikiPages = activeProject ? (wikiByProject[activeProject.id] ?? []) : [];
 
-  const allProjectThreads = threads.filter(
-    (item) => item.projectId === activeProject.id,
-  );
+  const allProjectThreads = isUncategorized
+    ? getVisibleThreads().filter((item) => item.projectId === null)
+    : threads.filter((item) => item.projectId === activeProject!.id);
   const openCount = allProjectThreads.filter(
     (th) => th.status === 'open',
   ).length;
@@ -174,10 +189,35 @@ export function ProjectDashboard() {
       return b.updatedAt.localeCompare(a.updatedAt) || b.iid - a.iid;
     });
 
-  const memberCount = new Set([
-    activeProject.creator,
-    ...activeProject.members.map((m) => m.address),
-  ]).size;
+  const memberCount = isUncategorized
+    ? new Set([
+        viewer,
+        ...allProjectThreads.flatMap((th) => [
+          th.starter,
+          ...th.participants.filter((p) => p.subscribed).map((p) => p.address),
+        ]),
+      ]).size
+    : new Set([
+        activeProject!.creator,
+        ...activeProject!.members.map((m) => m.address),
+      ]).size;
+
+  const uncategorizedAgentCount = isUncategorized
+    ? new Set(
+        allProjectThreads.flatMap((th) =>
+          th.participants
+            .filter((p) => p.subscribed && getIdentity(p.address)?.kind === 'agent')
+            .map((p) => p.address),
+        ),
+      ).size
+    : 0;
+  const uncategorizedRunningTurns = isUncategorized
+    ? allProjectThreads.reduce(
+        (sum, th) =>
+          sum + th.items.filter((i) => i.type === 'run' && i.status === 'running').length,
+        0,
+      )
+    : 0;
 
   const statusDonutData = [
     { group: tc('statusOpen'), value: openCount },
@@ -218,22 +258,28 @@ export function ProjectDashboard() {
           },
         ]}
         breadcrumbOverflowAriaLabel={t('topbarNavAria')}
-        title={activeProject.name}
+        title={isUncategorized ? t('sidebarDefaultFolderName') : activeProject!.name}
         subtitle={
           <span className="cb-inline-flex">
             <span>
-              {activeProject.description
-                ? prettifyPlainTextMentions(activeProject.description, {
-                    mode: 'name-only',
-                  })
-                : t('sharedProjectWorkspace')}
+              {isUncategorized
+                ? t('uncategorizedProjectSubtitle')
+                : activeProject!.description
+                  ? prettifyPlainTextMentions(activeProject!.description, {
+                      mode: 'name-only',
+                    })
+                  : t('sharedProjectWorkspace')}
             </span>
           </span>
         }
-        tags={[
-          { label: role.label, type: role.tagType, size: 'sm' },
-          { label: activeProject.id, type: 'cool-gray', size: 'sm' },
-        ]}
+        tags={
+          isUncategorized
+            ? [{ label: role.label, type: role.tagType, size: 'sm' }]
+            : [
+                { label: role.label, type: role.tagType, size: 'sm' },
+                { label: activeProject!.id, type: 'cool-gray', size: 'sm' },
+              ]
+        }
         pageActions={[
           {
             key: 'new-thread',
@@ -242,9 +288,11 @@ export function ProjectDashboard() {
             renderIcon: Add,
             disabled: !role.canTalk,
             title: role.canTalk
-              ? t('projectNewThreadTitle')
+              ? isUncategorized
+                ? t('sidebarNewUncategorizedThreadTitle')
+                : t('projectNewThreadTitle')
               : t('projectReadOnlyNotice'),
-            onClick: () => openNewThreadModal(activeProject.id),
+            onClick: () => openNewThreadModal(isUncategorized ? null : activeProject!.id),
           },
         ]}
         pageActionsOverflowLabel={t('projectNewThreadBtn').replace(/^\+\s*/, '')}
@@ -256,27 +304,33 @@ export function ProjectDashboard() {
           <Column sm={4} md={4} lg={4}>
             <Tile className="cb-kpi-tile">
               <div className="cb-kpi-header">
-                <span className="cb-kpi-label">{t('projectCreator')}</span>
-                <Avatar
-                  address={`project:${activeProject.id}`}
-                  size="sm"
-                  disablePopover
-                  alt={activeProject.name}
-                  title={activeProject.name}
-                />
+                <span className="cb-kpi-label">
+                  {isUncategorized ? t('inboxSignedInPrefix') : t('projectCreator')}
+                </span>
+                {isUncategorized ? (
+                  <Avatar
+                    address={viewer}
+                    size="sm"
+                    disablePopover
+                    alt={viewer}
+                    title={viewer}
+                  />
+                ) : (
+                  <ProjectIconBadge project={activeProject!} size="sm" />
+                )}
               </div>
               <div className="cb-project-ident">
-                <IdentityBadge address={activeProject.creator} />
+                <IdentityBadge address={isUncategorized ? viewer : activeProject!.creator} />
               </div>
               <div className="cb-kpi-footer">
                 <IconIndicator
                   kind={
-                    activeProject.status === 'active'
+                    isUncategorized || activeProject!.status === 'active'
                       ? 'succeeded'
                       : 'not-started'
                   }
                   label={
-                    activeProject.status === 'active'
+                    isUncategorized || activeProject!.status === 'active'
                       ? tc('statusActive')
                       : tc('statusArchived')
                   }
@@ -289,7 +343,9 @@ export function ProjectDashboard() {
             <Tile className="cb-kpi-tile">
               <div className="cb-kpi-header">
                 <span className="cb-kpi-label">
-                  {t('topbarProjectMembersTitle')}
+                  {isUncategorized
+                    ? t('uncategorizedParticipantsTitle')
+                    : t('topbarProjectMembersTitle')}
                 </span>
                 <UserMultiple
                   size={20}
@@ -328,25 +384,51 @@ export function ProjectDashboard() {
 
           <Column sm={4} md={4} lg={4}>
             <Tile className="cb-kpi-tile">
-              <div className="cb-kpi-header">
-                <span className="cb-kpi-label">{t('wikiHeadingSuffix')}</span>
-                <Book
-                  size={20}
-                  className="cb-kpi-icon is-success"
-                  aria-hidden="true"
-                />
-              </div>
-              <p className="cb-kpi-value">{wikiPages.length}</p>
-              <div className="cb-kpi-footer">
-                <Button
-                  kind="ghost"
-                  size="sm"
-                  renderIcon={Book}
-                  onClick={() => openProjectWiki(activeProject.id)}
-                >
-                  {t('globalWikiOpenProjectBtn')}
-                </Button>
-              </div>
+              {isUncategorized ? (
+                <>
+                  <div className="cb-kpi-header">
+                    <span className="cb-kpi-label">{t('homeAgentStatusTitle')}</span>
+                    <Bot
+                      size={20}
+                      className="cb-kpi-icon is-success"
+                      aria-hidden="true"
+                    />
+                  </div>
+                  <p className="cb-kpi-value">{uncategorizedAgentCount}</p>
+                  <div className="cb-kpi-footer">
+                    <IconIndicator
+                      kind={uncategorizedRunningTurns > 0 ? 'in-progress' : 'normal'}
+                      label={
+                        uncategorizedRunningTurns > 0
+                          ? t('projectRunningCount', { count: uncategorizedRunningTurns })
+                          : tc('kindAgent')
+                      }
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="cb-kpi-header">
+                    <span className="cb-kpi-label">{t('wikiHeadingSuffix')}</span>
+                    <Book
+                      size={20}
+                      className="cb-kpi-icon is-success"
+                      aria-hidden="true"
+                    />
+                  </div>
+                  <p className="cb-kpi-value">{wikiPages.length}</p>
+                  <div className="cb-kpi-footer">
+                    <Button
+                      kind="ghost"
+                      size="sm"
+                      renderIcon={Book}
+                      onClick={() => openProjectWiki(activeProject!.id)}
+                    >
+                      {t('globalWikiOpenProjectBtn')}
+                    </Button>
+                  </div>
+                </>
+              )}
             </Tile>
           </Column>
         </Grid>
@@ -425,25 +507,20 @@ export function ProjectDashboard() {
               </div>
 
               <div className="cb-feed-switcher">
-                <ContentSwitcher
-                  size="sm"
-                  selectedIndex={SORT_MODES.indexOf(sortMode)}
-                  onChange={({ name }) => {
-                    if (
-                      name === 'hot' ||
-                      name === 'new' ||
-                      name === 'open' ||
-                      name === 'closed'
-                    ) {
-                      setSortMode(name);
-                    }
+                <Tabs
+                  selectedIndex={Math.max(0, SORT_MODES.indexOf(sortMode))}
+                  onChange={({ selectedIndex }) => {
+                    const next = SORT_MODES[selectedIndex];
+                    if (next) setSortMode(next);
                   }}
                 >
-                  <Switch name="hot" text={t('redditSortHot')} />
-                  <Switch name="new" text={t('redditSortNew')} />
-                  <Switch name="open" text={t('redditSortOpen')} />
-                  <Switch name="closed" text={t('redditSortClosed')} />
-                </ContentSwitcher>
+                  <TabList aria-label={t('projectThreadsTitle')} size="sm">
+                    <Tab>{t('redditSortHot')}</Tab>
+                    <Tab>{t('redditSortNew')}</Tab>
+                    <Tab>{t('redditSortOpen')}</Tab>
+                    <Tab>{t('redditSortClosed')}</Tab>
+                  </TabList>
+                </Tabs>
               </div>
             </div>
           </Column>
@@ -670,7 +747,8 @@ export function ProjectDashboard() {
                       ? {
                           text: t('projectNewThreadBtn').replace(/^\+\s*/, ''),
                           kind: 'primary',
-                          onClick: () => openNewThreadModal(activeProject.id),
+                          onClick: () =>
+                            openNewThreadModal(isUncategorized ? null : activeProject!.id),
                         }
                       : undefined
                   }

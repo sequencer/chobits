@@ -9,7 +9,6 @@ import type {
   ResourceShare,
   SiteInfo,
   Thread,
-  VirtualThreadDirectory,
   WorkerResource,
   WorkspaceFile,
   WorkspaceGitRepo,
@@ -273,6 +272,8 @@ export const INITIAL_PROJECTS: Project[] = [
     id: 'proj-axi',
     name: 'AXI 缓存一致性验证',
     description: 'OpenDAL Blob 流式校验与 AXI4-Lite RTL 综合验证工作流。',
+    icon: 'cpu',
+    color: 'blue',
     status: 'active',
     creator: 'alice@laptop',
     createdAt: '16:00:00',
@@ -285,6 +286,8 @@ export const INITIAL_PROJECTS: Project[] = [
     id: 'proj-fed',
     name: '联邦协议与 OpenDAL 存储核心',
     description: 'Chobits Worker 任务认领循环、SQLite WAL 调优与跨站点算子闭环。',
+    icon: 'terminal',
+    color: 'teal',
     status: 'active',
     creator: 'bob@laptop',
     createdAt: '15:30:00',
@@ -298,6 +301,8 @@ export const INITIAL_PROJECTS: Project[] = [
     id: 'proj-sec',
     name: '私有安全审计',
     description: '受限访问的 SPIFFE 信任根包与 HSM 安全飞地漏洞审计。',
+    icon: 'shield',
+    color: 'purple',
     status: 'active',
     creator: 'carol@idc',
     createdAt: '13:50:00',
@@ -2456,79 +2461,6 @@ export const INITIAL_USER_PINNED_THREADS: Record<string, string[]> = {
 };
 
 /**
- * Per-user virtual directories in the left sidebar.
+ * Per-user one-time draft buffer for new threads (at most 1 draft per viewer).
  */
-export const INITIAL_USER_VIRTUAL_DIRS: Record<string, VirtualThreadDirectory[]> = {
-  'alice@laptop': [
-    {
-      id: 'vdir-alice-hw',
-      name: '硬件与验证',
-      parentId: null,
-      collapsed: false,
-      icon: 'cpu',
-      color: '#3b82f6',
-    },
-    {
-      id: 'vdir-alice-arch',
-      name: '归档参考',
-      parentId: null,
-      collapsed: false,
-      icon: 'archive',
-      color: '#f59e0b',
-    },
-  ],
-  'bob@laptop': [
-    {
-      id: 'vdir-bob-work',
-      name: '日常跟进',
-      parentId: null,
-      collapsed: false,
-      icon: 'terminal',
-      color: '#10b981',
-    },
-  ],
-  'carol@idc': [
-    {
-      id: 'vdir-carol-sec',
-      name: '安全审计',
-      parentId: null,
-      collapsed: false,
-      icon: 'shield',
-      color: '#a855f7',
-    },
-  ],
-};
-
-/**
- * Per-user thread -> virtual directory assignment map.
- */
-export const INITIAL_USER_THREAD_DIRS: Record<string, Record<string, string>> = {
-  'alice@laptop': {
-    'th-42': 'vdir-alice-hw',
-    'th-41': 'vdir-alice-hw',
-    'th-19': 'vdir-alice-arch',
-  },
-  'bob@laptop': {
-    'th-42': 'vdir-bob-work',
-  },
-  'carol@idc': {
-    'th-39': 'vdir-carol-sec',
-  },
-};
-
-/**
- * Per-user saved drafts for new threads.
- */
-export const INITIAL_USER_THREAD_DRAFTS: Record<string, NewThreadDraft[]> = {
-  'alice@laptop': [
-    {
-      id: 'draft-alice-01',
-      title: '跨站点 SPIFFE 轮换灰度方案',
-      prompt:
-        '@carol@idc @codex-5.3@laptop 准备整理跨站点 SPIFFE 证书轮换的灰度回滚清单，稍后补充详细压测指标...',
-      projectId: 'proj-fed',
-      summaryAgent: 'codex-5.3@laptop',
-      updatedAt: '16:22:10',
-    },
-  ],
-};
+export const INITIAL_USER_THREAD_DRAFTS: Record<string, NewThreadDraft[]> = {};

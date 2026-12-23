@@ -20,6 +20,8 @@ import type {
   MultiQuoteMode,
   NewThreadDraft,
   Project,
+  ProjectColorKey,
+  ProjectIconKey,
   ProjectPermission,
   ProjectWikiPage,
   ReplyTarget,
@@ -37,8 +39,6 @@ import type {
   ThreadPostItem,
   TimelineFilter,
   UpdateAgentInput,
-  VirtualDirIconKey,
-  VirtualThreadDirectory,
   WakePlan,
   WorkerAccountSlot,
   WorkerLoginSession,
@@ -90,7 +90,6 @@ export interface StudioApi {
   setDirectoryOpen(open: boolean): void;
   openNewThreadModal(defaultProjectId?: string | null): void;
   closeNewThreadModal(): void;
-  openThreadDraft(draftId: string): void;
   saveThreadDraft(input: {
     id?: string | null;
     title: string;
@@ -98,7 +97,7 @@ export interface StudioApi {
     projectId: string | null;
     summaryAgent: string | null;
   }): string;
-  deleteThreadDraft(draftId: string): void;
+  deleteThreadDraft(draftId?: string): void;
   setNewProjectModalOpen(open: boolean): void;
   selectThreadRun(threadId: string, runId: string | null): void;
   openRunInspector(runId: string, threadId?: string): void;
@@ -113,8 +112,17 @@ export interface StudioApi {
   createProject(input: {
     name: string;
     description: string;
+    icon?: ProjectIconKey;
+    color?: ProjectColorKey | null;
     initialMembers?: { address: string; permission: ProjectPermission }[];
   }): string | null;
+  renameProject(projectId: string, name: string): void;
+  updateProjectStyle(
+    projectId: string,
+    patch: { icon?: ProjectIconKey; color?: ProjectColorKey | null },
+  ): void;
+  deleteProject(projectId: string): void;
+  toggleProjectFolderCollapsed(projectId: string): void;
   addProjectMember(projectId: string, address: string, permission: ProjectPermission): void;
   updateProjectMemberPermission(
     projectId: string,
@@ -135,21 +143,11 @@ export interface StudioApi {
   deleteProjectWikiPage(projectId: string, slug: string): void;
   moveThreadToProject(threadId: string, projectId: string | null): void;
 
-  // Threads, pinning, virtual directories, Reddit collapse, & subscriptions
+  // Threads, pinning, Reddit collapse, & subscriptions
   toggleThreadPinned(threadId: string): void;
   toggleUserThreadPinned(threadId: string): void;
   toggleUserThreadArchived(threadId: string): void;
   setArchivedThreadsOpen(open: boolean): void;
-  createVirtualDirectory(name: string, parentId?: string | null): string | null;
-  renameVirtualDirectory(dirId: string, name: string): void;
-  deleteVirtualDirectory(dirId: string): void;
-  toggleVirtualDirectoryCollapsed(dirId: string): void;
-  moveThreadToVirtualDirectory(threadId: string, targetDirId: string | null): void;
-  moveVirtualDirectory(dirId: string, targetParentId: string | null): void;
-  updateVirtualDirectoryStyle(
-    dirId: string,
-    patch: { icon?: VirtualDirIconKey; color?: string | null },
-  ): void;
   createThread(input: {
     title: string;
     prompt: string;
@@ -366,8 +364,7 @@ export interface StudioContextValue extends StudioApi {
   userPinnedByViewer: Record<string, string[]>;
   userArchivedByViewer: Record<string, string[]>;
   archivedThreadsOpen: boolean;
-  userVirtualDirsByViewer: Record<string, VirtualThreadDirectory[]>;
-  userThreadDirByViewer: Record<string, Record<string, string>>;
+  collapsedProjectsByViewer: Record<string, Record<string, boolean>>;
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
   mailHolds: MailGateHold[];
   mailGatePolicy: MailGatePolicy;
@@ -378,7 +375,6 @@ export interface StudioContextValue extends StudioApi {
   lastAgentRename: { fromAddress: string; toAddress: string; seq: number } | null;
   newThreadModalOpen: boolean;
   newThreadDefaultProjectId: string | null;
-  editingThreadDraftId: string | null;
   newProjectModalOpen: boolean;
 
   // Derived selectors
@@ -387,6 +383,12 @@ export interface StudioContextValue extends StudioApi {
   getThreadAccess(thread: Thread, viewerAddr?: string): ThreadAccessInfo;
   canViewProject(project: Project, viewerAddr?: string): boolean;
   canManageProject(project: Project, viewerAddr?: string): boolean;
+  canDeleteProject(project: Project, viewerAddr?: string): boolean;
+  canMoveThreadToProject(
+    thread: Thread,
+    targetProjectId: string | null,
+    viewerAddr?: string,
+  ): boolean;
   canPinThread(thread: Thread, viewerAddr?: string): boolean;
   isThreadUserPinned(threadId: string, viewerAddr?: string): boolean;
   isThreadUserArchived(threadId: string, viewerAddr?: string): boolean;

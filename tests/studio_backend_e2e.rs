@@ -265,7 +265,7 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
     let alice = map_user(&http, &url, "idp", "sub-alice", "alice").await;
     let bob = map_user(&http, &url, "idp", "sub-bob", "bob").await;
 
-    // 1. Alice creates a project with Bob as `read` member + creates a Wiki page.
+    // 1. Alice creates a project with custom icon/color, Bob as `read` member + creates a Wiki page.
     let proj_resp: Value = http
         .post(format!("{url}/fed/v1/projects"))
         .header("x-auth-issuer", "idp")
@@ -273,6 +273,8 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .json(&json!({
             "name": "Chip Core",
             "description": "RISC-V verification",
+            "icon": "cpu",
+            "color": "blue",
             "initialMembers": [{ "address": bob.as_canonical(), "permission": "read" }]
         }))
         .send()
@@ -283,7 +285,100 @@ async fn e2e_studio_projects_wikis_rbac_unassigned_threads_and_closed_guard() {
         .json()
         .await
         .unwrap();
+    assert_eq!(proj_resp["project"]["icon"].as_str(), Some("cpu"));
+    assert_eq!(proj_resp["project"]["color"].as_str(), Some("blue"));
     let proj_id = proj_resp["project"]["id"].as_str().unwrap().to_owned();
+
+    let updated_proj: Value = http
+        .patch(format!("{url}/fed/v1/projects/{proj_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "icon": "flame",
+            "color": null
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_proj["icon"].as_str(), Some("flame"));
+    assert!(updated_proj.get("color").is_none() || updated_proj["color"].is_null());
+
+    // One-time draft buffer: saving twice keeps strictly 1 draft, deleting clears permanently.
+    http.post(format!("{url}/fed/v1/me/thread-drafts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Draft 1",
+            "prompt": "First buffered prompt",
+            "projectId": proj_id,
+            "summaryAgent": null
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let second_draft: Value = http
+        .post(format!("{url}/fed/v1/me/thread-drafts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Draft 2",
+            "prompt": "Replaced buffered prompt",
+            "projectId": null,
+            "summaryAgent": null
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let boot_with_draft: Value = http
+        .get(format!("{url}/fed/v1/studio/bootstrap"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let drafts_arr = boot_with_draft["userThreadDrafts"].as_array().unwrap();
+    assert_eq!(drafts_arr.len(), 1);
+    assert_eq!(drafts_arr[0]["prompt"].as_str(), Some("Replaced buffered prompt"));
+
+    let second_draft_id = second_draft["id"].as_str().unwrap();
+    http.delete(format!("{url}/fed/v1/me/thread-drafts/{second_draft_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let boot_after_abandon: Value = http
+        .get(format!("{url}/fed/v1/studio/bootstrap"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot_after_abandon["userThreadDrafts"].as_array().unwrap().len(), 0);
 
     // Another human Charlie (not in project) CANNOT see Alice's project wikis!
     let _charlie = map_user(&http, &url, "idp", "sub-charlie", "charlie").await;
