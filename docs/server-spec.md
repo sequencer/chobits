@@ -497,7 +497,7 @@ TOML and JSON configuration parsers MUST reject unknown fields (`400`/startup fa
 
 ### 3.2 Directory Discovery (`/fed/v1/discover`)
 
-- Startup publishes local `SiteFeatures` and non-archived, non-local-only `site.publish[]` resources (`DirectoryResource`, excluding `Archived` accounts and resources with `access_mode == "local"`) to local directory storage and optional central `chobits-directory` (`directory_sync_interval = 30s`).
+- Startup publishes local `SiteFeatures` and non-archived, non-local-only published resources (`DirectoryResource`, excluding `Archived` accounts and resources with `access_mode == "local"`) to local directory storage and optional central `chobits-directory` (`directory_sync_interval = 30s`).
 - Querying `GET /fed/v1/discover?q=<tokens>` requires authentication in `federation` mode, splits `<tokens>` on whitespace, and requires every token to case-insensitively substring-match across site ID, endpoint, description, `SiteFeatures`, or published resource metadata. On cache misses for human callers, remote sync fallback is bounded by a single-flight `30s` cooldown (`agent_token` callers read strictly local cache and never trigger outbound directory sync).
 - Unsigned directory entries from `chobits-directory` are discovery hints ONLY: they MUST NEVER overwrite pinned peer `endpoint`, `trust_domain`, `site_uuid`, or `public_key_b64`. Cross-site `POST /fed/v1/messages` and `POST /fed/v1/studio/agents` against unpaired discovered sites MUST reject (`403`/`409`) until paired and pinned.
 

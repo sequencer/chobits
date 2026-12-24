@@ -307,28 +307,6 @@ impl FederationEngine {
             }
         }
 
-        for spec in self.config.auto_publish.iter().chain(self.config.agents.iter()) {
-            let spec_matches = spec.address.eq_ignore_ascii_case(&canon)
-                || spec.address.eq_ignore_ascii_case(short)
-                || spec
-                    .name
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(short));
-            if spec_matches {
-                if permission.is_none()
-                    && let Some(ref perm) = spec.permission
-                    && !perm.trim().is_empty()
-                {
-                    permission = Some(perm.clone());
-                }
-                for o in &spec.local_owners {
-                    if !owners.contains(o) {
-                        owners.push(o.clone());
-                    }
-                }
-            }
-        }
-
         LoadedWorkerResource {
             permission,
             local_owners: owners,

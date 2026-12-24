@@ -1346,3 +1346,90 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
     assert_eq!(b_codex["models"][1]["id"], "gpt-6.2-sol");
     assert_eq!(b_codex["models"][2]["id"], "gpt-6-luna");
 }
+
+#[tokio::test]
+async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_static_config() {
+    let (_dir, engine, url) = spawn_test_site("site-ext", vec![]).await;
+    let _alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+
+    let initial_workers: Value = http
+        .get(format!("{url}/fed/v1/studio/workers"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(initial_workers.as_array().unwrap().is_empty());
+
+    for harness in ["codex", "agy"] {
+        let resp = http
+            .post(format!("{url}/fed/v1/worker/claim"))
+            .bearer_auth(WORKER_TOKEN)
+            .json(&ClaimTurnRequest {
+                worker_id: format!("chobits-{harness}"),
+                worker_instance_id: Uuid::new_v4(),
+                harness: harness.into(),
+                supports_steer: true,
+                lease_seconds: 30,
+                wait_ms: 0,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    let workers: Value = http
+        .get(format!("{url}/fed/v1/studio/workers"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = workers.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert!(
+        arr.iter()
+            .any(|w| w["address"] == "agy@site-ext" && w["harness"] == "agy" && w["status"] == "online")
+    );
+    assert!(
+        arr.iter()
+            .any(|w| w["address"] == "codex@site-ext" && w["harness"] == "codex" && w["status"] == "online")
+    );
+
+    let (slot_id, _slot) = complete_web_login(
+        &http,
+        &url,
+        "sub-alice",
+        "codex@site-ext",
+        "Alice Codex",
+        "fp-ext-codex",
+        90.0,
+    )
+    .await;
+    assert!(!slot_id.is_empty());
+
+    let spawn_res = http
+        .post(format!("{url}/fed/v1/studio/agents"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "workerAddress": "codex@site-ext",
+            "name": "builder",
+            "displayName": "Builder"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spawn_res.status(), StatusCode::OK);
+}

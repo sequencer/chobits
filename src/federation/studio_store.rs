@@ -1717,16 +1717,6 @@ impl FederationEngine {
                 }
             }
         }
-        for spec in &self.config.auto_publish {
-            for pat in &spec.local_owners {
-                if self
-                    .matches_principal_entry_tx(&mut *conn, &actor.address, pat)
-                    .await?
-                {
-                    return Ok(true);
-                }
-            }
-        }
         Ok(false)
     }
 
@@ -3201,6 +3191,87 @@ impl FederationEngine {
                     },
                 );
             }
+        }
+
+        // Active external HTTP workers (`chobits-worker@<harness>` holding live harness leases).
+        let now_ms = dt_to_ms(Utc::now());
+        let lease_rows = sqlx::query(
+            "SELECT harness
+             FROM fed_harness_worker_leases
+             WHERE site_id = $1 AND lease_expires_at > $2
+             ORDER BY harness ASC",
+        )
+        .bind(self.site_id())
+        .bind(now_ms)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        for row in lease_rows {
+            let raw_harness: String = row.get(0);
+            let harness = raw_harness.trim().to_ascii_lowercase();
+            if harness.is_empty() {
+                continue;
+            }
+            let clean_name = sanitize_local_part(&harness, "worker");
+            let matched_addr: Option<String> = out_map
+                .values()
+                .find(|res| {
+                    res.site == self.site_id()
+                        && (res.name.eq_ignore_ascii_case(&clean_name)
+                            || res.harness.eq_ignore_ascii_case(&harness))
+                })
+                .map(|res| res.address.clone());
+            if let Some(ref addr_key) = matched_addr {
+                if let Some(entry) = out_map.get_mut(addr_key) {
+                    entry.status = "online".into();
+                    if entry.harness == "chobits" || entry.harness.is_empty() {
+                        entry.harness = harness.clone();
+                    }
+                    if entry.models.is_empty()
+                        && let Some((dm, m)) = self.account_pool.harness_models(&entry.harness)
+                    {
+                        entry.models = m;
+                        if entry.default_model.is_none() {
+                            entry.default_model = dm;
+                        }
+                    }
+                }
+                continue;
+            }
+            let addr_str = format!("{clean_name}@{}", self.site_id());
+            let parsed = Address::from_str(&addr_str).ok();
+            let owners = match parsed {
+                Some(ref a) => self
+                    .resolve_local_resource_owners(a)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|o| o.as_canonical())
+                    .collect(),
+                None => Vec::new(),
+            };
+            let permission = configured_perm_by_harness.get(&harness).cloned();
+            let (default_model, models) = self
+                .account_pool
+                .harness_models(&harness)
+                .unwrap_or((None, Vec::new()));
+            out_map.insert(
+                addr_str.clone(),
+                WorkerResourceDto {
+                    id: format!("worker-{clean_name}"),
+                    address: addr_str,
+                    name: clean_name,
+                    site: self.site_id().to_owned(),
+                    harness: harness.clone(),
+                    default_model,
+                    models,
+                    permission,
+                    status: "online".into(),
+                    description: format!("Local {harness} worker (online)"),
+                    owners,
+                    sharable: true,
+                },
+            );
         }
 
         // Cached remote directory service resources.

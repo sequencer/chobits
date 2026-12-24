@@ -22,7 +22,7 @@ pub mod types;
 pub mod worker_api;
 pub mod workspace_fs;
 
-use crate::config::{AutoPublishSpec, ManagedWorkerSpec, SiteSettings};
+use crate::config::{ManagedWorkerSpec, SiteSettings};
 use crate::federation::blobs::{BlobStorageConfig, BlobStore};
 use crate::federation::db::{dt_to_ms, ms_to_dt, open_sqlite_pool, parse_json, to_json};
 use crate::spiffe::SpiffeTransport;
@@ -78,9 +78,6 @@ pub struct SiteConfig {
     /// Optional shared directory / fleet manifest URL for dynamic resource discovery.
     #[builder(default, setter(into))]
     pub shared_directory_url: Option<String>,
-    /// Local correspondents automatically registered and published on startup.
-    #[builder(default)]
-    pub auto_publish: Vec<AutoPublishSpec>,
     /// Automatically wake conversations when a direct `Result` envelope arrives (`default: true`).
     #[builder(default = true)]
     pub auto_wake_on_result: bool,
@@ -150,9 +147,6 @@ pub struct SiteConfig {
     /// Declarative peer endpoints automatically bootstrapped over SPIFFE mTLS (`spiffe.peers`).
     #[builder(default)]
     pub bootstrap_peers: Vec<String>,
-    /// Fleet agent specs configured via `[[agents]]` with optional ACL/sharing rules.
-    #[builder(default)]
-    pub agents: Vec<AutoPublishSpec>,
 }
 
 impl SiteConfig {
@@ -187,7 +181,6 @@ impl SiteConfig {
                     .unwrap_or_else(|| settings.credentials_dir().join("site-secrets.key")),
             ))
             .shared_directory_url(settings.directory_url.clone())
-            .auto_publish(settings.publish.clone())
             .auto_wake_on_result(settings.auto_wake_on_result)
             .worker_token(settings.worker_token.clone())
             .auto_compact_max_turns(settings.compact_turns)
@@ -202,8 +195,7 @@ impl SiteConfig {
             .default_worker_permission(settings.default_worker_permission.clone())
             .worker_entries(settings.worker_entries.clone())
             .auto_accept_peers(settings.auto_accept_peers.clone())
-            .bootstrap_peers(settings.bootstrap_peers.clone())
-            .agents(settings.agents.clone());
+            .bootstrap_peers(settings.bootstrap_peers.clone());
         match settings.directory_path.as_deref() {
             Some(path) if tls => builder.directory_spiffe_path(path).build(),
             _ => builder.build(),
@@ -458,80 +450,9 @@ impl FederationEngine {
         .execute(engine.db.pool())
         .await?;
 
-        // Seed our own site entry in local directory cache and register configured worker resources.
+        // Seed our own site entry in local directory cache.
         let local_entry = engine.local_site_entry();
         engine.upsert_directory_site(&local_entry).await?;
-        if engine.config.agents.len() > engine.config.auto_publish.len() {
-            tracing::warn!(
-                "Ignoring static [[agents]] / [[site.agents]] entries on startup (§1.5.3: fresh sites initialize with 0 Agent Accounts)"
-            );
-        }
-        let mut seen_addrs = std::collections::HashSet::new();
-        for spec in &engine.config.auto_publish {
-            let raw_addr = if !spec.address.trim().is_empty() {
-                spec.address.trim().to_owned()
-            } else if let Some(name) = spec.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                format!("{name}@{}", engine.site_id())
-            } else {
-                continue;
-            };
-            let addr: Address = if raw_addr.contains('@') {
-                Address::from_str(&raw_addr)?
-            } else {
-                Address::new(&raw_addr, engine.site_id())?
-            };
-            let canonical = addr.as_canonical();
-            let has_explicit_policy = !spec.allow.is_empty()
-                || !spec.hold.is_empty()
-                || !spec.approvers.is_empty()
-                || spec.sharable.is_some()
-                || spec.unmatched.is_some();
-
-            if seen_addrs.insert(canonical) {
-                let kind = CorrespondentKind::from_str(&spec.kind)?;
-                let mut caps = if spec.capabilities.is_null() {
-                    json!({})
-                } else {
-                    spec.capabilities.clone()
-                };
-                if let Value::Object(ref mut map) = caps {
-                    if let Some(ref h) = spec.harness {
-                        map.entry("harness").or_insert_with(|| json!(h));
-                    }
-                    if let Some(ref m) = spec.model {
-                        map.entry("model").or_insert_with(|| json!(m));
-                    }
-                    if let Some(ref p) = spec.permission {
-                        map.entry("permission").or_insert_with(|| json!(p));
-                    }
-                    if !spec.local_owners.is_empty() {
-                        map.entry("owners").or_insert_with(|| json!(spec.local_owners));
-                    }
-                }
-                let default_hold_inbound = spec.hold_inbound
-                    || spec
-                        .unmatched
-                        .as_deref()
-                        .is_some_and(|u| u.eq_ignore_ascii_case("hold"));
-                engine
-                    .register_correspondent(
-                        &addr,
-                        kind,
-                        &spec.description,
-                        caps,
-                        true,
-                        default_hold_inbound,
-                    )
-                    .await?;
-            }
-            if has_explicit_policy {
-                let rule = types::AgentPolicyRule::from_auto_publish_spec(
-                    spec,
-                    engine.site_id(),
-                )?;
-                engine.upsert_agent_policy(&rule).await?;
-            }
-        }
         if engine.config.shared_directory_url.is_some() {
             let _ = engine.publish_site_profile_to_shared_directory().await;
         }

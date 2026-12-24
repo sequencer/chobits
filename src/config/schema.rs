@@ -17,8 +17,6 @@ pub struct Settings {
     pub(super) sandbox: SandboxOptions,
     pub(crate) spiffe: SpiffeOptions,
     pub(super) logging: LoggingOptions,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) agents: Option<Vec<AutoPublishSpec>>,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -85,19 +83,11 @@ pub(super) struct SiteOptions {
     pub(super) workers: SiteWorkersOptions,
     pub(super) storage: SiteStorageOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) publish: Option<Vec<AutoPublishSpec>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) agents: Option<Vec<AutoPublishSpec>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) auto_wake_on_result: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) require_spiffe_peers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) directory_spiffe_path: Option<String>,
-}
-
-fn default_publish_kind() -> String {
-    "service".to_owned()
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -121,64 +111,6 @@ pub(super) struct SiteStorageOptions {
     pub(super) secret_access_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) max_blob_bytes: Option<u64>,
-}
-
-/// Local correspondent registered & published automatically on server startup.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct AutoPublishSpec {
-    #[serde(default)]
-    pub address: String,
-    #[serde(default = "default_publish_kind")]
-    pub kind: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub capabilities: serde_json::Value,
-    #[serde(default)]
-    pub hold_inbound: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub local_owners: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allow: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hold: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub approvers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sharable: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unmatched: Option<String>,
-}
-
-impl Default for AutoPublishSpec {
-    fn default() -> Self {
-        Self {
-            address: String::new(),
-            kind: default_publish_kind(),
-            description: String::new(),
-            capabilities: serde_json::Value::Null,
-            hold_inbound: false,
-            name: None,
-            harness: None,
-            model: None,
-            permission: None,
-            local_owners: Vec::new(),
-            allow: Vec::new(),
-            hold: Vec::new(),
-            approvers: Vec::new(),
-            sharable: None,
-            unmatched: None,
-        }
-    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]

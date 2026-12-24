@@ -1,6 +1,5 @@
 //! Core domain types for the Chobits v2 Site Server specification (`docs/server-spec.md`).
 
-use crate::config::AutoPublishSpec;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -795,54 +794,6 @@ fn default_true() -> bool {
 
 fn default_unmatched_hold() -> String {
     "hold".to_owned()
-}
-
-impl AgentPolicyRule {
-    /// Build an `AgentPolicyRule` from a resolved `AutoPublishSpec`.
-    pub fn from_auto_publish_spec(
-        spec: &AutoPublishSpec,
-        site_id: &str,
-    ) -> FedResult<Self> {
-        let agent_address = if !spec.address.trim().is_empty() {
-            let trimmed = spec.address.trim();
-            if trimmed.contains('@') {
-                trimmed.to_owned()
-            } else {
-                format!("{trimmed}@{site_id}")
-            }
-        } else if let Some(name) = spec.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            format!("{name}@{site_id}")
-        } else {
-            return Err(FedError::BadRequest(
-                "Agent policy requires either 'address' or 'name'".into(),
-            ));
-        };
-
-        let access_mode = "mesh".to_owned();
-
-        let unmatched_action = match spec.unmatched.as_deref() {
-            Some(raw) => {
-                let norm = raw.trim().to_ascii_lowercase();
-                if !matches!(norm.as_str(), "allow" | "hold" | "reject") {
-                    return Err(FedError::BadRequest(format!(
-                        "Unsupported unmatched action '{raw}' for {agent_address}"
-                    )));
-                }
-                norm
-            }
-            None => "hold".to_owned(),
-        };
-
-        Ok(Self {
-            agent_address,
-            access_mode,
-            allow: spec.allow.clone(),
-            hold: spec.hold.clone(),
-            approvers: spec.approvers.clone(),
-            sharable: spec.sharable.unwrap_or(true),
-            unmatched_action,
-        })
-    }
 }
 
 /// Decision produced by `evaluate_policy_rule` / `evaluate_inbound_access` (§3.3).

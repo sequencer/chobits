@@ -1,6 +1,4 @@
-use super::{
-    AutoPublishSpec, ManagedWorkerSpec, Settings, TextSetting, detect_site_features,
-};
+use super::{ManagedWorkerSpec, Settings, TextSetting, detect_site_features};
 use crate::federation::blobs::BlobStorageConfig;
 use crate::federation::types::{SiteFeatures, normalize_permission};
 use anyhow::{Context, Result};
@@ -99,8 +97,6 @@ pub struct SiteSettings {
     pub max_agent_hop_depth: u32,
     pub description: String,
     pub features: SiteFeatures,
-    pub publish: Vec<AutoPublishSpec>,
-    pub agents: Vec<AutoPublishSpec>,
     pub auto_accept_peers: Vec<String>,
     pub bootstrap_peers: Vec<String>,
     pub auto_wake_on_result: bool,
@@ -145,38 +141,6 @@ fn validate_site_id(site_id: &str) -> Result<()> {
         "Invalid site_id '{site_id}': must be 1..=128 lowercase ASCII [a-z0-9._-]"
     );
     Ok(())
-}
-
-fn resolve_agent_spec(mut spec: AutoPublishSpec, site_id: &str) -> Result<AutoPublishSpec> {
-    let trimmed_addr = spec.address.trim();
-    if trimmed_addr.is_empty() {
-        let name = spec
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!("Agent/publish entry requires either 'name' or 'address'")
-            })?;
-        spec.address = format!("{name}@{site_id}");
-    } else if !trimmed_addr.contains('@') {
-        spec.address = format!("{trimmed_addr}@{site_id}");
-    } else {
-        spec.address = trimmed_addr.to_owned();
-    }
-    if let Some(ref unmatched) = spec.unmatched {
-        let norm = unmatched.trim().to_ascii_lowercase();
-        anyhow::ensure!(
-            matches!(norm.as_str(), "allow" | "hold" | "reject"),
-            "Unsupported agent unmatched action '{unmatched}' (expected 'allow', 'hold', or 'reject')"
-        );
-        spec.unmatched = Some(norm);
-    }
-    if let Some(ref perm) = spec.permission {
-        normalize_permission(perm)
-            .map_err(|e| anyhow::anyhow!("Invalid permission for '{}': {e}", spec.address))?;
-    }
-    Ok(spec)
 }
 
 impl Settings {
@@ -412,27 +376,6 @@ impl Settings {
         let auto_accept_peers = self.spiffe.auto_accept_peers.clone().unwrap_or_default();
         let bootstrap_peers = self.spiffe.peers.clone().unwrap_or_default();
 
-        let publish: Vec<AutoPublishSpec> = self
-            .site
-            .publish
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|spec| resolve_agent_spec(spec, &site_id))
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut agents = publish.clone();
-        for extra in self
-            .site
-            .agents
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .chain(self.agents.clone().unwrap_or_default())
-        {
-            agents.push(resolve_agent_spec(extra, &site_id)?);
-        }
-
         let detected_features = detect_site_features(configured_harnesses);
         let features = match &self.site.features {
             Some(overrides) => detected_features.merge_overrides(overrides),
@@ -478,8 +421,6 @@ impl Settings {
             max_agent_hop_depth,
             description: self.site.description.trimmed_string().unwrap_or_default(),
             features,
-            publish,
-            agents,
             auto_accept_peers,
             bootstrap_peers,
             auto_wake_on_result: self.site.auto_wake_on_result.unwrap_or(true),

@@ -2085,6 +2085,7 @@ impl FederationEngine {
             &req.worker_id,
             hold_until,
             now,
+            &mut effects,
         )
         .await?;
         let immediate = self
@@ -2127,6 +2128,7 @@ impl FederationEngine {
                 &req.worker_id,
                 post_hold_until,
                 after_wait,
+                &mut effects2,
             )
             .await?;
             if let Some(claimed) = self
@@ -2176,6 +2178,7 @@ impl FederationEngine {
                         &req.worker_id,
                         final_hold,
                         final_now,
+                        &mut effects3,
                     )
                     .await?;
                     let res = self
@@ -2213,6 +2216,7 @@ impl FederationEngine {
         worker_id: &str,
         hold_until: DateTime<Utc>,
         now: DateTime<Utc>,
+        effects: &mut PostCommitEffects,
     ) -> FedResult<()> {
         let now_ms = dt_to_ms(now);
         let hold_ms = dt_to_ms(hold_until);
@@ -2227,6 +2231,10 @@ impl FederationEngine {
         .bind(harness)
         .fetch_optional(&mut *tx)
         .await?;
+
+        let newly_online = existing
+            .as_ref()
+            .is_none_or(|row| row.get::<i64, _>(1) <= now_ms);
 
         let mut existing_until = now_ms;
         if let Some(ref row) = existing {
@@ -2299,6 +2307,37 @@ impl FederationEngine {
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
+        if newly_online {
+            let in_managed_entries = self.config.worker_entries.iter().any(|e| {
+                let h = e.harness.as_deref().unwrap_or(&e.name);
+                h.eq_ignore_ascii_case(harness) || e.name.eq_ignore_ascii_case(harness)
+            });
+            let expected_addr = format!("{}@{}", harness.to_ascii_lowercase(), self.site_id());
+            let in_correspondents: bool = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS (
+                    SELECT 1 FROM fed_correspondents
+                    WHERE site_id = $1
+                      AND parent_service_address IS NULL
+                      AND kind = 'service'
+                      AND archived = 0
+                      AND (LOWER(address) = $2 OR LOWER(COALESCE(last_harness, '')) = LOWER($3))
+                )",
+            )
+            .bind(self.site_id())
+            .bind(&expected_addr)
+            .bind(harness)
+            .fetch_one(&mut *tx)
+            .await?
+                != 0;
+            if !in_managed_entries && !in_correspondents {
+                effects.studio_events.push((
+                    "worker_resources_updated".to_owned(),
+                    None,
+                    None,
+                    json!({ "harness": harness }),
+                ));
+            }
+        }
         Ok(())
     }
 

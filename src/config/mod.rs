@@ -14,7 +14,7 @@ use std::path::Path;
 
 mod schema;
 pub use schema::{
-    AutoPublishSpec, DefaultAgentPolicySpec, ManagedWorkerSpec, Settings,
+    DefaultAgentPolicySpec, ManagedWorkerSpec, Settings,
 };
 
 use std::path::PathBuf;
@@ -662,13 +662,7 @@ mod tests {
             json!({
                 "site": {
                     "id": "fed-node-1",
-                    "agents": [
-                        {
-                            "name": "reviewer",
-                            "allow": ["alice@fed-node-1"],
-                            "unmatched": "hold"
-                        }
-                    ]
+                    "default_worker_permission": "workspace-write"
                 }
             })
             .to_string(),
@@ -682,8 +676,13 @@ mod tests {
         .unwrap();
         let site = loaded.site().unwrap();
         assert_eq!(site.site_id, "fed-node-1");
-        assert_eq!(site.agents.len(), 1);
-        assert_eq!(site.agents[0].address, "reviewer@fed-node-1");
+        assert_eq!(
+            site.default_worker_permission.as_deref(),
+            Some("workspace-write")
+        );
+        assert!(parse_settings_str(r#"{"site":{"id":"x","publish":[]}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"site":{"id":"x","agents":[]}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"site":{"id":"x"},"agents":[]}"#, None).is_err());
         assert_eq!(site.runtime_dir, PathBuf::from("/var/lib/chobits/run"));
         assert_eq!(
             site.proxy_socket,
