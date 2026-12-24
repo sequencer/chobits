@@ -25,10 +25,31 @@
               inherit system;
               overlays = [ self.overlays.default ];
             };
+            workerSys = inputs.nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.worker
+                {
+                  nixpkgs.overlays = [ self.overlays.default ];
+                  fileSystems."/" = {
+                    device = "/dev/sda1";
+                    fsType = "ext4";
+                  };
+                  boot.loader.grub.enable = false;
+                  system.stateVersion = "25.05";
+                  services.chobits.worker = {
+                    enable = true;
+                    instances = [ "codex" ];
+                  };
+                }
+              ];
+            };
           in
           assert overlaidPkgs.chobits.drvPath == self'.packages.chobits.drvPath;
           assert overlaidPkgs.chobits-site-package.drvPath == self'.packages.chobits-site-package.drvPath;
           assert overlaidPkgs.chobits-worker-package.drvPath == self'.packages.chobits-worker-package.drvPath;
+          assert builtins.elem "chobits-worker@codex.service" workerSys.config.systemd.targets.multi-user.wants;
+          assert !(workerSys.config.systemd.units ? "chobits-worker@codex.service");
           pkgs.runCommand "chobits-overlay-eval-check" { } ''
             touch "$out"
           '';

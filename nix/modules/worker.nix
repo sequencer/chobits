@@ -156,55 +156,50 @@ in
         cfg.environmentFile != null && builtins.dirOf cfg.environmentFile != "/etc/chobits"
       ) "d '${builtins.dirOf cfg.environmentFile}' 0755 root root -";
 
-    systemd.services =
-      {
-        "chobits-worker@" = {
-          description = "Chobits external %i worker adapter";
-          after =
-            [ "network-online.target" ]
-            ++ lib.optional coLocatedSite "chobits.service";
-          wants =
-            [ "network-online.target" ]
-            ++ lib.optional coLocatedSite "chobits.service";
-          # Host-supplied `harnessPackages` come first so operators can override
-          # any bundled harness CLI (`codex`, `agy`, `omp`), followed by the
-          # bundled `workersPackage` and `/run/current-system/sw` workspace tools.
-          path = cfg.harnessPackages ++ [
-            cfg.workersPackage
-            "/run/current-system/sw"
+    systemd.targets.multi-user.wants = map (inst: "chobits-worker@${inst}.service") cfg.instances;
+
+    systemd.services."chobits-worker@" = {
+      description = "Chobits external %i worker adapter";
+      after =
+        [ "network-online.target" ]
+        ++ lib.optional coLocatedSite "chobits.service";
+      wants =
+        [ "network-online.target" ]
+        ++ lib.optional coLocatedSite "chobits.service";
+      # Host-supplied `harnessPackages` come first so operators can override
+      # any bundled harness CLI (`codex`, `agy`, `omp`), followed by the
+      # bundled `workersPackage` and `/run/current-system/sw` workspace tools.
+      path = cfg.harnessPackages ++ [
+        cfg.workersPackage
+        "/run/current-system/sw"
+      ];
+      environment = {
+        CHOBITS_STATE_DIR = cfg.stateDir;
+        CHOBITS_WORKSPACES_DIR = cfg.workspacesDir;
+        DISABLE_AUTOUPDATER = "1";
+        NO_UPDATE_NOTIFIER = "1";
+      } // cfg.extraEnvironment;
+      serviceConfig =
+        {
+          User = cfg.user;
+          Group = cfg.group;
+          WorkingDirectory = cfg.stateDir;
+          LoadCredential = [
+            (
+              if cfg.workerTokenFile != null then
+                "worker-token:${cfg.workerTokenFile}"
+              else
+                "worker-token:chobits-worker-token"
+            )
           ];
-          environment = {
-            CHOBITS_STATE_DIR = cfg.stateDir;
-            CHOBITS_WORKSPACES_DIR = cfg.workspacesDir;
-            DISABLE_AUTOUPDATER = "1";
-            NO_UPDATE_NOTIFIER = "1";
-          } // cfg.extraEnvironment;
-          serviceConfig =
-            {
-              User = cfg.user;
-              Group = cfg.group;
-              WorkingDirectory = cfg.stateDir;
-              LoadCredential = [
-                (
-                  if cfg.workerTokenFile != null then
-                    "worker-token:${cfg.workerTokenFile}"
-                  else
-                    "worker-token:chobits-worker-token"
-                )
-              ];
-              ExecStart = "${cfg.workersPackage}/bin/%i-chan";
-              Restart = "on-failure";
-              RestartPreventExitStatus = [ 78 ];
-              RestartSec = 5;
-            }
-            // lib.optionalAttrs (cfg.environmentFile != null) {
-              EnvironmentFile = [ "-${cfg.environmentFile}" ];
-            };
+          ExecStart = "${cfg.workersPackage}/bin/%i-chan";
+          Restart = "on-failure";
+          RestartPreventExitStatus = [ 78 ];
+          RestartSec = 5;
+        }
+        // lib.optionalAttrs (cfg.environmentFile != null) {
+          EnvironmentFile = [ "-${cfg.environmentFile}" ];
         };
-      }
-      // lib.genAttrs (map (inst: "chobits-worker@${inst}") cfg.instances) (_: {
-        wantedBy = [ "multi-user.target" ];
-        overrideStrategy = "asDropin";
-      });
+    };
   };
 }
