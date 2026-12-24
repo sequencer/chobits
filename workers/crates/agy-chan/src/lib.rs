@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Valid reasoning effort hints accepted by `agy --effort`.
-pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+/// Effort suffixes agy uses in model ids, weakest first.
+const AGY_EFFORT_SUFFIXES: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
 fn split_agy_model_effort_suffix(model_id: &str) -> Option<(String, String)> {
     let lower = model_id.trim().to_ascii_lowercase();
@@ -118,40 +118,26 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
 
     let mut out = Vec::with_capacity(raw_models.len());
     for (id, display_name) in raw_models {
-        let (reasoning_efforts, default_reasoning_effort) =
-            if let Some((base, suffix)) = split_agy_model_effort_suffix(&id) {
-                let family = family_efforts.get(&base);
-                let efforts = match family {
-                    Some(set) if set.len() > 1 => VALID_AGY_EFFORTS
-                        .iter()
-                        .filter(|e| set.contains(**e))
-                        .map(|e| (*e).to_owned())
-                        .collect(),
-                    _ => vec![suffix.clone()],
-                };
-                (efforts, Some(suffix))
-            } else {
-                (Vec::new(), None)
-            };
+        // Levels the listed variants of this family show; agy reports no default model or effort.
+        let reasoning_efforts = split_agy_model_effort_suffix(&id)
+            .and_then(|(base, _)| family_efforts.get(&base))
+            .map(|set| {
+                AGY_EFFORT_SUFFIXES
+                    .iter()
+                    .filter(|e| set.contains(**e))
+                    .map(|e| (*e).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
         out.push(HarnessModelSpec {
             id,
             display_name,
             is_default: false,
             reasoning_efforts,
-            default_reasoning_effort,
+            default_reasoning_effort: None,
         });
     }
 
-    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
-        if let Some(preferred) = out
-            .iter_mut()
-            .find(|m| m.id.eq_ignore_ascii_case("gemini-4-carbon-high"))
-        {
-            preferred.is_default = true;
-        } else {
-            out[0].is_default = true;
-        }
-    }
     out
 }
 
@@ -818,18 +804,6 @@ fn parse_json_object_line(line: &str) -> Option<Map<String, Value>> {
     match serde_json::from_str::<Value>(stripped) {
         Ok(Value::Object(map)) => Some(map),
         _ => None,
-    }
-}
-
-fn validate_effort_hint(ctx: &TurnContext) -> Result<Option<String>, String> {
-    let Some(raw) = ctx.reasoning_effort_hint() else {
-        return Ok(None);
-    };
-    let norm = raw.trim().to_lowercase();
-    if VALID_AGY_EFFORTS.contains(&norm.as_str()) {
-        Ok(Some(norm))
-    } else {
-        Err(format!("Unsupported agy reasoning effort hint: {raw:?}"))
     }
 }
 
@@ -1861,7 +1835,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             );
         };
         let resolved_bin_str = resolved_bin.to_string_lossy().into_owned();
-        let effort_val = match validate_effort_hint(ctx) {
+        let effort_val = match ctx.effort_flag_value() {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
@@ -2304,7 +2278,7 @@ impl AgyWorkerAdapter {
                 ctx.make_binding(""),
             );
         };
-        let effort_hint = match validate_effort_hint(ctx) {
+        let effort_hint = match ctx.effort_flag_value() {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
@@ -3186,7 +3160,7 @@ impl AgyWorkerAdapter {
                 ctx.make_binding(""),
             );
         };
-        let effort_val = match validate_effort_hint(ctx) {
+        let effort_val = match ctx.effort_flag_value() {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
@@ -4248,7 +4222,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
             default_turn(
                 "a-bad-eff",
                 "",
-                json!({"permission": "read-only", "reasoning_effort": "turbo"}),
+                json!({"permission": "read-only", "reasoning_effort": "--turbo"}),
             ),
             adapter,
             None,
@@ -4273,7 +4247,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
                     .unwrap()["summary"]
                     .as_str()
                     .unwrap()
-                    .contains("Unsupported agy reasoning effort")
+                    .contains("Malformed reasoning effort")
             );
         }
 
@@ -4607,9 +4581,6 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
         )
         .unwrap();
 
-        for eff in ["none", "low", "medium", "high", "xhigh", "max"] {
-            assert!(VALID_AGY_EFFORTS.contains(&eff));
-        }
         assert_eq!(ctx.reasoning_effort_hint().as_deref(), Some("max"));
 
         let cmd = ctx
@@ -5293,9 +5264,9 @@ print(json.dumps({{
         let models = parse_agy_models_output(raw_models);
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gemini-4-neon-xhigh");
-        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(models[0].default_reasoning_effort, None);
         assert_eq!(models[1].id, "gemini-4-carbon-high");
-        assert!(models[1].is_default);
+        assert!(models.iter().all(|m| !m.is_default));
 
         let raw_usage: Value = serde_json::from_str(r#"{"command":{"name":"usage","data":{"groups":[
             {"name":"Gemini Models","buckets":[
@@ -5959,31 +5930,18 @@ while True:
             vec!["low", "medium", "high", "xhigh"]
         );
         assert_eq!(
-            find("gemini-4-neon-xhigh").default_reasoning_effort.as_deref(),
-            Some("xhigh")
-        );
-        assert_eq!(
             find("claude-opus-5-5-high").reasoning_efforts,
             vec!["low", "medium", "high"]
         );
-        assert_eq!(
-            find("claude-opus-5-5-medium").default_reasoning_effort.as_deref(),
-            Some("medium")
-        );
         assert!(find("gemini-pro-orchestrator-neon").reasoning_efforts.is_empty());
-        assert_eq!(find("gemini-pro-orchestrator-neon").default_reasoning_effort, None);
         assert!(find("gemini-pro-orchestrator").reasoning_efforts.is_empty());
-        assert_eq!(find("gemini-pro-orchestrator").default_reasoning_effort, None);
+        assert!(models.iter().all(|m| !m.is_default && m.default_reasoning_effort.is_none()));
 
         // Single-variant suffixed model must NOT fabricate unsupported effort levels.
         let single = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"claude-opus-4-6-high","label":"Claude Opus 4.6 (High)"}]}}}"#;
         let single_models = parse_agy_models_output(single);
         assert_eq!(single_models.len(), 1);
         assert_eq!(single_models[0].reasoning_efforts, vec!["high"]);
-        assert_eq!(
-            single_models[0].default_reasoning_effort.as_deref(),
-            Some("high")
-        );
     }
 
     #[test]

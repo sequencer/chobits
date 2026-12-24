@@ -135,7 +135,7 @@ export function getSupportedModelsForHarness(
   }
   const liveDef = !result.length ? liveCatalog.find((m) => m.isDefault) : undefined;
   if (liveDef) pushUnique(liveDef.id, true, liveDef);
-  for (const m of liveCatalog) pushUnique(m.id, result.length === 0, m);
+  for (const m of liveCatalog) pushUnique(m.id, false, m);
   return result;
 }
 
@@ -148,7 +148,7 @@ export function getThinkingEffortsForModel(
   const deduped = [...new Set(matched.reasoningEfforts.map((r) => r.trim().toLowerCase()).filter(Boolean))];
   if (deduped.length === 0) return [];
   const defEff = matched.defaultReasoningEffort?.trim().toLowerCase() ?? '';
-  const rec = (defEff && deduped.includes(defEff) ? defEff : null) ?? (deduped.includes('medium') ? 'medium' : deduped.includes('high') ? 'high' : deduped[0]!);
+  const rec = defEff && deduped.includes(defEff) ? defEff : null;
   return deduped.map((value) => ({ value, isRecommended: value === rec }));
 }
 

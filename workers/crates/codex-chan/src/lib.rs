@@ -3007,9 +3007,6 @@ impl HarnessAdapter for CodexWorkerAdapter {
             }
         }
         proc.close();
-        if !all_models.is_empty() && !all_models.iter().any(|m| m.is_default) {
-            all_models[0].is_default = true;
-        }
         all_models
     }
 

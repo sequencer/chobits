@@ -3689,9 +3689,6 @@ impl FederationEngine {
         if sanitized_models.is_empty() {
             return Ok(json!({ "updated": 0 }));
         }
-        if !sanitized_models.iter().any(|m| m.is_default) {
-            sanitized_models[0].is_default = true;
-        }
         let default_model = req
             .default_model
             .as_deref()
@@ -3702,7 +3699,6 @@ impl FederationEngine {
                 sanitized_models
                     .iter()
                     .find(|m| m.is_default)
-                    .or_else(|| sanitized_models.first())
                     .map(|m| m.id.clone())
             });
 
@@ -3752,9 +3748,14 @@ impl FederationEngine {
                         .get("workerModelsDefault")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                if !has_explicit_model && let Some(ref dm) = default_model {
-                    obj.insert("model".to_owned(), Value::String(dm.clone()));
-                    obj.insert("workerModelsDefault".to_owned(), Value::Bool(true));
+                if !has_explicit_model {
+                    if let Some(ref dm) = default_model {
+                        obj.insert("model".to_owned(), Value::String(dm.clone()));
+                        obj.insert("workerModelsDefault".to_owned(), Value::Bool(true));
+                    } else {
+                        obj.remove("model");
+                        obj.remove("workerModelsDefault");
+                    }
                 }
             }
             self.register_correspondent(

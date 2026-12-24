@@ -69,7 +69,7 @@ export function AgentHarnessFields({
   const models = getSupportedModelsForHarness(harness, worker?.defaultModel, [], worker?.models);
   const effortOptions = getThinkingEffortsForModel(
     harness,
-    model.trim() || worker?.defaultModel || models[0]?.id || '',
+    model.trim() || worker?.defaultModel || '',
     worker?.models,
   ).map((o) => o.value);
 

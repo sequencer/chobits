@@ -97,10 +97,10 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
     () =>
       getThinkingEffortsForModel(
         selectedWorker?.harness ?? 'codex',
-        model.trim() || selectedWorker?.defaultModel || supportedModels[0]?.id || '',
+        model.trim() || selectedWorker?.defaultModel || '',
         selectedWorker?.models,
       ),
-    [model, selectedWorker, supportedModels],
+    [model, selectedWorker],
   );
 
   if (workerResources.length === 0) {
@@ -119,7 +119,8 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
           onWorkerAddressChange(e.target.value);
           onAccountSlotIdChange?.('');
           const nextW = workerResources.find((w) => w.address === e.target.value);
-          if (nextW?.defaultModel) onModelChange(nextW.defaultModel);
+          onModelChange(nextW?.defaultModel ?? '');
+          onReasoningEffortChange('');
           onHarnessConfigChange?.(configFor(nextW));
         }}
       >
@@ -200,7 +201,7 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
                 value={model}
                 disabled={supportedModels.length === 0}
                 onChange={(e) => onModelChange(e.target.value)}
-                placeholder={supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
+                placeholder={selectedWorker?.defaultModel ?? t('spawnAgentModelPlaceholder')}
               />
               <datalist id={`${uid}-model-list`}>
                 {supportedModels.map((opt) => (

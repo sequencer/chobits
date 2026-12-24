@@ -305,6 +305,25 @@ impl TurnContext {
             .map(ToOwned::to_owned)
     }
 
+    /// Normalized effort hint for a harness CLI flag. Only the shape is checked:
+    /// which levels exist is up to the harness.
+    pub fn effort_flag_value(&self) -> Result<Option<String>, String> {
+        let Some(raw) = self.reasoning_effort_hint() else {
+            return Ok(None);
+        };
+        let norm = raw.to_ascii_lowercase();
+        if norm.len() <= 32
+            && !norm.starts_with('-')
+            && norm
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            Ok(Some(norm))
+        } else {
+            Err(format!("Malformed reasoning effort hint: {raw:?}"))
+        }
+    }
+
     pub fn reasoning_effort_hint(&self) -> Option<String> {
         let payload = &self.claimed.input_snapshot.payload;
         if let Some(meta) = payload.metadata_map() {

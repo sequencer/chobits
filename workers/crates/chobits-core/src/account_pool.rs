@@ -1143,9 +1143,6 @@ pub fn parse_anthropic_models_json(val: &Value) -> Vec<HarnessModelSpec> {
             default_reasoning_effort,
         });
     }
-    if let Some(first) = out.first_mut() {
-        first.is_default = true;
-    }
     out
 }
 
@@ -2556,7 +2553,6 @@ where
         let default_model = models
             .iter()
             .find(|m| m.is_default)
-            .or_else(|| models.first())
             .map(|m| m.id.clone());
         let req = HarnessModelsReportRequest {
             worker_id: self.config.worker_id.clone(),

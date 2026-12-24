@@ -65,17 +65,8 @@
       "section": "model",
       "zh": "规划模式推理强度",
       "en": "Plan mode effort",
-      "type": "enum",
-      "choices": [
-        "none",
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-        "ultra"
-      ]
+      "type": "text",
+      "limit": 32
     },
     "review_model": {
       "section": "model",
@@ -323,17 +314,8 @@
       "section": "agents",
       "zh": "子智能体推理强度",
       "en": "Subagent effort",
-      "type": "enum",
-      "choices": [
-        "none",
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-        "ultra"
-      ]
+      "type": "text",
+      "limit": 32
     },
     "agents.max_depth": {
       "section": "agents",
@@ -662,14 +644,8 @@
       "section": "model",
       "zh": "客户端推理强度上限",
       "en": "Client effort ceiling",
-      "type": "enum",
-      "choices": [
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
-      ]
+      "type": "text",
+      "limit": 32
     },
     "promptCacheTtl": {
       "section": "model",

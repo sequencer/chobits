@@ -216,20 +216,6 @@ fn choice(field: &str, value: Option<&str>, allowed: &[&str]) -> FedResult<()> {
     Ok(())
 }
 
-pub fn effort_levels(kind: &str) -> &'static [&'static str] {
-    match kind {
-        "codex" => &[
-            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-        ],
-        "claude" => &["low", "medium", "high", "xhigh", "max"],
-        "agy" | "meka" => &["none", "low", "medium", "high", "xhigh", "max"],
-        "omp" => &[
-            "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
-        ],
-        _ => &[],
-    }
-}
-
 pub fn validate(
     harness: &str,
     model: Option<&str>,
@@ -251,10 +237,6 @@ pub fn validate(
             || s.starts_with('-')
         {
             return Err(invalid("reasoningEffort"));
-        }
-        let levels = effort_levels(kind);
-        if !levels.is_empty() {
-            choice("reasoningEffort", Some(s), levels)?;
         }
     }
     if let Some(
@@ -447,7 +429,7 @@ mod tests {
             let cfg = serde_json::from_value(bad).unwrap();
             assert!(validate(kind, None, None, Some(&cfg)).is_err());
         }
-        assert!(validate("claude", None, Some("minimal"), None).is_err());
+        assert!(validate("claude", None, Some("--minimal"), None).is_err());
         assert!(validate("agy", None, Some("max"), None).is_ok());
         assert!(validate("omp", None, Some("auto"), None).is_ok());
         assert!(validate("codex", Some("--unsafe"), None, None).is_err());

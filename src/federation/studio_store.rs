@@ -3911,7 +3911,6 @@ impl FederationEngine {
                     models
                         .iter()
                         .find(|m| m.is_default)
-                        .or_else(|| models.first())
                         .map(|m| m.id.clone())
                 });
             let permission = caps
@@ -4153,7 +4152,6 @@ impl FederationEngine {
                     models
                         .iter()
                         .find(|m| m.is_default)
-                        .or_else(|| models.first())
                         .map(|m| m.id.clone())
                 });
             let permission = caps
@@ -4491,7 +4489,7 @@ impl FederationEngine {
                         matched.id
                     )));
                 }
-            } else {
+            } else if !model.is_empty() {
                 return Err(FedError::BadRequest(format!(
                     "Model '{model}' is not reported by worker '{harness}'"
                 )));

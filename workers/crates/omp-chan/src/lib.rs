@@ -31,18 +31,6 @@ use std::time::{Duration, Instant};
 pub const HANDSHAKE_TIMEOUT_SECS: f64 = 30.0;
 pub const CANCEL_GRACE_SECS: f64 = 2.0;
 
-pub const VALID_OMP_EFFORTS: &[&str] = &[
-    "off",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "persistent",
-    "auto",
-];
-
 /// Parse `omp models --json` output into normalized [`HarnessModelSpec`] items.
 pub fn parse_omp_models_json(raw: &str) -> Vec<HarnessModelSpec> {
     let val: Value = match serde_json::from_str(raw.trim()) {
@@ -142,35 +130,20 @@ pub fn parse_omp_models_json(raw: &str) -> Vec<HarnessModelSpec> {
         if let Some(th_arr) = obj.get("thinking").and_then(Value::as_array) {
             for th in th_arr {
                 if let Some(norm) = th.as_str().and_then(|s| normalize_omp_effort(Some(s)))
-                    && seen_eff.insert(norm)
+                    && seen_eff.insert(norm.clone())
                 {
-                    reasoning_efforts.push(norm.to_owned());
+                    reasoning_efforts.push(norm);
                 }
             }
         }
-        if reasoning_efforts.is_empty()
-            && obj.get("reasoning").and_then(Value::as_bool) == Some(true)
-        {
-            reasoning_efforts = vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()];
-        }
-        let default_reasoning_effort = if reasoning_efforts.iter().any(|e| e == "high") {
-            Some("high".to_owned())
-        } else if reasoning_efforts.iter().any(|e| e == "medium") {
-            Some("medium".to_owned())
-        } else {
-            reasoning_efforts.last().cloned()
-        };
         let is_default = obj.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
         out.push(HarnessModelSpec {
             id: chosen_id.to_owned(),
             display_name,
             is_default,
             reasoning_efforts,
-            default_reasoning_effort,
+            default_reasoning_effort: None,
         });
-    }
-    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
-        out[0].is_default = true;
     }
     out
 }
@@ -243,18 +216,13 @@ pub fn is_unsupported_command_error(err: &str) -> bool {
     UNSUPPORTED_CMD_PHRASES.iter().any(|p| msg.contains(p))
 }
 
-pub fn normalize_omp_effort(raw: Option<&str>) -> Option<&'static str> {
+pub fn normalize_omp_effort(raw: Option<&str>) -> Option<String> {
     let norm = raw?.trim().to_ascii_lowercase();
-    if norm.is_empty() {
-        return None;
+    match norm.as_str() {
+        "" => None,
+        "none" => Some("off".to_owned()),
+        _ => (!norm.starts_with('-')).then_some(norm),
     }
-    if norm == "none" {
-        return Some("off");
-    }
-    VALID_OMP_EFFORTS
-        .iter()
-        .copied()
-        .find(|effort| *effort == norm)
 }
 
 fn is_truthy_json(val: Option<&Value>) -> bool {
@@ -1413,7 +1381,7 @@ impl OmpWorkerAdapter {
         }
         if let Some(effort) = normalize_omp_effort(effort_hint) {
             raw_cmd.push("--thinking".to_owned());
-            raw_cmd.push(effort.to_owned());
+            raw_cmd.push(effort);
         }
 
         let ws_root = resolve_workspaces_root(&self.cfg);
@@ -3277,9 +3245,9 @@ for raw in sys.stdin:
     fn helpers_and_event_translation() {
         assert_eq!(normalize_omp_effort(None), None);
         assert_eq!(normalize_omp_effort(Some("   ")), None);
-        assert_eq!(normalize_omp_effort(Some("none")), Some("off"));
-        assert_eq!(normalize_omp_effort(Some("XHigh")), Some("xhigh"));
-        assert_eq!(normalize_omp_effort(Some("turbo")), None);
+        assert_eq!(normalize_omp_effort(Some("none")).as_deref(), Some("off"));
+        assert_eq!(normalize_omp_effort(Some("XHigh")).as_deref(), Some("xhigh"));
+        assert_eq!(normalize_omp_effort(Some("--turbo")), None);
 
         assert!(is_missing_session_error("Session not found: abc"));
         assert!(is_missing_session_error("ENOENT opening session"));
@@ -4047,7 +4015,7 @@ for raw in sys.stdin:
 
     #[test]
     fn test_parse_omp_models_json_and_persistent_effort() {
-        assert_eq!(normalize_omp_effort(Some("persistent")), Some("persistent"));
+        assert_eq!(normalize_omp_effort(Some("persistent")).as_deref(), Some("persistent"));
         let raw = r#"{"models":[
             {"provider":"google-ai-ultra","kind":"chat","id":"gemini-4-carbon","selector":"google-ai-ultra/gemini-4-carbon","name":"Gemini 4 Carbon","thinking":["low","medium","high"]},
             {"provider":"google-ai-ultra","kind":"chat","id":"gemini-4-neon","selector":"google-ai-ultra/gemini-4-neon","name":"Gemini 4 Neon","thinking":["low","medium","high","xhigh"]},
@@ -4056,9 +4024,9 @@ for raw in sys.stdin:
         let models = parse_omp_models_json(raw);
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gemini-4-carbon");
-        assert!(models[0].is_default);
+        assert!(!models[0].is_default);
         assert_eq!(models[0].reasoning_efforts, vec!["low", "medium", "high"]);
-        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(models[0].default_reasoning_effort, None);
         assert_eq!(models[1].id, "gemini-4-neon");
         assert_eq!(models[1].reasoning_efforts, vec!["low", "medium", "high", "xhigh"]);
     }
