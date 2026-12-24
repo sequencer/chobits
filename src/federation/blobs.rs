@@ -659,9 +659,8 @@ pub struct PrivateBlobStage {
 }
 
 impl PrivateBlobStage {
-    pub fn new(state_dir: &Path, attempt_id: Uuid) -> FedResult<Self> {
-        let stage_dir = state_dir
-            .join("staging")
+    pub fn new(staging_root: &Path, attempt_id: Uuid) -> FedResult<Self> {
+        let stage_dir = staging_root
             .join(attempt_id.hyphenated().to_string())
             .join(Uuid::new_v4().hyphenated().to_string());
         #[cfg(unix)]
@@ -720,11 +719,10 @@ impl Drop for PrivateBlobStage {
     }
 }
 
-/// Purge interrupted private blob staging artifacts under `<state_dir>/staging` on startup (§8).
-pub fn purge_staging_dir(state_dir: &Path) -> Result<()> {
-    let staging_root = state_dir.join("staging");
+/// Purge interrupted private blob staging artifacts under `staging_root` on startup (§8).
+pub fn purge_staging_dir(staging_root: &Path) -> Result<()> {
     if staging_root.exists() {
-        std::fs::remove_dir_all(&staging_root).with_context(|| {
+        std::fs::remove_dir_all(staging_root).with_context(|| {
             format!("Purging staging directory {}", staging_root.display())
         })?;
     }
@@ -742,20 +740,20 @@ pub struct StagedCheckpointArtifacts {
 /// `CommittedBlobs`. Invalid, escaping, missing, symlinked, non-regular, or oversized LLM tokens
 /// are skipped non-fatally with warnings and left unrewritten (§5.2, §6).
 pub async fn stage_workspace_files_privately(
-    state_dir: &Path,
+    staging_root: &Path,
     workspaces_dir: &Path,
     workspace_key: &str,
     attempt_id: Uuid,
     final_text: &str,
     max_blob_bytes: u64,
 ) -> FedResult<StagedCheckpointArtifacts> {
-    let state_dir_owned = state_dir.to_path_buf();
+    let staging_root_owned = staging_root.to_path_buf();
     let workspaces_dir_owned = workspaces_dir.to_path_buf();
     let ws_key_owned = workspace_key.to_owned();
     let text_owned = final_text.to_owned();
 
     tokio::task::spawn_blocking(move || -> FedResult<StagedCheckpointArtifacts> {
-        let mut stage = PrivateBlobStage::new(&state_dir_owned, attempt_id)?;
+        let mut stage = PrivateBlobStage::new(&staging_root_owned, attempt_id)?;
         let mut refs = extract_chobits_file_refs(&text_owned);
         if let Ok(ws_root) = thread_workspace_dir(&workspaces_dir_owned, &ws_key_owned) {
             refs.extend(extract_markdown_image_workspace_refs(&text_owned, &ws_root));
@@ -1042,11 +1040,12 @@ pub struct BlobStore {
     op: Operator,
     backend_name: &'static str,
     fs_root: Option<PathBuf>,
+    staging_root: PathBuf,
 }
 
 impl BlobStore {
     pub fn from_config(cfg: &BlobStorageConfig) -> Result<Self> {
-        let (op, backend_name, fs_root) = match cfg {
+        let (op, backend_name, fs_root, staging_root) = match cfg {
             BlobStorageConfig::Fs { root } => {
                 std::fs::create_dir_all(root).with_context(|| {
                     format!("Creating OpenDAL filesystem blob root {}", root.display())
@@ -1054,7 +1053,8 @@ impl BlobStore {
                 let builder = services::Fs::default().root(&root.to_string_lossy());
                 let op = Operator::new(builder)
                     .context("Initializing OpenDAL Fs operator")?;
-                (op, "fs", Some(root.clone()))
+                let staging = root.join(".staging");
+                (op, "fs", Some(root.clone()), staging)
             }
             BlobStorageConfig::S3 {
                 bucket,
@@ -1096,23 +1096,31 @@ impl BlobStore {
                 let op = Operator::new(builder)
                     .context("Initializing OpenDAL S3 operator")?
                     .layer(RetryLayer::new());
-                (op, "s3", None)
+                let staging = std::env::temp_dir().join(format!("chobits-staging-{}", Uuid::new_v4()));
+                (op, "s3", None, staging)
             }
             BlobStorageConfig::Memory => {
                 let op = Operator::new(services::Memory::default())
                     .context("Initializing OpenDAL Memory operator")?;
-                (op, "memory", None)
+                let staging = std::env::temp_dir().join(format!("chobits-staging-{}", Uuid::new_v4()));
+                (op, "memory", None, staging)
             }
         };
         Ok(Self {
             op,
             backend_name,
             fs_root,
+            staging_root,
         })
     }
 
     pub fn backend_name(&self) -> &'static str {
         self.backend_name
+    }
+
+    /// Ephemeral staging directory (`<blobs_root>/.staging` for `fs`, per-instance temp dir otherwise).
+    pub fn staging_root(&self) -> &Path {
+        &self.staging_root
     }
 
     /// Bounded, non-mutating readiness probe for operator `/fed/v1/ready` checks.
@@ -1527,9 +1535,15 @@ mod tests {
         std::fs::create_dir_all(ws.join("out")).unwrap();
         std::fs::write(ws.join("out/ok.txt"), b"hello artifact").unwrap();
 
+        let store = BlobStore::from_config(&BlobStorageConfig::Fs {
+            root: state_dir.join("blobs"),
+        })
+        .unwrap();
+        let staging_root = store.staging_root().to_path_buf();
+
         let attempt_id = Uuid::new_v4();
         let staged = stage_workspace_files_privately(
-            &state_dir,
+            &staging_root,
             &workspaces_dir,
             "th-1",
             attempt_id,
@@ -1545,6 +1559,7 @@ mod tests {
         assert!(staged.rewritten_text.contains("chobits-file://../escape.txt"));
         assert!(staged.rewritten_text.contains("`chobits-file://out/ok.txt`"));
         let stage_dir = staged.stage.stage_dir().to_path_buf();
+        assert!(stage_dir.starts_with(&staging_root));
         assert!(stage_dir.exists());
 
         // Dropping unpromoted stage removes staging directory automatically
@@ -1553,7 +1568,7 @@ mod tests {
 
         // Now test promotion + startup purge
         let mut staged2 = stage_workspace_files_privately(
-            &state_dir,
+            &staging_root,
             &workspaces_dir,
             "th-1",
             Uuid::new_v4(),
@@ -1562,19 +1577,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let store = BlobStore::from_config(&BlobStorageConfig::Fs {
-            root: state_dir.join("blobs"),
-        })
-        .unwrap();
         let manifests = publish_staged_blobs(&store, &mut staged2.stage, DEFAULT_MAX_BLOB_BYTES)
             .await
             .unwrap();
         assert_eq!(manifests.len(), 1);
         assert!(store.exists(&manifests[0].sha256).await.unwrap());
 
-        std::fs::create_dir_all(state_dir.join("staging/leftover")).unwrap();
-        purge_staging_dir(&state_dir).unwrap();
-        assert!(!state_dir.join("staging").exists());
+        std::fs::create_dir_all(staging_root.join("leftover")).unwrap();
+        purge_staging_dir(&staging_root).unwrap();
+        assert!(!staging_root.exists());
     }
 
     #[tokio::test]
@@ -1707,8 +1718,9 @@ mod tests {
             outside_img.to_str().unwrap(),
         );
 
+        let staging_root = state_dir.join("blobs/.staging");
         let staged = stage_workspace_files_privately(
-            &state_dir,
+            &staging_root,
             &workspaces_dir,
             "th-img",
             Uuid::new_v4(),

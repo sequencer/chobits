@@ -2,13 +2,11 @@
 //! resolved into the settings for the selected service.
 mod bao;
 mod site;
-pub mod toml_lite;
 
 pub use bao::{GateSettings, McpSettings};
 pub use site::{
     SiteSettings, TrustedProxyNet, canonical_ip, is_trusted_proxy_peer, parse_trusted_proxy_net,
 };
-pub use toml_lite::{json_to_toml, parse_toml_to_json};
 
 use anyhow::{Context, Result};
 
@@ -64,38 +62,22 @@ fn default_config_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<Pat
     Some(PathBuf::from(home).join(".config").join("chobits"))
 }
 
+pub const CONFIG_FILENAME: &str = "config.json";
+
 pub fn default_config_path_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let dir = default_config_dir_with(env)?;
-    let toml_path = dir.join("config.toml");
-    if toml_path.is_file() {
-        return Some(toml_path);
-    }
-    Some(dir.join("config.json"))
+    Some(default_config_dir_with(env)?.join(CONFIG_FILENAME))
 }
 
-pub const SYSTEM_CONFIG_FILENAMES: &[&str] = &[
-    "config.toml",
-    "config.json",
-    "chobits.toml",
-    "chobits.json",
-];
-
 pub fn system_config_path_in(dir: &Path) -> Option<PathBuf> {
-    for name in SYSTEM_CONFIG_FILENAMES {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let candidate = dir.join(CONFIG_FILENAME);
+    candidate.is_file().then_some(candidate)
 }
 
 /// Resolve the active config file path using precedence:
 /// 1. Explicit `--config <PATH>`
 /// 2. `CHOBITS_CONFIG_FILE`
-/// 3. XDG config (`$XDG_CONFIG_HOME/chobits/config.{toml,json}` or `~/.config/chobits/config.{toml,json}`) if present
-/// 4. System config dir (`$CHOBITS_SYSTEM_CONFIG_DIR` or `/etc/chobits` when `allow_default_etc` is true):
-///    `config.toml`, `config.json`, `chobits.toml`, or `chobits.json`
+/// 3. XDG config (`$XDG_CONFIG_HOME/chobits/config.json` or `~/.config/chobits/config.json`) if present
+/// 4. System config dir (`$CHOBITS_SYSTEM_CONFIG_DIR/config.json` or `/etc/chobits/config.json` when `allow_default_etc` is true)
 pub fn resolve_active_config_path_with(
     explicit_config: Option<&Path>,
     env: impl Fn(&str) -> Option<OsString>,
@@ -163,32 +145,8 @@ pub fn default_runtime_dir() -> Option<PathBuf> {
     default_runtime_dir_with(|key| std::env::var_os(key))
 }
 
-pub fn parse_settings_str(raw: &str, path: Option<&Path>) -> Result<Settings> {
-    let is_toml_ext = path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
-    if is_toml_ext {
-        let val = parse_toml_to_json(raw)?;
-        return Ok(serde_json::from_value(val)?);
-    }
-    match serde_json::from_str::<Settings>(raw) {
-        Ok(settings) => Ok(settings),
-        Err(json_err) => {
-            let trimmed = raw.trim_start();
-            let looks_like_toml = !trimmed.starts_with('{')
-                && raw.lines().any(|line| {
-                    let l = line.trim();
-                    !l.is_empty() && !l.starts_with('#') && (l.starts_with('[') || l.contains('='))
-                });
-            if looks_like_toml {
-                let val = parse_toml_to_json(raw)?;
-                Ok(serde_json::from_value(val)?)
-            } else {
-                Err(json_err.into())
-            }
-        }
-    }
+pub fn parse_settings_str(raw: &str, _path: Option<&Path>) -> Result<Settings> {
+    Ok(serde_json::from_str::<Settings>(raw)?)
 }
 
 impl Settings {
@@ -334,7 +292,7 @@ impl Settings {
             .site
             .state_dir
             .as_deref()
-            .unwrap_or_else(|| Path::new(".chobits"))
+            .unwrap_or_else(|| Path::new("/var/lib/chobits"))
             .join("directory.db")
             .to_string_lossy()
             .into_owned();
@@ -563,7 +521,7 @@ mod tests {
         assert_eq!(mcp_servers[0].name, "one");
         let sandbox = settings.sandbox();
         assert_eq!(sandbox.mask_paths[1], Path::new("/run/with:colon"));
-        assert_eq!(settings.site().unwrap().database_url, ".chobits/site.db");
+        assert_eq!(settings.site().unwrap().database_url, "/var/lib/chobits/site.db");
     }
 
     #[test]
@@ -708,21 +666,27 @@ mod tests {
     }
 
     #[test]
-    fn xdg_toml_discovery_and_federation_spiffe_validation() {
+    fn xdg_json_discovery_and_federation_spiffe_validation() {
         let dir = tempfile::tempdir().unwrap();
         let xdg_cfg_dir = dir.path().join("xdg-cfg").join("chobits");
         std::fs::create_dir_all(&xdg_cfg_dir).unwrap();
+        // Legacy config.toml is ignored
+        std::fs::write(xdg_cfg_dir.join("config.toml"), "[site]\nid = \"ignored\"\n").unwrap();
         std::fs::write(
-            xdg_cfg_dir.join("config.toml"),
-            r#"
-[site]
-id = "fed-node-1"
-
-[[site.agents]]
-name = "reviewer"
-allow = ["alice@fed-node-1"]
-unmatched = "hold"
-"#,
+            xdg_cfg_dir.join("config.json"),
+            json!({
+                "site": {
+                    "id": "fed-node-1",
+                    "agents": [
+                        {
+                            "name": "reviewer",
+                            "allow": ["alice@fed-node-1"],
+                            "unmatched": "hold"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
         )
         .unwrap();
 
@@ -735,12 +699,18 @@ unmatched = "hold"
         assert_eq!(site.site_id, "fed-node-1");
         assert_eq!(site.agents.len(), 1);
         assert_eq!(site.agents[0].address, "reviewer@fed-node-1");
-        assert_eq!(site.runtime_dir, PathBuf::from(".chobits/run"));
-        assert_eq!(site.proxy_socket, PathBuf::from(".chobits/run/proxy/http.sock"));
-        assert_eq!(site.admin_socket, PathBuf::from(".chobits/run/admin.sock"));
+        assert_eq!(site.runtime_dir, PathBuf::from("/var/lib/chobits/run"));
+        assert_eq!(
+            site.proxy_socket,
+            PathBuf::from("/var/lib/chobits/run/proxy/http.sock")
+        );
+        assert_eq!(
+            site.admin_socket,
+            PathBuf::from("/var/lib/chobits/run/admin.sock")
+        );
         assert_eq!(
             site.credentials_dir(),
-            PathBuf::from(".chobits/credentials")
+            PathBuf::from("/var/lib/chobits/credentials")
         );
 
         let xdg_rt_dir = dir.path().join("xdg-rt");
@@ -760,59 +730,64 @@ unmatched = "hold"
 
     #[test]
     fn rejects_duplicate_harnesses_and_invalid_hop_depth_and_validates_v2_federation_config() {
-        let dup_toml = r#"
-[site]
-id = "site-a"
-[[site.workers.entries]]
-name = "codex-1"
-harness = "codex"
-[[site.workers.entries]]
-name = "codex-2"
-harness = "codex"
-"#;
-        let dup_settings = parse_settings_str(dup_toml, Some(Path::new("cfg.toml"))).unwrap();
+        let dup_json = json!({
+            "site": {
+                "id": "site-a",
+                "workers": {
+                    "entries": [
+                        {"name": "codex-1", "harness": "codex"},
+                        {"name": "codex-2", "harness": "codex"}
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let dup_settings = parse_settings_str(&dup_json, Some(Path::new("config.json"))).unwrap();
         assert!(dup_settings.site().is_err());
 
         let bad_hop = r#"{"site":{"id":"site-a","studio":{"max_agent_hop_depth":257}}}"#;
         let bad_hop_settings = parse_settings_str(bad_hop, Some(Path::new("cfg.json"))).unwrap();
         assert!(bad_hop_settings.site().is_err());
 
-        // Unknown field in JSON or TOML rejected (including removed legacy fallbacks)
+        // Unknown fields and TOML inputs rejected (including removed legacy fallbacks)
+        assert!(parse_settings_str("[site]\nid = \"site-a\"\n", Some(Path::new("config.toml"))).is_err());
         assert!(parse_settings_str(r#"{"federation":{"unknown_key":1}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"federation":{"workspaces_dir":"/tmp/x"}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"site":{"workers":{"workspaces_dir":"/tmp/x"}}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"worker":{"accounts_dir":"/tmp/x"}}"#, None).is_err());
+        assert!(parse_settings_str(r#"{"worker":{"omp":{"session_dir":"/tmp/x"}}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"federation":{"worker_token":"x"}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"site":{"workers":{"token":"x"}}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"site":{"workers":{"managed":true}}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"site":{"workers":{"auto_discover":true}}}"#, None).is_err());
         assert!(parse_settings_str(r#"{"site":{"admins":["alice@site-a"]}}"#, None).is_err());
-        assert!(parse_settings_str("[site.studio]\nbogus = 1\n", Some(Path::new("c.toml"))).is_err());
 
         // Valid v2 config resolves all v2 fields
-        let v2_toml = r#"
-[site]
-id = "site-a"
-allow_loopback_peers = true
-
-[site.http]
-proxy_socket = "/run/chobits/proxy/custom.sock"
-
-[site.studio]
-max_agent_hop_depth = 12
-
-[site.workers]
-workspaces_dir = "/tmp/ws-a"
-
-[worker]
-token = "worker-secret"
-heartbeat_interval_ms = 5000
-max_concurrency = 4
-max_warm_sessions = 8
-session_idle_ttl_secs = 180
-
-[sandbox]
-harness_state_dirs = ["/home/user/.codex"]
-"#;
-        let v2_settings = parse_settings_str(v2_toml, Some(Path::new("cfg.toml"))).unwrap();
+        let v2_json = json!({
+            "site": {
+                "id": "site-a",
+                "allow_loopback_peers": true,
+                "workspaces_dir": "/tmp/ws-a",
+                "http": {
+                    "proxy_socket": "/run/chobits/proxy/custom.sock"
+                },
+                "studio": {
+                    "max_agent_hop_depth": 12
+                }
+            },
+            "worker": {
+                "token": "worker-secret",
+                "heartbeat_interval_ms": 5000,
+                "max_concurrency": 4,
+                "max_warm_sessions": 8,
+                "session_idle_ttl_secs": 180
+            },
+            "sandbox": {
+                "harness_state_dirs": ["/home/user/.codex"]
+            }
+        })
+        .to_string();
+        let v2_settings = parse_settings_str(&v2_json, Some(Path::new("config.json"))).unwrap();
         let site = v2_settings.site().unwrap();
         assert_eq!(site.proxy_socket, PathBuf::from("/run/chobits/proxy/custom.sock"));
         assert_eq!(site.worker_token.as_deref(), Some("worker-secret"));
@@ -833,23 +808,22 @@ harness_state_dirs = ["/home/user/.codex"]
         std::fs::write(&tok_file, "  file-backed-worker-secret \n").unwrap();
 
         let cfg = parse_settings_str(
-            &format!(
-                r#"
-[site]
-id = "app-site"
-
-[site.http]
-listen_addr = "127.0.0.1:8787"
-proxy_listen_addr = "0.0.0.0:8789"
-trusted_proxies = ["127.0.0.1", "10.233.1.0/24", "::1", "fd00:1234::/64"]
-enable_proxy_socket = false
-
-[worker]
-token_file = "{}"
-"#,
-                tok_file.display()
-            ),
-            Some(Path::new("site.toml")),
+            &json!({
+                "site": {
+                    "id": "app-site",
+                    "http": {
+                        "listen_addr": "127.0.0.1:8787",
+                        "proxy_listen_addr": "0.0.0.0:8789",
+                        "trusted_proxies": ["127.0.0.1", "10.233.1.0/24", "::1", "fd00:1234::/64"],
+                        "enable_proxy_socket": false
+                    }
+                },
+                "worker": {
+                    "token_file": tok_file
+                }
+            })
+            .to_string(),
+            Some(Path::new("config.json")),
         )
         .unwrap();
         let site = cfg.site().unwrap();

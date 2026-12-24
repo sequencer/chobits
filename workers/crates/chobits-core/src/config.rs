@@ -1,6 +1,5 @@
 //! Worker configuration loading, permission normalization, and workspace resolution.
 
-use crate::toml_lite::parse_toml_to_json;
 use crate::types::{
     ClaimedTurn, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_LEASE_SECONDS, DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_WARM_SESSIONS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SESSION_IDLE_TTL_SECS,
@@ -231,12 +230,7 @@ fn parse_int_setting(
     Ok(val)
 }
 
-pub const SYSTEM_CONFIG_FILENAMES: &[&str] = &[
-    "config.toml",
-    "config.json",
-    "chobits.toml",
-    "chobits.json",
-];
+pub const CONFIG_FILENAME: &str = "config.json";
 
 fn default_xdg_config_path(env: &HashMap<String, String>) -> Option<PathBuf> {
     let dir = if let Some(xdg) = trimmed_env(env, "XDG_CONFIG_HOME") {
@@ -246,29 +240,44 @@ fn default_xdg_config_path(env: &HashMap<String, String>) -> Option<PathBuf> {
     } else {
         return None;
     };
-    let toml_path = dir.join("config.toml");
-    if toml_path.is_file() {
-        return Some(toml_path);
-    }
-    let json_path = dir.join("config.json");
+    let json_path = dir.join(CONFIG_FILENAME);
     json_path.is_file().then_some(json_path)
 }
 
-fn system_config_path_in(dir: &Path) -> Option<PathBuf> {
-    for name in SYSTEM_CONFIG_FILENAMES {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+fn default_state_dir_from_env(
+    env: &HashMap<String, String>,
+    allow_default_system: bool,
+) -> Option<String> {
+    if let Some(xdg) = trimmed_env(env, "XDG_DATA_HOME") {
+        return Some(
+            PathBuf::from(xdg)
+                .join("chobits")
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
-    None
+    if let Some(home) = trimmed_env(env, "HOME") {
+        return Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("chobits")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    allow_default_system.then(|| "/var/lib/chobits".to_owned())
+}
+
+fn system_config_path_in(dir: &Path) -> Option<PathBuf> {
+    let candidate = dir.join(CONFIG_FILENAME);
+    candidate.is_file().then_some(candidate)
 }
 
 /// Resolve active configuration path using the standard Chobits precedence:
 /// 1. `CHOBITS_CONFIG_FILE`
-/// 2. XDG config (`$XDG_CONFIG_HOME/chobits/config.{toml,json}` or `$HOME/.config/chobits/config.{toml,json}`) if present
-/// 3. System config dir (`$CHOBITS_SYSTEM_CONFIG_DIR` or `/etc/chobits` when `allow_default_etc` is true):
-///    `config.toml`, `config.json`, `chobits.toml`, or `chobits.json`
+/// 2. XDG config (`$XDG_CONFIG_HOME/chobits/config.json` or `$HOME/.config/chobits/config.json`) if present
+/// 3. System config dir (`$CHOBITS_SYSTEM_CONFIG_DIR/config.json` or `/etc/chobits/config.json` when `allow_default_etc` is true)
 pub fn resolve_worker_config_path(
     env: &HashMap<String, String>,
     allow_default_etc: bool,
@@ -286,49 +295,16 @@ pub fn resolve_worker_config_path(
 }
 
 fn parse_config_object(raw: &str, path: &Path) -> Result<Map<String, Value>, WorkerError> {
-    let is_toml_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
-    let val = if is_toml_ext {
-        parse_toml_to_json(raw).map_err(|e| {
-            WorkerError::Config(format!(
-                "Failed to parse configuration file '{}': {e}",
-                path.display()
-            ))
-        })?
-    } else {
-        match serde_json::from_str::<Value>(raw) {
-            Ok(v) => v,
-            Err(json_err) => {
-                let trimmed = raw.trim_start();
-                let looks_like_toml = !trimmed.starts_with('{')
-                    && raw.lines().any(|line| {
-                        let l = line.trim();
-                        !l.is_empty()
-                            && !l.starts_with('#')
-                            && (l.starts_with('[') || l.contains('='))
-                    });
-                if looks_like_toml {
-                    parse_toml_to_json(raw).map_err(|e| {
-                        WorkerError::Config(format!(
-                            "Failed to parse configuration file '{}': {e}",
-                            path.display()
-                        ))
-                    })?
-                } else {
-                    return Err(WorkerError::Config(format!(
-                        "Failed to parse configuration file '{}': {json_err}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-    };
+    let val = serde_json::from_str::<Value>(raw).map_err(|json_err| {
+        WorkerError::Config(format!(
+            "Failed to parse configuration file '{}': {json_err}",
+            path.display()
+        ))
+    })?;
     match val {
         Value::Object(map) => Ok(map),
         _ => Err(WorkerError::Config(format!(
-            "Configuration file must contain an object/table: {}",
+            "Configuration file must contain a JSON object: {}",
             path.display()
         ))),
     }
@@ -381,7 +357,6 @@ pub struct WorkerConfig {
     pub token: Option<String>,
     pub state_dir: Option<String>,
     pub workspaces_dir: Option<String>,
-    pub accounts_dir: Option<String>,
     pub default_permission: String,
     pub harness_permission: Option<String>,
     pub heartbeat_interval_ms: u64,
@@ -407,7 +382,6 @@ impl WorkerConfig {
             token: None,
             state_dir: None,
             workspaces_dir: None,
-            accounts_dir: None,
             default_permission: "full-access".to_owned(),
             harness_permission: None,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -493,10 +467,6 @@ pub fn load_worker_config_from_env_with(
         .get("site")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let site_workers_cfg = site_cfg
-        .get("workers")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
     let site_fed_cfg = site_cfg
         .get("federation")
         .and_then(Value::as_object)
@@ -546,19 +516,14 @@ pub fn load_worker_config_from_env_with(
     } else {
         trimmed_value(wcfg.get("state_dir"))
             .or_else(|| trimmed_value(site_cfg.get("state_dir")))
+            .or_else(|| default_state_dir_from_env(env, allow_default_etc))
     };
 
     let workspaces_dir = if env.contains_key("CHOBITS_WORKSPACES_DIR") {
         trimmed_env(env, "CHOBITS_WORKSPACES_DIR")
     } else {
         trimmed_value(wcfg.get("workspaces_dir"))
-            .or_else(|| trimmed_value(site_workers_cfg.get("workspaces_dir")))
-    };
-
-    let accounts_dir = if env.contains_key("CHOBITS_ACCOUNTS_DIR") {
-        trimmed_env(env, "CHOBITS_ACCOUNTS_DIR")
-    } else {
-        trimmed_value(wcfg.get("accounts_dir"))
+            .or_else(|| trimmed_value(site_cfg.get("workspaces_dir")))
     };
 
     let raw_file_perm = wcfg
@@ -664,7 +629,6 @@ pub fn load_worker_config_from_env_with(
         token,
         state_dir,
         workspaces_dir,
-        accounts_dir,
         default_permission,
         harness_permission: None,
         heartbeat_interval_ms,
@@ -829,9 +793,6 @@ pub fn validate_worker_paths(config: &WorkerConfig) -> Result<(), WorkerError> {
     if let Some(wd) = config.workspaces_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         validate_dir_or_creatable(wd, "workspaces_dir")?;
     }
-    if let Some(ad) = config.accounts_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        validate_dir_or_creatable(ad, "accounts_dir")?;
-    }
     let ws_root = resolve_workspaces_root(config);
     validate_dir_or_creatable(&ws_root.to_string_lossy(), "workspaces_root")?;
     let acct_root = resolve_accounts_root(config);
@@ -861,26 +822,24 @@ pub fn validate_worker_paths(config: &WorkerConfig) -> Result<(), WorkerError> {
     Ok(())
 }
 
-/// Resolve canonical absolute workspaces root directory.
+/// Resolve canonical absolute workspaces root directory (`<workspaces_dir>` -> `<state_dir>/workspaces`).
 pub fn resolve_workspaces_root(config: &WorkerConfig) -> PathBuf {
     let raw = if let Some(wd) = config.workspaces_dir.as_deref().filter(|s| !s.is_empty()) {
         expand_user(wd)
     } else if let Some(sd) = config.state_dir.as_deref().filter(|s| !s.is_empty()) {
         expand_user(sd).join("workspaces")
     } else {
-        config.working_dir.join(".chobits").join("workspaces")
+        config.working_dir.join("workspaces")
     };
     realpath_best_effort(&raw)
 }
 
-/// Resolve canonical absolute accounts root directory (`<accounts_dir>` -> `<state_dir>/accounts` -> `<working_dir>/.chobits/accounts`).
+/// Resolve canonical absolute accounts root directory (`<state_dir>/accounts`).
 pub fn resolve_accounts_root(config: &WorkerConfig) -> PathBuf {
-    let raw = if let Some(ad) = config.accounts_dir.as_deref().filter(|s| !s.is_empty()) {
-        expand_user(ad)
-    } else if let Some(sd) = config.state_dir.as_deref().filter(|s| !s.is_empty()) {
+    let raw = if let Some(sd) = config.state_dir.as_deref().filter(|s| !s.is_empty()) {
         expand_user(sd).join("accounts")
     } else {
-        config.working_dir.join(".chobits").join("accounts")
+        config.working_dir.join("accounts")
     };
     realpath_best_effort(&raw)
 }
@@ -1154,7 +1113,7 @@ mod tests {
 
         assert_eq!(
             resolve_accounts_root(&cfg),
-            realpath_best_effort(&dir.path().join(".chobits").join("accounts"))
+            realpath_best_effort(&dir.path().join("accounts"))
         );
 
         let st = dir.path().join("state");
@@ -1163,10 +1122,6 @@ mod tests {
             resolve_accounts_root(&cfg),
             realpath_best_effort(&st.join("accounts"))
         );
-
-        let explicit = dir.path().join("custom-accounts");
-        cfg.accounts_dir = Some(explicit.to_string_lossy().into_owned());
-        assert_eq!(resolve_accounts_root(&cfg), realpath_best_effort(&explicit));
 
         assert_eq!(
             validate_slot_id("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d").unwrap(),
@@ -1184,10 +1139,11 @@ mod tests {
     }
 
     #[test]
-    fn toml_discovery_system_dir_xdg_and_token_file_precedence() {
+    fn json_discovery_system_dir_xdg_and_token_file_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let etc_dir = dir.path().join("etc-chobits");
         let xdg_dir = dir.path().join("xdg");
+        let xdg_data_dir = dir.path().join("xdg-data");
         let cred_dir = dir.path().join("creds");
         let ws_dir = dir.path().join("shared-ws");
         let st_dir = dir.path().join("state-root");
@@ -1198,36 +1154,35 @@ mod tests {
         let cfg_token_file = dir.path().join("cfg-token");
         fs::write(&cfg_token_file, "from-config-token-file\n").unwrap();
 
-        // 1. System config dir TOML discovery (`config.toml`) + `[site]` fallbacks + `worker.token_file`
+        // Legacy config.toml and chobits.json are ignored; only config.json is discovered.
+        fs::write(etc_dir.join("config.toml"), "[worker]\nid = \"ignored\"\n").unwrap();
+        fs::write(etc_dir.join("chobits.json"), r#"{"worker":{"id":"ignored"}}"#).unwrap();
+
+        // 1. System config dir JSON discovery (`config.json`) + `[site]` fallbacks + `worker.token_file`
         fs::write(
-            etc_dir.join("config.toml"),
-            format!(
-                r#"
-[site]
-id = "alpha.example.com"
-state_dir = "{st}"
-default_worker_permission = "read-only"
-
-[site.workers]
-workspaces_dir = "{ws}"
-
-[worker]
-server_url = "http://10.0.0.1:8787/"
-id = "sys-toml-worker"
-token = "inline-fallback"
-token_file = "{tf}"
-max_concurrency = 3
-
-[worker.codex]
-approval_policy = "never"
-
-[sandbox]
-mask_paths = ["/run/spire", "/run/openbao"]
-"#,
-                st = st_dir.display(),
-                ws = ws_dir.display(),
-                tf = cfg_token_file.display(),
-            ),
+            etc_dir.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "site": {
+                    "id": "alpha.example.com",
+                    "state_dir": st_dir,
+                    "workspaces_dir": ws_dir,
+                    "default_worker_permission": "read-only"
+                },
+                "worker": {
+                    "server_url": "http://10.0.0.1:8787/",
+                    "id": "sys-json-worker",
+                    "token": "inline-fallback",
+                    "token_file": cfg_token_file,
+                    "max_concurrency": 3,
+                    "codex": {
+                        "approval_policy": "never"
+                    }
+                },
+                "sandbox": {
+                    "mask_paths": ["/run/spire", "/run/openbao"]
+                }
+            }))
+            .unwrap(),
         )
         .unwrap();
 
@@ -1239,7 +1194,7 @@ mask_paths = ["/run/spire", "/run/openbao"]
 
         let cfg =
             load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
-        assert_eq!(cfg.worker_id, "sys-toml-worker");
+        assert_eq!(cfg.worker_id, "sys-json-worker");
         assert_eq!(cfg.server_url, "http://10.0.0.1:8787");
         assert_eq!(cfg.token.as_deref(), Some("from-config-token-file"));
         assert_eq!(
@@ -1287,22 +1242,41 @@ mask_paths = ["/run/spire", "/run/openbao"]
             load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
         assert_eq!(cfg.token.as_deref(), Some("from-env-inline"));
 
-        // 5. XDG config (`$XDG_CONFIG_HOME/chobits/config.toml`) takes precedence over system config dir
+        // 5. XDG config (`$XDG_CONFIG_HOME/chobits/config.json`) + `$XDG_DATA_HOME/chobits` state_dir default
         fs::write(
-            xdg_dir.join("chobits").join("config.toml"),
-            "[worker]\nid = \"xdg-worker\"\nserver_url = \"http://10.0.0.2:8787\"\n",
+            xdg_dir.join("chobits").join("config.json"),
+            r#"{"worker":{"id":"xdg-worker","server_url":"http://10.0.0.2:8787"}}"#,
         )
         .unwrap();
         env.insert(
             "XDG_CONFIG_HOME".into(),
             xdg_dir.to_string_lossy().into_owned(),
         );
+        env.insert(
+            "XDG_DATA_HOME".into(),
+            xdg_data_dir.to_string_lossy().into_owned(),
+        );
         let cfg =
             load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).unwrap();
         assert_eq!(cfg.worker_id, "xdg-worker");
         assert_eq!(cfg.server_url, "http://10.0.0.2:8787");
+        assert_eq!(
+            cfg.state_dir.as_deref(),
+            Some(xdg_data_dir.join("chobits").to_string_lossy().as_ref())
+        );
 
-        // 6. Missing explicit `CHOBITS_WORKER_TOKEN_FILE` fails fast
+        // 6. Missing explicit `CHOBITS_WORKER_TOKEN_FILE` fails fast, and TOML files are rejected
+        let bad_toml = dir.path().join("bad.toml");
+        fs::write(&bad_toml, "[worker]\nid = \"toml\"\n").unwrap();
+        let mut toml_env = HashMap::new();
+        toml_env.insert(
+            "CHOBITS_CONFIG_FILE".into(),
+            bad_toml.to_string_lossy().into_owned(),
+        );
+        assert!(
+            load_worker_config_from_env("codex", None, &toml_env, dir.path().to_path_buf()).is_err()
+        );
+
         env.remove("CHOBITS_WORKER_TOKEN");
         env.insert(
             "CHOBITS_WORKER_TOKEN_FILE".into(),

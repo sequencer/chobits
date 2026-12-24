@@ -4197,8 +4197,8 @@ for line in sys.stdin:
         fs::set_permissions(&fake_ok, fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:0");
+        cfg.state_dir = Some(root.to_string_lossy().into_owned());
         cfg.workspaces_dir = Some(root.join("ws").to_string_lossy().into_owned());
-        cfg.accounts_dir = Some(accounts_root.to_string_lossy().into_owned());
         cfg.max_warm_sessions = 4;
 
         let api = RecordingApi::new();

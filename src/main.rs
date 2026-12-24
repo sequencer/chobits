@@ -19,7 +19,10 @@ fn resolve_studio_dist(explicit: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
             if index.is_file() {
                 Some((dist, index))
             } else {
-                tracing::warn!(index = %index.display(), "Studio build missing; run npm run build in studio/");
+                tracing::warn!(
+                    index = %index.display(),
+                    "Explicit Studio dist missing index.html"
+                );
                 None
             }
         }
@@ -179,11 +182,7 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
         let _ = srv_shutdown_tx.send(true);
     });
 
-    let explicit_studio_dist = site
-        .studio_dist
-        .as_deref()
-        .and_then(|path| resolve_studio_dist(Some(path)))
-        .or_else(|| resolve_studio_dist(Some(Path::new("studio/dist"))));
+    let explicit_studio_dist = resolve_studio_dist(site.studio_dist.as_deref());
     // Split local authority: dedicated human/Studio proxy listener(s) (TCP with default-deny
     // socket-peer verification and/or local Unix domain socket), loopback TCP listener strictly
     // for workers & per-turn agent tokens, and optional SPIFFE mTLS peer listener (§2.3).

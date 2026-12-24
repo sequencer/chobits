@@ -7,15 +7,13 @@ use chobits_core::{
     run_launch_preflight, worker_claim_loop,
 };
 use omp_chan::{
-    OmpWorkerAdapter, default_omp_state_dirs, resolve_omp_binary, resolve_omp_session_dir,
+    OmpWorkerAdapter, default_omp_session_dir, default_omp_state_dirs, resolve_omp_binary,
 };
 use serde_json::Value;
 use std::sync::Arc;
 
 fn main() -> Result<()> {
-    let empty: [String; 0] = [];
-    let prelim_cfg = load_worker_config("omp", Some(&empty))?;
-    let session_dir = resolve_omp_session_dir(&prelim_cfg);
+    let session_dir = default_omp_session_dir();
     let state_dirs = default_omp_state_dirs(&session_dir);
     let mut cfg = load_worker_config("omp", Some(&state_dirs))?;
     let omp_bin = resolve_omp_binary(&cfg);
@@ -41,12 +39,11 @@ fn main() -> Result<()> {
         cfg.harness_permission = Some(norm_perm);
     }
 
-    let resolved_session_dir = resolve_omp_session_dir(&cfg);
     let harness_name = cfg.harness_name.clone();
     let adapter = Arc::new(BtwWorkerWrapper(OmpWorkerAdapter::new(
         cfg.clone(),
         omp_bin,
-        Some(resolved_session_dir),
+        Some(session_dir),
     )));
     run_launch_preflight(adapter.as_ref(), &harness_name);
     let client = Arc::new(WorkerClient::default_timeout(

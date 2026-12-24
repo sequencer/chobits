@@ -9,8 +9,8 @@ let
   packages = self.packages.${system};
   cache = "https://niks3.wuh.xinpian.tech";
   closures = {
-    chobits-site-system-closure = packages.site-system-closure;
-    chobits-worker-system-closure = packages.worker-system-closure;
+    chobits-site-package = packages.chobits-site-package;
+    chobits-worker-package = packages.chobits-worker-package;
   };
 in
 {
@@ -19,7 +19,7 @@ in
     {
       onEvent.build_finished.telegram = inputs.origami.lib.mkTelegramEffect {
         when.branches = [ "master" ];
-        extraText = "Chobits site and worker images";
+        extraText = "Chobits site and worker packages";
       };
 
       onPush.default.outputs.effects = lib.optionalAttrs ((primaryRepo.branch or null) == "master") {

@@ -8,8 +8,9 @@ Each site owns its SQLite database ([sql/002_federation_harness.sql](sql/002_fed
 humans enforce stop control via Mail Gate holds, and pooled worker processes (`1 worker process : 1 harness`)
 claim turns over [the federation HTTP API](src/federation/http.rs) with `bubblewrap` isolation.
 
-**Studio (`studio/`)** is the React/TypeScript web UI. When `studio/dist/index.html` (or `CHOBITS_STUDIO_DIST` /
-`site.studio_dist`) is present, `chobits` serves it on the local listener alongside `/fed/v1/*`.
+**Studio (`studio/`)** is the React/TypeScript web UI. `packages.<system>.chobits` (`chobits-site-package`) bundles
+`share/chobits/studio` and serves it automatically; local dev builds use `studio/dist/index.html` (or an explicit
+`CHOBITS_STUDIO_DIST` / `site.studio_dist` override).
 
 ## Specifications
 
@@ -17,7 +18,7 @@ claim turns over [the federation HTTP API](src/federation/http.rs) with `bubblew
   cryptography, federation peering, Envelope v2, worker fencing, blob storage, Studio contracts, HTTP API).
 - [docs/worker-spec.md](docs/worker-spec.md) — Worker Specification v2.0 (HTTP wire protocol, turn execution,
   lease fencing, permission tiers, `bubblewrap` sandbox, warm session pooling, adapter contract).
-- [docs/containers-and-ci.md](docs/containers-and-ci.md) — Application-only `nspawn` closures, runtime config/secrets/persistence contract, upgrades and health checks, and locked Nixbot/Origami `niks3` closure publishing.
+- [docs/deployment-and-ci.md](docs/deployment-and-ci.md) — NixOS host deployment, `chobits-site-package` & `chobits-worker-package` release pins, harness overrides, runtime config/secrets/persistence contract, and Nixbot/Origami `niks3` publishing.
 - [docs/frontend-design-workflow.md](docs/frontend-design-workflow.md) — Code-first Studio UI design & refinement workflow, token reference, shell bounds, and component registry (enforced by [studio/AGENTS.md](studio/AGENTS.md)).
 
 ## Binaries and workers
@@ -33,7 +34,7 @@ Rust binaries ([Cargo.toml](Cargo.toml)):
   (`bao_list`, `bao_exec`).
 - [`chobits-bao-gate`](src/bin/chobits-bao-gate.rs) — standalone OpenBao `control_group` ↔ human IM approval bridge.
 
-Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.toml`](workers/Cargo.toml), packaged separately as `packages.<system>.chobits-workers` by [pkgs/workers/package.nix](pkgs/workers/package.nix), sharing [`chobits-core`](workers/crates/chobits-core) with an `alacritty_terminal`-backed PTY emulator):
+Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.toml`](workers/Cargo.toml), packaged standalone as `packages.<system>.chobits-workers` and bundled with default `codex`/`agy`/`omp` CLIs as `packages.<system>.chobits-worker-package`, sharing [`chobits-core`](workers/crates/chobits-core) with an `alacritty_terminal`-backed PTY emulator):
 
 - [`codex-chan`](workers/crates/codex-chan) — drives `codex app-server --listen stdio://`.
 - [`omp-chan`](workers/crates/omp-chan) — drives Oh My Pi (`omp --mode rpc`).
@@ -60,23 +61,24 @@ Chobits enforces one unified authentication model across all deployments (no sep
   `spiffe.socket` or `spiffe.tls` is configured for cross-site peering.
 
 Human access to Chobits requires an OIDC frontend. See
-[Containers and CI](docs/containers-and-ci.md) for the application container and release checks.
+[Deployment and CI](docs/deployment-and-ci.md) for package pins, NixOS runtime configuration, and release checks.
 For local development without TLS, run `just dev` (or
 `scripts/dev-auth-proxy.py`).
 
-Rust binaries load TOML or JSON config once at startup from `--config`, `CHOBITS_CONFIG_FILE`,
-`${XDG_CONFIG_HOME:-~/.config}/chobits/config.{toml,json}`, or `/etc/chobits/{config,chobits}.{toml,json}`; Rust workers in `workers/` read JSON from `CHOBITS_CONFIG_FILE`
-(under `worker` and `sandbox`). Environment variables override file fields, and omitted fields use defaults:
+Rust binaries load JSON config once at startup from `--config`, `CHOBITS_CONFIG_FILE`,
+`${XDG_CONFIG_HOME:-~/.config}/chobits/config.json`, or `/etc/chobits/config.json`; Rust workers in `workers/` discover `config.json` in the exact same order
+(reading `worker`, `site`, and `sandbox`). Environment variables override file fields, and omitted fields use defaults:
 
 ```json
 {
   "site": {
     "id": "workstation",
+    "state_dir": "/var/lib/chobits",
+    "runtime_dir": "/run/chobits",
     "http": {
       "listen_addr": "127.0.0.1:8787",
-      "proxy_socket": ".chobits/proxy/http.sock"
-    },
-    "state_dir": ".chobits"
+      "proxy_socket": "/run/chobits/proxy/http.sock"
+    }
   },
   "worker": {
     "server_url": "http://127.0.0.1:8787",
@@ -87,10 +89,10 @@ Rust binaries load TOML or JSON config once at startup from `--config`, `CHOBITS
 ```
 
 Top-level config sections are `site`, `federation`, `directory`, `worker`, `openbao`, `sandbox`, `spiffe`,
-`logging`, and `agents` (see [src/config/schema.rs](src/config/schema.rs)). By default, SQLite lives at
+`logging`, and `agents` (see [src/config/schema.rs](src/config/schema.rs)). By default, `state_dir` resolves to `${XDG_DATA_HOME:-~/.local/share}/chobits` (or `/var/lib/chobits` on NixOS), SQLite lives at
 `<state_dir>/site.db` (`site.database_url` / `CHOBITS_DATABASE_URL`), blobs at `<state_dir>/blobs`
-(`site.storage`), and workspaces at `<state_dir>/workspaces` (`site.workers.workspaces_dir` /
-`CHOBITS_WORKSPACES_DIR`). The HTTP body limit defaults to 16 MiB (`CHOBITS_MAX_BODY_BYTES`), and logs go to
+(`site.storage`, with transient uploads staged under `<blobs_root>/.staging`), workspaces at `<state_dir>/workspaces` (`site.workspaces_dir` /
+`CHOBITS_WORKSPACES_DIR`), and worker account-pool slots at `<state_dir>/accounts/<harness>/<slot_id>/home`. The HTTP body limit defaults to 16 MiB (`CHOBITS_MAX_BODY_BYTES`), and logs go to
 stderr (`RUST_LOG` overrides `logging.filter`, default `info`). Inject secrets via environment variables or
 systemd credentials rather than world-readable config files.
 
@@ -120,16 +122,18 @@ CHOBITS_HARNESS_NAME=codex cargo run --manifest-path workers/Cargo.toml --locked
 
 ## NixOS
 
-The flake exports `packages.<system>.{site-system-closure,worker-system-closure,site-container-tarball,worker-container-tarball}`,
-`overlays.default`, `nixosModules.chobits` (`nixosModules.default`), `nixosModules.worker`,
-`nixosModules.{site-container,worker-container}`, and `nixosModules.bao`:
+The flake exports `packages.<system>.{chobits,chobits-site-package,chobits-worker-package,chobits-workers,chobits-studio}`,
+`overlays.default`, `nixosModules.chobits` (`nixosModules.default`), `nixosModules.worker`, and `nixosModules.bao`:
 
 ```nix
 # In your NixOS flake configuration (inputs.chobits.url = "github:xinpian-tech/chobits"):
+# Either apply `overlays.default` to build against host `pkgs`, or pass `package` / `workersPackage`
+# explicitly from `inputs.chobits.packages.${system}` (or a pinned store path):
 nixpkgs.overlays = [ inputs.chobits.overlays.default ];
 imports = [
   inputs.chobits.nixosModules.default
-  inputs.chobits.nixosModules.bao # optional: standalone OpenBao MCP & IM approval gate
+  inputs.chobits.nixosModules.worker # optional: chobits-worker@<codex|agy|omp> account-pool workers
+  inputs.chobits.nixosModules.bao    # optional: standalone OpenBao MCP & IM approval gate
 ];
 
 services.chobits-directory.enable = true;
@@ -140,13 +144,16 @@ services.chobits = {
   directoryUrl = "http://127.0.0.1:8700";
   workerTokenFile = "/run/secrets/chobits-worker-token"; # or environmentFile / spiffe.enable
 
-  # Dedicated Codex accounts (each gets its own harnessName and isolated CODEX_HOME):
-  codexWorkers.work = { };
+  worker = {
+    enable = true;
+    instances = [ "codex" "agy" "omp" ];
+    # harnessPackages = [ myNewerCodex ]; # optional host-side override of bundled default harnesses
+  };
 };
 ```
 
 See [nix/modules/chobits.nix](nix/modules/chobits.nix), [nix/modules/worker.nix](nix/modules/worker.nix), [nix/modules/bao.nix](nix/modules/bao.nix),
-and [docs/auth-kanidm.md](docs/auth-kanidm.md) (example OIDC/WebAuthn ingress workload) for `agyWorkers`, `ompWorkers`, external `mcpServers`, `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxChars}`.
+and [docs/auth-kanidm.md](docs/auth-kanidm.md) (example OIDC/WebAuthn ingress workload) for `services.chobits.settings` (`/etc/chobits/config.json`), `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxChars}`.
 
 ## Verify
 

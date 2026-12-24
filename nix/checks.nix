@@ -1,84 +1,116 @@
-{ self, ... }:
+{ self, inputs, ... }:
 {
   perSystem =
     {
       self',
       pkgs,
+      system,
       ...
     }:
     {
-      # Re-export deliverable packages, decoupled integration checks, container
-      # tarballs, and NixOS VM tests into `checks` so `nix flake check` and
-      # `nixbot` build & verify every release artifact in one pass.
+      # Re-export deliverable packages, decoupled integration checks, and NixOS
+      # VM tests into `checks` so `nix flake check` and `nixbot` build & verify
+      # every release artifact in one pass.
       checks = {
-        pkg-chobits = pkgs.chobits;
-        pkg-chobits-studio = pkgs.chobits-studio;
-        pkg-chobits-studio-demo = pkgs.chobits-studio-demo;
-        pkg-chobits-workers = pkgs.chobits-workers;
+        pkg-chobits = self'.packages.chobits;
+        pkg-chobits-site-package = self'.packages.chobits-site-package;
+        pkg-chobits-studio = self'.packages.chobits-studio;
+        pkg-chobits-studio-demo = self'.packages.chobits-studio-demo;
+        pkg-chobits-workers = self'.packages.chobits-workers;
+        pkg-chobits-worker-package = self'.packages.chobits-worker-package;
 
-        workers-e2e = pkgs.callPackage ../workers/e2e/package.nix { };
-
-        site-runtime = import ./site-runtime-test.nix { inherit pkgs; };
-        site-system-closure = self'.packages.site-system-closure;
-        worker-system-closure = self'.packages.worker-system-closure;
-        container-site-toplevel = self'.packages.site-container-toplevel;
-        container-site-tarball = self'.packages.site-container-tarball;
-        container-worker-toplevel = self'.packages.worker-container-toplevel;
-        container-worker-tarball = self'.packages.worker-container-tarball;
-
-        site-closure-minimal =
+        overlay-eval =
           let
-            siteClosure = self'.packages.site-system-closure;
-            refs = "${pkgs.closureInfo { rootPaths = [ siteClosure ]; }}/store-paths";
+            overlaidPkgs = import inputs.nixpkgs {
+              inherit system;
+              overlays = [ self.overlays.default ];
+            };
           in
-          pkgs.runCommand "chobits-site-closure-minimal-check" { } ''
+          assert overlaidPkgs.chobits.drvPath == self'.packages.chobits.drvPath;
+          assert overlaidPkgs.chobits-site-package.drvPath == self'.packages.chobits-site-package.drvPath;
+          assert overlaidPkgs.chobits-worker-package.drvPath == self'.packages.chobits-worker-package.drvPath;
+          pkgs.runCommand "chobits-overlay-eval-check" { } ''
+            touch "$out"
+          '';
+
+        workers-e2e = pkgs.callPackage ../workers/e2e/package.nix {
+          inherit (self'.packages) chobits chobits-workers;
+        };
+
+        site-package-minimal =
+          let
+            sitePkg = self'.packages.chobits-site-package;
+            refs = "${pkgs.closureInfo { rootPaths = [ sitePkg ]; }}/store-paths";
+          in
+          pkgs.runCommand "chobits-site-package-minimal-check" { } ''
             set -euo pipefail
-            test -x "${siteClosure}/sw/bin/chobits"
-            test -e "${siteClosure}/etc/systemd/system/chobits.service"
+            test -x "${sitePkg}/bin/chobits"
+            test -x "${sitePkg}/bin/chobits-directory"
+            test -f "${sitePkg}/share/chobits/studio/index.html"
 
-            for removed_unit in \
-              chobits-kanidm.service \
-              chobits-oauth2-proxy.service \
-              chobits-caddy.service \
-              chobits-acme.service \
-              chobits-acme.timer
-            do
-              if [ -e "${siteClosure}/etc/systemd/system/$removed_unit" ]; then
-                echo "Unexpected bundled service in minimal site closure: $removed_unit" >&2
-                exit 1
-              fi
-            done
-
-            for removed_pkg in caddy lego oauth2-proxy kanidm python3 chobitsctl; do
-              if grep -E "/nix/store/[0-9a-z]{32}-''${removed_pkg}(-|$)" ${refs} >&2; then
-                echo "Minimal site closure must not include bundled $removed_pkg" >&2
+            for excluded_pkg in nodejs caddy lego oauth2-proxy kanidm python3 chobitsctl; do
+              if grep -E "/nix/store/[0-9a-z]{32}-''${excluded_pkg}(-|$)" ${refs} >&2; then
+                echo "Site package closure must not include $excluded_pkg" >&2
                 exit 1
               fi
             done
             touch "$out"
           '';
 
+        worker-package-bundle =
+          let
+            workerPkg = self'.packages.chobits-worker-package;
+            overrideCodex = pkgs.writeShellScriptBin "codex" ''
+              echo "custom-host-codex"
+            '';
+            overriddenWorkerPkg = workerPkg.override {
+              harnessPackages = [ overrideCodex ];
+            };
+          in
+          pkgs.runCommand "chobits-worker-package-bundle-check" { } ''
+            set -euo pipefail
+            for bin in codex-chan agy-chan omp-chan codex agy omp; do
+              test -x "${workerPkg}/bin/$bin"
+            done
+
+            test -x "${overriddenWorkerPkg}/bin/codex-chan"
+            test "$("${overriddenWorkerPkg}/bin/codex")" = "custom-host-codex"
+            touch "$out"
+          '';
+
+        site-runtime = import ./site-runtime-test.nix {
+          inherit pkgs;
+          chobitsPkg = self'.packages.chobits;
+          workerBundlePkg = self'.packages.chobits-worker-package;
+          chobitsModule = self.nixosModules.chobits;
+          workerModule = self.nixosModules.worker;
+        };
+
         federation-demo = import ./federation-demo.nix {
           inherit pkgs;
-          chobitsPkg = pkgs.chobits;
+          chobitsPkg = self'.packages.chobits;
+          workersPkg = self'.packages.chobits-workers;
           chobitsModule = self.nixosModules.chobits;
         };
 
         local-deployment = import ./local-deployment-test.nix {
           inherit pkgs;
-          chobitsPkg = pkgs.chobits;
+          chobitsPkg = self'.packages.chobits;
+          workersPkg = self'.packages.chobits-workers;
           chobitsModule = self.nixosModules.chobits;
         };
 
         spiffe-openbao = import ./spiffe-openbao-test.nix {
           inherit pkgs;
-          chobitsPkg = pkgs.chobits;
+          chobitsPkg = self'.packages.chobits;
+          workersPkg = self'.packages.chobits-workers;
           chobitsModule = self.nixosModules.chobits;
+          workerModule = self.nixosModules.worker;
           baoModule = self.nixosModules.bao;
         };
 
         stack-integration = import ./stack-test.nix {
-          inherit pkgs;
+          pkgs = pkgs.extend self.overlays.default;
           chobitsModule = self.nixosModules.chobits;
         };
       };

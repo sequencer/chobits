@@ -1,37 +1,38 @@
-{ config, lib, pkgs, inputs ? { }, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.services.chobits.worker;
-  sys = pkgs.stdenv.hostPlatform.system;
-  llmAgentsFlake = inputs.llm-agents or (inputs.chobits.inputs.llm-agents or null);
-  agentPkgs = if llmAgentsFlake != null then (llmAgentsFlake.packages.${sys} or { }) else { };
-
-  defaultHarnessPackages =
-    lib.optional (agentPkgs ? codex) agentPkgs.codex
-    ++ lib.optional (agentPkgs ? antigravity-cli) agentPkgs.antigravity-cli
-    ++ lib.optional (agentPkgs ? omp) agentPkgs.omp;
+  coLocatedSite = config.services.chobits.enable or false;
 in
 {
+  imports = [
+    ./settings.nix
+  ];
+
   options.services.chobits.worker = {
     enable = lib.mkEnableOption "Chobits worker node environment and chobits-worker@ template service";
 
-    workersPackage = lib.mkPackageOption pkgs "chobits-workers" { };
+    workersPackage = lib.mkPackageOption pkgs "chobits-worker-package" {
+      extraDescription = ''
+        By default (`chobits-worker-package`), bundles `codex-chan`, `agy-chan`, and `omp-chan`
+        together with default `codex`, `antigravity-cli` (`agy`), and `omp` harness CLIs.
+      '';
+    };
 
     harnessPackages = lib.mkOption {
       type = lib.types.listOf lib.types.package;
-      default = defaultHarnessPackages;
-      defaultText = lib.literalExpression ''
-        with inputs.llm-agents.packages.''${pkgs.stdenv.hostPlatform.system}; [
-          codex
-          antigravity-cli
-          omp
-        ]
-      '';
+      default = [ ];
+      example = lib.literalExpression "[ pkgs.codex ]";
       description = ''
-        Fast-moving harness CLI packages (by default `codex`, `antigravity-cli` / `agy`,
-        and `omp` from `llm-agents.nix`) installed into `environment.systemPackages`
-        rather than embedded in systemd unit derivations so CLI version bumps take effect
-        on the next turn without restarting `chobits-worker@` mid-turn.
+        Optional host-side harness CLI packages that override the default harnesses bundled in
+        `workersPackage` (for example, to provide a newer `codex`, `antigravity-cli`, or `omp`
+        build on the host). Prepended ahead of `workersPackage` in `chobits-worker@.service`
+        `PATH` and installed with higher priority in `environment.systemPackages`.
       '';
     };
 
@@ -75,27 +76,40 @@ in
 
     user = lib.mkOption {
       type = lib.types.singleLineStr;
-      default = "chobits-worker";
+      default = if coLocatedSite then config.services.chobits.user else "chobits-worker";
+      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.user else "chobits-worker"'';
       description = "Unix user running `chobits-worker@` instances.";
     };
 
     group = lib.mkOption {
       type = lib.types.singleLineStr;
-      default = "chobits-worker";
+      default = if coLocatedSite then config.services.chobits.group else "chobits-worker";
+      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.group else "chobits-worker"'';
       description = "Unix group running `chobits-worker@` instances.";
     };
 
     stateDir = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/chobits";
-      description = "Base worker state directory.";
+      default = if coLocatedSite then config.services.chobits.stateDir else "/var/lib/chobits";
+      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.stateDir else "/var/lib/chobits"'';
+      description = "Base worker state directory storing `accounts/` and `workspaces/`.";
     };
 
     workspacesDir = lib.mkOption {
       type = lib.types.str;
-      default = "${cfg.stateDir}/workspaces";
+      default = if coLocatedSite then config.services.chobits.workspacesDir else "${cfg.stateDir}/workspaces";
       defaultText = lib.literalExpression ''"''${config.services.chobits.worker.stateDir}/workspaces"'';
       description = "Workspace root passed to worker adapters (`CHOBITS_WORKSPACES_DIR`).";
+    };
+
+    workerTokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = if coLocatedSite then config.services.chobits.workerTokenFile else null;
+      defaultText = lib.literalExpression ''if config.services.chobits.enable or false then config.services.chobits.workerTokenFile else null'';
+      description = ''
+        Optional bearer token file loaded as systemd credential `worker-token`. When `null`,
+        defaults to inheriting the `chobits-worker-token` systemd credential if present.
+      '';
     };
 
     environmentFile = lib.mkOption {
@@ -113,8 +127,8 @@ in
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages =
-      [ cfg.workersPackage ]
-      ++ cfg.harnessPackages
+      (map lib.hiPrio cfg.harnessPackages)
+      ++ [ cfg.workersPackage ]
       ++ cfg.extraSystemPackages;
 
     users.groups.${cfg.group} = lib.mkIf (cfg.group == "chobits-worker") {
@@ -128,9 +142,14 @@ in
     };
 
     systemd.tmpfiles.rules =
-      [
+      lib.optionals (!coLocatedSite) [
         "d /etc/chobits 0755 root root -"
         "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
+      ]
+      ++ lib.optional (
+        coLocatedSite && cfg.stateDir != config.services.chobits.stateDir
+      ) "d '${cfg.stateDir}' 0750 ${cfg.user} ${cfg.group} -"
+      ++ [
         "d '${cfg.workspacesDir}' 0750 ${cfg.user} ${cfg.group} -"
       ]
       ++ lib.optional (
@@ -141,12 +160,19 @@ in
       {
         "chobits-worker@" = {
           description = "Chobits external %i worker adapter";
-          after = [ "network-online.target" ];
-          wants = [ "network-online.target" ];
-          # Resolve harness CLIs (`codex`, `agy`, `omp`) and workspace tools from
-          # `/run/current-system/sw/bin` (`environment.systemPackages`) so bumping
-          # `llm-agents` never alters this unit derivation or restarts active turns.
-          path = [ "/run/current-system/sw" ];
+          after =
+            [ "network-online.target" ]
+            ++ lib.optional coLocatedSite "chobits.service";
+          wants =
+            [ "network-online.target" ]
+            ++ lib.optional coLocatedSite "chobits.service";
+          # Host-supplied `harnessPackages` come first so operators can override
+          # any bundled harness CLI (`codex`, `agy`, `omp`), followed by the
+          # bundled `workersPackage` and `/run/current-system/sw` workspace tools.
+          path = cfg.harnessPackages ++ [
+            cfg.workersPackage
+            "/run/current-system/sw"
+          ];
           environment = {
             CHOBITS_STATE_DIR = cfg.stateDir;
             CHOBITS_WORKSPACES_DIR = cfg.workspacesDir;
@@ -157,8 +183,15 @@ in
             {
               User = cfg.user;
               Group = cfg.group;
-              WorkingDirectory = cfg.workspacesDir;
-              LoadCredential = [ "worker-token:chobits-worker-token" ];
+              WorkingDirectory = cfg.stateDir;
+              LoadCredential = [
+                (
+                  if cfg.workerTokenFile != null then
+                    "worker-token:${cfg.workerTokenFile}"
+                  else
+                    "worker-token:chobits-worker-token"
+                )
+              ];
               ExecStart = "${cfg.workersPackage}/bin/%i-chan";
               Restart = "on-failure";
               RestartPreventExitStatus = [ 78 ];

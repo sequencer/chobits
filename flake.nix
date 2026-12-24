@@ -17,7 +17,6 @@
   outputs =
     inputs@{
       self,
-      nixpkgs,
       flake-parts,
       ...
     }:
@@ -28,24 +27,13 @@
       ];
 
       imports = [
-        ./nix/containers
         ./nix/checks.nix
         ./nix/ci
       ];
 
       flake = {
         overlays = {
-          default =
-            final: prev:
-            let
-              base = import ./nix/overlay.nix final prev;
-            in
-            base
-            // {
-              chobits = base.chobits.override {
-                rev = self.rev or null;
-              };
-            };
+          default = import ./nix/overlay.nix { inherit self inputs; };
           chobits = self.overlays.default;
         };
 
@@ -53,8 +41,6 @@
           chobits = ./nix/modules/chobits.nix;
           worker = ./nix/modules/worker.nix;
           bao = ./nix/modules/bao.nix;
-          site-container = ./nix/containers/site.nix;
-          worker-container = ./nix/containers/worker.nix;
           default = self.nixosModules.chobits;
         };
       };
@@ -66,20 +52,16 @@
           system,
           ...
         }:
-        {
-          _module.args.pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ self.overlays.default ];
+        let
+          llmAgents = inputs.llm-agents.packages.${system};
+          packages = import ./pkgs {
+            inherit pkgs llmAgents;
+            rev = self.rev or null;
           };
-
-          packages = {
-            inherit (pkgs)
-              chobits
-              chobits-studio
-              chobits-studio-demo
-              chobits-workers
-              ;
-            default = pkgs.chobits;
+        in
+        {
+          packages = packages // {
+            default = packages.chobits;
           };
 
           apps.federation-demo-interactive = {
@@ -101,7 +83,7 @@
               rustfmt
               nodejs_24
               wrangler
-              codex
+              llmAgents.codex
               bubblewrap
               sqlite
               python3

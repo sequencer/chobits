@@ -47,7 +47,7 @@ def parse_listen(raw: str) -> tuple[str, int]:
 class DevAuthProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    proxy_socket: str = ".chobits/proxy/http.sock"
+    proxy_socket: str = ".chobits/run/proxy/http.sock"
     issuer: str = "https://dev.local"
     subject: str = "dev-user"
 
@@ -171,7 +171,7 @@ def main() -> int:
     listen = os.environ.get("CHOBITS_DEV_PROXY_LISTEN", "127.0.0.1:8080")
     host, port = parse_listen(listen)
     DevAuthProxyHandler.proxy_socket = os.environ.get(
-        "CHOBITS_PROXY_SOCKET", ".chobits/proxy/http.sock"
+        "CHOBITS_PROXY_SOCKET", ".chobits/run/proxy/http.sock"
     )
     DevAuthProxyHandler.issuer = os.environ.get("CHOBITS_DEV_ISSUER", "https://dev.local")
     DevAuthProxyHandler.subject = os.environ.get("CHOBITS_DEV_SUBJECT", "dev-user")

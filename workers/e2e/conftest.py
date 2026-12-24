@@ -298,8 +298,8 @@ def start_live_site(tmp_path: Path) -> Iterator[Callable[[str, str], LiveSite]]:
         site_root = tmp_path / site_id
         state_dir = site_root / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
-        config_file = site_root / "empty.toml"
-        config_file.write_text("", encoding="utf-8")
+        config_file = site_root / "empty.json"
+        config_file.write_text("{}\n", encoding="utf-8")
         server_log = site_root / "server.log"
 
         port = _allocate_free_port()

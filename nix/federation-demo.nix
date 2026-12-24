@@ -10,7 +10,12 @@
 # Both `chobits-codex` and `chobits-omp` are the REAL worker binaries speaking their
 # real native protocols (Codex app-server stdio JSON-RPC and Oh My Pi `--mode rpc` JSONL)
 # against offline deterministic harness emulators inside the NixOS VM sandbox.
-{ pkgs, chobitsPkg, chobitsModule ? ./modules/chobits.nix }:
+{
+  pkgs,
+  chobitsPkg,
+  workersPkg,
+  chobitsModule,
+}:
 
 let
   # Disposable identities for the isolated VM mesh.
@@ -260,6 +265,7 @@ EOF
     services.chobits = {
       enable = true;
       package = chobitsPkg;
+      workersPackage = workersPkg;
       listenAddress = "0.0.0.0";
       port = 8787;
       allowNonLoopback = true;
@@ -279,27 +285,29 @@ EOF
       directoryUrl = "http://directory:8700";
       workerTokenFile = "/etc/chobits/worker-token";
 
-      codexWorkers = pkgs.lib.mapAttrs (
-        _: w:
-        {
-          codexPackage = null;
-          codexBin = "${mockCodex}/bin/mock-codex";
-          extraPackages = [ ];
-          renewIntervalMs = 200;
-          pollIntervalMs = 150;
-        }
-        // w
-      ) codexWorkers;
-
-      ompWorkers = pkgs.lib.optionalAttrs enableOmp {
-        default = {
-          harnessName = "omp";
-          ompPackage = null;
-          ompBin = "${mockOmp}/bin/mock-omp";
-          extraPackages = [ ];
-          pollIntervalMs = 150;
+      settings.site.workers.entries =
+        (pkgs.lib.mapAttrsToList (
+          name: w: {
+            inherit name;
+            wrapper = "codex-chan";
+            harness = w.harnessName or "codex-${name}";
+            harness_bin = "${mockCodex}/bin/mock-codex";
+            env = {
+              CODEX_HOME = "/tmp/codex-${name}";
+              CHOBITS_POLL_INTERVAL_MS = "150";
+            };
+          }
+        ) codexWorkers)
+        ++ pkgs.lib.optional enableOmp {
+          name = "omp";
+          wrapper = "omp-chan";
+          harness = "omp";
+          harness_bin = "${mockOmp}/bin/mock-omp";
+          env = {
+            HOME = "/tmp/omp-default";
+            CHOBITS_POLL_INTERVAL_MS = "150";
+          };
         };
-      };
     };
   };
   mkInteractiveStudioNode =
@@ -308,7 +316,6 @@ EOF
       defaultSubject,
     }:
     {
-      services.chobits.studioDist = "${pkgs.chobits-studio}/share/chobits/studio";
       networking.firewall.allowedTCPPorts = [ 8080 ];
       virtualisation.forwardPorts = [
         {
@@ -366,13 +373,15 @@ EOF
     directory.wait_for_open_port(8700)
 
     for node, units in [
-        (siteA, ["chobits.service", "chobits-dev-auth-proxy.service", "chobits-codex-work.service", "chobits-codex-personal.service", "chobits-omp-default.service"]),
-        (siteB, ["chobits.service", "chobits-dev-auth-proxy.service", "chobits-codex-review.service"]),
-        (siteC, ["chobits.service", "chobits-dev-auth-proxy.service", "chobits-omp-default.service"]),
+        (siteA, ["chobits.service", "chobits-dev-auth-proxy.service"]),
+        (siteB, ["chobits.service", "chobits-dev-auth-proxy.service"]),
+        (siteC, ["chobits.service", "chobits-dev-auth-proxy.service"]),
     ]:
         for unit in units:
             node.wait_for_unit(unit)
         node.wait_for_open_port(8787)
+        node.wait_for_file("/run/chobits/proxy/http.sock")
+        node.wait_for_file("/run/chobits/admin.sock")
         node.wait_for_open_port(8080)
 
     api(siteA, "POST", "/fed/v1/users/map", {"local_name": "alice", "display_name": "Alice (Site A)"})
@@ -589,12 +598,14 @@ pkgs.testers.runNixOSTest {
     directory.wait_for_open_port(8700)
 
     for node, units in [
-        (siteA, ["chobits.service", "chobits-codex-work.service", "chobits-codex-personal.service", "chobits-omp-default.service"]),
-        (siteB, ["chobits.service", "chobits-codex-review.service"]),
+        (siteA, ["chobits.service"]),
+        (siteB, ["chobits.service"]),
     ]:
         for u in units:
             node.wait_for_unit(u)
         node.wait_for_open_port(8787)
+        node.wait_for_file("/run/chobits/proxy/http.sock")
+        node.wait_for_file("/run/chobits/admin.sock")
 
     def account(node, name):
         _, user = api(node, "POST", "/fed/v1/users/map", {"local_name": name, "display_name": name})
@@ -740,8 +751,9 @@ pkgs.testers.runNixOSTest {
     print("=== Scene 5: Dynamically join a third site ===")
     siteC.start()
     siteC.wait_for_unit("chobits.service")
-    siteC.wait_for_unit("chobits-omp-default.service")
     siteC.wait_for_open_port(8787)
+    siteC.wait_for_file("/run/chobits/proxy/http.sock")
+    siteC.wait_for_file("/run/chobits/admin.sock")
     account(siteC, "carol")
     pair(siteC, "siteC")
     analyze = agent(siteC, "analyzer", "analyze@site-c", "omp", "Benchmark analyzer")
@@ -757,6 +769,8 @@ pkgs.testers.runNixOSTest {
     siteA.succeed("systemctl restart chobits.service")
     siteA.wait_for_unit("chobits.service")
     siteA.wait_for_open_port(8787)
+    siteA.wait_for_file("/run/chobits/proxy/http.sock")
+    siteA.wait_for_file("/run/chobits/admin.sock")
     assert turns() == before
     assert mailbox(alice) == messages
   '';

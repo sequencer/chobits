@@ -291,14 +291,14 @@ def test_worker_omp_against_live_server(
     )
 
     fake_omp = make_fake_cli(tmp_path, "fake_omp")
-    omp_sessions_dir = tmp_path / "omp-sessions"
+    omp_agent_dir = tmp_path / "omp-agent"
     site.spawn_worker(
         "omp-chan",
         worker_id="w-omp-e2e",
         harness_name="omp",
         extra_env={
             "CHOBITS_OMP_BIN": str(fake_omp),
-            "CHOBITS_OMP_SESSION_DIR": str(omp_sessions_dir),
+            "OMP_CODING_AGENT_DIR": str(omp_agent_dir),
         },
     )
 

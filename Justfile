@@ -1,12 +1,12 @@
 dev:
     @bash -euo pipefail -c '\
-      sock="${CHOBITS_PROXY_SOCKET:-.chobits/run/proxy/http.sock}"; \
-      state_dir="${CHOBITS_DEV_STATE_DIR:-.chobits/dev}"; \
-      runtime_dir="${CHOBITS_DEV_RUNTIME_DIR:-.chobits/run}"; \
+      state_dir="${CHOBITS_STATE_DIR:-.chobits}"; \
+      runtime_dir="${CHOBITS_RUNTIME_DIR:-$state_dir/run}"; \
+      sock="${CHOBITS_PROXY_SOCKET:-$runtime_dir/proxy/http.sock}"; \
       listen="${CHOBITS_DEV_LISTEN:-$(python3 -c "import socket; s = socket.socket(); res = s.connect_ex((\"127.0.0.1\", 8787)); s.close(); print(\"127.0.0.1:8787\" if res != 0 else \"127.0.0.1:18787\")")}"; \
       export CHOBITS_PROXY_SOCKET="$sock"; \
       export CHOBITS_WORKER_TOKEN="${CHOBITS_WORKER_TOKEN:-dev-local-worker-token}"; \
-      export CHOBITS_SYSTEM_CONFIG_DIR="${CHOBITS_SYSTEM_CONFIG_DIR:-.chobits/empty-etc}"; \
+      export CHOBITS_SYSTEM_CONFIG_DIR="${CHOBITS_SYSTEM_CONFIG_DIR:-/var/empty}"; \
       if [ ! -f studio/dist/index.html ]; then \
         nix develop -c sh -c "cd studio && npm run build"; \
       fi; \

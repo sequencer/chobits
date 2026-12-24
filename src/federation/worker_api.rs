@@ -422,7 +422,7 @@ impl FederationEngine {
 
     /// Run v2 startup recovery (§8).
     pub async fn recover_on_startup(&self) -> FedResult<()> {
-        purge_staging_dir(&self.config.effective_state_dir())
+        purge_staging_dir(self.blobs.staging_root())
             .map_err(|e| FedError::Internal(e))?;
 
         let now = Utc::now();
@@ -2608,7 +2608,7 @@ impl FederationEngine {
                 let ws_key = studio_thread_id_from_snapshot(&snap)
                     .unwrap_or_else(|| format!("conv-{}-{}", self.site_id(), ws_id));
                 let staged = stage_workspace_files_privately(
-                    &self.config.effective_state_dir(),
+                    self.blobs.staging_root(),
                     &self.config.effective_workspaces_dir(),
                     &ws_key,
                     attempt_id,

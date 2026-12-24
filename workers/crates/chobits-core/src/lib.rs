@@ -10,7 +10,6 @@ pub mod prompt;
 pub mod pty;
 pub mod runtime;
 pub mod sandbox;
-pub mod toml_lite;
 pub mod types;
 
 pub use account_pool::{

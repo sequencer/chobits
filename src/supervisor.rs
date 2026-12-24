@@ -765,12 +765,6 @@ fn build_worker_env(
     if let Some(policy) = site.default_codex_approval_policy.as_deref() {
         env.insert("CHOBITS_CODEX_APPROVAL_POLICY".into(), policy.to_owned());
     }
-    if let Some(dir) = site.default_omp_session_dir.as_deref() {
-        env.insert(
-            "CHOBITS_OMP_SESSION_DIR".into(),
-            dir.to_string_lossy().into_owned(),
-        );
-    }
     if let Some(operm) = site.default_omp_permission.as_deref() {
         env.insert("CHOBITS_OMP_PERMISSION".into(), operm.to_owned());
     }
@@ -1201,11 +1195,10 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_discovers_omp_and_exports_bin_and_session_dir() {
+    fn supervisor_discovers_omp_and_exports_bin_and_permission() {
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = dir.path().join("bin");
         let workers_dir = dir.path().join("workers");
-        let session_dir = dir.path().join("omp-sessions");
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&workers_dir).unwrap();
 
@@ -1226,7 +1219,6 @@ mod tests {
             },
             "worker": {
                 "omp": {
-                    "session_dir": session_dir,
                     "permission": "workspace-write"
                 }
             }
@@ -1245,10 +1237,6 @@ mod tests {
         assert_eq!(
             found[0].env.get("CHOBITS_OMP_BIN").map(String::as_str),
             Some(omp_bin.to_str().unwrap())
-        );
-        assert_eq!(
-            found[0].env.get("CHOBITS_OMP_SESSION_DIR").map(String::as_str),
-            Some(session_dir.to_str().unwrap())
         );
         assert_eq!(
             found[0].env.get("CHOBITS_OMP_PERMISSION").map(String::as_str),

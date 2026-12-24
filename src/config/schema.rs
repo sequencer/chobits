@@ -75,6 +75,8 @@ pub(super) struct SiteOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) runtime_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspaces_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) studio_dist: Option<PathBuf>,
     pub(super) studio: SiteStudioOptions,
     pub(super) federation: FederationOptions,
@@ -222,8 +224,6 @@ pub(super) struct SiteCompactionOptions {
 #[serde(default, deny_unknown_fields)]
 pub(super) struct SiteWorkersOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) workspaces_dir: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) local_owners: Option<BTreeMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) entries: Option<Vec<ManagedWorkerSpec>>,
@@ -302,8 +302,6 @@ pub(super) struct WorkerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) workspaces_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) accounts_dir: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) agy_bin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) conversation_address: Option<String>,
@@ -354,8 +352,6 @@ pub(super) struct WorkerCodexOptions {
 pub(super) struct WorkerOmpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) binary: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) session_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) permission: Option<String>,
 }
@@ -571,10 +567,7 @@ impl Settings {
                     .context("CHOBITS_MAX_BLOB_BYTES must be a nonnegative byte count")?,
             );
         }
-        env.path(
-            "CHOBITS_WORKSPACES_DIR",
-            &mut self.site.workers.workspaces_dir,
-        );
+        env.path("CHOBITS_WORKSPACES_DIR", &mut self.site.workspaces_dir);
         if let Some(raw) = read("CHOBITS_LISTEN_ADDR") {
             self.site.http.listen_addr = Some(raw.into_string().map_err(|_| {
                 anyhow::anyhow!("CHOBITS_LISTEN_ADDR must be an IP address and port")
@@ -708,7 +701,6 @@ impl Settings {
         if self.worker.omp.binary.is_none() {
             env.string("CHOBITS_OH_MY_PI_BIN", &mut self.worker.omp.binary);
         }
-        env.path("CHOBITS_OMP_SESSION_DIR", &mut self.worker.omp.session_dir);
         env.string("CHOBITS_OMP_PERMISSION", &mut self.worker.omp.permission);
         self.worker.mcp.env_servers = env.text("CHOBITS_MCP_SERVERS");
         env.string("CHOBITS_MCP_URL", &mut self.worker.mcp.url);

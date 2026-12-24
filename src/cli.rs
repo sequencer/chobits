@@ -5,8 +5,7 @@ use crate::admin_tui::{
 };
 use crate::config::{
     ManagedWorkerSpec, Settings, default_config_path, default_state_dir,
-    detect_default_site_domain, detect_site_features, is_trusted_proxy_peer, json_to_toml,
-    parse_settings_str,
+    detect_default_site_domain, detect_site_features, is_trusted_proxy_peer, parse_settings_str,
 };
 use crate::federation::db::FedDb;
 use crate::supervisor::find_executable;
@@ -112,7 +111,7 @@ Subcommands:
   peer                 Manage console-only SPIFFE federation peer pairing over admin.sock
 
 Serve Options:
-  --config <PATH>            Path to TOML/JSON config file (default: CHOBITS_CONFIG_FILE, XDG config, or /etc/chobits)
+  --config <PATH>            Path to JSON config file (default: CHOBITS_CONFIG_FILE, XDG config, or /etc/chobits/config.json)
   --domain <DOMAIN>          Site domain name used in @<domain> addresses (alias: --site-id)
   --listen <ADDR>            Worker/agent HTTP listen IP:port (default: 127.0.0.1:8787)
   --proxy-listen <ADDR>      Dedicated human/Studio proxy HTTP listen IP:port
@@ -125,7 +124,7 @@ Serve Options:
   --runtime-dir <PATH>       Ephemeral runtime directory (default: $XDG_RUNTIME_DIR/chobits or <state_dir>/run)
 
 Configure Options:
-  --config <PATH>            Target config file path (.toml or .json)
+  --config <PATH>            Target JSON config file path (default: ~/.config/chobits/config.json)
   --domain <DOMAIN>          Site domain name used in @<domain> addresses (alias: --site-id)
   --admin [<USER>]           Select site administrators from registered users via TUI (or set in --non-interactive)
   --description <TEXT>       Human description of site capabilities for discovery
@@ -496,7 +495,7 @@ pub fn run_configure(
         .clone()
         .or(env_cfg)
         .or_else(default_config_path)
-        .unwrap_or_else(|| PathBuf::from(".chobits/config.json"));
+        .unwrap_or_else(|| PathBuf::from("/etc/chobits/config.json"));
 
     let existing_site = if target_path.is_file() {
         let raw = std::fs::read_to_string(&target_path)
@@ -629,7 +628,7 @@ pub fn run_configure(
         .clone()
         .or_else(|| existing_site.as_ref().map(|s| s.state_dir.clone()))
         .or_else(default_state_dir)
-        .unwrap_or_else(|| PathBuf::from(".chobits"));
+        .unwrap_or_else(|| PathBuf::from("/var/lib/chobits"));
     let existing_codex = existing_site
         .as_ref()
         .and_then(|s| s.worker_entries.iter().find(|e| e.name == "codex"));
@@ -903,6 +902,7 @@ pub fn run_configure(
     }
     site_obj.insert("features".into(), serde_json::to_value(&final_features)?);
     site_obj.insert("state_dir".into(), json!(state_dir));
+    site_obj.insert("workspaces_dir".into(), json!(workspaces_dir));
     site_obj.insert("http".into(), Value::Object(http_obj));
     if let Some(dir_url) = directory_url_opt {
         site_obj.insert("directory_url".into(), Value::String(dir_url));
@@ -919,7 +919,6 @@ pub fn run_configure(
         }
     }
     let mut workers_obj = Map::new();
-    workers_obj.insert("workspaces_dir".into(), json!(workspaces_dir));
     workers_obj.insert("entries".into(), serde_json::to_value(&entries)?);
     if let Some(existing) = existing_site.as_ref()
         && !existing.worker_local_owners.is_empty()
@@ -942,15 +941,7 @@ pub fn run_configure(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Creating directory {}", parent.display()))?;
     }
-    let is_toml = target_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
-    let formatted = if is_toml {
-        json_to_toml(&doc)
-    } else {
-        serde_json::to_string_pretty(&doc)? + "\n"
-    };
+    let formatted = serde_json::to_string_pretty(&doc)? + "\n";
     std::fs::write(&target_path, &formatted)
         .with_context(|| format!("Writing configuration to {}", target_path.display()))?;
 
@@ -1629,11 +1620,11 @@ mod tests {
                 OsString::from("chobits"),
                 OsString::from("configure"),
                 OsString::from("--admin"),
-                OsString::from("--config=/etc/chobits/config.toml"),
+                OsString::from("--config=/etc/chobits/config.json"),
             ])
             .unwrap(),
             CliCommand::Configure(ConfigureArgs {
-                config: Some(PathBuf::from("/etc/chobits/config.toml")),
+                config: Some(PathBuf::from("/etc/chobits/config.json")),
                 admin: true,
                 admins: Vec::new(),
                 ..ConfigureArgs::default()
@@ -1796,24 +1787,25 @@ mod tests {
     }
 
     #[test]
-    fn configure_wizard_writes_and_reloads_toml_when_extension_is_toml() {
+    fn configure_wizard_writes_and_reloads_json_config() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg_toml = dir.path().join("config.toml");
+        let cfg_json = dir.path().join("config.json");
         let args = ConfigureArgs {
-            config: Some(cfg_toml.clone()),
-            site_id: Some("toml-box".into()),
+            config: Some(cfg_json.clone()),
+            site_id: Some("json-box".into()),
             listen: Some("127.0.0.1:18788".into()),
-            state_dir: Some(dir.path().join("toml-state")),
+            state_dir: Some(dir.path().join("json-state")),
             codex_bin: Some("/usr/bin/mock-codex".into()),
             non_interactive: true,
             ..ConfigureArgs::default()
         };
         let mut out = Vec::new();
         run_configure(args, &mut Cursor::new(Vec::<u8>::new()), &mut out).unwrap();
-        let written = std::fs::read_to_string(&cfg_toml).unwrap();
-        assert!(written.contains("[site]"));
-        let loaded = Settings::load_from_path(Some(&cfg_toml)).unwrap();
-        assert_eq!(loaded.site().unwrap().site_id, "toml-box");
+        let written = std::fs::read_to_string(&cfg_json).unwrap();
+        assert!(written.contains("\"site\""));
+        assert!(written.contains("\"workspaces_dir\""));
+        let loaded = Settings::load_from_path(Some(&cfg_json)).unwrap();
+        assert_eq!(loaded.site().unwrap().site_id, "json-box");
     }
 
     #[test]
@@ -1928,11 +1920,11 @@ mod tests {
                 OsString::from("chobits"),
                 OsString::from("status"),
                 OsString::from("--json"),
-                OsString::from("--config=/etc/chobits/config.toml"),
+                OsString::from("--config=/etc/chobits/config.json"),
             ])
             .unwrap(),
             CliCommand::Status(StatusArgs {
-                config: Some(PathBuf::from("/etc/chobits/config.toml")),
+                config: Some(PathBuf::from("/etc/chobits/config.json")),
                 env_file: None,
                 json: true,
             })
@@ -1941,8 +1933,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sys_dir = dir.path().join("etc-chobits");
         std::fs::create_dir_all(&sys_dir).unwrap();
-        std::fs::write(sys_dir.join("chobits.json"), r#"{"site":{"id":"s-json"}}"#).unwrap();
-        std::fs::write(sys_dir.join("config.toml"), "[site]\nid = \"s-toml\"\n").unwrap();
+        std::fs::write(sys_dir.join("chobits.json"), r#"{"site":{"id":"ignored"}}"#).unwrap();
+        std::fs::write(sys_dir.join("config.toml"), "[site]\nid = \"ignored\"\n").unwrap();
+        assert_eq!(
+            resolve_active_config_path_with(
+                None,
+                |key| match key {
+                    "CHOBITS_SYSTEM_CONFIG_DIR" => Some(sys_dir.clone().into_os_string()),
+                    _ => None,
+                },
+                false,
+            ),
+            None
+        );
+        std::fs::write(sys_dir.join("config.json"), r#"{"site":{"id":"s-json"}}"#).unwrap();
         let resolved = resolve_active_config_path_with(
             None,
             |key| match key {
@@ -1951,6 +1955,6 @@ mod tests {
             },
             false,
         );
-        assert_eq!(resolved, Some(sys_dir.join("config.toml")));
+        assert_eq!(resolved, Some(sys_dir.join("config.json")));
     }
 }

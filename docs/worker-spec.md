@@ -86,8 +86,8 @@ Configuration resolves in order: environment variables -> JSON document at `CHOB
 | `CHOBITS_WORKER_ID` | `worker.id` | string | `"chobits-<harness>"` | Stable logical identifier recorded diagnostically on `/claim` and in `harness_binding`. |
 | `CHOBITS_WORKER_TOKEN` | `worker.token` | string \| null | `null` | Bearer token sent on all `/fed/v1/worker/*` HTTP requests. |
 | `CHOBITS_HARNESS_NAME` | `worker.harness_name` | string | `"<harness>"` | Harness name matched 1:1 against queued turns on `/claim`. |
-| `CHOBITS_STATE_DIR` | `worker.state_dir` | string \| null | `null` | Optional Site Server state directory; used to derive default `<state_dir>/workspaces` and automatically masked inside `bwrap`. |
-| `CHOBITS_WORKSPACES_DIR` | `worker.workspaces_dir` | string | `"<state_dir>/workspaces"` *(`<process_cwd>/.chobits/workspaces` if unset; exported from `site.workers.workspaces_dir` when managed)* | Always-derived absolute root directory under which per-Thread (`<studio_thread_id>`) and per-Conversation (`conv-<site>-<workspace_id>`) subdirectories are created; never falls back to bare process `cwd`. |
+| `CHOBITS_STATE_DIR` | `worker.state_dir` / `site.state_dir` | string | `"$XDG_DATA_HOME/chobits"` *(or `"/var/lib/chobits"` on system installs)* | Base state directory storing `<state_dir>/accounts/<harness>/<slot_id>/home` and default `<state_dir>/workspaces`; automatically masked inside `bwrap`. |
+| `CHOBITS_WORKSPACES_DIR` | `worker.workspaces_dir` / `site.workspaces_dir` | string | `"<state_dir>/workspaces"` | Always-derived absolute root directory under which per-Thread (`<studio_thread_id>`) and per-Conversation (`conv-<site>-<workspace_id>`) subdirectories are created; never falls back to bare process `cwd`. |
 | `CHOBITS_AGENT_PERMISSION` | `worker.permission` | string | `"full-access"` | Local fallback permission tier when `ClaimedTurn` permission is omitted; unknown values fail startup. |
 | `CHOBITS_HEARTBEAT_INTERVAL_MS` | `worker.heartbeat_interval_ms` | integer | `5000` | Maximum idle interval before sending an idle heartbeat `/checkpoint` (suppressed while a sealed batch awaits retry). |
 | `CHOBITS_POLL_INTERVAL_MS` | `worker.poll_interval_ms` | integer | `200` | Pause between `/claim` retries if server returns before `wait_ms`. |
@@ -596,9 +596,8 @@ Workers derive the Turn's working directory directly from server-authorized meta
 
 ```pseudocode
 function resolve_workspaces_root(config: WorkerConfig) -> Path:
-    raw = config.workspaces_dir                           // From CHOBITS_WORKSPACES_DIR or config file
-          ?? (config.state_dir + "/workspaces" if config.state_dir is set)
-          ?? (process_cwd + "/.chobits/workspaces")
+    raw = config.workspaces_dir                           // From CHOBITS_WORKSPACES_DIR or config.json
+          ?? (config.state_dir + "/workspaces")
     return canonical_absolute_path(raw)
 
 function slugify_workspace_key(key: string) -> string | Error:

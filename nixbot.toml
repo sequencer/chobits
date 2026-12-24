@@ -1,5 +1,5 @@
 # Per-repository configuration for Mic92/nixbot.
-# nixbot evaluates and builds `.#checks` (re-exporting all packages, container
-# closures/tarballs, CI publish checks, and NixOS VM integration tests in `flake.nix`).
+# nixbot evaluates and builds `.#checks` (re-exporting all packages, CI publish
+# assertions, and NixOS VM integration tests in `flake.nix`).
 attribute = "checks"
 effects_on_pull_requests = false

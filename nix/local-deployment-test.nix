@@ -5,7 +5,12 @@
 #   - Custom Unix user (`alice`) + zero-setup embedded SQLite storage (`<stateDir>/site.db`)
 #   - Runtime `environmentFile` (`CHOBITS_WORKER_TOKEN`) enforcement on worker HTTP endpoints
 #   - Local shared `chobits-directory` registration, discovery, and SQLite durability across restart
-{ pkgs, chobitsPkg, chobitsModule ? ./modules/chobits.nix }:
+{
+  pkgs,
+  chobitsPkg,
+  workersPkg,
+  chobitsModule,
+}:
 
 pkgs.testers.runNixOSTest {
   name = "chobits-local-deployment";
@@ -27,10 +32,6 @@ pkgs.testers.runNixOSTest {
       group = "users";
     };
 
-    environment.etc."chobits/site.json".text = builtins.toJSON {
-      site.http.max_body_bytes = 4096;
-    };
-
     services.chobits-directory = {
       enable = true;
       package = chobitsPkg;
@@ -44,9 +45,7 @@ pkgs.testers.runNixOSTest {
       siteId = "workstation";
       directoryUrl = "http://127.0.0.1:8700";
       environmentFile = "/etc/chobits/local.env";
-      extraEnvironment = {
-        CHOBITS_CONFIG_FILE = "/etc/chobits/site.json";
-      };
+      settings.site.http.max_body_bytes = 4096;
     };
   };
 
@@ -132,8 +131,7 @@ pkgs.testers.runNixOSTest {
     )
     assert st_map == 200, st_map
     workstation.succeed(
-        "${chobitsPkg}/bin/chobits configure --config /etc/chobits/site.json "
-        "--domain workstation --state-dir /var/lib/chobits --admin owner --non-interactive"
+        "runuser -u alice -- ${chobitsPkg}/bin/chobits configure --admin owner --non-interactive"
     )
 
     # Register and publish a local correspondent to the shared directory.
@@ -179,9 +177,9 @@ pkgs.testers.runNixOSTest {
     assert status == 200
     assert [r["address"] for r in discovered["resources"]] == ["assistant@workstation"], discovered
 
-    # Phase 3 check 1 & 2: Embedded console HTML on proxy socket, TCP human-route 404 isolation.
+    # Phase 3 check 1 & 2: Bundled Studio SPA HTML on proxy socket, TCP human-route 404 isolation.
     html = workstation.succeed(f"curl -fsS --unix-socket {PROXY_SOCK} http://localhost/")
-    assert "Chobits Console" in html, html[:200]
+    assert "Chobits Studio" in html and "bundle not mounted" not in html, html[:200]
     status, wk_snap = http_call(
         "GET",
         "http://localhost/fed/v1/local/workers",
@@ -238,7 +236,7 @@ pkgs.testers.runNixOSTest {
         "${chobitsPkg}/bin/chobits configure --non-interactive "
         "--config /tmp/solo.json --domain solo --listen 127.0.0.1:18787 "
         "--state-dir /tmp/solo-state --codex-bin /tmp/mock-codex "
-        "--codex-wrapper ${pkgs.chobits-workers}/bin/codex-chan"
+        "--codex-wrapper ${workersPkg}/bin/codex-chan"
     )
     workstation.succeed("test -f /tmp/solo.json")
 
@@ -256,7 +254,7 @@ pkgs.testers.runNixOSTest {
     workstation.wait_until_succeeds(f"test -S {SOLO_SOCK}", timeout=15)
 
     solo_html = workstation.succeed(f"curl -fsS --unix-socket {SOLO_SOCK} http://localhost/")
-    assert "Chobits Console" in solo_html, solo_html[:200]
+    assert "Chobits Studio" in solo_html and "bundle not mounted" not in solo_html, solo_html[:200]
 
     _, mapped_owner = http_call(
         "POST",

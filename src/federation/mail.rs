@@ -823,14 +823,9 @@ impl FederationEngine {
                 )));
             }
 
-            let temp = if let Some(ref sd) = self.config.state_dir {
-                let st_dir = sd.join("staging");
-                let _ = std::fs::create_dir_all(&st_dir);
-                tempfile::NamedTempFile::new_in(st_dir)
-            } else {
-                tempfile::NamedTempFile::new()
-            }
-            .map_err(|e| {
+            let st_dir = self.blobs.staging_root();
+            let _ = std::fs::create_dir_all(st_dir);
+            let temp = tempfile::NamedTempFile::new_in(st_dir).map_err(|e| {
                 FedError::Internal(anyhow::anyhow!("Create temp peer staging file: {e}"))
             })?;
 

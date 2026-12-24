@@ -219,7 +219,7 @@ impl SiteConfig {
                 return parent.to_path_buf();
             }
         }
-        PathBuf::from(".chobits")
+        crate::config::default_state_dir().unwrap_or_else(|| PathBuf::from("/var/lib/chobits"))
     }
 
     pub fn effective_workspaces_dir(&self) -> PathBuf {
@@ -263,26 +263,9 @@ fn resolve_default_storage_config(config: &SiteConfig) -> BlobStorageConfig {
     if trimmed == ":memory:" || trimmed == "sqlite::memory:" {
         return BlobStorageConfig::Memory;
     }
-    if let Some(kp) = &config.key_path
-        && let Some(dir) = state_dir_from_key_path(kp)
-    {
-        return BlobStorageConfig::Fs {
-            root: dir.join("blobs"),
-        };
+    BlobStorageConfig::Fs {
+        root: config.effective_state_dir().join("blobs"),
     }
-    let raw_db = trimmed
-        .strip_prefix("sqlite://")
-        .or_else(|| trimmed.strip_prefix("sqlite:"))
-        .unwrap_or(trimmed);
-    let db_path = std::path::Path::new(raw_db);
-    if let Some(parent) = db_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        return BlobStorageConfig::Fs {
-            root: parent.join(format!("{}.blobs", config.site_id)),
-        };
-    }
-    BlobStorageConfig::Memory
 }
 
 /// Site-scoped federation engine: owns this site's SQLite access, ML-DSA-44 identity,

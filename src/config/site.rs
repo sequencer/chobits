@@ -86,7 +86,6 @@ pub struct SiteSettings {
     pub worker_entries: Vec<ManagedWorkerSpec>,
     pub default_codex_bin: Option<String>,
     pub default_omp_bin: Option<String>,
-    pub default_omp_session_dir: Option<PathBuf>,
     pub default_worker_permission: Option<String>,
     pub default_codex_sandbox: Option<String>,
     pub default_codex_approval_policy: Option<String>,
@@ -237,7 +236,7 @@ impl Settings {
             .site
             .state_dir
             .clone()
-            .unwrap_or_else(|| ".chobits".into());
+            .unwrap_or_else(|| "/var/lib/chobits".into());
         let runtime_dir: PathBuf = self
             .site
             .runtime_dir
@@ -260,7 +259,6 @@ impl Settings {
             .unwrap_or_else(|| runtime_dir.join("admin.sock"));
         let workspaces_dir: PathBuf = self
             .site
-            .workers
             .workspaces_dir
             .clone()
             .unwrap_or_else(|| state_dir.join("workspaces"));
@@ -462,7 +460,6 @@ impl Settings {
             worker_entries,
             default_codex_bin: self.worker.codex.binary.trimmed_string(),
             default_omp_bin: self.worker.omp.binary.trimmed_string(),
-            default_omp_session_dir: self.worker.omp.session_dir.clone(),
             default_worker_permission,
             default_codex_sandbox: self.worker.codex.sandbox.trimmed_string(),
             default_codex_approval_policy: self.worker.codex.approval_policy.trimmed_string(),

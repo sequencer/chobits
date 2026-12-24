@@ -381,7 +381,7 @@ function recover_lost_session(attempt: Attempt, turn: Turn, req: SessionLostChec
 
 ### 2.1 Unified Listener Separation & Request Authentication
 
-Chobits enforces one unified authentication model in all environments (with no separate `local` vs. `federation` mode) and decouples SPIFFE cross-site peering (`spiffe.socket` / `spiffe.tls`) from HTTP human authentication. Human access requires an OIDC frontend. The server requires a non-empty worker token at startup. See [the runtime configuration](containers-and-ci.md#worker-token) for supported sources.
+Chobits enforces one unified authentication model in all environments (with no separate `local` vs. `federation` mode) and decouples SPIFFE cross-site peering (`spiffe.socket` / `spiffe.tls`) from HTTP human authentication. Human access requires an OIDC frontend. The server requires a non-empty worker token at startup. See [the runtime configuration](deployment-and-ci.md#worker-token) for supported sources.
 
 - **Human/Studio Proxy Listeners (`site.http.proxy_listen_addr` + `site.http.trusted_proxies` and/or `site.http.proxy_socket` / `CHOBITS_PROXY_SOCKET`, default `<runtime_dir>/proxy/http.sock`):** Exclusively serve Studio UI, human API routes, `POST /fed/v1/users/map`, and operator probes (`/fed/v1/health`, `/fed/v1/ready`, `/fed/v1/version`). On TCP `proxy_listen_addr`, requests are **default-deny** and gated strictly by the actual socket peer IP against `site.http.trusted_proxies` (`X-Forwarded-*` headers are ignored for trust). Both proxy transports require single non-empty `X-Auth-Issuer` and `X-Auth-Subject` headers without control characters (rejecting duplicate headers, `X-Chobits-Actor`, and `Connection: x-auth-*` hop-by-hop smuggling with `400 Bad Request`). Reverse proxies MUST strip any client-supplied `x-chobits-*` and `x-auth-*` headers before forwarding.
 - **Worker & Agent TCP Listener (`site.http.listen_addr`, default `127.0.0.1:8787`):** Exclusively serves `GET /fed/v1/health`, `GET /fed/v1/ready`, `GET /fed/v1/version`, `GET /fed/v1/site`, `/fed/v1/worker/*` (authenticated by constant-time `CHOBITS_WORKER_TOKEN` / `CHOBITS_WORKER_TOKEN_FILE`), and the 3 read-only per-turn `agent_token` routes (`GET /fed/v1/discover`, `GET /fed/v1/threads/{id}`, `GET /fed/v1/blobs/{sha256}`). It NEVER accepts `x-auth-*` headers or exposes Studio/human mutation routes.
@@ -2359,7 +2359,7 @@ function clear_dead_managed_worker_claims(harness: string?, now: Timestamp):
             materialize_expired_state(scope = harness(reg.harness), now)
 
 function recover_on_startup(now: Timestamp):
-    purge_directory_contents(state_dir + "/staging")   // Remove interrupted private blob staging artifacts
+    purge_directory_contents(blobs_staging_root)       // Remove interrupted private blob staging artifacts (<blobs_root>/.staging)
     atomic_transaction:
         reconcile_all_worker_policy_states(now)        // Bump worker_policy_version if worker/site config changed while offline
         if site.workers.managed:
@@ -2382,10 +2382,10 @@ Chobits separates persistent state, ephemeral runtime sockets, and configuration
 
 | Role | CLI / Env / Config | User Default (XDG) | NixOS Default | Contents & Permissions |
 |---|---|---|---|---|
-| **Config** | `--config` / `CHOBITS_CONFIG_FILE` | `$XDG_CONFIG_HOME/chobits/config.{toml,json}` | `/etc/chobits` | Non-secret site/worker configuration (`deny_unknown_fields`). |
-| **Persistent State** | `--state-dir` / `CHOBITS_STATE_DIR` / `site.state_dir` | `$XDG_DATA_HOME/chobits` (fallback `.chobits`) | `/var/lib/chobits` | `site.db` (+ `-wal`/`-shm`), `blobs/` (when `storage.backend = "fs"`), `staging/` (`0700`, purged on startup), `credentials/`, and default `workspaces/`. |
-| **Credentials** | `<state_dir>/credentials/` | `<state_dir>/credentials/` | `/var/lib/chobits/credentials/` | Directory `0700`; contains `site-ml-dsa-44.key` (`0600`) and auto-generated `worker-token` (`0600`, created only if `CHOBITS_WORKER_TOKEN` / `worker.token` is unset). |
-| **Workspaces** | `CHOBITS_WORKSPACES_DIR` / `site.workers.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/chobits/workspaces` | Per-thread/conversation working trees (`<workspaces_dir>/<slug>`, `0700`). |
+| **Config** | `--config` / `CHOBITS_CONFIG_FILE` | `$XDG_CONFIG_HOME/chobits/config.json` | `/etc/chobits/config.json` | Non-secret site/worker JSON configuration (`deny_unknown_fields`). |
+| **Persistent State** | `--state-dir` / `CHOBITS_STATE_DIR` / `site.state_dir` | `$XDG_DATA_HOME/chobits` | `/var/lib/chobits` | `site.db` (+ `-wal`/`-shm`), `blobs/` (with `blobs/.staging/` purged on startup when `storage.backend = "fs"`), `credentials/`, `workspaces/`, and worker `accounts/`. |
+| **Credentials** | `<state_dir>/credentials/` | `<state_dir>/credentials/` | `/var/lib/chobits/credentials/` | Directory `0700`; contains `site-ml-dsa-44.key` (`0600`). |
+| **Workspaces** | `CHOBITS_WORKSPACES_DIR` / `site.workspaces_dir` | `<state_dir>/workspaces` | `/var/lib/chobits/workspaces` | Per-thread/conversation working trees (`<workspaces_dir>/<slug>`, `0700`). |
 | **Runtime** | `--runtime-dir` / `CHOBITS_RUNTIME_DIR` / `site.runtime_dir` | `$XDG_RUNTIME_DIR/chobits` (fallback `<state_dir>/run`) | `/run/chobits` | Ephemeral runtime artifacts and `proxy/` (`0750` or `2750` with proxy group) hosting `http.sock` (`0660`, default `CHOBITS_PROXY_SOCKET` / `site.http.proxy_socket`). |
 
 - **Sandbox masking contract:** Under `workspace-write` and `read-only` tiers, `bubblewrap` masks `<state_dir>`, `<workspaces_dir>`, `/run/spire`, `/run/openbao`, `/run/chobits`, `<runtime_dir>` (or `<runtime_dir>/proxy` if `<runtime_dir>` is a broad root), and `proxy_socket`'s parent directory with `--tmpfs`, then re-binds only the active `<turn_working_dir>` last. Masking MUST never mount `--tmpfs` over broad shared roots (`/`, `/run`, `/run/user`, `/tmp`, `/home`, `/var`, `$HOME`, `$XDG_RUNTIME_DIR`, `$XDG_STATE_HOME`, `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME`).

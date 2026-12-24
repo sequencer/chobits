@@ -1,6 +1,6 @@
 # Example Workload: WebAuthn Authentication with Kanidm, oauth2-proxy, and Caddy (NixOS)
 
-Chobits ships as a decoupled application server (`nixosModules.chobits` / `site-system-closure`) and worker fleet (`nixosModules.worker` / `worker-system-closure`). It does not bundle an opinionated ingress proxy or identity provider; instead, any OIDC-capable reverse proxy may sit in front of Chobits' human proxy listener.
+Chobits ships as a decoupled application server (`nixosModules.chobits` / `chobits-site-package`) and worker fleet (`nixosModules.worker` / `chobits-worker-package`). It does not bundle an opinionated ingress proxy or identity provider; instead, any OIDC-capable reverse proxy may sit in front of Chobits' human proxy listener.
 
 This document provides a complete, CI-tested **example NixOS workload** composing standard `nixpkgs` modules (`services.kanidm`, `services.oauth2-proxy`, and `services.caddy`) with `services.chobits`.
 
@@ -139,12 +139,11 @@ in
     '';
   };
 
-  # 4. Decoupled Chobits site server (starts with 0 site admins; grant via console after first OIDC login)
+  # 4. Decoupled Chobits site server (serves bundled Studio automatically; grant admins via console after first OIDC login)
   services.chobits = {
     enable = true;
     siteId = "team-a.example.com";
     workerTokenFile = "/run/secrets/chobits-worker-token";
-    studioDist = "${pkgs.chobits-studio}/share/chobits/studio";
   };
 }
 ```
@@ -152,25 +151,26 @@ in
 After Alice logs into Studio once via Kanidm, grant site administrator privileges from the machine console (fuzzy-search multi-select TUI over registered accounts, no raw OIDC `sub` UUID required):
 
 ```sh
-sudo -u chobits chobits configure --admin --domain team-a.example.com --state-dir /var/lib/chobits
+sudo -u chobits chobits configure --admin
 ```
 
 ---
 
-## 2. Connecting to an Existing Remote Kanidm IdP or `systemd-nspawn` Site Container
+## 2. Connecting to a Remote Kanidm IdP or Remote Ingress Proxy
 
 - **Central / Remote Kanidm IdP:** Skip `services.kanidm` and the `${idpDomain}` Caddy virtual host on the Chobits node. Register a dedicated OAuth2 client (for example `chobits-canary`) on your central Kanidm server and point `services.oauth2-proxy.oidcIssuerUrl` and Caddy's `X-Auth-Issuer` header at `https://id.team.example.com/oauth2/openid/chobits-canary`.
-- **Proxying into a `systemd-nspawn` Site Container:** If Caddy runs on the host (or in a separate ingress container) and `chobits` runs inside `site-system-closure`, either bind-mount `/run/chobits/proxy` into Caddy's mount namespace or enable the dedicated TCP proxy listener in `/etc/chobits/config.toml` inside the site container:
+- **Proxying over a Dedicated Network / WireGuard Interface:** If your OIDC reverse proxy runs on a separate gateway host, disable the local Unix proxy socket and enable the dedicated TCP proxy listener gated strictly by `trustedProxies`:
 
-```toml
-[site]
-id = "team-a.example.com"
-
-[site.http]
-listen_addr = "0.0.0.0:8787"
-enable_proxy_socket = false
-proxy_listen_addr = "10.233.1.2:8789"
-trusted_proxies = ["10.233.1.1/32"]
+```nix
+services.chobits = {
+  enable = true;
+  siteId = "team-a.example.com";
+  enableProxySocket = false;
+  proxyListenAddress = "10.233.1.2";
+  proxyPort = 8789;
+  trustedProxies = [ "10.233.1.1/32" ];
+  workerTokenFile = "/run/secrets/chobits-worker-token";
+};
 ```
 
-Verify readiness inside the site container with `chobits status --json`, and manage site admins from the container console via `chobits configure --admin`.
+Verify readiness on the site host with `chobits status --json`, and manage site admins from the console via `chobits configure --admin`.

@@ -506,18 +506,12 @@ pub fn resolve_omp_binary(cfg: &WorkerConfig) -> String {
         .unwrap_or_else(|| "omp".to_owned())
 }
 
-pub fn resolve_omp_session_dir(cfg: &WorkerConfig) -> String {
-    if let Some(raw) = trimmed_non_empty_env("CHOBITS_OMP_SESSION_DIR")
-        .or_else(|| nested_cfg_str(cfg, "omp", "session_dir").map(|s| s.trim().to_owned()))
-        .filter(|s| !s.is_empty())
-    {
-        return expand_user(&raw).to_string_lossy().into_owned();
-    }
+pub fn default_omp_session_dir() -> String {
     let agent_dir = non_empty_env("OMP_CODING_AGENT_DIR")
         .or_else(|| non_empty_env("PI_CODING_AGENT_DIR"))
         .unwrap_or_else(|| "~/.omp/agent".to_owned());
     expand_user(&agent_dir)
-        .join("chobits-sessions")
+        .join("sessions")
         .to_string_lossy()
         .into_owned()
 }
@@ -1068,7 +1062,7 @@ impl OmpWorkerAdapter {
         warm_pool: Option<Arc<WarmSessionPool<OmpRpcProcess>>>,
     ) -> Self {
         let resolved_session_dir =
-            session_dir.unwrap_or_else(|| resolve_omp_session_dir(&cfg));
+            session_dir.unwrap_or_else(default_omp_session_dir);
         let harness_name = cfg.harness_name.clone();
         Self {
             cfg,
@@ -1162,7 +1156,7 @@ impl OmpWorkerAdapter {
         if no_session {
             raw_cmd.push("--no-session".to_owned());
         } else if let Some(slot_home) = active_slot_home {
-            let slot_sessions = slot_home.join("sessions");
+            let slot_sessions = slot_home.join(".omp").join("agent").join("sessions");
             fs::create_dir_all(&slot_sessions)?;
             raw_cmd.push("--session-dir".to_owned());
             raw_cmd.push(slot_sessions.to_string_lossy().into_owned());
@@ -1216,7 +1210,7 @@ impl OmpWorkerAdapter {
                 env.insert("OMP_CODING_AGENT_DIR".to_owned(), agent_dir_str.clone());
                 env.insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str);
             }
-            let auth_file = slot_home.join("auth.json");
+            let auth_file = agent_dir.join("auth.json");
             if let Ok(raw_auth) = fs::read_to_string(&auth_file)
                 && let Ok(Value::Object(auth_map)) = serde_json::from_str::<Value>(&raw_auth)
             {
@@ -1248,7 +1242,12 @@ impl OmpWorkerAdapter {
         Ok(OmpRpcProcess::new(proc))
     }
 
-    fn switch_to_session(&self, child: &OmpRpcProcess, bound_sid: &str) -> Result<(String, String)> {
+    fn switch_to_session(
+        &self,
+        child: &OmpRpcProcess,
+        bound_sid: &str,
+        active_slot_home: Option<&Path>,
+    ) -> Result<(String, String)> {
         let use_path = bound_sid.ends_with(".jsonl") || bound_sid.contains(std::path::MAIN_SEPARATOR);
         let mut payload = Map::new();
         if use_path {
@@ -1260,10 +1259,13 @@ impl OmpWorkerAdapter {
         let data = match child.rpc("switch_session", Some(&payload), timeout) {
             Ok(d) => d,
             Err(err) => {
-                // If server requires sessionPath rather than sessionId, try matching file in session_dir.
+                // If server requires sessionPath rather than sessionId, try matching file in active session dir.
                 let is_rpc_err = err.downcast_ref::<OmpRpcError>().is_some();
                 if !use_path && is_rpc_err && !is_missing_session_error(&err.to_string()) {
-                    if let Some(candidate) = find_session_file_in_dir(&self.session_dir, bound_sid) {
+                    let search_dir = active_slot_home
+                        .map(|h| h.join(".omp").join("agent").join("sessions").to_string_lossy().into_owned())
+                        .unwrap_or_else(|| self.session_dir.clone());
+                    if let Some(candidate) = find_session_file_in_dir(&search_dir, bound_sid) {
                         let mut path_payload = Map::new();
                         path_payload.insert("sessionPath".to_owned(), Value::String(candidate));
                         child.rpc("switch_session", Some(&path_payload), timeout)?
@@ -1988,7 +1990,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
             if child.active_session_id().as_deref() == Some(bound_sid.as_str()) {
                 guard.session_id = bound_sid.clone();
             } else {
-                match self.switch_to_session(&child, &bound_sid) {
+                match self.switch_to_session(&child, &bound_sid, active_slot_home.as_deref()) {
                     Ok((resumed_sid, resumed_file)) => {
                         guard.session_id = resumed_sid;
                         child.set_active_session_id(Some(guard.session_id.clone()));
@@ -2177,7 +2179,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 }
             };
             guard.replace_child(Some(cand.clone()));
-            match self.switch_to_session(&cand, &bound_sid) {
+            match self.switch_to_session(&cand, &bound_sid, active_slot_home.as_deref()) {
                 Ok((_, parent_sfile)) => {
                     guard.parent_session_file = (!parent_sfile.is_empty()).then_some(parent_sfile);
                     loaded_parent = true;
@@ -2451,14 +2453,13 @@ impl HarnessAdapter for OmpWorkerAdapter {
             WorkerError::Config(format!("Failed creating omp agent auth dir: {e}"))
         })?;
         let _ = fs::set_permissions(&agent_dir, fs::Permissions::from_mode(0o700));
-        for target in [slot_home.join("auth.json"), agent_dir.join("auth.json")] {
-            fs::write(&target, &serialized).map_err(|e| {
-                WorkerError::Config(format!("Failed writing omp credential file: {e}"))
-            })?;
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).map_err(|e| {
-                WorkerError::Config(format!("Failed setting 0600 on omp credential file: {e}"))
-            })?;
-        }
+        let target = agent_dir.join("auth.json");
+        fs::write(&target, &serialized).map_err(|e| {
+            WorkerError::Config(format!("Failed writing omp credential file: {e}"))
+        })?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            WorkerError::Config(format!("Failed setting 0600 on omp credential file: {e}"))
+        })?;
         Ok(())
     }
 

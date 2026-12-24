@@ -338,7 +338,6 @@ pkgs.testers.runNixOSTest {
         security.pki.certificateFiles = [ nodes.acme.test-support.acme.caCert ];
 
         environment.systemPackages = [
-          pkgs.chobits
           pkgs.chromium
           pkgs.curl
           pkgs.jq
@@ -511,12 +510,11 @@ EOF
           };
         };
 
-        # 4. Decoupled Chobits application server
+        # 4. Decoupled Chobits application server (uses wrapped CHOBITS_STUDIO_DIST by default)
         services.chobits = {
           enable = true;
           siteId = "test-site";
           workerTokenFile = "/etc/chobits/credentials/worker-token";
-          studioDist = "${pkgs.chobits-studio}/share/chobits/studio";
         };
 
         systemd.services = {

@@ -2227,7 +2227,6 @@ exit 1
 
         let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
-        cfg.accounts_dir = Some(dir.path().join("accounts").to_string_lossy().into_owned());
 
         let api = MockAccountApi::new();
         let adapter = Arc::new(FakeLoginAdapter {

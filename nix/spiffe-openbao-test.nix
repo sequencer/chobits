@@ -5,7 +5,14 @@
 #   - Standalone `chobits-bao-mcp` daemon holding the OpenBao identity (`siteB` worker configures MCP URL only)
 #   - `bubblewrap` sandbox isolation (`/run/spire` & `/run/openbao` masked; secret env vars scrubbed)
 #   - Dual human approval gates: Chobits `fed_holds` (Gate 1) + OpenBao `control_group` -> IM (Gate 2)
-{ pkgs, chobitsPkg, chobitsModule ? ./modules/chobits.nix, baoModule ? ./modules/bao.nix }:
+{
+  pkgs,
+  chobitsPkg,
+  workersPkg,
+  chobitsModule,
+  workerModule,
+  baoModule,
+}:
 
 let
   trustDomain = "chobits.internal";
@@ -311,8 +318,20 @@ EOF
     };
   };
 
-  mkChobitsSite = { siteId, hostName, codexWorkers }: { ... }: {
-    imports = [ chobitsModule (sshAgentModule hostName) ];
+  mkChobitsSite =
+    {
+      siteId,
+      hostName,
+      harnessName,
+      mcpServers ? [ ],
+    }:
+    { ... }:
+    {
+      imports = [
+        chobitsModule
+        workerModule
+        (sshAgentModule hostName)
+      ];
 
     environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 pkgs.spire.agent ];
 
@@ -353,12 +372,12 @@ EOF
       mode = "0400";
     };
 
+    systemd.tmpfiles.rules = [
+      "d /var/tmp/mock-codex 0700 chobits chobits -"
+    ];
+
     # Start workers once, after the test has registered the SPIRE identities.
-    systemd.services = pkgs.lib.mapAttrs' (name: _: pkgs.lib.nameValuePair "chobits-codex-${name}" {
-      wantedBy = pkgs.lib.mkForce [ ];
-    }) codexWorkers // {
-      spire-agent.unitConfig.ConditionPathExists = "/var/lib/spire/trust_bundle.pem";
-    };
+    systemd.services.spire-agent.unitConfig.ConditionPathExists = "/var/lib/spire/trust_bundle.pem";
 
     services.chobits = {
       enable = true;
@@ -379,17 +398,35 @@ EOF
         autoAcceptPeers = [ "spiffe://${trustDomain}/site/site-a" ];
       };
 
-      codexWorkers = pkgs.lib.mapAttrs (
-        _: w:
-        {
-          codexPackage = null;
-          codexBin = "${mockCodex}/bin/mock-codex";
-          extraPackages = [ pkgs.python3 ];
-          renewIntervalMs = 200;
-          pollIntervalMs = 150;
-        }
-        // w
-      ) codexWorkers;
+      worker = {
+        enable = true;
+        workersPackage = workersPkg;
+        instances = [ ];
+        harnessPackages = [ mockCodex ];
+        extraEnvironment = {
+          CHOBITS_CODEX_BIN = "${mockCodex}/bin/mock-codex";
+          CODEX_HOME = "/var/tmp/mock-codex";
+        };
+      };
+
+      settings = {
+        worker =
+          {
+            harness_name = harnessName;
+            poll_interval_ms = 150;
+          }
+          // pkgs.lib.optionalAttrs (mcpServers != [ ]) {
+            mcp.servers = mcpServers;
+          };
+        sandbox = {
+          bwrap_bin = "${pkgs.bubblewrap}/bin/bwrap";
+          mask_paths = [
+            "/run/spire"
+            "/run/openbao"
+          ];
+          harness_state_dirs = [ "/var/tmp/mock-codex" ];
+        };
+      };
     };
   };
 in
@@ -528,12 +565,7 @@ pkgs.testers.runNixOSTest {
     siteA = mkChobitsSite {
       siteId = "site-a";
       hostName = "siteA";
-      codexWorkers = {
-        planner = {
-          harnessName = "codex-planner";
-          sandboxIsolateSpire = true;
-        };
-      };
+      harnessName = "codex-planner";
     };
 
     siteB = { ... }: {
@@ -542,13 +574,14 @@ pkgs.testers.runNixOSTest {
         (mkChobitsSite {
           siteId = "site-b";
           hostName = "siteB";
-          codexWorkers = {
-            deploy = {
-              harnessName = "codex-deploy";
-              sandboxIsolateSpire = true;
-              mcpServers.chobits_bao.url = "http://127.0.0.1:8792/mcp";
-            };
-          };
+          harnessName = "codex-deploy";
+          mcpServers = [
+            {
+              name = "chobits_bao";
+              url = "http://127.0.0.1:8792/mcp";
+              tool_timeout_secs = 210;
+            }
+          ];
         })
       ];
 
@@ -812,8 +845,8 @@ pkgs.testers.runNixOSTest {
       control.succeed("bao audit enable http uri=http://127.0.0.1:8791/bao/audit hmac_accessor=false")
 
       for vm, units in [
-          (siteA, ["chobits.service", "chobits-codex-planner.service"]),
-          (siteB, ["chobits.service", "chobits-bao-mcp.service", "chobits-codex-deploy.service"]),
+          (siteA, ["chobits.service", "chobits-worker@codex.service"]),
+          (siteB, ["chobits.service", "chobits-bao-mcp.service", "chobits-worker@codex.service"]),
       ]:
           vm.succeed(f"systemctl reset-failed {' '.join(units)} || true")
           vm.succeed(f"systemctl restart {' '.join(units)}")
@@ -821,6 +854,8 @@ pkgs.testers.runNixOSTest {
               vm.wait_for_unit(u)
           vm.wait_for_open_port(8787)
           vm.wait_for_open_port(8788)
+          vm.wait_for_file("/run/chobits/proxy/http.sock")
+          vm.wait_for_file("/run/chobits/admin.sock")
       siteB.wait_for_open_port(8792)
       print("  [ok] All SPIFFE-authenticated services came up")
 
