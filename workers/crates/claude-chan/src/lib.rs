@@ -554,8 +554,9 @@ fn epoch_to_iso(raw: i64) -> Option<String> {
     Some(format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
 }
 
-/// Parse a Claude Code `published-*.json` model catalog wrapper (`documentBytes` base64 JSON)
-/// or raw decoded catalog JSON into [`HarnessModelSpec`] records.
+/// Parse a Claude Code model catalog into [`HarnessModelSpec`] records. Accepts the per-account
+/// `<account>-cc.json` cache (`catalog.{config,state}`), the `published-*.json` wrapper
+/// (`documentBytes` base64 JSON) and raw decoded catalog JSON (`surfaces.cc`).
 pub fn parse_claude_model_catalog_json(val: &Value) -> Vec<HarnessModelSpec> {
     let decoded_storage: Value;
     let doc = if let Some(b64) = val.get("documentBytes").and_then(Value::as_str) {
@@ -571,29 +572,29 @@ pub fn parse_claude_model_catalog_json(val: &Value) -> Vec<HarnessModelSpec> {
         val
     };
 
-    let Some(cc) = doc
-        .get("surfaces")
-        .and_then(Value::as_object)
-        .and_then(|s| s.get("cc").or_else(|| s.get("claude_code")))
-        .and_then(Value::as_object)
-    else {
-        return Vec::new();
+    let (config, state) = if let Some(catalog) = doc.get("catalog") {
+        if catalog.get("surface").and_then(Value::as_str) != Some("cc") {
+            return Vec::new();
+        }
+        (catalog.get("config"), catalog.get("state"))
+    } else {
+        let cc = doc
+            .get("surfaces")
+            .and_then(|s| s.get("cc").or_else(|| s.get("claude_code")));
+        (
+            cc.and_then(|c| c.get("model_selector_config")?.get(0)),
+            cc.and_then(|c| c.get("model_selector_state")?.get(0)),
+        )
     };
 
-    let default_model_id = cc
-        .get("model_selector_state")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+    let default_model_id = state
         .and_then(|st| st.get("model"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let mut default_effort_by_model: HashMap<String, String> = HashMap::new();
-    if let Some(thinking_arr) = cc
-        .get("model_selector_state")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+    if let Some(thinking_arr) = state
         .and_then(|st| st.get("thinking_by_model"))
         .and_then(Value::as_array)
     {
@@ -610,20 +611,13 @@ pub fn parse_claude_model_catalog_json(val: &Value) -> Vec<HarnessModelSpec> {
         }
     }
 
-    let Some(models_arr) = cc
-        .get("model_selector_config")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+    let Some(models_arr) = config
         .and_then(|cfg| cfg.get("models"))
         .and_then(Value::as_array)
     else {
         return Vec::new();
     };
 
-    let fallback_efforts: Vec<String> = VALID_CLAUDE_EFFORTS
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -631,6 +625,9 @@ pub fn parse_claude_model_catalog_json(val: &Value) -> Vec<HarnessModelSpec> {
         let Some(obj) = item.as_object() else {
             continue;
         };
+        if obj.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let Some(id) = obj
             .get("id")
             .and_then(Value::as_str)
@@ -684,9 +681,6 @@ pub fn parse_claude_model_catalog_json(val: &Value) -> Vec<HarnessModelSpec> {
                 .map(ToOwned::to_owned)
                 .collect();
         }
-        if efforts.is_empty() {
-            efforts = fallback_efforts.clone();
-        }
 
         let default_reasoning_effort = runtime
             .and_then(|rt| rt.get("default_effort"))
@@ -694,8 +688,7 @@ pub fn parse_claude_model_catalog_json(val: &Value) -> Vec<HarnessModelSpec> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| default_effort_by_model.get(&key).cloned())
-            .or_else(|| Some("medium".to_owned()));
+            .or_else(|| default_effort_by_model.get(&key).cloned());
 
         let is_default = default_model_id.is_some_and(|d| d.eq_ignore_ascii_case(id));
         out.push(HarnessModelSpec {
@@ -776,12 +769,14 @@ fn discover_models_from_claude_dir(claude_dir: &Path) -> Vec<HarnessModelSpec> {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
-            name.starts_with("published-")
-                && name.ends_with(".json")
-                && name != "published-floor.json"
+            name.ends_with("-cc.json")
+                || (name.starts_with("published-")
+                    && name.ends_with(".json")
+                    && name != "published-floor.json")
         })
         .collect();
-    candidates.sort();
+    // Newest cache wins: file names are account hashes and do not order by age.
+    candidates.sort_by_cached_key(|p| (fs::metadata(p).and_then(|m| m.modified()).ok(), p.clone()));
     for path in candidates.into_iter().rev() {
         if let Ok(raw) = fs::read_to_string(&path)
             && let Ok(val) = serde_json::from_str::<Value>(&raw)
@@ -5795,5 +5790,51 @@ time.sleep(10)
         assert_eq!(rep.health, SlotHealth::Ready);
         assert!((rep.remaining_pct - 70.0).abs() < 0.1);
         assert!(rep.quota_hint.as_deref().unwrap_or("").contains("5h: 70% left"));
+    }
+
+    #[test]
+    fn account_model_catalog_cache_is_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache").join("model-catalog");
+        fs::create_dir_all(&cache).unwrap();
+        let doc = json!({
+            "version": 2,
+            "catalog": {
+                "surface": "cc",
+                "config": {
+                    "id": "cc",
+                    "models": [
+                        {"id": "claude-fable-5-2", "name": "Fable 5.2"},
+                        {
+                            "id": "claude-opus-5-6",
+                            "name": "Opus 5.6",
+                            "runtime": {"effort_levels": ["low", "max"], "default_effort": "low"}
+                        },
+                        {"id": "claude-sonnet-4-6", "name": "Sonnet 4.6", "disabled": true}
+                    ]
+                },
+                "state": {
+                    "model": "claude-opus-5-6",
+                    "thinking_by_model": [
+                        {"id": "claude-fable-5-2", "thinking": {"type": "effort", "effort": "high"}}
+                    ]
+                }
+            }
+        });
+        fs::write(cache.join("0a1b-cc.json"), doc.to_string()).unwrap();
+        fs::write(cache.join("0a1b-cc.badges.json"), "{}").unwrap();
+        fs::write(cache.join("published-floor.json"), r#"{"version":1}"#).unwrap();
+
+        let models = discover_models_from_claude_dir(dir.path());
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["claude-fable-5-2", "claude-opus-5-6"]);
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+        // Efforts the catalog does not report are never made up.
+        assert!(models[0].reasoning_efforts.is_empty());
+        assert!(models[1].is_default);
+        assert_eq!(models[1].reasoning_efforts, ["low", "max"]);
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(discover_models_from_claude_dir(empty.path()).is_empty());
     }
 }
