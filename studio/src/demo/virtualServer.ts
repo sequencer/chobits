@@ -174,6 +174,9 @@ export class DemoVirtualServer {
     const paused = this.state.mailGatePolicy.pausedSenders[sender];
     if (paused?.paused) return { hold: true, reason: paused.reason || `${sender} 已被发件策略暂停，需人工放行` };
     if (this.state.mailGatePolicy.inboundHoldTargets[agent.address]) return { hold: true, reason: `目标智能体 @${agent.address} 启用了入站人工拦截策略` };
+    if (this.state.mailGatePolicy.gateCrossSite && agent.site !== parseIdentityAddress(sender).site) {
+      return { hold: true, reason: `跨站点消息门禁已启用：@${sender} → @${agent.address}` };
+    }
     const worker = agent.workerAddress ? this.state.workerResources.find((w) => w.address === agent.workerAddress) : undefined;
     if (!worker || worker.owners.some((o) => sameDemoIdentity(o, sender))) return { hold: false, reason: '' };
     if (this.state.resourceShares.some((s) => sameDemoIdentity(s.resourceAddress, worker.address) && sameDemoIdentity(s.granteeAddress, sender) && s.active && s.policy !== 'always_ask')) return { hold: false, reason: '' };
@@ -197,7 +200,7 @@ export class DemoVirtualServer {
       summary: `正在处理 #${triggeredBySeq} 的工作区指令…`, streamPreview: '已认领 Turn 租约，正在加载话题上下文与工作区文件快照…',
       events: [{ id: `ev-${runId}-1`, time: startedAt, kind: 'thought', status: 'running', label: 'plan_turn', detail: `解析 #${triggeredBySeq} 上下文并检查工作区状态` }],
       rawFrames: [initFrame], lastFrameSeq: 1,
-      usage: { inputTokens: 14_200, cachedInputTokens: 9_800, outputTokens: 120, reasoningTokens: 180, contextUsedTokens: 14_320, contextLimitTokens: agent?.contextWindow ?? 200_000, costUsd: 0.0182, tokensPerSec: 88.4 },
+      usage: { inputTokens: 14_200, cachedInputTokens: 9_800, outputTokens: 120, reasoningTokens: 180, contextUsedTokens: 14_320, contextLimitTokens: agent?.contextWindow ?? 200_000, costUsd: 0.0182 },
     };
   }
 
@@ -254,7 +257,7 @@ export class DemoVirtualServer {
       finishedAt: nowIso(), duration: '2.0s', summary: `已完成 #${triggeredBySeq} 核查并在 #${nextSeq} 回传验证报告`,
       streamPreview: undefined, producedPostSeq: nextSeq,
       events: run.events.map((e) => ({ ...e, status: 'done' as const, durationMs: e.durationMs ?? 520 })),
-      usage: { inputTokens: 19_640, cachedInputTokens: 12_400, outputTokens: 1_580, reasoningTokens: 690, contextUsedTokens: 21_220, contextLimitTokens: agent?.contextWindow ?? 200_000, costUsd: 0.0368, tokensPerSec: 92.6 },
+      usage: { inputTokens: 19_640, cachedInputTokens: 12_400, outputTokens: 1_580, reasoningTokens: 690, contextUsedTokens: 21_220, contextLimitTokens: agent?.contextWindow ?? 200_000, costUsd: 0.0368 },
     });
     const respFrame = JSON.stringify({ event: 'step_update', step_update: { step_index: 4, step_type: 'agent_response', state: 'completed', duration_seconds: 0.65, response: run.summary, usage: { input_tokens: 19_640, cached_input_tokens: 12_400, output_tokens: 1_580 } } });
     const replyPost: ThreadPostItem = { type: 'post', id: `msg-${randomHex(6)}`, seq: nextSeq, author: agent?.address ?? agentAddr, createdAt: finishedClock, inReplyTo: triggeredBySeq, body: replyBody, mentions: [], attachments: [], triggeredRuns: [], unreadFor: [] };
@@ -283,6 +286,12 @@ export class DemoVirtualServer {
     if (root === 'projects') return this.handleProjectsRoute(upper, sub, body);
     if (root === 'turns' && upper === 'GET' && segments[1]) return this.handleTurnsRoute(segments[1], segments[2], parsedUrl);
     if (root === 'threads') return this.handleThreadsRoute(upper, sub, body);
+    if (root === 'blobs' && upper === 'POST') {
+      const name = parsedUrl.searchParams.get('name') || 'upload.bin';
+      const sha256 = randomHex(64);
+      const sizeBytes = typeof rawBody === 'string' ? rawBody.length : rawBody instanceof ArrayBuffer ? rawBody.byteLength : 128;
+      return ok({ name, media_type: 'application/octet-stream', size_bytes: sizeBytes, sha256 });
+    }
     if (root === 'gate' || (root === 'resources' && segments[1] === 'shares')) return this.handleGateAndSharesRoute(upper, segments, body);
     if (root === 'cronjobs') return this.handleCronjobsRoute(upper, sub, body);
     return ok();
@@ -415,7 +424,6 @@ export class DemoVirtualServer {
       if (body.status === 'open' || body.status === 'closed') thread.status = body.status;
       if ('projectId' in body) thread.projectId = (body.projectId as string | null) ?? null;
       if (typeof body.title === 'string') thread.title = body.title;
-      if (Array.isArray(body.labels)) thread.labels = body.labels.map(String);
       thread.updatedAt = nowShortClock(); return this.persistOk(thread);
     }
     if (sub[1] === 'pin') {
@@ -480,12 +488,18 @@ export class DemoVirtualServer {
       const paths = Array.isArray(body.paths) ? body.paths.map(String) : [];
       this.state.filesByThread[thread.id] = (this.state.filesByThread[thread.id] ?? []).filter((f) => !paths.some((p) => f.path === p || f.path.startsWith(`${p}/`))); return this.persistNoContent();
     }
-    if (sub[1] === 'git' && sub[2] === 'status' && method === 'GET') return ok(this.state.gitByThread[thread.id] ?? ({ branch: 'main', commit: '8f3a1c9', headFiles: {} } satisfies WorkspaceGitRepo));
+    if (sub[1] === 'git' && sub[2] === 'status' && method === 'GET') return ok(this.state.gitByThread[thread.id] ?? ({ isGitRepo: false, branch: '', commit: '', headFiles: {}, repos: [] } satisfies WorkspaceGitRepo));
     return ok();
   }
 
   private handleGateAndSharesRoute(method: string, segments: string[], body: Record<string, unknown>): VirtualHttpResponse {
     if (segments[0] === 'gate') {
+      if (segments[1] === 'policy' && method === 'PATCH') {
+        if (typeof body.gateCrossSite === 'boolean') this.state.mailGatePolicy.gateCrossSite = body.gateCrossSite;
+        if (typeof body.gateCrossHarness === 'boolean') this.state.mailGatePolicy.gateCrossHarness = body.gateCrossHarness;
+        this.emitSse('gate_policy_updated', this.state.mailGatePolicy);
+        return this.persistOk(this.state.mailGatePolicy);
+      }
       if (segments[1] === 'senders' && segments[2] && method === 'POST') {
         if (segments[3] === 'pause') this.state.mailGatePolicy.pausedSenders[segments[2]] = { paused: true, reason: String(body.reason ?? '由管理员在演示台手动暂停') };
         else if (segments[3] === 'resume') delete this.state.mailGatePolicy.pausedSenders[segments[2]];
@@ -561,12 +575,12 @@ export class DemoVirtualServer {
     const firstPost: ThreadPostItem = { type: 'post', id: `msg-${nextIid}-01`, seq: 1, author: this.state.viewer, createdAt, inReplyTo: null, body: prompt || title, mentions, attachments: [], triggeredRuns: [] };
     const thread: Thread = {
       id: threadId, iid: nextIid, projectId: (body.projectId as string | null) ?? null, hostSite: parseIdentityAddress(this.state.viewer).site || 'laptop',
-      title, status: 'open', starter: this.state.viewer, createdAt, updatedAt: createdAt, labels: ['交互演示'],
+      title, status: 'open', starter: this.state.viewer, createdAt, updatedAt: createdAt,
       summaryAgent: (body.summaryAgent as string | null) ?? null, summary: '', summaryUpdatedAt: null, participants, items: [firstPost],
     };
     const readme = `# ${title}\n\n由 @${this.state.viewer} 在 Chobits Studio 交互演示中创建。\n`;
     const files: WorkspaceFile[] = [{ path: 'README.md', content: readme, savedContent: readme, updatedAt: createdAt }];
-    const git: WorkspaceGitRepo = { branch: 'main', commit: randomHex(7), headFiles: { 'README.md': `# ${title}\n` } };
+    const git: WorkspaceGitRepo = { isGitRepo: true, branch: 'main', commit: randomHex(7), headFiles: { 'README.md': `# ${title}\n` } };
     this.state.threads.unshift(thread); this.state.filesByThread[threadId] = files; this.state.foldersByThread[threadId] = []; this.state.gitByThread[threadId] = git;
     for (const m of mentions) {
       const id = this.findIdentity(m);

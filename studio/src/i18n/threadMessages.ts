@@ -81,6 +81,7 @@ export const THREAD_MESSAGES = definePairs({
   readonlyNoProject: ["无法在此话题中发言。", "cannot post in this thread."], openProjectPermissions: ["打开项目与权限", "Open project & permissions"],
   tabWrite: ["编写", "Write"], tabPreview: ["预览", "Preview"], btnMention: ["@ 提及", "@ Mention"], btnInsertSecret: ["/ 插入密钥租约", "/ Insert secret lease"],
   btnAttachWorkspaceFile: ["+ 附加工作区文件", "+ Attach chobits-file://"], noWorkspaceFiles: ["暂无可用的工作区文件。", "No workspace files available."],
+  btnUploadFile: ["上传文件", "Upload file"], uploadingFile: ["上传中…", "Uploading…"], uploadFileError: ["文件上传失败：{error}", "File upload failed: {error}"],
   replyingToLabel: ["正在回复", "Replying to"], addReplyMention: ["+ @提及 @{name}", "+ Mention @{name}"],
   clearReplyTarget: ["取消回复对象", "Clear reply target"],
   composerPlaceholder: ["发送消息... 使用 @ 提及跨站点的任意智能体或人类成员，或直接发送以唤醒处于自由协作模式的智能体。", "Send a message... Use @ to call any agent or human across sites, or send without @agent to wake agents in Free communication mode."],

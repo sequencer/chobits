@@ -4,7 +4,7 @@ import type {
   ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem, Cronjob, CronjobModalState,
   Identity, IdentityPopoverState, MailGateHold, MailGatePolicy, MultiQuoteMode, NewThreadDraft,
   Project, ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget,
-  ResourceShare, ResourceSharePolicy, RightPanelMode, SettingsSection, SidebarThreadFilter,
+  ResourceShare, ResourceSharePolicy, RightPanelMode, SettingsSection,
   SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, Thread, ThreadAccessInfo, ThreadEventItem,
   ThreadPostItem, ThreadRunFrame, ThreadRunItem, ThreadTimelineItem, TimelineFilter,
   UpdateAgentInput, UserSecret, WakePlan, WorkerAccountSlot, WorkerLoginSession, WorkerResource,
@@ -28,6 +28,7 @@ import type {
   MailGateDecisionResult, StudioApi, StudioAuthState, StudioContextValue, StudioSelectorStore,
 } from './studioContext';
 import { computeWakePlan, extractMentions, parseIdentityAddress } from './wakePlan';
+import { useOptionalI18n } from '../i18n';
 
 const nowTime = () => new Date().toISOString();
 const errMessage = (err: unknown, fallback?: string) => (err instanceof Error ? err.message : fallback ?? String(err));
@@ -258,6 +259,12 @@ export interface StudioProviderProps {
 }
 
 export function StudioProvider({ children, initialBootstrap }: StudioProviderProps) {
+  const i18n = useOptionalI18n();
+  const i18nRef = useRef(i18n);
+  i18nRef.current = i18n;
+  const usingInitialBootstrapRef = useRef(Boolean(initialBootstrap));
+  const reconnectRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptRef = useRef(0);
   const initialRoute = useMemo(() => parseStudioLocation(typeof window !== 'undefined' ? window.location : null), []);
   const initialRouteRef = useRef(initialRoute);
   const resolvedInitialThreadId = useMemo(() => {
@@ -312,7 +319,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       for (const listener of store.channels.search) listener();
     }
   }, []);
-  const [sidebarFilter, setSidebarFilterState] = useState<SidebarThreadFilter>('all');
   const [timelineFilter, setTimelineFilterState] = useState<TimelineFilter>('conversation');
   const [rightPanelOpen, setRightPanelOpen] = useState(initialRoute.rightPanelOpen ?? defaultRightPanelOpen());
   const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>(initialRoute.rightPanelMode ?? 'info');
@@ -363,8 +369,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   const [composerQuotesByThread, setComposerQuotesByThread] = useState<Record<string, ComposerQuoteItem[]>>({});
   const [composerQuoteModeByThread, setComposerQuoteModeByThread] = useState<Record<string, MultiQuoteMode>>({});
   const [skippedWakeByThread, setSkippedWakeByThread] = useState<Record<string, Record<string, boolean>>>({});
-  const [collapsedGroupsByThread, setCollapsedGroupsByThread] = useState<Record<string, Record<string, boolean>>>({});
-  const [collapsedNodesByThread, setCollapsedNodesByThread] = useState<Record<string, Record<number, boolean>>>({});
   const [wikiByProject, setWikiByProject] = useState<Record<string, ProjectWikiPage[]>>(() => initialBootstrap?.wikiByProject ?? {});
   const [activeWikiSlugByProject, setActiveWikiSlugByProject] = useState<Record<string, string>>(() =>
     initialRoute.projectId && initialRoute.wikiSlug ? { [initialRoute.projectId]: initialRoute.wikiSlug } : {},
@@ -603,9 +607,21 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       setUserThreadDraftsByViewer((prev) => ({ ...prev, [data.viewer]: data.userThreadDrafts!.slice(0, 1) }));
     }
     if (data.preferences?.theme) setThemeState(data.preferences.theme);
+    if (data.preferences?.locale === 'zh-CN' || data.preferences?.locale === 'en') {
+      i18nRef.current?.syncLocale(data.preferences.locale);
+    }
     if (typeof data.preferences?.editorWordWrap === 'boolean') setEditorWordWrapState(data.preferences.editorWordWrap);
     if (typeof data.preferences?.compareSideBySide === 'boolean') setCompareSideBySideState(data.preferences.compareSideBySide);
   }, []);
+
+  useEffect(() => {
+    if (!i18n) return undefined;
+    return i18n.subscribeUserLocaleChange((nextLocale) => {
+      if (backendConnectedRef.current) {
+        void api.apiUpdatePreferences({ locale: nextLocale }).catch(() => {});
+      }
+    });
+  }, [i18n]);
 
   const refreshBootstrapFromBackend = useCallback(async () => {
     try { applyBootstrap(await api.fetchStudioBootstrap()); } catch { /* transient */ }
@@ -679,8 +695,11 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         const bootstrap = await api.fetchStudioBootstrap();
         if (cancelled) return;
         applyBootstrap(bootstrap);
+        reconnectAttemptRef.current = 0;
+        if (reconnectRetryRef.current) { clearTimeout(reconnectRetryRef.current); reconnectRetryRef.current = null; }
         backendConnectedRef.current = true;
         setBackendConnected(true);
+        setStreamReconnecting(false);
         reconcileInitialRoute(bootstrap.threads ?? [], bootstrap.projects ?? [], bootstrap.viewer || '', Boolean(bootstrap.isSiteAdmin));
 
         let cursor = { bootId: bootstrap.bootId, currentSeq: bootstrap.currentSeq };
@@ -784,6 +803,17 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
             if (list) setWorkerAccounts(list); else void api.fetchWorkerAccounts().then((a) => { if (!cancelled && Array.isArray(a)) setWorkerAccounts(a); }).catch(() => {});
             return;
           }
+          if (evt.type === 'presence_updated' && innerPayload && typeof innerPayload === 'object') {
+            const p = innerPayload as { address?: string; status?: Identity['status'] };
+            if (p.address && p.status) {
+              setIdentities((prev) => prev.map((id) => (sameIdentity(id.address, p.address) && id.status !== 'archived' ? { ...id, status: p.status! } : id)));
+            }
+            return;
+          }
+          if (evt.type === 'gate_policy_updated' && innerPayload && typeof innerPayload === 'object') {
+            setMailGatePolicy(innerPayload as MailGatePolicy);
+            return;
+          }
           if (evt.type === 'teams_updated') {
             const p = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { teams?: StudioTeam[] }) : null;
             if (Array.isArray(p?.teams)) setTeams(p.teams); else void api.fetchStudioTeams().then((t) => { if (!cancelled && Array.isArray(t)) setTeams(t); }).catch(() => {});
@@ -822,18 +852,33 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         }, recovery.disconnected, bootstrap);
       } catch (err) {
         backendConnectedRef.current = false;
+        setBackendConnected(false);
         if (cancelled) return;
         if (err instanceof api.ApiError && err.status === 401) {
           const d = err.details && typeof err.details === 'object' ? (err.details as { code?: string; issuer?: string; subject?: string }) : undefined;
           setAuthState(d?.code === 'unmapped_user' ? { kind: 'unmapped', issuer: d.issuer, subject: d.subject } : { kind: 'unauthorized', message: err.message });
+          setBootstrapSettled(true);
+        } else if (usingInitialBootstrapRef.current) {
+          setBootstrapSettled(true);
         } else {
-          setAuthState({ kind: 'unauthorized', message: err instanceof Error && err.message ? err.message : 'Unable to connect to Chobits Studio backend.' });
+          setStreamReconnecting(true);
+          setBootstrapSettled(true);
+          const delay = Math.min(10_000, 2_000 * Math.pow(2, reconnectAttemptRef.current));
+          reconnectAttemptRef.current += 1;
+          reconnectRetryRef.current = setTimeout(() => {
+            reconnectRetryRef.current = null;
+            if (!cancelled) setSessionEpoch((n) => n + 1);
+          }, delay);
         }
-        setBootstrapSettled(true);
       }
     })();
 
-    return () => { cancelled = true; recovery.close(); closeSse?.(); };
+    return () => {
+      cancelled = true;
+      if (reconnectRetryRef.current) { clearTimeout(reconnectRetryRef.current); reconnectRetryRef.current = null; }
+      recovery.close();
+      closeSse?.();
+    };
   }, [applyBootstrap, loadThreadWorkspace, sessionEpoch]);
 
   // Browser Back/Forward sync
@@ -1039,7 +1084,10 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         if (res.identity) { options?.onSpawned?.(res.identity); setIdentityPopoverState({ address: res.identity.address, anchorRect }); }
         return res;
       },
-      openSpawnAgentModal(originThreadId) { void apiObj.spawnAndOpenAgentProfile(null, { originThreadId: originThreadId ?? null }); },
+      openSpawnAgentModal(originThreadId) {
+        setSpawnAgentOriginThreadId(originThreadId ?? null);
+        setSpawnAgentModalOpen(true);
+      },
       async updateAgent(address, input) {
         const cur = latestRef.current, target = cur.identities.find((id) => id.address === address);
         if (!target) return { error: `未找到智能体 ${address}` };
@@ -1103,7 +1151,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       },
       setThreadFocusSeq(seq, options) { userNavigatedRef.current = true; replaceNextFocusRef.current = Boolean(options?.replace); setThreadFocusSeqState(seq); },
       setSidebarSearch: setSidebarSearchState,
-      setSidebarFilter: setSidebarFilterState,
       setTimelineFilter: setTimelineFilterState,
       setIdentityPopover: setIdentityPopoverState,
       setDirectoryOpen: setDirectoryOpenState,
@@ -1333,7 +1380,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         const nextIid = cur.threads.reduce((m, t) => Math.max(m, t.iid), 0) + 1;
         const id = cur.threadsById.has(`th-${nextIid}`) ? `th-${nextIid}-${shortHex(4)}` : `th-${nextIid}`, createdAt = nowTime();
         const hostSite = cur.identities.find((i) => i.address === cur.viewer)?.site ?? '';
-        const baseThread: Thread = { id, iid: nextIid, projectId: input.projectId, hostSite, title, status: 'open', starter: cur.viewer, createdAt, updatedAt: createdAt, labels: [], summaryAgent: input.summaryAgent, summary: '', summaryUpdatedAt: null, participants: [{ address: cur.viewer, subscribed: true }], items: [] };
+        const baseThread: Thread = { id, iid: nextIid, projectId: input.projectId, hostSite, title, status: 'open', starter: cur.viewer, createdAt, updatedAt: createdAt, summaryAgent: input.summaryAgent, summary: '', summaryUpdatedAt: null, participants: [{ address: cur.viewer, subscribed: true }], items: [] };
         const plan = computeWakePlan(baseThread, body, cur.viewer, cur.identities), mentions = extractMentions(body, cur.identities);
         const participants = [...baseThread.participants], notifiedHumans: string[] = [];
         for (const h of plan.humans) {
@@ -1623,10 +1670,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
           mapThread(threadId, (t) => ({ ...t, items: t.items.map((it) => (it.type === 'run' && it.runId === runId && it.attemptId === attemptId ? mergeRunFrames(it, { turnId, attemptId: res.attempt_id, lastFrameSeq: res.last_frame_seq, frames }) : it)) }));
         });
       },
-      toggleConversationGroupCollapsed(threadId, groupKey, defaultCollapsed) { setCollapsedGroupsByThread((p) => { const m = p[threadId] ?? {}; return { ...p, [threadId]: { ...m, [groupKey]: !(m[groupKey] ?? defaultCollapsed) } }; }); },
-      setAllPreviousGroupsCollapsed(threadId, allKeys, lastKey, collapsed) { setCollapsedGroupsByThread((p) => { const m = { ...(p[threadId] ?? {}) }; for (const k of allKeys) m[k] = collapsed ? k !== lastKey : false; return { ...p, [threadId]: m }; }); },
-      toggleRedditCommentCollapsed(threadId, postSeq, defaultCollapsed) { setCollapsedNodesByThread((p) => { const m = p[threadId] ?? {}; return { ...p, [threadId]: { ...m, [postSeq]: !(m[postSeq] ?? defaultCollapsed) } }; }); },
-      setAllRedditBranchesCollapsed(threadId, collapsedBySeq) { setCollapsedNodesByThread((p) => ({ ...p, [threadId]: { ...(p[threadId] ?? {}), ...collapsedBySeq } })); },
 
       canDecideMailHold(hold, viewerAddr) {
         const cur = latestRef.current, target = viewerAddr ?? cur.viewer;
@@ -1663,6 +1706,13 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         setMailGatePolicy((prev) => ({ ...prev, inboundHoldTargets: { ...prev.inboundHoldTargets, [agentAddress]: holdInbound } }));
         if (backendConnectedRef.current) void api.apiSetInboundGatePolicy(agentAddress, holdInbound).catch(() => {});
       },
+      setGateCrossSite(enabled) {
+        setMailGatePolicy((prev) => ({ ...prev, gateCrossSite: enabled }));
+        if (backendConnectedRef.current) {
+          void api.apiUpdateGatePolicy({ gateCrossSite: enabled }).then((srv) => setMailGatePolicy(srv)).catch(() => { void refreshBootstrapFromBackend(); });
+        }
+      },
+      loadThreadWorkspace,
 
       openThreadInfoPanel() { setRightPanelOpen(true); setRightPanelMode('info'); },
       openStudioEditorAlone(threadId) {
@@ -1856,49 +1906,39 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         return () => { loginUpdateListenersRef.current.delete(listener); };
       },
       async updateWorkerAccountSlot(slotId, patch) {
-        if (!backendConnectedRef.current) { let u: WorkerAccountSlot | undefined; setWorkerAccounts((p) => p.map((s) => (s.id === slotId ? (u = { ...s, ...patch, updatedAt: nowTime() }) : s))); return { slot: u }; }
+        if (!backendConnectedRef.current) return { error: 'Not connected to server' };
         return runCatch(async () => { const slot = await api.updateWorkerAccountSlot(slotId, patch); setWorkerAccounts((p) => upsertById(p, slot, true)); return { slot }; });
       },
       async logoutWorkerAccountSlot(slotId) {
-        if (!backendConnectedRef.current) { let u: WorkerAccountSlot | undefined; setWorkerAccounts((p) => p.map((s) => (s.id === slotId ? (u = { ...s, health: 'logged_out', remainingPct: 0, updatedAt: nowTime() }) : s))); return { slot: u }; }
+        if (!backendConnectedRef.current) return { error: 'Not connected to server' };
         return runCatch(async () => { const slot = await api.logoutWorkerAccountSlot(slotId); setWorkerAccounts((p) => p.map((s) => (s.id === slot.id ? slot : s))); return { slot }; });
       },
-      requestBorrowWorkerAccountSlot: (slotId, reason) => !backendConnectedRef.current ? Promise.resolve({ result: { status: 'hold_created', holdId: `hold-${shortHex(6)}` } }) : runCatch(async () => ({ result: await api.requestBorrowWorkerAccountSlot(slotId, reason) })),
+      requestBorrowWorkerAccountSlot: (slotId, reason) => !backendConnectedRef.current ? Promise.resolve({ error: 'Not connected to server' }) : runCatch(async () => ({ result: await api.requestBorrowWorkerAccountSlot(slotId, reason) })),
       startWorkerLoginSession: (input) => runCatch(async () => { const session = await api.startWorkerLoginSession(input); commitLoginSlot(session); return { session }; }),
       getWorkerLoginSession: (loginId) => runCatch(async () => { const session = await api.getWorkerLoginSession(loginId); commitLoginSlot(session); return { session }; }),
       submitWorkerLoginSession: (loginId, input) => runCatch(async () => { const session = await api.submitWorkerLoginSession(loginId, input); commitLoginSlot(session); return { session }; }),
       cancelWorkerLoginSession: (loginId) => runCatch(async () => ({ session: await api.cancelWorkerLoginSession(loginId) })),
       async createTeam(input) {
-        const cur = latestRef.current; const cleanName = input.name.trim();
+        const cleanName = input.name.trim();
         if (!cleanName) return { error: 'Team name is required' };
-        if (!backendConnectedRef.current) {
-          const now = nowTime();
-          const viewerSite = cur.identities.find((id) => sameIdentity(id.address, cur.viewer))?.site || parseIdentityAddress(cur.viewer).site;
-          const memberSet = Array.from(new Set([cur.viewer, ...(input.memberAddresses ?? [])].filter(Boolean)));
-          const created: StudioTeam = { id: `team-${shortHex(6)}`, siteId: viewerSite, name: cleanName, description: input.description?.trim() ?? '', creatorAddress: cur.viewer, members: memberSet.map((a) => ({ address: a, role: sameIdentity(a, cur.viewer) ? 'admin' : 'member', addedAt: now })), canManage: true, createdAt: now, updatedAt: now };
-          setTeams((p) => [created, ...p]); return { team: created };
-        }
+        if (!backendConnectedRef.current) return { error: 'Not connected to server' };
         return runCatch(async () => { const team = await api.createStudioTeam({ name: cleanName, description: input.description?.trim() ?? '', memberAddresses: input.memberAddresses }); setTeams((p) => upsertById(p, team, true)); return { team }; });
       },
       async updateTeam(teamId, patch) {
-        if (!backendConnectedRef.current) { let u: StudioTeam | undefined; setTeams((p) => p.map((t) => (t.id === teamId ? (u = { ...t, ...patch, updatedAt: nowTime() }) : t))); return { team: u }; }
+        if (!backendConnectedRef.current) return { error: 'Not connected to server' };
         return runCatch(async () => { const team = await api.updateStudioTeam(teamId, patch); setTeams((p) => p.map((t) => (t.id === team.id ? team : t))); return { team }; });
       },
       async deleteTeam(teamId) {
         const dropTeam = () => { setTeams((p) => p.filter((t) => t.id !== teamId)); setWorkerAccounts((p) => p.map((s) => (s.teamIds.includes(teamId) ? { ...s, teamIds: s.teamIds.filter((id) => id !== teamId) } : s))); };
-        if (!backendConnectedRef.current) { dropTeam(); return { deleted: true }; }
+        if (!backendConnectedRef.current) return { deleted: false, error: 'Not connected to server' };
         return runCatch(async () => { const res = await api.deleteStudioTeam(teamId); dropTeam(); return { deleted: Boolean(res?.deleted ?? true) }; });
       },
       async addTeamMember(teamId, address, role) {
-        if (!backendConnectedRef.current) {
-          let u: StudioTeam | undefined;
-          setTeams((p) => p.map((t) => (t.id !== teamId ? t : t.members.some((m) => sameIdentity(m.address, address)) ? (u = t) : (u = { ...t, members: [...t.members, { address, role: role ?? 'member', addedAt: nowTime() }], updatedAt: nowTime() }))));
-          return { team: u };
-        }
+        if (!backendConnectedRef.current) return { error: 'Not connected to server' };
         return runCatch(async () => { const team = await api.addStudioTeamMember(teamId, address, role); setTeams((p) => p.map((t) => (t.id === team.id ? team : t))); return { team }; });
       },
       async removeTeamMember(teamId, address) {
-        if (!backendConnectedRef.current) { let u: StudioTeam | undefined; setTeams((p) => p.map((t) => (t.id === teamId ? (u = { ...t, members: t.members.filter((m) => !sameIdentity(m.address, address)), updatedAt: nowTime() }) : t))); return { team: u }; }
+        if (!backendConnectedRef.current) return { error: 'Not connected to server' };
         return runCatch(async () => { const team = await api.removeStudioTeamMember(teamId, address); setTeams((p) => p.map((t) => (t.id === team.id ? team : t))); return { team }; });
       },
     };
@@ -1915,18 +1955,20 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     }
   }, [actions, backendConnected, streamReconnecting, threads]);
 
+  const isOfflineBlocked = typeof window !== 'undefined' && !usingInitialBootstrapRef.current && bootstrapSettled && authState.kind === 'ok' && (!backendConnected || streamReconnecting);
+
   const value: StudioContextValue = {
     ...actions,
-    bootstrapSettled, backendConnected, streamReconnecting, peeringEnabled, authState,
+    bootstrapSettled, backendConnected, streamReconnecting, isOfflineBlocked, peeringEnabled, authState,
     isSiteAdmin, resourceShares, approvalHistory, workerResources, workerAccounts, teams,
     cronjobs, cronjobModalState, secrets, theme, viewer, sites, identities, projects, threads,
     centerView, settingsSection, activeProjectId, activeThreadId, scrollTargetSeq, threadFocusSeq,
-    sidebarSearch, sidebarFilter, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,
+    sidebarSearch, timelineFilter, rightPanelOpen, rightPanelMode, fileBrowserOpen,
     selectedRunIdByThread, openTabsByThread, previewTabByThread, activeFileByThread,
     filesByThread, foldersByThread, gitByThread, compareFileByThread, languageOverridesByThread,
     markdownPreviewByThread, revealFileRequest, editorWordWrap, compareSideBySide,
     composerDraftByThread, composerAttachmentsByThread, replyTargetByThread, composerQuotesByThread,
-    composerQuoteModeByThread, skippedWakeByThread, collapsedGroupsByThread, collapsedNodesByThread,
+    composerQuoteModeByThread, skippedWakeByThread,
     wikiByProject, activeWikiSlugByProject, wikiDraftMode,
     wikiDraftGroup, wikiDraftTitle, wikiDraftBody, userPinnedByViewer, userArchivedByViewer,
     archivedThreadsOpen, collapsedProjectsByViewer, userThreadDraftsByViewer, mailHolds,

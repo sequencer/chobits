@@ -4,7 +4,7 @@ import { gitMarks, LETTERS, markWords } from './git';
 import { fileIconName, folderIconName, iconUrl } from './icons';
 import { basename, crumbs, formatSize, join, language, movedTo, parent, parseFileLink, relative, within } from './paths';
 import { compareNames, findByName, rangeOf, sortEntries, treeRows } from './tree-model';
-import { buildWorkspaceListings, deriveWorkspaceGitStatus, estimateLineCounts } from './workspaceGit';
+import { buildWorkspaceListings, deriveWorkspaceGitRepos, deriveWorkspaceGitStatus, estimateLineCounts } from './workspaceGit';
 
 describe('Material Icon Theme resolver', () => {
   it('resolves file and folder icons to bundled SVG URLs', () => {
@@ -60,6 +60,7 @@ describe('git marks and workspace git status', () => {
       { path: 'README.md', content: 'same', savedContent: 'same', updatedAt: '10:00' },
     ];
     const repo: WorkspaceGitRepo = {
+      isGitRepo: true,
       branch: 'feat/test',
       commit: 'abc1234',
       headFiles: {
@@ -102,6 +103,62 @@ describe('git marks and workspace git status', () => {
     expect(markWords({ kind: 'modified', own: false }, true, 'zh-CN')).toBe('包含变更');
 
     expect(estimateLineCounts('a\nb\nc', 'a\nx\ny\nc')).toEqual({ added: 2, removed: 1 });
+  });
+
+  it('shows no git status on non-git workspaces and isolates nested git repos', () => {
+    const plainFiles: WorkspaceFile[] = [
+      { path: 'notes.txt', content: 'hello', savedContent: 'hello', updatedAt: '10:00' },
+      { path: 'scratch/tmp.txt', content: 'temp', savedContent: 'temp', updatedAt: '10:00' },
+    ];
+    const nonGit = deriveWorkspaceGitRepos('/workspaces/plain', plainFiles, {
+      isGitRepo: false,
+      branch: '',
+      commit: '',
+      headFiles: {},
+      repos: [],
+    });
+    expect(nonGit.hasGitRepos).toBe(false);
+    expect(nonGit.repos).toEqual([]);
+    expect(nonGit.marks.get('/workspaces/plain/notes.txt', false)).toBeUndefined();
+    expect(nonGit.marks.get('/workspaces/plain/scratch', true)).toBeUndefined();
+
+    const multiFiles: WorkspaceFile[] = [
+      ...plainFiles,
+      { path: 'repo-a/a.txt', content: 'a2', savedContent: 'a2', updatedAt: '10:00' },
+      { path: 'repo-b/b.txt', content: 'b1', savedContent: 'b1', updatedAt: '10:00' },
+    ];
+    const multi = deriveWorkspaceGitRepos('/workspaces/ws', multiFiles, {
+      isGitRepo: false,
+      branch: '',
+      commit: '',
+      headFiles: {},
+      repos: [
+        {
+          root: 'repo-a',
+          branch: 'main',
+          commit: '1111111',
+          headFiles: { 'a.txt': 'a1' },
+          statusByPath: { 'a.txt': 'modified' },
+          lineStatsByPath: { 'a.txt': { added: 3, removed: 1 } },
+        },
+        {
+          root: 'repo-b',
+          branch: 'feat',
+          commit: '2222222',
+          headFiles: { 'b.txt': 'b1' },
+          statusByPath: {},
+        },
+      ],
+    });
+    expect(multi.hasGitRepos).toBe(true);
+    expect(multi.repos).toHaveLength(2);
+    expect(multi.marks.get('/workspaces/ws/repo-a/a.txt', false)).toEqual({ kind: 'modified', own: true });
+    expect(multi.marks.get('/workspaces/ws/repo-a', true)).toEqual({ kind: 'modified', own: false });
+    expect(multi.marks.get('/workspaces/ws/repo-b/b.txt', false)).toBeUndefined();
+    expect(multi.marks.get('/workspaces/ws/notes.txt', false)).toBeUndefined();
+    expect(multi.marks.get('/workspaces/ws/scratch', true)).toBeUndefined();
+    expect(multi.marks.get('/workspaces/ws/scratch/tmp.txt', false)).toBeUndefined();
+    expect(multi.getLineStats(multi.repos[0]!, 'a.txt', 'a1', 'a2')).toEqual({ added: 3, removed: 1 });
   });
 });
 

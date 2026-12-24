@@ -2630,7 +2630,6 @@ impl FederationEngine {
                     title,
                     prompt: body,
                     project_id: job.project_id.clone(),
-                    labels: vec!["cronjob".to_owned()],
                     summary_agent: None,
                     spawn_agent: None,
                 },

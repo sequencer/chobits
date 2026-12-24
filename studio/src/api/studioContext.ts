@@ -10,7 +10,7 @@ import type {
   MintSecretLeasesInput, MintedSecretLease, MultiQuoteMode, NewThreadDraft, Project,
   ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   ResourceSharePolicy, RightPanelMode, SecretAccessDetail, SecretLease, SettingsSection,
-  SidebarThreadFilter, SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, Thread, ThreadAccessInfo,
+  SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, Thread, ThreadAccessInfo,
   ThreadPostItem, TimelineFilter, UpdateAgentInput, UpdateUserSecretInput, UserSecret, WakePlan,
   WorkerAccountSlot, WorkerLoginSession, WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
@@ -48,7 +48,7 @@ export interface StudioApi {
   spawnAgent(input: SpawnAgentInput): Promise<{ identity?: Identity; error?: string }>;
   spawnAndOpenAgentProfile(anchorEl?: HTMLElement | null, options?: { originThreadId?: string | null; onSpawned?: (identity: Identity) => void }): Promise<{ identity?: Identity; error?: string }>;
   updateAgent(address: string, input: UpdateAgentInput): Promise<{ identity?: Identity; error?: string }>;
-  archiveAgent(address: string): void; setSidebarSearch(query: string): void; setSidebarFilter(filter: SidebarThreadFilter): void;
+  archiveAgent(address: string): void; setSidebarSearch(query: string): void;
   setTimelineFilter(filter: TimelineFilter): void; setIdentityPopover(popover: IdentityPopoverState): void;
   setDirectoryOpen(open: boolean): void; openNewThreadModal(defaultProjectId?: string | null): void; closeNewThreadModal(): void;
   saveThreadDraft(input: { id?: string | null; title: string; prompt: string; projectId: string | null; summaryAgent: string | null }): string;
@@ -87,14 +87,12 @@ export interface StudioApi {
   steerAgentRun(threadId: string, runId: string, instruction: string): void; cancelAgentRun(threadId: string, runId: string): void;
   reconcileAgentRun(threadId: string, runId: string, outcome: 'completed' | 'failed' | 'cancelled' | 'uncertain', summary?: string): void;
   hydrateRunFrames(threadId: string, runId: string): void;
-  toggleConversationGroupCollapsed(threadId: string, groupKey: string, defaultCollapsed: boolean): void;
-  setAllPreviousGroupsCollapsed(threadId: string, allKeys: string[], lastKey: string | null, collapsed: boolean): void;
-  toggleRedditCommentCollapsed(threadId: string, postSeq: number, defaultCollapsed: boolean): void;
-  setAllRedditBranchesCollapsed(threadId: string, collapsedBySeq: Record<number, boolean>): void;
   decideMailGateHold(holdId: string, action: 'release' | 'reject', grantPolicy?: ResourceSharePolicy, options?: MailGateDecisionOptions): Promise<MailGateDecisionResult>;
   canDecideMailHold(hold: MailGateHold, viewerAddr?: string): boolean;
   setSenderPaused(agentAddress: string, paused: boolean, reason?: string): void;
   setTargetInboundHold(agentAddress: string, holdInbound: boolean): void;
+  setGateCrossSite(enabled: boolean): void;
+  loadThreadWorkspace(threadId: string, force?: boolean): Promise<void>;
   openThreadInfoPanel(): void; openStudioEditorAlone(threadId: string): void;
   toggleRightPanelMode(mode: RightPanelMode, threadId?: string): void; openAttachmentInEditor(threadId: string, filePath: string): void;
   toggleFileBrowser(): void; setFileBrowserOpen(open: boolean): void;
@@ -136,7 +134,7 @@ export type StudioAuthState =
   | { kind: 'unauthorized'; message: string };
 
 export interface StudioContextValue extends StudioApi {
-  bootstrapSettled: boolean; backendConnected: boolean; streamReconnecting: boolean; peeringEnabled: boolean;
+  bootstrapSettled: boolean; backendConnected: boolean; streamReconnecting: boolean; isOfflineBlocked: boolean; peeringEnabled: boolean;
   authState: StudioAuthState; isSiteAdmin: boolean;
   resourceShares: ResourceShare[]; approvalHistory: ApprovalHistoryItem[]; workerResources: WorkerResource[];
   workerAccounts: WorkerAccountSlot[]; teams: StudioTeam[]; cronjobs: Cronjob[];
@@ -144,7 +142,7 @@ export interface StudioContextValue extends StudioApi {
   sites: SiteInfo[]; identities: Identity[]; projects: Project[]; threads: Thread[];
   centerView: CenterViewMode; settingsSection: SettingsSection; activeProjectId: string | null; activeThreadId: string;
   scrollTargetSeq: { seq: number; nonce: number } | null; threadFocusSeq: number | null;
-  sidebarSearch: string; sidebarFilter: SidebarThreadFilter; timelineFilter: TimelineFilter;
+  sidebarSearch: string; timelineFilter: TimelineFilter;
   rightPanelOpen: boolean; rightPanelMode: RightPanelMode; fileBrowserOpen: boolean;
   selectedRunIdByThread: Record<string, string | null>; openTabsByThread: Record<string, string[]>;
   previewTabByThread: Record<string, string | null>; activeFileByThread: Record<string, string | null>;
@@ -158,8 +156,6 @@ export interface StudioContextValue extends StudioApi {
   replyTargetByThread: Record<string, ReplyTarget | null>; composerQuotesByThread: Record<string, ComposerQuoteItem[]>;
   composerQuoteModeByThread: Record<string, MultiQuoteMode>;
   skippedWakeByThread: Record<string, Record<string, boolean>>;
-  collapsedGroupsByThread: Record<string, Record<string, boolean>>;
-  collapsedNodesByThread: Record<string, Record<number, boolean>>;
   wikiByProject: Record<string, ProjectWikiPage[]>; activeWikiSlugByProject: Record<string, string>;
   wikiDraftMode: 'view' | 'edit' | 'new'; wikiDraftGroup: string; wikiDraftTitle: string; wikiDraftBody: string;
   userPinnedByViewer: Record<string, string[]>; userArchivedByViewer: Record<string, string[]>;

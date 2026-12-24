@@ -13,13 +13,6 @@ export interface CarbonQuotaMeterProps {
   height?: string;
 }
 
-export interface CarbonProportionalMeterProps {
-  segments: { group: string; value: number }[];
-  total: number;
-  unit?: string;
-  height?: string;
-}
-
 export interface CarbonDonutBreakdownProps {
   title?: string;
   centerLabel?: string;
@@ -43,9 +36,6 @@ export interface CarbonStackedBarChartProps {
 
 const LazyQuotaMeter = lazy(() =>
   import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonQuotaMeterImpl })),
-);
-const LazyProportionalMeter = lazy(() =>
-  import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonProportionalMeterImpl })),
 );
 const LazyDonutBreakdown = lazy(() =>
   import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonDonutBreakdownImpl })),
@@ -75,11 +65,6 @@ function renderLazyChart<P extends { height?: string }>(
 
 export function CarbonQuotaMeter(props: CarbonQuotaMeterProps) {
   return renderLazyChart(LazyQuotaMeter, props, '48px');
-}
-
-export function CarbonProportionalMeter(props: CarbonProportionalMeterProps) {
-  if (!props.segments.some((s) => Number.isFinite(s.value) && s.value > 0)) return null;
-  return renderLazyChart(LazyProportionalMeter, props, '76px');
 }
 
 export function CarbonDonutBreakdown(props: CarbonDonutBreakdownProps) {

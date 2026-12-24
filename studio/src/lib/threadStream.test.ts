@@ -40,7 +40,6 @@ function makeThread(posts: ThreadPostItem[]): Thread {
     starter: 'alice@laptop',
     createdAt: '15:00:00',
     updatedAt: '15:20:00',
-    labels: [],
     summaryAgent: null,
     summary: '',
     summaryUpdatedAt: null,

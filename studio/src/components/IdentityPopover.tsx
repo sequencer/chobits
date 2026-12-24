@@ -23,8 +23,8 @@ const SpawnAgentFields = lazy(() =>
 const SITE_KIND: Record<SiteInfo['status'], 'succeeded' | 'caution-minor' | 'failed'> = {
   online: 'succeeded', degraded: 'caution-minor', offline: 'failed',
 };
-const IDENTITY_KIND: Record<Identity['status'], 'succeeded' | 'caution-minor' | 'failed' | 'informative'> = {
-  online: 'succeeded', idle: 'caution-minor', archived: 'failed', busy: 'informative',
+const IDENTITY_KIND: Record<Identity['status'], 'succeeded' | 'caution-minor' | 'failed' | 'informative' | 'not-started'> = {
+  online: 'succeeded', idle: 'caution-minor', archived: 'failed', offline: 'not-started', busy: 'informative',
 };
 const ROLE_TAG: Partial<Record<ThreadAccessInfo['roleLabel'], 'blue' | 'teal' | 'warm-gray'>> = {
   Creator: 'blue', 'Member · Talk': 'teal', 'Public · Talk': 'teal', 'Member · Read-only': 'warm-gray',

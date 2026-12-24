@@ -6,6 +6,7 @@ import {
   Form,
   GlobalTheme,
   InlineNotification,
+  Loading,
   Stack,
   TextInput,
   Tile,
@@ -109,6 +110,7 @@ function StudioShell(): JSX.Element {
   const {
     theme,
     bootstrapSettled,
+    isOfflineBlocked,
     authState,
     centerView,
     activeProjectId,
@@ -137,6 +139,7 @@ function StudioShell(): JSX.Element {
     return {
       theme: s.theme,
       bootstrapSettled: s.bootstrapSettled,
+      isOfflineBlocked: s.isOfflineBlocked,
       authState: s.authState,
       centerView: s.centerView,
       activeProjectId: s.activeProjectId,
@@ -424,8 +427,17 @@ function StudioShell(): JSX.Element {
     );
   }
 
+  const shellWrapperRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = shellWrapperRef.current;
+    if (!el) return;
+    if (isOfflineBlocked) el.setAttribute('inert', '');
+    else el.removeAttribute('inert');
+  }, [isOfflineBlocked]);
+
   return (
     <GlobalTheme theme={carbonTheme}>
+      <div ref={shellWrapperRef} className={isOfflineBlocked ? 'cb-shell-blurred' : undefined}>
       <Topbar
         mobileNavAvailable={isMobile}
         mobileNavOpen={isMobile && mobileNavOpen}
@@ -573,6 +585,24 @@ function StudioShell(): JSX.Element {
         {spawnAgentModalOpen && <SpawnAgentModal />}
         {cronjobModalOpen && <CronjobModal />}
       </Suspense>
+      </div>
+      {isOfflineBlocked && (
+        <div
+          className="cb-offline-overlay"
+          role="alertdialog"
+          aria-modal="true"
+          aria-live="assertive"
+          aria-labelledby="cb-offline-title"
+          aria-describedby="cb-offline-desc"
+          data-testid="offline-blocking-overlay"
+        >
+          <div className="cb-offline-dialog">
+            <Loading withOverlay={false} small={false} description={ts('offlineBlockingTitle')} />
+            <h2 id="cb-offline-title" className="cb-offline-title">{ts('offlineBlockingTitle')}</h2>
+            <p id="cb-offline-desc" className="cb-offline-desc">{ts('offlineBlockingDesc')}</p>
+          </div>
+        </div>
+      )}
     </GlobalTheme>
   );
 }

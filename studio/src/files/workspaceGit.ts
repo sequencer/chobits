@@ -1,12 +1,29 @@
-import type { WorkspaceFile, WorkspaceGitRepo } from '../types/models';
-import type { GitChange, GitStatus } from './git';
-import { join, relative } from './paths';
+import type { WorkspaceFile, WorkspaceGitLineStats, WorkspaceGitRepo, WorkspaceGitRepoEntry } from '../types/models';
+import { gitMarks, type ChangeKind, type GitChange, type GitMark, type GitMarks, type GitStatus } from './git';
+import { join, relative, within } from './paths';
 import type { Entry, Listed, Listings } from './tree-model';
 
 const utf8Encoder = new TextEncoder();
 export const utf8ByteLength = (text: string): number => utf8Encoder.encode(text).length;
 
-export function isPathIgnored(relPath: string, repo: WorkspaceGitRepo | undefined): boolean {
+export interface DerivedWorkspaceGitRepo {
+  root: string; // "" for workspace root, or relative path e.g. "services/api"
+  absRoot: string; // join(repoRoot, root)
+  entry: WorkspaceGitRepoEntry;
+  status: GitStatus;
+  marks: GitMarks;
+}
+
+export interface WorkspaceGitModel {
+  hasGitRepos: boolean;
+  repos: DerivedWorkspaceGitRepo[];
+  marks: GitMarks;
+  findRepoForPath: (absOrRelPath: string) => DerivedWorkspaceGitRepo | undefined;
+  getHeadText: (relPath: string) => string | undefined;
+  getLineStats: (repo: DerivedWorkspaceGitRepo, relInRepo: string, headText: string | undefined, content: string | undefined) => WorkspaceGitLineStats;
+}
+
+export function isPathIgnored(relPath: string, repo: Pick<WorkspaceGitRepo, 'ignoredPaths'> | undefined): boolean {
   if (!repo?.ignoredPaths?.length) return false;
   const clean = relPath.replace(/^\/+/, '');
   for (const pattern of repo.ignoredPaths) {
@@ -19,38 +36,189 @@ export function isPathIgnored(relPath: string, repo: WorkspaceGitRepo | undefine
   return false;
 }
 
+function normalizeGitEntries(repo: WorkspaceGitRepo | undefined): WorkspaceGitRepoEntry[] {
+  if (!repo) return [];
+  if (Array.isArray(repo.repos) && repo.repos.length > 0) {
+    return repo.repos;
+  }
+  if (!repo.isGitRepo) return [];
+  return [{
+    root: '',
+    branch: repo.branch,
+    commit: repo.commit,
+    upstream: repo.upstream,
+    ahead: repo.ahead,
+    behind: repo.behind,
+    headFiles: repo.headFiles,
+    renamedFrom: repo.renamedFrom,
+    statusByPath: repo.statusByPath,
+    lineStatsByPath: repo.lineStatsByPath,
+    ignoredPaths: repo.ignoredPaths,
+    stagedAdded: repo.stagedAdded,
+  }];
+}
+
+function deriveSingleRepoStatus(
+  repoRoot: string,
+  files: readonly WorkspaceFile[],
+  entry: WorkspaceGitRepoEntry,
+): DerivedWorkspaceGitRepo {
+  const cleanRoot = entry.root.replace(/^\/+|\/+$/g, '');
+  const absRoot = cleanRoot ? join(repoRoot, cleanRoot) : repoRoot;
+  const prefix = cleanRoot ? `${cleanRoot}/` : '';
+
+  const scopedFiles = new Map<string, WorkspaceFile>();
+  for (const f of files) {
+    const norm = f.path.replace(/^\/+/, '');
+    if (!prefix) {
+      scopedFiles.set(norm, f);
+    } else if (norm.startsWith(prefix)) {
+      scopedFiles.set(norm.slice(prefix.length), f);
+    }
+  }
+
+  const renamedTargets = new Set(Object.values(entry.renamedFrom ?? {}));
+  const stagedSet = new Set(entry.stagedAdded ?? []);
+  const seen = new Set<string>();
+  const changes: GitChange[] = [];
+
+  const pushChange = (relPath: string, kind: ChangeKind, from?: string) => {
+    if (!relPath || seen.has(relPath)) return;
+    seen.add(relPath);
+    changes.push(from ? { path: relPath, kind, from } : { path: relPath, kind });
+  };
+
+  if (entry.statusByPath) {
+    for (const [relPath, rawKind] of Object.entries(entry.statusByPath)) {
+      const kind = (['modified', 'added', 'deleted', 'renamed', 'untracked', 'conflicted', 'ignored'].includes(rawKind)
+        ? rawKind
+        : 'modified') as ChangeKind;
+      pushChange(relPath, kind, entry.renamedFrom?.[relPath]);
+    }
+  }
+
+  for (const [relPath, file] of scopedFiles) {
+    if (seen.has(relPath)) continue;
+    if (isPathIgnored(relPath, entry)) { pushChange(relPath, 'ignored'); continue; }
+    const from = entry.renamedFrom?.[relPath];
+    if (from && !scopedFiles.has(from)) { pushChange(relPath, 'renamed', from); continue; }
+    const headText = entry.headFiles[relPath];
+    if (headText !== undefined) {
+      if (file.content !== headText) pushChange(relPath, 'modified');
+    } else if (!entry.statusByPath) {
+      pushChange(relPath, stagedSet.has(relPath) ? 'added' : 'untracked');
+    }
+  }
+
+  for (const headPath of Object.keys(entry.headFiles)) {
+    if (!seen.has(headPath) && !scopedFiles.has(headPath) && !renamedTargets.has(headPath) && !isPathIgnored(headPath, entry)) {
+      pushChange(headPath, 'deleted');
+    }
+  }
+
+  const status: GitStatus = {
+    repo: absRoot,
+    branch: entry.branch || null,
+    commit: entry.commit || null,
+    upstream: entry.upstream ?? null,
+    ahead: entry.ahead ?? 0,
+    behind: entry.behind ?? 0,
+    too_many: entry.tooMany,
+    changes,
+  };
+
+  return {
+    root: cleanRoot,
+    absRoot,
+    entry,
+    status,
+    marks: gitMarks(status),
+  };
+}
+
+const EMPTY_MARKS: GitMarks = {
+  get: () => undefined,
+  change: () => undefined,
+};
+
+export function deriveWorkspaceGitRepos(
+  repoRoot: string,
+  files: readonly WorkspaceFile[],
+  repo: WorkspaceGitRepo | undefined,
+): WorkspaceGitModel {
+  const entries = normalizeGitEntries(repo);
+  if (entries.length === 0) {
+    return {
+      hasGitRepos: false,
+      repos: [],
+      marks: EMPTY_MARKS,
+      findRepoForPath: () => undefined,
+      getHeadText: () => undefined,
+      getLineStats: (_r, _rel, orig, mod) => estimateLineCounts(orig, mod),
+    };
+  }
+
+  // Sort deepest root first for accurate enclosing-repo lookup.
+  const derived = entries.map((e) => deriveSingleRepoStatus(repoRoot, files, e));
+  const byDepth = [...derived].sort((a, b) => b.absRoot.length - a.absRoot.length);
+
+  const findRepoForAbsPath = (absPath: string): DerivedWorkspaceGitRepo | undefined =>
+    byDepth.find((r) => absPath === r.absRoot || within(absPath, r.absRoot));
+
+  const findRepoForPath = (absOrRelPath: string): DerivedWorkspaceGitRepo | undefined => {
+    const abs = absOrRelPath.startsWith('/') ? absOrRelPath : join(repoRoot, absOrRelPath.replace(/^\/+/, ''));
+    return findRepoForAbsPath(abs);
+  };
+
+  const marks: GitMarks = {
+    get(path: string, isFolder: boolean): GitMark | undefined {
+      const target = findRepoForAbsPath(path);
+      return target ? target.marks.get(path, isFolder) : undefined;
+    },
+    change(path: string) {
+      const target = findRepoForAbsPath(path);
+      return target ? target.marks.change(path) : undefined;
+    },
+  };
+
+  const getHeadText = (relPath: string): string | undefined => {
+    const clean = relPath.replace(/^\/+/, '');
+    const r = findRepoForPath(clean);
+    if (!r) return undefined;
+    const inner = r.root ? clean.slice(r.root.length + 1) : clean;
+    return r.entry.headFiles[inner];
+  };
+
+  const getLineStats = (
+    r: DerivedWorkspaceGitRepo,
+    relInRepo: string,
+    headText: string | undefined,
+    content: string | undefined,
+  ): WorkspaceGitLineStats => {
+    const serverStats = r.entry.lineStatsByPath?.[relInRepo];
+    if (serverStats) return serverStats;
+    return estimateLineCounts(headText, content);
+  };
+
+  return {
+    hasGitRepos: true,
+    repos: derived,
+    marks,
+    findRepoForPath,
+    getHeadText,
+    getLineStats,
+  };
+}
+
 export function deriveWorkspaceGitStatus(
   repoRoot: string,
   files: readonly WorkspaceFile[],
   repo: WorkspaceGitRepo | undefined,
 ): GitStatus {
-  if (!repo) return { repo: repoRoot, branch: 'main', commit: null, changes: [] };
-
-  const fileMap = new Map(files.map((f) => [f.path, f]));
-  const renamedTargets = new Set(Object.values(repo.renamedFrom ?? {}));
-  const stagedSet = new Set(repo.stagedAdded ?? []);
-  const changes: GitChange[] = [];
-
-  for (const { path, content } of files) {
-    if (isPathIgnored(path, repo)) { changes.push({ path, kind: 'ignored' }); continue; }
-    const from = repo.renamedFrom?.[path];
-    if (from && !fileMap.has(from)) { changes.push({ path, kind: 'renamed', from }); continue; }
-    const headText = repo.headFiles[path];
-    if (headText !== undefined) {
-      if (content !== headText) changes.push({ path, kind: 'modified' });
-    } else {
-      changes.push({ path, kind: stagedSet.has(path) ? 'added' : 'untracked' });
-    }
-  }
-  for (const headPath of Object.keys(repo.headFiles)) {
-    if (!fileMap.has(headPath) && !renamedTargets.has(headPath) && !isPathIgnored(headPath, repo)) {
-      changes.push({ path: headPath, kind: 'deleted' });
-    }
-  }
-  return {
-    repo: repoRoot, branch: repo.branch, commit: repo.commit,
-    upstream: repo.upstream ?? null, ahead: repo.ahead ?? 0, behind: repo.behind ?? 0, changes,
-  };
+  const model = deriveWorkspaceGitRepos(repoRoot, files, repo);
+  const rootRepo = model.repos.find((r) => r.root === '');
+  if (rootRepo) return rootRepo.status;
+  return { repo: repoRoot, branch: null, commit: null, changes: [] };
 }
 
 export function buildWorkspaceListings(

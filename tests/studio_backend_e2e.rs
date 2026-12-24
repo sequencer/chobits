@@ -1667,12 +1667,26 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
     );
     assert!(alice_events.contains("firstFrameSeq"), "{alice_events}");
 
-    // Bob MUST NOT receive any event for Alice's private thread!
+    // Bob may receive ephemeral `presence_updated` when Alice connects,
+    // but MUST NOT receive any event for Alice's private thread!
+    let mut bob_events = String::new();
+    let bob_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < bob_deadline {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(50), sse_bob.chunk()).await
+        {
+            bob_events.push_str(&String::from_utf8_lossy(&chunk));
+        } else {
+            break;
+        }
+    }
     assert!(
-        tokio::time::timeout(Duration::from_millis(250), sse_bob.chunk())
-            .await
-            .is_err(),
-        "Bob must NOT receive events from Alice's private thread"
+        !bob_events.contains(&thread_id)
+            && !bob_events.contains("run_frames")
+            && !bob_events.contains("thread_created")
+            && !bob_events.contains("run_updated")
+            && !bob_events.contains("post_created"),
+        "Bob must NOT receive events from Alice's private thread: {bob_events}"
     );
 
     let frames: TurnFramesResponse = http

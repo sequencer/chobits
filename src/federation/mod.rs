@@ -292,7 +292,10 @@ pub struct FederationEngine {
     deadline_notify: Arc<Notify>,
     pub(crate) cronjob_notify: Arc<Notify>,
     studio_events: broadcast::Sender<studio_store::StudioLiveEvent>,
+    presence_events: broadcast::Sender<(String, String)>,
     studio_replay: Arc<Mutex<studio_replay::StudioReplay>>,
+    human_presence: Arc<Mutex<HashMap<String, usize>>>,
+    peer_health_cache: Arc<tokio::sync::Mutex<HashMap<String, (String, std::time::Instant)>>>,
     workers: Arc<Mutex<Option<crate::supervisor::WorkerSupervisorView>>>,
     account_pool: Arc<account_pool::AccountPoolRuntime>,
     pub(crate) user_predict: Arc<crate::predict::UserPredictRuntime>,
@@ -395,6 +398,7 @@ impl FederationEngine {
             .timeout(Duration::from_secs(30))
             .build()?;
         let (studio_events, _) = broadcast::channel(256);
+        let (presence_events, _) = broadcast::channel(256);
         let boot_id = Uuid::new_v4();
 
         let engine = Self {
@@ -413,7 +417,10 @@ impl FederationEngine {
             deadline_notify: Arc::new(Notify::new()),
             cronjob_notify: Arc::new(Notify::new()),
             studio_events,
+            presence_events,
             studio_replay: Arc::default(),
+            human_presence: Arc::new(Mutex::new(HashMap::new())),
+            peer_health_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             workers: Arc::new(Mutex::new(None)),
             account_pool: Arc::new(account_pool::AccountPoolRuntime::new()),
             user_predict: Arc::new(crate::predict::UserPredictRuntime::new()),
@@ -478,6 +485,107 @@ impl FederationEngine {
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Record a live human Studio SSE connection. Returns `true` on `0 -> 1` transition.
+    pub fn record_human_sse_connect(&self, addr_canonical: &str) -> bool {
+        let mut map = self
+            .human_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = map.entry(addr_canonical.to_owned()).or_insert(0);
+        *count += 1;
+        *count == 1
+    }
+
+    /// Record a human Studio SSE disconnect. Returns `true` on `1 -> 0` transition.
+    pub fn record_human_sse_disconnect(&self, addr_canonical: &str) -> bool {
+        let mut map = self
+            .human_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(count) = map.get_mut(addr_canonical) else {
+            return false;
+        };
+        if *count <= 1 {
+            map.remove(addr_canonical);
+            true
+        } else {
+            *count -= 1;
+            false
+        }
+    }
+
+    /// Check whether a local human currently has at least one live SSE connection.
+    pub fn is_human_online(&self, addr_canonical: &str) -> bool {
+        self.human_presence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(addr_canonical)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    /// Subscribe to ephemeral live presence transitions (not persisted in replay log).
+    pub fn subscribe_presence_events(&self) -> broadcast::Receiver<(String, String)> {
+        self.presence_events.subscribe()
+    }
+
+    /// Broadcast an ephemeral presence transition to live SSE subscribers without advancing replay seq.
+    pub fn broadcast_presence(&self, addr_canonical: &str, status: &str) {
+        let _ = self
+            .presence_events
+            .send((addr_canonical.to_owned(), status.to_owned()));
+    }
+
+    /// Persist a human user's last-seen timestamp in SQLite (best-effort).
+    pub async fn touch_human_last_seen(&self, addr_canonical: &str) {
+        let now_ms = dt_to_ms(Utc::now());
+        let _ = sqlx::query(
+            "UPDATE fed_users SET last_seen_at = $3 WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(addr_canonical)
+        .bind(now_ms)
+        .execute(self.db.pool())
+        .await;
+    }
+
+    /// Resolve a peer site's live connectivity status with a 30s in-memory TTL cache.
+    pub async fn resolve_peer_site_status(&self, peer_site_id: &str, blocked: bool) -> String {
+        if blocked {
+            return "offline".into();
+        }
+        if peer_site_id == self.site_id() {
+            return "online".into();
+        }
+        const CACHE_TTL: Duration = Duration::from_secs(30);
+        {
+            let cache = self.peer_health_cache.lock().await;
+            if let Some((status, checked_at)) = cache.get(peer_site_id)
+                && checked_at.elapsed() < CACHE_TTL
+            {
+                return status.clone();
+            }
+        }
+        let report = self.check_site_health(peer_site_id).await;
+        let status = if report.reachable
+            && report
+                .status_code
+                .map(|c| (200..300).contains(&c))
+                .unwrap_or(false)
+        {
+            "online"
+        } else if report.status_code.is_some() {
+            "degraded"
+        } else {
+            "offline"
+        }
+        .to_owned();
+        let mut cache = self.peer_health_cache.lock().await;
+        cache.insert(peer_site_id.to_owned(), (status.clone(), std::time::Instant::now()));
+        status
     }
 
     /// Evaluate live database, blob storage, and optional managed-worker readiness without

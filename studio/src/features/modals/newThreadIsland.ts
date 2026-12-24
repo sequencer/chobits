@@ -21,17 +21,7 @@ export interface RootMentionGroupEntry {
 }
 
 const MENTION_TOKEN_RE = /(?:^|\s)(@([A-Za-z0-9._~@-]*))$/;
-const LIGHT_MODEL_RE = /flash|mini|haiku|luna/;
 const WORD_BOUNDARY_CHARS: Record<string, true> = { '-': true, _: true, '.': true, '@': true, '/': true, ':': true, ' ': true };
-
-const HARNESS_SUPPORTED_MODELS: Record<string, readonly string[]> = {
-  codex: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-luna'],
-  claude: ['claude-opus-4.6', 'claude-sonnet-4.6', 'claude-opus-4.5', 'claude-sonnet-4.5', 'claude-haiku-4.5'],
-  omp: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
-  opencode: ['qwen3-coder-480b', 'deepseek-v3.2', 'deepseek-r1', 'claude-sonnet-4.6'],
-  agy: ['gemini-4-carbon-high', 'gemini-4-neon-high', 'gemini-helium-high', 'gemini-4-hydrogen-high', 'claude-opus-5-5-high', 'claude-sonnet-5-5-high'],
-};
-const DEFAULT_FALLBACK_MODELS: readonly string[] = ['gpt-6.3-astra', 'claude-sonnet-4.6', 'gemini-4-carbon'];
 
 export function computeCenteredIslandRect(width: number, height: number, viewportW: number, viewportH: number): IslandRect {
   const maxW = Math.max(160, viewportW - NT_VIEWPORT_MARGIN * 2);
@@ -117,9 +107,10 @@ export function bestFuzzyScore(query: string, fields: readonly (string | null | 
 }
 
 export function getSupportedModelsForHarness(
-  harness: string, defaultModel?: string | null, extraKnownModels: readonly string[] = [], reportedModels?: readonly WorkerModelOption[] | null,
+  _harness: string, defaultModel?: string | null, _extraKnownModels: readonly string[] = [], reportedModels?: readonly WorkerModelOption[] | null,
 ): HarnessModelOption[] {
   const liveCatalog = (reportedModels ?? []).filter((m) => Boolean(m?.id?.trim()));
+  if (liveCatalog.length === 0) return [];
   const trimmedDefault = defaultModel?.trim() ?? '';
   const seen = new Set<string>();
   const result: HarnessModelOption[] = [];
@@ -139,47 +130,26 @@ export function getSupportedModelsForHarness(
     result.push(opt);
   };
 
-  if (trimmedDefault) pushUnique(trimmedDefault, true);
-  if (liveCatalog.length > 0) {
-    const liveDef = !trimmedDefault ? liveCatalog.find((m) => m.isDefault) : undefined;
-    if (liveDef) pushUnique(liveDef.id, true, liveDef);
-    for (const m of liveCatalog) pushUnique(m.id, !trimmedDefault && !liveDef && result.length === 0, m);
-  } else {
-    for (const m of HARNESS_SUPPORTED_MODELS[harness.trim().toLowerCase()] ?? DEFAULT_FALLBACK_MODELS) {
-      pushUnique(m, !trimmedDefault && result.length === 0);
-    }
+  if (trimmedDefault && liveByKey.has(trimmedDefault.toLowerCase())) {
+    pushUnique(trimmedDefault, true);
   }
-  for (const m of extraKnownModels) pushUnique(m, false);
+  const liveDef = !result.length ? liveCatalog.find((m) => m.isDefault) : undefined;
+  if (liveDef) pushUnique(liveDef.id, true, liveDef);
+  for (const m of liveCatalog) pushUnique(m.id, result.length === 0, m);
   return result;
 }
 
 export function getThinkingEffortsForModel(
-  harness: string, model: string, reportedModels?: readonly WorkerModelOption[] | null,
+  _harness: string, model: string, reportedModels?: readonly WorkerModelOption[] | null,
 ): ThinkingEffortOption[] {
-  const normHarness = harness.trim().toLowerCase();
   const normModel = model.trim().toLowerCase();
   const matched = reportedModels?.find((m) => m.id.trim().toLowerCase() === normModel);
-  if (matched?.reasoningEfforts?.length) {
-    const deduped = [...new Set(matched.reasoningEfforts.map((r) => r.trim().toLowerCase()).filter(Boolean))];
-    if (deduped.length > 0) {
-      const defEff = matched.defaultReasoningEffort?.trim().toLowerCase() ?? '';
-      const rec = (defEff && deduped.includes(defEff) ? defEff : null) ?? (deduped.includes('medium') ? 'medium' : deduped.includes('high') ? 'high' : deduped[0]!);
-      return deduped.map((value) => ({ value, isRecommended: value === rec }));
-    }
-  }
-
-  const isLight = LIGHT_MODEL_RE.test(normModel);
-  let preferred = isLight ? 'medium' : 'high';
-  let levels: readonly string[] = ['low', 'medium', 'high'];
-  if (normHarness === 'agy') levels = isLight ? ['none', 'low', 'medium', 'high'] : ['low', 'medium', 'high', 'xhigh', 'max'];
-  else if (normHarness === 'omp') levels = isLight ? ['off', 'minimal', 'low', 'medium', 'high', 'auto'] : ['low', 'medium', 'high', 'xhigh', 'max', 'persistent'];
-  else if (normHarness === 'claude') levels = isLight ? ['low', 'medium', 'high'] : ['low', 'medium', 'high', 'max'];
-  else if (normHarness === 'codex') {
-    if (normModel.includes('astra')) { levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']; preferred = 'medium'; }
-    else if (normModel.includes('sol') || normModel.includes('terra')) { levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']; preferred = 'medium'; }
-    else if (normModel !== 'o3' && normModel !== 'o4-mini') { levels = ['low', 'medium', 'high', 'xhigh', 'max']; if (normModel.includes('luna')) preferred = 'medium'; }
-  } else if (normHarness === 'opencode' && normModel.includes('r1')) levels = ['low', 'medium', 'high', 'xhigh'];
-  return levels.map((value) => ({ value, isRecommended: value === preferred }));
+  if (!matched?.reasoningEfforts?.length) return [];
+  const deduped = [...new Set(matched.reasoningEfforts.map((r) => r.trim().toLowerCase()).filter(Boolean))];
+  if (deduped.length === 0) return [];
+  const defEff = matched.defaultReasoningEffort?.trim().toLowerCase() ?? '';
+  const rec = (defEff && deduped.includes(defEff) ? defEff : null) ?? (deduped.includes('medium') ? 'medium' : deduped.includes('high') ? 'high' : deduped[0]!);
+  return deduped.map((value) => ({ value, isRecommended: value === rec }));
 }
 
 function normalizeAddrKey(raw: string): string {

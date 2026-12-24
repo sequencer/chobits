@@ -1196,18 +1196,24 @@ impl FederationEngine {
         .await?;
 
         let preview: String = body.chars().take(180).collect();
+        let att_paths_json = crate::federation::mail::attachment_names_json(&atts);
+        let recip_harness = self
+            .lookup_correspondent_harness_tx(&mut *tx, &target_address.as_canonical())
+            .await;
         sqlx::query(
             "INSERT INTO studio_hold_meta
                 (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
                  sender_site, recipient, recipient_harness, recipient_site, scope,
                  payload_preview, attachment_paths_json, approvers_json)
-             VALUES ($1, $2, $3, NULL, $4, 'studio', $5, $6, '', $7, 'context-hold', $8, '[]', '[]')
+             VALUES ($1, $2, $3, NULL, $4, 'studio', $5, $6, $7, $8, 'context-hold', $9, $10, '[]')
              ON CONFLICT (hold_id) DO UPDATE SET
                 thread_id = excluded.thread_id,
                 triggered_by_seq = excluded.triggered_by_seq,
                 sender = excluded.sender,
                 recipient = excluded.recipient,
-                payload_preview = excluded.payload_preview",
+                recipient_harness = excluded.recipient_harness,
+                payload_preview = excluded.payload_preview,
+                attachment_paths_json = excluded.attachment_paths_json",
         )
         .bind(&hold_id_str)
         .bind(thread_id)
@@ -1215,8 +1221,10 @@ impl FederationEngine {
         .bind(author.as_canonical())
         .bind(&author.site)
         .bind(target_address.as_canonical())
+        .bind(&recip_harness)
         .bind(&target_address.site)
         .bind(&preview)
+        .bind(&att_paths_json)
         .execute(&mut *tx)
         .await?;
 

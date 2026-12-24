@@ -32,8 +32,8 @@ import '../features/modals/modals.scss';
 const SITE_KIND: Record<SiteInfo['status'], 'succeeded' | 'caution-minor' | 'failed'> = {
   online: 'succeeded', degraded: 'caution-minor', offline: 'failed',
 };
-const IDENTITY_KIND: Record<Identity['status'], 'succeeded' | 'caution-minor' | 'failed' | 'informative'> = {
-  online: 'succeeded', idle: 'caution-minor', archived: 'failed', busy: 'informative',
+const IDENTITY_KIND: Record<Identity['status'], 'succeeded' | 'caution-minor' | 'failed' | 'informative' | 'not-started'> = {
+  online: 'succeeded', idle: 'caution-minor', archived: 'failed', offline: 'not-started', busy: 'informative',
 };
 
 function DirSection({ title, count, tagType = 'cool-gray', emptyText, children }: {
@@ -53,11 +53,11 @@ function DirSection({ title, count, tagType = 'cool-gray', emptyText, children }
 const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
   const actions = useStudioActions();
   const {
-    viewer, sites, identities, workerAccountCount, teamCount, activeThread,
+    viewer, isSiteAdmin, sites, identities, workerAccountCount, teamCount, activeThread,
     centerView, mailGatePolicy, resourceShares, getThreadAccess,
   } = useStudioSelector(
     (s) => ({
-      viewer: s.viewer, sites: s.sites, identities: s.identities,
+      viewer: s.viewer, isSiteAdmin: s.isSiteAdmin, sites: s.sites, identities: s.identities,
       workerAccountCount: s.workerAccounts.length, teamCount: s.teams.length,
       activeThread: s.threads.find((th) => th.id === s.activeThreadId) ?? null,
       centerView: s.centerView, mailGatePolicy: s.mailGatePolicy,
@@ -230,21 +230,37 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
           {(activeTab === 0 || activeTab === 2) && <WorkerAccountsSection query={query} onOpenLogin={setLoginModalReq} />}
           {(activeTab === 0 || activeTab === 3) && <TeamsSection query={query} />}
           {(activeTab === 0 || activeTab === 1) && (
-            <DirSection title={t('sitesHeading')} count={filteredSites.length} emptyText={t('noMatchingSites')}>
-              {filteredSites.map((s) => (
-                <li key={s.id} className="cb-dir-grid-item">
-                  <Tile className="cb-dir-card">
-                    <div className="cb-dir-card-head">
-                      <span className="cb-dir-card-title cb-modal-mono">{s.id}</span>
-                      <IconIndicator kind={SITE_KIND[s.status] ?? 'failed'} label={translateSiteStatus(s.status, tc)} />
-                    </div>
-                    <div className="cb-dir-card-title">{s.label}</div>
-                    <div className="cb-dir-card-subtitle">{t('subnetLabel')}: {s.subnet} &middot; {s.transport}</div>
-                    <div className="cb-modal-mono cb-modal-helper">{t('trustDomainLabel')}: {s.trustDomain}</div>
-                  </Tile>
-                </li>
-              ))}
-            </DirSection>
+            <>
+              {isSiteAdmin && (
+                <div className="cb-dir-gate-policy">
+                  <Toggle
+                    id="cb-dir-gate-cross-site"
+                    size="sm"
+                    labelText={t('gateCrossSiteLabel')}
+                    labelA={tc('statusClosed')}
+                    labelB={tc('enabled')}
+                    toggled={mailGatePolicy.gateCrossSite !== false}
+                    onToggle={(checked) => actions.setGateCrossSite(checked)}
+                  />
+                  <div className="cb-modal-helper">{t('gateCrossSiteDesc')}</div>
+                </div>
+              )}
+              <DirSection title={t('sitesHeading')} count={filteredSites.length} emptyText={t('noMatchingSites')}>
+                {filteredSites.map((s) => (
+                  <li key={s.id} className="cb-dir-grid-item">
+                    <Tile className="cb-dir-card">
+                      <div className="cb-dir-card-head">
+                        <span className="cb-dir-card-title cb-modal-mono">{s.id}</span>
+                        <IconIndicator kind={SITE_KIND[s.status] ?? 'failed'} label={translateSiteStatus(s.status, tc)} />
+                      </div>
+                      <div className="cb-dir-card-title">{s.label}</div>
+                      <div className="cb-dir-card-subtitle">{t('subnetLabel')}: {s.endpoint ?? s.subnet} &middot; {s.transport}</div>
+                      <div className="cb-modal-mono cb-modal-helper">{t('trustDomainLabel')}: {s.trustDomain}</div>
+                    </Tile>
+                  </li>
+                ))}
+              </DirSection>
+            </>
           )}
           {(activeTab === 0 || activeTab === 4) && (
             <>

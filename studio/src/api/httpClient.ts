@@ -174,6 +174,7 @@ const SSE_EVENTS = [
   'wiki_updated', 'wiki_deleted',
   'agent_spawned', 'agent_updated', 'agent_archived', 'agent_unarchived', 'agent_deleted',
   'account_archived', 'account_unarchived', 'account_deleted',
+  'worker_resources_updated', 'presence_updated',
   'worker_accounts_updated', 'worker_login_updated', 'teams_updated',
   'cronjob_updated', 'cronjob_deleted', 'secret_updated', 'secret_deleted',
 ] as const;
@@ -301,7 +302,7 @@ export const apiGetThread = (threadId: string) => get<Thread>(`/fed/v1/threads/$
 
 export const apiUpdateThread = (
   threadId: string,
-  p: Partial<Pick<Thread, 'status' | 'projectId' | 'title' | 'labels'>>,
+  p: Partial<Pick<Thread, 'status' | 'projectId' | 'title'>>,
 ) => patch<Thread>(`/fed/v1/threads/${enc(threadId)}`, p);
 
 export const apiPinThread = (threadId: string) => put<Thread>(`/fed/v1/threads/${enc(threadId)}/pin`);
@@ -678,3 +679,59 @@ export const apiMintSecretLeases = async (input: MintSecretLeasesInput): Promise
   (await post<{ leases: MintedSecretLease[] }>('/fed/v1/me/secrets/leases', input)).leases ?? [];
 export const apiRevokeSecretLease = (leaseId: string) =>
   post<SecretLease>(`/fed/v1/me/secret-leases/${enc(leaseId)}/revoke`);
+
+export const apiUpdateGatePolicy = (p: { gateCrossSite?: boolean; gateCrossHarness?: boolean }) =>
+  patch<MailGatePolicy>('/fed/v1/gate/policy', p);
+
+interface BlobUploadManifest {
+  name: string;
+  media_type: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+function formatUploadedSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function classifyUploadedBlob(name: string, mediaType: string): { kind: Attachment['kind']; isText: boolean } {
+  const lower = name.toLowerCase();
+  const mt = mediaType.toLowerCase();
+  if (mt.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/.test(lower)) return { kind: 'image', isText: false };
+  if (/\.(diff|patch)$/.test(lower)) return { kind: 'diff', isText: true };
+  if (/\.(ts|tsx|js|jsx|mjs|cjs|rs|py|go|java|c|cc|cpp|h|hpp|sv|svh|v|sh|nix|sql|css|scss|html|json|toml|ya?ml|xml)$/.test(lower)) return { kind: 'code', isText: true };
+  if (mt.startsWith('text/') || mt === 'application/json' || mt === 'application/xml' || /\.(txt|md|mdx|log|csv|ini|conf)$/.test(lower)) return { kind: 'text', isText: true };
+  return { kind: 'binary', isText: false };
+}
+
+export async function apiUploadBlob(file: File): Promise<Attachment> {
+  const url = `/fed/v1/blobs?name=${enc(file.name || 'upload.bin')}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    body: file,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let message = `Upload failed (HTTP ${res.status})`;
+    try {
+      const parsed = text ? (JSON.parse(text) as { error?: string | { message?: string } }) : null;
+      if (typeof parsed?.error === 'string') message = parsed.error;
+      else if (typeof parsed?.error?.message === 'string') message = parsed.error.message;
+    } catch { /* non-JSON */ }
+    throw new ApiError(res.status, message);
+  }
+  const manifest = JSON.parse(text) as BlobUploadManifest;
+  const { kind, isText } = classifyUploadedBlob(manifest.name, manifest.media_type);
+  return {
+    name: manifest.name,
+    uri: `chobits-blob://sha256/${manifest.sha256}/${manifest.name}`,
+    path: manifest.name,
+    size: formatUploadedSize(manifest.size_bytes),
+    kind,
+    isText,
+  };
+}

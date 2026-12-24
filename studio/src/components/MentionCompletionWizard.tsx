@@ -7,6 +7,7 @@ import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studio
 import { parseIdentityAddress } from '../api/wakePlan';
 import { getSupportedModelsForHarness, getThinkingEffortsForModel } from '../features/modals/newThreadIsland';
 import { useI18n, useSliceT } from '../i18n';
+import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../i18n/shellMessages';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import type { Identity, Thread, WorkerResource } from '../types/models';
@@ -100,6 +101,7 @@ export function useMentionCompletionWizard({
   originThread = null, active = true, paused = false, onBeforeOpen, onCaretRestored,
 }: UseMentionCompletionWizardOptions): MentionCompletionWizardController {
   const t = useSliceT(SHELL_MESSAGES);
+  const ti = useSliceT(IDENTITY_MESSAGES);
   const { viewer, identities, workerResources } = useStudioSelector(
     (s) => ({ viewer: s.viewer, identities: s.identities, workerResources: s.workerResources }),
     shallowEqual,
@@ -313,9 +315,18 @@ export function useMentionCompletionWizard({
     if ((item.kind === 'human' || item.kind === 'agent') && item.identity) {
       core.replaceRangeAndClose(completion.anchorStart, completion.anchorEnd, `${formatMentionHandle(item.identity.address)} `, true);
     } else if (item.kind === 'create') transitionToNextStage('harness', {}, rows);
-    else if (item.kind === 'harness' && item.worker) transitionToNextStage('model', { selectedWorker: item.worker }, rows);
-    else if (item.kind === 'model' && item.modelId) transitionToNextStage('effort', { selectedModel: item.modelId }, rows);
-    else if (item.kind === 'effort' && item.effortValue) void finalizeAgentCreation(item.effortValue, rows);
+    else if (item.kind === 'harness' && item.worker) {
+      const models = getSupportedModelsForHarness(item.worker.harness, item.worker.defaultModel, [], item.worker.models);
+      if (models.length === 0) {
+        core.patchState({ error: ti('workerNoModelsError') });
+        return;
+      }
+      transitionToNextStage('model', { selectedWorker: item.worker }, rows);
+    } else if (item.kind === 'model' && item.modelId) {
+      const efforts = getThinkingEffortsForModel(activeWorker?.harness ?? '', item.modelId, activeWorker?.models);
+      if (efforts.length === 0) void finalizeAgentCreation('', rows);
+      else transitionToNextStage('effort', { selectedModel: item.modelId }, rows);
+    } else if (item.kind === 'effort' && item.effortValue) void finalizeAgentCreation(item.effortValue, rows);
   };
 
   const stepBackStage = () => {

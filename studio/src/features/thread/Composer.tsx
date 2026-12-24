@@ -9,8 +9,9 @@ import {
 import { FastIconButton as IconButton, FastOperationalTag as OperationalTag, FastTag as Tag } from '../../components/FastCarbon';
 import {
   Add, At, Attachment as AttachmentIcon, Checkmark, Close, Flash,
-  Locked, NotificationOff, Quotes, Return, SendAlt,
+  Locked, NotificationOff, Quotes, Return, SendAlt, Upload,
 } from '@carbon/icons-react';
+import { apiUploadBlob } from '../../api/httpClient';
 import { shallowEqual, useStudioActions, useStudioChannelSelector, useStudioSelector } from '../../api/studioContext';
 import { computeWakePlan } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
@@ -83,6 +84,9 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const [isEditorFocused, setIsEditorFocused] = useState(false);
   const [composingRawOverride, setComposingRawOverride] = useState<string | null>(null);
   const [attachOpen, setAttachOpen] = useState(false);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [silentMode, setSilentMode] = useState(false);
 
   const blocks = useMemo(() => splitMarkdownBlocks(draft), [draft]);
@@ -297,8 +301,36 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     const uri = `chobits-file://${wf.path}`;
     const existing = attachments.find((a) => a.uri === uri || a.path === wf.path);
     if (existing) actions.removeComposerAttachment(thread.id, existing.uri);
-    else actions.addComposerAttachment(thread.id, { name: wf.path.split('/').pop() || wf.path, uri, path: wf.path, size: `${Math.max(0.1, wf.content.length / 1024).toFixed(1)} KB`, kind: detectAttachmentKind(wf.path), isText: true });
+    else {
+      const kind = detectAttachmentKind(wf.path);
+      const byteSize = new TextEncoder().encode(wf.content).length;
+      actions.addComposerAttachment(thread.id, {
+        name: wf.path.split('/').pop() || wf.path,
+        uri,
+        path: wf.path,
+        size: byteSize < 1024 ? `${byteSize} B` : byteSize < 1024 * 1024 ? `${(byteSize / 1024).toFixed(1)} KB` : `${(byteSize / (1024 * 1024)).toFixed(1)} MB`,
+        kind,
+        isText: kind !== 'image' && kind !== 'binary',
+      });
+    }
     setAttachOpen(false);
+  };
+
+  const handleUploadLocalFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setUploadError(null);
+    setUploadingFiles(true);
+    try {
+      for (const file of Array.from(fileList)) {
+        const uploaded = await apiUploadBlob(file);
+        actions.addComposerAttachment(thread.id, uploaded);
+      }
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingFiles(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
   };
 
   const canSubmit = Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0;
@@ -545,8 +577,25 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                   </div>
 
                   <div className="cb-composer-tools">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      hidden
+                      aria-hidden="true"
+                      onChange={(e) => void handleUploadLocalFiles(e.target.files)}
+                    />
                     <IconButton kind={mentionWizard.isOpen ? 'tertiary' : 'ghost'} size="sm" label={t('btnMention')} onClick={() => toggleToolbarWizard('mention')}><At size={16} /></IconButton>
                     <IconButton kind={slashWizard.isOpen ? 'tertiary' : 'ghost'} size="sm" label={t('btnInsertSecret')} onClick={() => toggleToolbarWizard('slash')}><Locked size={16} /></IconButton>
+                    <IconButton
+                      kind="ghost"
+                      size="sm"
+                      disabled={uploadingFiles}
+                      label={uploadingFiles ? t('uploadingFile') : t('btnUploadFile')}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <Upload size={16} />
+                    </IconButton>
                     {attachOpen ? (
                       <Popover open align="top-end" onRequestClose={() => setAttachOpen(false)}>
                         <IconButton kind="tertiary" size="sm" label={t('btnAttachWorkspaceFile')} onClick={() => { mentionWizard.closeReset(); setAttachOpen(false); }}>
@@ -571,14 +620,22 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                         </PopoverContent>
                       </Popover>
                     ) : (
-                      <IconButton kind={attachments.length > 0 ? 'tertiary' : 'ghost'} size="sm" label={t('btnAttachWorkspaceFile')} onClick={() => { mentionWizard.closeReset(); setAttachOpen(true); }}>
+                      <IconButton kind={attachments.length > 0 ? 'tertiary' : 'ghost'} size="sm" label={t('btnAttachWorkspaceFile')} onClick={() => { mentionWizard.closeReset(); void actions.loadThreadWorkspace(thread.id); setAttachOpen(true); }}>
                         <AttachmentIcon size={16} />
                       </IconButton>
                     )}
                     <IconButton kind={silentMode ? 'tertiary' : 'ghost'} size="sm" label={t('silentModeTitle')} aria-pressed={silentMode} onClick={() => setSilentMode((v) => !v)}><NotificationOff size={16} /></IconButton>
-                    <Button kind="primary" size="sm" renderIcon={SendAlt} disabled={!canSubmit} onClick={() => handleSubmit(false)}>{t('sendMessage')}</Button>
+                    <Button kind="primary" size="sm" renderIcon={SendAlt} disabled={!canSubmit || uploadingFiles} onClick={() => handleSubmit(false)}>{t('sendMessage')}</Button>
                   </div>
                 </div>
+                {uploadError && (
+                  <InlineNotification
+                    kind="error"
+                    lowContrast
+                    title={t('uploadFileError', { error: uploadError })}
+                    onCloseButtonClick={() => setUploadError(null)}
+                  />
+                )}
               </div>
 
               {silentMode ? (

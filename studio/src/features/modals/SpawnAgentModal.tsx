@@ -4,7 +4,9 @@ import { TearsheetNarrow } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { useI18n, useSliceT } from '../../i18n';
+import { IDENTITY_MESSAGES } from '../../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { getSupportedModelsForHarness } from './newThreadIsland';
 import type { SpawnAgentInput } from '../../types/models';
 import {
   SpawnAgentFields,
@@ -25,6 +27,7 @@ export {
 const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
+  const ti = useSliceT(IDENTITY_MESSAGES);
   const actions = useStudioActions();
   const { identities, workerResources, originThreadId } = useStudioSelector(
     (s) => ({ identities: s.identities, workerResources: s.workerResources, originThreadId: s.spawnAgentOriginThreadId }),
@@ -44,10 +47,14 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
     }
   }, [form.workerAddress, workerResources]);
 
+  const selectedWorker = workerResources.find((w) => w.address === form.workerAddress) ?? null;
+  const workerHasModels = getSupportedModelsForHarness(selectedWorker?.harness ?? '', selectedWorker?.defaultModel, [], selectedWorker?.models).length > 0;
+
   const handleSubmit = async () => {
     if (submitting || workerResources.length === 0) return;
     const worker = workerResources.find((w) => w.address === form.workerAddress);
     if (!worker) return setError(t('spawnAgentNoWorkers'));
+    if (!workerHasModels) return setError(ti('workerNoModelsError'));
     const cleanName = form.name.trim();
     if (cleanName && identities.some((id) => id.site === worker.site && parseIdentityAddress(id.address).name.toLowerCase() === cleanName.toLowerCase())) {
       return setError(t('spawnAgentNameHint'));
@@ -70,7 +77,7 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
       title={t('spawnAgentModalTitle')} label={t('spawnAgentWorkerLabel')}
       actions={[
         { kind: 'secondary', label: t('spawnAgentCancelBtn'), onClick: actions.closeSpawnAgentModal },
-        { kind: 'primary', label: t('spawnAgentSubmitBtn'), disabled: submitting || workerResources.length === 0, loading: submitting, onClick: () => void handleSubmit() },
+        { kind: 'primary', label: t('spawnAgentSubmitBtn'), disabled: submitting || workerResources.length === 0 || !workerHasModels, loading: submitting, onClick: () => void handleSubmit() },
       ]}
     >
       <div className="cb-spawn-tearsheet-body">

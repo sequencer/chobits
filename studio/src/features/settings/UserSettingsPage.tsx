@@ -92,7 +92,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
     shallowEqual,
   );
   const {
-    setTheme, openDashboard, openUserSettings, openThread, spawnAndOpenAgentProfile,
+    setTheme, openDashboard, openUserSettings, openThread, openSpawnAgentModal,
     archiveAgent, setResourceSharePolicy, createUserSecret, updateUserSecret, deleteUserSecret,
     fetchUserSecretAccesses, revokeSecretLease,
   } = useStudioActions();
@@ -310,7 +310,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                       count={myAgents.length}
                       subtitle={t('settingsSpawnedAgentsDesc')}
                       action={
-                        <Button kind="primary" size="sm" renderIcon={Add} onClick={(e) => void spawnAndOpenAgentProfile(e.currentTarget)}>
+                        <Button kind="primary" size="sm" renderIcon={Add} onClick={() => openSpawnAgentModal()}>
                           {t('settingsSpawnAgentBtn').replace(/^\+\s*/, '')}
                         </Button>
                       }

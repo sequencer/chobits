@@ -1,7 +1,6 @@
 export type ThemeMode = 'light' | 'dark';
 export type CenterViewMode = 'dashboard' | 'wiki' | 'cronjobs' | 'project' | 'project-wiki' | 'thread' | 'settings';
 export type RightPanelMode = 'info' | 'runs' | 'editor' | 'devtools';
-export type SidebarThreadFilter = 'all' | 'subscribed' | 'mentions';
 export type TimelineFilter = 'conversation' | 'all';
 export type ProjectPermission = 'read' | 'talk' | 'admin';
 export type AgentTriggerPolicy = 'mention' | 'auto';
@@ -38,14 +37,14 @@ export function isUncategorizedProjectId(projectId?: string | null): boolean {
 export interface AgentThreadRef { id: string; iid: number; title: string; }
 
 export interface SiteInfo {
-  id: string; label: string; trustDomain: string; subnet: string; transport: string;
+  id: string; label: string; trustDomain: string; subnet: string; endpoint?: string; transport: string;
   status: 'online' | 'degraded' | 'offline';
 }
 
 export interface Identity {
   address: string; name: string; site: string; kind: 'human' | 'agent'; displayName: string; role: string;
   harness?: string; model?: string; contextWindow?: number; sandboxMode?: string; reasoningEffort?: string;
-  status: 'online' | 'idle' | 'busy' | 'archived';
+  status: 'online' | 'idle' | 'busy' | 'offline' | 'archived';
   workerAddress?: string; accountSlotId?: string; workspaceId?: string; permissionPolicyVersion?: number;
   creator?: string; archived?: boolean; archivedAt?: string;
   originThreadId?: string; originThreadIid?: number; originThreadTitle?: string; workingThreads?: AgentThreadRef[];
@@ -106,7 +105,7 @@ export interface ThreadEventItem {
 
 export interface RunUsageMetrics {
   inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningTokens: number;
-  contextUsedTokens?: number; contextLimitTokens?: number; costUsd?: number; tokensPerSec?: number;
+  contextUsedTokens?: number; contextLimitTokens?: number; costUsd?: number;
 }
 
 export interface ThreadRunFrame { frameSeq: number; rawJson: string; createdAt?: string; }
@@ -130,7 +129,7 @@ export interface ParticipantSubscription { address: string; subscribed: boolean;
 export interface Thread {
   id: string; iid: number; projectId: string | null; hostSite: string; title: string; status: 'open' | 'closed';
   pinned?: boolean; pinnedAt?: string; pinnedBy?: string; starter: string; createdAt: string; updatedAt: string;
-  labels: string[]; summaryAgent: string | null; summary: string; summaryUpdatedAt: string | null;
+  summaryAgent: string | null; summary: string; summaryUpdatedAt: string | null;
   summaryPostSeq?: number; participants: ParticipantSubscription[]; items: ThreadTimelineItem[];
 }
 
@@ -155,10 +154,35 @@ export interface MailGatePolicy {
 
 export interface WorkspaceFile { path: string; content: string; savedContent: string; updatedAt: string; }
 
+export interface WorkspaceGitLineStats {
+  added: number;
+  removed: number;
+}
+
+export interface WorkspaceGitRepoEntry {
+  root: string;
+  branch: string;
+  commit: string;
+  upstream?: string;
+  ahead?: number;
+  behind?: number;
+  tooMany?: boolean;
+  headFiles: Record<string, string>;
+  renamedFrom?: Record<string, string>;
+  statusByPath?: Record<string, string>;
+  lineStatsByPath?: Record<string, WorkspaceGitLineStats>;
+  ignoredPaths?: string[];
+  stagedAdded?: string[];
+}
+
 export interface WorkspaceGitRepo {
+  isGitRepo?: boolean;
   branch: string; commit: string; upstream?: string; ahead?: number; behind?: number;
   headFiles: Record<string, string>; renamedFrom?: Record<string, string>;
+  statusByPath?: Record<string, string>;
+  lineStatsByPath?: Record<string, WorkspaceGitLineStats>;
   ignoredPaths?: string[]; stagedAdded?: string[];
+  repos?: WorkspaceGitRepoEntry[];
 }
 
 export interface ComposerQuoteItem { id: string; seq: number; author: string; excerpt: string; }
@@ -181,12 +205,6 @@ export interface ResourceShare {
   id: string; resourceAddress: string; grantorAddress: string; granteeAddress: string; policy: ResourceSharePolicy;
   expiresAt?: string; lastRequestedAt?: string; requestCount?: number; active?: boolean;
   createdAt: string; updatedAt?: string;
-}
-
-export interface PeerPairingRequest {
-  id: string; peerSiteId: string; peerSiteUuid: string; peerSpiffeId?: string; peerPublicKeyB64: string;
-  peerEndpoint: string; peerDescription: string; direction: 'inbound' | 'outbound';
-  status: 'pending' | 'approved' | 'rejected'; decidedBy?: string; decidedAt?: string; createdAt: string;
 }
 
 export interface UserPreferences {

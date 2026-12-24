@@ -906,8 +906,6 @@ pub struct RunUsageMetricsDto {
     pub context_limit_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tokens_per_sec: Option<f64>,
 }
 
 pub(crate) fn merge_worker_usage(
@@ -1055,7 +1053,6 @@ pub struct ThreadDto {
     pub starter: String,
     pub created_at: String,
     pub updated_at: String,
-    pub labels: Vec<String>,
     pub summary_agent: Option<String>,
     pub summary: String,
     pub summary_updated_at: Option<String>,
@@ -1356,8 +1353,6 @@ pub struct CreateThreadReq {
     #[serde(default)]
     pub summary_agent: Option<String>,
     #[serde(default)]
-    pub labels: Vec<String>,
-    #[serde(default)]
     pub spawn_agent: Option<SpawnAgentReq>,
 }
 
@@ -1370,8 +1365,6 @@ pub struct UpdateThreadReq {
     pub status: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub project_id: Option<Option<String>>,
-    #[serde(default)]
-    pub labels: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2386,7 +2379,9 @@ impl FederationEngine {
         let viewer_addr = viewer.address.as_canonical();
         let preferences = self.get_user_preferences(viewer).await?;
         let sites = self.list_studio_sites().await?;
-        let mut identities = self.list_studio_identities(workers).await?;
+        let mut identities = self
+            .list_studio_identities_with_sites(workers, Some(&sites))
+            .await?;
         let worker_resources = self.list_studio_worker_resources(workers).await?;
         let worker_accounts = self.list_worker_account_slots(viewer).await?;
         let teams = self.list_studio_teams(viewer).await?;
@@ -2570,7 +2565,8 @@ impl FederationEngine {
         .fetch_all(self.db.pool())
         .await?;
 
-        let mut sites = Vec::new();
+        let mut peer_targets: Vec<(String, bool)> = Vec::new();
+        let mut raw_rows = Vec::with_capacity(rows.len());
         let mut seen_local = false;
         for row in rows {
             let id: String = row.get(0);
@@ -2580,7 +2576,63 @@ impl FederationEngine {
             let trust_domain: Option<String> = row.get(5);
             if id == self.site_id() {
                 seen_local = true;
+            } else {
+                peer_targets.push((id.clone(), blocked));
             }
+            raw_rows.push((id, endpoint, desc, blocked, trust_domain));
+        }
+
+        let mut peer_statuses: HashMap<String, String> = HashMap::new();
+        if !peer_targets.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (peer_id, blocked) in peer_targets {
+                let engine = self.clone();
+                join_set.spawn(async move {
+                    let st = engine.resolve_peer_site_status(&peer_id, blocked).await;
+                    (peer_id, st)
+                });
+            }
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((peer_id, st)) = res {
+                    peer_statuses.insert(peer_id, st);
+                }
+            }
+        }
+
+        let derive_transport = |is_local: bool, endpoint: &str, trust_domain: &Option<String>| -> String {
+            if is_local {
+                if self.config.require_spiffe_peers {
+                    "SPIFFE mTLS".into()
+                } else if endpoint.starts_with("https://") {
+                    "HTTPS/JSON".into()
+                } else {
+                    "HTTP/JSON".into()
+                }
+            } else if endpoint.starts_with("https://")
+                && (self.config.require_spiffe_peers
+                    || trust_domain.as_deref().is_some_and(|td| td.starts_with("spiffe://")))
+            {
+                "SPIFFE mTLS".into()
+            } else if endpoint.starts_with("https://") {
+                "HTTPS/JSON".into()
+            } else {
+                "HTTP/JSON".into()
+            }
+        };
+
+        let mut sites = Vec::with_capacity(raw_rows.len() + usize::from(!seen_local));
+        for (id, endpoint, desc, blocked, trust_domain) in raw_rows {
+            let is_local = id == self.site_id();
+            let status = if is_local {
+                "online".into()
+            } else if blocked {
+                "offline".into()
+            } else {
+                peer_statuses
+                    .remove(&id)
+                    .unwrap_or_else(|| "offline".into())
+            };
+            let transport = derive_transport(is_local, &endpoint, &trust_domain);
             sites.push(StudioSiteDto {
                 label: if desc.trim().is_empty() {
                     id.clone()
@@ -2591,16 +2643,8 @@ impl FederationEngine {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("spiffe://chobits.mesh/site/{id}")),
                 subnet: endpoint,
-                transport: if self.config.require_spiffe_peers {
-                    "SPIFFE mTLS".into()
-                } else {
-                    "HTTP/JSON".into()
-                },
-                status: if blocked {
-                    "offline".into()
-                } else {
-                    "online".into()
-                },
+                transport,
+                status,
                 id,
             });
         }
@@ -2612,6 +2656,7 @@ impl FederationEngine {
                 .as_ref()
                 .map(|s| s.current_spiffe_id().as_str().to_owned())
                 .unwrap_or_else(|| format!("spiffe://chobits.mesh/site/{local_id}"));
+            let transport = derive_transport(true, &self.config.endpoint, &Some(local_td.clone()));
             sites.insert(
                 0,
                 StudioSiteDto {
@@ -2622,11 +2667,7 @@ impl FederationEngine {
                     },
                     trust_domain: local_td,
                     subnet: self.config.endpoint.clone(),
-                    transport: if self.config.require_spiffe_peers {
-                        "SPIFFE mTLS".into()
-                    } else {
-                        "HTTP/JSON".into()
-                    },
+                    transport,
                     status: "online".into(),
                     id: local_id,
                 },
@@ -2640,12 +2681,53 @@ impl FederationEngine {
         &self,
         workers: Option<&WorkerSupervisorSnapshot>,
     ) -> FedResult<Vec<StudioIdentityDto>> {
+        self.list_studio_identities_with_sites(workers, None).await
+    }
+
+    async fn list_studio_identities_with_sites(
+        &self,
+        workers: Option<&WorkerSupervisorSnapshot>,
+        sites_opt: Option<&[StudioSiteDto]>,
+    ) -> FedResult<Vec<StudioIdentityDto>> {
         let owned_workers = if workers.is_none() {
             self.worker_supervisor_snapshot().await
         } else {
             None
         };
         let workers = workers.or(owned_workers.as_ref());
+        let owned_sites = if sites_opt.is_none() {
+            Some(self.list_studio_sites().await?)
+        } else {
+            None
+        };
+        let sites_slice = sites_opt.or(owned_sites.as_deref()).unwrap_or(&[]);
+        let site_status_by_id: HashMap<&str, &str> = sites_slice
+            .iter()
+            .map(|s| (s.id.as_str(), s.status.as_str()))
+            .collect();
+
+        let now_ms = dt_to_ms(Utc::now());
+        let lease_rows = sqlx::query(
+            "SELECT harness, worker_id
+             FROM fed_harness_worker_leases
+             WHERE site_id = $1 AND lease_expires_at > $2",
+        )
+        .bind(self.site_id())
+        .bind(now_ms)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut leased_harnesses: HashSet<String> = HashSet::new();
+        let mut leased_worker_ids: HashSet<String> = HashSet::new();
+        for lr in lease_rows {
+            let h: String = lr.get(0);
+            let wid: String = lr.get(1);
+            if !h.is_empty() {
+                leased_harnesses.insert(h.to_ascii_lowercase());
+            }
+            if !wid.is_empty() {
+                leased_worker_ids.insert(wid);
+            }
+        }
 
         let mut map: BTreeMap<String, StudioIdentityDto> = BTreeMap::new();
 
@@ -2693,6 +2775,13 @@ impl FederationEngine {
                 } else {
                     "Site Member"
                 };
+                let status = if archived {
+                    "archived"
+                } else if self.is_human_online(&addr_str) {
+                    "online"
+                } else {
+                    "offline"
+                };
                 map.insert(
                     addr_str.clone(),
                     StudioIdentityDto {
@@ -2711,7 +2800,7 @@ impl FederationEngine {
                         context_window: None,
                         sandbox_mode: None,
                         reasoning_effort: None,
-                        status: if archived { "archived".into() } else { "online".into() },
+                        status: status.into(),
                         worker_address: None,
                         account_slot_id: None,
                         creator: None,
@@ -2747,6 +2836,13 @@ impl FederationEngine {
             let Ok(addr) = Address::from_str(&addr_str) else {
                 continue;
             };
+            let corr_status = if archived {
+                "archived"
+            } else if self.is_human_online(&addr_str) {
+                "online"
+            } else {
+                "offline"
+            };
             map.entry(addr_str.clone()).or_insert_with(|| StudioIdentityDto {
                 address: addr_str,
                 name: addr.short_name().to_owned(),
@@ -2763,7 +2859,7 @@ impl FederationEngine {
                 context_window: None,
                 sandbox_mode: None,
                 reasoning_effort: None,
-                status: if archived { "archived".into() } else { "online".into() },
+                status: corr_status.into(),
                 worker_address: None,
                 account_slot_id: None,
                 creator: None,
@@ -2876,16 +2972,20 @@ impl FederationEngine {
             let worker_is_online = worker_state_by_name
                 .get(&worker_short)
                 .map(|(_, st)| *st == "running")
-                .unwrap_or_else(|| worker_running_by_harness.contains(harness.as_str()));
+                .unwrap_or(false)
+                || worker_running_by_harness.contains(harness.as_str())
+                || leased_worker_ids.contains(&worker_short)
+                || leased_worker_ids.contains(&worker_address)
+                || (!harness.is_empty() && leased_harnesses.contains(&harness.to_ascii_lowercase()));
 
             let status = if archived {
                 "archived"
             } else if busy_convs.contains(&addr_str) {
                 "busy"
-            } else if workers.is_some() && !worker_is_online {
-                "idle"
-            } else {
+            } else if worker_is_online {
                 "online"
+            } else {
+                "offline"
             };
 
             let working_threads = working_map.remove(&addr_str).unwrap_or_default();
@@ -3004,7 +3104,15 @@ impl FederationEngine {
                     context_window,
                     sandbox_mode,
                     reasoning_effort,
-                    status: "online".into(),
+                    status: if site_status_by_id
+                        .get(resource_site.as_str())
+                        .copied()
+                        == Some("offline")
+                    {
+                        "offline".into()
+                    } else {
+                        "online".into()
+                    },
                     worker_address: caps
                         .get("workerAddress")
                         .and_then(Value::as_str)
@@ -6647,7 +6755,6 @@ impl FederationEngine {
         timeline_with_sort.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let items = timeline_with_sort.into_iter().map(|t| t.3).collect();
 
-        let labels: Vec<String> = serde_json::from_str(row.get::<&str, _>(10)).unwrap_or_default();
         let pinned_val = row.get::<i64, _>(6) != 0;
 
         Ok(ThreadDto {
@@ -6663,7 +6770,6 @@ impl FederationEngine {
             starter: row.get(9),
             created_at: row.get(14),
             updated_at: row.get(15),
-            labels,
             summary_agent: row.get(11),
             summary: row.get(12),
             summary_updated_at: row.get(13),
@@ -7127,7 +7233,6 @@ impl FederationEngine {
             req.title.trim().to_owned()
         };
         let created_at = now_iso();
-        let labels_json = to_json(&req.labels)?;
 
         let mut tx = self.db.begin_write().await?;
         let summary_agent = match req
@@ -7163,8 +7268,8 @@ impl FederationEngine {
         sqlx::query(
             "INSERT INTO studio_threads
                 (id, site_id, iid, project_id, host_site, title, status, starter,
-                 labels_json, summary_agent, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9, $10, $10)",
+                 summary_agent, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9, $9)",
         )
         .bind(&thread_id)
         .bind(self.site_id())
@@ -7173,7 +7278,6 @@ impl FederationEngine {
         .bind(&actor.address.site)
         .bind(&title)
         .bind(&actor_addr)
-        .bind(&labels_json)
         .bind(&summary_agent)
         .bind(&created_at)
         .execute(&mut *tx)
@@ -7321,16 +7425,14 @@ impl FederationEngine {
             next_project_id = target_proj_opt;
         }
 
-        let next_labels = req.labels.unwrap_or(thread.labels);
-        let labels_json = to_json(&next_labels)?;
         let now = now_iso();
 
         let mut tx = self.db.begin_write().await?;
         if clear_pin {
             sqlx::query(
                 "UPDATE studio_threads
-                 SET title = $3, status = $4, project_id = $5, labels_json = $6,
-                     pinned = 0, pinned_at = NULL, pinned_by = NULL, updated_at = $7
+                 SET title = $3, status = $4, project_id = $5,
+                     pinned = 0, pinned_at = NULL, pinned_by = NULL, updated_at = $6
                  WHERE site_id = $1 AND id = $2",
             )
             .bind(self.site_id())
@@ -7338,14 +7440,13 @@ impl FederationEngine {
             .bind(&next_title)
             .bind(&next_status)
             .bind(&next_project_id)
-            .bind(&labels_json)
             .bind(&now)
             .execute(&mut *tx)
             .await?;
         } else {
             sqlx::query(
                 "UPDATE studio_threads
-                 SET title = $3, status = $4, project_id = $5, labels_json = $6, updated_at = $7
+                 SET title = $3, status = $4, project_id = $5, updated_at = $6
                  WHERE site_id = $1 AND id = $2",
             )
             .bind(self.site_id())
@@ -7353,7 +7454,6 @@ impl FederationEngine {
             .bind(&next_title)
             .bind(&next_status)
             .bind(&next_project_id)
-            .bind(&labels_json)
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -7454,6 +7554,44 @@ impl FederationEngine {
     // Post Submission, `chobits-file://` Ingestion, Wakes & HopGuard (§6, §7.3)
     // ========================================================================
 
+    async fn ingest_workspace_file_to_blob(
+        &self,
+        thread_id: &str,
+        rel_path: &str,
+    ) -> FedResult<AttachmentManifest> {
+        let ws_root = self.config.workspaces_dir.as_deref().ok_or_else(|| {
+            FedError::BadRequest(
+                "Conversation workspaces are not configured; cannot ingest chobits-file://".into(),
+            )
+        })?;
+        let file = open_contained_workspace_file_read(ws_root, thread_id, rel_path)?;
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(file);
+        reader.read_to_end(&mut bytes).map_err(|e| {
+            FedError::Internal(anyhow::anyhow!(
+                "Failed reading workspace file '{}': {e}",
+                rel_path
+            ))
+        })?;
+        if bytes.len() as u64 > self.config.max_blob_bytes {
+            return Err(FedError::PayloadTooLarge(format!(
+                "Workspace file '{}' exceeds max blob size",
+                rel_path
+            )));
+        }
+        let sha256 = sha256_hex(&bytes);
+        self.blobs.put_verified(&sha256, &bytes).await?;
+        let name = sanitize_attachment_name(rel_path);
+        let media_type = guess_media_type(&name).to_owned();
+        Ok(AttachmentManifest {
+            name,
+            media_type,
+            size_bytes: bytes.len() as u64,
+            sha256,
+        })
+    }
+
     async fn ingest_human_post_file_refs(
         &self,
         thread_id: &str,
@@ -7463,11 +7601,6 @@ impl FederationEngine {
         if refs.is_empty() {
             return Ok((raw_body.to_owned(), Vec::new()));
         }
-        let ws_root = self.config.workspaces_dir.as_deref().ok_or_else(|| {
-            FedError::BadRequest(
-                "Conversation workspaces are not configured; cannot ingest chobits-file://".into(),
-            )
-        })?;
         let mut cache: HashMap<String, AttachmentManifest> = HashMap::new();
         let mut manifests = Vec::new();
         let mut seen_sha = HashSet::new();
@@ -7478,32 +7611,9 @@ impl FederationEngine {
             let manifest = if let Some(cached) = cache.get(&r.rel_path) {
                 cached.clone()
             } else {
-                let file = open_contained_workspace_file_read(ws_root, thread_id, &r.rel_path)?;
-                let mut bytes = Vec::new();
-                use std::io::Read;
-                let mut reader = std::io::BufReader::new(file);
-                reader.read_to_end(&mut bytes).map_err(|e| {
-                    FedError::Internal(anyhow::anyhow!(
-                        "Failed reading workspace file '{}': {e}",
-                        r.rel_path
-                    ))
-                })?;
-                if bytes.len() as u64 > self.config.max_blob_bytes {
-                    return Err(FedError::PayloadTooLarge(format!(
-                        "Workspace file '{}' exceeds max blob size",
-                        r.rel_path
-                    )));
-                }
-                let sha256 = sha256_hex(&bytes);
-                self.blobs.put_verified(&sha256, &bytes).await?;
-                let name = sanitize_attachment_name(&r.rel_path);
-                let media_type = guess_media_type(&name).to_owned();
-                let m = AttachmentManifest {
-                    name,
-                    media_type,
-                    size_bytes: bytes.len() as u64,
-                    sha256,
-                };
+                let m = self
+                    .ingest_workspace_file_to_blob(thread_id, &r.rel_path)
+                    .await?;
                 cache.insert(r.rel_path.clone(), m.clone());
                 m
             };
@@ -7603,7 +7713,9 @@ impl FederationEngine {
             self.ingest_human_post_file_refs(thread_id, &raw_body).await?;
 
         let mut all_attachments = req.attachments.clone();
-        let mut attachment_refs = self.resolve_attachment_refs(&req.attachments).await;
+        let mut attachment_refs = self
+            .resolve_attachment_refs(thread_id, &req.attachments)
+            .await?;
         let mut seen_sha: HashSet<String> =
             attachment_refs.iter().map(|m| m.sha256.clone()).collect();
         for m in &ingested_manifests {
@@ -8094,8 +8206,9 @@ impl FederationEngine {
 
     async fn resolve_attachment_refs(
         &self,
+        thread_id: &str,
         attachments: &[AttachmentDto],
-    ) -> Vec<AttachmentManifest> {
+    ) -> FedResult<Vec<AttachmentManifest>> {
         let mut out = Vec::new();
         for att in attachments {
             if let Some(rest) = att.uri.strip_prefix("chobits-blob://sha256/")
@@ -8108,9 +8221,17 @@ impl FederationEngine {
                     size_bytes,
                     sha256: sha.to_ascii_lowercase(),
                 });
+            } else if let Some(rest) = att.uri.strip_prefix("chobits-file://") {
+                let rel_path = rest.trim_start_matches('/').trim();
+                if !rel_path.is_empty() {
+                    let manifest = self
+                        .ingest_workspace_file_to_blob(thread_id, rel_path)
+                        .await?;
+                    out.push(manifest);
+                }
             }
         }
-        out
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8951,7 +9072,6 @@ impl FederationEngine {
                     starter: starter_str,
                     created_at: String::new(),
                     updated_at: String::new(),
-                    labels: Vec::new(),
                     summary_agent: None,
                     summary: String::new(),
                     summary_updated_at: None,
@@ -11311,7 +11431,6 @@ mod tests {
                     prompt: "Initial".into(),
                     project_id: Some(project.id.clone()),
                     summary_agent: None,
-                    labels: vec![],
                     spawn_agent: None,
                 },
             )
@@ -11446,7 +11565,6 @@ mod tests {
                     prompt: "Initial".into(),
                     project_id: None,
                     summary_agent: None,
-                    labels: vec![],
                     spawn_agent: None,
                 },
             )

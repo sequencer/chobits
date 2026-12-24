@@ -9,10 +9,10 @@ import { Add, At, Book, ChevronDown, ChevronUp, Close, Code, Column, Compare, Co
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { GfmMarkdown } from '../../components/GfmMarkdown';
 import { PanelResizeHandle } from '../../components/PanelResizeHandle';
-import { LETTERS, gitMarks, markWords } from '../../files/git';
+import { LETTERS, markWords } from '../../files/git';
 import { fileIconName, iconUrl } from '../../files/icons';
 import { basename, formatSize, parent } from '../../files/paths';
-import { deriveWorkspaceGitStatus, utf8ByteLength } from '../../files/workspaceGit';
+import { deriveWorkspaceGitRepos, utf8ByteLength } from '../../files/workspaceGit';
 import { useI18n, useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { computeEffectiveFileBrowserWidth, PANEL_SIZE_BOUNDS } from '../../lib/panelSizing';
@@ -99,12 +99,12 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const dark = s.theme === 'dark';
   const repoRoot = `/workspaces/${s.slug}`;
   const fileByPath = useMemo(() => new Map(s.files.map((f) => [f.path, f])), [s.files]);
-  const gitStatus = useMemo(() => deriveWorkspaceGitStatus(repoRoot, s.files, s.repo), [repoRoot, s.files, s.repo]);
-  const marks = useMemo(() => gitMarks(gitStatus), [gitStatus]);
+  const gitModel = useMemo(() => deriveWorkspaceGitRepos(repoRoot, s.files, s.repo), [repoRoot, s.files, s.repo]);
+  const marks = gitModel.marks;
 
   const openTabs = useMemo(
-    () => s.rawOpenTabs.filter((p) => fileByPath.has(p) || Boolean(s.repo && Object.prototype.hasOwnProperty.call(s.repo.headFiles, p))),
-    [fileByPath, s.rawOpenTabs, s.repo],
+    () => s.rawOpenTabs.filter((p) => fileByPath.has(p) || gitModel.getHeadText(p) !== undefined),
+    [fileByPath, s.rawOpenTabs, gitModel],
   );
   const basenameCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -114,7 +114,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
 
   const activePath = s.requestedActive && openTabs.includes(s.requestedActive) ? s.requestedActive : (openTabs.at(-1) ?? null);
   const activeFile = activePath ? (fileByPath.get(activePath) ?? null) : null;
-  const activeHead = activePath ? s.repo?.headFiles[activePath] : undefined;
+  const activeHead = activePath ? gitModel.getHeadText(activePath) : undefined;
   const activeDeleted = Boolean(activePath && !activeFile && activeHead !== undefined);
   const isDirty = Boolean(activeFile && activeFile.content !== activeFile.savedContent);
   const activeChange = activePath ? marks.change(`${repoRoot}/${activePath}`) : undefined;
@@ -279,7 +279,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
           const tabDirty = Boolean(file && file.content !== file.savedContent);
           const isSelected = tabPath === activePath;
           const isPreview = tabPath === s.previewTab;
-          const isDeleted = !file && Boolean(s.repo && s.repo.headFiles[tabPath] !== undefined);
+          const isDeleted = !file && gitModel.getHeadText(tabPath) !== undefined;
           const tabMark = marks.get(`${repoRoot}/${tabPath}`, false);
 
           return (
@@ -314,7 +314,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
       <div className="cb-editor-body">
         {s.fileBrowserOpen && (
           <div className="cb-browser-col" style={{ width: `${effectiveBrowserWidth}px` }}>
-            <FileBrowser thread={thread} files={s.files} activeFile={activePath} canTalk={s.canTalk} fontSize={fontSize} onZoom={zoomBy} gitStatus={gitStatus} marks={marks} />
+            <FileBrowser thread={thread} files={s.files} activeFile={activePath} canTalk={s.canTalk} fontSize={fontSize} onZoom={zoomBy} marks={marks} />
             {onFileBrowserWidthChange && (
               <PanelResizeHandle orientation="vertical" edge="right" value={effectiveBrowserWidth} min={browserBounds.min} max={effectiveBrowserMax} defaultValue={browserBounds.defaultValue} ariaLabel={t('resizeFileBrowserAria')} onChange={onFileBrowserWidthChange} />
             )}

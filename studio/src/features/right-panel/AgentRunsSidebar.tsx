@@ -435,12 +435,6 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
                 <dd>{formatUsd(usage.costUsd)}</dd>
               </div>
             )}
-            {usage.tokensPerSec !== undefined && (
-              <div className="cb-wb-meta-dl-row">
-                <dt>TPS</dt>
-                <dd>{usage.tokensPerSec} tok/s</dd>
-              </div>
-            )}
           </dl>
         </SectionCard>
       )}

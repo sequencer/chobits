@@ -129,7 +129,6 @@ function enrichSeedThreads(threads: Thread[], identities: readonly Identity[]): 
           reasoningTokens: 540 + (idx % 3) * 290, contextUsedTokens: inputTokens + outputTokens,
           contextLimitTokens: agentId?.contextWindow ?? 200_000,
           costUsd: Number((inputTokens * 0.0000025 + outputTokens * 0.000012).toFixed(4)),
-          tokensPerSec: harness === 'codex' ? 94.2 : 68.5,
         },
       };
       const rawFrames = enriched.rawFrames?.length ? enriched.rawFrames : buildRunFramesForEvents(enriched);

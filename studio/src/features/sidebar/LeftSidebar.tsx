@@ -126,7 +126,7 @@ export const LeftSidebar = memo(function LeftSidebar({
       const proj = getProject(thread.projectId);
       return {
         thread, proj,
-        score: fuzzyQueryScore(trimmedQuery, [`#${thread.iid}`, String(thread.iid), thread.title, proj?.name ?? uncategorizedLabel, thread.hostSite, ...thread.labels]),
+        score: fuzzyQueryScore(trimmedQuery, [`#${thread.iid}`, String(thread.iid), thread.title, proj?.name ?? uncategorizedLabel, thread.hostSite]),
       };
     })
     .filter((e) => e.score > 0)

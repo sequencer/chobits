@@ -304,7 +304,68 @@ fn rejected_receipt(
     }
 }
 
+pub(crate) fn attachment_names_json(attachments: &[AttachmentManifest]) -> String {
+    let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
+    serde_json::to_string(&names).unwrap_or_else(|_| "[]".into())
+}
+
 impl FederationEngine {
+    pub(crate) async fn is_cross_site_gate_enabled_tx(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> FedResult<bool> {
+        let flag: Option<i64> = sqlx::query_scalar(
+            "SELECT gate_cross_site FROM studio_gate_policy WHERE site_id = $1",
+        )
+        .bind(self.site_id())
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(flag.map(|v| v != 0).unwrap_or(true))
+    }
+
+    pub(crate) async fn local_site_admin_addresses_tx(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> FedResult<Vec<String>> {
+        Ok(sqlx::query_scalar::<_, String>(
+            "SELECT address FROM fed_users
+             WHERE site_id = $1 AND is_admin != 0 AND archived = 0
+             ORDER BY created_at ASC",
+        )
+        .bind(self.site_id())
+        .fetch_all(&mut *conn)
+        .await?)
+    }
+
+    pub(crate) async fn lookup_correspondent_harness_tx(
+        &self,
+        conn: &mut SqliteConnection,
+        addr_canonical: &str,
+    ) -> String {
+        if let Ok(Some(h)) = sqlx::query_scalar::<_, String>(
+            "SELECT harness FROM studio_agents WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(addr_canonical)
+        .fetch_optional(&mut *conn)
+        .await
+            && !h.trim().is_empty()
+        {
+            return h;
+        }
+        sqlx::query_scalar::<_, String>(
+            "SELECT COALESCE(last_harness, '') FROM fed_correspondents
+             WHERE site_id = $1 AND address = $2",
+        )
+        .bind(self.site_id())
+        .bind(addr_canonical)
+        .fetch_optional(&mut *conn)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+
     /// Store raw bytes in OpenDAL and record metadata in `CommittedBlobs` (`fed_attachments`).
     pub async fn put_blob(
         &self,
@@ -1102,13 +1163,22 @@ impl FederationEngine {
         .fetch_optional(&mut *tx)
         .await?;
 
-        let should_hold = req.hold_outbound || sender_paused.is_some() || slot_outbound_hold.is_some();
-        let hold_reason = req
+        let gate_cross_site = self.is_cross_site_gate_enabled_tx(&mut *tx).await?;
+        let base_should_hold =
+            req.hold_outbound || sender_paused.is_some() || slot_outbound_hold.is_some();
+        let base_hold_reason = req
             .hold_reason
             .clone()
             .or_else(|| slot_outbound_hold.as_ref().map(|(_, r)| r.clone()))
-            .or(sender_paused)
+            .or(sender_paused.clone())
             .unwrap_or_else(|| "Held by outbound stop control".into());
+        let att_paths_json = attachment_names_json(&signed.envelope.attachments);
+        let preview: String = signed.envelope.payload.text.chars().take(160).collect();
+        let sender_canon = actor.address.as_canonical();
+        let sender_harness = self
+            .lookup_correspondent_harness_tx(&mut *tx, &sender_canon)
+            .await;
+        let admin_approvers = self.local_site_admin_addresses_tx(&mut *tx).await?;
 
         let mut recipients: Vec<(Address, &'static str)> = Vec::new();
         for addr in &signed.envelope.to {
@@ -1156,6 +1226,18 @@ impl FederationEngine {
                 continue;
             }
 
+            let cross_site_outbound_hold = gate_cross_site
+                && recipient.site != self.site_id()
+                && signed.envelope.kind != MessageKind::Result;
+            let should_hold = base_should_hold || cross_site_outbound_hold;
+            let hold_reason = if base_should_hold {
+                base_hold_reason.clone()
+            } else if cross_site_outbound_hold {
+                "Cross-site Mail Gate policy requires outbound approval".into()
+            } else {
+                base_hold_reason.clone()
+            };
+
             let initial_status = if should_hold {
                 "held_for_decision"
             } else if recipient.site == self.site_id() {
@@ -1181,12 +1263,13 @@ impl FederationEngine {
 
             if should_hold {
                 let hold_id = Uuid::new_v4().to_string();
+                let manual_hold_flag = i64::from(req.hold_outbound);
                 sqlx::query(
                     "INSERT INTO fed_holds
                         (id, site_id, direction, origin_site, message_id, origin_delivery_id,
                          target_address, revision, authorized_content_hash, recipients_hash,
                          attachments_hash, manual_hold, expires_at, reason, status, created_at)
-                     VALUES ($1, $2, 'outbound', $2, $3, $4, $5, 1, $6, $7, $8, 1, $9, $10, 'pending', $11)",
+                     VALUES ($1, $2, 'outbound', $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, 'pending', $12)",
                 )
                 .bind(&hold_id)
                 .bind(self.site_id())
@@ -1196,31 +1279,48 @@ impl FederationEngine {
                 .bind(&signed.content_hash)
                 .bind(&recip_hash)
                 .bind(&att_hash)
+                .bind(manual_hold_flag)
                 .bind(signed.envelope.expires_at.map(dt_to_ms))
                 .bind(&hold_reason)
                 .bind(now_ms)
                 .execute(&mut *tx)
                 .await?;
-                if let Some((ref approver, _)) = slot_outbound_hold {
-                    let approvers_json = to_json(&vec![approver.as_canonical()])?;
-                    let preview: String = signed.envelope.payload.text.chars().take(160).collect();
-                    sqlx::query(
-                        "INSERT OR IGNORE INTO studio_hold_meta
-                            (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
-                             sender_site, recipient, recipient_harness, recipient_site, scope,
-                             payload_preview, attachment_paths_json, approvers_json)
-                         VALUES ($1, '', NULL, NULL, $2, '', $3, $4, '', $5, 'account-borrow', $6, '[]', $7)",
-                    )
-                    .bind(&hold_id)
-                    .bind(actor.address.as_canonical())
-                    .bind(&actor.address.site)
-                    .bind(&recip_canonical)
-                    .bind(&recipient.site)
-                    .bind(&preview)
-                    .bind(&approvers_json)
-                    .execute(&mut *tx)
-                    .await?;
-                }
+                let scope = if slot_outbound_hold.is_some() {
+                    "account-borrow"
+                } else if cross_site_outbound_hold {
+                    "cross-site"
+                } else {
+                    "local"
+                };
+                let approvers_vec = if let Some((ref approver, _)) = slot_outbound_hold {
+                    vec![approver.as_canonical()]
+                } else {
+                    admin_approvers.clone()
+                };
+                let approvers_json = to_json(&approvers_vec)?;
+                let recipient_harness = self
+                    .lookup_correspondent_harness_tx(&mut *tx, &recip_canonical)
+                    .await;
+                sqlx::query(
+                    "INSERT OR IGNORE INTO studio_hold_meta
+                        (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
+                         sender_site, recipient, recipient_harness, recipient_site, scope,
+                         payload_preview, attachment_paths_json, approvers_json)
+                     VALUES ($1, '', NULL, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                )
+                .bind(&hold_id)
+                .bind(&sender_canon)
+                .bind(&sender_harness)
+                .bind(&actor.address.site)
+                .bind(&recip_canonical)
+                .bind(&recipient_harness)
+                .bind(&recipient.site)
+                .bind(scope)
+                .bind(&preview)
+                .bind(&att_paths_json)
+                .bind(&approvers_json)
+                .execute(&mut *tx)
+                .await?;
             } else if recipient.site == self.site_id() {
                 match self
                     .record_delivery_internal_tx(
@@ -2254,15 +2354,22 @@ impl FederationEngine {
             let has_causal_ancestors = self
                 .pending_causal_ancestors_for_request_tx(&mut *tx, request_id, effective_recipient)
                 .await?;
+            let gate_cross_site = self.is_cross_site_gate_enabled_tx(&mut *tx).await?;
+            let cross_site_inbound_hold = gate_cross_site && env.origin_site != self.site_id();
             let routine_hold =
                 matches!(access_decision, AgentAccessDecision::Hold { .. }) || hold_inbound;
-            let needs_approval =
-                force_hold || (routine_hold && !local_gate_share_active) || has_causal_ancestors;
+            let needs_approval = force_hold
+                || cross_site_inbound_hold
+                || (routine_hold && !local_gate_share_active)
+                || has_causal_ancestors;
 
             let mut hold_id_out = None;
             if needs_approval {
                 let hold_reason = match &access_decision {
                     AgentAccessDecision::Hold { reason, .. } if !has_causal_ancestors => reason.clone(),
+                    _ if cross_site_inbound_hold && !has_causal_ancestors && !routine_hold && !force_hold => {
+                        "Cross-site Mail Gate policy requires inbound approval".to_owned()
+                    }
                     _ if has_causal_ancestors && !routine_hold && !force_hold => {
                         "Ancestor correspondence in reply chain awaits approval".to_owned()
                     }
@@ -2313,39 +2420,65 @@ impl FederationEngine {
                     .execute(&mut *tx)
                     .await?;
 
-                if let AgentAccessDecision::Hold {
-                    ref approvers,
-                    ref reason,
-                } = access_decision
-                    && !approvers.is_empty()
-                {
-                    let scope = if reason.contains("Account slot") {
-                        "account-borrow"
-                    } else {
-                        "resource-owner"
-                    };
-                    let approvers_json = to_json(approvers)?;
-                    let preview: String = authorized_payload.text.chars().take(160).collect();
-                    sqlx::query(
-                        "INSERT OR IGNORE INTO studio_hold_meta
-                            (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
-                             sender_site, recipient, recipient_harness, recipient_site, scope,
-                             payload_preview, attachment_paths_json, approvers_json)
-                         VALUES ($1, $2, $3, NULL, $4, '', $5, $6, '', $7, $8, $9, '[]', $10)",
-                    )
-                    .bind(&hold_id_str)
-                    .bind(tid_opt.unwrap_or(""))
-                    .bind(tseq_opt)
-                    .bind(effective_caller.as_canonical())
-                    .bind(&effective_caller.site)
-                    .bind(&eff_canonical)
-                    .bind(&effective_recipient.site)
-                    .bind(scope)
-                    .bind(&preview)
-                    .bind(&approvers_json)
-                    .execute(&mut *tx)
-                    .await?;
-                }
+                let (scope, approvers_vec) = match &access_decision {
+                    AgentAccessDecision::Hold { approvers, reason } => {
+                        let sc = if reason.contains("Account slot") {
+                            "account-borrow"
+                        } else if cross_site_inbound_hold {
+                            "cross-site"
+                        } else {
+                            "resource-owner"
+                        };
+                        let apps = if !approvers.is_empty() {
+                            approvers.clone()
+                        } else {
+                            self.local_site_admin_addresses_tx(&mut *tx).await?
+                        };
+                        (sc, apps)
+                    }
+                    _ => {
+                        let sc = if cross_site_inbound_hold {
+                            "cross-site"
+                        } else if hold_inbound || force_hold || has_causal_ancestors {
+                            "local"
+                        } else {
+                            "resource-owner"
+                        };
+                        (sc, self.local_site_admin_addresses_tx(&mut *tx).await?)
+                    }
+                };
+                let approvers_json = to_json(&approvers_vec)?;
+                let preview: String = authorized_payload.text.chars().take(160).collect();
+                let att_paths_json = attachment_names_json(&env.attachments);
+                let sender_canon = effective_caller.as_canonical();
+                let sender_harness = self
+                    .lookup_correspondent_harness_tx(&mut *tx, &sender_canon)
+                    .await;
+                let recipient_harness = self
+                    .lookup_correspondent_harness_tx(&mut *tx, &eff_canonical)
+                    .await;
+                sqlx::query(
+                    "INSERT OR IGNORE INTO studio_hold_meta
+                        (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
+                         sender_site, recipient, recipient_harness, recipient_site, scope,
+                         payload_preview, attachment_paths_json, approvers_json)
+                     VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                )
+                .bind(&hold_id_str)
+                .bind(tid_opt.unwrap_or(""))
+                .bind(tseq_opt)
+                .bind(&sender_canon)
+                .bind(&sender_harness)
+                .bind(&effective_caller.site)
+                .bind(&eff_canonical)
+                .bind(&recipient_harness)
+                .bind(&effective_recipient.site)
+                .bind(scope)
+                .bind(&preview)
+                .bind(&att_paths_json)
+                .bind(&approvers_json)
+                .execute(&mut *tx)
+                .await?;
 
                 self.cascade_causal_hold_to_waiting_descendants_tx(
                     &mut *tx,
@@ -2396,15 +2529,24 @@ impl FederationEngine {
         }
 
         // 8. Passive inbound delivery hold check (non-job_request or CC, §4.2).
+        let gate_cross_site = self.is_cross_site_gate_enabled_tx(&mut *tx).await?;
+        let cross_site_passive_hold = gate_cross_site
+            && env.origin_site != self.site_id()
+            && env.kind != MessageKind::Result;
         let routine_hold =
             matches!(access_decision, AgentAccessDecision::Hold { .. }) || hold_inbound;
-        if recip_kind != CorrespondentKind::Human && routine_hold && !local_gate_share_active {
+        if recip_kind != CorrespondentKind::Human
+            && (cross_site_passive_hold || (routine_hold && !local_gate_share_active))
+        {
             let hold_id = Uuid::new_v4();
             let hold_id_str = hold_id.to_string();
             let recip_hash = recipients_hash(&env.to, &env.cc)?;
             let att_hash = attachments_hash(&env.attachments)?;
             let hold_reason = match &access_decision {
                 AgentAccessDecision::Hold { reason, .. } => reason.clone(),
+                _ if cross_site_passive_hold => {
+                    "Cross-site Mail Gate policy requires inbound approval".to_owned()
+                }
                 _ => "Inbound passive delivery requires Mail Gate approval".to_owned(),
             };
             sqlx::query(
@@ -2434,6 +2576,48 @@ impl FederationEngine {
                 .bind(&hold_id_str)
                 .execute(&mut *tx)
                 .await?;
+
+            let scope = if cross_site_passive_hold {
+                "cross-site"
+            } else {
+                "resource-owner"
+            };
+            let approvers_vec = match &access_decision {
+                AgentAccessDecision::Hold { approvers, .. } if !approvers.is_empty() => {
+                    approvers.clone()
+                }
+                _ => self.local_site_admin_addresses_tx(&mut *tx).await?,
+            };
+            let approvers_json = to_json(&approvers_vec)?;
+            let preview: String = env.payload.text.chars().take(160).collect();
+            let att_paths_json = attachment_names_json(&env.attachments);
+            let sender_canon = effective_caller.as_canonical();
+            let sender_harness = self
+                .lookup_correspondent_harness_tx(&mut *tx, &sender_canon)
+                .await;
+            let recipient_harness = self
+                .lookup_correspondent_harness_tx(&mut *tx, &eff_canonical)
+                .await;
+            sqlx::query(
+                "INSERT OR IGNORE INTO studio_hold_meta
+                    (hold_id, thread_id, triggered_by_seq, run_id, sender, sender_harness,
+                     sender_site, recipient, recipient_harness, recipient_site, scope,
+                     payload_preview, attachment_paths_json, approvers_json)
+                 VALUES ($1, '', NULL, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            )
+            .bind(&hold_id_str)
+            .bind(&sender_canon)
+            .bind(&sender_harness)
+            .bind(&effective_caller.site)
+            .bind(&eff_canonical)
+            .bind(&recipient_harness)
+            .bind(&effective_recipient.site)
+            .bind(scope)
+            .bind(&preview)
+            .bind(&att_paths_json)
+            .bind(&approvers_json)
+            .execute(&mut *tx)
+            .await?;
 
             return Ok(DeliveryReceipt {
                 receipt_id,
@@ -3379,10 +3563,14 @@ impl FederationEngine {
         let has_causal_ancestors = self
             .pending_causal_ancestors_for_request_tx(&mut *tx, request_id, &conv_addr)
             .await?;
+        let gate_cross_site = self.is_cross_site_gate_enabled_tx(&mut *tx).await?;
+        let cross_site_inbound_hold = gate_cross_site && origin_site != self.site_id();
         let routine_hold =
             matches!(decision, AgentAccessDecision::Hold { .. }) || conv.hold_inbound;
-        let needs_approval =
-            (routine_hold && !local_gate_share_active) || had_manual_hold || has_causal_ancestors;
+        let needs_approval = cross_site_inbound_hold
+            || (routine_hold && !local_gate_share_active)
+            || had_manual_hold
+            || has_causal_ancestors;
 
         if needs_approval {
             sqlx::query(
@@ -3394,7 +3582,9 @@ impl FederationEngine {
             .await?;
 
             let new_hold_id = Uuid::new_v4().to_string();
-            let reason = if has_causal_ancestors && !routine_hold && !had_manual_hold {
+            let reason = if cross_site_inbound_hold && !routine_hold && !had_manual_hold && !has_causal_ancestors {
+                "Cross-site Mail Gate policy requires inbound approval"
+            } else if has_causal_ancestors && !routine_hold && !had_manual_hold {
                 "Ancestor correspondence in reply chain awaits approval"
             } else {
                 "Inbound Mail Gate approval required"
@@ -3435,35 +3625,59 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
 
-            if let Some(ref ctx) = local_studio_ctx {
-                for old_hid in &old_hold_ids {
-                    sqlx::query("UPDATE studio_hold_meta SET hold_id = $2 WHERE hold_id = $1")
-                        .bind(old_hid)
-                        .bind(&new_hold_id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                let preview: String = authorized_payload.text.chars().take(180).collect();
-                sqlx::query(
-                    "INSERT INTO studio_hold_meta
-                        (hold_id, thread_id, triggered_by_seq, sender, sender_harness, sender_site,
-                         recipient, recipient_harness, recipient_site, scope, payload_preview)
-                     VALUES ($1, $2, $3, $4, 'studio', $5, $6, $7, $8, 'resource-owner', $9)
-                     ON CONFLICT (hold_id) DO UPDATE SET
-                        payload_preview = excluded.payload_preview",
-                )
-                .bind(&new_hold_id)
-                .bind(&ctx.thread_id)
-                .bind(ctx.post_seq)
-                .bind(orig_from.as_canonical())
-                .bind(&orig_from.site)
-                .bind(conv_addr.as_canonical())
-                .bind(&conv.harness)
-                .bind(&conv_addr.site)
-                .bind(&preview)
-                .execute(&mut *tx)
-                .await?;
+            for old_hid in &old_hold_ids {
+                sqlx::query("UPDATE studio_hold_meta SET hold_id = $2 WHERE hold_id = $1")
+                    .bind(old_hid)
+                    .bind(&new_hold_id)
+                    .execute(&mut *tx)
+                    .await?;
             }
+            let preview: String = authorized_payload.text.chars().take(180).collect();
+            let att_paths_json = attachment_names_json(new_attachments);
+            let scope = if cross_site_inbound_hold {
+                "cross-site"
+            } else {
+                "resource-owner"
+            };
+            let approvers_vec = match &decision {
+                AgentAccessDecision::Hold { approvers, .. } if !approvers.is_empty() => {
+                    approvers.clone()
+                }
+                _ => self.local_site_admin_addresses_tx(&mut *tx).await?,
+            };
+            let approvers_json = to_json(&approvers_vec)?;
+            let sender_canon = orig_from.as_canonical();
+            let sender_harness = if local_studio_ctx.is_some() {
+                "studio".to_owned()
+            } else {
+                self.lookup_correspondent_harness_tx(&mut *tx, &sender_canon)
+                    .await
+            };
+            sqlx::query(
+                "INSERT INTO studio_hold_meta
+                    (hold_id, thread_id, triggered_by_seq, sender, sender_harness, sender_site,
+                     recipient, recipient_harness, recipient_site, scope, payload_preview,
+                     attachment_paths_json, approvers_json)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 ON CONFLICT (hold_id) DO UPDATE SET
+                    payload_preview = excluded.payload_preview,
+                    attachment_paths_json = excluded.attachment_paths_json",
+            )
+            .bind(&new_hold_id)
+            .bind(tid_opt.unwrap_or(""))
+            .bind(tseq_opt)
+            .bind(&sender_canon)
+            .bind(&sender_harness)
+            .bind(&orig_from.site)
+            .bind(conv_addr.as_canonical())
+            .bind(&conv.harness)
+            .bind(&conv_addr.site)
+            .bind(scope)
+            .bind(&preview)
+            .bind(&att_paths_json)
+            .bind(&approvers_json)
+            .execute(&mut *tx)
+            .await?;
 
             self.cascade_causal_hold_to_waiting_descendants_tx(
                 &mut *tx,

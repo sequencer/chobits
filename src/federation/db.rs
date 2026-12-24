@@ -122,6 +122,7 @@ impl FedDb {
             ("fed_users", "archived", "INTEGER NOT NULL DEFAULT 0"),
             ("fed_users", "archived_at", "TEXT"),
             ("fed_users", "archived_by", "TEXT"),
+            ("fed_users", "last_seen_at", "INTEGER"),
             (
                 "fed_correspondents",
                 "archived",

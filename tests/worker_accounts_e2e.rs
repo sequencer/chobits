@@ -939,6 +939,27 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         .pin_and_verify_remote_site("site-a", None, None, &engine_a.public_key_b64())
         .await
         .unwrap();
+    // Disable global cross-site Mail Gate holds so this test verifies slot-policy authorization.
+    engine_a
+        .update_studio_gate_policy(
+            &_alice,
+            chobits::federation::studio_store::UpdateGatePolicyReq {
+                gate_cross_site: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine_b
+        .update_studio_gate_policy(
+            &bob,
+            chobits::federation::studio_store::UpdateGatePolicyReq {
+                gate_cross_site: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
 
     let http = reqwest::Client::new();
 
@@ -1201,6 +1222,27 @@ async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_fed
         .unwrap();
     engine_b
         .pin_and_verify_remote_site("site-a", None, None, &engine_a.public_key_b64())
+        .await
+        .unwrap();
+    // Disable global cross-site Mail Gate holds so this test verifies slot-policy authorization.
+    engine_a
+        .update_studio_gate_policy(
+            &_alice,
+            chobits::federation::studio_store::UpdateGatePolicyReq {
+                gate_cross_site: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine_b
+        .update_studio_gate_policy(
+            &bob,
+            chobits::federation::studio_store::UpdateGatePolicyReq {
+                gate_cross_site: Some(false),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 

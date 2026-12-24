@@ -1623,7 +1623,6 @@ async fn e2e_session_lost_recovery_only_inherit_and_alias_routing() {
                 prompt: format!("@{} turn 1", old_agent.as_canonical()),
                 project_id: None,
                 summary_agent: Some(old_agent.as_canonical()),
-                labels: vec![],
                 spawn_agent: None,
             },
         )
@@ -1986,6 +1985,27 @@ async fn e2e_two_site_spiffe_pairing_pinning_control_blobs_and_remote_agents() {
         .unwrap();
     eng_b
         .grant_console_admin(&admin_b.address.as_canonical())
+        .await
+        .unwrap();
+    // Protocol E2E focuses on peering/pinning/blobs; disable cross-site Mail Gate holds.
+    eng_a
+        .update_studio_gate_policy(
+            &admin_a,
+            chobits::federation::studio_store::UpdateGatePolicyReq {
+                gate_cross_site: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    eng_b
+        .update_studio_gate_policy(
+            &admin_b,
+            chobits::federation::studio_store::UpdateGatePolicyReq {
+                gate_cross_site: Some(false),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let alice_a = eng_a
@@ -2708,4 +2728,248 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
     for h in handles {
         h.abort();
     }
+}
+
+#[tokio::test]
+async fn e2e_cross_site_mail_gate_holds_outbound_inbound_and_allows_result() {
+    let dir = EphemeralDir::start();
+    let dir_svc = SharedDirectoryService::open_in_memory().await.unwrap();
+    let (dir_addr, dir_handle) = spawn_router(dir_svc.router()).await;
+    let dir_url = format!("http://{dir_addr}");
+
+    let (eng_a, _local_a, _peer_a, handles_a) =
+        spawn_federation_site_split("site-a", &dir, 20, Some(dir_url.clone()), |_cfg| {}).await;
+    let (eng_b, local_b, peer_b, handles_b) = spawn_federation_site_split(
+        "site-b",
+        &dir,
+        21,
+        Some(dir_url.clone()),
+        |cfg| {
+            cfg.auto_accept_peers = vec!["spiffe://chobits.test/site/site-a".into()];
+        },
+    )
+    .await;
+
+    let admin_a = eng_a
+        .ensure_human_user("https://idp.example", "sub-a", "admin", "Admin A")
+        .await
+        .unwrap();
+    eng_a
+        .grant_console_admin(&admin_a.address.as_canonical())
+        .await
+        .unwrap();
+    let admin_b = eng_b
+        .ensure_human_user("https://idp.example", "sub-b", "admin", "Admin B")
+        .await
+        .unwrap();
+    eng_b
+        .grant_console_admin(&admin_b.address.as_canonical())
+        .await
+        .unwrap();
+
+    // Default gate_cross_site MUST be true on both sites.
+    assert!(eng_a.get_studio_gate_policy().await.unwrap().gate_cross_site);
+    assert!(eng_b.get_studio_gate_policy().await.unwrap().gate_cross_site);
+
+    let pair_rec = eng_a.initiate_peer_pairing(&peer_b).await.unwrap();
+    assert_eq!(pair_rec.status, "approved");
+    let worker_b = register_worker_service(&eng_b, "codex-b", "codex").await;
+    eng_b
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: worker_b.as_canonical(),
+            access_mode: "mesh".into(),
+            allow: vec![admin_a.address.as_canonical(), admin_b.address.as_canonical()],
+            hold: vec![],
+            approvers: vec![admin_b.address.as_canonical()],
+            sharable: true,
+            unmatched_action: "reject".into(),
+        })
+        .await
+        .unwrap();
+    let target_b = spawn_agent_via_engine(&eng_b, &admin_b, "coder-b", &worker_b, None).await;
+    eng_b
+        .upsert_agent_policy(&AgentPolicyRule {
+            agent_address: target_b.as_canonical(),
+            access_mode: "mesh".into(),
+            allow: vec![admin_a.address.as_canonical(), admin_b.address.as_canonical()],
+            hold: vec![],
+            approvers: vec![admin_b.address.as_canonical()],
+            sharable: true,
+            unmatched_action: "reject".into(),
+        })
+        .await
+        .unwrap();
+    eng_b.publish_all_to_shared_directory().await.unwrap();
+    eng_a.sync_shared_directory(None).await.unwrap();
+
+    let att = make_attachment("spec.txt", b"cross-site payload");
+
+    // 1. Outbound cross-site JobRequest is held with scope = cross-site and real attachment_paths_json.
+    let sub = eng_a
+        .submit_message(
+            &admin_a,
+            SubmitMessageRequest {
+                idempotency_key: Some("xgate-1".into()),
+                to: vec![target_b.clone()],
+                cc: vec![],
+                in_reply_to: None,
+                references: vec![],
+                expires_at: None,
+                kind: MessageKind::JobRequest,
+                payload: Payload {
+                    text: "Check cross-site gate".into(),
+                    ..Default::default()
+                },
+                attachments: vec![att],
+                attachment_refs: vec![],
+                hold_outbound: false,
+                hold_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub.deliveries[0].state, SenderState::HeldForDecision);
+    let out_hold_id = sub.deliveries[0].hold_id.unwrap();
+    let out_holds = eng_a.list_studio_holds(&admin_a, Some("pending")).await.unwrap();
+    let out_meta = out_holds
+        .iter()
+        .find(|h| h.id == out_hold_id.to_string())
+        .expect("outbound studio_hold_meta present");
+    assert_eq!(out_meta.scope, "cross-site");
+    assert_eq!(out_meta.attachment_paths, vec!["spec.txt"]);
+
+    // 2. Releasing outbound hold delivers to site-b, which holds it inbound with scope = cross-site.
+    let out_rec = eng_a
+        .list_holds(&admin_a, Some("pending"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.id == out_hold_id)
+        .unwrap();
+    eng_a
+        .decide_hold(
+            &admin_a,
+            out_rec.id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                revision: out_rec.revision,
+                content_hash: out_rec.content_hash,
+                recipients_hash: out_rec.recipients_hash,
+                attachments_hash: out_rec.attachments_hash,
+                grant_policy: None,
+                confirm_ancestor_approval: false,
+                confirmed_ancestor_holds: vec![],
+                confirm_rejected_ancestors: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_until(Duration::from_secs(10), || async {
+        !eng_b
+            .list_holds(&admin_b, Some("pending"))
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+
+    let in_holds_meta = eng_b.list_studio_holds(&admin_b, Some("pending")).await.unwrap();
+    assert_eq!(in_holds_meta[0].scope, "cross-site");
+    assert_eq!(in_holds_meta[0].attachment_paths, vec!["spec.txt"]);
+
+    let in_rec = eng_b
+        .list_holds(&admin_b, Some("pending"))
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    eng_b
+        .decide_hold(
+            &admin_b,
+            in_rec.id,
+            HoldDecisionRequest {
+                action: HoldDecisionAction::Release,
+                revision: in_rec.revision,
+                content_hash: in_rec.content_hash,
+                recipients_hash: in_rec.recipients_hash,
+                attachments_hash: in_rec.attachments_hash,
+                grant_policy: None,
+                confirm_ancestor_approval: false,
+                confirmed_ancestor_holds: vec![],
+                confirm_rejected_ancestors: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Worker runs turn on site-b and Result returns to site-a without being blocked!
+    let adapter_b = ProgrammableAdapter::new("codex", false)
+        .with_responder(|_, _| "Cross-site approved result.".into());
+    let worker_client_b = WorkerClient::new(&local_b, Some("worker-secret-token".into())).unwrap();
+    let runner_b = WorkerRunner::new("w-b", worker_client_b, adapter_b);
+    let cp = runner_b.run_once().await.unwrap().expect("run turn");
+    assert_eq!(cp.state, "completed");
+
+    wait_until(Duration::from_secs(10), || async {
+        eng_a
+            .get_message_status(&admin_a, &sub.message_id)
+            .await
+            .unwrap()
+            .deliveries[0]
+            .result_verified
+    })
+    .await;
+
+    // 4. Disabling gate_cross_site on both sites bypasses cross-site holds.
+    eng_a
+        .update_studio_gate_policy(
+            &admin_a,
+            chobits::federation::studio_store::UpdateGatePolicyReq {
+                gate_cross_site: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    eng_b
+        .update_studio_gate_policy(
+            &admin_b,
+            chobits::federation::studio_store::UpdateGatePolicyReq {
+                gate_cross_site: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sub2 = eng_a
+        .submit_message(
+            &admin_a,
+            SubmitMessageRequest {
+                idempotency_key: Some("xgate-2".into()),
+                to: vec![target_b],
+                cc: vec![],
+                in_reply_to: None,
+                references: vec![],
+                expires_at: None,
+                kind: MessageKind::JobRequest,
+                payload: Payload {
+                    text: "Unblocked cross-site".into(),
+                    ..Default::default()
+                },
+                attachments: vec![],
+                attachment_refs: vec![],
+                hold_outbound: false,
+                hold_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(sub2.deliveries[0].state, SenderState::HeldForDecision);
+
+    for h in handles_a.into_iter().chain(handles_b) {
+        h.abort();
+    }
+    dir_handle.abort();
 }

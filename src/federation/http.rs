@@ -2168,6 +2168,26 @@ struct StudioEventsQuery {
     after: Option<String>,
 }
 
+struct HumanPresenceGuard {
+    engine: FederationEngine,
+    addr: String,
+}
+
+impl Drop for HumanPresenceGuard {
+    fn drop(&mut self) {
+        if self.engine.record_human_sse_disconnect(&self.addr) {
+            let engine = self.engine.clone();
+            let addr = std::mem::take(&mut self.addr);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    engine.touch_human_last_seen(&addr).await;
+                    engine.broadcast_presence(&addr, "offline");
+                });
+            }
+        }
+    }
+}
+
 async fn studio_events_sse(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
@@ -2175,6 +2195,17 @@ async fn studio_events_sse(
     Query(query): Query<StudioEventsQuery>,
 ) -> FedResult<impl IntoResponse> {
     require_human(&actor)?;
+    let viewer_canonical = actor.address.as_canonical();
+    let mut presence_rx = engine.subscribe_presence_events();
+    let went_online = engine.record_human_sse_connect(&viewer_canonical);
+    engine.touch_human_last_seen(&viewer_canonical).await;
+    if went_online {
+        engine.broadcast_presence(&viewer_canonical, "online");
+    }
+    let presence_guard = HumanPresenceGuard {
+        engine: engine.clone(),
+        addr: viewer_canonical.clone(),
+    };
     // Native EventSource reconnects keep the original URL. Its header is newer.
     let cursor = headers
         .get("last-event-id")
@@ -2204,46 +2235,66 @@ async fn studio_events_sse(
     let _ = tx.send(Ok(first.data(hello.to_string()))).await;
 
     tokio::spawn(async move {
+        let _presence_guard = presence_guard;
         loop {
             // Wait for a writable slot before authorizing the next event. A slow
             // connection must not accumulate an already-authorized backlog.
             let Ok(permit) = tx.reserve().await else {
                 break;
             };
-            let delivery = tokio::select! {
+            let event = tokio::select! {
                 _ = tx.closed() => break,
-                delivery = subscription.next(&engine) => delivery,
-            };
-            let event = match delivery {
-                None => break,
-                Some(Delivery::Resync(reason)) => {
-                    if !engine.is_viewer_active(&actor).await {
-                        break;
+                pres = presence_rx.recv() => {
+                    match pres {
+                        Ok((addr, status)) => {
+                            if addr == viewer_canonical || !engine.is_viewer_active(&actor).await {
+                                continue;
+                            }
+                            let payload = json!({
+                                "kind": "presence_updated",
+                                "payload": { "address": addr, "status": status }
+                            });
+                            Event::default()
+                                .event("presence_updated")
+                                .data(payload.to_string())
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    let head = subscription.head;
-                    let payload = json!({ "bootId": boot, "currentSeq": head, "reason": reason });
-                    Event::default()
-                        .event("resync_required")
-                        .id(format!("{boot}:{head}"))
-                        .data(payload.to_string())
                 }
-                Some(Delivery::Event(ev)) => {
-                    // Replay and live events must pass the same current ACL and redaction.
-                    match engine.studio_event_access(&actor, &ev).await {
-                        Ok(true) => {}
-                        Ok(false) => continue,
-                        Err(_) => break,
+                delivery = subscription.next(&engine) => {
+                    match delivery {
+                        None => break,
+                        Some(Delivery::Resync(reason)) => {
+                            if !engine.is_viewer_active(&actor).await {
+                                break;
+                            }
+                            let head = subscription.head;
+                            let payload = json!({ "bootId": boot, "currentSeq": head, "reason": reason });
+                            Event::default()
+                                .event("resync_required")
+                                .id(format!("{boot}:{head}"))
+                                .data(payload.to_string())
+                        }
+                        Some(Delivery::Event(ev)) => {
+                            // Replay and live events must pass the same current ACL and redaction.
+                            match engine.studio_event_access(&actor, &ev).await {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(_) => break,
+                            }
+                            let Ok(ev) = engine.redact_studio_event_for_viewer(&actor, ev).await else {
+                                break;
+                            };
+                            let Ok(data) = serde_json::to_string(&ev) else {
+                                break;
+                            };
+                            Event::default()
+                                .event(&ev.kind)
+                                .id(format!("{boot}:{}", ev.seq))
+                                .data(data)
+                        }
                     }
-                    let Ok(ev) = engine.redact_studio_event_for_viewer(&actor, ev).await else {
-                        break;
-                    };
-                    let Ok(data) = serde_json::to_string(&ev) else {
-                        break;
-                    };
-                    Event::default()
-                        .event(&ev.kind)
-                        .id(format!("{boot}:{}", ev.seq))
-                        .data(data)
                 }
             };
             permit.send(Ok(event));

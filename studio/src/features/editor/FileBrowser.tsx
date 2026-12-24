@@ -3,11 +3,11 @@ import { Breadcrumb, BreadcrumbItem } from '@carbon/react';
 import { FastTabs } from '../../components/FastCarbon';
 import { ArrowUp, At, CollapseAll, Compare, Copy, DocumentAdd, Download, Edit, FolderAdd, FolderOpen, TrashCan, View, ViewOff } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
-import { LETTERS, gitMarks, markWords, type GitMark, type GitMarks, type GitStatus } from '../../files/git';
+import { LETTERS, markWords, type GitMark, type GitMarks, type GitStatus } from '../../files/git';
 import { fileIconName, iconUrl } from '../../files/icons';
 import { basename, crumbs, join, parent, relative, within } from '../../files/paths';
 import { entryRows, rangeOf, shownFolders, treeRows } from '../../files/tree-model';
-import { buildWorkspaceListings, deriveWorkspaceGitStatus, estimateLineCounts } from '../../files/workspaceGit';
+import { buildWorkspaceListings, deriveWorkspaceGitRepos } from '../../files/workspaceGit';
 import { useI18n, useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import type { Thread, WorkspaceFile } from '../../types/models';
@@ -49,7 +49,7 @@ export const FileBrowser = memo(function FileBrowser({
 
   const [folder, setFolder] = useState(repoRoot);
   const [browserTab, setBrowserTab] = useState<'files' | 'changes'>('files');
-  const [openFolders, setOpenFolders] = useState<ReadonlySet<string>>(() => new Set([join(repoRoot, 'rtl'), join(repoRoot, 'patches'), join(repoRoot, 'src')]));
+  const [openFolders, setOpenFolders] = useState<ReadonlySet<string>>(() => new Set());
   const [showHidden, setShowHidden] = useState(false);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const [anchor, setAnchor] = useState<string | undefined>(undefined);
@@ -63,11 +63,16 @@ export const FileBrowser = memo(function FileBrowser({
   useEffect(() => { if (activeFile) setFocused(join(repoRoot, activeFile)); }, [activeFile, repoRoot]);
 
   const fileByPath = useMemo(() => new Map(files.map((f) => [f.path, f])), [files]);
-  const derivedStatus = useMemo(() => (propGitStatus ? undefined : deriveWorkspaceGitStatus(repoRoot, files, s.repo)), [propGitStatus, repoRoot, files, s.repo]);
-  const gitStatus = propGitStatus ?? derivedStatus!;
-  const derivedMarks = useMemo(() => (propMarks ? undefined : gitMarks(gitStatus)), [propMarks, gitStatus]);
-  const marks = propMarks ?? derivedMarks!;
+  const gitModel = useMemo(() => deriveWorkspaceGitRepos(repoRoot, files, s.repo), [repoRoot, files, s.repo]);
+  const activeGitRepo = useMemo(() => gitModel.findRepoForPath(folder), [gitModel, folder]);
+  const activeGitStatus = propGitStatus ?? activeGitRepo?.status;
+  const marks = propMarks ?? gitModel.marks;
+  const hasAnyGit = Boolean(propGitStatus) || gitModel.hasGitRepos;
   const revealObj = useMemo(() => (s.revealFileRequest ? { path: join(repoRoot, s.revealFileRequest.path), nonce: s.revealFileRequest.nonce } : undefined), [repoRoot, s.revealFileRequest]);
+
+  useEffect(() => {
+    if (!hasAnyGit && browserTab === 'changes') setBrowserTab('files');
+  }, [hasAnyGit, browserTab]);
 
   useEffect(() => {
     if (!revealObj) return;
@@ -91,7 +96,20 @@ export const FileBrowser = memo(function FileBrowser({
     for (const row of visibleEntries) { const m = marks.get(row.path, row.folder); if (m) map.set(row.path, m); }
     return map;
   }, [marks, visibleEntries]);
-  const visibleChanges = useMemo(() => gitStatus.changes.filter((c) => c.kind !== 'ignored'), [gitStatus.changes]);
+  const visibleRepoGroups = useMemo(() => {
+    if (propGitStatus) {
+      const changes = propGitStatus.changes.filter((c) => c.kind !== 'ignored');
+      return changes.length > 0 || gitModel.repos.length === 0 ? [{ key: '', root: '', status: propGitStatus, changes, repo: undefined }] : [];
+    }
+    return gitModel.repos.map((r) => ({
+      key: r.root,
+      root: r.root,
+      status: r.status,
+      changes: r.status.changes.filter((c) => c.kind !== 'ignored'),
+      repo: r,
+    }));
+  }, [propGitStatus, gitModel.repos]);
+  const totalVisibleChanges = useMemo(() => visibleRepoGroups.reduce((acc, g) => acc + g.changes.length, 0), [visibleRepoGroups]);
   const crumbChain = useMemo(() => {
     const rel = relative(folder, repoRoot) ?? '';
     return [{ name: s.slug, path: repoRoot }, ...(rel ? crumbs(rel) : []).map((c) => ({ name: c.name, path: join(repoRoot, c.path) }))];
@@ -177,7 +195,7 @@ export const FileBrowser = memo(function FileBrowser({
 
     if (single && !firstRow.folder && relPath) {
       list.push(menuAction('keep-open', t('ctxKeepOpen'), () => actions.openWorkspaceFile(thread.id, relPath, { preview: false }), FolderOpen));
-      if (mark && mark.kind !== 'ignored' && s.repo?.headFiles[relPath] !== undefined) {
+      if (mark && mark.kind !== 'ignored' && gitModel.getHeadText(relPath) !== undefined) {
         list.push(menuAction('compare', t('ctxCompareChanges'), () => actions.openWorkspaceFile(thread.id, relPath, { preview: false, compare: true }), Compare));
       }
     }
@@ -194,7 +212,7 @@ export const FileBrowser = memo(function FileBrowser({
     if (singleFile) list.push(menuAction('download', t('ctxDownload'), () => downloadTextFile(basename(singleFile.path), singleFile.content), Download, { hasDivider: div }));
     if (canTalk) list.push(menuAction('delete', t('ctxDelete'), () => handleDelete(pathsAbs), TrashCan, { danger: true, hasDivider: list.length > 0 }));
     return list;
-  }, [actions, canTalk, entryByPath, fileByPath, handleDelete, marks, repoRoot, s.repo, startCreating, t, thread.id]);
+  }, [actions, canTalk, entryByPath, fileByPath, gitModel, handleDelete, marks, repoRoot, startCreating, t, thread.id]);
 
   const buildRootMenuActions = (): ContextMenuAction[] =>
     canTalk ? [
@@ -218,18 +236,20 @@ export const FileBrowser = memo(function FileBrowser({
         </Breadcrumb>
       </div>
 
-      <div className="cb-browser-switcher">
-        <FastTabs
-          selectedIndex={browserTab === 'files' ? 0 : 1}
-          onChange={({ selectedIndex }) => setBrowserTab(selectedIndex === 1 ? 'changes' : 'files')}
-          ariaLabel={t('filesTabFiles')}
-          size="sm"
-          tabs={[
-            `${t('filesTabFiles')} (${files.length})`,
-            visibleChanges.length > 0 ? `${t('filesTabChanges')} (${visibleChanges.length})` : t('filesTabChanges'),
-          ]}
-        />
-      </div>
+      {hasAnyGit && (
+        <div className="cb-browser-switcher">
+          <FastTabs
+            selectedIndex={browserTab === 'files' ? 0 : 1}
+            onChange={({ selectedIndex }) => setBrowserTab(selectedIndex === 1 ? 'changes' : 'files')}
+            ariaLabel={t('filesTabFiles')}
+            size="sm"
+            tabs={[
+              `${t('filesTabFiles')} (${files.length})`,
+              totalVisibleChanges > 0 ? `${t('filesTabChanges')} (${totalVisibleChanges})` : t('filesTabChanges'),
+            ]}
+          />
+        </div>
+      )}
 
       <div className="cb-file-toolbar" role="toolbar" aria-label={t('filesTabFiles')}>
         {browserTab === 'files' && (
@@ -240,7 +260,7 @@ export const FileBrowser = memo(function FileBrowser({
           </>
         )}
         <span className="cb-file-toolbar-spacer" />
-        <GitBranchPopover status={gitStatus} />
+        {activeGitStatus && <GitBranchPopover status={activeGitStatus} />}
       </div>
 
       {browserTab === 'files' ? (
@@ -261,26 +281,40 @@ export const FileBrowser = memo(function FileBrowser({
         />
       ) : (
         <div className="cb-file-tree" style={listMeasures}>
-          {visibleChanges.length > 0 ? (
-            <ul className="cb-changes-list">
-              {visibleChanges.map((change) => {
-                const headText = s.repo?.headFiles[change.from ?? change.path];
-                const counts = estimateLineCounts(headText, fileByPath.get(change.path)?.content);
-                const name = basename(change.path);
-                const dir = parent(change.path);
-                const markSaid = markWords({ kind: change.kind, own: true }, false, locale);
-                return (
-                  <li key={change.path} className="cb-file-tree-row cb-changes-row" data-git={change.kind} aria-selected={activeFile === change.path} title={`${change.path} · ${markSaid}`}>
-                    <button type="button" className="cb-changes-entry" onClick={() => actions.openWorkspaceFile(thread.id, change.path, { preview: false, compare: headText !== undefined })}>
-                      <img className="cb-file-tree-icon" src={iconUrl(fileIconName(name), dark)} alt="" draggable={false} />
-                      <span className="cb-file-tree-name">{name}{dir ? <span className="cb-changes-folder">{dir}</span> : null}</span>
-                      {(counts.added > 0 || counts.removed > 0) && <LineCounts added={counts.added} removed={counts.removed} />}
-                      <span className="cb-file-tree-git" aria-label={markSaid}>{LETTERS[change.kind]}</span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+          {totalVisibleChanges > 0 ? (
+            visibleRepoGroups.filter((g) => g.changes.length > 0).map((group) => (
+              <div key={group.key || '__root__'} className="cb-changes-group">
+                {visibleRepoGroups.length > 1 && (
+                  <div className="cb-changes-group-header">
+                    <span className="cb-changes-group-name">{group.root || s.slug}</span>
+                    <GitBranchPopover status={group.status} />
+                  </div>
+                )}
+                <ul className="cb-changes-list">
+                  {group.changes.map((change) => {
+                    const wsPath = group.root ? join(group.root, change.path) : change.path;
+                    const headText = group.repo ? group.repo.entry.headFiles[change.from ?? change.path] : gitModel.getHeadText(change.from ?? wsPath);
+                    const fileContent = fileByPath.get(wsPath)?.content;
+                    const counts = group.repo
+                      ? gitModel.getLineStats(group.repo, change.path, headText, fileContent)
+                      : { added: 0, removed: 0 };
+                    const name = basename(change.path);
+                    const dir = parent(wsPath);
+                    const markSaid = markWords({ kind: change.kind, own: true }, false, locale);
+                    return (
+                      <li key={wsPath} className="cb-file-tree-row cb-changes-row" data-git={change.kind} aria-selected={activeFile === wsPath} title={`${wsPath} · ${markSaid}`}>
+                        <button type="button" className="cb-changes-entry" onClick={() => actions.openWorkspaceFile(thread.id, wsPath, { preview: false, compare: headText !== undefined })}>
+                          <img className="cb-file-tree-icon" src={iconUrl(fileIconName(name), dark)} alt="" draggable={false} />
+                          <span className="cb-file-tree-name">{name}{dir ? <span className="cb-changes-folder">{dir}</span> : null}</span>
+                          {(counts.added > 0 || counts.removed > 0) && <LineCounts added={counts.added} removed={counts.removed} />}
+                          <span className="cb-file-tree-git" aria-label={markSaid}>{LETTERS[change.kind]}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))
           ) : (
             <p className="cb-empty-folder">{t('gitCleanState')}</p>
           )}

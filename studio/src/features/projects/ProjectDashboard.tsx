@@ -350,9 +350,8 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
                           <button type="button" className="cb-thread-title-btn" onClick={() => openThread(thread.id)}>{thread.title}</button>
                         </h3>
 
-                        {(thread.labels.length > 0 || pendingGates.length > 0 || runningCount > 0) && (
+                        {(pendingGates.length > 0 || runningCount > 0) && (
                           <div className="cb-thread-tags-row">
-                            {thread.labels.map((label) => <Tag key={label} type="cool-gray" size="sm">{label}</Tag>)}
                             {pendingGates.length > 0 && runningCount > 0 && (
                               <IconIndicator kind="caution-major" label={t('redditPendingGateFlair', { count: pendingGates.length })} />
                             )}

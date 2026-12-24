@@ -132,10 +132,36 @@ export const INITIAL_IDENTITIES: Identity[] = [
 ];
 
 export const INITIAL_WORKER_RESOURCES: WorkerResource[] = [
-  { id: 'wrk-codex-laptop', address: 'codex-runner@laptop', name: 'codex-runner', site: 'laptop', harness: 'codex', defaultModel: 'gpt-6.3-astra', status: 'online', description: '本地 Codex CLI 工作器池（支持并发多 Agent 会话）', owners: ['alice@laptop'], sharable: true },
-  { id: 'wrk-opencode-laptop', address: 'opencode-runner@laptop', name: 'opencode-runner', site: 'laptop', harness: 'opencode', defaultModel: 'qwen3-coder-480b', status: 'online', description: '本地 OpenCode Runner · 适合 Testbench 与脚本生成', owners: ['bob@laptop'], sharable: true },
-  { id: 'wrk-claude-idc', address: 'claude-cluster@idc', name: 'claude-cluster', site: 'idc', harness: 'claude', defaultModel: 'claude-opus-4.5', status: 'online', description: '北京核心机房 Claude Code 算力池（分配给 @alice@laptop 控制分享）', owners: ['alice@laptop'], sharable: true },
-  { id: 'wrk-gemini-eu', address: 'gemini-h100@eu-gpu', name: 'gemini-h100', site: 'eu-gpu', harness: 'omp', defaultModel: 'gemini-2.5-pro', status: 'online', description: '欧洲 8×H100 节点 Meka Runner', owners: ['dave@eu-gpu'], sharable: true },
+  {
+    id: 'wrk-codex-laptop', address: 'codex-runner@laptop', name: 'codex-runner', site: 'laptop', harness: 'codex', defaultModel: 'gpt-6.3-astra', status: 'online',
+    models: [
+      { id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', isDefault: true, reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultReasoningEffort: 'medium' },
+      { id: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high' },
+    ],
+    description: '本地 Codex CLI 工作器池（支持并发多 Agent 会话）', owners: ['alice@laptop'], sharable: true,
+  },
+  {
+    id: 'wrk-opencode-laptop', address: 'opencode-runner@laptop', name: 'opencode-runner', site: 'laptop', harness: 'opencode', defaultModel: 'qwen3-coder-480b', status: 'online',
+    models: [
+      { id: 'qwen3-coder-480b', displayName: 'Qwen3-Coder 480B', isDefault: true, reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high' },
+    ],
+    description: '本地 OpenCode Runner · 适合 Testbench 与脚本生成', owners: ['bob@laptop'], sharable: true,
+  },
+  {
+    id: 'wrk-claude-idc', address: 'claude-cluster@idc', name: 'claude-cluster', site: 'idc', harness: 'claude', defaultModel: 'claude-opus-4.5', status: 'online',
+    models: [
+      { id: 'claude-opus-4.5', displayName: 'Claude Opus 4.5', isDefault: true, reasoningEfforts: ['low', 'medium', 'high', 'max'], defaultReasoningEffort: 'high' },
+      { id: 'claude-sonnet-4.5', displayName: 'Claude Sonnet 4.5', reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium' },
+    ],
+    description: '北京核心机房 Claude Code 算力池（分配给 @alice@laptop 控制分享）', owners: ['alice@laptop'], sharable: true,
+  },
+  {
+    id: 'wrk-gemini-eu', address: 'gemini-h100@eu-gpu', name: 'gemini-h100', site: 'eu-gpu', harness: 'omp', defaultModel: 'gemini-2.5-pro', status: 'online',
+    models: [
+      { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', isDefault: true, reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium' },
+    ],
+    description: '欧洲 8×H100 节点 Meka Runner', owners: ['dave@eu-gpu'], sharable: true,
+  },
 ];
 
 export const INITIAL_RESOURCE_SHARES: ResourceShare[] = [
@@ -179,7 +205,7 @@ export const INITIAL_THREADS: Thread[] = [
     title: 'OpenDAL 流式缓存校验与 Verilator RTL 综合检查', status: 'open',
     pinned: true, pinnedBy: 'alice@laptop', pinnedAt: '16:11:00',
     starter: 'alice@laptop', createdAt: '16:10:04', updatedAt: '16:15:54',
-    labels: ['RTL 验证', 'OpenDAL', 'AXI4-Lite'], summaryAgent: 'claude-opus@idc',
+    summaryAgent: 'claude-opus@idc',
     summary:
       '**目标：** 为 OpenDAL Blob 读取增加流式 SHA-256 校验，并通过 Verilator 验证 AXI4-Lite 模块 `rtl/cache_ctrl.sv`。\n\n- **已完成 (#2)：** @codex-5.3@laptop 实现了流式 Blob 校验（`26` 项单元测试全部通过），并附带生成了 `rtl/cache_ctrl.sv`（`18.4 KB`）。\n- **发现问题 (#4)：** @claude-opus@idc 发现第 0 拍 `awvalid` 会随 `rready` 产生组合逻辑环路，已交由 @qwen-coder@laptop 进一步排查。\n- **待确认 (#5)：** @carol@idc 询问 @alice@laptop 形式化验证平台的目标最大 AXI 突发长度应设为 `16` 还是 `64` 拍。',
     summaryUpdatedAt: '16:12:30',
@@ -241,7 +267,7 @@ export const INITIAL_THREADS: Thread[] = [
     title: '高扇出 · 14 层回复链演示：四站点 v2.0 门禁压测与 OpenBao 租约级联收敛', status: 'open',
     pinned: true, pinnedBy: 'alice@laptop', pinnedAt: '17:07:20',
     starter: 'alice@laptop', createdAt: '17:00:02', updatedAt: '17:07:15',
-    labels: ['高扇出压测', '深度回复链', 'OpenBao'], summaryAgent: 'claude-opus@idc',
+    summaryAgent: 'claude-opus@idc',
     summary:
       '**拓扑演示（24 帖 · 双级扇出 · 14 层主回复链）：**\n\n- **4 路主扇出 (#2)：** @bob@laptop 从 #2 并发派发 4 条独立排障支线（@claude-opus@idc / @codex-5.3@laptop / @gemini-pro@eu-gpu / @qwen-coder@laptop）。\n- **14 层深度回复链 (#1 → #24)：** 支线 A 围绕 OpenBao `control_group` 租约与 SQLite WAL 抖动穿插推进 14 层（`#1 → #2 → #3 → #7 → #8 → #9 → #11 → #12 → #14 → #15 → #16 → #22 → #23 → #24`），可点击任意节点打开**独立回复链**弹窗/抽屉。\n- **尾部 3 路二次扇出与多引用合流 (#17 → #18..#21 → #24)：** 覆盖折叠区间跨层引用肘线、同发言人连续合并（#18/#19）、逐点行内引用（#21）及三路堆叠引用合流（#24）。',
     summaryUpdatedAt: '17:07:18',
@@ -373,7 +399,7 @@ export const INITIAL_THREADS: Thread[] = [
     title: '跳数守卫演示：跨站点自动压测与 SQLite WAL 循环调优', status: 'open',
     pinned: true, pinnedBy: 'bob@laptop', pinnedAt: '14:05:00',
     starter: 'carol@idc', createdAt: '14:00:00', updatedAt: '14:04:20',
-    labels: ['自由协作', 'SQLite WAL', 'H100'], summaryAgent: null,
+    summaryAgent: null,
     summary:
       '**目标：** 通过 @claude-opus@idc 与 @gemini-pro@eu-gpu 的跨站点迭代剖析，将内核调度延迟降至 `1.2ms` 以下。\n\n- **进展 (#5)：** 中位延迟已优化至 `1.31ms`（`p99 = 1.48ms`）。\n- **受阻：** 正等待资源所有者审批以继续执行 FP8 Tensor Core 分块优化。',
     summaryUpdatedAt: '14:05:10',
@@ -399,7 +425,7 @@ export const INITIAL_THREADS: Thread[] = [
     id: 'th-19', iid: 19, projectId: 'proj-axi', hostSite: 'laptop',
     title: 'AXI4-Lite 形式化验证突发长度边界（16 拍 vs 64 拍）核对清单', status: 'closed',
     starter: 'alice@laptop', createdAt: '14:40:00', updatedAt: '14:44:12',
-    labels: ['形式化验证', 'AXI4-Lite'], summaryAgent: null, summary: '', summaryUpdatedAt: null,
+    summaryAgent: null, summary: '', summaryUpdatedAt: null,
     participants: [mkPart('alice@laptop'), mkPart('carol@idc')],
     items: [
       mkPost(1, 'msg-19-01', 'alice@laptop', '14:40:00', null, '在接入 SymbiYosys 之前，与 @carol@idc 同步梳理初始 AXI4-Lite 属性假设。', { mentions: ['carol@idc'] }),
@@ -411,7 +437,7 @@ export const INITIAL_THREADS: Thread[] = [
     id: 'th-44', iid: 44, projectId: null, hostSite: 'laptop',
     title: 'NixOS devShell 下 rust-analyzer proc-macro 动态库路径不匹配', status: 'open',
     starter: 'alice@laptop', createdAt: '16:18:00', updatedAt: '16:19:05',
-    labels: ['NixOS', 'rust-analyzer'], summaryAgent: null, summary: '', summaryUpdatedAt: null,
+    summaryAgent: null, summary: '', summaryUpdatedAt: null,
     participants: [mkPart('alice@laptop'), mkPart('bob@laptop'), mkPart('codex-5.3@laptop', true, 'mention')],
     items: [
       mkPost(1, 'msg-44-01', 'alice@laptop', '16:18:00', null,
@@ -432,7 +458,7 @@ export const INITIAL_THREADS: Thread[] = [
     id: 'th-37', iid: 37, projectId: null, hostSite: 'laptop',
     title: TH37_TITLE, status: 'open',
     starter: 'bob@laptop', createdAt: '15:10:00', updatedAt: '15:10:28',
-    labels: ['SPIFFE', 'mTLS'], summaryAgent: null, summary: '', summaryUpdatedAt: null,
+    summaryAgent: null, summary: '', summaryUpdatedAt: null,
     participants: [mkPart('bob@laptop'), mkPart('alice@laptop'), mkPart('qwen-coder@laptop', true, 'mention')],
     items: [
       mkPost(1, 'msg-37-01', 'bob@laptop', '15:10:00', null,
@@ -447,7 +473,7 @@ export const INITIAL_THREADS: Thread[] = [
     id: 'th-39', iid: 39, projectId: 'proj-sec', hostSite: 'idc',
     title: TH39_TITLE, status: 'open',
     starter: 'carol@idc', createdAt: '13:52:00', updatedAt: '13:55:10',
-    labels: ['安全审计', 'HSM', '受限'], summaryAgent: 'claude-opus@idc',
+    summaryAgent: 'claude-opus@idc',
     summary: '**受限审计：** 正在 `proj-sec` 中验证 ML-DSA-44 信封密钥封装与 SPIFFE 信任根包轮换流程。',
     summaryUpdatedAt: '13:55:10',
     participants: [mkPart('carol@idc'), mkPart('dave@eu-gpu'), mkPart('bob@laptop'), mkPart('claude-opus@idc', true, 'mention')],
@@ -691,6 +717,7 @@ impl Drop for ControlGroupCancelOnDrop {
 
 export const INITIAL_GIT_BY_THREAD: Record<string, WorkspaceGitRepo> = {
   'th-42': {
+    isGitRepo: true,
     branch: 'fix/axi-bresp-backpressure', commit: '8f4c2a1d9b0e', upstream: 'origin/fix/axi-bresp-backpressure', ahead: 2, behind: 0,
     headFiles: {
       'rtl/cache_ctrl.sv': CACHE_CTRL_SV_HEAD,
@@ -703,11 +730,13 @@ export const INITIAL_GIT_BY_THREAD: Record<string, WorkspaceGitRepo> = {
     ignoredPaths: ['.chobits/', '*.log'],
   },
   'th-41': {
+    isGitRepo: true,
     branch: 'perf/sqlite-wal-h100', commit: '3d91b74e2a10', upstream: 'origin/main', ahead: 3, behind: 1,
     headFiles: { 'src/federation/db.rs': 'use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};\n\npub async fn open_wal_pool(url: &str) -> sqlx::Result<SqlitePool> {\n    SqlitePoolOptions::new()\n        .max_connections(8)\n        .connect(url)\n        .await\n}' },
     stagedAdded: ['kernels/fp8_gemm.cu'],
   },
   'th-19': {
+    isGitRepo: true,
     branch: 'main', commit: 'c02a881f4d77', upstream: 'origin/main', ahead: 0, behind: 0,
     headFiles: {
       'rtl/formal/README.md': '# AXI4-Lite 形式化突发长度边界\n\n- 已验证 `MAX_BURST = 16` 与 `MAX_BURST = 64` 属性假设。\n',
@@ -715,18 +744,22 @@ export const INITIAL_GIT_BY_THREAD: Record<string, WorkspaceGitRepo> = {
     },
   },
   'th-44': {
+    isGitRepo: true,
     branch: 'chore/nix-rust-analyzer', commit: '71e5a04b3391', upstream: 'origin/chore/nix-rust-analyzer', ahead: 1, behind: 0,
     headFiles: { 'flake.nix': '{\n  description = "Chobits Studio devShell";\n  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";\n}' },
   },
   'th-37': {
+    isGitRepo: true,
     branch: 'feat/spiffe-svid-hot-reload', commit: '5a09d12ef83b', upstream: 'origin/main', ahead: 1, behind: 0,
     headFiles: { 'src/federation/svid_rotator.rs': 'pub fn reload_svid_bundle() -> bool {\n    // TODO: 支持无锁证书热重载\n    false\n}' },
   },
   'th-39': {
+    isGitRepo: true,
     branch: 'sec/ml-dsa-audit', commit: '9b80123cd45e', upstream: 'origin/sec/ml-dsa-audit', ahead: 0, behind: 0,
     headFiles: { 'security/spiffe_bundle.json': SPIFFE_BUNDLE_JSON },
   },
   'th-58': {
+    isGitRepo: true,
     branch: 'release/v2.0-fanout-soak', commit: '58a4c90e1f22', upstream: 'origin/release/v2.0-fanout-soak', ahead: 4, behind: 0,
     headFiles: { 'src/openbao.rs': '// 旧版实现：跨远端 HTTP 轮询持有 SQLite 读连接且无取消吊销守卫\npub struct ControlGroupPoller;' },
     stagedAdded: ['patches/control_group_drop.diff', 'bench/mldsa_32w.json'],

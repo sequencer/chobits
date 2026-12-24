@@ -78,7 +78,6 @@ const StackedBarChart = withChartCleanup(RawStackedBarChart);
 import { useStudioSelector } from '../api/studioContext';
 import type {
   CarbonDonutBreakdownProps,
-  CarbonProportionalMeterProps,
   CarbonQuotaMeterProps,
   CarbonSimpleBarChartProps,
   CarbonStackedBarChartProps,
@@ -112,34 +111,6 @@ export function CarbonQuotaMeterImpl({
     [chartTheme, height, status],
   );
   return <MeterChart data={data} options={options} />;
-}
-
-export function CarbonProportionalMeterImpl({
-  segments,
-  total,
-  unit = 'tok',
-  height,
-}: CarbonProportionalMeterProps) {
-  const chartTheme = useCarbonChartTheme();
-  const safeSegments = useMemo(
-    () => segments.filter((seg) => Number.isFinite(seg.value) && seg.value > 0),
-    [segments],
-  );
-  const resolvedHeight =
-    height ?? (safeSegments.length > 5 ? '118px' : safeSegments.length > 3 ? '96px' : '76px');
-  const safeTotal = Math.max(1, total, safeSegments.reduce((acc, s) => acc + s.value, 0));
-  const options = useMemo<MeterChartOptions>(
-    () => ({
-      theme: chartTheme,
-      height: resolvedHeight,
-      toolbar: { enabled: false },
-      legend: { enabled: true },
-      meter: { showLabels: false, proportional: { total: safeTotal, unit } },
-    }),
-    [chartTheme, resolvedHeight, safeTotal, unit],
-  );
-  if (safeSegments.length === 0) return null;
-  return <MeterChart data={safeSegments} options={options} />;
 }
 
 export function CarbonDonutBreakdownImpl({

@@ -175,23 +175,16 @@ describe('newThreadIsland helpers', () => {
       'gpt-6.3-astra',
       'gpt-6.2-sol',
       'gpt-6-luna',
-      'codex-custom-rtl',
     ]);
     expect(codexLive[0]?.isDefault).toBe(true);
     expect(codexLive[0]?.displayName).toBe('GPT-6.3-Astra');
 
-    const codexFallback = getSupportedModelsForHarness('codex');
-    expect(codexFallback[0]?.id).toBe('gpt-6.3-astra');
-    expect(codexFallback.map((m) => m.id)).toContain('gpt-6.2-sol');
-    expect(codexFallback.map((m) => m.id)).toContain('gpt-6-luna');
-    expect(codexFallback.map((m) => m.id)).not.toContain('gpt-5.4');
-
-    const claudeModels = getSupportedModelsForHarness('claude', 'claude-opus-4.5');
-    expect(claudeModels[0]).toEqual({ id: 'claude-opus-4.5', isDefault: true });
-    expect(claudeModels.length).toBeGreaterThanOrEqual(5);
+    // No fake fallback models when worker reports none.
+    expect(getSupportedModelsForHarness('codex')).toEqual([]);
+    expect(getSupportedModelsForHarness('claude', 'claude-opus-4.5')).toEqual([]);
   });
 
-  it('returns worker-valid thinking effort options from live harness model metadata or fallback', () => {
+  it('returns only worker-reported thinking effort options with no fake fallback', () => {
     const liveReported = [
       {
         id: 'gpt-6.3-astra',
@@ -219,28 +212,9 @@ describe('newThreadIsland helpers', () => {
     const lunaEfforts = getThinkingEffortsForModel('codex', 'gpt-6-luna', liveReported);
     expect(lunaEfforts.map((e) => e.value)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
 
-    const validAgy = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
-    for (const opt of getThinkingEffortsForModel('agy', 'gemini-4-carbon-high')) {
-      expect(validAgy.has(opt.value)).toBe(true);
-    }
-
-    const validOmp = new Set([
-      'off',
-      'minimal',
-      'low',
-      'medium',
-      'high',
-      'xhigh',
-      'max',
-      'persistent',
-      'auto',
-    ]);
-    for (const opt of getThinkingEffortsForModel('omp', 'gemini-4-carbon')) {
-      expect(validOmp.has(opt.value)).toBe(true);
-    }
-    for (const opt of getThinkingEffortsForModel('omp', 'gemini-3.5-flash-lite')) {
-      expect(validOmp.has(opt.value)).toBe(true);
-    }
+    expect(getThinkingEffortsForModel('agy', 'gemini-4-carbon-high')).toEqual([]);
+    expect(getThinkingEffortsForModel('omp', 'gemini-4-carbon')).toEqual([]);
+    expect(getThinkingEffortsForModel('omp', 'gemini-3.5-flash-lite')).toEqual([]);
   });
 
   it('orders New Thread vs Thread Reply root @ completion groups accurately', () => {
@@ -327,7 +301,6 @@ describe('newThreadIsland helpers', () => {
       starter: 'alice@laptop',
       createdAt: '2026-12-23T00:00:00Z',
       updatedAt: '2026-12-23T00:00:00Z',
-      labels: [],
       summaryAgent: null,
       summary: '',
       summaryUpdatedAt: null,

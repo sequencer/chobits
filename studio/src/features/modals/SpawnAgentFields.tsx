@@ -3,6 +3,7 @@ import { InlineNotification, Select, SelectItem, TextInput } from '@carbon/react
 import { shallowEqual, useStudioSelector } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { useSliceT } from '../../i18n';
+import { IDENTITY_MESSAGES } from '../../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import type { WorkerAccountSlot, WorkerResource } from '../../types/models';
 import { getSupportedModelsForHarness, getThinkingEffortsForModel } from './newThreadIsland';
@@ -67,6 +68,7 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
 }: SpawnAgentFieldsProps) {
   const uid = useId();
   const t = useSliceT(SHELL_MESSAGES);
+  const ti = useSliceT(IDENTITY_MESSAGES);
   const { workerResources, workerAccounts } = useStudioSelector(
     (s) => ({ workerResources: s.workerResources, workerAccounts: s.workerAccounts }),
     shallowEqual,
@@ -173,10 +175,11 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
             id={`${uid}-model`}
             list={`${uid}-model-list`}
             size="sm"
-            labelText={`${t('spawnAgentModelLabel')} ${t('optionalTag')}`}
+            labelText={t('spawnAgentModelLabel')}
             value={model}
+            disabled={supportedModels.length === 0}
             onChange={(e) => onModelChange(e.target.value)}
-            placeholder={selectedWorker?.defaultModel ?? supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
+            placeholder={supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
           />
           <datalist id={`${uid}-model-list`}>
             {supportedModels.map((opt) => (
@@ -184,22 +187,32 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
             ))}
           </datalist>
         </div>
-        <Select
-          id={`${uid}-effort`}
-          size="sm"
-          labelText={t('spawnAgentEffortLabel')}
-          value={reasoningEffort}
-          onChange={(e) => onReasoningEffortChange(e.target.value)}
-        >
-          <SelectItem value="" text={t('spawnAgentEffortDefault')} />
-          {effortOptions.map((opt) => (
-            <SelectItem key={opt.value} value={opt.value} text={opt.value} />
-          ))}
-          {reasoningEffort && !effortOptions.some((o) => o.value === reasoningEffort) && (
-            <SelectItem value={reasoningEffort} text={reasoningEffort} />
-          )}
-        </Select>
+        {effortOptions.length > 0 && (
+          <Select
+            id={`${uid}-effort`}
+            size="sm"
+            labelText={t('spawnAgentEffortLabel')}
+            value={reasoningEffort}
+            onChange={(e) => onReasoningEffortChange(e.target.value)}
+          >
+            <SelectItem value="" text={t('spawnAgentEffortDefault')} />
+            {effortOptions.map((opt) => (
+              <SelectItem key={opt.value} value={opt.value} text={opt.value} />
+            ))}
+            {reasoningEffort && !effortOptions.some((o) => o.value === reasoningEffort) && (
+              <SelectItem value={reasoningEffort} text={reasoningEffort} />
+            )}
+          </Select>
+        )}
       </div>
+      {supportedModels.length === 0 && (
+        <InlineNotification
+          kind="error"
+          lowContrast
+          hideCloseButton
+          title={ti('workerNoModelsError')}
+        />
+      )}
 
       <Select
         id={`${uid}-permission`}

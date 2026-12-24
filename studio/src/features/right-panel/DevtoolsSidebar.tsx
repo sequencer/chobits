@@ -144,7 +144,12 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
     theme: s.theme, viewer: s.viewer, peeringEnabled: s.peeringEnabled, backendConnected: s.backendConnected,
     identities: s.identities, mailHolds: s.mailHolds, workerResources: s.workerResources,
     threadFilesCount: (s.filesByThread[thread.id] ?? []).length,
-    threadGitBranch: s.gitByThread[thread.id]?.branch ?? 'main',
+    threadGitBranch: (() => {
+      const repo = s.gitByThread[thread.id];
+      if (!repo) return null;
+      if (repo.isGitRepo && repo.branch) return repo.branch;
+      return repo.repos?.[0]?.branch || null;
+    })(),
   }), shallowEqual);
   const { hydrateRunFrames, openThread } = useStudioActions();
 

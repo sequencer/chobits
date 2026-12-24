@@ -38,6 +38,41 @@ pub struct WorkspaceTreeDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitLineStatsDto {
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitRepoEntryDto {
+    /// Relative path from workspace root (`""` for the workspace root repository itself).
+    pub root: String,
+    pub branch: String,
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u32>,
+    #[serde(default)]
+    pub too_many: bool,
+    pub head_files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub renamed_from: BTreeMap<String, String>,
+    #[serde(default)]
+    pub status_by_path: BTreeMap<String, String>,
+    #[serde(default)]
+    pub line_stats_by_path: BTreeMap<String, WorkspaceGitLineStatsDto>,
+    #[serde(default)]
+    pub ignored_paths: Vec<String>,
+    #[serde(default)]
+    pub staged_added: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkspaceGitRepoDto {
     pub is_git_repo: bool,
     pub branch: String,
@@ -52,9 +87,15 @@ pub struct WorkspaceGitRepoDto {
     #[serde(default)]
     pub renamed_from: BTreeMap<String, String>,
     #[serde(default)]
+    pub status_by_path: BTreeMap<String, String>,
+    #[serde(default)]
+    pub line_stats_by_path: BTreeMap<String, WorkspaceGitLineStatsDto>,
+    #[serde(default)]
     pub ignored_paths: Vec<String>,
     #[serde(default)]
     pub staged_added: Vec<String>,
+    #[serde(default)]
+    pub repos: Vec<WorkspaceGitRepoEntryDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1132,16 +1173,330 @@ pub async fn delete_workspace_entries(
 fn fallback_git_repo() -> WorkspaceGitRepoDto {
     WorkspaceGitRepoDto {
         is_git_repo: false,
-        branch: "main".to_string(),
-        commit: "untracked".to_string(),
+        branch: String::new(),
+        commit: String::new(),
         upstream: None,
         ahead: None,
         behind: None,
         head_files: BTreeMap::new(),
         renamed_from: BTreeMap::new(),
+        status_by_path: BTreeMap::new(),
+        line_stats_by_path: BTreeMap::new(),
         ignored_paths: Vec::new(),
         staged_added: Vec::new(),
+        repos: Vec::new(),
     }
+}
+
+/// Discover real `.git` repositories inside `canon_root` (bounded depth/entries, no symlink traversal).
+async fn discover_git_repo_roots(canon_root: &Path) -> Vec<(String, PathBuf)> {
+    const MAX_DEPTH: usize = 5;
+    const MAX_DIRS: usize = 2000;
+    const SKIP_DIRS: &[&str] = &[".git", ".chobits", "node_modules", "target", ".direnv"];
+
+    let mut repos = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((String::new(), canon_root.to_path_buf(), 0usize));
+    let mut visited = 0usize;
+
+    while let Some((rel, abs, depth)) = queue.pop_front() {
+        if visited >= MAX_DIRS {
+            break;
+        }
+        visited += 1;
+
+        if verify_real_git_dir(&abs).await {
+            repos.push((rel.clone(), abs.clone()));
+        }
+
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        let Ok(mut rd) = fs::read_dir(&abs).await else {
+            continue;
+        };
+        let mut children = Vec::new();
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type().await else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            children.push((name, entry.path()));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, child_abs) in children {
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            queue.push_back((child_rel, child_abs, depth + 1));
+        }
+    }
+
+    repos.sort_by(|a, b| a.0.cmp(&b.0));
+    repos
+}
+
+fn porcelain_kind(xy: &str) -> &'static str {
+    let bytes = xy.as_bytes();
+    let x = bytes.first().copied().unwrap_or(b'.');
+    let y = bytes.get(1).copied().unwrap_or(b'.');
+    if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
+        "conflicted"
+    } else if x == b'R' || y == b'R' {
+        "renamed"
+    } else if x == b'C' || y == b'C' {
+        "added"
+    } else if x == b'D' || y == b'D' {
+        "deleted"
+    } else if x == b'A' || y == b'A' {
+        "added"
+    } else {
+        "modified"
+    }
+}
+
+async fn count_untracked_lines(repo_dir: &Path, rel_path: &str) -> Option<u32> {
+    let full = repo_dir.join(rel_path);
+    let meta = fs::symlink_metadata(&full).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_WORKSPACE_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&full).await.ok()?;
+    if is_binary_bytes(&bytes) {
+        return None;
+    }
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let lines = if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    };
+    Some(lines.min(u32::MAX as usize) as u32)
+}
+
+async fn inspect_single_git_repo(
+    workspaces_dir: &Path,
+    repo_dir: &Path,
+    rel_root: &str,
+) -> Option<WorkspaceGitRepoEntryDto> {
+    if !is_inside_git_work_tree(workspaces_dir, repo_dir).await {
+        return None;
+    }
+
+    let status_out = run_git_non_executing(
+        workspaces_dir,
+        repo_dir,
+        &["status", "--porcelain=v2", "-b", "-uall", "-z"],
+    )
+    .await?;
+    if !status_out.status.success() {
+        return None;
+    }
+
+    let mut branch = String::new();
+    let mut commit = String::new();
+    let mut has_head = false;
+    let mut upstream: Option<String> = None;
+    let mut ahead: Option<u32> = None;
+    let mut behind: Option<u32> = None;
+    let mut renamed_from: BTreeMap<String, String> = BTreeMap::new();
+    let mut status_by_path: BTreeMap<String, String> = BTreeMap::new();
+    let mut line_stats_by_path: BTreeMap<String, WorkspaceGitLineStatsDto> = BTreeMap::new();
+    let mut staged_added: Vec<String> = Vec::new();
+    let mut head_candidate_paths: Vec<String> = Vec::new();
+    let mut untracked_paths: Vec<String> = Vec::new();
+
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    let mut tokens = status_text.split('\0').filter(|s| !s.is_empty());
+    while let Some(token) = tokens.next() {
+        if let Some(oid) = token.strip_prefix("# branch.oid ") {
+            if oid == "(initial)" {
+                has_head = false;
+                commit = "unborn".to_string();
+            } else {
+                has_head = true;
+                commit = oid.to_string();
+            }
+        } else if let Some(head_name) = token.strip_prefix("# branch.head ") {
+            branch = if head_name == "(detached)" {
+                "HEAD".to_string()
+            } else {
+                head_name.to_string()
+            };
+        } else if let Some(up) = token.strip_prefix("# branch.upstream ") {
+            upstream = Some(up.to_string());
+        } else if let Some(ab) = token.strip_prefix("# branch.ab ") {
+            for part in ab.split_whitespace() {
+                if let Some(val) = part.strip_prefix('+') {
+                    ahead = val.parse::<u32>().ok();
+                } else if let Some(val) = part.strip_prefix('-') {
+                    behind = val.parse::<u32>().ok();
+                }
+            }
+        } else if token.starts_with("1 ") {
+            let parts: Vec<&str> = token.splitn(9, ' ').collect();
+            if parts.len() == 9 {
+                let xy = parts[1];
+                let path = parts[8];
+                status_by_path.insert(path.to_string(), porcelain_kind(xy).to_string());
+                if xy.starts_with('A') {
+                    staged_added.push(path.to_string());
+                } else {
+                    head_candidate_paths.push(path.to_string());
+                }
+            }
+        } else if token.starts_with("2 ") {
+            let parts: Vec<&str> = token.splitn(10, ' ').collect();
+            if parts.len() == 10 {
+                let xy = parts[1];
+                let new_path = parts[9];
+                if let Some(orig_path) = tokens.next() {
+                    status_by_path.insert(new_path.to_string(), porcelain_kind(xy).to_string());
+                    if xy.contains('R') {
+                        renamed_from.insert(new_path.to_string(), orig_path.to_string());
+                        head_candidate_paths.push(orig_path.to_string());
+                    } else if xy.starts_with('C') {
+                        staged_added.push(new_path.to_string());
+                        head_candidate_paths.push(orig_path.to_string());
+                    }
+                }
+            }
+        } else if token.starts_with("u ") {
+            let parts: Vec<&str> = token.splitn(11, ' ').collect();
+            if parts.len() == 11 {
+                let path = parts[10];
+                status_by_path.insert(path.to_string(), "conflicted".to_string());
+                head_candidate_paths.push(path.to_string());
+            }
+        } else if let Some(path) = token.strip_prefix("? ") {
+            status_by_path.insert(path.to_string(), "untracked".to_string());
+            untracked_paths.push(path.to_string());
+        }
+    }
+
+    let too_many = status_by_path.len() > MAX_WORKSPACE_TREE_ENTRIES;
+
+    // Real diff line counts via `git diff --numstat -z HEAD --` (or cached when unborn).
+    let diff_args: &[&str] = if has_head {
+        &["diff", "--numstat", "-z", "HEAD", "--"]
+    } else {
+        &["diff", "--numstat", "-z", "--cached", "--"]
+    };
+    if let Some(diff_out) = run_git_non_executing(workspaces_dir, repo_dir, diff_args).await
+        && diff_out.status.success()
+    {
+        let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+        let mut dtokens = diff_text.split('\0').filter(|s| !s.is_empty());
+        while let Some(tok) = dtokens.next() {
+            let parts: Vec<&str> = tok.splitn(3, '\t').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            let added = parts[0].parse::<u32>().ok();
+            let removed = parts[1].parse::<u32>().ok();
+            let path = if parts[2].is_empty() {
+                // Rename entry: `<add>\t<del>\t\0<old>\0<new>\0`
+                let _old = dtokens.next();
+                dtokens.next()
+            } else {
+                Some(parts[2])
+            };
+            if let (Some(a), Some(r), Some(p)) = (added, removed, path) {
+                line_stats_by_path.insert(p.to_string(), WorkspaceGitLineStatsDto { added: a, removed: r });
+            }
+        }
+    }
+
+    for rel_path in untracked_paths.into_iter().take(200) {
+        if let Some(lines) = count_untracked_lines(repo_dir, &rel_path).await {
+            line_stats_by_path.insert(
+                rel_path,
+                WorkspaceGitLineStatsDto {
+                    added: lines,
+                    removed: 0,
+                },
+            );
+        }
+    }
+
+    let mut ignored_paths = Vec::new();
+    if let Some(ignored_out) = run_git_non_executing(
+        workspaces_dir,
+        repo_dir,
+        &["status", "--ignored", "--porcelain", "-z"],
+    )
+    .await
+        && ignored_out.status.success()
+    {
+        let ignored_text = String::from_utf8_lossy(&ignored_out.stdout);
+        for token in ignored_text.split('\0').filter(|s| !s.is_empty()) {
+            if let Some(path) = token.strip_prefix("!! ") {
+                ignored_paths.push(path.to_string());
+            }
+        }
+    }
+
+    let mut head_files = BTreeMap::new();
+    if has_head {
+        if let Some(ls_out) = run_git_non_executing(
+            workspaces_dir,
+            repo_dir,
+            &["ls-tree", "-r", "--name-only", "-z", "HEAD"],
+        )
+        .await
+            && ls_out.status.success()
+        {
+            let ls_text = String::from_utf8_lossy(&ls_out.stdout);
+            for path in ls_text.split('\0').filter(|s| !s.is_empty()) {
+                if !head_candidate_paths.iter().any(|p| p == path) {
+                    head_candidate_paths.push(path.to_string());
+                }
+            }
+        }
+
+        head_candidate_paths.sort();
+        head_candidate_paths.dedup();
+        for rel_path in head_candidate_paths
+            .into_iter()
+            .take(MAX_WORKSPACE_TREE_ENTRIES)
+        {
+            if let Some(text) = git_show_head_text(workspaces_dir, repo_dir, &rel_path).await {
+                head_files.insert(rel_path, text);
+            }
+        }
+    }
+
+    staged_added.sort();
+    staged_added.dedup();
+    ignored_paths.sort();
+    ignored_paths.dedup();
+
+    Some(WorkspaceGitRepoEntryDto {
+        root: rel_root.to_string(),
+        branch,
+        commit,
+        upstream,
+        ahead,
+        behind,
+        too_many,
+        head_files,
+        renamed_from,
+        status_by_path,
+        line_stats_by_path,
+        ignored_paths,
+        staged_added,
+    })
 }
 
 /// Verify `lstat(<ws_root>)` and `lstat(<ws_root>/.git)` are real directories (not symlinks, §7.1).
@@ -1219,7 +1574,7 @@ async fn git_show_head_text(
     String::from_utf8(out.stdout).ok()
 }
 
-/// Inspect Git repository status in non-executing mode (§7.1).
+/// Inspect Git repository status in non-executing mode for each real repo in the workspace (§7.1).
 pub async fn get_workspace_git_repo(
     workspaces_dir: &Path,
     thread_id: &str,
@@ -1234,158 +1589,67 @@ pub async fn get_workspace_git_repo(
     let Ok(canon_root) = fs::canonicalize(&ws_dir).await else {
         return Ok(fallback_git_repo());
     };
-    if !is_inside_git_work_tree(workspaces_dir, &canon_root).await {
+
+    let discovered = discover_git_repo_roots(&canon_root).await;
+    if discovered.is_empty() {
         return Ok(fallback_git_repo());
     }
 
-    let Some(status_out) = run_git_non_executing(
-        workspaces_dir,
-        &canon_root,
-        &["status", "--porcelain=v2", "-b", "-uall", "-z"],
-    )
-    .await
-    else {
-        return Ok(fallback_git_repo());
-    };
-    if !status_out.status.success() {
+    let mut repos = Vec::with_capacity(discovered.len());
+    for (rel_root, abs_dir) in discovered {
+        if let Some(entry) = inspect_single_git_repo(workspaces_dir, &abs_dir, &rel_root).await {
+            repos.push(entry);
+        }
+    }
+    if repos.is_empty() {
         return Ok(fallback_git_repo());
     }
 
-    let mut branch = "main".to_string();
-    let mut commit = "untracked".to_string();
-    let mut has_head = false;
-    let mut upstream: Option<String> = None;
-    let mut ahead: Option<u32> = None;
-    let mut behind: Option<u32> = None;
-    let mut renamed_from: BTreeMap<String, String> = BTreeMap::new();
-    let mut staged_added: Vec<String> = Vec::new();
-    let mut head_candidate_paths: Vec<String> = Vec::new();
+    if let Some(root_entry) = repos.iter().find(|r| r.root.is_empty()).cloned() {
+        Ok(WorkspaceGitRepoDto {
+            is_git_repo: true,
+            branch: root_entry.branch,
+            commit: root_entry.commit,
+            upstream: root_entry.upstream,
+            ahead: root_entry.ahead,
+            behind: root_entry.behind,
+            head_files: root_entry.head_files,
+            renamed_from: root_entry.renamed_from,
+            status_by_path: root_entry.status_by_path,
+            line_stats_by_path: root_entry.line_stats_by_path,
+            ignored_paths: root_entry.ignored_paths,
+            staged_added: root_entry.staged_added,
+            repos,
+        })
+    } else {
+        let mut dto = fallback_git_repo();
+        dto.repos = repos;
+        Ok(dto)
+    }
+}
 
-    let status_text = String::from_utf8_lossy(&status_out.stdout);
-    let mut tokens = status_text.split('\0').filter(|s| !s.is_empty());
-    while let Some(token) = tokens.next() {
-        if let Some(oid) = token.strip_prefix("# branch.oid ") {
-            if oid == "(initial)" {
-                has_head = false;
-                commit = "unborn".to_string();
-            } else {
-                has_head = true;
-                commit = oid.to_string();
-            }
-        } else if let Some(head_name) = token.strip_prefix("# branch.head ") {
-            branch = if head_name == "(detached)" {
-                "HEAD".to_string()
-            } else {
-                head_name.to_string()
-            };
-        } else if let Some(up) = token.strip_prefix("# branch.upstream ") {
-            upstream = Some(up.to_string());
-        } else if let Some(ab) = token.strip_prefix("# branch.ab ") {
-            for part in ab.split_whitespace() {
-                if let Some(val) = part.strip_prefix('+') {
-                    ahead = val.parse::<u32>().ok();
-                } else if let Some(val) = part.strip_prefix('-') {
-                    behind = val.parse::<u32>().ok();
-                }
-            }
-        } else if token.starts_with("1 ") {
-            let parts: Vec<&str> = token.splitn(9, ' ').collect();
-            if parts.len() == 9 {
-                let xy = parts[1];
-                let path = parts[8];
-                if xy.starts_with('A') {
-                    staged_added.push(path.to_string());
-                } else {
-                    head_candidate_paths.push(path.to_string());
-                }
-            }
-        } else if token.starts_with("2 ") {
-            let parts: Vec<&str> = token.splitn(10, ' ').collect();
-            if parts.len() == 10 {
-                let xy = parts[1];
-                let new_path = parts[9];
-                if let Some(orig_path) = tokens.next() {
-                    if xy.contains('R') {
-                        renamed_from.insert(new_path.to_string(), orig_path.to_string());
-                        head_candidate_paths.push(orig_path.to_string());
-                    } else if xy.starts_with('C') {
-                        staged_added.push(new_path.to_string());
-                        head_candidate_paths.push(orig_path.to_string());
-                    }
-                }
-            }
-        } else if token.starts_with("u ") {
-            let parts: Vec<&str> = token.splitn(11, ' ').collect();
-            if parts.len() == 11 {
-                head_candidate_paths.push(parts[10].to_string());
-            }
+/// Find the deepest enclosing real git repository inside `canon_root` for `clean_rel`.
+async fn find_enclosing_git_repo(
+    workspaces_dir: &Path,
+    canon_root: &Path,
+    clean_rel: &str,
+) -> Option<(PathBuf, String)> {
+    let parts: Vec<&str> = clean_rel.split('/').collect();
+    if parts.is_empty() {
+        return None;
+    }
+    // Check deepest ancestor directory first down to workspace root.
+    for dir_depth in (0..parts.len()).rev() {
+        let mut candidate = canon_root.to_path_buf();
+        for seg in &parts[..dir_depth] {
+            candidate.push(seg);
+        }
+        if is_inside_git_work_tree(workspaces_dir, &candidate).await {
+            let inner_rel = parts[dir_depth..].join("/");
+            return Some((candidate, inner_rel));
         }
     }
-
-    let mut ignored_paths = Vec::new();
-    if let Some(ignored_out) = run_git_non_executing(
-        workspaces_dir,
-        &canon_root,
-        &["status", "--ignored", "--porcelain", "-z"],
-    )
-    .await
-        && ignored_out.status.success()
-    {
-        let ignored_text = String::from_utf8_lossy(&ignored_out.stdout);
-        for token in ignored_text.split('\0').filter(|s| !s.is_empty()) {
-            if let Some(path) = token.strip_prefix("!! ") {
-                ignored_paths.push(path.to_string());
-            }
-        }
-    }
-
-    let mut head_files = BTreeMap::new();
-    if has_head {
-        if let Some(ls_out) = run_git_non_executing(
-            workspaces_dir,
-            &canon_root,
-            &["ls-tree", "-r", "--name-only", "-z", "HEAD"],
-        )
-        .await
-            && ls_out.status.success()
-        {
-            let ls_text = String::from_utf8_lossy(&ls_out.stdout);
-            for path in ls_text.split('\0').filter(|s| !s.is_empty()) {
-                if !head_candidate_paths.iter().any(|p| p == path) {
-                    head_candidate_paths.push(path.to_string());
-                }
-            }
-        }
-
-        head_candidate_paths.sort();
-        head_candidate_paths.dedup();
-        for rel_path in head_candidate_paths
-            .into_iter()
-            .take(MAX_WORKSPACE_TREE_ENTRIES)
-        {
-            if let Some(text) = git_show_head_text(workspaces_dir, &canon_root, &rel_path).await {
-                head_files.insert(rel_path, text);
-            }
-        }
-    }
-
-    staged_added.sort();
-    staged_added.dedup();
-    ignored_paths.sort();
-    ignored_paths.dedup();
-
-    Ok(WorkspaceGitRepoDto {
-        is_git_repo: true,
-        branch,
-        commit,
-        upstream,
-        ahead,
-        behind,
-        head_files,
-        renamed_from,
-        ignored_paths,
-        staged_added,
-    })
+    None
 }
 
 /// Read the `HEAD` committed content of a single workspace-relative file in non-executing mode.
@@ -1418,17 +1682,18 @@ pub async fn read_workspace_git_head_file(
         });
     };
 
-    if !is_inside_git_work_tree(workspaces_dir, &canon_root).await {
+    let Some((repo_dir, inner_rel)) =
+        find_enclosing_git_repo(workspaces_dir, &canon_root, &clean_rel).await
+    else {
         return Ok(GitHeadFileDto {
             path: clean_rel,
             exists: false,
             content: None,
         });
-    }
+    };
 
     let Some(head_ok) =
-        run_git_non_executing(workspaces_dir, &canon_root, &["rev-parse", "--verify", "HEAD"])
-            .await
+        run_git_non_executing(workspaces_dir, &repo_dir, &["rev-parse", "--verify", "HEAD"]).await
     else {
         return Ok(GitHeadFileDto {
             path: clean_rel,
@@ -1444,9 +1709,8 @@ pub async fn read_workspace_git_head_file(
         });
     }
 
-    let spec = format!("HEAD:{clean_rel}");
-    let Some(out) = run_git_non_executing(workspaces_dir, &canon_root, &["show", &spec]).await
-    else {
+    let spec = format!("HEAD:{inner_rel}");
+    let Some(out) = run_git_non_executing(workspaces_dir, &repo_dir, &["show", &spec]).await else {
         return Ok(GitHeadFileDto {
             path: clean_rel,
             exists: false,
@@ -1757,5 +2021,76 @@ mod tests {
         assert_eq!(head_keep.content.as_deref(), Some("v1 keep\n"));
 
         assert!(read_workspace_git_head_file(root, tid, ".git/config").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn non_git_and_multi_nested_git_repos_are_isolated() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let tid = "multi-repo";
+        let ws = ensure_thread_workspace_dir(root, tid, Some("Multi repo"), None)
+            .await
+            .unwrap();
+
+        // Non-git workspace returns empty branch/commit/repos/status.
+        let empty = get_workspace_git_repo(root, tid).await.unwrap();
+        assert!(!empty.is_git_repo);
+        assert!(empty.branch.is_empty());
+        assert!(empty.commit.is_empty());
+        assert!(empty.repos.is_empty());
+        assert!(empty.status_by_path.is_empty());
+
+        // Create two independent nested git repos plus a non-git sibling.
+        let repo_a = ws.join("repo-a");
+        let repo_b = ws.join("repo-b");
+        let plain_dir = ws.join("notes-dir");
+        tokio::fs::create_dir_all(&repo_a).await.unwrap();
+        tokio::fs::create_dir_all(&repo_b).await.unwrap();
+        tokio::fs::create_dir_all(&plain_dir).await.unwrap();
+        tokio::fs::write(plain_dir.join("note.txt"), "not tracked by git\n")
+            .await
+            .unwrap();
+
+        for (dir, branch, file, v1, v2) in [
+            (&repo_a, "main", "a.txt", "line1\n", "line1\nline2\n"),
+            (&repo_b, "feat", "b.txt", "x\ny\n", "x\nz\n"),
+        ] {
+            let init = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .current_dir(dir)
+                    .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            assert!(init(&["init", "-b", branch]).status.success());
+            tokio::fs::write(dir.join(file), v1).await.unwrap();
+            assert!(init(&["add", file]).status.success());
+            assert!(init(&["commit", "-m", "init"]).status.success());
+            tokio::fs::write(dir.join(file), v2).await.unwrap();
+        }
+
+        let dto = get_workspace_git_repo(root, tid).await.unwrap();
+        assert!(!dto.is_git_repo);
+        assert!(dto.branch.is_empty());
+        assert!(dto.status_by_path.is_empty());
+        assert_eq!(dto.repos.len(), 2);
+
+        let ra = dto.repos.iter().find(|r| r.root == "repo-a").unwrap();
+        assert_eq!(ra.branch, "main");
+        assert_eq!(ra.status_by_path.get("a.txt").map(String::as_str), Some("modified"));
+        assert_eq!(ra.line_stats_by_path.get("a.txt").map(|s| (s.added, s.removed)), Some((1, 0)));
+
+        let rb = dto.repos.iter().find(|r| r.root == "repo-b").unwrap();
+        assert_eq!(rb.branch, "feat");
+        assert_eq!(rb.status_by_path.get("b.txt").map(String::as_str), Some("modified"));
+        assert_eq!(rb.line_stats_by_path.get("b.txt").map(|s| (s.added, s.removed)), Some((1, 1)));
+
+        let head_a = read_workspace_git_head_file(root, tid, "repo-a/a.txt").await.unwrap();
+        assert!(head_a.exists);
+        assert_eq!(head_a.content.as_deref(), Some("line1\n"));
+
+        let head_plain = read_workspace_git_head_file(root, tid, "notes-dir/note.txt").await.unwrap();
+        assert!(!head_plain.exists);
     }
 }

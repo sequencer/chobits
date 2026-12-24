@@ -27,11 +27,11 @@ import '../../styles/carbon-form-controls.scss';
 
 export interface ThreadInfoSidebarProps { thread: Thread }
 
-const AGENT_STATUS_INDICATOR: Record<'online' | 'idle' | 'busy' | 'archived', RunIndicatorKind> = {
-  busy: 'in-progress', online: 'succeeded', idle: 'normal', archived: 'not-started',
+const AGENT_STATUS_INDICATOR: Record<'online' | 'idle' | 'busy' | 'offline' | 'archived', RunIndicatorKind> = {
+  busy: 'in-progress', online: 'succeeded', idle: 'normal', offline: 'not-started', archived: 'not-started',
 };
 const AGENT_STATUS_LABEL = {
-  archived: 'archivedBadge', busy: 'agentStatusBusy', idle: 'agentStatusIdle', online: 'agentStatusOnline',
+  archived: 'archivedBadge', busy: 'agentStatusBusy', idle: 'agentStatusIdle', offline: 'offlineBadge', online: 'agentStatusOnline',
 } as const;
 
 export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: ThreadInfoSidebarProps) {
@@ -148,7 +148,7 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
           <div className="cb-wb-stack">
             <div className="cb-wb-section-head">
               <span className="cb-wb-section-label">{t('agentsSectionTitle', { count: agentSubs.length })}</span>
-              {access.canTalk && <Button kind="tertiary" size="sm" renderIcon={Add} title={t('spawnAgentQuickTitle')} onClick={(e) => void actions.spawnAndOpenAgentProfile(e.currentTarget, { originThreadId: thread.id })}>{t('spawnAgentQuickBtn')}</Button>}
+              {access.canTalk && <Button kind="tertiary" size="sm" renderIcon={Add} title={t('spawnAgentQuickTitle')} onClick={() => actions.openSpawnAgentModal(thread.id)}>{t('spawnAgentQuickBtn')}</Button>}
             </div>
 
             {agentSubs.length > 0 ? (
@@ -160,7 +160,7 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
                   const activeRun = activeRunByAgent.get(sub.address);
                   const latestRun = latestRunByAgent.get(sub.address);
                   const liveStatus = isArchived ? 'archived' : activeRun ? 'busy' : (info?.status ?? 'online');
-                  const statusLabel = t(AGENT_STATUS_LABEL[liveStatus]);
+                  const statusLabel = liveStatus === 'offline' ? tc('statusOffline') : t(AGENT_STATUS_LABEL[liveStatus] as never);
                   const busySummary = liveStatus === 'busy'
                     ? prettifyPlainTextMentions((activeRun ? summarizeRunActivity(activeRun).activeSummary : null) ?? activeRun?.streamPreview ?? activeRun?.summary ?? t('agentBusyFallback'), { mode: 'name-only' })
                     : null;
