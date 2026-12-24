@@ -7,13 +7,13 @@ import { defineConfig } from 'vitest/config';
 const gateway = process.env.CHOBITS_GATEWAY ?? 'http://127.0.0.1:8080';
 
 const DEMO_SEO_META = [
-  '    <meta name="description" content="Chobits Studio — Orchestrate heterogeneous AI coding agents (Codex, Claude / Oh My Pi, OpenCode, Antigravity) across SPIFFE-federated sites with Mail Gate human stop-control." />',
+  '    <meta name="description" content="Chobits Studio — One workspace for your CLI agents. Run Codex, Claude Code, Oh My Pi, and Antigravity inside branching threads, a unified code workbench, and human approval gates." />',
   '    <meta property="og:type" content="website" />',
-  '    <meta property="og:title" content="Chobits Studio — Federated Multi-Agent Collaboration Workbench" />',
-  '    <meta property="og:description" content="Try the 100% static interactive Chobits Studio sandbox in your browser: 4-site 14-layer agent fanout, Mail Gate holds, Monaco Git diffs, and Web PTY CLI account pools." />',
+  '    <meta property="og:title" content="Chobits Studio — One workspace for your CLI agents" />',
+  '    <meta property="og:description" content="Self-hosted orchestration for CLI agents with branching threads, a unified code workbench, pooled accounts, and hash-bound approval gates." />',
   '    <meta name="twitter:card" content="summary_large_image" />',
-  '    <meta name="twitter:title" content="Chobits Studio — Federated Multi-Agent Collaboration Workbench" />',
-  '    <meta name="twitter:description" content="Zero-setup interactive sandbox for cross-site AI agent orchestration with human stop-control." />',
+  '    <meta name="twitter:title" content="Chobits Studio — One workspace for your CLI agents" />',
+  '    <meta name="twitter:description" content="Run Codex, Claude Code, Oh My Pi, and Antigravity across your own machines with human approval boundaries." />',
 ].join('\n');
 
 function studioDemoEntryPlugin(outDir: string): Plugin {

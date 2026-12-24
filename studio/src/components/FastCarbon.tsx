@@ -169,7 +169,7 @@ export const FastHeaderGlobalAction = forwardRef<HTMLButtonElement, FastHeaderGl
       'cds--btn',
       'cds--btn--lg',
       'cds--layout--size-lg',
-      'cds--btn--primary',
+      'cds--btn--ghost',
       'cds--btn--icon-only',
       className ?? '',
     ]

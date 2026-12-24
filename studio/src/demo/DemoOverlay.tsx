@@ -7,9 +7,16 @@ import { FastIconButton as IconButton, FastTag as Tag } from '../components/Fast
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, Compass, Launch, Play, Renew, ViewOff } from '@carbon/icons-react';
 import { buildStudioUrl, parseStudioLocation, type StudioUrlState } from '../lib/studioRouter';
 import { DEMO_CATALOG, type DemoLocale, type DemoScenarioCopy } from './demoMessages';
-import type { DemoEmbedCommand } from './PromoLandingPage';
 import type { DemoInspectorSnapshot, DemoVirtualServer } from './virtualServer';
 import './demo.scss';
+
+export type DemoEmbedCommand =
+  | { type: 'chobits-demo:scenario'; scenarioId: DemoScenarioCopy['id'] }
+  | { type: 'chobits-demo:persona'; persona: string }
+  | { type: 'chobits-demo:simulate' }
+  | { type: 'chobits-demo:reset' }
+  | { type: 'chobits-demo:theme'; theme: 'light' | 'dark' }
+  | { type: 'chobits-demo:locale'; locale: DemoLocale };
 
 const TOUR_SEEN_KEY = 'chobits.studio.demo.tour_seen.v1';
 const ONBOARDING_VALUE = '__onboarding__';

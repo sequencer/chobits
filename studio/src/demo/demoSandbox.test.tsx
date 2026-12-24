@@ -194,8 +194,22 @@ describe('Standalone Studio Demo Sandbox (zero context pollution)', () => {
     );
     expect(promoHtml).toContain('cb-promo-root');
     expect(promoHtml).toContain('cds--header');
-    expect(promoHtml).toContain('spiffe://chobits.mesh/site/laptop');
+    expect(promoHtml).toContain('id="beyond-cli"');
+    expect(promoHtml).toContain('id="beyond-web"');
+    expect(promoHtml).toContain('id="demo"');
+    expect(promoHtml).toContain('cb-diagram-svg');
+    expect(promoHtml).toContain('cb-preview-workflow');
+    expect(promoHtml).toContain('cb-preview-collab');
+    expect(promoHtml).toContain('cb-preview-pool');
+    expect(promoHtml).toContain('cb-preview-gate');
+    expect(promoHtml).toContain('cb-preview-studio');
+    expect(promoHtml).toContain('retry.rs');
+    expect(promoHtml).toContain('gemini');
+    expect(promoHtml).toContain('chatgpt');
     expect(promoHtml).toContain('nix build .#chobits-studio-demo');
+    expect(promoHtml).not.toContain('bubblewrap');
+    expect(promoHtml).not.toContain('STEER');
+    expect(promoHtml).not.toContain('<iframe');
   });
 
   it('renames, customizes icon/color, and deletes a project in virtualServer while moving its threads to Uncategorized', async () => {
