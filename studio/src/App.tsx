@@ -74,8 +74,8 @@ const UserSettingsPage = lazy(() =>
 const AgentRunsSidebar = lazy(() =>
   import('./features/right-panel/AgentRunsSidebar').then((m) => ({ default: m.AgentRunsSidebar })),
 );
-const DshDevtoolsSidebar = lazy(() =>
-  import('./features/right-panel/DshDevtoolsSidebar').then((m) => ({ default: m.DshDevtoolsSidebar })),
+const DevtoolsSidebar = lazy(() =>
+  import('./features/right-panel/DevtoolsSidebar').then((m) => ({ default: m.DevtoolsSidebar })),
 );
 const ProjectMembersSidebar = lazy(() =>
   import('./features/right-panel/ProjectMembersSidebar').then((m) => ({ default: m.ProjectMembersSidebar })),
@@ -538,7 +538,7 @@ function StudioShell(): JSX.Element {
                     onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
                   />
                 ) : rightPanelMode === 'devtools' ? (
-                  <DshDevtoolsSidebar
+                  <DevtoolsSidebar
                     thread={activeThread}
                     detailHeight={sizes.devtoolsDetailHeight}
                     onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}

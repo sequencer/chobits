@@ -1945,6 +1945,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             let outcome;
             let mut summary = String::new();
             let mut item_started_at: HashMap<String, Instant> = HashMap::new();
+            let mut usage_acc = chobits_core::UsageAccumulator::new();
             let mut exited_at: Option<Instant> = None;
             let empty_obj = Value::Object(Map::new());
 
@@ -2081,6 +2082,9 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         && tid_val.as_str() != Some(thread_id.as_str())
                     {
                         continue;
+                    }
+                    if let Some(u) = usage_acc.observe_codex_notification(method, params) {
+                        ctx.report_usage(u);
                     }
                     match method {
                         "turn/started" => {
@@ -2386,6 +2390,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             let outcome;
             let mut summary = String::new();
             let mut item_started_at: HashMap<String, Instant> = HashMap::new();
+            let mut usage_acc = chobits_core::UsageAccumulator::new();
             let mut exited_at: Option<Instant> = None;
             let empty_obj = Value::Object(Map::new());
 
@@ -2474,6 +2479,9 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         && tid_val.as_str() != Some(ephemeral_tid.as_str())
                     {
                         continue;
+                    }
+                    if let Some(u) = usage_acc.observe_codex_notification(method, params) {
+                        ctx.report_usage(u);
                     }
                     match method {
                         "turn/started" => {

@@ -1145,6 +1145,7 @@ struct TurnParseState {
     thought_seq: u64,
     response_seq: u64,
     stderr_lines: VecDeque<String>,
+    usage_acc: chobits_core::UsageAccumulator,
 }
 
 impl TurnParseState {
@@ -1702,6 +1703,7 @@ impl ClaudeWorkerAdapter {
                     let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
                     let mut sid_to_bind: Option<String> = None;
                     let mut rate_limit_report: Option<SlotBalanceReport> = None;
+                    let mut usage_report: Option<chobits_core::WorkerRunUsage> = None;
 
                     let stripped = line.trim().to_owned();
                     let obj = parse_json_object_line(&line);
@@ -1744,6 +1746,9 @@ impl ClaudeWorkerAdapter {
                                         st.emit_or_hold(line, &mut to_emit);
                                     }
                                     "assistant" => {
+                                        if let Some(u) = st.usage_acc.observe_claude_event(&map) {
+                                            usage_report = Some(u);
+                                        }
                                         let is_api_err = map
                                             .get("is_api_error_message")
                                             .and_then(Value::as_bool)
@@ -1988,6 +1993,9 @@ impl ClaudeWorkerAdapter {
                                         st.emit_or_hold(line, &mut to_emit);
                                     }
                                     "result" => {
+                                        if let Some(u) = st.usage_acc.observe_claude_event(&map) {
+                                            usage_report = Some(u);
+                                        }
                                         let is_err = map
                                             .get("is_error")
                                             .and_then(Value::as_bool)
@@ -2107,6 +2115,9 @@ impl ClaudeWorkerAdapter {
                     }
                     if let Some(report) = rate_limit_report {
                         ctx_out.report_slot_balance(report);
+                    }
+                    if let Some(u) = usage_report {
+                        ctx_out.report_usage(u);
                     }
                 },
                 MAX_FRAME_LINE_BYTES,
@@ -2433,6 +2444,9 @@ impl ClaudeWorkerAdapter {
                     st.emit_or_hold(raw_line, &mut to_emit);
                 }
                 "assistant" => {
+                    if let Some(u) = st.usage_acc.observe_claude_event(map) {
+                        ctx.report_usage(u);
+                    }
                     if let Some(content_arr) = map
                         .get("message")
                         .and_then(|m| m.get("content"))

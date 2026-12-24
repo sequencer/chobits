@@ -102,7 +102,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       '跨站点或跨归属算力调用自动生成带内容哈希绑定的门禁拦截卡；支持按团队共享、跨站点托管（share_control）与三步向导式安全连接（OAuth 设备码 / API Token）。',
     pillar3Title: '3. 代码、遥测与帧级回放一体工作台',
     pillar3Body:
-      '右侧工作台集成 Monaco 文件树与 Git Diff、实时 SSE 帧流监控、运行中途引导（Steer）/ 取消、逐步活动回放以及 DSH DevTools 协议剖析器。',
+      '右侧工作台集成 Monaco 文件树与 Git Diff、实时 SSE 帧流监控、运行中途引导（Steer）/ 取消、逐步活动回放以及 DevTools 协议剖析器。',
 
     scenariosHeading: '六大交互体验场景（点击即可跳转实操）',
     scenariosSubheading: '在底部控制浮层中可随时切换前/后导览步骤、切换人员身份视角或一键重置沙盒。',
@@ -216,7 +216,7 @@ export const DEMO_CATALOG: Record<DemoLocale, DemoCatalog> = {
       'Cross-site or cross-owner resource calls pause on hash-bound Mail Gate holds until approved; delegate CLI quota slots across teams or peers via guided OAuth / API token connection.',
     pillar3Title: '3. Unified Code, Telemetry & Protocol Workbench',
     pillar3Body:
-      'Inspect materialized files & Git diffs in Monaco, stream live SSE run frames, steer or cancel active turns mid-flight, step through Activity Replay, and profile turns in DSH DevTools.',
+      'Inspect materialized files & Git diffs in Monaco, stream live SSE run frames, steer or cancel active turns mid-flight, step through Activity Replay, and profile turns in DevTools.',
 
     scenariosHeading: '6 Guided Feature Walkthroughs (Click to Jump & Try)',
     scenariosSubheading:

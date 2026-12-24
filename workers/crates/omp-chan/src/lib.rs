@@ -1457,6 +1457,7 @@ impl OmpWorkerAdapter {
         let mut exit_seen_at: Option<Instant> = None;
         let mut tool_started_at = std::collections::HashMap::new();
         let mut tool_meta = std::collections::HashMap::new();
+        let mut usage_acc = chobits_core::UsageAccumulator::new();
 
         loop {
             while let Some(ctrl) = ctx.poll_control(None) {
@@ -1719,6 +1720,9 @@ impl OmpWorkerAdapter {
             }
 
             if ev_type == "message_end" {
+                if let Some(u) = usage_acc.observe_omp_event(&ev_type, obj) {
+                    ctx.report_usage(u);
+                }
                 let txt = extract_assistant_text_from_message(obj.get("message"));
                 if !txt.is_empty() {
                     last_assistant_text = txt;
@@ -1740,7 +1744,17 @@ impl OmpWorkerAdapter {
                 continue;
             }
 
+            if ev_type == "turn_end" {
+                if let Some(u) = usage_acc.observe_omp_event(&ev_type, obj) {
+                    ctx.report_usage(u);
+                }
+                continue;
+            }
+
             if ev_type == "agent_end" {
+                if let Some(u) = usage_acc.observe_omp_event(&ev_type, obj) {
+                    ctx.report_usage(u);
+                }
                 if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
                     for m in msgs.iter().rev() {
                         if m.as_object()

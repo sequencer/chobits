@@ -448,6 +448,64 @@ pub struct WorkerStatusEvent {
     pub duration_ms: Option<u64>,
 }
 
+/// Real usage/cost telemetry reported by a harness worker on checkpoints.
+/// Uses exact integer micro-USD so `CheckpointRequest` retains `Eq` and deterministic hashing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerRunUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit_tokens: Option<u64>,
+    /// Total cost in micro-USD (`1_000_000` == `$1.00`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros_usd: Option<u64>,
+}
+
+impl WorkerRunUsage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.cached_input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.reasoning_tokens.is_none()
+            && self.context_used_tokens.is_none()
+            && self.context_limit_tokens.is_none()
+            && self.cost_micros_usd.is_none()
+    }
+
+    pub fn merge_from(&mut self, next: &WorkerRunUsage) {
+        if let Some(v) = next.input_tokens {
+            self.input_tokens = Some(v);
+        }
+        if let Some(v) = next.cached_input_tokens {
+            self.cached_input_tokens = Some(v);
+        }
+        if let Some(v) = next.output_tokens {
+            self.output_tokens = Some(v);
+        }
+        if let Some(v) = next.reasoning_tokens {
+            self.reasoning_tokens = Some(v);
+        }
+        if let Some(v) = next.context_used_tokens {
+            self.context_used_tokens = Some(v);
+        }
+        if let Some(v) = next.context_limit_tokens {
+            self.context_limit_tokens = Some(v);
+        }
+        if let Some(v) = next.cost_micros_usd {
+            self.cost_micros_usd = Some(v);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum CheckpointRequest {
@@ -459,6 +517,8 @@ pub enum CheckpointRequest {
         raw_frames: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         status_events: Vec<WorkerStatusEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<WorkerRunUsage>,
     },
     Completed {
         checkpoint_seq: u64,
@@ -467,6 +527,8 @@ pub enum CheckpointRequest {
         raw_frames: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         status_events: Vec<WorkerStatusEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<WorkerRunUsage>,
         final_text: String,
         summary: String,
     },
@@ -477,6 +539,8 @@ pub enum CheckpointRequest {
         raw_frames: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         status_events: Vec<WorkerStatusEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<WorkerRunUsage>,
         final_text: String,
         summary: String,
     },
@@ -487,6 +551,8 @@ pub enum CheckpointRequest {
         raw_frames: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         status_events: Vec<WorkerStatusEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<WorkerRunUsage>,
         final_text: String,
         summary: String,
     },
@@ -499,6 +565,7 @@ pub enum CheckpointRequest {
 }
 
 impl CheckpointRequest {
+    #[allow(clippy::too_many_arguments)]
     pub fn terminal(
         outcome: TurnState,
         checkpoint_seq: u64,
@@ -506,9 +573,11 @@ impl CheckpointRequest {
         harness_binding: HarnessBinding,
         raw_frames: Vec<String>,
         status_events: Vec<WorkerStatusEvent>,
+        usage: Option<WorkerRunUsage>,
         final_text: String,
         summary: String,
     ) -> Self {
+        let usage = usage.filter(|u| !u.is_empty());
         match outcome {
             TurnState::Completed => Self::Completed {
                 checkpoint_seq,
@@ -516,6 +585,7 @@ impl CheckpointRequest {
                 harness_binding,
                 raw_frames,
                 status_events,
+                usage,
                 final_text,
                 summary,
             },
@@ -525,6 +595,7 @@ impl CheckpointRequest {
                 harness_binding,
                 raw_frames,
                 status_events,
+                usage,
                 final_text,
                 summary,
             },
@@ -534,6 +605,7 @@ impl CheckpointRequest {
                 harness_binding,
                 raw_frames,
                 status_events,
+                usage,
                 final_text,
                 summary,
             },
@@ -939,11 +1011,13 @@ mod tests {
             session_id: "s1".into(),
             raw_frames: vec!["line".into()],
             status_events: vec![ev],
+            usage: None,
         };
         let v: Value = serde_json::to_value(&req).unwrap();
         assert_eq!(v["state"], "running");
         assert_eq!(v["status_events"][0]["durationMs"], 42);
         assert_eq!(v["status_events"][0]["detail"], "ls -la");
+        assert!(v.get("usage").is_none());
 
         let req_empty = CheckpointRequest::Running {
             checkpoint_seq: 0,
@@ -952,8 +1026,10 @@ mod tests {
             session_id: "".into(),
             raw_frames: vec![],
             status_events: vec![],
+            usage: None,
         };
         let v2: Value = serde_json::to_value(&req_empty).unwrap();
         assert!(v2.get("status_events").is_none());
+        assert!(v2.get("usage").is_none());
     }
 }

@@ -106,7 +106,7 @@ export interface ThreadEventItem {
 
 export interface RunUsageMetrics {
   inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningTokens: number;
-  contextUsedTokens: number; contextLimitTokens: number; costUsd: number; tokensPerSec?: number;
+  contextUsedTokens?: number; contextLimitTokens?: number; costUsd?: number; tokensPerSec?: number;
 }
 
 export interface ThreadRunFrame { frameSeq: number; rawJson: string; createdAt?: string; }

@@ -568,6 +568,7 @@ impl AttemptCheckpointer {
                 session_id: self.claimed.harness_binding.session_id.clone(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             }
         };
 
@@ -710,6 +711,7 @@ impl AttemptCheckpointer {
                 session_id: st.session_id.clone(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             }
         };
         let resp = self.post_checkpoint_once(&req).await;
@@ -747,6 +749,7 @@ impl AttemptCheckpointer {
                     session_id: next_sid,
                     raw_frames: batch,
                     status_events: vec![],
+                    usage: None,
                 });
                 false
             }
@@ -782,6 +785,7 @@ impl AttemptCheckpointer {
                 session_id: session_id.to_owned(),
                 raw_frames: batch.clone(),
                 status_events: vec![],
+                usage: None,
             };
             let within_cap = serde_json::to_vec(&probe)
                 .map(|b| b.len() <= MAX_CHECKPOINT_BODY_BYTES)
@@ -1091,6 +1095,7 @@ fn make_terminal_request(
             harness_binding,
             raw_frames,
             status_events: vec![],
+            usage: None,
             final_text,
             summary,
         },
@@ -1100,6 +1105,7 @@ fn make_terminal_request(
             harness_binding,
             raw_frames,
             status_events: vec![],
+            usage: None,
             final_text,
             summary,
         },
@@ -1109,6 +1115,7 @@ fn make_terminal_request(
             harness_binding,
             raw_frames,
             status_events: vec![],
+            usage: None,
             final_text,
             summary,
         },

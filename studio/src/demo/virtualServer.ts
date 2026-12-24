@@ -247,7 +247,7 @@ export class DemoVirtualServer {
       `已完成对 **#${triggeredBySeq}**（${cleanExcerpt ? `“${cleanExcerpt}”` : '当前任务'}）的核查与回归验证：`, '',
       `- **工作区产物：** 已复核 \`${firstFile}\` 的状态机边界与不变量约束，无组合逻辑环路残留。`,
       `- **执行引擎：** \`${agent?.harness ?? 'codex'}\` · 模型 \`${agent?.model ?? 'gpt-5.3-codex'}\`（站点 \`${agent?.site ?? 'laptop'}\`）。`,
-      `- **回归结果：** 关联测试套件全部通过，可在右侧 **Editor** 对比变更或在 **Runs / DSH DevTools** 查看完整帧回放。${steerNote}`,
+      `- **回归结果：** 关联测试套件全部通过，可在右侧 **Editor** 对比变更或在 **Runs / DevTools** 查看完整帧回放。${steerNote}`,
     ].join('\n');
     Object.assign(run, {
       status: 'completed', deliveryStage: undefined, turnStatus: 'completed', attemptStatus: 'completed',

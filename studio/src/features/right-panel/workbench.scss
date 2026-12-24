@@ -2,7 +2,7 @@
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 
-// Chobits Studio Right Workbench & DSH DevTools — IBM Carbon v11
+// Chobits Studio Right Workbench & DevTools — IBM Carbon v11
 
 @mixin col($gap: 0) {
   display: flex;
@@ -114,39 +114,24 @@
 .cb-wb-meta-row { @include col($spacing-02); padding: $spacing-03; background: var(--cds-layer-02); border: 1px solid var(--cds-border-subtle-00); }
 .cb-wb-meta-author, .cb-wb-replay-controls { @include row($spacing-02, center, wrap); }
 
-// Agent Runs Telemetry & Charts
-.cb-wb-hero-row { @include row($spacing-03, baseline, wrap); justify-content: space-between; }
-.cb-wb-hero-value { @include irow($spacing-02, baseline); }
-.cb-wb-hero-primary { font-family: var(--mono); @include type.type-style('heading-03'); color: var(--cds-text-primary); }
-.cb-wb-hero-limit { @include mono-code; color: var(--cds-text-helper); }
-.cb-wb-hero-pct {
-  @include irow($spacing-02, baseline);
-  @include type.type-style('helper-text-01');
-  color: var(--cds-text-secondary);
-  strong { font-family: var(--mono); @include type.type-style('heading-compact-02'); color: var(--cds-text-primary); }
-}
-
+// Agent Runs Summary & Real Lifecycle Metadata
 .cb-wb-chart-box { position: relative; width: 100%; min-width: 0; padding: $spacing-02 0; overflow: hidden; flex-shrink: 0; }
 .cb-wb-kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: $spacing-02; }
 .cb-wb-kpi-tile { @include col($spacing-01); padding: $spacing-03; background: var(--cds-layer-02); border: 1px solid var(--cds-border-subtle-01); min-width: 0; }
 .cb-wb-kpi-num { font-family: var(--mono); @include type.type-style('heading-compact-02'); color: var(--cds-text-primary); }
 .cb-wb-kpi-label { @include type.type-style('label-01'); color: var(--cds-text-secondary); }
 
-.cb-wb-breakdown-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: $spacing-02 $spacing-03;
-  @container gl-right (min-width: 25rem) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.cb-wb-meta-dl { @include col($spacing-02); margin: 0; padding: $spacing-03; background: var(--cds-layer-02); border: 1px solid var(--cds-border-subtle-00); }
+.cb-wb-meta-dl-row {
+  @include row($spacing-02, center);
+  justify-content: space-between;
+  min-width: 0;
+  dt { @include type.type-style('label-01'); color: var(--cds-text-helper); flex-shrink: 0; }
+  dd { margin: 0; @include mono-code; color: var(--cds-text-primary); text-align: right; min-width: 0; @include ellipsis; }
 }
+.cb-wb-meta-copy { @include irow($spacing-01, center); min-width: 0; max-width: 100%; }
 
-.cb-wb-breakdown-item { @include row($spacing-02); justify-content: space-between; @include type.type-style('helper-text-01'); color: var(--cds-text-secondary); min-width: 0; }
-.cb-wb-breakdown-name { @include ellipsis; }
-.cb-wb-breakdown-val { font-family: var(--mono); color: var(--cds-text-primary); flex-shrink: 0; }
-
-.cb-wb-events-ribbon { padding: $spacing-02 $spacing-03; background: var(--cds-layer-02); border: 1px solid var(--cds-border-subtle-00); @include mono-code; color: var(--cds-text-secondary); }
-.cb-wb-step-strip { @include row($spacing-02); overflow-x: auto; padding-bottom: $spacing-02; }
-
-.cb-wb-step-brief, .cb-wb-event-card, .cb-dt-step {
+.cb-wb-event-card, .cb-dt-step {
   @include col($spacing-02);
   padding: $spacing-03;
   background: var(--cds-layer-02);
@@ -155,15 +140,10 @@
 .cb-wb-event-card { min-width: 0; }
 .cb-dt-step.is-running { border-left: 3px solid var(--cds-interactive); }
 
-.cb-wb-brief-row { display: grid; grid-template-columns: 4.25rem minmax(0, 1fr); gap: $spacing-02; align-items: baseline; @include type.type-style('helper-text-01'); }
-.cb-wb-brief-key { @include type.type-style('label-01'); color: var(--cds-text-helper); }
-.cb-wb-brief-val { color: var(--cds-text-primary); overflow-wrap: anywhere; }
 .cb-wb-event-detail { @include mono-code; color: var(--cds-text-secondary); overflow-wrap: anywhere; white-space: pre-wrap; }
-
-.cb-wb-replay-card { padding: 0; border: 1px solid var(--cds-border-subtle-01); background: var(--cds-layer-01); }
 .cb-wb-replay-body { @include col($spacing-03); padding-top: $spacing-02; }
 
-// DSH DevTools Workbench (Tabs + Table + Profiler + Network + Inspector)
+// DevTools Workbench (Tabs + Table + Profiler + Network + Inspector)
 .cb-dt-root, .cb-dt-tabs-wrap, .cb-dt-tab-panel { @include col; flex: 1; min-height: 0; overflow: hidden; }
 .cb-dt-root { min-width: 0; height: 100%; background: var(--cds-background); }
 .cb-dt-tabs-wrap { min-width: 0; }
@@ -345,6 +325,7 @@
   color: var(--cds-text-on-color);
   background: var(--cds-interactive);
   &.is-tool { background: var(--cds-tag-color-teal); }
+  &.is-queue { background: var(--cds-tag-color-purple); }
   &.is-error { background: var(--cds-support-error); }
 }
 
@@ -358,10 +339,10 @@
 .cb-dt-delta-neg { color: var(--cds-support-success); font-style: normal; }
 
 // Element Picker & Reveal Overlays
-.dsh-dt-pick-mask { position: fixed; z-index: 7000; cursor: crosshair; background: transparent; }
-.dsh-dt-pick-box, .dsh-dt-reveal-box { position: fixed; pointer-events: none; background: var(--cds-highlight); }
-.dsh-dt-pick-box { z-index: 7010; border: 2px solid var(--cds-focus); opacity: 0.45; }
-.dsh-dt-reveal-box { z-index: 7020; border: 2px solid var(--cds-interactive); opacity: 0.35; }
+.cb-dt-pick-mask { position: fixed; z-index: 7000; cursor: crosshair; background: transparent; }
+.cb-dt-pick-box, .cb-dt-reveal-box { position: fixed; pointer-events: none; background: var(--cds-highlight); }
+.cb-dt-pick-box { z-index: 7010; border: 2px solid var(--cds-focus); opacity: 0.45; }
+.cb-dt-reveal-box { z-index: 7020; border: 2px solid var(--cds-interactive); opacity: 0.35; }
 
 @media (prefers-reduced-motion: reduce) {
   .cb-wb-toc-link { transition: none; }

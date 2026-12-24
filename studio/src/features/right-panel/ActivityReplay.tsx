@@ -1,6 +1,6 @@
-import { memo, useEffect, useEffectEvent, useState, type ComponentProps } from 'react';
+import { memo, useEffect, useEffectEvent, useState } from 'react';
 import {
-  Accordion, AccordionItem, Button, InlineLoading, InlineNotification,
+  Button, InlineLoading, InlineNotification,
   Layer, Tile, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastIconButton as IconButton } from '../../components/FastCarbon';
@@ -10,27 +10,20 @@ import { translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { formatLocalTime } from '../../lib/localTime';
-import '../../styles/carbon-accordion.scss';
-import './workbench.scss';
+import { ACTIVITY_STATUS_INDICATOR, RUN_STATUS_INDICATOR } from '../../lib/runStatus';
 import '../../styles/carbon-inline-loading.scss';
+import './workbench.scss';
 
-
-export type IconIndicatorKind = ComponentProps<typeof IconIndicator>['kind'];
-
-export const RUN_STATUS_INDICATOR: Record<string, IconIndicatorKind> = {
-  running: 'in-progress', completed: 'succeeded', failed: 'failed',
-  session_lost: 'failed', expired: 'failed', cancelled: 'caution-major', uncertain: 'caution-major',
-};
-
-export const ACTIVITY_STATUS_INDICATOR: Record<string, IconIndicatorKind> = {
-  running: 'in-progress', error: 'failed',
-};
+export interface ActivityReplayProps {
+  turnId: string;
+  attemptId: string;
+  active: boolean;
+}
 
 // Replay is local to the inspector. It never rewinds the live run or its trace.
-export const ActivityReplay = memo(function ActivityReplay({ turnId, attemptId }: { turnId: string; attemptId: string }) {
+export const ActivityReplay = memo(function ActivityReplay({ turnId, attemptId, active }: ActivityReplayProps) {
   const tp = useSliceT(PANEL_MESSAGES);
   const { tc } = useI18n();
-  const [open, setOpen] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [page, setPage] = useState<ActivityPage>();
   const [position, setPosition] = useState(0);
@@ -43,7 +36,10 @@ export const ActivityReplay = memo(function ActivityReplay({ turnId, attemptId }
   const atEnd = !page || (!page.has_more && position + 1 >= page.activities.length);
 
   useEffect(() => {
-    if (!open) return;
+    if (!active) {
+      setPlaying(false);
+      return;
+    }
     const controller = new AbortController();
     setLoading(true);
     setFailed(false);
@@ -57,7 +53,7 @@ export const ActivityReplay = memo(function ActivityReplay({ turnId, attemptId }
       .catch(() => { if (!controller.signal.aborted) { setFailed(true); setPlaying(false); } })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [open, turnId, attemptId, after, request]);
+  }, [active, turnId, attemptId, after, request]);
 
   function step(direction: 1 | -1) {
     if (!page || !current || loading || failed) return;
@@ -73,61 +69,58 @@ export const ActivityReplay = memo(function ActivityReplay({ turnId, attemptId }
   const advance = useEffectEvent(() => step(1));
 
   useEffect(() => {
-    if (!open || !playing || loading) return;
+    if (!active || !playing || loading) return;
     if (atEnd) { setPlaying(false); return; }
     const timer = setTimeout(() => advance(), 1000);
     return () => clearTimeout(timer);
-  }, [open, playing, loading, atEnd, page, position]);
+  }, [active, playing, loading, atEnd, page, position]);
 
   const event = current?.event;
   const blocked = loading || failed || !current;
-  const refresh = () => { setPlaying(false); setRequest({ ...request, index: failed || loading ? request.index : position }); };
+  const refresh = () => {
+    setPlaying(false);
+    setRequest({ ...request, index: failed || loading ? request.index : position });
+  };
 
   return (
-    <Tile className="cb-wb-replay-card">
-      <Accordion size="sm" align="end">
-        <AccordionItem title={tp('replayHistory')} open={open} onHeadingClick={({ isOpen }) => { setOpen(isOpen); if (!isOpen) refresh(); }}>
-          <div className="cb-wb-replay-body">
-            <div className="cb-wb-replay-controls">
-              <IconButton kind="ghost" size="sm" label={tp('replayPrevious')} disabled={blocked || atStart} onClick={() => { setPlaying(false); step(-1); }}>
-                <SkipBack size={16} />
-              </IconButton>
-              <Button kind="tertiary" size="sm" renderIcon={playing ? Pause : Play} disabled={blocked || atEnd} onClick={() => setPlaying((p) => !p)}>
-                {tp(playing ? 'replayPause' : 'replayPlay')}
-              </Button>
-              <IconButton kind="ghost" size="sm" label={tp('replayNext')} disabled={blocked || atEnd} onClick={() => { setPlaying(false); step(1); }}>
-                <SkipForward size={16} />
-              </IconButton>
-              <IconButton kind="ghost" size="sm" label={tp('refreshBtn')} disabled={loading} onClick={refresh}>
-                <Renew size={16} />
-              </IconButton>
+    <div className="cb-wb-replay-body">
+      <div className="cb-wb-replay-controls">
+        <IconButton kind="ghost" size="sm" label={tp('replayPrevious')} disabled={blocked || atStart} onClick={() => { setPlaying(false); step(-1); }}>
+          <SkipBack size={16} />
+        </IconButton>
+        <Button kind="tertiary" size="sm" renderIcon={playing ? Pause : Play} disabled={blocked || atEnd} onClick={() => setPlaying((p) => !p)}>
+          {tp(playing ? 'replayPause' : 'replayPlay')}
+        </Button>
+        <IconButton kind="ghost" size="sm" label={tp('replayNext')} disabled={blocked || atEnd} onClick={() => { setPlaying(false); step(1); }}>
+          <SkipForward size={16} />
+        </IconButton>
+        <IconButton kind="ghost" size="sm" label={tp('refreshBtn')} disabled={loading} onClick={refresh}>
+          <Renew size={16} />
+        </IconButton>
+      </div>
+
+      {loading && <InlineLoading description={tp('replayLoading')} />}
+      {failed && <InlineNotification kind="error" lowContrast hideCloseButton title={tp('replayError')} />}
+
+      {event && current && (
+        <Layer withBackground>
+          <Tile className="cb-wb-event-card">
+            <div className="cb-wb-row-between">
+              <span className="cb-wb-card-sub">#{current.activity_seq} · {formatLocalTime(event.time)}</span>
             </div>
-
-            {loading && <InlineLoading description={tp('replayLoading')} />}
-            {failed && <InlineNotification kind="error" lowContrast hideCloseButton title={tp('replayError')} />}
-
-            {event && current && (
-              <Layer withBackground>
-                <Tile className="cb-wb-event-card">
-                  <div className="cb-wb-row-between">
-                    <span className="cb-wb-card-sub">#{current.activity_seq} · {formatLocalTime(event.time)}</span>
-                  </div>
-                  {event.kind === 'run' ? (
-                    <IconIndicator kind={RUN_STATUS_INDICATOR[event.status] ?? 'informative'} label={translateRunStatus(event.status, tc)} />
-                  ) : (
-                    <>
-                      <IconIndicator kind={ACTIVITY_STATUS_INDICATOR[event.status ?? ''] ?? 'succeeded'} label={event.label} />
-                      {event.detail && <div className="cb-wb-event-detail">{event.detail}</div>}
-                    </>
-                  )}
-                </Tile>
-              </Layer>
+            {event.kind === 'run' ? (
+              <IconIndicator kind={RUN_STATUS_INDICATOR[event.status] ?? 'informative'} label={translateRunStatus(event.status, tc)} />
+            ) : (
+              <>
+                <IconIndicator kind={ACTIVITY_STATUS_INDICATOR[event.status ?? ''] ?? 'succeeded'} label={event.label} />
+                {event.detail && <div className="cb-wb-event-detail">{event.detail}</div>}
+              </>
             )}
+          </Tile>
+        </Layer>
+      )}
 
-            {!loading && !failed && !event && <p role="status" className="cb-wb-helper">{tp('replayEmpty')}</p>}
-          </div>
-        </AccordionItem>
-      </Accordion>
-    </Tile>
+      {!loading && !failed && !event && <p role="status" className="cb-wb-helper">{tp('replayEmpty')}</p>}
+    </div>
   );
 });

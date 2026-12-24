@@ -742,6 +742,7 @@ struct TurnParseState {
     saw_auth_required: bool,
     auth_required_msg: String,
     stderr_lines: VecDeque<String>,
+    usage_acc: chobits_core::UsageAccumulator,
 }
 
 impl TurnParseState {
@@ -1728,6 +1729,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
                     let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
                     let mut should_kill_auth = false;
                     let mut emit_line = true;
+                    let mut usage_report: Option<chobits_core::WorkerRunUsage> = None;
 
                     let stripped = line.trim().to_owned();
                     let obj = parse_json_object_line(&line);
@@ -1761,6 +1763,9 @@ impl HarnessAdapter for AgyWorkerAdapter {
                                     st.saw_structured_event = true;
                                 } else if ev_name == "step_update" {
                                     st.saw_structured_event = true;
+                                    if let Some(u) = st.usage_acc.observe_agy_event(&ev_name, &map) {
+                                        usage_report = Some(u);
+                                    }
                                     let su = map
                                         .get("step_update")
                                         .and_then(Value::as_object)
@@ -1792,6 +1797,9 @@ impl HarnessAdapter for AgyWorkerAdapter {
                                     }
                                 } else if ev_name == "result" {
                                     st.saw_structured_event = true;
+                                    if let Some(u) = st.usage_acc.observe_agy_event(&ev_name, &map) {
+                                        usage_report = Some(u);
+                                    }
                                     let res_obj = map
                                         .get("result")
                                         .and_then(Value::as_object)
@@ -1843,6 +1851,9 @@ impl HarnessAdapter for AgyWorkerAdapter {
                     }
                     if should_kill_auth {
                         terminate_proc_slot(&slot_out);
+                    }
+                    if let Some(u) = usage_report {
+                        ctx_out.report_usage(u);
                     }
                 },
                 MAX_FRAME_LINE_BYTES,
@@ -3006,6 +3017,7 @@ impl AgyWorkerAdapter {
                     let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
                     let mut sid_to_bind: Option<String> = None;
                     let mut should_kill_auth = false;
+                    let mut usage_report: Option<chobits_core::WorkerRunUsage> = None;
 
                     let stripped = line.trim().to_owned();
                     let obj = parse_json_object_line(&line);
@@ -3048,6 +3060,9 @@ impl AgyWorkerAdapter {
                                     st.emit_or_hold(line, &mut to_emit);
                                 } else if ev_name == "step_update" {
                                     st.saw_structured_event = true;
+                                    if let Some(u) = st.usage_acc.observe_agy_event(&ev_name, &map) {
+                                        usage_report = Some(u);
+                                    }
                                     let (ff, fs) = st.confirm_resume();
                                     to_emit.extend(ff);
                                     status_to_emit.extend(fs);
@@ -3086,6 +3101,9 @@ impl AgyWorkerAdapter {
                                     st.emit_status_or_hold(translated, &mut status_to_emit);
                                 } else if ev_name == "result" {
                                     st.saw_structured_event = true;
+                                    if let Some(u) = st.usage_acc.observe_agy_event(&ev_name, &map) {
+                                        usage_report = Some(u);
+                                    }
                                     let res_obj = map
                                         .get("result")
                                         .and_then(Value::as_object)
@@ -3201,6 +3219,9 @@ impl AgyWorkerAdapter {
                     }
                     if should_kill_auth {
                         terminate_proc_slot(&slot_out);
+                    }
+                    if let Some(u) = usage_report {
+                        ctx_out.report_usage(u);
                     }
                 },
                 MAX_FRAME_LINE_BYTES,

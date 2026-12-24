@@ -7,7 +7,7 @@ use crate::types::{
     DEFAULT_RETRY_TIMEOUT_SECS, HarnessBinding, MAX_CHECKPOINT_BATCH_LINES,
     MAX_CHECKPOINT_BODY_BYTES, MAX_CHECKPOINT_STATUS_EVENTS, MAX_FRAME_LINE_BYTES,
     MAX_PENDING_FRAME_BYTES, MAX_PENDING_STATUS_EVENTS, MAX_SUMMARY_BYTES,
-    SHUTDOWN_TERMINAL_TIMEOUT_SECS, TurnState, WorkerError, WorkerStatusEvent,
+    SHUTDOWN_TERMINAL_TIMEOUT_SECS, TurnState, WorkerError, WorkerRunUsage, WorkerStatusEvent,
     encode_checkpoint_json, make_status_event, serialized_utf8_json_bytes, truncate_valid_utf8,
 };
 use std::collections::VecDeque;
@@ -78,6 +78,7 @@ struct State {
     pending_frames: VecDeque<String>,
     pending_frame_bytes: usize,
     pending_status_events: VecDeque<WorkerStatusEvent>,
+    pending_usage: Option<WorkerRunUsage>,
     last_ack_at: Instant,
     last_cancel_reason: Option<String>,
     cancel_enqueued: bool,
@@ -233,6 +234,7 @@ impl AttemptCheckpointer {
                 pending_frames: VecDeque::new(),
                 pending_frame_bytes: 0,
                 pending_status_events: VecDeque::new(),
+                pending_usage: None,
                 last_ack_at: Instant::now(),
                 last_cancel_reason: None,
                 cancel_enqueued: false,
@@ -437,6 +439,20 @@ impl AttemptCheckpointer {
         }
     }
 
+    pub fn report_usage(&self, usage: WorkerRunUsage) {
+        if usage.is_empty() {
+            return;
+        }
+        let mut st = lock_unpoisoned(&self.state_mu);
+        if st.phase == Phase::Terminated {
+            return;
+        }
+        match &mut st.pending_usage {
+            Some(existing) => existing.merge_from(&usage),
+            None => st.pending_usage = Some(usage),
+        }
+    }
+
     pub fn poll_control(&self, timeout: Option<Duration>) -> Option<ControlEvent> {
         self.controls.pop(timeout)
     }
@@ -459,6 +475,7 @@ impl AttemptCheckpointer {
                 session_id: self.claimed_binding.session_id.clone(),
                 raw_frames: Vec::new(),
                 status_events: Vec::new(),
+                usage: None,
             };
             encode_checkpoint_json(&req)
         };
@@ -480,6 +497,7 @@ impl AttemptCheckpointer {
                 st.pending_frames.clear();
                 st.pending_frame_bytes = 0;
                 st.pending_status_events.clear();
+                st.pending_usage = None;
                 self.state_cond.notify_all();
             }
             self.invoke_abort();
@@ -500,6 +518,7 @@ impl AttemptCheckpointer {
                 st.pending_frames.clear();
                 st.pending_frame_bytes = 0;
                 st.pending_status_events.clear();
+                st.pending_usage = None;
                 self.state_cond.notify_all();
                 raced_shutdown = true;
             } else {
@@ -511,6 +530,7 @@ impl AttemptCheckpointer {
                     st.pending_frames.clear();
                     st.pending_frame_bytes = 0;
                     st.pending_status_events.clear();
+                    st.pending_usage = None;
                 }
                 st.phase = Phase::Running;
                 self.state_cond.notify_all();
@@ -552,6 +572,7 @@ impl AttemptCheckpointer {
                     st.pending_frames.clear();
                     st.pending_frame_bytes = 0;
                     st.pending_status_events.clear();
+                    st.pending_usage = None;
                     self.state_cond.notify_all();
                     return Ok(false);
                 }
@@ -566,6 +587,7 @@ impl AttemptCheckpointer {
                 st.pending_frames.clear();
                 st.pending_frame_bytes = 0;
                 st.pending_status_events.clear();
+                st.pending_usage = None;
                 self.state_cond.notify_all();
                 return Ok(false);
             }
@@ -575,6 +597,7 @@ impl AttemptCheckpointer {
                     st.pending_frames.clear();
                     st.pending_frame_bytes = 0;
                     st.pending_status_events.clear();
+                    st.pending_usage = None;
                     self.state_cond.notify_all();
                     let b = HarnessBinding {
                         session_id: st.session_id.clone(),
@@ -605,7 +628,8 @@ impl AttemptCheckpointer {
             let has_sealed = st.sealed_inflight.is_some();
             let has_data = st.pending_session_id.is_some()
                 || !st.pending_frames.is_empty()
-                || !st.pending_status_events.is_empty();
+                || !st.pending_status_events.is_empty()
+                || st.pending_usage.is_some();
             let idle_due =
                 st.last_ack_at.elapsed() >= Duration::from_millis(self.config.heartbeat_interval_ms);
             (has_sealed, has_data, idle_due)
@@ -714,6 +738,7 @@ impl AttemptCheckpointer {
                 st.pending_frames.clear();
                 st.pending_frame_bytes = 0;
                 st.pending_status_events.clear();
+                st.pending_usage = None;
                 self.state_cond.notify_all();
             }
         }
@@ -731,6 +756,7 @@ impl AttemptCheckpointer {
                     binding_probe,
                     st.pending_frames.iter().cloned().collect(),
                     st.pending_status_events.iter().cloned().collect(),
+                    st.pending_usage.clone(),
                     final_text.clone(),
                     safe_sum,
                 );
@@ -758,6 +784,7 @@ impl AttemptCheckpointer {
                 st.pending_frames.clear();
                 st.pending_frame_bytes = 0;
                 st.pending_status_events.clear();
+                st.pending_usage = None;
                 self.state_cond.notify_all();
                 break;
             }
@@ -778,6 +805,7 @@ impl AttemptCheckpointer {
                     final_binding.clone(),
                     st.pending_frames.iter().cloned().collect(),
                     st.pending_status_events.iter().cloned().collect(),
+                    st.pending_usage.clone(),
                     final_text.clone(),
                     safe_summary.clone(),
                 );
@@ -792,6 +820,7 @@ impl AttemptCheckpointer {
             st.pending_frame_bytes = 0;
             let trailing_status: Vec<WorkerStatusEvent> =
                 st.pending_status_events.drain(..).collect();
+            let trailing_usage = st.pending_usage.take().filter(|u| !u.is_empty());
             self.state_cond.notify_all();
 
             let mut req = CheckpointRequest::terminal(
@@ -801,6 +830,7 @@ impl AttemptCheckpointer {
                 final_binding.clone(),
                 trailing,
                 trailing_status,
+                trailing_usage,
                 final_text,
                 safe_summary,
             );
@@ -818,6 +848,7 @@ impl AttemptCheckpointer {
                     final_binding,
                     Vec::new(),
                     Vec::new(),
+                    None,
                     String::new(),
                     FINAL_TEXT_LIMIT_SUMMARY.to_owned(),
                 );
@@ -864,6 +895,7 @@ impl AttemptCheckpointer {
                     st.pending_frames.clear();
                     st.pending_frame_bytes = 0;
                     st.pending_status_events.clear();
+                    st.pending_usage = None;
                     self.state_cond.notify_all();
                     Action::Unstarted
                 }
@@ -982,6 +1014,7 @@ impl AttemptCheckpointer {
             st.pending_frames.clear();
             st.pending_frame_bytes = 0;
             st.pending_status_events.clear();
+            st.pending_usage = None;
             if st.auth_fatal.is_none() {
                 st.auth_fatal = Some(message.to_owned());
             }
@@ -999,6 +1032,7 @@ impl AttemptCheckpointer {
         st.pending_session_id.is_some()
             || !st.pending_frames.is_empty()
             || !st.pending_status_events.is_empty()
+            || st.pending_usage.is_some()
     }
 
     fn apply_ack_steers_locked(&self, st: &mut State, resp: &CheckpointResponse) {
@@ -1124,6 +1158,7 @@ impl AttemptCheckpointer {
                 session_id: next_sid.clone(),
                 raw_frames: Vec::new(),
                 status_events: probe_status_events,
+                usage: None,
             };
             if serialized_utf8_json_bytes(&probe) <= MAX_CHECKPOINT_BODY_BYTES {
                 if let Some(ev) = st.pending_status_events.pop_front() {
@@ -1150,6 +1185,7 @@ impl AttemptCheckpointer {
                 session_id: next_sid.clone(),
                 raw_frames: probe_frames,
                 status_events: status_batch.clone(),
+                usage: None,
             };
             if serialized_utf8_json_bytes(&probe_req) <= MAX_CHECKPOINT_BODY_BYTES {
                 if let Some(frame) = st.pending_frames.pop_front() {
@@ -1170,6 +1206,7 @@ impl AttemptCheckpointer {
                             session_id: next_sid.clone(),
                             raw_frames: vec![trimmed.clone()],
                             status_events: Vec::new(),
+                            usage: None,
                         };
                         if serialized_utf8_json_bytes(&trimmed_probe) <= MAX_CHECKPOINT_BODY_BYTES {
                             break;
@@ -1178,6 +1215,7 @@ impl AttemptCheckpointer {
                     batch.push(trimmed);
                     st.pending_frame_bytes = st.pending_frame_bytes.saturating_sub(raw_len);
                     st.pending_session_id = None;
+                    let batch_usage = st.pending_usage.take().filter(|u| !u.is_empty());
                     self.state_cond.notify_all();
                     let req = CheckpointRequest::Running {
                         checkpoint_seq: next_seq,
@@ -1186,6 +1224,7 @@ impl AttemptCheckpointer {
                         session_id: next_sid,
                         raw_frames: batch,
                         status_events: Vec::new(),
+                        usage: batch_usage,
                     };
                     let raw_bytes = encode_checkpoint_json(&req);
                     st.sealed_inflight = Some(req.clone());
@@ -1199,6 +1238,7 @@ impl AttemptCheckpointer {
         let removed_bytes: usize = batch.iter().map(String::len).sum();
         st.pending_frame_bytes = st.pending_frame_bytes.saturating_sub(removed_bytes);
         st.pending_session_id = None;
+        let batch_usage = st.pending_usage.take().filter(|u| !u.is_empty());
         self.state_cond.notify_all();
 
         let req = CheckpointRequest::Running {
@@ -1208,6 +1248,7 @@ impl AttemptCheckpointer {
             session_id: next_sid,
             raw_frames: batch,
             status_events: status_batch,
+            usage: batch_usage,
         };
         let raw_bytes = encode_checkpoint_json(&req);
         st.sealed_inflight = Some(req.clone());
@@ -1233,6 +1274,7 @@ impl AttemptCheckpointer {
             st.pending_frames.clear();
             st.pending_frame_bytes = 0;
             st.pending_status_events.clear();
+            st.pending_usage = None;
             if st.auth_fatal.is_none() {
                 st.auth_fatal = Some(msg.clone());
             }
@@ -1395,6 +1437,7 @@ impl AttemptCheckpointer {
                     session_id: st.session_id.clone(),
                     raw_frames: Vec::new(),
                     status_events: Vec::new(),
+                    usage: None,
                 };
                 let raw_body = encode_checkpoint_json(&req);
                 (req, raw_body)

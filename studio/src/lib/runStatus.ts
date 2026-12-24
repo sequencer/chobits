@@ -1,5 +1,35 @@
 import type { RunToolEvent, RunToolEventStatus, ThreadRunItem } from '../types/models';
 
+export type RunIndicatorKind =
+  | 'failed'
+  | 'caution-major'
+  | 'caution-minor'
+  | 'undefined'
+  | 'succeeded'
+  | 'normal'
+  | 'in-progress'
+  | 'incomplete'
+  | 'not-started'
+  | 'pending'
+  | 'unknown'
+  | 'informative';
+
+export const RUN_STATUS_INDICATOR: Record<string, RunIndicatorKind> = {
+  running: 'in-progress',
+  completed: 'succeeded',
+  failed: 'failed',
+  session_lost: 'failed',
+  expired: 'failed',
+  cancelled: 'caution-major',
+  uncertain: 'caution-major',
+};
+
+export const ACTIVITY_STATUS_INDICATOR: Record<string, RunIndicatorKind> = {
+  running: 'in-progress',
+  error: 'failed',
+  done: 'succeeded',
+};
+
 export interface RunActivitySummary {
   steps: RunToolEvent[];
   toolCount: number;

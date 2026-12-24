@@ -1,11 +1,11 @@
 import type {
-  Identity, MailGateHold, RunToolEvent, Thread,
+  Identity, MailGateHold, RunToolEvent, RunUsageMetrics, Thread,
   ThreadEventItem, ThreadPostItem, ThreadRunFrame, ThreadRunItem,
 } from '../types/models';
-import { resolveRunUsage } from './harnessTelemetry';
 import { formatVisibleAddress, formatVisibleName, prettifyPlainTextMentions } from './identityPrettifier';
 import { formatLocalTime } from './localTime';
 import { buildRedditCommentTree, type RedditCommentNode } from './redditTree';
+import { computeCacheHitPct, computeRunTimings, formatDurationMs, safeTimestampDeltaMs } from './runMetrics';
 
 export type InspectorPresentation = 'session-log' | 'chat-node';
 export interface DevtoolsChatTarget { postSeq?: number; runId?: string; holdId?: string; eventId?: string; }
@@ -43,12 +43,6 @@ const asStr = (v: unknown): string => (typeof v === 'string' ? v : '');
 function compactPreview(raw: string, maxLen = 96): string {
   const cleaned = prettifyPlainTextMentions(raw, { mode: 'name-only' }).replace(/\s+/g, ' ').trim();
   return !cleaned ? '—' : cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, maxLen - 1)}…`;
-}
-
-function safeTimestampDeltaMs(laterIso?: string, earlierIso?: string): number | null {
-  if (!laterIso || !earlierIso) return null;
-  const later = Date.parse(laterIso), earlier = Date.parse(earlierIso);
-  return Number.isFinite(later) && Number.isFinite(earlier) ? Math.max(0, Math.round(later - earlier)) : null;
 }
 
 export function buildRunMeta(run: ThreadRunItem) {
@@ -174,7 +168,7 @@ export function parseHarnessFrame(frame: ThreadRunFrame): ParsedHarnessFrame {
   return { type: 'harness/frame', summary: compactPreview(trimmed), parsed: obj };
 }
 
-/** Builds the virtualized Raw Session Log row hierarchy modeled after `@deepseek-ai/dsh-experimental-session-inspector`. */
+/** Builds the Raw Session Log row hierarchy for thread & harness diagnostics. */
 export function buildSessionLogRows(thread: Thread, mailHolds: MailGateHold[]): InspectorRowRecord[] {
   const col = createRowCollector();
   const postsBySeq = new Map<number, ThreadPostItem>();
@@ -304,7 +298,7 @@ export function buildSessionLogRows(thread: Thread, mailHolds: MailGateHold[]): 
         const isThought = ev.kind === 'thought';
         col.push(`log:ev:${run.runId}:${eIdx}`, EVENT_TYPE_MAP[ev.kind], stepLoc, ev.time,
           compactPreview(`${ev.label} · ${ev.detail}`),
-          { runId: run.runId, agent: run.agent, eventIndex: eIdx, kind: ev.kind, label: ev.label, detail: ev.detail, time: ev.time },
+          { runId: run.runId, agent: run.agent, eventIndex: eIdx, kind: ev.kind, label: ev.label, detail: ev.detail, time: ev.time, durationMs: ev.durationMs ?? null },
           { collapsedSummary: isThought ? compactPreview(`blockType: reasoning · ${ev.detail}`) : undefined, depth: 2, parentKey: stepKey, defaultCollapsed: isThought && run.status !== 'running', chatTarget: { runId: run.runId } });
       });
 
@@ -321,7 +315,7 @@ export function buildSessionLogRows(thread: Thread, mailHolds: MailGateHold[]): 
         }
       }
 
-      col.push(`log:step-end:${run.runId}`, 'step/end', stepLoc, run.startedAt,
+      col.push(`log:step-end:${run.runId}`, 'step/end', stepLoc, run.finishedAt ?? run.startedAt,
         compactPreview(`${STATUS_TOKEN_MAP[run.status] ?? run.status} · ${run.duration} · ${run.summary}`),
         {
           runId: run.runId, turnId: run.turnId ?? null, attemptId: run.attemptId ?? null,
@@ -451,63 +445,69 @@ export function resolvePickedRowKey(rows: readonly InspectorRowRecord[], target:
 }
 
 // ============================================================================
-// izz-BLUE/dsh-devtools + client-ui-stats Runtime Profiler Engine
+// Runtime Profiler Engine (100% real timestamps, measured durations & usage)
 // ============================================================================
 
-export type ProfilerSpanKind = 'model' | 'tool';
+export type ProfilerSpanKind = 'run' | 'queue' | 'tool';
 export interface ProfilerSpan {
   id: string; kind: ProfilerSpanKind; label: string; startMs: number; endMs: number; durationMs: number; running: boolean; error: boolean;
 }
 export interface ProfilerLaneItem { span: ProfilerSpan; lane: number; leftPct: number; widthPct: number; }
 export interface ProfilerTimelineTick { atMs: number; pct: number; label: string; }
-export interface ProfilerToolChip { id: string; name: string; durationMs: number; running: boolean; error: boolean; }
+export interface ProfilerToolChip { id: string; name: string; durationMs: number | null; running: boolean; error: boolean; }
+
 export interface ProfilerStep {
-  runId: string; stepNum: number; agent: string; agentName: string; model: string;
+  runId: string; stepNum: number; agent: string; agentName: string; model: string | null;
   status: 'ok' | 'running' | 'error' | 'aborted'; startedAt: string;
-  wallMs: number; ttftMs: number; modelMs: number; decodeMs: number; toolMs: number; throughputTps: number | null;
-  contextTokens: number; contextDeltaTokens: number; inputTokens: number; cachedTokens: number;
-  outputTokens: number; reasoningTokens: number; cacheReusePct: number;
-  laneCount: number; laneItems: ProfilerLaneItem[]; ticks: ProfilerTimelineTick[]; tools: ProfilerToolChip[]; isCompacted: boolean;
-}
-export interface ProfilerTurn {
-  turnSeq: number; triggerPostSeq: number | null; triggerAuthor: string; triggerPreview: string;
-  status: 'ok' | 'running' | 'error' | 'aborted'; wallMs: number; stepCount: number; toolCount: number;
-  errorCount: number; defaultOpen: boolean; steps: ProfilerStep[];
-}
-export interface ProfilerNonStepEvent {
-  id: string; turnSeq: number | null; kind: 'compaction' | 'gate' | 'system'; label: string; detail: string; time: string;
-}
-export interface DshProfilerSnapshot {
-  traceComplete: boolean; modelName: string; providerName: string;
-  execution: { turns: number; steps: number; stepsCompleted: number; stepsRunning: number; toolCalls: number; toolErrors: number; stepErrors: number; aborted: number; };
-  performance: { modelMs: number; toolMs: number; avgFirstMs: number; wallMs: number; decodeMs: number; throughputPerSec: number | null; };
-  tokens: { input: number; output: number; cacheRead: number; reasoning: number; cacheReusePct: number; };
-  turns: ProfilerTurn[]; nonStepEvents: ProfilerNonStepEvent[];
+  wallMs: number | null; claimLatencyMs: number | null; firstFrameLatencyMs: number | null; measuredToolMs: number | null;
+  usage: RunUsageMetrics | null;
+  contextTokens: number | null; contextDeltaTokens: number | null;
+  inputTokens: number | null; cachedTokens: number | null;
+  outputTokens: number | null; reasoningTokens: number | null;
+  cacheReusePct: number | null; costUsd: number | null;
+  laneCount: number; laneItems: ProfilerLaneItem[]; ticks: ProfilerTimelineTick[]; tools: ProfilerToolChip[];
 }
 
-/** Parses durations such as `"840ms"`, `"4.2s"`, `"1m 12s"`, `"1m 5.5s"`, `"running"` into milliseconds. */
-export function parseDurationMs(duration: string, fallbackEventsCount = 1): number {
-  const s = duration.trim().toLowerCase();
-  if (!s) return Math.max(250, fallbackEventsCount * 180);
-  let totalMs = 0;
-  const minMatch = s.match(/(\d+(?:\.\d+)?)\s*m(?!s)/);
-  const msMatch = s.match(/(\d+(?:\.\d+)?)\s*ms/);
-  const secMatch = s.match(/(\d+(?:\.\d+)?)\s*s\b/);
-  if (minMatch?.[1]) totalMs += Number.parseFloat(minMatch[1]) * 60_000;
-  if (msMatch?.[1]) totalMs += Number.parseFloat(msMatch[1]);
-  if (secMatch?.[1]) totalMs += Number.parseFloat(secMatch[1]) * 1_000;
-  return totalMs > 0 ? Math.round(totalMs) : Math.max(320, fallbackEventsCount * 220);
+export interface ProfilerTurn {
+  turnSeq: number; triggerPostSeq: number | null; triggerAuthor: string; triggerPreview: string;
+  status: 'ok' | 'running' | 'error' | 'aborted'; wallMs: number | null; stepCount: number; toolCount: number;
+  errorCount: number; defaultOpen: boolean; steps: ProfilerStep[];
+}
+
+export interface ProfilerNonStepEvent {
+  id: string; turnSeq: number | null; kind: 'gate' | 'system'; label: string; detail: string; time: string;
+}
+
+export interface ProfilerSnapshot {
+  traceComplete: boolean;
+  execution: {
+    turns: number; steps: number; stepsCompleted: number; stepsRunning: number;
+    toolCalls: number; toolErrors: number; stepErrors: number; aborted: number;
+  };
+  performance: {
+    wallMs: number | null;
+    measuredToolMs: number | null;
+    avgClaimMs: number | null;
+    avgFirstFrameMs: number | null;
+  };
+  tokens: {
+    hasUsage: boolean;
+    input: number;
+    output: number;
+    cacheRead: number;
+    reasoning: number;
+    cacheReusePct: number | null;
+    costUsd: number | null;
+  };
+  turns: ProfilerTurn[];
+  nonStepEvents: ProfilerNonStepEvent[];
 }
 
 export function formatProfilerMs(ms: number): string {
-  const n = Math.max(0, Math.round(ms));
-  if (n < 1_000) return `${n}ms`;
-  if (n < 60_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}s`;
-  const mins = Math.floor(n / 60_000), remSec = Math.round((n % 60_000) / 1_000);
-  return `${mins}m${remSec > 0 ? ` ${remSec}s` : ''}`;
+  return formatDurationMs(ms);
 }
 
-/** Packs overlapping model/tool spans onto non-overlapping horizontal lanes with a 4% minimum bar width. */
+/** Packs overlapping real spans onto non-overlapping horizontal lanes with a 4% minimum bar width. */
 export function assignProfilerLanes(
   spans: readonly ProfilerSpan[],
   totalWindowMs: number,
@@ -530,29 +530,29 @@ export function computeTimelineTicks(wallMs: number): ProfilerTimelineTick[] {
   const total = Math.max(wallMs, 100);
   return [1, 2, 3].map((i) => {
     const atMs = Math.round((i / 4) * total);
-    return { atMs, pct: i * 25, label: formatProfilerMs(atMs) };
+    return { atMs, pct: i * 25, label: formatDurationMs(atMs) };
   });
 }
 
-/** Builds the `izz-BLUE/dsh-devtools` + `client-ui-stats` Runtime Profiler snapshot for the active thread. */
-export function buildDshProfilerSnapshot(
+/** Builds a strictly real Runtime Profiler snapshot using only observed timestamps, durations, and reported usage. */
+export function buildProfilerSnapshot(
   thread: Thread,
   identities: Identity[],
   mailHolds: MailGateHold[],
-  compactedMap?: Record<string, number>,
-): DshProfilerSnapshot {
+): ProfilerSnapshot {
   const idMap = new Map(identities.map((i) => [i.address, i]));
   const postsBySeq = new Map<number, ThreadPostItem>();
-  const allRuns: ThreadRunItem[] = [], threadEvents: ThreadEventItem[] = [], turnOrder: number[] = [];
-  const latestRunIdForAgent = new Map<string, string>(), runsByTrigger = new Map<number, ThreadRunItem[]>();
+  const threadEvents: ThreadEventItem[] = [], turnOrder: number[] = [];
+  const runsByTrigger = new Map<number, ThreadRunItem[]>();
 
   for (const item of thread.items) {
     if (item.type === 'post') postsBySeq.set(item.seq, item);
     else if (item.type === 'event') threadEvents.push(item);
     else if (item.type === 'run') {
-      allRuns.push(item);
-      latestRunIdForAgent.set(item.agent, item.runId);
-      if (!runsByTrigger.has(item.triggeredBySeq)) { runsByTrigger.set(item.triggeredBySeq, []); turnOrder.push(item.triggeredBySeq); }
+      if (!runsByTrigger.has(item.triggeredBySeq)) {
+        runsByTrigger.set(item.triggeredBySeq, []);
+        turnOrder.push(item.triggeredBySeq);
+      }
       runsByTrigger.get(item.triggeredBySeq)!.push(item);
     }
   }
@@ -560,16 +560,24 @@ export function buildDshProfilerSnapshot(
   const prevStepCtxByAgent = new Map<string, number>();
   const nonStepEvents: ProfilerNonStepEvent[] = [];
   const exec = { turns: 0, steps: 0, stepsCompleted: 0, stepsRunning: 0, toolCalls: 0, toolErrors: 0, stepErrors: 0, aborted: 0 };
-  const perf = { modelMs: 0, toolMs: 0, firstMs: 0, wallMs: 0, decodeMs: 0 };
-  const tok = { input: 0, output: 0, cacheRead: 0, reasoning: 0 };
+
+  let wallSum = 0, wallCount = 0;
+  let toolSum = 0, hasToolMs = false;
+  let claimSum = 0, claimCount = 0;
+  let firstFrameSum = 0, firstFrameCount = 0;
+
+  let hasUsage = false;
+  let tokInput = 0, tokOutput = 0, tokCacheRead = 0, tokReasoning = 0;
+  let costSum = 0, hasCost = false;
 
   const turns: ProfilerTurn[] = turnOrder.map((triggerSeq, idx) => {
     const turnSeq = idx + 1, triggerPost = postsBySeq.get(triggerSeq), runs = runsByTrigger.get(triggerSeq) ?? [];
-    let turnWallMs = 0, turnTools = 0, turnErrors = 0, hasRunning = false, hasAborted = false;
+    let turnWallMs = 0, turnHasWall = false, turnTools = 0, turnErrors = 0, hasRunning = false, hasAborted = false;
 
     const steps: ProfilerStep[] = runs.map((run, sIdx) => {
       exec.steps += 1;
-      const ident = idMap.get(run.agent), usage = resolveRunUsage(run, ident);
+      const ident = idMap.get(run.agent);
+      const timings = computeRunTimings(run);
       const stepStatus: ProfilerStep['status'] =
         run.status === 'completed' ? 'ok' : run.status === 'running' ? 'running' : run.status === 'cancelled' ? 'aborted' : 'error';
       if (stepStatus === 'ok') exec.stepsCompleted += 1;
@@ -577,73 +585,156 @@ export function buildDshProfilerSnapshot(
       else if (stepStatus === 'error') { exec.stepErrors += 1; turnErrors += 1; }
       else { exec.aborted += 1; hasAborted = true; }
 
-      const wallMs = parseDurationMs(run.duration, run.events.length);
-      const ttftMs = Math.max(120, Math.min(Math.round(wallMs * 0.24), 1_650));
+      if (timings.wallMs !== null) {
+        wallSum += timings.wallMs;
+        wallCount += 1;
+        turnWallMs += timings.wallMs;
+        turnHasWall = true;
+      }
+      if (timings.claimLatencyMs !== null) {
+        claimSum += timings.claimLatencyMs;
+        claimCount += 1;
+      }
+      if (timings.firstFrameLatencyMs !== null) {
+        firstFrameSum += timings.firstFrameLatencyMs;
+        firstFrameCount += 1;
+      }
+      if (timings.measuredToolMs !== null) {
+        toolSum += timings.measuredToolMs;
+        hasToolMs = true;
+      }
+
       const toolEvents = run.events.filter((ev) => ev.kind === 'tool' || ev.kind === 'blob' || ev.kind === 'mail');
-      const toolCount = toolEvents.length;
-      exec.toolCalls += toolCount; turnTools += toolCount;
+      exec.toolCalls += toolEvents.length;
+      turnTools += toolEvents.length;
 
-      const modelMs = Math.max(180, Math.round(wallMs * (toolCount > 0 ? 0.56 : 0.92)));
-      const decodeMs = Math.max(80, modelMs - ttftMs);
-      let stepToolMs = 0;
-
-      const spans: ProfilerSpan[] = [{
-        id: `${run.runId}:model`, kind: 'model', label: `Model (${formatProfilerMs(modelMs)})`,
-        startMs: 0, endMs: modelMs, durationMs: modelMs, running: stepStatus === 'running' && toolCount === 0, error: stepStatus === 'error',
-      }];
-
-      const tools: ProfilerToolChip[] = toolEvents.map((ev, tIdx) => {
-        const error = /error|fail|denied|reject/i.test(ev.detail) || /error|fail/i.test(ev.label);
-        if (error) { exec.toolErrors += 1; turnErrors += 1; }
-        const durationMs = Math.max(90, Math.round((wallMs * 0.42) / Math.max(1, Math.min(toolCount, 2))));
-        stepToolMs += durationMs;
-        const startOffset = Math.round(modelMs * 0.45) + (tIdx % 2 === 1 ? 60 : Math.floor(tIdx / 2) * durationMs);
-        const startMs = Math.min(Math.max(ttftMs, startOffset), Math.max(ttftMs, wallMs - durationMs));
-        const running = stepStatus === 'running' && tIdx === toolEvents.length - 1;
-        spans.push({ id: `${run.runId}:tool:${tIdx}`, kind: 'tool', label: ev.label, startMs, endMs: Math.min(wallMs, startMs + durationMs), durationMs, running, error });
-        return { id: `${run.runId}:chip:${tIdx}`, name: ev.label, durationMs, running, error };
-      });
-
-      const packed = assignProfilerLanes(spans, wallMs);
-      const compactedOverride = compactedMap?.[run.agent];
-      const isCompacted = compactedOverride !== undefined;
-      const contextTokens = isCompacted && latestRunIdForAgent.get(run.agent) === run.runId
-        ? Math.min(usage.contextLimitTokens, compactedOverride!) : usage.contextUsedTokens;
-      const prevCtx = prevStepCtxByAgent.get(run.agent);
-      const contextDeltaTokens = prevCtx === undefined ? contextTokens : contextTokens - prevCtx;
-      prevStepCtxByAgent.set(run.agent, contextTokens);
-
-      if (isCompacted) {
-        nonStepEvents.push({
-          id: `compact:${run.runId}`, turnSeq, kind: 'compaction', label: '/compact',
-          detail: `${formatVisibleAddress(run.agent)} · ${contextTokens} tokens`, time: formatLocalTime(run.startedAt),
+      const spans: ProfilerSpan[] = [];
+      if (timings.wallMs !== null && timings.wallMs > 0) {
+        spans.push({
+          id: `${run.runId}:run`,
+          kind: 'run',
+          label: `Wall (${formatDurationMs(timings.wallMs)})`,
+          startMs: 0,
+          endMs: timings.wallMs,
+          durationMs: timings.wallMs,
+          running: stepStatus === 'running',
+          error: stepStatus === 'error',
+        });
+      }
+      if (timings.claimLatencyMs !== null && timings.claimLatencyMs > 0) {
+        spans.push({
+          id: `${run.runId}:queue`,
+          kind: 'queue',
+          label: `Queue (${formatDurationMs(timings.claimLatencyMs)})`,
+          startMs: 0,
+          endMs: timings.claimLatencyMs,
+          durationMs: timings.claimLatencyMs,
+          running: false,
+          error: false,
         });
       }
 
-      perf.modelMs += modelMs; perf.toolMs += stepToolMs; perf.firstMs += ttftMs; perf.wallMs += wallMs; perf.decodeMs += decodeMs;
-      tok.input += usage.inputTokens; tok.output += usage.outputTokens; tok.cacheRead += usage.cachedInputTokens; tok.reasoning += usage.reasoningTokens;
-      turnWallMs += wallMs;
-      const inputWithCache = usage.inputTokens + usage.cachedInputTokens;
+      let cursorMs = timings.claimLatencyMs ?? 0;
+      let maxMeasuredEndMs = timings.wallMs ?? 0;
+      const runStartMs = Date.parse(run.startedAt);
+      const tools: ProfilerToolChip[] = toolEvents.map((ev, tIdx) => {
+        const error = ev.status === 'error';
+        if (error) { exec.toolErrors += 1; turnErrors += 1; }
+        const running = stepStatus === 'running' && ev.status === 'running';
+        const durMs = typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs) && ev.durationMs > 0
+          ? Math.round(ev.durationMs)
+          : null;
+
+        if (durMs !== null) {
+          const evStartMs = Date.parse(ev.time);
+          let startMs: number;
+          if (Number.isFinite(runStartMs) && Number.isFinite(evStartMs) && evStartMs >= runStartMs) {
+            const rel = Math.round(evStartMs - runStartMs);
+            startMs = timings.wallMs !== null ? Math.min(rel, Math.max(0, timings.wallMs - durMs)) : rel;
+          } else {
+            startMs = cursorMs;
+            cursorMs += durMs;
+          }
+          const endMs = startMs + durMs;
+          if (endMs > maxMeasuredEndMs) maxMeasuredEndMs = endMs;
+          spans.push({
+            id: `${run.runId}:tool:${tIdx}`,
+            kind: 'tool',
+            label: ev.label,
+            startMs,
+            endMs,
+            durationMs: durMs,
+            running,
+            error,
+          });
+        }
+        return { id: `${run.runId}:chip:${tIdx}`, name: ev.label, durationMs: durMs, running, error };
+      });
+
+      const packed = maxMeasuredEndMs > 0 ? assignProfilerLanes(spans, maxMeasuredEndMs) : { laneCount: 0, items: [] };
+
+      const usage = run.usage ?? null;
+      let contextTokens: number | null = null;
+      let contextDeltaTokens: number | null = null;
+      if (usage) {
+        hasUsage = true;
+        tokInput += usage.inputTokens;
+        tokOutput += usage.outputTokens;
+        tokCacheRead += usage.cachedInputTokens;
+        tokReasoning += usage.reasoningTokens;
+        if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd)) {
+          costSum += usage.costUsd;
+          hasCost = true;
+        }
+        if (typeof usage.contextUsedTokens === 'number' && Number.isFinite(usage.contextUsedTokens)) {
+          contextTokens = usage.contextUsedTokens;
+          const prevCtx = prevStepCtxByAgent.get(run.agent);
+          contextDeltaTokens = prevCtx !== undefined ? contextTokens - prevCtx : null;
+          prevStepCtxByAgent.set(run.agent, contextTokens);
+        }
+      }
 
       return {
-        runId: run.runId, stepNum: sIdx + 1, agent: run.agent, agentName: ident?.name ?? formatVisibleName(run.agent),
-        model: ident?.model ?? 'default', status: stepStatus, startedAt: run.startedAt,
-        wallMs, ttftMs, modelMs, decodeMs, toolMs: stepToolMs,
-        throughputTps: usage.tokensPerSec ?? (decodeMs > 0 ? Math.round((usage.outputTokens / (decodeMs / 1000)) * 10) / 10 : null),
-        contextTokens, contextDeltaTokens, inputTokens: usage.inputTokens, cachedTokens: usage.cachedInputTokens,
-        outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens,
-        cacheReusePct: inputWithCache > 0 ? Math.round((usage.cachedInputTokens / inputWithCache) * 100) : 0,
-        laneCount: packed.laneCount, laneItems: packed.items, ticks: computeTimelineTicks(wallMs), tools, isCompacted,
+        runId: run.runId,
+        stepNum: sIdx + 1,
+        agent: run.agent,
+        agentName: ident?.name ?? formatVisibleName(run.agent),
+        model: ident?.model ?? null,
+        status: stepStatus,
+        startedAt: run.startedAt,
+        wallMs: timings.wallMs,
+        claimLatencyMs: timings.claimLatencyMs,
+        firstFrameLatencyMs: timings.firstFrameLatencyMs,
+        measuredToolMs: timings.measuredToolMs,
+        usage,
+        contextTokens,
+        contextDeltaTokens,
+        inputTokens: usage ? usage.inputTokens : null,
+        cachedTokens: usage ? usage.cachedInputTokens : null,
+        outputTokens: usage ? usage.outputTokens : null,
+        reasoningTokens: usage ? usage.reasoningTokens : null,
+        cacheReusePct: usage ? computeCacheHitPct(usage) : null,
+        costUsd: usage && typeof usage.costUsd === 'number' ? usage.costUsd : null,
+        laneCount: packed.laneCount,
+        laneItems: packed.items,
+        ticks: maxMeasuredEndMs > 0 ? computeTimelineTicks(maxMeasuredEndMs) : [],
+        tools,
       };
     });
 
     const status: ProfilerTurn['status'] = hasRunning ? 'running' : turnErrors > 0 ? 'error' : hasAborted ? 'aborted' : 'ok';
     return {
-      turnSeq, triggerPostSeq: triggerPost?.seq ?? null,
+      turnSeq,
+      triggerPostSeq: triggerPost?.seq ?? null,
       triggerAuthor: formatVisibleAddress(triggerPost?.author ?? runs[0]?.agent ?? thread.starter),
       triggerPreview: triggerPost ? compactPreview(triggerPost.body, 72) : `#${triggerSeq}`,
-      status, wallMs: turnWallMs, stepCount: steps.length, toolCount: turnTools, errorCount: turnErrors,
-      defaultOpen: status === 'running' || idx === turnOrder.length - 1, steps,
+      status,
+      wallMs: turnHasWall ? turnWallMs : null,
+      stepCount: steps.length,
+      toolCount: turnTools,
+      errorCount: turnErrors,
+      defaultOpen: status === 'running' || idx === turnOrder.length - 1,
+      steps,
     };
   });
 
@@ -664,23 +755,27 @@ export function buildDshProfilerSnapshot(
     });
   }
 
-  const primaryAgent = allRuns[allRuns.length - 1]?.agent;
-  const primaryIdentity = primaryAgent ? idMap.get(primaryAgent) : undefined;
-  const totalInputAndCache = tok.input + tok.cacheRead;
+  const totalInputAndCache = tokInput + tokCacheRead;
   exec.turns = turns.length;
 
   return {
     traceComplete: exec.stepsRunning === 0,
-    modelName: primaryIdentity?.model ?? 'multi-harness',
-    providerName: primaryIdentity?.harness ?? thread.hostSite,
     execution: exec,
     performance: {
-      modelMs: perf.modelMs, toolMs: perf.toolMs,
-      avgFirstMs: exec.steps > 0 ? Math.round(perf.firstMs / exec.steps) : 0,
-      wallMs: perf.wallMs, decodeMs: perf.decodeMs,
-      throughputPerSec: perf.decodeMs > 0 && tok.output > 0 ? Math.round((tok.output / (perf.decodeMs / 1000)) * 10) / 10 : null,
+      wallMs: wallCount > 0 ? wallSum : null,
+      measuredToolMs: hasToolMs ? toolSum : null,
+      avgClaimMs: claimCount > 0 ? Math.round(claimSum / claimCount) : null,
+      avgFirstFrameMs: firstFrameCount > 0 ? Math.round(firstFrameSum / firstFrameCount) : null,
     },
-    tokens: { ...tok, cacheReusePct: totalInputAndCache > 0 ? Math.round((tok.cacheRead / totalInputAndCache) * 100) : 0 },
+    tokens: {
+      hasUsage,
+      input: tokInput,
+      output: tokOutput,
+      cacheRead: tokCacheRead,
+      reasoning: tokReasoning,
+      cacheReusePct: hasUsage && totalInputAndCache > 0 ? Math.round((tokCacheRead / totalInputAndCache) * 100) : null,
+      costUsd: hasCost ? costSum : null,
+    },
     turns,
     nonStepEvents,
   };

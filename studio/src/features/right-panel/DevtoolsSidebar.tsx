@@ -3,12 +3,12 @@ import {
   type ComponentProps, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode,
 } from 'react';
 import {
-  Breadcrumb, BreadcrumbItem, Button, Checkbox, InlineNotification,
+  Breadcrumb, BreadcrumbItem, Button, Checkbox, CodeSnippet, InlineNotification,
   Layer, Popover, PopoverContent, Search,
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
-import { FastCodeSnippet as CodeSnippet, FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
+import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import {
   CenterCircle, Checkmark, ChevronDown, ChevronRight, Close, Code, Copy, Debug,
   Filter, Pause, Play, Renew, TrashCan,
@@ -33,20 +33,20 @@ import { PanelResizeHandle } from '../../components/PanelResizeHandle';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import {
-  buildChatNodeRows, buildDshProfilerSnapshot, buildRunMeta, buildSessionLogRows,
+  buildChatNodeRows, buildProfilerSnapshot, buildRunMeta, buildSessionLogRows,
   filterInspectorRows, formatProfilerMs, resolvePickedRowKey, suggestInspectorTypes,
   type DevtoolsChatTarget, type InspectorObjectRef, type InspectorPresentation,
   type InspectorRowRecord, type ProfilerTurn,
-} from '../../lib/dshDevtools';
+} from '../../lib/devtools';
+import { formatCompactTokens, formatUsd } from '../../lib/harnessTelemetry';
 import { stripAddressUuids } from '../../lib/identityPrettifier';
 import { formatLocalDateTime, isIsoTimestampString } from '../../lib/localTime';
-import { formatCompactTokens } from '../../lib/harnessTelemetry';
 import { PANEL_SIZE_BOUNDS } from '../../lib/panelSizing';
 import type { Thread, ThreadRunItem } from '../../types/models';
 import './workbench.scss';
 
 type IconIndicatorKind = ComponentProps<typeof IconIndicator>['kind'];
-export interface DshDevtoolsSidebarProps {
+export interface DevtoolsSidebarProps {
   thread: Thread; detailHeight: number; onDetailHeightChange: (next: number) => void;
 }
 const DEVTOOLS_TABS = ['session-log', 'profiler', 'network'] as const;
@@ -134,16 +134,15 @@ function DevtoolsDetailPane({
   );
 }
 
-/** Combined Official DSH Developer Tools & `izz-BLUE/dsh-devtools` Runtime Profiler in the right sidebar workbench. */
-export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, detailHeight, onDetailHeightChange }: DshDevtoolsSidebarProps) {
+/** Developer Tools & 100% real Runtime Profiler in the right sidebar workbench. */
+export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHeight, onDetailHeightChange }: DevtoolsSidebarProps) {
   const t = useSliceT(PANEL_MESSAGES);
   const {
     theme, viewer, peeringEnabled, backendConnected, identities, mailHolds,
-    workerResources, compactedMap, threadFilesCount, threadGitBranch,
+    workerResources, threadFilesCount, threadGitBranch,
   } = useStudioSelector((s) => ({
     theme: s.theme, viewer: s.viewer, peeringEnabled: s.peeringEnabled, backendConnected: s.backendConnected,
     identities: s.identities, mailHolds: s.mailHolds, workerResources: s.workerResources,
-    compactedMap: s.compactedContextByThread[thread.id],
     threadFilesCount: (s.filesByThread[thread.id] ?? []).length,
     threadGitBranch: s.gitByThread[thread.id]?.branch ?? 'main',
   }), shallowEqual);
@@ -300,7 +299,7 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
     };
     const handleWheel = (e: WheelEvent) => {
       const scroller = document.querySelector<HTMLElement>('.gl-center > .gl-scroll');
-      if (scroller && e.target instanceof HTMLElement && e.target.closest('.dsh-dt-pick-mask')) scroller.scrollTop += e.deltaY;
+      if (scroller && e.target instanceof HTMLElement && e.target.closest('.cb-dt-pick-mask')) scroller.scrollTop += e.deltaY;
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { setPicking(false); setPickNotice(null); setPickRect(null); }
@@ -318,28 +317,42 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
   }, [picking, rawRows, selectAndExpandAncestors, t]);
 
   const profiler = useMemo(
-    () => buildDshProfilerSnapshot(thread, identities, mailHolds, compactedMap),
-    [thread, identities, mailHolds, compactedMap],
+    () => buildProfilerSnapshot(thread, identities, mailHolds),
+    [thread, identities, mailHolds],
   );
+  const effectiveChartMetric: 'latency' | 'tokens' = profiler.tokens.hasUsage ? profilerChartMetric : 'latency';
+
   const profilerChartData = useMemo(() => {
     const out: { group: string; key: string; value: number }[] = [];
     for (const turn of profiler.turns) {
       const key = `T${turn.turnSeq}`;
-      if (profilerChartMetric === 'latency') {
-        out.push(
-          { group: t('dtModelWallLabel'), key, value: turn.steps.reduce((a, s) => a + s.modelMs, 0) },
-          { group: t('dtToolWallLabel'), key, value: turn.steps.reduce((a, s) => a + s.toolMs, 0) },
-        );
+      if (effectiveChartMetric === 'latency') {
+        const wall = turn.steps.reduce((a, s) => a + (s.wallMs ?? 0), 0);
+        const tool = turn.steps.reduce((a, s) => a + (s.measuredToolMs ?? 0), 0);
+        if (wall <= 0 && tool <= 0) continue;
+        if (tool > 0) {
+          const nonTool = Math.max(0, wall - tool);
+          out.push(
+            { group: t('dtWallTimeLabel'), key, value: nonTool },
+            { group: t('dtToolWallLabel'), key, value: tool },
+          );
+        } else {
+          out.push({ group: t('dtWallTimeLabel'), key, value: wall });
+        }
       } else {
+        const inp = turn.steps.reduce((a, s) => a + (s.inputTokens ?? 0), 0);
+        const cache = turn.steps.reduce((a, s) => a + (s.cachedTokens ?? 0), 0);
+        const outTok = turn.steps.reduce((a, s) => a + (s.outputTokens ?? 0), 0);
+        if (inp + cache + outTok <= 0) continue;
         out.push(
-          { group: t('dtInputLabel'), key, value: turn.steps.reduce((a, s) => a + s.inputTokens, 0) },
-          { group: t('dtCacheReadLabel'), key, value: turn.steps.reduce((a, s) => a + s.cachedTokens, 0) },
-          { group: t('dtOutputLabel'), key, value: turn.steps.reduce((a, s) => a + s.outputTokens, 0) },
+          { group: t('dtInputLabel'), key, value: inp },
+          { group: t('dtCacheReadLabel'), key, value: cache },
+          { group: t('dtOutputLabel'), key, value: outTok },
         );
       }
     }
     return out;
-  }, [profiler.turns, profilerChartMetric, t]);
+  }, [profiler.turns, effectiveChartMetric, t]);
 
   const networkEntries: DevtoolsNetworkEntry[] = useMemo(() => {
     const needle = networkQuery.trim().toLowerCase();
@@ -395,38 +408,41 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
     {
       title: t('dtSummaryExecution'),
       rows: [
-        [t('dshTurnsLabel'), profiler.execution.turns],
-        [t('dshStepsLabel'), `${profiler.execution.steps}${profiler.execution.stepsRunning > 0 ? ` (${profiler.execution.stepsRunning}▶)` : ''}`],
-        [t('dshToolsLabel'), `${profiler.execution.toolCalls}${profiler.execution.toolErrors > 0 ? ` (${profiler.execution.toolErrors}!)` : ''}`],
+        [t('turnsLabel'), profiler.execution.turns],
+        [t('stepsLabel'), `${profiler.execution.steps}${profiler.execution.stepsRunning > 0 ? ` (${profiler.execution.stepsRunning}▶)` : ''}`],
+        [t('toolsLabel'), `${profiler.execution.toolCalls}${profiler.execution.toolErrors > 0 ? ` (${profiler.execution.toolErrors}!)` : ''}`],
         [t('dtErrorsLabel'), profiler.execution.stepErrors + profiler.execution.toolErrors],
       ],
     },
     {
       title: t('dtSummaryPerformance'),
       rows: [
-        [t('dtModelWallLabel'), formatProfilerMs(profiler.performance.modelMs)],
-        [t('dtToolWallLabel'), formatProfilerMs(profiler.performance.toolMs)],
-        [t('dtAvgTtftLabel'), formatProfilerMs(profiler.performance.avgFirstMs)],
-        [t('dtWallTimeLabel'), formatProfilerMs(profiler.performance.wallMs)],
-      ],
-    },
-    {
-      title: t('dtSummaryTokens'),
-      rows: [
-        [t('dtInputLabel'), formatCompactTokens(profiler.tokens.input)],
-        [t('dtOutputLabel'), formatCompactTokens(profiler.tokens.output)],
-        [t('dtCacheReadLabel'), formatCompactTokens(profiler.tokens.cacheRead)],
-        [t('dtCacheReuseLabel'), `${profiler.tokens.cacheReusePct}%`],
+        [t('dtWallTimeLabel'), profiler.performance.wallMs !== null ? formatProfilerMs(profiler.performance.wallMs) : '—'],
+        [t('dtToolWallLabel'), profiler.performance.measuredToolMs !== null ? formatProfilerMs(profiler.performance.measuredToolMs) : '—'],
+        [t('runClaimLatencyLabel'), profiler.performance.avgClaimMs !== null ? formatProfilerMs(profiler.performance.avgClaimMs) : '—'],
+        [t('runFirstFrameLabel'), profiler.performance.avgFirstFrameMs !== null ? formatProfilerMs(profiler.performance.avgFirstFrameMs) : '—'],
       ],
     },
   ];
+  if (profiler.tokens.hasUsage) {
+    const tokenRows: [string, ReactNode][] = [
+      [t('dtInputLabel'), formatCompactTokens(profiler.tokens.input)],
+      [t('dtOutputLabel'), formatCompactTokens(profiler.tokens.output)],
+      [t('dtCacheReadLabel'), formatCompactTokens(profiler.tokens.cacheRead)],
+      [t('dtCacheReuseLabel'), profiler.tokens.cacheReusePct !== null ? `${profiler.tokens.cacheReusePct}%` : '—'],
+    ];
+    if (profiler.tokens.costUsd !== null) {
+      tokenRows.push([t('costLabel'), formatUsd(profiler.tokens.costUsd)]);
+    }
+    summaryCards.push({ title: t('dtSummaryTokens'), rows: tokenRows });
+  }
 
   const centerRect = picking && typeof document !== 'undefined'
     ? document.querySelector<HTMLElement>('.gl-center')?.getBoundingClientRect()
     : undefined;
 
   return (
-    <section className="cb-dt-root" aria-label={t('dtTitle')} data-testid="dsh-devtools-panel">
+    <section className="cb-dt-root" aria-label={t('dtTitle')} data-testid="devtools-panel">
       <header className="cb-dt-header">
         <div className="cb-dt-brand">
           <Debug size={16} aria-hidden="true" />
@@ -542,7 +558,7 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
                   </span>
                   {backendConnected && latestTraceRun.turnId && (
                     <Button kind="ghost" size="sm" renderIcon={Renew} onClick={() => hydrateRunFrames(thread.id, latestTraceRun.runId)}>
-                      Hydrate frames
+                      {t('refreshBtn')}
                     </Button>
                   )}
                 </div>
@@ -656,161 +672,170 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
             </>
           )}
 
-          {/* TAB 2: Runtime Profiler + Carbon Stacked Bar Chart */}
+          {/* TAB 2: 100% Real Runtime Profiler */}
           {activeTab === 'profiler' && (
-              <div className="cb-dt-scroll">
-                <div className="cb-dt-prof-bar">
-                  <IconIndicator kind={profiler.traceComplete ? 'succeeded' : 'in-progress'} label={profiler.traceComplete ? t('dtTraceComplete') : t('dtTraceLive')} />
-                  <div className="cb-dt-prof-toggles">
+            <div className="cb-dt-scroll">
+              <div className="cb-dt-prof-bar">
+                <IconIndicator kind={profiler.traceComplete ? 'succeeded' : 'in-progress'} label={profiler.traceComplete ? t('dtTraceComplete') : t('dtTraceLive')} />
+                <div className="cb-dt-prof-toggles">
+                  {profiler.tokens.hasUsage && (
                     <Checkbox id={`dt-show-delta-${thread.id}`} labelText={t('dtShowContextDelta')} checked={showContextDelta} onChange={(_, { checked }) => setShowContextDelta(checked)} />
-                    <Checkbox id={`dt-show-events-${thread.id}`} labelText={t('dtShowEventRows')} checked={showEventRows} onChange={(_, { checked }) => setShowEventRows(checked)} />
-                  </div>
+                  )}
+                  <Checkbox id={`dt-show-events-${thread.id}`} labelText={t('dtShowEventRows')} checked={showEventRows} onChange={(_, { checked }) => setShowEventRows(checked)} />
                 </div>
+              </div>
 
-                {profiler.turns.length === 0 ? (
-                  <NoDataEmptyState size="sm" illustrationTheme={emptyTheme} title={t('dtTabProfiler')} subtitle={t('dtNoProfilerRuns')} />
-                ) : (
-                  <>
-                    <div className="cb-dt-summary-grid">
-                      {summaryCards.map((card) => (
-                        <Tile key={card.title} className="cb-wb-card">
-                          <span className="cb-wb-section-label">{card.title}</span>
-                          <div className="cb-dt-kv-list">
-                            {card.rows.map(([label, val]) => (
-                              <div key={label} className="cb-dt-kv-row"><span>{label}</span><strong>{val}</strong></div>
-                            ))}
-                          </div>
-                        </Tile>
-                      ))}
-                    </div>
-
-                    {profilerChartData.length > 0 && (
-                      <Tile className="cb-wb-card">
-                        <div className="cb-wb-card-head">
-                          <span className="cb-wb-card-title">{profilerChartMetric === 'latency' ? t('dtSummaryPerformance') : t('dtSummaryTokens')}</span>
+              {profiler.turns.length === 0 ? (
+                <NoDataEmptyState size="sm" illustrationTheme={emptyTheme} title={t('dtTabProfiler')} subtitle={t('dtNoProfilerRuns')} />
+              ) : (
+                <>
+                  <div className="cb-dt-summary-grid">
+                    {summaryCards.map((card) => (
+                      <Tile key={card.title} className="cb-wb-card">
+                        <span className="cb-wb-section-label">{card.title}</span>
+                        <div className="cb-dt-kv-list">
+                          {card.rows.map(([label, val]) => (
+                            <div key={label} className="cb-dt-kv-row"><span>{label}</span><strong>{val}</strong></div>
+                          ))}
                         </div>
+                      </Tile>
+                    ))}
+                  </div>
+
+                  {profilerChartData.length > 0 && (
+                    <Tile className="cb-wb-card">
+                      <div className="cb-wb-card-head">
+                        <span className="cb-wb-card-title">{effectiveChartMetric === 'latency' ? t('dtSummaryPerformance') : t('dtSummaryTokens')}</span>
+                      </div>
+                      {profiler.tokens.hasUsage && (
                         <FastTabs
                           size="sm"
-                          selectedIndex={profilerChartMetric === 'latency' ? 0 : 1}
+                          selectedIndex={effectiveChartMetric === 'latency' ? 0 : 1}
                           onChange={({ selectedIndex }) => setProfilerChartMetric(selectedIndex === 1 ? 'tokens' : 'latency')}
                           ariaLabel={t('dtSummaryPerformance')}
                           tabs={[t('dtSummaryPerformance'), t('dtSummaryTokens')]}
                         />
-                        <div className="cb-wb-chart-box"><CarbonStackedBarChart data={profilerChartData} height="190px" /></div>
-                      </Tile>
-                    )}
+                      )}
+                      <div className="cb-wb-chart-box"><CarbonStackedBarChart data={profilerChartData} height="190px" /></div>
+                    </Tile>
+                  )}
 
-                    <div className="cb-wb-stack">
-                      {profiler.turns.map((turn) => {
-                        const open = turnOpenMap[turn.turnSeq] ?? turn.defaultOpen;
-                        return (
-                          <section key={turn.turnSeq} className="cb-dt-turn-card">
-                            <button type="button" className="cb-dt-turn-trigger" aria-expanded={open}
-                              onClick={() => setTurnOpenMap((prev) => ({ ...prev, [turn.turnSeq]: !open }))}>
-                              {open ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}
-                              <strong className="cb-wb-mono">Turn {turn.turnSeq}{turn.triggerPostSeq !== null ? ` · #${turn.triggerPostSeq}` : ''}</strong>
-                              <IconIndicator compact kind={PROFILER_INDICATOR_MAP[turn.status]} label={turn.status} />
-                              <span className="cb-dt-turn-preview">{turn.triggerPreview}</span>
-                              <span className="cb-dt-turn-meta">{turn.stepCount}S · {turn.toolCount}T · {formatProfilerMs(turn.wallMs)}</span>
-                            </button>
+                  <div className="cb-wb-stack">
+                    {profiler.turns.map((turn) => {
+                      const open = turnOpenMap[turn.turnSeq] ?? turn.defaultOpen;
+                      return (
+                        <section key={turn.turnSeq} className="cb-dt-turn-card">
+                          <button type="button" className="cb-dt-turn-trigger" aria-expanded={open}
+                            onClick={() => setTurnOpenMap((prev) => ({ ...prev, [turn.turnSeq]: !open }))}>
+                            {open ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}
+                            <strong className="cb-wb-mono">Turn {turn.turnSeq}{turn.triggerPostSeq !== null ? ` · #${turn.triggerPostSeq}` : ''}</strong>
+                            <IconIndicator compact kind={PROFILER_INDICATOR_MAP[turn.status]} label={turn.status} />
+                            <span className="cb-dt-turn-preview">{turn.triggerPreview}</span>
+                            <span className="cb-dt-turn-meta">
+                              {turn.stepCount}S · {turn.toolCount}T{turn.wallMs !== null ? ` · ${formatProfilerMs(turn.wallMs)}` : ''}
+                            </span>
+                          </button>
 
-                            {open && (
-                              <Layer withBackground>
-                                <div className="cb-dt-turn-steps">
-                                  {turn.steps.map((step) => (
-                                    <div key={step.runId} className={`cb-dt-step${step.status === 'running' ? ' is-running' : ''}`}>
-                                      <div className="cb-wb-row-between">
-                                        <div className="cb-wb-row-wrap">
-                                          <Tag type="cool-gray" size="sm">S{step.stepNum}</Tag>
-                                          <IconIndicator kind={PROFILER_INDICATOR_MAP[step.status]} label={step.agentName} />
-                                          <span className="cb-wb-card-sub">{step.model}</span>
-                                        </div>
-                                        <span className="cb-wb-mono">{formatProfilerMs(step.wallMs)}</span>
+                          {open && (
+                            <Layer withBackground>
+                              <div className="cb-dt-turn-steps">
+                                {turn.steps.map((step) => (
+                                  <div key={step.runId} className={`cb-dt-step${step.status === 'running' ? ' is-running' : ''}`}>
+                                    <div className="cb-wb-row-between">
+                                      <div className="cb-wb-row-wrap">
+                                        <Tag type="cool-gray" size="sm">S{step.stepNum}</Tag>
+                                        <IconIndicator kind={PROFILER_INDICATOR_MAP[step.status]} label={step.agentName} />
+                                        {step.model && <span className="cb-wb-card-sub">{step.model}</span>}
                                       </div>
+                                      <span className="cb-wb-mono">{step.wallMs !== null ? formatProfilerMs(step.wallMs) : '—'}</span>
+                                    </div>
 
-                                      {step.laneItems.length > 0 && (
-                                        <div className="cb-dt-timeline">
-                                          <div className="cb-dt-ruler">
-                                            <span>0ms</span>
-                                            {step.ticks.map((tk) => <span key={tk.atMs} style={{ left: `${tk.pct}%` }}>{tk.label}</span>)}
-                                          </div>
-                                          <div className="cb-dt-lanes">
-                                            {Array.from({ length: step.laneCount }).map((_, laneIdx) => (
-                                              <div key={laneIdx} className="cb-dt-lane">
-                                                {step.laneItems.filter((item) => item.lane === laneIdx).map((item) => (
-                                                  <div
-                                                    key={item.span.id}
-                                                    className={['cb-dt-span-bar', item.span.kind === 'tool' && 'is-tool', item.span.error && 'is-error'].filter(Boolean).join(' ')}
-                                                    style={{ left: `${item.leftPct}%`, width: `${item.widthPct}%` }}
-                                                    title={`${item.span.label} (${formatProfilerMs(item.span.durationMs)})`}
-                                                  >
-                                                    <span>{item.span.label}</span>
-                                                  </div>
-                                                ))}
-                                              </div>
-                                            ))}
-                                          </div>
+                                    {step.laneItems.length > 0 && (
+                                      <div className="cb-dt-timeline">
+                                        <div className="cb-dt-ruler">
+                                          <span>0ms</span>
+                                          {step.ticks.map((tk) => <span key={tk.atMs} style={{ left: `${tk.pct}%` }}>{tk.label}</span>)}
                                         </div>
-                                      )}
+                                        <div className="cb-dt-lanes">
+                                          {Array.from({ length: step.laneCount }).map((_, laneIdx) => (
+                                            <div key={laneIdx} className="cb-dt-lane">
+                                              {step.laneItems.filter((item) => item.lane === laneIdx).map((item) => (
+                                                <div
+                                                  key={item.span.id}
+                                                  className={['cb-dt-span-bar', item.span.kind === 'tool' && 'is-tool', item.span.kind === 'queue' && 'is-queue', item.span.error && 'is-error'].filter(Boolean).join(' ')}
+                                                  style={{ left: `${item.leftPct}%`, width: `${item.widthPct}%` }}
+                                                  title={`${item.span.label} (${formatProfilerMs(item.span.durationMs)})`}
+                                                >
+                                                  <span>{item.span.label}</span>
+                                                </div>
+                                              ))}
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    )}
 
-                                      <div className="cb-dt-step-metrics">
-                                        <span><b>TTFT</b> {formatProfilerMs(step.ttftMs)}</span>
-                                        <span><b>{t('dtModelWallShort')}</b> {formatProfilerMs(step.modelMs)}</span>
-                                        <span><b>{t('dtToolWallShort')}</b> {formatProfilerMs(step.toolMs)}</span>
+                                    <div className="cb-dt-step-metrics">
+                                      <span><b>{t('dtWallTimeLabel')}</b> {step.wallMs !== null ? formatProfilerMs(step.wallMs) : '—'}</span>
+                                      {step.claimLatencyMs !== null && <span><b>{t('runClaimLatencyLabel')}</b> +{formatProfilerMs(step.claimLatencyMs)}</span>}
+                                      {step.firstFrameLatencyMs !== null && <span><b>{t('runFirstFrameLabel')}</b> +{formatProfilerMs(step.firstFrameLatencyMs)}</span>}
+                                      {step.measuredToolMs !== null && <span><b>{t('dtToolWallShort')}</b> {formatProfilerMs(step.measuredToolMs)}</span>}
+                                      {step.contextTokens !== null && (
                                         <span>
                                           <b>Ctx</b> {formatCompactTokens(step.contextTokens)}
-                                          {showContextDelta && (
+                                          {showContextDelta && step.contextDeltaTokens !== null && (
                                             <em className={step.contextDeltaTokens < 0 ? 'cb-dt-delta-neg' : 'cb-dt-delta-pos'}>
                                               {' '}({step.contextDeltaTokens >= 0 ? '+' : ''}{formatCompactTokens(step.contextDeltaTokens)})
                                             </em>
                                           )}
                                         </span>
-                                        <span><b>Out</b> {formatCompactTokens(step.outputTokens)}</span>
-                                        <span><b>Cache</b> {step.cacheReusePct}%</span>
-                                        {step.throughputTps !== null && <span><b>TPS</b> {step.throughputTps}</span>}
-                                      </div>
-
-                                      {step.tools.length > 0 && (
-                                        <div className="cb-wb-row-wrap">
-                                          {step.tools.map((tool) => (
-                                            <Tag key={tool.id} type={tool.error ? 'red' : 'cool-gray'} size="sm">
-                                              {tool.name} · {tool.running ? '…' : formatProfilerMs(tool.durationMs)}
-                                            </Tag>
-                                          ))}
-                                        </div>
                                       )}
+                                      {step.outputTokens !== null && <span><b>Out</b> {formatCompactTokens(step.outputTokens)}</span>}
+                                      {step.cacheReusePct !== null && <span><b>Cache</b> {step.cacheReusePct}%</span>}
+                                      {step.costUsd !== null && <span><b>{t('costLabel')}</b> {formatUsd(step.costUsd)}</span>}
                                     </div>
-                                  ))}
-                                </div>
-                              </Layer>
-                            )}
-                          </section>
-                        );
-                      })}
-                    </div>
 
-                    {showEventRows && profiler.nonStepEvents.length > 0 && (
-                      <Tile className="cb-wb-card">
-                        <span className="cb-wb-section-label">{t('dtNonStepEventsTitle')}</span>
-                        <ul className="cb-wb-list">
-                          {profiler.nonStepEvents.map((ev) => (
-                            <li key={ev.id} className="cb-wb-event-card">
-                              <div className="cb-wb-row-between">
-                                <Tag type="cool-gray" size="sm">{ev.label}</Tag>
-                                <span className="cb-wb-card-sub">{ev.time}</span>
+                                    {step.tools.length > 0 && (
+                                      <div className="cb-wb-row-wrap">
+                                        {step.tools.map((tool) => (
+                                          <Tag key={tool.id} type={tool.error ? 'red' : 'cool-gray'} size="sm">
+                                            {tool.name}{tool.running ? ' · …' : tool.durationMs !== null ? ` · ${formatProfilerMs(tool.durationMs)}` : ''}
+                                          </Tag>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
                               </div>
-                              <span className="cb-wb-event-detail">{ev.detail}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      </Tile>
-                    )}
-                  </>
-                )}
-              </div>
+                            </Layer>
+                          )}
+                        </section>
+                      );
+                    })}
+                  </div>
+
+                  {showEventRows && profiler.nonStepEvents.length > 0 && (
+                    <Tile className="cb-wb-card">
+                      <span className="cb-wb-section-label">{t('dtNonStepEventsTitle')}</span>
+                      <ul className="cb-wb-list">
+                        {profiler.nonStepEvents.map((ev) => (
+                          <li key={ev.id} className="cb-wb-event-card">
+                            <div className="cb-wb-row-between">
+                              <Tag type="cool-gray" size="sm">{ev.label}</Tag>
+                              <span className="cb-wb-card-sub">{ev.time}</span>
+                            </div>
+                            <span className="cb-wb-event-detail">{ev.detail}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </Tile>
+                  )}
+                </>
+              )}
+            </div>
           )}
 
-          {/* TAB 3: Captured Host/Client Fetch + SSE + Runtime Host State */}
+          {/* TAB 3: Captured Fetch + SSE + Runtime Host State */}
           {activeTab === 'network' && (
             <>
               <div className="cb-dt-toolbar">
@@ -931,11 +956,11 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
         </div>
       </div>
 
-      {picking && <div className="dsh-dt-pick-mask" style={centerRect ? rectStyle(centerRect) : undefined} aria-hidden="true" />}
-      {picking && pickRect && <div className="dsh-dt-pick-box" style={rectStyle(pickRect)} aria-hidden="true" />}
-      {revealRect && <div className="dsh-dt-reveal-box" style={rectStyle(revealRect)} aria-hidden="true" />}
+      {picking && <div className="cb-dt-pick-mask" style={centerRect ? rectStyle(centerRect) : undefined} aria-hidden="true" />}
+      {picking && pickRect && <div className="cb-dt-pick-box" style={rectStyle(pickRect)} aria-hidden="true" />}
+      {revealRect && <div className="cb-dt-reveal-box" style={rectStyle(revealRect)} aria-hidden="true" />}
     </section>
   );
 });
 
-export default DshDevtoolsSidebar;
+export default DevtoolsSidebar;

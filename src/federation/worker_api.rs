@@ -10,12 +10,13 @@ use crate::federation::db::{dt_to_ms, ms_to_dt, parse_uuid, to_json};
 use crate::federation::gate::{RevalidateMetadataResult, StudioWakeContext};
 use crate::federation::mail::{inline_uploads_within_threshold, store_attachments_tx};
 use crate::federation::studio_store::{
-    RunToolEventDto, StudioRunUpdate, derive_stream_preview, merge_status_events,
+    RunToolEventDto, RunUsageMetricsDto, StudioRunUpdate, derive_stream_preview,
+    merge_status_events, merge_worker_usage,
 };
 pub use crate::federation::types::{
     CheckpointRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, CorrespondenceItem,
     HarnessBinding, InputSnapshot, PermissionAuthorization, ThreadContextPost, TurnSteerDirective,
-    WorkerStatusEvent,
+    WorkerRunUsage, WorkerStatusEvent,
 };
 use crate::federation::types::{
     Actor, Address, AgentAccessDecision, AttachmentManifest, AttachmentUpload, ENVELOPE_VERSION,
@@ -2887,12 +2888,16 @@ impl FederationEngine {
                 session_id,
                 raw_frames,
                 status_events,
+                usage,
                 ..
             } = &req
             {
                 let is_dup_replay = att_last_seq >= 1 && raw_hash == att_last_hash;
-                let is_idle_or_start =
-                    raw_frames.is_empty() && status_events.is_empty() && session_id == &att_sid;
+                let has_usage = usage.as_ref().is_some_and(|u| !u.is_empty());
+                let is_idle_or_start = raw_frames.is_empty()
+                    && status_events.is_empty()
+                    && !has_usage
+                    && session_id == &att_sid;
                 if is_dup_replay || is_idle_or_start {
                     if matches!(att_status.as_str(), "claimed" | "expired_reconciling") {
                         sqlx::query("UPDATE fed_turn_attempts SET status = 'running' WHERE id = $1")
@@ -2974,13 +2979,16 @@ impl FederationEngine {
             session_id,
             raw_frames,
             status_events,
+            usage,
         } = &req
         {
             let existing_sid = non_empty_trimmed(Some(att_sid.as_str()))
                 .or_else(|| non_empty_trimmed(Some(conv.harness_binding.session_id.as_str())));
             let incoming_sid = session_id.trim();
+            let has_usage = usage.as_ref().is_some_and(|u| !u.is_empty());
             if (raw_frames.is_empty()
                 && status_events.is_empty()
+                && !has_usage
                 && (incoming_sid.is_empty() || incoming_sid == att_sid))
                 || (existing_sid.is_some() && incoming_sid.is_empty())
                 || (existing_sid.is_some() && existing_sid != Some(incoming_sid))
@@ -3080,11 +3088,25 @@ impl FederationEngine {
                 }
             }
 
-            if !status_events.is_empty()
-                && let Some(upd) = self
-                    .apply_run_status_events_tx(&mut *tx, turn_id, attempt_id, status_events, now, false)
+            let effective_usage = usage
+                .as_ref()
+                .filter(|u| !u.is_empty())
+                .cloned()
+                .or_else(|| extract_usage_from_raw_frames(raw_frames));
+            let usage_upd = if let Some(ref u) = effective_usage {
+                self.apply_run_usage_tx(&mut *tx, turn_id, u, !status_events.is_empty())
                     .await?
-            {
+            } else {
+                None
+            };
+
+            let status_upd = if !status_events.is_empty() {
+                self.apply_run_status_events_tx(&mut *tx, turn_id, attempt_id, status_events, now, false)
+                    .await?
+            } else {
+                None
+            };
+            if let Some(upd) = status_upd.or(usage_upd) {
                 effects.push_run_update(upd);
             }
 
@@ -3116,6 +3138,7 @@ impl FederationEngine {
                 harness_binding,
                 raw_frames,
                 status_events,
+                usage,
                 final_text,
                 summary,
             }
@@ -3125,6 +3148,7 @@ impl FederationEngine {
                 harness_binding,
                 raw_frames,
                 status_events,
+                usage,
                 final_text,
                 summary,
             }
@@ -3134,6 +3158,7 @@ impl FederationEngine {
                 harness_binding,
                 raw_frames,
                 status_events,
+                usage,
                 final_text,
                 summary,
             } => {
@@ -3262,6 +3287,13 @@ impl FederationEngine {
                     let _ = self
                         .apply_run_status_events_tx(&mut *tx, turn_id, attempt_id, &status_events, now, true)
                         .await?;
+                }
+
+                let effective_usage = usage
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| extract_usage_from_raw_frames(&raw_frames));
+                if let Some(ref u) = effective_usage {
+                    let _ = self.apply_run_usage_tx(&mut *tx, turn_id, u, true).await?;
                 }
 
                 if effective_state == "completed" {
@@ -4149,6 +4181,49 @@ impl FederationEngine {
         .await?;
 
         if is_terminal {
+            Ok(None)
+        } else {
+            self.load_run_update_for_turn_tx(tx, turn_id).await
+        }
+    }
+
+    async fn apply_run_usage_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        turn_id: Uuid,
+        usage: &WorkerRunUsage,
+        skip_emit: bool,
+    ) -> FedResult<Option<StudioRunUpdate>> {
+        if usage.is_empty() {
+            return Ok(None);
+        }
+        let turn_id_str = turn_id.to_string();
+        let row = sqlx::query(
+            "SELECT run_id, usage_json
+             FROM studio_thread_runs
+             WHERE turn_id = $1
+             LIMIT 1",
+        )
+        .bind(&turn_id_str)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let run_id: String = r.get(0);
+        let existing: Option<RunUsageMetricsDto> = r
+            .get::<Option<String>, _>(1)
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let merged = merge_worker_usage(existing, usage);
+        let usage_json = to_json(&merged)?;
+        sqlx::query("UPDATE studio_thread_runs SET usage_json = $2 WHERE run_id = $1")
+            .bind(&run_id)
+            .bind(&usage_json)
+            .execute(&mut *tx)
+            .await?;
+
+        if skip_emit {
             Ok(None)
         } else {
             self.load_run_update_for_turn_tx(tx, turn_id).await
@@ -5316,7 +5391,8 @@ impl FederationEngine {
                     t.status, a.status, a.lease_expires_at, t.cancel_requested_at,
                     r.turn_id, a.id, a.worker_id, a.harness, a.session_id,
                     a.last_checkpoint_seq, a.created_at, r.finished_at, t.finished_at,
-                    (SELECT MAX(frame_seq) FROM fed_turn_frames ff WHERE ff.attempt_id = a.id)
+                    (SELECT MAX(frame_seq) FROM fed_turn_frames ff WHERE ff.attempt_id = a.id),
+                    r.usage_json
              FROM studio_thread_runs r
              LEFT JOIN fed_turns t ON t.id = r.turn_id
              LEFT JOIN fed_turn_attempts a
@@ -5356,6 +5432,10 @@ impl FederationEngine {
             .map(|ms| ms_to_dt(ms).to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
         let finished_at = row_finished.or(t_finished);
         let last_frame_seq: Option<i64> = r.get(24);
+        let usage_dto: Option<RunUsageMetricsDto> = r
+            .get::<Option<String>, _>(25)
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
         let now_ms = dt_to_ms(Utc::now());
         let delivery_stage = if run_status != "running" {
             None
@@ -5373,37 +5453,41 @@ impl FederationEngine {
         };
         let events_val: Value =
             serde_json::from_str(r.get::<&str, _>(9)).unwrap_or_else(|_| json!([]));
+        let mut payload = json!({
+            "id": r.get::<String, _>(0),
+            "runId": run_id,
+            "turnId": turn_id_val,
+            "attemptId": attempt_id_val,
+            "agent": r.get::<String, _>(2),
+            "triggeredBySeq": r.get::<Option<i64>, _>(3).unwrap_or(0),
+            "status": run_status,
+            "deliveryStage": delivery_stage,
+            "turnStatus": turn_status,
+            "attemptStatus": att_status,
+            "workerId": worker_id,
+            "harness": harness,
+            "sessionId": session_id,
+            "lastCheckpointSeq": last_checkpoint_seq,
+            "lastFrameSeq": last_frame_seq,
+            "startedAt": r.get::<String, _>(5),
+            "claimedAt": claimed_at,
+            "finishedAt": finished_at,
+            "leaseExpiresAt": att_lease.map(ms_to_dt),
+            "cancelRequestedAt": cancel_req.map(ms_to_dt),
+            "duration": r.get::<String, _>(6),
+            "summary": r.get::<String, _>(7),
+            "streamPreview": r.get::<Option<String>, _>(8),
+            "events": events_val,
+            "producedPostSeq": r.get::<Option<i64>, _>(10),
+        });
+        if let Some(u) = usage_dto {
+            payload["usage"] = serde_json::to_value(u).unwrap_or(Value::Null);
+        }
         Ok(Some(StudioRunUpdate {
             thread_id,
             project_id,
-            run_id: run_id.clone(),
-            payload: json!({
-                "id": r.get::<String, _>(0),
-                "runId": run_id,
-                "turnId": turn_id_val,
-                "attemptId": attempt_id_val,
-                "agent": r.get::<String, _>(2),
-                "triggeredBySeq": r.get::<Option<i64>, _>(3).unwrap_or(0),
-                "status": run_status,
-                "deliveryStage": delivery_stage,
-                "turnStatus": turn_status,
-                "attemptStatus": att_status,
-                "workerId": worker_id,
-                "harness": harness,
-                "sessionId": session_id,
-                "lastCheckpointSeq": last_checkpoint_seq,
-                "lastFrameSeq": last_frame_seq,
-                "startedAt": r.get::<String, _>(5),
-                "claimedAt": claimed_at,
-                "finishedAt": finished_at,
-                "leaseExpiresAt": att_lease.map(ms_to_dt),
-                "cancelRequestedAt": cancel_req.map(ms_to_dt),
-                "duration": r.get::<String, _>(6),
-                "summary": r.get::<String, _>(7),
-                "streamPreview": r.get::<Option<String>, _>(8),
-                "events": events_val,
-                "producedPostSeq": r.get::<Option<i64>, _>(10),
-            }),
+            run_id,
+            payload,
         }))
     }
 }
@@ -5485,4 +5569,126 @@ pub(crate) async fn parse_studio_post_attachments_tx(
         }
     }
     out
+}
+
+/// Lightweight fallback extractor for older workers that emit usage inside raw JSON frames
+/// without populating `CheckpointRequest::usage`. Never fabricates missing fields.
+fn extract_usage_from_raw_frames(raw_frames: &[String]) -> Option<WorkerRunUsage> {
+    fn u64_of(obj: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+        for k in keys {
+            if let Some(v) = obj.get(*k)
+                && let Some(n) = v.as_u64()
+            {
+                return Some(n);
+            }
+        }
+        None
+    }
+    fn cached_of(obj: &Map<String, Value>) -> Option<u64> {
+        if let Some(d) = u64_of(
+            obj,
+            &["cached_input_tokens", "cachedInputTokens", "cache_read_tokens"],
+        ) {
+            return Some(d);
+        }
+        let r = u64_of(obj, &["cache_read_input_tokens", "cacheRead"]);
+        let w = u64_of(obj, &["cache_creation_input_tokens", "cacheWrite"]);
+        match (r, w) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+    fn cost_micros_of(val: Option<&Value>) -> Option<u64> {
+        let f = val?.as_f64()?;
+        (f.is_finite() && f >= 0.0).then(|| (f * 1_000_000.0).round() as u64)
+    }
+
+    let mut out = WorkerRunUsage::default();
+    for line in raw_frames {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let mut parsed = WorkerRunUsage::default();
+        if obj.get("type").and_then(Value::as_str) == Some("result") {
+            if let Some(u) = obj.get("usage").and_then(Value::as_object) {
+                parsed.input_tokens = u64_of(u, &["input_tokens", "inputTokens"]);
+                parsed.cached_input_tokens = cached_of(u);
+                parsed.output_tokens = u64_of(u, &["output_tokens", "outputTokens"]);
+                parsed.reasoning_tokens =
+                    u64_of(u, &["reasoning_tokens", "reasoningTokens", "thinking_tokens"]);
+            }
+            parsed.cost_micros_usd = cost_micros_of(obj.get("total_cost_usd"));
+            if let Some(models) = obj.get("modelUsage").and_then(Value::as_object) {
+                parsed.context_limit_tokens = models
+                    .values()
+                    .filter_map(Value::as_object)
+                    .filter_map(|m| u64_of(m, &["contextWindow", "context_window"]))
+                    .max();
+            }
+        } else if obj.get("method").and_then(Value::as_str) == Some("thread/tokenUsage/updated")
+            && let Some(tu) = obj
+                .get("params")
+                .and_then(|p| p.get("tokenUsage"))
+                .and_then(Value::as_object)
+        {
+            if let Some(total) = tu.get("total").and_then(Value::as_object) {
+                parsed.input_tokens = u64_of(total, &["inputTokens", "input_tokens"]);
+                parsed.cached_input_tokens = cached_of(total);
+                parsed.output_tokens = u64_of(total, &["outputTokens", "output_tokens"]);
+                parsed.reasoning_tokens =
+                    u64_of(total, &["reasoningOutputTokens", "reasoning_output_tokens"]);
+            }
+            if let Some(last) = tu.get("last").and_then(Value::as_object) {
+                parsed.context_used_tokens = u64_of(last, &["totalTokens", "total_tokens"]);
+            }
+            parsed.context_limit_tokens =
+                u64_of(tu, &["modelContextWindow", "model_context_window"]);
+        } else if let Some(u) = obj
+            .get("step_update")
+            .and_then(|su| su.get("usage"))
+            .or_else(|| obj.get("result").and_then(|r| r.get("usage")))
+            .and_then(Value::as_object)
+        {
+            parsed.input_tokens = u64_of(u, &["input_tokens", "inputTokens"]);
+            parsed.cached_input_tokens = cached_of(u);
+            parsed.output_tokens = u64_of(u, &["output_tokens", "outputTokens"]);
+            parsed.reasoning_tokens =
+                u64_of(u, &["reasoning_tokens", "reasoningTokens", "thinking_tokens"]);
+            parsed.context_used_tokens = u64_of(u, &["context_used_tokens", "contextUsedTokens"]);
+            parsed.context_limit_tokens =
+                u64_of(u, &["context_limit_tokens", "contextLimitTokens", "context_window"]);
+            parsed.cost_micros_usd = cost_micros_of(u.get("total_cost_usd").or_else(|| u.get("cost_usd")));
+        }
+        if !parsed.is_empty() {
+            out.merge_from(&parsed);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_frame_usage_extractor_reads_real_frames_and_ignores_others() {
+        let frames = vec![
+            r#"{"event":"init","conversation_id":"s1"}"#.to_owned(),
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","usage":{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":150,"cost_usd":0.0125}}}"#.to_owned(),
+        ];
+        let u = extract_usage_from_raw_frames(&frames).unwrap();
+        assert_eq!(u.input_tokens, Some(1200));
+        assert_eq!(u.cached_input_tokens, Some(800));
+        assert_eq!(u.output_tokens, Some(150));
+        assert_eq!(u.cost_micros_usd, Some(12_500));
+
+        let empty = vec![r#"{"event":"init"}"#.to_owned()];
+        assert!(extract_usage_from_raw_frames(&empty).is_none());
+    }
 }

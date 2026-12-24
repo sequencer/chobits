@@ -14,12 +14,11 @@ import { translateRoleLabel } from '../../i18n/common';
 import { CRONJOB_MESSAGES } from '../../i18n/cronjobMessages';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { formatVisibleAddress, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
-import { summarizeRunActivity } from '../../lib/runStatus';
+import { summarizeRunActivity, type RunIndicatorKind } from '../../lib/runStatus';
 import {
   UNCATEGORIZED_PROJECT_ID, normalizeTriggerPolicy,
   type AgentTriggerPolicy, type Thread, type ThreadRunItem,
 } from '../../types/models';
-import type { IconIndicatorKind } from './ActivityReplay';
 import '../../styles/carbon-accordion.scss';
 import './workbench.scss';
 import '../cronjobs/cronjobs.scss';
@@ -28,7 +27,7 @@ import '../../styles/carbon-form-controls.scss';
 
 export interface ThreadInfoSidebarProps { thread: Thread }
 
-const AGENT_STATUS_INDICATOR: Record<'online' | 'idle' | 'busy' | 'archived', IconIndicatorKind> = {
+const AGENT_STATUS_INDICATOR: Record<'online' | 'idle' | 'busy' | 'archived', RunIndicatorKind> = {
   busy: 'in-progress', online: 'succeeded', idle: 'normal', archived: 'not-started',
 };
 const AGENT_STATUS_LABEL = {

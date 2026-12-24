@@ -85,6 +85,7 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
     const preserveLiveEvents = item.status === 'running' && prevRun.status === 'running' && item.events.length === 0 && prevRun.events.length > 0;
     const mergedEvents = preserveLiveEvents ? prevRun.events : item.events;
     const mergedStreamPreview = item.streamPreview !== undefined ? item.streamPreview : preserveLiveEvents ? prevRun.streamPreview : undefined;
+    const mergedUsage = item.usage ?? prevRun.usage;
 
     let mergedStage = item.deliveryStage;
     let preservedStaleMetadata = false;
@@ -103,6 +104,7 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
     if (
       mergedRawFrames === item.rawFrames && mergedLastFrameSeq === (item.lastFrameSeq ?? 0) &&
       mergedEvents === item.events && mergedStreamPreview === item.streamPreview &&
+      mergedUsage === item.usage &&
       mergedStage === item.deliveryStage && !preservedStaleMetadata
     ) return item;
 
@@ -117,6 +119,7 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
       leaseExpiresAt: preservedStaleMetadata && prevRun.leaseExpiresAt ? prevRun.leaseExpiresAt : item.leaseExpiresAt,
       streamPreview: mergedStreamPreview, events: mergedEvents, rawFrames: mergedRawFrames,
       lastFrameSeq: mergedLastFrameSeq > 0 ? mergedLastFrameSeq : item.lastFrameSeq,
+      usage: mergedUsage,
     };
   });
   return changed ? { ...nextThread, items: mergedItems } : nextThread;
@@ -362,7 +365,6 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   const [skippedWakeByThread, setSkippedWakeByThread] = useState<Record<string, Record<string, boolean>>>({});
   const [collapsedGroupsByThread, setCollapsedGroupsByThread] = useState<Record<string, Record<string, boolean>>>({});
   const [collapsedNodesByThread, setCollapsedNodesByThread] = useState<Record<string, Record<number, boolean>>>({});
-  const [compactedContextByThread] = useState<Record<string, Record<string, number>>>({});
   const [wikiByProject, setWikiByProject] = useState<Record<string, ProjectWikiPage[]>>(() => initialBootstrap?.wikiByProject ?? {});
   const [activeWikiSlugByProject, setActiveWikiSlugByProject] = useState<Record<string, string>>(() =>
     initialRoute.projectId && initialRoute.wikiSlug ? { [initialRoute.projectId]: initialRoute.wikiSlug } : {},
@@ -755,6 +757,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
                     events: Array.isArray(ru.events) ? ru.events : item.events, producedPostSeq: ru.producedPostSeq ?? item.producedPostSeq,
                     rawFrames: resetFrames ? [] : item.rawFrames,
                     lastFrameSeq: resetFrames ? ru.lastFrameSeq ?? 0 : Math.max(item.lastFrameSeq ?? 0, ru.lastFrameSeq ?? 0) || item.lastFrameSeq,
+                    usage: ru.usage ?? item.usage,
                   };
                 });
                 return touched ? { ...t, items: nextItems } : t;
@@ -1924,7 +1927,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     markdownPreviewByThread, revealFileRequest, editorWordWrap, compareSideBySide,
     composerDraftByThread, composerAttachmentsByThread, replyTargetByThread, composerQuotesByThread,
     composerQuoteModeByThread, skippedWakeByThread, collapsedGroupsByThread, collapsedNodesByThread,
-    compactedContextByThread, wikiByProject, activeWikiSlugByProject, wikiDraftMode,
+    wikiByProject, activeWikiSlugByProject, wikiDraftMode,
     wikiDraftGroup, wikiDraftTitle, wikiDraftBody, userPinnedByViewer, userArchivedByViewer,
     archivedThreadsOpen, collapsedProjectsByViewer, userThreadDraftsByViewer, mailHolds,
     mailGatePolicy, identityPopover, directoryOpen, newThreadModalOpen, newThreadDefaultProjectId,

@@ -15,8 +15,8 @@ use crate::federation::gate::{HoldDecisionAction, HoldDecisionRequest, StudioWak
 use crate::federation::peering::is_valid_share_policy;
 use crate::federation::types::{
     Actor, Address, AgentAccessDecision, AgentPolicyRule, AttachmentManifest, CorrespondentKind,
-    FedError, FedResult, HarnessBinding, Payload, WorkerStatusEvent, deleted_sentinel_address,
-    new_uuid_v4, normalize_permission, perm_rank, same_account_id,
+    FedError, FedResult, HarnessBinding, Payload, WorkerRunUsage, WorkerStatusEvent,
+    deleted_sentinel_address, new_uuid_v4, normalize_permission, perm_rank, same_account_id,
 };
 use crate::federation::worker_api::{
     CancelTurnRequest, ExpiryScope, ReconcileTurnRequest, SteerTurnRequest,
@@ -889,18 +889,54 @@ pub(crate) fn settle_terminal_status_events(events: &mut [RunToolEventDto], run_
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunUsageMetricsDto {
+    #[serde(default)]
     pub input_tokens: u64,
+    #[serde(default)]
     pub cached_input_tokens: u64,
+    #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default)]
     pub reasoning_tokens: u64,
-    pub context_used_tokens: u64,
-    pub context_limit_tokens: u64,
-    pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_per_sec: Option<f64>,
+}
+
+pub(crate) fn merge_worker_usage(
+    existing: Option<RunUsageMetricsDto>,
+    incoming: &WorkerRunUsage,
+) -> RunUsageMetricsDto {
+    let mut out = existing.unwrap_or_default();
+    if let Some(v) = incoming.input_tokens {
+        out.input_tokens = v;
+    }
+    if let Some(v) = incoming.cached_input_tokens {
+        out.cached_input_tokens = v;
+    }
+    if let Some(v) = incoming.output_tokens {
+        out.output_tokens = v;
+    }
+    if let Some(v) = incoming.reasoning_tokens {
+        out.reasoning_tokens = v;
+    }
+    if let Some(v) = incoming.context_used_tokens {
+        out.context_used_tokens = Some(v);
+    }
+    if let Some(v) = incoming.context_limit_tokens {
+        out.context_limit_tokens = Some(v);
+    }
+    if let Some(micros) = incoming.cost_micros_usd {
+        out.cost_usd = Some((micros as f64) / 1_000_000.0);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

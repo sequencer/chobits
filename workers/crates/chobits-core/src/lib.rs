@@ -12,6 +12,7 @@ pub mod pty;
 pub mod runtime;
 pub mod sandbox;
 pub mod types;
+pub mod usage;
 
 pub use account_pool::{
     AccountControlManager, AccountControlOptions, InspectedSlotAuth, ParsedRateLimit,
@@ -59,3 +60,4 @@ pub use sandbox::{
     stream_process_pipes, terminate_child_process_group, terminate_process_group,
 };
 pub use types::*;
+pub use usage::UsageAccumulator;

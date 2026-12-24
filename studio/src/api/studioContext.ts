@@ -160,7 +160,6 @@ export interface StudioContextValue extends StudioApi {
   skippedWakeByThread: Record<string, Record<string, boolean>>;
   collapsedGroupsByThread: Record<string, Record<string, boolean>>;
   collapsedNodesByThread: Record<string, Record<number, boolean>>;
-  compactedContextByThread: Record<string, Record<string, number>>;
   wikiByProject: Record<string, ProjectWikiPage[]>; activeWikiSlugByProject: Record<string, string>;
   wikiDraftMode: 'view' | 'edit' | 'new'; wikiDraftGroup: string; wikiDraftTitle: string; wikiDraftBody: string;
   userPinnedByViewer: Record<string, string[]>; userArchivedByViewer: Record<string, string[]>;

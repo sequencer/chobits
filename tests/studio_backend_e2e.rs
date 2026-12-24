@@ -921,6 +921,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 session_id: "".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -939,6 +940,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "[NO_REPLY]".into(),
                 summary: "[NO_REPLY]".into(),
             },
@@ -1191,6 +1193,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 session_id: "s-ctx-1".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -1209,6 +1212,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "Acknowledged context.".into(),
                 summary: "Done".into(),
             },
@@ -1336,6 +1340,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     session_id: c.harness_binding.session_id.clone(),
                     raw_frames: vec![],
                     status_events: vec![],
+                    usage: None,
                 },
             )
             .await
@@ -1354,6 +1359,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                     },
                     raw_frames: vec![],
                     status_events: vec![],
+                    usage: None,
                     final_text: format!("Hop turn #{executed} reply"),
                     summary: "Hop".into(),
                 },
@@ -1624,6 +1630,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
                 session_id: "".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -1638,6 +1645,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
                 session_id: "sid-sse-1".into(),
                 raw_frames: vec![r#"{"delta":"hello"}"#.into()],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -2055,6 +2063,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                 session_id: "".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -2079,6 +2088,15 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                 duration_ms: None,
             })
             .collect(),
+        usage: Some(chobits::federation::types::WorkerRunUsage {
+            input_tokens: Some(1_200),
+            cached_input_tokens: Some(600),
+            output_tokens: Some(180),
+            reasoning_tokens: Some(40),
+            context_used_tokens: Some(1_800),
+            context_limit_tokens: Some(200_000),
+            cost_micros_usd: Some(4_500),
+        }),
     };
     for _ in 0..2 {
         worker_client.checkpoint(claimed.attempt_id, &batch).await.unwrap();
@@ -2096,6 +2114,10 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     assert!(
         sse_buf.contains("event: run_updated") && sse_buf.contains("run_command: cargo test"),
         "SSE must emit run_updated with streamPreview and events: {sse_buf}"
+    );
+    assert!(
+        sse_buf.contains("\"inputTokens\":1200"),
+        "SSE run_updated must carry real usage telemetry: {sse_buf}"
     );
 
     // Terminal checkpoint updates existing step to done and clears streamPreview.
@@ -2121,6 +2143,12 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                     time: "".into(),
                     duration_ms: Some(512),
                 }],
+                usage: Some(chobits::federation::types::WorkerRunUsage {
+                    input_tokens: Some(1_500),
+                    output_tokens: Some(320),
+                    cost_micros_usd: Some(6_250),
+                    ..Default::default()
+                }),
                 final_text: "All tests passed.".into(),
                 summary: "Done".into(),
             },
@@ -2153,6 +2181,11 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
     assert_eq!(evs[0]["id"], "agy-step-1");
     assert_eq!(evs[0]["status"], "done");
     assert_eq!(evs[0]["durationMs"], 512);
+    assert_eq!(done_run["usage"]["inputTokens"], 1500);
+    assert_eq!(done_run["usage"]["cachedInputTokens"], 600);
+    assert_eq!(done_run["usage"]["outputTokens"], 320);
+    assert_eq!(done_run["usage"]["contextLimitTokens"], 200_000);
+    assert_eq!(done_run["usage"]["costUsd"], 0.00625);
 
     let history = format!(
         "{url}/fed/v1/turns/{}/activities?attempt_id={}",
@@ -2431,6 +2464,7 @@ async fn e2e_zero_config_auto_summary_reuses_active_session_agent_via_btw() {
                 session_id: "".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -2449,6 +2483,7 @@ async fn e2e_zero_config_auto_summary_reuses_active_session_agent_via_btw() {
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "Audited term-leader fencing and verified election safety.".into(),
                 summary: "Audit complete".into(),
             },
@@ -2529,6 +2564,7 @@ async fn e2e_zero_config_auto_summary_reuses_active_session_agent_via_btw() {
                 session_id: "omp-hot-sess-1".into(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -2547,6 +2583,7 @@ async fn e2e_zero_config_auto_summary_reuses_active_session_agent_via_btw() {
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "```markdown\nHere is a summary of the thread:\n- **Goal:** Audit Raft replication\n- **Progress:** Verified leader fencing\n```".into(),
                 summary: "Summary updated".into(),
             },
@@ -2848,6 +2885,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
                 session_id: claimed_cron.harness_binding.session_id.clone(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -2866,6 +2904,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "Daily check green.".into(),
                 summary: "Done".into(),
             },
@@ -3020,6 +3059,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
                 session_id: claimed_poll.harness_binding.session_id.clone(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -3038,6 +3078,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "Release 2.0.0 noted.".into(),
                 summary: "Done".into(),
             },
@@ -3534,6 +3575,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
                 session_id: String::new(),
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
             },
         )
         .await
@@ -3552,6 +3594,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
                 },
                 raw_frames: vec![],
                 status_events: vec![],
+                usage: None,
                 final_text: "Cloned repository successfully.".into(),
                 summary: "Done".into(),
             },

@@ -19,7 +19,7 @@ use crate::types::{
     BatchBalanceReportRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, ControlEvent,
     DEFAULT_WAIT_MS, EXIT_PREFLIGHT_FAILED, HarnessBinding, HarnessModelSpec, ParsedAddress,
     SHUTDOWN_TERMINAL_TIMEOUT_SECS, SlotBalanceReport, TurnResult, TurnState,
-    WorkerError, WorkerStatusEvent, parse_address,
+    WorkerError, WorkerRunUsage, WorkerStatusEvent, parse_address,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -290,6 +290,10 @@ impl TurnContext {
 
     pub fn emit_status_event(&self, event: WorkerStatusEvent) {
         self.checkpointer.emit_status_event(event);
+    }
+
+    pub fn report_usage(&self, usage: WorkerRunUsage) {
+        self.checkpointer.report_usage(usage);
     }
 
     pub fn set_abort_handler(&self, cb: Option<AbortCallback>) {

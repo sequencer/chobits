@@ -67,7 +67,7 @@ export const RightRailSwitcher = memo(function RightRailSwitcher({ thread }: Rig
 
       <div className="session-rail-bottom">
         <span className="session-rail-divider" aria-hidden="true" />
-        <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'devtools'} aria-label={t('tabDshDevtools')} title={t('railDevtoolsTitle')} data-testid="rail-devtools-btn" onClick={() => actions.toggleRightPanelMode('devtools', thread.id)}>
+        <button type="button" className="session-rail-btn" aria-pressed={rightPanelOpen && rightPanelMode === 'devtools'} aria-label={t('tabDevtools')} title={t('railDevtoolsTitle')} data-testid="rail-devtools-btn" onClick={() => actions.toggleRightPanelMode('devtools', thread.id)}>
           <Debug size={18} aria-hidden="true" />
         </button>
       </div>

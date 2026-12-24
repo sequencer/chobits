@@ -5,7 +5,8 @@ use crate::federation::types::{
     Address, AttachmentManifest, AttachmentUpload, CheckpointRequest, DeliveryReceipt,
     ENVELOPE_VERSION, Envelope, MessageKind, Payload, PeerControlPayload, PeerPairAckPayload,
     PeerPairRequestPayload, PeerSlotSyncPayload, SignedEnvelope, SignedPeerControl,
-    SignedPeerPair, SignedPeerPairAck, SignedPeerSlotSync, WorkerStatusEvent, derive_site_uuid,
+    SignedPeerPair, SignedPeerPairAck, SignedPeerSlotSync, WorkerRunUsage, WorkerStatusEvent,
+    derive_site_uuid,
     derive_uuid_v8,
 };
 use anyhow::{Context, Result, bail};
@@ -1192,6 +1193,30 @@ fn update_lp_status_events(hasher: &mut Sha256, status_events: &[WorkerStatusEve
     }
 }
 
+fn update_lp_usage(hasher: &mut Sha256, usage: Option<&WorkerRunUsage>) {
+    let Some(u) = usage.filter(|u| !u.is_empty()) else {
+        return;
+    };
+    update_lp_str(hasher, "usage_v1");
+    for field in [
+        u.input_tokens,
+        u.cached_input_tokens,
+        u.output_tokens,
+        u.reasoning_tokens,
+        u.context_used_tokens,
+        u.context_limit_tokens,
+        u.cost_micros_usd,
+    ] {
+        match field {
+            Some(v) => {
+                hasher.update(&[1]);
+                hasher.update(&v.to_be_bytes());
+            }
+            None => hasher.update(&[0]),
+        }
+    }
+}
+
 /// Canonical length-prefixed checkpoint digest (`checkpoint_hash(req)`) for idempotent replay (§5.2).
 pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
     let mut hasher = Sha256::new();
@@ -1201,6 +1226,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             session_id,
             raw_frames,
             status_events,
+            usage,
             ..
         } => {
             update_lp_str(&mut hasher, "running");
@@ -1208,12 +1234,14 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             update_lp_str(&mut hasher, session_id);
             update_lp_frames(&mut hasher, raw_frames);
             update_lp_status_events(&mut hasher, status_events);
+            update_lp_usage(&mut hasher, usage.as_ref());
         }
         CheckpointRequest::Completed {
             checkpoint_seq,
             harness_binding,
             raw_frames,
             status_events,
+            usage,
             final_text,
             summary,
             ..
@@ -1223,6 +1251,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             harness_binding,
             raw_frames,
             status_events,
+            usage,
             final_text,
             summary,
             ..
@@ -1232,6 +1261,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             harness_binding,
             raw_frames,
             status_events,
+            usage,
             final_text,
             summary,
             ..
@@ -1246,6 +1276,7 @@ pub fn checkpoint_hash(req: &CheckpointRequest) -> String {
             update_lp_str(&mut hasher, final_text);
             update_lp_str(&mut hasher, summary);
             update_lp_status_events(&mut hasher, status_events);
+            update_lp_usage(&mut hasher, usage.as_ref());
         }
         CheckpointRequest::SessionLost {
             checkpoint_seq,
@@ -1447,6 +1478,7 @@ mod tests {
             session_id: "s1".into(),
             raw_frames: vec!["line1".into()],
             status_events: vec![],
+            usage: None,
         };
         let r2 = CheckpointRequest::Running {
             checkpoint_seq: 1,
@@ -1455,8 +1487,23 @@ mod tests {
             session_id: "s1".into(),
             raw_frames: vec!["line1".into()],
             status_events: vec![],
+            usage: Some(WorkerRunUsage::default()),
         };
         assert_eq!(checkpoint_hash(&r1), checkpoint_hash(&r2));
+
+        let r3 = CheckpointRequest::Running {
+            checkpoint_seq: 1,
+            lease_seconds: 30,
+            acked_steer_seq: 0,
+            session_id: "s1".into(),
+            raw_frames: vec!["line1".into()],
+            status_events: vec![],
+            usage: Some(WorkerRunUsage {
+                input_tokens: Some(100),
+                ..Default::default()
+            }),
+        };
+        assert_ne!(checkpoint_hash(&r1), checkpoint_hash(&r3));
 
         let c1 = CheckpointRequest::Completed {
             checkpoint_seq: 2,
@@ -1469,6 +1516,7 @@ mod tests {
             },
             raw_frames: vec![],
             status_events: vec![],
+            usage: None,
             final_text: "hi".into(),
             summary: "ok".into(),
         };

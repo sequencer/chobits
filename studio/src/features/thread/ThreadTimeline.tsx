@@ -24,7 +24,7 @@ import {
 import { formatLocalDateTime } from '../../lib/localTime';
 import { InlineMentionText } from '../../lib/inlineMention';
 import { MarkdownBody } from '../../lib/markdownRenderer';
-import { formatEventDuration, resolveEventStatus, summarizeRunActivity } from '../../lib/runStatus';
+import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
 import {
   DEFAULT_VISIBLE_TAIL_TURNS, REVEAL_MORE_STEP, buildStreamUnits, buildThreadStreamData,
   computeIsolatedChainEntries, extractPlainSnippet, formatStructuredQuoteBlock,
@@ -58,10 +58,6 @@ const HYDRATE_BATCH_PER_FRAME = 4;
 const VIEWPORT_LOAD_MARGIN = '420px 0px 420px 0px';
 const VIEWPORT_EVICT_MARGIN = '1800px 0px 1800px 0px';
 const CAN_OBSERVE_VIEWPORT = typeof window !== 'undefined' && typeof IntersectionObserver !== 'undefined';
-
-const RUN_INDICATOR_KIND: Record<ThreadRunItem['status'], 'succeeded' | 'in-progress' | 'caution-minor' | 'failed'> = {
-  completed: 'succeeded', running: 'in-progress', uncertain: 'caution-minor', failed: 'failed', cancelled: 'failed', session_lost: 'failed', expired: 'failed',
-};
 
 function estimateTurnHeight(entry: StreamPostEntry, hasRefRows: boolean, isSameSpeaker: boolean): number {
   const body = entry.extracted.displayBody;
@@ -260,7 +256,7 @@ const RunActivityItem = memo(function RunActivityItem({
       <Tile className="cb-run-tile" data-devtools-run-id={run.runId}>
         <div className="cb-run-tile-row">
           <div className="cb-run-tile-info">
-            <IconIndicator kind={RUN_INDICATOR_KIND[run.status]} label={translateRunStatus(run.status, tc)} />
+            <IconIndicator kind={RUN_STATUS_INDICATOR[run.status] ?? 'informative'} label={translateRunStatus(run.status, tc)} />
             <Avatar address={run.agent} size="xs" />
             <IdentityBadge address={run.agent} />
             <span className="cb-run-meta">{metaText}</span>

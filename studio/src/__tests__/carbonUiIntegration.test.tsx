@@ -19,7 +19,7 @@ import { GlobalWikiDashboard } from '../features/projects/GlobalWikiDashboard';
 import { ProjectWikiPage } from '../features/projects/ProjectWikiPage';
 import { UserSettingsPage } from '../features/settings/UserSettingsPage';
 import { AgentRunsSidebar } from '../features/right-panel/AgentRunsSidebar';
-import { DshDevtoolsSidebar } from '../features/right-panel/DshDevtoolsSidebar';
+import { DevtoolsSidebar } from '../features/right-panel/DevtoolsSidebar';
 import { ThreadInfoSidebar } from '../features/right-panel/ThreadInfoSidebar';
 import { ProjectMembersSidebar } from '../features/right-panel/ProjectMembersSidebar';
 import { WikiTocSidebar } from '../features/right-panel/WikiTocSidebar';
@@ -80,7 +80,7 @@ describe('Carbon UI full-stack SSR smoke suite', () => {
           <UserSettingsPage />
           <ThreadInfoSidebar thread={thread} />
           <AgentRunsSidebar thread={thread} />
-          <DshDevtoolsSidebar
+          <DevtoolsSidebar
             thread={thread}
             detailHeight={220}
             onDetailHeightChange={() => {}}
