@@ -1356,6 +1356,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
         .unwrap();
     let http = reqwest::Client::new();
 
+    // Fresh site with zero supervised workers and zero service correspondents starts empty.
     let initial_workers: Value = http
         .get(format!("{url}/fed/v1/studio/workers"))
         .header("x-auth-issuer", "idp")
@@ -1368,6 +1369,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
         .unwrap();
     assert!(initial_workers.as_array().unwrap().is_empty());
 
+    // External systemd workers (`codex-chan` and `agy-chan`) poll `/fed/v1/worker/claim`.
     for harness in ["codex", "agy"] {
         let resp = http
             .post(format!("{url}/fed/v1/worker/claim"))
@@ -1386,6 +1388,7 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
+    // Studio immediately sees both external workers without any static config!
     let workers: Value = http
         .get(format!("{url}/fed/v1/studio/workers"))
         .header("x-auth-issuer", "idp")
@@ -1398,15 +1401,10 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
         .unwrap();
     let arr = workers.as_array().unwrap();
     assert_eq!(arr.len(), 2);
-    assert!(
-        arr.iter()
-            .any(|w| w["address"] == "agy@site-ext" && w["harness"] == "agy" && w["status"] == "online")
-    );
-    assert!(
-        arr.iter()
-            .any(|w| w["address"] == "codex@site-ext" && w["harness"] == "codex" && w["status"] == "online")
-    );
+    assert!(arr.iter().any(|w| w["address"] == "agy@site-ext" && w["harness"] == "agy" && w["status"] == "online"));
+    assert!(arr.iter().any(|w| w["address"] == "codex@site-ext" && w["harness"] == "codex" && w["status"] == "online"));
 
+    // Web CLI login and agent spawn both succeed against the auto-discovered external worker.
     let (slot_id, _slot) = complete_web_login(
         &http,
         &url,
