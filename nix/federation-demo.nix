@@ -610,6 +610,10 @@ pkgs.testers.runNixOSTest {
     def account(node, name):
         _, user = api(node, "POST", "/fed/v1/users/map", {"local_name": name, "display_name": name})
         node.succeed(f"runuser -u chobits -- chobits configure --admin {name} --non-interactive")
+        # Disable global cross-site Mail Gate holds so Scenes 2, 3, and 5 verify unheld cross-site
+        # delivery alongside per-target `hold_inbound` gating.
+        _, policy = api(node, "PATCH", "/fed/v1/gate/policy", {"gateCrossSite": False})
+        assert policy["gateCrossSite"] is False, policy
         return user["address"]
 
     def pair(node, host):

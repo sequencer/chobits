@@ -2,7 +2,7 @@
 #   - SPIRE 1.16.0 `sshpop` node attestation + `systemd:id:` kernel workload attestation
 #   - SPIFFE mTLS across `chobits-directory` and `chobits` peering (spoof & forged header rejection)
 #   - `bubblewrap` sandbox isolation (`/run/spire` masked; sensitive env vars scrubbed)
-#   - Cross-site Mail Gate `hold_inbound` human release
+#   - Cross-site Mail Gate outbound & inbound human release
 {
   pkgs,
   chobitsPkg,
@@ -598,7 +598,17 @@ pkgs.testers.runNixOSTest {
               "payload": {"text": "[PROBE_SANDBOX]", "harness": "codex-deploy"},
           },
       )
+      hold_out = wait_for("outbound cross-site hold on siteA", lambda: local_api(siteA, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
+      assert hold_out["direction"] == "outbound", hold_out
+      local_api(siteA, "POST", f"/fed/v1/gate/holds/{hold_out['id']}/decision", {
+          "action": "release",
+          "revision": hold_out["revision"],
+          "content_hash": hold_out["content_hash"],
+          "recipients_hash": hold_out["recipients_hash"],
+          "attachments_hash": hold_out["attachments_hash"],
+      })
       hold_p = wait_for("hold for sandbox probe", lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
+      assert hold_p["direction"] == "inbound", hold_p
       local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_p['id']}/decision", {
           "action": "release",
           "revision": hold_p["revision"],
