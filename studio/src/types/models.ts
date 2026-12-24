@@ -53,7 +53,7 @@ export interface Identity {
   model?: string;
   contextWindow?: number;
   sandboxMode?: string;
-  reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
+  reasoningEffort?: string;
   status: 'online' | 'idle' | 'busy' | 'archived';
   workerAddress?: string;
   accountSlotId?: string;
@@ -68,6 +68,14 @@ export interface Identity {
   workingThreads?: AgentThreadRef[];
 }
 
+export interface WorkerModelOption {
+  id: string;
+  displayName?: string;
+  isDefault?: boolean;
+  reasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
+}
+
 export interface WorkerResource {
   id: string;
   address: string;
@@ -75,6 +83,7 @@ export interface WorkerResource {
   site: string;
   harness: string;
   defaultModel?: string;
+  models?: WorkerModelOption[];
   permission?: string;
   status: 'online' | 'idle';
   description: string;

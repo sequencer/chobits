@@ -203,7 +203,14 @@ def test_worker_codex_against_live_server(
         agent_display_name="Codexer",
     )
 
-    fake_codex = make_fake_cli(tmp_path, "fake_codex")
+    fake_codex = make_fake_cli(
+        tmp_path,
+        "fake_codex",
+        extra_env={
+            "FAKE_CODEX_INITIAL_USED_PCT": "86",
+            "FAKE_CODEX_INITIAL_SECONDARY_USED_PCT": "25",
+        },
+    )
     site.spawn_worker(
         "codex-chan",
         worker_id="w-codex-e2e",
@@ -379,7 +386,14 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         },
     )
 
-    fake_codex = make_fake_cli(tmp_path, "fake_codex")
+    fake_codex = make_fake_cli(
+        tmp_path,
+        "fake_codex",
+        extra_env={
+            "FAKE_CODEX_INITIAL_USED_PCT": "86",
+            "FAKE_CODEX_INITIAL_SECONDARY_USED_PCT": "25",
+        },
+    )
     site.spawn_worker(
         "codex-chan",
         worker_id="w-codex-pool",
@@ -434,7 +448,22 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     )
     slot_id = completed["committedSlot"]["id"]
     assert completed["committedSlot"]["localPolicy"] == "allow_borrow"
-    assert completed["committedSlot"]["remainingPct"] == 100.0
+    assert abs(completed["committedSlot"]["remainingPct"] - 14.0) < 0.01
+    assert "5h: 14% left" in (completed["committedSlot"].get("quotaHint") or "")
+    assert completed["committedSlot"].get("resetAt") is not None
+
+    # Verify codex-chan discovered real models + reasoningEfforts from fake_codex and fed them to the server!
+    site.wait_for(
+        "codex-chan live model catalog pushed to server",
+        lambda: any(
+            w.get("address") == worker_address
+            and w.get("defaultModel") == "gpt-6.3-astra"
+            and [m.get("id") for m in (w.get("models") or [])]
+            == ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"]
+            and "ultra" in (w["models"][0].get("reasoningEfforts") or [])
+            for w in site.api("GET", "/fed/v1/studio/workers")
+        ),
+    )
 
     # 2b. Verify direct non-PTY API key login seals a second slot with custom initial access policy and never leaks apiKey.
     api_login = site.api(
@@ -500,9 +529,11 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         ),
     )
     site.wait_for(
-        "worker normalized remainingPct updated to 82%",
+        "worker normalized remainingPct updated to 82% with merged resetAt preserved",
         lambda: any(
-            acc["id"] == slot_id and abs(acc["remainingPct"] - 82.0) < 0.01
+            acc["id"] == slot_id
+            and abs(acc["remainingPct"] - 82.0) < 0.01
+            and acc.get("resetAt") is not None
             for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
         ),
     )

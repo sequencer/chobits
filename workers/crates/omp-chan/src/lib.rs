@@ -3,9 +3,9 @@
 use anyhow::{Result, anyhow};
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::{
-    BtwRequest, ControlKind, HarnessAdapter, InspectedSlotAuth, MAX_FRAME_LINE_BYTES,
-    SlotBalanceReport, SlotHealth, TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey,
-    WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
+    BtwRequest, ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth,
+    MAX_FRAME_LINE_BYTES, SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild,
+    WarmPoolKey, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
     build_logged_out_balance_report, build_sandboxed_command_for_slot, decode_utf8_lossy,
     ensure_slot_home_dir, expand_user, get_default_spawner, hash_slot_home_contents,
@@ -31,8 +31,148 @@ pub const HANDSHAKE_TIMEOUT_SECS: f64 = 30.0;
 pub const CANCEL_GRACE_SECS: f64 = 2.0;
 
 pub const VALID_OMP_EFFORTS: &[&str] = &[
-    "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+    "auto",
 ];
+
+/// Parse `omp models --json` output into normalized [`HarnessModelSpec`] items.
+pub fn parse_omp_models_json(raw: &str) -> Vec<HarnessModelSpec> {
+    let val: Value = match serde_json::from_str(raw.trim()) {
+        Ok(v) => v,
+        Err(_) => {
+            let Some(found) = raw
+                .lines()
+                .rev()
+                .map(str::trim)
+                .filter(|l| l.starts_with('{') || l.starts_with('['))
+                .find_map(|l| serde_json::from_str::<Value>(l).ok())
+            else {
+                return Vec::new();
+            };
+            found
+        }
+    };
+    let arr = val
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("chat")
+            .trim();
+        if !kind.is_empty() && !kind.eq_ignore_ascii_case("chat") {
+            continue;
+        }
+        if let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *id_counts.entry(id.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("chat")
+            .trim();
+        if !kind.is_empty() && !kind.eq_ignore_ascii_case("chat") {
+            continue;
+        }
+        let Some(base_id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let selector = obj
+            .get("selector")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let chosen_id = if id_counts
+            .get(&base_id.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            selector.unwrap_or(base_id)
+        } else {
+            base_id
+        };
+        if !seen.insert(chosen_id.to_ascii_lowercase()) {
+            continue;
+        }
+        let display_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mut reasoning_efforts = Vec::new();
+        let mut seen_eff = HashSet::new();
+        if let Some(th_arr) = obj.get("thinking").and_then(Value::as_array) {
+            for th in th_arr {
+                if let Some(norm) = th.as_str().and_then(|s| normalize_omp_effort(Some(s)))
+                    && seen_eff.insert(norm)
+                {
+                    reasoning_efforts.push(norm.to_owned());
+                }
+            }
+        }
+        if reasoning_efforts.is_empty()
+            && obj.get("reasoning").and_then(Value::as_bool) == Some(true)
+        {
+            reasoning_efforts = vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()];
+        }
+        let default_reasoning_effort = if reasoning_efforts.iter().any(|e| e == "high") {
+            Some("high".to_owned())
+        } else if reasoning_efforts.iter().any(|e| e == "medium") {
+            Some("medium".to_owned())
+        } else {
+            reasoning_efforts.last().cloned()
+        };
+        let is_default = obj.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
+        out.push(HarnessModelSpec {
+            id: chosen_id.to_owned(),
+            display_name,
+            is_default,
+            reasoning_efforts,
+            default_reasoning_effort,
+        });
+    }
+    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
+        out[0].is_default = true;
+    }
+    out
+}
 
 const STDERR_TAIL_MAX: usize = 32;
 const PREFLIGHT_TIMEOUT_SECS: f64 = 10.0;
@@ -2478,14 +2618,106 @@ impl HarnessAdapter for OmpWorkerAdapter {
         Ok(InspectedSlotAuth {
             account_fingerprint: fp,
             suggested_label: None,
-            balance: SlotBalanceReport {
-                slot_id: slot_id.to_owned(),
-                remaining_pct: 100.0,
-                reset_at: None,
-                health: SlotHealth::Ready,
-                quota_hint: None,
-            },
+            balance: SlotBalanceReport::unmeasured_ready(slot_id),
         })
+    }
+
+    fn discover_models(&self, slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
+        let Some(resolved_bin) = self.resolve_binary() else {
+            return Vec::new();
+        };
+        let raw_cmd = vec![resolved_bin, "models".to_owned(), "--json".to_owned()];
+        let mut env = scrub_child_environment(None);
+        let (launch_cmd, cwd) = if let Some(home) = slot_home {
+            let ws_root = resolve_workspaces_root(&self.cfg);
+            let accounts_root = resolve_accounts_root(&self.cfg);
+            let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
+            let Ok(cmd) = chobits_core::build_login_sandboxed_command(
+                &raw_cmd,
+                home,
+                &ws_root,
+                state_dir,
+                Some(&accounts_root),
+                self.cfg.bwrap_bin.as_deref(),
+                &self.cfg.sandbox_mask_paths,
+                Some(&self.cfg.working_dir),
+            ) else {
+                return Vec::new();
+            };
+            let home_str = home.to_string_lossy().into_owned();
+            env.insert("HOME".to_owned(), home_str.clone());
+            env.insert("OMP_HOME".to_owned(), home_str);
+            let agent_dir = home.join(".omp").join("agent");
+            if agent_dir.is_dir() {
+                let agent_dir_str = agent_dir.to_string_lossy().into_owned();
+                env.insert("OMP_CODING_AGENT_DIR".to_owned(), agent_dir_str.clone());
+                env.insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str);
+            }
+            let auth_file = agent_dir.join("auth.json");
+            if let Ok(raw_auth) = fs::read_to_string(&auth_file)
+                && let Ok(Value::Object(auth_map)) = serde_json::from_str::<Value>(&raw_auth)
+            {
+                for (prov, env_key) in [
+                    ("anthropic", "ANTHROPIC_API_KEY"),
+                    ("openai", "OPENAI_API_KEY"),
+                    ("google", "GEMINI_API_KEY"),
+                ] {
+                    if let Some(k) = auth_map
+                        .get(prov)
+                        .and_then(|v| v.get("key"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        env.insert(env_key.to_owned(), k.to_owned());
+                    }
+                }
+            }
+            (cmd, Some(home))
+        } else {
+            (raw_cmd, None)
+        };
+        let Ok(mut child) = get_default_spawner().spawn(
+            &launch_cmd,
+            cwd,
+            Some(&env),
+            Stdio::null(),
+            Stdio::piped(),
+            Stdio::null(),
+        ) else {
+            return Vec::new();
+        };
+        let stdout_handle = child.stdout.take().map(|mut s| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        terminate_child_process_group(&mut child, Duration::from_millis(300));
+                        return Vec::new();
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    terminate_child_process_group(&mut child, Duration::from_millis(300));
+                    return Vec::new();
+                }
+            }
+        };
+        if !ok {
+            return Vec::new();
+        }
+        let out_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        parse_omp_models_json(&decode_utf8_lossy(&out_bytes))
     }
 
     fn wipe_slot_credentials(&self, slot_home: &Path) -> std::result::Result<(), WorkerError> {
@@ -3565,5 +3797,23 @@ for raw in sys.stdin:
                 "stage={stage} unexpectedly spawned --no-session child: {evs:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_omp_models_json_and_persistent_effort() {
+        assert_eq!(normalize_omp_effort(Some("persistent")), Some("persistent"));
+        let raw = r#"{"models":[
+            {"provider":"google-ai-ultra","kind":"chat","id":"gemini-4-carbon","selector":"google-ai-ultra/gemini-4-carbon","name":"Gemini 4 Carbon","thinking":["low","medium","high"]},
+            {"provider":"google-ai-ultra","kind":"chat","id":"gemini-4-neon","selector":"google-ai-ultra/gemini-4-neon","name":"Gemini 4 Neon","thinking":["low","medium","high","xhigh"]},
+            {"provider":"google-ai-ultra","kind":"embedding","id":"text-embed","name":"Embed"}
+        ]}"#;
+        let models = parse_omp_models_json(raw);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-4-carbon");
+        assert!(models[0].is_default);
+        assert_eq!(models[0].reasoning_efforts, vec!["low", "medium", "high"]);
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(models[1].id, "gemini-4-neon");
+        assert_eq!(models[1].reasoning_efforts, vec!["low", "medium", "high", "xhigh"]);
     }
 }

@@ -58,6 +58,7 @@ interface SelectableCompletionItem {
   isThreadAttendee?: boolean;
   worker?: WorkerResource;
   modelId?: string;
+  modelDisplayName?: string;
   isDefaultModel?: boolean;
   effortValue?: string;
   isRecommendedEffort?: boolean;
@@ -479,11 +480,12 @@ export function useMentionCompletionWizard({
         worker?.harness ?? 'codex',
         worker?.defaultModel,
         extraModels,
+        worker?.models,
       );
       const scored = catalog
         .map((opt) => ({
           opt,
-          score: fuzzyMatchScore(q, opt.id),
+          score: bestFuzzyScore(q, [opt.id, opt.displayName]),
         }))
         .filter(
           (entry): entry is { opt: (typeof catalog)[number]; score: number } =>
@@ -495,6 +497,7 @@ export function useMentionCompletionWizard({
         key: `model:${opt.id}`,
         kind: 'model',
         modelId: opt.id,
+        modelDisplayName: opt.displayName,
         isDefaultModel: opt.isDefault,
       }));
       return {
@@ -507,8 +510,19 @@ export function useMentionCompletionWizard({
 
     // Stage 'effort'
     const worker = completion.selectedWorker ?? sortedWorkers[0] ?? null;
-    const modelId = completion.selectedModel ?? worker?.defaultModel ?? 'gpt-5.4';
-    const efforts = getThinkingEffortsForModel(worker?.harness ?? 'codex', modelId);
+    const fallbackModel =
+      getSupportedModelsForHarness(
+        worker?.harness ?? 'codex',
+        worker?.defaultModel,
+        [],
+        worker?.models,
+      )[0]?.id ?? '';
+    const modelId = completion.selectedModel ?? worker?.defaultModel ?? fallbackModel;
+    const efforts = getThinkingEffortsForModel(
+      worker?.harness ?? 'codex',
+      modelId,
+      worker?.models,
+    );
     const scored = efforts
       .map((opt) => ({
         opt,
@@ -664,12 +678,22 @@ export function useMentionCompletionWizard({
             const models = getSupportedModelsForHarness(
               w?.harness ?? 'codex',
               w?.defaultModel,
+              [],
+              w?.models,
             );
             defaultActiveKey = models[0] ? `model:${models[0].id}` : '';
           } else if (nextStage === 'effort') {
             const w = patch.selectedWorker ?? prev.selectedWorker ?? sortedWorkers[0];
-            const m = patch.selectedModel ?? prev.selectedModel ?? w?.defaultModel ?? 'gpt-5.4';
-            const efforts = getThinkingEffortsForModel(w?.harness ?? 'codex', m);
+            const fallbackModel =
+              getSupportedModelsForHarness(
+                w?.harness ?? 'codex',
+                w?.defaultModel,
+                [],
+                w?.models,
+              )[0]?.id ?? '';
+            const m =
+              patch.selectedModel ?? prev.selectedModel ?? w?.defaultModel ?? fallbackModel;
+            const efforts = getThinkingEffortsForModel(w?.harness ?? 'codex', m, w?.models);
             const rec = efforts.find((e) => e.isRecommended) ?? efforts[0];
             defaultActiveKey = rec ? `effort:${rec.value}` : '';
           } else {
@@ -1251,6 +1275,15 @@ export function MentionCompletionMenu({
     }
 
     if (item.kind === 'model' && item.modelId) {
+      const showLabel =
+        item.modelDisplayName &&
+        item.modelDisplayName.toLowerCase() !== item.modelId.toLowerCase()
+          ? item.modelDisplayName
+          : null;
+      const rightMeta = [
+        showLabel,
+        item.isDefaultModel ? t('newThreadCompletionDefaultTag') : null,
+      ].filter(Boolean);
       return (
         <button
           key={item.key}
@@ -1271,10 +1304,8 @@ export function MentionCompletionMenu({
             <span className="cb-nt-completion-mono">{item.modelId}</span>
           </span>
           <span className="cb-nt-completion-right">
-            {item.isDefaultModel ? (
-              <span className="cb-nt-completion-meta">
-                {t('newThreadCompletionDefaultTag')}
-              </span>
+            {rightMeta.length > 0 ? (
+              <span className="cb-nt-completion-meta">{rightMeta.join(' · ')}</span>
             ) : null}
             <ArrowRight size={14} aria-hidden="true" />
           </span>

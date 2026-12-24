@@ -3,9 +3,9 @@
 use crate::types::{
     AccountControlPollRequest, AccountControlPollResponse, BatchBalanceReportRequest,
     BatchBalanceReportResponse, CheckpointResponse, ClaimTurnRequest, ClaimedTurn,
-    HTTP_TIMEOUT_SECS, LoginCompleteAck, LoginCompletePayload, LoginSnapshotAck,
-    LoginSnapshotPayload, LogoutSlotAckPayload, LogoutSlotAckResponse, WorkerError,
-    decode_utf8_lossy, encode_checkpoint_json,
+    HTTP_TIMEOUT_SECS, HarnessModelsReportRequest, HarnessModelsReportResponse, LoginCompleteAck,
+    LoginCompletePayload, LoginSnapshotAck, LoginSnapshotPayload, LogoutSlotAckPayload,
+    LogoutSlotAckResponse, WorkerError, decode_utf8_lossy, encode_checkpoint_json,
 };
 use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -68,6 +68,14 @@ pub trait WorkerApi: Send + Sync {
         _req: &BatchBalanceReportRequest,
     ) -> Result<BatchBalanceReportResponse, WorkerError> {
         Ok(BatchBalanceReportResponse::default())
+    }
+
+    /// POST `/fed/v1/worker/models`.
+    fn report_harness_models(
+        &self,
+        _req: &HarnessModelsReportRequest,
+    ) -> Result<HarnessModelsReportResponse, WorkerError> {
+        Ok(HarnessModelsReportResponse::default())
     }
 }
 
@@ -243,6 +251,13 @@ impl WorkerClient {
     ) -> Result<BatchBalanceReportResponse, WorkerError> {
         <Self as WorkerApi>::report_slot_balances(self, req)
     }
+
+    pub fn report_harness_models(
+        &self,
+        req: &HarnessModelsReportRequest,
+    ) -> Result<HarnessModelsReportResponse, WorkerError> {
+        <Self as WorkerApi>::report_harness_models(self, req)
+    }
 }
 
 impl WorkerApi for WorkerClient {
@@ -402,6 +417,27 @@ impl WorkerApi for WorkerClient {
             return Ok(BatchBalanceReportResponse::default());
         }
         serde_json::from_slice::<BatchBalanceReportResponse>(&bytes).map_err(|err| {
+            WorkerError::Transient(format!("POST {path} invalid JSON response: {err}"))
+        })
+    }
+
+    fn report_harness_models(
+        &self,
+        req: &HarnessModelsReportRequest,
+    ) -> Result<HarnessModelsReportResponse, WorkerError> {
+        let path = "/fed/v1/worker/models";
+        let body_bytes = encode_checkpoint_json(req);
+        let (status, maybe_body) = self.post_account_raw(path, &body_bytes)?;
+        if status == 404 || status == 204 {
+            return Ok(HarnessModelsReportResponse::default());
+        }
+        let Some(bytes) = maybe_body else {
+            return Ok(HarnessModelsReportResponse::default());
+        };
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(HarnessModelsReportResponse::default());
+        }
+        serde_json::from_slice::<HarnessModelsReportResponse>(&bytes).map_err(|err| {
             WorkerError::Transient(format!("POST {path} invalid JSON response: {err}"))
         })
     }

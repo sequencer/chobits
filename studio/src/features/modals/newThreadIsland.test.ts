@@ -141,26 +141,86 @@ describe('newThreadIsland helpers', () => {
     expect(bestFuzzyScore('nope', ['Codex', 'Claude Code'])).toBeNull();
   });
 
-  it('resolves supported models per harness with worker defaultModel placed first', () => {
-    const codexModels = getSupportedModelsForHarness('codex', 'gpt-5.3-codex', [
-      'gpt-5.4',
+  it('resolves supported models per harness preferring live worker catalog and placing defaultModel first', () => {
+    const liveReported = [
+      {
+        id: 'gpt-6.3-astra',
+        displayName: 'GPT-6.3-Astra',
+        isDefault: true,
+        reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+        defaultReasoningEffort: 'medium',
+      },
+      {
+        id: 'gpt-6.2-sol',
+        displayName: 'GPT-6.2-Sol',
+        isDefault: false,
+        reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+        defaultReasoningEffort: 'low',
+      },
+      {
+        id: 'gpt-6-luna',
+        displayName: 'GPT-6-Luna',
+        isDefault: false,
+        reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        defaultReasoningEffort: 'medium',
+      },
+    ];
+    const codexLive = getSupportedModelsForHarness(
+      'codex',
+      undefined,
+      ['codex-custom-rtl'],
+      liveReported,
+    );
+    expect(codexLive.map((m) => m.id)).toEqual([
+      'gpt-6.3-astra',
+      'gpt-6.2-sol',
+      'gpt-6-luna',
       'codex-custom-rtl',
     ]);
-    expect(codexModels[0]).toEqual({ id: 'gpt-5.3-codex', isDefault: true });
-    expect(codexModels.map((m) => m.id)).toContain('gpt-5.4');
-    expect(codexModels.map((m) => m.id)).toContain('codex-custom-rtl');
+    expect(codexLive[0]?.isDefault).toBe(true);
+    expect(codexLive[0]?.displayName).toBe('GPT-6.3-Astra');
+
+    const codexFallback = getSupportedModelsForHarness('codex');
+    expect(codexFallback[0]?.id).toBe('gpt-6.3-astra');
+    expect(codexFallback.map((m) => m.id)).toContain('gpt-6.2-sol');
+    expect(codexFallback.map((m) => m.id)).toContain('gpt-6-luna');
+    expect(codexFallback.map((m) => m.id)).not.toContain('gpt-5.4');
 
     const claudeModels = getSupportedModelsForHarness('claude', 'claude-opus-4.5');
     expect(claudeModels[0]).toEqual({ id: 'claude-opus-4.5', isDefault: true });
     expect(claudeModels.length).toBeGreaterThanOrEqual(5);
   });
 
-  it('returns worker-valid thinking effort options tailored to each harness and model', () => {
+  it('returns worker-valid thinking effort options from live harness model metadata or fallback', () => {
+    const liveReported = [
+      {
+        id: 'gpt-6.3-astra',
+        reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+        defaultReasoningEffort: 'medium',
+      },
+      {
+        id: 'gpt-6-luna',
+        reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        defaultReasoningEffort: 'medium',
+      },
+    ];
+    const astraEfforts = getThinkingEffortsForModel('codex', 'gpt-6.3-astra', liveReported);
+    expect(astraEfforts.map((e) => e.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'ultra',
+      'persistent',
+    ]);
+    expect(astraEfforts.find((e) => e.isRecommended)?.value).toBe('medium');
+
+    const lunaEfforts = getThinkingEffortsForModel('codex', 'gpt-6-luna', liveReported);
+    expect(lunaEfforts.map((e) => e.value)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+
     const validAgy = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
-    for (const opt of getThinkingEffortsForModel('agy', 'gemini-2.5-pro')) {
-      expect(validAgy.has(opt.value)).toBe(true);
-    }
-    for (const opt of getThinkingEffortsForModel('agy', 'gemini-2.5-flash')) {
+    for (const opt of getThinkingEffortsForModel('agy', 'gemini-4-carbon-high')) {
       expect(validAgy.has(opt.value)).toBe(true);
     }
 
@@ -172,18 +232,15 @@ describe('newThreadIsland helpers', () => {
       'high',
       'xhigh',
       'max',
+      'persistent',
       'auto',
     ]);
-    for (const opt of getThinkingEffortsForModel('omp', 'gemini-2.5-pro')) {
+    for (const opt of getThinkingEffortsForModel('omp', 'gemini-4-carbon')) {
       expect(validOmp.has(opt.value)).toBe(true);
     }
-    for (const opt of getThinkingEffortsForModel('omp', 'gemini-2.5-flash')) {
+    for (const opt of getThinkingEffortsForModel('omp', 'gemini-3.5-flash-lite')) {
       expect(validOmp.has(opt.value)).toBe(true);
     }
-
-    const codexEfforts = getThinkingEffortsForModel('codex', 'gpt-5.4');
-    expect(codexEfforts.map((e) => e.value)).toEqual(['low', 'medium', 'high', 'xhigh']);
-    expect(codexEfforts.find((e) => e.isRecommended)?.value).toBe('high');
   });
 
   it('orders New Thread vs Thread Reply root @ completion groups accurately', () => {

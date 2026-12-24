@@ -193,6 +193,7 @@ fn worker_routes_inner(engine: FederationEngine) -> Router<FederationEngine> {
             "/fed/v1/worker/accounts/balance",
             post(worker_accounts_balance),
         )
+        .route("/fed/v1/worker/models", post(worker_report_models))
         .route_layer(middleware::from_fn_with_state(
             engine,
             verify_worker_token_middleware,
@@ -1813,6 +1814,14 @@ async fn worker_accounts_balance(
     Json(req): Json<WorkerBalanceBatchRequest>,
 ) -> FedResult<Json<Value>> {
     let resp = engine.worker_report_balances(req).await?;
+    Ok(Json(resp))
+}
+
+async fn worker_report_models(
+    State(engine): State<FederationEngine>,
+    Json(req): Json<crate::federation::account_pool::WorkerModelsReportRequest>,
+) -> FedResult<Json<Value>> {
+    let resp = engine.worker_report_models(req).await?;
     Ok(Json(resp))
 }
 

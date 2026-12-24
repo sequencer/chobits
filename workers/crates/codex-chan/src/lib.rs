@@ -2,15 +2,16 @@
 
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::{
-    BtwRequest, ControlKind, HarnessAdapter, InspectedSlotAuth, SlotBalanceReport, SlotHealth,
-    TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey, WarmSessionPool, WorkerConfig,
-    WorkerError, WorkerStatusEvent, build_auth_expired_balance_report,
-    build_exhausted_balance_report, build_logged_out_balance_report,
-    build_sandboxed_command_for_slot, codex_sandbox_for_permission, ensure_slot_home_dir,
-    get_default_spawner, hash_slot_home_contents, inspect_codex_auth_json, is_auth_expired_error,
-    is_rate_limit_error, make_status_event, parse_codex_rate_limits, resolve_accounts_root,
-    resolve_slot_home, resolve_workspaces_root, scrub_child_environment, sha256_hex,
-    slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
+    BtwRequest, ControlKind, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth,
+    SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild, WarmPoolKey,
+    WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
+    build_auth_expired_balance_report, build_exhausted_balance_report,
+    build_logged_out_balance_report, build_sandboxed_command_for_slot,
+    codex_sandbox_for_permission, ensure_slot_home_dir, get_default_spawner,
+    hash_slot_home_contents, inspect_codex_auth_json, is_auth_expired_error, is_rate_limit_error,
+    make_status_event, merge_codex_rate_limit_snapshots, parse_codex_rate_limits,
+    resolve_accounts_root, resolve_slot_home, resolve_workspaces_root, scrub_child_environment,
+    sha256_hex, slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
     validate_slot_id, which, wipe_dir_contents_safe,
 };
 use regex::Regex;
@@ -991,6 +992,85 @@ pub fn mcp_config_args_from_raw(
     Ok(args)
 }
 
+/// Parse a Codex `model/list` JSON-RPC result object into normalized [`HarnessModelSpec`] items
+/// and an optional pagination `nextCursor`.
+pub fn parse_codex_model_list_result(res: &Value) -> (Vec<HarnessModelSpec>, Option<String>) {
+    let container = res.get("result").unwrap_or(res);
+    let Some(arr) = container.get("data").and_then(Value::as_array) else {
+        return (Vec::new(), None);
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let id = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(id_str) = id else {
+            continue;
+        };
+        if !seen.insert(id_str.to_ascii_lowercase()) {
+            continue;
+        }
+        let display_name = obj
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let is_default = obj.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
+        let mut reasoning_efforts = Vec::new();
+        let mut seen_efforts = HashSet::new();
+        if let Some(eff_arr) = obj.get("supportedReasoningEfforts").and_then(Value::as_array) {
+            for eff_item in eff_arr {
+                let raw_eff = eff_item
+                    .as_str()
+                    .or_else(|| {
+                        eff_item
+                            .as_object()
+                            .and_then(|o| o.get("reasoningEffort"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(eff) = raw_eff
+                    && seen_efforts.insert(eff.to_ascii_lowercase())
+                {
+                    reasoning_efforts.push(eff.to_owned());
+                }
+            }
+        }
+        let default_reasoning_effort = obj
+            .get("defaultReasoningEffort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        out.push(HarnessModelSpec {
+            id: id_str.to_owned(),
+            display_name,
+            is_default,
+            reasoning_efforts,
+            default_reasoning_effort,
+        });
+    }
+    let next_cursor = container
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    (out, next_cursor)
+}
+
 /// v2 `HarnessAdapter` for `codex app-server --listen stdio://`.
 pub struct CodexWorkerAdapter {
     pub cfg: WorkerConfig,
@@ -1000,6 +1080,7 @@ pub struct CodexWorkerAdapter {
     pub approval_policy: String,
     warm_pool: Option<Arc<WarmSessionPool<CodexAppServerProcess>>>,
     active_aborts: Mutex<HashMap<String, (Option<String>, AbortCallback)>>,
+    rate_limit_snapshots: Mutex<HashMap<String, Value>>,
     #[cfg(test)]
     env_override: Mutex<Option<HashMap<String, String>>>,
 }
@@ -1046,6 +1127,7 @@ impl CodexWorkerAdapter {
             approval_policy: policy,
             warm_pool: pool,
             active_aborts: Mutex::new(HashMap::new()),
+            rate_limit_snapshots: Mutex::new(HashMap::new()),
             #[cfg(test)]
             env_override: Mutex::new(None),
         })
@@ -1110,19 +1192,131 @@ impl CodexWorkerAdapter {
         }
     }
 
-    fn maybe_report_rate_limits(ctx: &TurnContext, msg: &Value) {
+    fn merge_and_parse_slot_rate_limits(&self, slot_id: &str, msg: &Value) -> Option<SlotBalanceReport> {
+        let _ = parse_codex_rate_limits(msg)?;
+        let merged = {
+            let mut map = lock_unpoisoned(&self.rate_limit_snapshots);
+            let entry = map
+                .entry(slot_id.to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            merge_codex_rate_limit_snapshots(entry, msg);
+            entry.clone()
+        };
+        let parsed = parse_codex_rate_limits(&merged).or_else(|| parse_codex_rate_limits(msg))?;
+        Some(SlotBalanceReport {
+            slot_id: slot_id.to_owned(),
+            remaining_pct: parsed.remaining_pct,
+            reset_at: parsed.reset_at,
+            health: parsed.health,
+            quota_hint: parsed.quota_hint,
+            measured: true,
+        })
+    }
+
+    fn maybe_report_rate_limits(&self, ctx: &TurnContext, msg: &Value) {
         let Some(slot_id) = ctx.account_slot_id.as_deref() else {
             return;
         };
-        if let Some(parsed) = parse_codex_rate_limits(msg) {
-            ctx.report_slot_balance(SlotBalanceReport {
-                slot_id: slot_id.to_owned(),
-                remaining_pct: parsed.remaining_pct,
-                reset_at: parsed.reset_at,
-                health: parsed.health,
-                quota_hint: parsed.quota_hint,
-            });
+        if let Some(report) = self.merge_and_parse_slot_rate_limits(slot_id, msg) {
+            ctx.report_slot_balance(report);
         }
+    }
+
+    fn spawn_probe_app_server(
+        &self,
+        slot_home: Option<&Path>,
+    ) -> Result<CodexAppServerProcess, WorkerError> {
+        let resolved_bin = self.resolve_binary().ok_or_else(|| {
+            WorkerError::Preflight(format!("codex binary not found: {}", self.codex_bin))
+        })?;
+        let raw_cmd = vec![
+            resolved_bin,
+            "app-server".to_owned(),
+            "--listen".to_owned(),
+            "stdio://".to_owned(),
+        ];
+        let mut env = scrub_child_environment(None);
+        let (launch_cmd, cwd) = if let Some(home) = slot_home {
+            let ws_root = resolve_workspaces_root(&self.cfg);
+            let accounts_root = resolve_accounts_root(&self.cfg);
+            let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
+            let cmd = chobits_core::build_login_sandboxed_command(
+                &raw_cmd,
+                home,
+                &ws_root,
+                state_dir,
+                Some(&accounts_root),
+                self.cfg.bwrap_bin.as_deref(),
+                &self.cfg.sandbox_mask_paths,
+                Some(&self.cfg.working_dir),
+            )?;
+            env.insert(
+                "CODEX_HOME".to_owned(),
+                home.to_string_lossy().into_owned(),
+            );
+            env.remove("OPENAI_API_KEY");
+            (cmd, Some(home))
+        } else {
+            (raw_cmd, None)
+        };
+        let child = get_default_spawner()
+            .spawn(
+                &launch_cmd,
+                cwd,
+                Some(&env),
+                Stdio::piped(),
+                Stdio::piped(),
+                Stdio::piped(),
+            )
+            .map_err(|err| WorkerError::Transient(format!("Failed to spawn Codex probe: {err}")))?;
+        let proc = CodexAppServerProcess::new(child);
+        let init_params = serde_json::to_value(InitializeParams {
+            client_info: ClientInfo {
+                name: "codex-chan-probe",
+                version: "2.0.0",
+            },
+        })
+        .map_err(|e| WorkerError::Transient(e.to_string()))?;
+        if let Err(err) = proc.rpc("initialize", &init_params, Duration::from_millis(2500)) {
+            proc.close();
+            return Err(WorkerError::Transient(err.to_string()));
+        }
+        if let Err(err) = proc.send(&json!({ "method": "initialized" })) {
+            proc.close();
+            return Err(WorkerError::Transient(err));
+        }
+        proc.set_initialized(true);
+        Ok(proc)
+    }
+
+    fn probe_slot_live_rate_limits(
+        &self,
+        slot_home: &Path,
+        slot_id: &str,
+    ) -> Option<SlotBalanceReport> {
+        // Pure API-key slots (`{"OPENAI_API_KEY": ...}` without OAuth tokens) don't have ChatGPT rate-limit buckets.
+        let auth_path = slot_home.join("auth.json");
+        if let Ok(raw) = std::fs::read(&auth_path)
+            && let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&raw)
+            && root.get("tokens").is_none()
+            && root.get("id_token").is_none()
+            && root.get("access_token").is_none()
+            && root
+                .get("OPENAI_API_KEY")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return None;
+        }
+        let proc = self.spawn_probe_app_server(Some(slot_home)).ok()?;
+        let res = proc.rpc(
+            "account/rateLimits/read",
+            &json!({ "excludeResetCreditDetails": true }),
+            Duration::from_millis(2500),
+        );
+        proc.close();
+        let val = res.ok()?;
+        self.merge_and_parse_slot_rate_limits(slot_id, &val)
     }
 
     fn resolve_binary(&self) -> Option<String> {
@@ -1716,6 +1910,18 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 turn_params.insert("effort".to_owned(), Value::String(effort.clone()));
             }
 
+            let rate_limit_rpc_id_json = if ctx.account_slot_id.is_some() {
+                let rl_id = child.next_rpc_id();
+                let _ = child.send(&json!({
+                    "id": rl_id,
+                    "method": "account/rateLimits/read",
+                    "params": { "excludeResetCreditDetails": true },
+                }));
+                Some(json!(rl_id))
+            } else {
+                None
+            };
+
             let turn_rpc_id = child.next_rpc_id();
             if let Err(err) = child.send(&json!({
                 "id": turn_rpc_id,
@@ -1870,7 +2076,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         continue;
                     }
                     let params = msg.get("params").unwrap_or(&empty_obj);
-                    Self::maybe_report_rate_limits(ctx, &msg);
+                    self.maybe_report_rate_limits(ctx, &msg);
                     if let Some(tid_val) = params.get("threadId").filter(|v| !v.is_null())
                         && tid_val.as_str() != Some(thread_id.as_str())
                     {
@@ -1944,6 +2150,11 @@ impl HarnessAdapter for CodexWorkerAdapter {
                             break;
                         }
                         _ => {}
+                    }
+                } else if rate_limit_rpc_id_json.as_ref().is_some_and(|id| msg.get("id") == Some(id))
+                {
+                    if let Some(res) = msg.get("result") {
+                        self.maybe_report_rate_limits(ctx, res);
                     }
                 } else if msg.get("id") == Some(&turn_rpc_id_json)
                     && let Some(err) = msg.get("error").filter(|e| !e.is_null())
@@ -2142,6 +2353,18 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 turn_params.insert("effort".to_owned(), Value::String(effort.clone()));
             }
 
+            let rate_limit_rpc_id_json = if ctx.account_slot_id.is_some() {
+                let rl_id = child.next_rpc_id();
+                let _ = child.send(&json!({
+                    "id": rl_id,
+                    "method": "account/rateLimits/read",
+                    "params": { "excludeResetCreditDetails": true },
+                }));
+                Some(json!(rl_id))
+            } else {
+                None
+            };
+
             let turn_rpc_id = child.next_rpc_id();
             if let Err(err) = child.send(&json!({
                 "id": turn_rpc_id,
@@ -2246,7 +2469,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                         continue;
                     }
                     let params = msg.get("params").unwrap_or(&empty_obj);
-                    Self::maybe_report_rate_limits(ctx, &msg);
+                    self.maybe_report_rate_limits(ctx, &msg);
                     if let Some(tid_val) = params.get("threadId").filter(|v| !v.is_null())
                         && tid_val.as_str() != Some(ephemeral_tid.as_str())
                     {
@@ -2310,6 +2533,11 @@ impl HarnessAdapter for CodexWorkerAdapter {
                             break;
                         }
                         _ => {}
+                    }
+                } else if rate_limit_rpc_id_json.as_ref().is_some_and(|id| msg.get("id") == Some(id))
+                {
+                    if let Some(res) = msg.get("result") {
+                        self.maybe_report_rate_limits(ctx, res);
                     }
                 } else if msg.get("id") == Some(&turn_rpc_id_json)
                     && let Some(err) = msg.get("error").filter(|e| !e.is_null())
@@ -2504,16 +2732,13 @@ impl HarnessAdapter for CodexWorkerAdapter {
     ) -> Result<InspectedSlotAuth, WorkerError> {
         let auth_path = slot_home.join("auth.json");
         if let Some((fp, suggested_label)) = inspect_codex_auth_json(&auth_path) {
+            let balance = self
+                .probe_slot_live_rate_limits(slot_home, slot_id)
+                .unwrap_or_else(|| SlotBalanceReport::unmeasured_ready(slot_id));
             return Ok(InspectedSlotAuth {
                 account_fingerprint: fp,
                 suggested_label,
-                balance: SlotBalanceReport {
-                    slot_id: slot_id.to_owned(),
-                    remaining_pct: 100.0,
-                    reset_at: None,
-                    health: SlotHealth::Ready,
-                    quota_hint: None,
-                },
+                balance,
             });
         }
 
@@ -2527,17 +2752,51 @@ impl HarnessAdapter for CodexWorkerAdapter {
 
         let fp = hash_slot_home_contents(slot_home, "codex")
             .unwrap_or_else(|| sha256_hex(&format!("codex:slot:{slot_id}")));
+        let balance = self
+            .probe_slot_live_rate_limits(slot_home, slot_id)
+            .unwrap_or_else(|| SlotBalanceReport::unmeasured_ready(slot_id));
         Ok(InspectedSlotAuth {
             account_fingerprint: fp,
             suggested_label: None,
-            balance: SlotBalanceReport {
-                slot_id: slot_id.to_owned(),
-                remaining_pct: 100.0,
-                reset_at: None,
-                health: SlotHealth::Ready,
-                quota_hint: None,
-            },
+            balance,
         })
+    }
+
+    fn discover_models(&self, slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
+        let Ok(proc) = self.spawn_probe_app_server(slot_home) else {
+            return Vec::new();
+        };
+        let mut all_models = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..5 {
+            let mut params = Map::new();
+            if let Some(c) = cursor.take() {
+                params.insert("cursor".to_owned(), Value::String(c));
+            }
+            let Ok(res) = proc.rpc(
+                "model/list",
+                &Value::Object(params),
+                Duration::from_secs(4),
+            ) else {
+                break;
+            };
+            let (batch, next) = parse_codex_model_list_result(&res);
+            for m in batch {
+                if seen.insert(m.id.to_ascii_lowercase()) {
+                    all_models.push(m);
+                }
+            }
+            match next {
+                Some(nc) => cursor = Some(nc),
+                None => break,
+            }
+        }
+        proc.close();
+        if !all_models.is_empty() && !all_models.iter().any(|m| m.is_default) {
+            all_models[0].is_default = true;
+        }
+        all_models
     }
 
     fn wipe_slot_credentials(&self, slot_home: &Path) -> Result<(), WorkerError> {
@@ -2545,6 +2804,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
     }
 
     fn on_slot_logged_out(&self, slot_id: &str) {
+        lock_unpoisoned(&self.rate_limit_snapshots).remove(slot_id);
         if let Some(pool) = &self.warm_pool {
             pool.evict_slot(slot_id);
         }
@@ -2562,6 +2822,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chobits_core::SlotHealth;
     use chobits_core::checkpoint::CheckpointerOptions;
     use chobits_core::runtime::execute_claimed_attempt;
     use chobits_core::{
@@ -4379,5 +4640,201 @@ for line in sys.stdin:
         let bals_m = api.balances();
         assert_eq!(bals_m.len(), 1);
         assert_eq!(bals_m[0].reports[0].health, SlotHealth::LoggedOut);
+    }
+
+    #[test]
+    fn test_codex_live_rate_limits_read_sparse_merge_and_model_discovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let slot_id = "slot-live-14";
+        let slot_home = root.join("accounts").join("codex").join(slot_id).join("home");
+        fs::create_dir_all(&slot_home).unwrap();
+        // Write valid OAuth-style auth.json
+        fs::write(
+            slot_home.join("auth.json"),
+            r#"{"tokens":{"id_token":"eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyLTE0IiwiZW1haWwiOiJhbGljZUBleGFtcGxlLmNvbSJ9.sig","access_token":"tok"}}"#,
+        )
+        .unwrap();
+
+        let py = chobits_core::which("python3")
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "/usr/bin/env python3".to_owned());
+        let fake_live = root.join("fake_codex_live.py");
+        fs::write(
+            &fake_live,
+            format!(
+                r#"#!{py}
+import json, sys
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    m = json.loads(line)
+    meth = m.get("method")
+    rid = m.get("id")
+    if meth == "initialize":
+        send({{"id": rid, "result": {{}}}})
+    elif meth == "account/rateLimits/read":
+        send({{
+            "id": rid,
+            "result": {{
+                "ordinaryUsageAllowed": True,
+                "rateLimits": {{
+                    "limitId": "codex",
+                    "primary": {{"usedPercent": 20.0, "windowDurationMins": 300, "resetsAt": 1798056000}},
+                    "secondary": {{"usedPercent": 86.0, "windowDurationMins": 10080, "resetsAt": 1798321866}},
+                }},
+                "rateLimitsByLimitId": {{
+                    "codex": {{
+                        "limitId": "codex",
+                        "primary": {{"usedPercent": 20.0, "windowDurationMins": 300, "resetsAt": 1798056000}},
+                        "secondary": {{"usedPercent": 86.0, "windowDurationMins": 10080, "resetsAt": 1798321866}},
+                    }}
+                }}
+            }}
+        }})
+    elif meth == "model/list":
+        send({{
+            "id": rid,
+            "result": {{
+                "data": [
+                    {{
+                        "id": "gpt-6.3-astra",
+                        "model": "gpt-6.3-astra",
+                        "displayName": "GPT-6.3-Astra",
+                        "hidden": False,
+                        "isDefault": True,
+                        "defaultReasoningEffort": "medium",
+                        "supportedReasoningEfforts": [
+                            {{"reasoningEffort": "low", "description": "Fast"}},
+                            {{"reasoningEffort": "medium", "description": "Balanced"}},
+                            {{"reasoningEffort": "high", "description": "Deep"}},
+                            {{"reasoningEffort": "xhigh", "description": "Extra"}},
+                            {{"reasoningEffort": "max", "description": "Max"}},
+                            {{"reasoningEffort": "ultra", "description": "Ultra"}},
+                            {{"reasoningEffort": "persistent", "description": "Persistent"}}
+                        ]
+                    }},
+                    {{
+                        "id": "gpt-6-luna",
+                        "model": "gpt-6-luna",
+                        "displayName": "GPT-6-Luna",
+                        "hidden": False,
+                        "isDefault": False,
+                        "defaultReasoningEffort": "medium",
+                        "supportedReasoningEfforts": [
+                            {{"reasoningEffort": "low", "description": "Fast"}},
+                            {{"reasoningEffort": "medium", "description": "Balanced"}},
+                            {{"reasoningEffort": "high", "description": "Deep"}},
+                            {{"reasoningEffort": "xhigh", "description": "Extra"}},
+                            {{"reasoningEffort": "max", "description": "Max"}}
+                        ]
+                    }},
+                    {{
+                        "id": "internal-hidden",
+                        "model": "internal-hidden",
+                        "displayName": "Hidden",
+                        "hidden": True,
+                        "isDefault": False,
+                        "defaultReasoningEffort": "low",
+                        "supportedReasoningEfforts": []
+                    }}
+                ],
+                "nextCursor": None
+            }}
+        }})
+    elif meth == "thread/start":
+        send({{"id": rid, "result": {{"thread": {{"id": "thr-live-1"}}}}}})
+    elif meth == "turn/start":
+        tid = m["params"]["threadId"]
+        send({{"method": "turn/started", "params": {{"threadId": tid, "turn": {{"id": "turn-live-1"}}}}}})
+        # Sparse rolling update only sends primary (usedPercent: 30 -> 70% left), preserving secondary (14% left)!
+        send({{"method": "account/rateLimits/updated", "params": {{"rateLimits": {{"primary": {{"usedPercent": 30.0, "windowDurationMins": 300}}}}}}}})
+        send({{"method": "item/completed", "params": {{"threadId": tid, "item": {{"type": "agentMessage", "text": "live-ok"}}}}}})
+        send({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": "turn-live-1", "status": "completed"}}}}}})
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_live, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:0");
+        cfg.state_dir = Some(root.to_string_lossy().into_owned());
+        cfg.workspaces_dir = Some(root.join("ws").to_string_lossy().into_owned());
+
+        let adapter = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_live.to_string_lossy().into_owned(),
+                "never",
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+
+        // 1. verify_and_inspect_slot actively reads 14% left via account/rateLimits/read (measured = true)
+        let inspected = adapter.verify_and_inspect_slot(&slot_home, slot_id).unwrap();
+        assert!(inspected.balance.measured);
+        assert!((inspected.balance.remaining_pct - 14.0).abs() < 0.1);
+        assert_eq!(inspected.balance.health, SlotHealth::Ready);
+        assert_eq!(
+            inspected.balance.quota_hint.as_deref(),
+            Some("5h: 80% left · 7d: 14% left")
+        );
+
+        // 2. discover_models queries model/list, filters hidden models, and extracts real efforts
+        let models = adapter.discover_models(Some(&slot_home));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gpt-6.3-astra");
+        assert!(models[0].is_default);
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            models[0].reasoning_efforts,
+            vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        );
+        assert_eq!(models[1].id, "gpt-6-luna");
+        assert_eq!(
+            models[1].reasoning_efforts,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+
+        // 3. During turn, sparse account/rateLimits/updated merges with secondary (14% left) instead of jumping to 70%!
+        let api = RecordingApi::new();
+        let mut turn = sample_claimed_turn(
+            "t-live-1",
+            "att-live-1",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "",
+            "",
+            "workspace-write",
+            json!({}),
+            Some("gpt-6.3-astra"),
+            "hello",
+        );
+        turn.account_slot_id = Some(slot_id.to_owned());
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn,
+            adapter,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+
+        let bals = api.balances();
+        assert!(!bals.is_empty());
+        let last_rep = &bals.last().unwrap().reports[0];
+        assert!(last_rep.measured);
+        assert!((last_rep.remaining_pct - 14.0).abs() < 0.1);
+        assert_eq!(
+            last_rep.quota_hint.as_deref(),
+            Some("5h: 70% left · 7d: 14% left")
+        );
     }
 }

@@ -711,6 +711,10 @@ impl SlotHealth {
     }
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlotBalanceReport {
     pub slot_id: String,
@@ -720,6 +724,52 @@ pub struct SlotBalanceReport {
     pub health: SlotHealth,
     #[serde(default)]
     pub quota_hint: Option<String>,
+    /// `true` when `remaining_pct` comes from a live upstream quota/error observation;
+    /// `false` when only local credential presence was verified (must not clobber measured quota).
+    #[serde(default = "default_true_bool")]
+    pub measured: bool,
+}
+
+impl SlotBalanceReport {
+    pub fn unmeasured_ready(slot_id: impl Into<String>) -> Self {
+        Self {
+            slot_id: slot_id.into(),
+            remaining_pct: 100.0,
+            reset_at: None,
+            health: SlotHealth::Ready,
+            quota_hint: None,
+            measured: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModelSpec {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModelsReportRequest {
+    pub worker_id: String,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    pub models: Vec<HarnessModelSpec>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModelsReportResponse {
+    #[serde(default)]
+    pub updated: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

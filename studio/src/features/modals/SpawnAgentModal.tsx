@@ -11,6 +11,10 @@ import { parseIdentityAddress } from '../../api/wakePlan';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import type { SpawnAgentInput, WorkerAccountSlot, WorkerResource } from '../../types/models';
+import {
+  getSupportedModelsForHarness,
+  getThinkingEffortsForModel,
+} from './newThreadIsland';
 import './modals.scss';
 
 export function getMatchingWorkerAccountSlots(
@@ -78,6 +82,27 @@ export function SpawnAgentFields({
   const readyAllowedCount = useMemo(
     () => matchingSlots.filter(isSlotSelectableForSpawn).length,
     [matchingSlots],
+  );
+  const supportedModels = useMemo(
+    () =>
+      getSupportedModelsForHarness(
+        selectedWorker?.harness ?? 'codex',
+        selectedWorker?.defaultModel,
+        [],
+        selectedWorker?.models,
+      ),
+    [selectedWorker],
+  );
+  const effectiveModelForEffort =
+    model.trim() || selectedWorker?.defaultModel || supportedModels[0]?.id || '';
+  const effortOptions = useMemo(
+    () =>
+      getThinkingEffortsForModel(
+        selectedWorker?.harness ?? 'codex',
+        effectiveModelForEffort,
+        selectedWorker?.models,
+      ),
+    [effectiveModelForEffort, selectedWorker],
   );
 
   const getSlotDisabledReason = (slot: WorkerAccountSlot): string | null => {
@@ -174,14 +199,26 @@ export function SpawnAgentFields({
       />
 
       <div className="cb-spawn-two-col">
-        <TextInput
-          id={`${uid}-model`}
-          size="sm"
-          labelText={`${t('spawnAgentModelLabel')} ${t('optionalTag')}`}
-          value={model}
-          onChange={(e) => onModelChange(e.target.value)}
-          placeholder={selectedWorker?.defaultModel ?? t('spawnAgentModelPlaceholder')}
-        />
+        <div>
+          <TextInput
+            id={`${uid}-model`}
+            list={`${uid}-model-list`}
+            size="sm"
+            labelText={`${t('spawnAgentModelLabel')} ${t('optionalTag')}`}
+            value={model}
+            onChange={(e) => onModelChange(e.target.value)}
+            placeholder={
+              selectedWorker?.defaultModel ??
+              supportedModels[0]?.id ??
+              t('spawnAgentModelPlaceholder')
+            }
+          />
+          <datalist id={`${uid}-model-list`}>
+            {supportedModels.map((opt) => (
+              <option key={opt.id} value={opt.id} label={opt.displayName ?? opt.id} />
+            ))}
+          </datalist>
+        </div>
 
         <Select
           id={`${uid}-effort`}
@@ -191,9 +228,13 @@ export function SpawnAgentFields({
           onChange={(e) => onReasoningEffortChange(e.target.value)}
         >
           <SelectItem value="" text={t('spawnAgentEffortDefault')} />
-          <SelectItem value="low" text="low" />
-          <SelectItem value="medium" text="medium" />
-          <SelectItem value="high" text="high" />
+          {effortOptions.map((opt) => (
+            <SelectItem key={opt.value} value={opt.value} text={opt.value} />
+          ))}
+          {reasoningEffort &&
+          !effortOptions.some((opt) => opt.value === reasoningEffort) ? (
+            <SelectItem value={reasoningEffort} text={reasoningEffort} />
+          ) : null}
         </Select>
       </div>
 

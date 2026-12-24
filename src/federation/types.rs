@@ -1261,6 +1261,21 @@ pub struct SignedPeerPairAck {
     pub signature_b64: String,
 }
 
+/// Normalized model entry discovered from a live worker harness (`model/list`, `omp models --json`, `agy models`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModelSpec {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+}
+
 /// Unsigned peer worker account slot sync payload signed under `"chobits/slot-sync/v2"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerSlotSyncPayload {
@@ -1281,6 +1296,10 @@ pub struct PeerSlotSyncPayload {
     pub reset_at: Option<String>,
     #[serde(default)]
     pub quota_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<HarnessModelSpec>,
     pub issued_at: DateTime<Utc>,
 }
 

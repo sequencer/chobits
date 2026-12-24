@@ -6,11 +6,12 @@ use crate::federation::crypto::{
     attachments_hash, canonical_hash, extract_raw_json_member, recipients_hash,
     verify_signed_peer_slot_sync_verbatim,
 };
-use crate::federation::db::{dt_to_ms, to_json};
+use crate::federation::db::{dt_to_ms, parse_json, to_json};
+use crate::federation::directory::UpsertDirectoryResource;
 use crate::federation::peering::is_share_policy_currently_active;
 use crate::federation::types::{
-    Actor, Address, ENVELOPE_VERSION, FedError, FedResult, PeerSlotSyncPayload, SignedPeerSlotSync,
-    is_valid_lowercase_uuid, same_account_id,
+    Actor, Address, CorrespondentKind, ENVELOPE_VERSION, FedError, FedResult, HarnessModelSpec,
+    PeerSlotSyncPayload, SignedPeerSlotSync, is_valid_lowercase_uuid, same_account_id,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -258,6 +259,10 @@ pub struct WorkerLoginSnapshotResponse {
     pub cancel_requested: bool,
 }
 
+fn default_measured_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotBalanceReport {
     pub slot_id: String,
@@ -267,6 +272,19 @@ pub struct SlotBalanceReport {
     pub health: String,
     #[serde(default)]
     pub quota_hint: Option<String>,
+    #[serde(default = "default_measured_true")]
+    pub measured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerModelsReportRequest {
+    #[serde(default)]
+    pub worker_id: String,
+    pub harness: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub models: Vec<HarnessModelSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -627,6 +645,7 @@ struct AccountPoolInner {
     sessions: HashMap<String, LoginSessionState>,
     commands_by_harness: HashMap<String, VecDeque<WorkerAccountCommand>>,
     notifiers_by_harness: HashMap<String, Arc<Notify>>,
+    models_by_harness: HashMap<String, (Option<String>, Vec<HarnessModelSpec>)>,
 }
 
 #[derive(Default)]
@@ -651,6 +670,29 @@ impl AccountPoolRuntime {
             .entry(key)
             .or_insert_with(|| Arc::new(Notify::new()))
             .clone()
+    }
+
+    pub(crate) fn set_harness_models(
+        &self,
+        harness: &str,
+        default_model: Option<String>,
+        models: Vec<HarnessModelSpec>,
+    ) {
+        let key = Self::harness_key(harness);
+        if key.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.models_by_harness.insert(key, (default_model, models));
+    }
+
+    pub(crate) fn harness_models(
+        &self,
+        harness: &str,
+    ) -> Option<(Option<String>, Vec<HarnessModelSpec>)> {
+        let key = Self::harness_key(harness);
+        let inner = self.inner.lock().unwrap();
+        inner.models_by_harness.get(&key).cloned()
     }
 
     fn enqueue_command(&self, harness: &str, cmd: WorkerAccountCommand) {
@@ -3048,6 +3090,7 @@ impl FederationEngine {
         let now_str = dt_to_iso(now);
 
         let balance = req.balance.as_ref();
+        let balance_measured = balance.is_some_and(|b| b.measured);
         let remaining_pct = balance
             .map(|b| b.remaining_pct.clamp(0.0, 100.0))
             .unwrap_or(100.0);
@@ -3130,28 +3173,48 @@ impl FederationEngine {
         }
 
         if snapshot.is_relogin {
-            sqlx::query(
-                "UPDATE fed_worker_accounts
-                 SET label = $3,
-                     account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
-                     health = $5,
-                     remaining_pct = $6,
-                     reset_at = $7,
-                     quota_hint = $8,
-                     updated_at = $9
-                 WHERE site_id = $1 AND id = $2",
-            )
-            .bind(self.site_id())
-            .bind(&snapshot.target_slot_id)
-            .bind(&final_label)
-            .bind(&fingerprint)
-            .bind(&health)
-            .bind(remaining_pct)
-            .bind(&reset_at)
-            .bind(&quota_hint)
-            .bind(&now_str)
-            .execute(&mut *tx)
-            .await?;
+            if balance_measured || health != "ready" {
+                sqlx::query(
+                    "UPDATE fed_worker_accounts
+                     SET label = $3,
+                         account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
+                         health = $5,
+                         remaining_pct = $6,
+                         reset_at = $7,
+                         quota_hint = $8,
+                         updated_at = $9
+                     WHERE site_id = $1 AND id = $2",
+                )
+                .bind(self.site_id())
+                .bind(&snapshot.target_slot_id)
+                .bind(&final_label)
+                .bind(&fingerprint)
+                .bind(&health)
+                .bind(remaining_pct)
+                .bind(&reset_at)
+                .bind(&quota_hint)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                // Unmeasured relogin: recover from auth_expired/logged_out without wiping an active measured balance.
+                sqlx::query(
+                    "UPDATE fed_worker_accounts
+                     SET label = $3,
+                         account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
+                         health = CASE WHEN health IN ('auth_expired', 'logged_out') THEN 'ready' ELSE health END,
+                         remaining_pct = CASE WHEN health IN ('auth_expired', 'logged_out') AND remaining_pct <= 0.0 THEN 100.0 ELSE remaining_pct END,
+                         updated_at = $5
+                     WHERE site_id = $1 AND id = $2",
+                )
+                .bind(self.site_id())
+                .bind(&snapshot.target_slot_id)
+                .bind(&final_label)
+                .bind(&fingerprint)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+            }
         } else {
             let init_policy = snapshot
                 .initial_local_policy
@@ -3289,7 +3352,8 @@ impl FederationEngine {
             return Err(FedError::BadRequest("harness must not be empty".into()));
         }
 
-        let now_str = now_iso();
+        let now_dt = Utc::now();
+        let now_str = dt_to_iso(now_dt);
         let mut updated: usize = 0;
         let mut sync_targets: Vec<(WorkerAccountRow, Vec<SlotPeerDelegationDto>)> = Vec::new();
 
@@ -3299,6 +3363,67 @@ impl FederationEngine {
             if !is_valid_slot_health(health) || health == "logged_out" {
                 continue;
             }
+            let slot_id = rep.slot_id.trim();
+            if !rep.measured && health == "ready" {
+                // Local credential-only probe (`measured = false`): never clobber a known
+                // measured percentage or an active `exhausted` cooldown whose `reset_at` has not passed.
+                let Some(existing) = self.load_worker_account_row_tx(&mut tx, slot_id).await? else {
+                    continue;
+                };
+                if existing.origin_site != self.site_id()
+                    || !existing.harness.eq_ignore_ascii_case(harness)
+                    || existing.health == "logged_out"
+                {
+                    continue;
+                }
+                let cooldown_expired = existing.health == "exhausted"
+                    && existing
+                        .reset_at
+                        .as_deref()
+                        .and_then(|r| DateTime::parse_from_rfc3339(r).ok())
+                        .is_some_and(|dt| dt.with_timezone(&Utc) <= now_dt);
+                if existing.health != "auth_expired" && !cooldown_expired {
+                    continue;
+                }
+                let restored_pct = if cooldown_expired || existing.remaining_pct <= 0.0 {
+                    100.0
+                } else {
+                    existing.remaining_pct.clamp(0.0, 100.0)
+                };
+                let restored_reset = if cooldown_expired {
+                    None
+                } else {
+                    existing.reset_at.clone()
+                };
+                let res = sqlx::query(
+                    "UPDATE fed_worker_accounts
+                     SET remaining_pct = $3,
+                         reset_at = $4,
+                         health = 'ready',
+                         updated_at = $5
+                     WHERE site_id = $1 AND origin_site = $1 AND id = $2 AND health <> 'logged_out'",
+                )
+                .bind(self.site_id())
+                .bind(slot_id)
+                .bind(restored_pct)
+                .bind(&restored_reset)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+                if res.rows_affected() > 0 {
+                    updated += 1;
+                    if let Some(slot) = self.load_worker_account_row_tx(&mut tx, slot_id).await?
+                        && slot.external_policy == "share_control"
+                    {
+                        let delegs = self.load_slot_delegations_tx(&mut tx, &slot.id).await?;
+                        if !delegs.is_empty() {
+                            sync_targets.push((slot, delegs));
+                        }
+                    }
+                }
+                continue;
+            }
+
             let pct = rep.remaining_pct.clamp(0.0, 100.0);
             let res = sqlx::query(
                 "UPDATE fed_worker_accounts
@@ -3314,7 +3439,7 @@ impl FederationEngine {
                    AND health <> 'logged_out'",
             )
             .bind(self.site_id())
-            .bind(rep.slot_id.trim())
+            .bind(slot_id)
             .bind(pct)
             .bind(&rep.reset_at)
             .bind(health)
@@ -3363,6 +3488,186 @@ impl FederationEngine {
         Ok(json!({ "updated": updated }))
     }
 
+    pub async fn worker_report_models(&self, req: WorkerModelsReportRequest) -> FedResult<Value> {
+        let harness = req.harness.trim();
+        if harness.is_empty() {
+            return Err(FedError::BadRequest("harness must not be empty".into()));
+        }
+
+        let mut sanitized_models: Vec<HarnessModelSpec> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for m in req.models {
+            let id = m.id.trim();
+            if id.is_empty()
+                || id.len() > 256
+                || id.chars().any(|c| c.is_ascii_control() || c.is_whitespace())
+            {
+                continue;
+            }
+            if !seen_ids.insert(id.to_ascii_lowercase()) {
+                continue;
+            }
+            let display_name = m
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .map(ToOwned::to_owned);
+            let mut efforts = Vec::new();
+            let mut seen_eff = HashSet::new();
+            for eff in m.reasoning_efforts {
+                let clean = eff.trim().to_ascii_lowercase();
+                if !clean.is_empty()
+                    && clean.len() <= 64
+                    && !clean.chars().any(|c| c.is_ascii_control() || c.is_whitespace())
+                    && seen_eff.insert(clean.clone())
+                {
+                    efforts.push(clean);
+                }
+            }
+            let default_reasoning_effort = m
+                .default_reasoning_effort
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && s.len() <= 64);
+            sanitized_models.push(HarnessModelSpec {
+                id: id.to_owned(),
+                display_name,
+                is_default: m.is_default,
+                reasoning_efforts: efforts,
+                default_reasoning_effort,
+            });
+            if sanitized_models.len() >= 128 {
+                break;
+            }
+        }
+
+        if sanitized_models.is_empty() {
+            return Ok(json!({ "updated": 0 }));
+        }
+        if !sanitized_models.iter().any(|m| m.is_default) {
+            sanitized_models[0].is_default = true;
+        }
+        let default_model = req
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                sanitized_models
+                    .iter()
+                    .find(|m| m.is_default)
+                    .or_else(|| sanitized_models.first())
+                    .map(|m| m.id.clone())
+            });
+
+        self.account_pool.set_harness_models(
+            harness,
+            default_model.clone(),
+            sanitized_models.clone(),
+        );
+
+        let models_json = serde_json::to_value(&sanitized_models).unwrap_or_else(|_| json!([]));
+        let corr_rows = sqlx::query(
+            "SELECT address, description, capabilities, published, hold_inbound, last_harness
+             FROM fed_correspondents
+             WHERE site_id = $1 AND parent_service_address IS NULL
+               AND kind = 'service' AND archived = 0",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let mut updated: usize = 0;
+        for row in corr_rows {
+            let addr_str: String = row.get(0);
+            let Ok(addr) = Address::from_str(&addr_str) else {
+                continue;
+            };
+            let description: String = row.get(1);
+            let mut caps = parse_json(row.get::<&str, _>(2)).unwrap_or_else(|_| json!({}));
+            let published: bool = row.get::<i64, _>(3) != 0;
+            let hold_inbound: bool = row.get::<i64, _>(4) != 0;
+            let last_harness: Option<String> = row.get(5);
+            let row_harness = caps
+                .get("harness")
+                .and_then(Value::as_str)
+                .or(last_harness.as_deref())
+                .unwrap_or_else(|| addr.short_name());
+            if !row_harness.eq_ignore_ascii_case(harness) {
+                continue;
+            }
+            if let Some(obj) = caps.as_object_mut() {
+                obj.insert("models".to_owned(), models_json.clone());
+                let has_explicit_model = obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && !obj
+                        .get("workerModelsDefault")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                if !has_explicit_model && let Some(ref dm) = default_model {
+                    obj.insert("model".to_owned(), Value::String(dm.clone()));
+                    obj.insert("workerModelsDefault".to_owned(), Value::Bool(true));
+                }
+            }
+            self.register_correspondent(
+                &addr,
+                CorrespondentKind::Service,
+                &description,
+                caps,
+                published,
+                hold_inbound,
+            )
+            .await?;
+            updated += 1;
+        }
+
+        // Propagate model catalog to peer sites holding delegated slots for this harness.
+        let mut sync_targets: Vec<(WorkerAccountRow, Vec<SlotPeerDelegationDto>)> = Vec::new();
+        {
+            let mut tx = self.db.begin_write().await?;
+            let slot_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM fed_worker_accounts
+                 WHERE site_id = $1 AND origin_site = $1
+                   AND LOWER(harness) = LOWER($2)
+                   AND external_policy = 'share_control'
+                   AND health <> 'logged_out'",
+            )
+            .bind(self.site_id())
+            .bind(harness)
+            .fetch_all(&mut *tx)
+            .await?;
+            for sid in slot_ids {
+                if let Some(slot) = self.load_worker_account_row_tx(&mut tx, &sid).await? {
+                    let delegs = self.load_slot_delegations_tx(&mut tx, &slot.id).await?;
+                    if !delegs.is_empty() {
+                        sync_targets.push((slot, delegs));
+                    }
+                }
+            }
+            tx.commit().await?;
+        }
+        for (slot, delegs) in sync_targets {
+            for d in delegs {
+                let _ = self
+                    .dispatch_peer_slot_sync(&slot, &d.peer_site_id, &d.custodian_address, "upsert")
+                    .await;
+            }
+        }
+
+        self.publish_studio_event(
+            "worker_resources_updated",
+            None,
+            None,
+            &json!({ "harness": harness }),
+        );
+
+        Ok(json!({ "updated": updated.max(1) }))
+    }
+
     // ------------------------------------------------------------------------
     // Signed Peer Slot Sync (`POST /fed/v1/peer/worker-accounts/sync`)
     // ------------------------------------------------------------------------
@@ -3384,6 +3689,10 @@ impl FederationEngine {
                 "Peer site '{target_site}' is blocked"
             )));
         }
+        let (cached_default_model, cached_models) = self
+            .account_pool
+            .harness_models(&slot.harness)
+            .unwrap_or((None, Vec::new()));
         let payload = PeerSlotSyncPayload {
             version: ENVELOPE_VERSION,
             action_id: Uuid::new_v4(),
@@ -3400,6 +3709,8 @@ impl FederationEngine {
             remaining_pct: slot.remaining_pct.clamp(0.0, 100.0),
             reset_at: slot.reset_at.clone(),
             quota_hint: slot.quota_hint.clone(),
+            default_model: cached_default_model,
+            models: cached_models,
             issued_at: Utc::now(),
         };
         let signed = self
@@ -3602,6 +3913,61 @@ impl FederationEngine {
                 .bind(&now_str)
                 .execute(&mut *tx)
                 .await?;
+
+                // Mirror the delegated remote worker service and its model catalog into local directory cache.
+                if let Ok(w_addr) = Address::from_str(payload.worker_address.trim())
+                    && !w_addr.is_account()
+                    && w_addr.site == payload.origin_site
+                {
+                    let existing_dir = sqlx::query(
+                        "SELECT description, capabilities FROM fed_directory_resources
+                         WHERE site_id = $1 AND address = $2",
+                    )
+                    .bind(self.site_id())
+                    .bind(w_addr.as_canonical())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let (desc, mut caps) = match existing_dir {
+                        Some(r) => (
+                            r.get::<String, _>(0),
+                            parse_json(r.get::<&str, _>(1)).unwrap_or_else(|_| json!({})),
+                        ),
+                        None => (
+                            format!("Delegated {} worker @ {}", payload.harness, payload.origin_site),
+                            json!({}),
+                        ),
+                    };
+                    if let Some(obj) = caps.as_object_mut() {
+                        obj.entry("harness".to_owned())
+                            .or_insert_with(|| Value::String(payload.harness.clone()));
+                        if !payload.models.is_empty()
+                            && let Ok(m_val) = serde_json::to_value(&payload.models)
+                        {
+                            obj.insert("models".to_owned(), m_val);
+                        }
+                        if let Some(ref dm) = payload.default_model
+                            && !dm.trim().is_empty()
+                        {
+                            obj.entry("model".to_owned())
+                                .or_insert_with(|| Value::String(dm.clone()));
+                        }
+                    }
+                    let _ = self
+                        .upsert_directory_resource_tx(
+                            &mut tx,
+                            &UpsertDirectoryResource {
+                                address: w_addr,
+                                site_id: payload.origin_site.clone(),
+                                kind: CorrespondentKind::Service,
+                                description: desc,
+                                capabilities: caps,
+                                site_endpoint: pinned.endpoint.clone(),
+                                site_public_key: pinned.public_key_b64.clone(),
+                                refreshed_at: Some(now),
+                            },
+                        )
+                        .await;
+                }
             }
             other => {
                 return Err(FedError::BadRequest(format!(
@@ -3609,6 +3975,7 @@ impl FederationEngine {
                 )));
             }
         }
+        let has_peer_models = !payload.models.is_empty() || payload.action == "upsert";
         tx.commit().await?;
 
         self.publish_studio_event(
@@ -3617,6 +3984,14 @@ impl FederationEngine {
             None,
             &json!({ "slotId": payload.slot_id, "action": payload.action }),
         );
+        if has_peer_models {
+            self.publish_studio_event(
+                "worker_resources_updated",
+                None,
+                None,
+                &json!({ "site": payload.origin_site, "harness": payload.harness }),
+            );
+        }
         Ok(json!({ "ok": true, "slot_id": payload.slot_id, "action": payload.action }))
     }
 }

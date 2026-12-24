@@ -90,6 +90,19 @@ def resolve_worker_command(worker_bin_name: str) -> tuple[list[str], dict[str, s
     )
 
 
+_BWRAP_SAFE_FAKE_DIRS: list[Path] = []
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_bwrap_safe_fakes() -> Iterator[None]:
+    try:
+        yield
+    finally:
+        while _BWRAP_SAFE_FAKE_DIRS:
+            d = _BWRAP_SAFE_FAKE_DIRS.pop()
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def make_fake_cli(
     tmp_path: Path,
     script_stem: str,
@@ -99,7 +112,16 @@ def make_fake_cli(
     if not script_path.is_file():
         raise FileNotFoundError(f"Fake CLI script not found: {script_path}")
 
-    wrapper = tmp_path / script_stem
+    wrapper_dir = tmp_path
+    # `bwrap --ro-bind / / --tmpfs /tmp` masks `/tmp`, so when pytest's `tmp_path` lives under
+    # `/tmp` we place the read-only fake CLI wrapper outside `/tmp` under `workers/target/`.
+    if str(tmp_path.resolve()).startswith("/tmp/") and (WORKERS_DIR / "target").is_dir():
+        fakes_root = WORKERS_DIR / "target" / ".pytest-fakes"
+        fakes_root.mkdir(parents=True, exist_ok=True)
+        wrapper_dir = Path(tempfile.mkdtemp(prefix=f"{script_stem}-", dir=fakes_root))
+        _BWRAP_SAFE_FAKE_DIRS.append(wrapper_dir)
+
+    wrapper = wrapper_dir / script_stem
     lines = [
         f"#!{sys.executable}",
         "import os, runpy",

@@ -640,6 +640,8 @@ pub struct WorkerResourceDto {
     pub harness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<crate::federation::types::HarnessModelSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
     pub status: String,
@@ -2487,7 +2489,12 @@ impl FederationEngine {
             ev.payload = serde_json::to_value(redacted).unwrap_or(Value::Null);
         } else if ev.kind == "worker_accounts_updated" {
             if let Ok(accounts) = self.list_worker_account_slots(viewer).await {
-                ev.payload = json!({ "accounts": accounts });
+                ev.payload = json!({ "accounts": accounts, "workerAccounts": accounts });
+            }
+        } else if ev.kind == "worker_resources_updated" {
+            let workers = self.worker_supervisor_snapshot().await;
+            if let Ok(resources) = self.list_studio_worker_resources(workers.as_ref()).await {
+                ev.payload = json!({ "workerResources": resources });
             }
         } else if ev.kind == "teams_updated" {
             if let Ok(teams) = self.list_studio_teams(viewer).await {
@@ -3069,10 +3076,28 @@ impl FederationEngine {
                 .map(str::to_owned)
                 .or(last_harness)
                 .unwrap_or_else(|| "chobits".into());
+            let runtime_models = self.account_pool.harness_models(&harness);
+            let models: Vec<crate::federation::types::HarnessModelSpec> = caps
+                .get("models")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .filter(|v: &Vec<crate::federation::types::HarnessModelSpec>| !v.is_empty())
+                .or_else(|| runtime_models.as_ref().map(|(_, m)| m.clone()))
+                .unwrap_or_default();
             let default_model = caps
                 .get("model")
                 .and_then(Value::as_str)
-                .map(str::to_owned);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| runtime_models.and_then(|(dm, _)| dm))
+                .or_else(|| {
+                    models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .or_else(|| models.first())
+                        .map(|m| m.id.clone())
+                });
             let permission = caps
                 .get("permission")
                 .and_then(Value::as_str)
@@ -3100,6 +3125,7 @@ impl FederationEngine {
                     site: addr.site,
                     harness,
                     default_model,
+                    models,
                     permission,
                     status: "online".into(),
                     description,
@@ -3127,6 +3153,14 @@ impl FederationEngine {
                         if entry.harness == "chobits" || entry.harness.is_empty() {
                             entry.harness = w.harness.clone();
                         }
+                        if entry.models.is_empty()
+                            && let Some((dm, m)) = self.account_pool.harness_models(&entry.harness)
+                        {
+                            entry.models = m;
+                            if entry.default_model.is_none() {
+                                entry.default_model = dm;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -3145,6 +3179,10 @@ impl FederationEngine {
                 let permission = configured_perm_by_harness
                     .get(&w.harness.to_ascii_lowercase())
                     .cloned();
+                let (default_model, models) = self
+                    .account_pool
+                    .harness_models(&w.harness)
+                    .unwrap_or((None, Vec::new()));
                 out_map.insert(
                     addr_str.clone(),
                     WorkerResourceDto {
@@ -3153,7 +3191,8 @@ impl FederationEngine {
                         name: clean_name,
                         site: self.site_id().to_owned(),
                         harness: w.harness.clone(),
-                        default_model: None,
+                        default_model,
+                        models,
                         permission,
                         status: status.into(),
                         description: format!("Local {} worker ({})", w.harness, w.state),
@@ -3193,10 +3232,24 @@ impl FederationEngine {
                 .and_then(Value::as_str)
                 .unwrap_or("chobits")
                 .to_owned();
+            let models: Vec<crate::federation::types::HarnessModelSpec> = caps
+                .get("models")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
             let default_model = caps
                 .get("model")
                 .and_then(Value::as_str)
-                .map(str::to_owned);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .or_else(|| models.first())
+                        .map(|m| m.id.clone())
+                });
             let permission = caps
                 .get("permission")
                 .and_then(Value::as_str)
@@ -3223,6 +3276,7 @@ impl FederationEngine {
                     site: addr.site,
                     harness,
                     default_model,
+                    models,
                     permission,
                     status: "online".into(),
                     description,

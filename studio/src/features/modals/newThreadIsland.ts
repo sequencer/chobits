@@ -1,5 +1,5 @@
 import { parseIdentityAddress } from '../../api/wakePlan';
-import type { Identity, Thread } from '../../types/models';
+import type { Identity, Thread, WorkerModelOption } from '../../types/models';
 
 export const NT_LINE_HEIGHT = 22;
 export const NT_MIN_WIDTH = 300;
@@ -157,7 +157,10 @@ export function buildOrderedMentionKeys(
 
 export interface HarnessModelOption {
   id: string;
+  displayName?: string;
   isDefault: boolean;
+  reasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
 }
 
 export interface ThinkingEffortOption {
@@ -166,7 +169,17 @@ export interface ThinkingEffortOption {
 }
 
 const HARNESS_SUPPORTED_MODELS: Record<string, readonly string[]> = {
-  codex: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5.4-mini', 'o3', 'o4-mini'],
+  codex: [
+    'gpt-6.3-astra',
+    'gpt-6.2-astra',
+    'gpt-6.2-sol',
+    'gpt-6.1-terra',
+    'gpt-6.1-sol',
+    'gpt-6-astra',
+    'gpt-6-sol',
+    'gpt-6-luna',
+    'gpt-5.6-luna',
+  ],
   claude: [
     'claude-opus-4.6',
     'claude-sonnet-4.6',
@@ -175,20 +188,26 @@ const HARNESS_SUPPORTED_MODELS: Record<string, readonly string[]> = {
     'claude-haiku-4.5',
   ],
   omp: [
-    'gemini-2.5-pro',
-    'gemini-2.5-flash',
-    'claude-opus-4.6',
-    'claude-sonnet-4.6',
-    'gpt-5.4',
+    'gemini-4-carbon',
+    'gemini-4-neon',
+    'gemini-helium',
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
   ],
   opencode: [
     'qwen3-coder-480b',
     'deepseek-v3.2',
     'deepseek-r1',
     'claude-sonnet-4.6',
-    'gpt-5.4',
   ],
-  agy: ['gemini-2.5-pro', 'gemini-2.5-flash', 'claude-opus-4.6', 'claude-sonnet-4.6'],
+  agy: [
+    'gemini-4-carbon-high',
+    'gemini-4-neon-high',
+    'gemini-helium-high',
+    'gemini-4-hydrogen-high',
+    'claude-opus-5-5-high',
+    'claude-sonnet-5-5-high',
+  ],
 };
 
 const WORD_BOUNDARY_CHARS = new Set(['-', '_', '.', '@', '/', ':', ' ']);
@@ -261,38 +280,74 @@ export function bestFuzzyScore(
 }
 
 /**
- * Returns the ordered list of models supported by a harness, placing `defaultModel` first.
+ * Returns the ordered list of models supported by a harness, preferring the live
+ * `reportedModels` catalog pushed by the worker to the server and placing `defaultModel` first.
  */
 export function getSupportedModelsForHarness(
   harness: string,
   defaultModel?: string | null,
   extraKnownModels: readonly string[] = [],
+  reportedModels?: readonly WorkerModelOption[] | null,
 ): HarnessModelOption[] {
   const normHarness = harness.trim().toLowerCase();
-  const baseCatalog = HARNESS_SUPPORTED_MODELS[normHarness] ?? [
-    'gpt-5.4',
-    'claude-sonnet-4.6',
-    'gemini-2.5-pro',
-  ];
+  const liveCatalog = (reportedModels ?? []).filter((m) => Boolean(m?.id?.trim()));
   const trimmedDefault = defaultModel?.trim() ?? '';
   const seen = new Set<string>();
   const result: HarnessModelOption[] = [];
 
-  const pushUnique = (modelId: string, isDefault: boolean) => {
+  const liveByKey = new Map<string, WorkerModelOption>();
+  for (const m of liveCatalog) {
+    const key = m.id.trim().toLowerCase();
+    if (!liveByKey.has(key)) {
+      liveByKey.set(key, m);
+    }
+  }
+
+  const pushUnique = (modelId: string, isDefault: boolean, meta?: WorkerModelOption) => {
     const clean = modelId.trim();
     if (!clean) return;
     const key = clean.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
-    result.push({ id: clean, isDefault });
+    const resolvedMeta = meta ?? liveByKey.get(key);
+    const opt: HarnessModelOption = { id: clean, isDefault };
+    if (resolvedMeta?.displayName?.trim()) {
+      opt.displayName = resolvedMeta.displayName.trim();
+    }
+    if (resolvedMeta?.reasoningEfforts && resolvedMeta.reasoningEfforts.length > 0) {
+      opt.reasoningEfforts = [...resolvedMeta.reasoningEfforts];
+    }
+    if (resolvedMeta?.defaultReasoningEffort?.trim()) {
+      opt.defaultReasoningEffort = resolvedMeta.defaultReasoningEffort.trim();
+    }
+    result.push(opt);
   };
 
   if (trimmedDefault) {
     pushUnique(trimmedDefault, true);
   }
-  for (const m of baseCatalog) {
-    pushUnique(m, !trimmedDefault && result.length === 0);
+
+  if (liveCatalog.length > 0) {
+    const explicitLiveDefault = !trimmedDefault
+      ? liveCatalog.find((m) => m.isDefault)
+      : undefined;
+    if (explicitLiveDefault) {
+      pushUnique(explicitLiveDefault.id, true, explicitLiveDefault);
+    }
+    for (const m of liveCatalog) {
+      pushUnique(m.id, !trimmedDefault && !explicitLiveDefault && result.length === 0, m);
+    }
+  } else {
+    const baseCatalog = HARNESS_SUPPORTED_MODELS[normHarness] ?? [
+      'gpt-6.3-astra',
+      'claude-sonnet-4.6',
+      'gemini-4-carbon',
+    ];
+    for (const m of baseCatalog) {
+      pushUnique(m, !trimmedDefault && result.length === 0);
+    }
   }
+
   for (const m of extraKnownModels) {
     pushUnique(m, false);
   }
@@ -300,20 +355,54 @@ export function getSupportedModelsForHarness(
 }
 
 /**
- * Returns valid thinking/reasoning effort options for `(harness, model)` matching Rust worker validation.
+ * Returns valid thinking/reasoning effort options for `(harness, model)`, preferring
+ * live per-model `reasoningEfforts` and `defaultReasoningEffort` reported by the worker harness.
  */
 export function getThinkingEffortsForModel(
   harness: string,
   model: string,
+  reportedModels?: readonly WorkerModelOption[] | null,
 ): ThinkingEffortOption[] {
   const normHarness = harness.trim().toLowerCase();
   const normModel = model.trim().toLowerCase();
+
+  if (reportedModels && reportedModels.length > 0) {
+    const matched = reportedModels.find(
+      (m) => m.id.trim().toLowerCase() === normModel,
+    );
+    if (matched?.reasoningEfforts && matched.reasoningEfforts.length > 0) {
+      const seen = new Set<string>();
+      const deduped: string[] = [];
+      for (const raw of matched.reasoningEfforts) {
+        const val = raw.trim().toLowerCase();
+        if (val && !seen.has(val)) {
+          seen.add(val);
+          deduped.push(val);
+        }
+      }
+      if (deduped.length > 0) {
+        const defEff = matched.defaultReasoningEffort?.trim().toLowerCase() ?? '';
+        const recommended =
+          (defEff && deduped.includes(defEff) ? defEff : null) ??
+          (deduped.includes('medium') ? 'medium' : null) ??
+          (deduped.includes('high') ? 'high' : null) ??
+          deduped[0]!;
+        return deduped.map((value) => ({
+          value,
+          isRecommended: value === recommended,
+        }));
+      }
+    }
+  }
+
   const isLightModel =
     normModel.includes('flash') ||
     normModel.includes('mini') ||
-    normModel.includes('haiku');
+    normModel.includes('haiku') ||
+    normModel.includes('luna');
 
   let levels: readonly string[];
+  let preferred = isLightModel ? 'medium' : 'high';
   switch (normHarness) {
     case 'agy':
       levels = isLightModel
@@ -322,8 +411,8 @@ export function getThinkingEffortsForModel(
       break;
     case 'omp':
       levels = isLightModel
-        ? ['off', 'low', 'medium', 'high', 'auto']
-        : ['low', 'medium', 'high', 'xhigh', 'max'];
+        ? ['off', 'minimal', 'low', 'medium', 'high', 'auto']
+        : ['low', 'medium', 'high', 'xhigh', 'max', 'persistent'];
       break;
     case 'claude':
       levels = isLightModel
@@ -331,10 +420,20 @@ export function getThinkingEffortsForModel(
         : ['low', 'medium', 'high', 'max'];
       break;
     case 'codex':
-      levels =
-        normModel === 'o3' || normModel === 'o4-mini'
-          ? ['low', 'medium', 'high']
-          : ['low', 'medium', 'high', 'xhigh'];
+      if (normModel.includes('luna')) {
+        levels = ['low', 'medium', 'high', 'xhigh', 'max'];
+        preferred = 'medium';
+      } else if (normModel.includes('astra')) {
+        levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+        preferred = 'medium';
+      } else if (normModel.includes('sol') || normModel.includes('terra')) {
+        levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+        preferred = 'medium';
+      } else if (normModel === 'o3' || normModel === 'o4-mini') {
+        levels = ['low', 'medium', 'high'];
+      } else {
+        levels = ['low', 'medium', 'high', 'xhigh', 'max'];
+      }
       break;
     case 'opencode':
       levels = normModel.includes('r1')
@@ -346,7 +445,6 @@ export function getThinkingEffortsForModel(
       break;
   }
 
-  const preferred = isLightModel ? 'medium' : 'high';
   return levels.map((value) => ({
     value,
     isRecommended: value === preferred,

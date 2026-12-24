@@ -10,9 +10,9 @@ use crate::pty::{PtyConfig, PtySession, ScreenSnapshot, TerminalKey};
 use crate::runtime::HarnessAdapter;
 use crate::sandbox::build_login_sandboxed_command;
 use crate::types::{
-    AccountControlPollRequest, BatchBalanceReportRequest, LoginCompletePayload,
-    LoginSnapshotPayload, LogoutSlotAckPayload, SlotBalanceReport, SlotHealth, WorkerAccountCommand,
-    WorkerError, truncate_valid_utf8,
+    AccountControlPollRequest, BatchBalanceReportRequest, HarnessModelSpec,
+    HarnessModelsReportRequest, LoginCompletePayload, LoginSnapshotPayload, LogoutSlotAckPayload,
+    SlotBalanceReport, SlotHealth, WorkerAccountCommand, WorkerError, truncate_valid_utf8,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use regex::Regex;
@@ -606,6 +606,24 @@ fn parse_single_window(obj: &Map<String, Value>, fallback_name: &str) -> Option<
 
 fn find_rate_limits_object(val: &Value) -> Option<&Map<String, Value>> {
     let obj = val.as_object()?;
+    if let Some(by_id) = obj.get("rateLimitsByLimitId").and_then(Value::as_object) {
+        if let Some(codex_bucket) = by_id.get("codex").and_then(Value::as_object)
+            && (codex_bucket.contains_key("primary")
+                || codex_bucket.contains_key("secondary")
+                || codex_bucket.contains_key("individualLimit"))
+        {
+            return Some(codex_bucket);
+        }
+        for sub in by_id.values() {
+            if let Some(sub_obj) = sub.as_object()
+                && (sub_obj.contains_key("primary")
+                    || sub_obj.contains_key("secondary")
+                    || sub_obj.contains_key("individualLimit"))
+            {
+                return Some(sub_obj);
+            }
+        }
+    }
     if obj.contains_key("primary") || obj.contains_key("secondary") {
         return Some(obj);
     }
@@ -614,7 +632,7 @@ fn find_rate_limits_object(val: &Value) -> Option<&Map<String, Value>> {
             return Some(sub);
         }
     }
-    for container in ["params", "payload", "info", "msg", "data", "account"] {
+    for container in ["result", "params", "payload", "info", "msg", "data", "account"] {
         if let Some(sub) = obj.get(container)
             && let Some(found) = find_rate_limits_object(sub)
         {
@@ -624,8 +642,72 @@ fn find_rate_limits_object(val: &Value) -> Option<&Map<String, Value>> {
     None
 }
 
-/// Parse Codex JSON-RPC rate-limit notifications or `token_count` `rate_limits` objects
-/// into a normalized `remaining_pct` (`0.0..=100.0`), bottleneck `reset_at`, and human `quota_hint`.
+fn find_ordinary_usage_disallowed(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get("ordinaryUsageAllowed").and_then(Value::as_bool) == Some(false) {
+        return true;
+    }
+    for container in ["result", "params", "payload", "data"] {
+        if let Some(sub) = obj.get(container)
+            && find_ordinary_usage_disallowed(sub)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Merge a sparse `account/rateLimits/updated` notification or fresh `account/rateLimits/read`
+/// payload into an in-memory `RateLimitSnapshot` JSON object, preserving non-null fields.
+pub fn merge_codex_rate_limit_snapshots(base: &mut Value, update: &Value) {
+    let Some(upd_rl) = find_rate_limits_object(update) else {
+        return;
+    };
+    if !base.is_object() {
+        *base = Value::Object(Map::new());
+    }
+    let Some(base_map) = base.as_object_mut() else {
+        return;
+    };
+    for (k, v) in upd_rl {
+        if v.is_null() {
+            continue;
+        }
+        if let (Some(existing_sub), Some(upd_sub)) =
+            (base_map.get_mut(k).and_then(Value::as_object_mut), v.as_object())
+        {
+            for (sk, sv) in upd_sub {
+                if !sv.is_null() {
+                    existing_sub.insert(sk.clone(), sv.clone());
+                }
+            }
+        } else {
+            base_map.insert(k.clone(), v.clone());
+        }
+    }
+    if find_ordinary_usage_disallowed(update) {
+        base_map.insert("ordinaryUsageAllowed".to_owned(), Value::Bool(false));
+    } else if update
+        .as_object()
+        .and_then(|o| {
+            o.get("ordinaryUsageAllowed").or_else(|| {
+                o.get("result")
+                    .and_then(Value::as_object)
+                    .and_then(|r| r.get("ordinaryUsageAllowed"))
+            })
+        })
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        base_map.insert("ordinaryUsageAllowed".to_owned(), Value::Bool(true));
+    }
+}
+
+/// Parse Codex JSON-RPC `account/rateLimits/read` responses, `account/rateLimits/updated`
+/// notifications, or `token_count` `rate_limits` objects into a normalized `remaining_pct`
+/// (`0.0..=100.0`), bottleneck `reset_at`, and human `quota_hint`.
 pub fn parse_codex_rate_limits(val: &Value) -> Option<ParsedRateLimit> {
     let rl = find_rate_limits_object(val)?;
     let mut windows: Vec<ParsedWindow> = Vec::new();
@@ -636,10 +718,38 @@ pub fn parse_codex_rate_limits(val: &Value) -> Option<ParsedRateLimit> {
             windows.push(parsed);
         }
     }
+    if let Some(ind_obj) = rl.get("individualLimit").and_then(Value::as_object) {
+        let is_unlimited = ind_obj
+            .get("limit")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("unlimited"));
+        if !is_unlimited && let Some(parsed) = parse_single_window(ind_obj, "spend") {
+            windows.push(parsed);
+        }
+    }
+
+    let blocked_by_flag = find_ordinary_usage_disallowed(val)
+        || rl.get("ordinaryUsageAllowed").and_then(Value::as_bool) == Some(false)
+        || rl.get("spendControlReached").and_then(Value::as_bool) == Some(true)
+        || rl
+            .get("rateLimitReachedType")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+
     if windows.is_empty() {
         // Check if `rl` itself is a single window object.
         if let Some(single) = parse_single_window(rl, "quota") {
             windows.push(single);
+        } else if blocked_by_flag {
+            return Some(ParsedRateLimit {
+                remaining_pct: 0.0,
+                reset_at: None,
+                health: SlotHealth::Exhausted,
+                quota_hint: rl
+                    .get("rateLimitReachedType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            });
         } else {
             return None;
         }
@@ -652,7 +762,11 @@ pub fn parse_codex_rate_limits(val: &Value) -> Option<ParsedRateLimit> {
         }
     }
 
-    let remaining_pct = (windows[min_idx].remaining_pct * 10.0).round() / 10.0;
+    let raw_remaining = if blocked_by_flag {
+        0.0
+    } else {
+        (windows[min_idx].remaining_pct * 10.0).round() / 10.0
+    };
     let reset_at = windows[min_idx]
         .reset_at
         .clone()
@@ -670,17 +784,129 @@ pub fn parse_codex_rate_limits(val: &Value) -> Option<ParsedRateLimit> {
         })
         .collect();
     let quota_hint = (!hint_parts.is_empty()).then(|| hint_parts.join(" · "));
-    let health = if remaining_pct <= 0.0 {
+    let health = if raw_remaining <= 0.0 {
         SlotHealth::Exhausted
     } else {
         SlotHealth::Ready
     };
 
     Some(ParsedRateLimit {
-        remaining_pct,
+        remaining_pct: raw_remaining,
         reset_at,
         health,
         quota_hint,
+    })
+}
+
+/// Parse `agy usage --json` output into a normalized `ParsedRateLimit`.
+pub fn parse_agy_usage_json(val: &Value) -> Option<ParsedRateLimit> {
+    let groups = val
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .or_else(|| val.get("groups"))
+        .and_then(Value::as_array)?;
+
+    struct GroupQuota {
+        name: String,
+        window: String,
+        remaining_pct: f64,
+        reset_at: Option<String>,
+    }
+
+    let mut parsed_groups: Vec<GroupQuota> = Vec::new();
+    for g in groups {
+        let Some(g_obj) = g.as_object() else {
+            continue;
+        };
+        let g_name = g_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Quota");
+        let Some(buckets) = g_obj.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut group_min: Option<GroupQuota> = None;
+        for b in buckets {
+            let Some(b_obj) = b.as_object() else {
+                continue;
+            };
+            let Some(frac) = b_obj.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            let pct = (frac * 100.0).clamp(0.0, 100.0);
+            let win = b_obj
+                .get("window")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("quota")
+                .to_owned();
+            let reset_at = parse_reset_timestamp(b_obj.get("reset_time"));
+            let candidate = GroupQuota {
+                name: g_name.to_owned(),
+                window: win,
+                remaining_pct: pct,
+                reset_at,
+            };
+            if group_min
+                .as_ref()
+                .is_none_or(|cur| candidate.remaining_pct < cur.remaining_pct)
+            {
+                group_min = Some(candidate);
+            }
+        }
+        if let Some(gm) = group_min {
+            parsed_groups.push(gm);
+        }
+    }
+
+    if parsed_groups.is_empty() {
+        return None;
+    }
+
+    let all_exhausted = parsed_groups.iter().all(|g| g.remaining_pct <= 0.0);
+    let bottleneck_idx = parsed_groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| all_exhausted || g.remaining_pct > 0.0)
+        .min_by(|(_, a), (_, b)| {
+            a.remaining_pct
+                .partial_cmp(&b.remaining_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
+    let remaining_pct = (parsed_groups[bottleneck_idx].remaining_pct * 10.0).round() / 10.0;
+    let reset_at = parsed_groups[bottleneck_idx]
+        .reset_at
+        .clone()
+        .or_else(|| parsed_groups.iter().find_map(|g| g.reset_at.clone()));
+
+    let hint_parts: Vec<String> = parsed_groups
+        .iter()
+        .map(|g| {
+            let pct = (g.remaining_pct * 10.0).round() / 10.0;
+            if (pct - pct.trunc()).abs() < 0.05 {
+                format!("{} ({}): {:.0}% left", g.name, g.window, pct)
+            } else {
+                format!("{} ({}): {:.1}% left", g.name, g.window, pct)
+            }
+        })
+        .collect();
+
+    Some(ParsedRateLimit {
+        remaining_pct: if all_exhausted { 0.0 } else { remaining_pct },
+        reset_at,
+        health: if all_exhausted {
+            SlotHealth::Exhausted
+        } else {
+            SlotHealth::Ready
+        },
+        quota_hint: Some(hint_parts.join(" · ")),
     })
 }
 
@@ -768,6 +994,7 @@ pub fn build_exhausted_balance_report(slot_id: &str, err_msg: &str) -> SlotBalan
         reset_at: extract_retry_reset_at(trimmed),
         health: SlotHealth::Exhausted,
         quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 160)),
+        measured: true,
     }
 }
 
@@ -779,6 +1006,7 @@ pub fn build_auth_expired_balance_report(slot_id: &str, err_msg: &str) -> SlotBa
         reset_at: None,
         health: SlotHealth::AuthExpired,
         quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 160)),
+        measured: true,
     }
 }
 
@@ -790,6 +1018,7 @@ pub fn build_logged_out_balance_report(slot_id: &str, detail: &str) -> SlotBalan
         reset_at: None,
         health: SlotHealth::LoggedOut,
         quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 160)),
+        measured: true,
     }
 }
 
@@ -1048,6 +1277,7 @@ where
     adapter: Arc<A>,
     opts: AccountControlOptions,
     active_logins: Arc<Mutex<HashMap<String, ActiveLoginSession>>>,
+    last_reported_models: Mutex<Option<Vec<HarnessModelSpec>>>,
     stop_flag: Arc<AtomicBool>,
 }
 
@@ -1073,6 +1303,7 @@ where
             adapter,
             opts,
             active_logins: Arc::new(Mutex::new(HashMap::new())),
+            last_reported_models: Mutex::new(None),
             stop_flag,
         })
     }
@@ -1615,11 +1846,12 @@ where
             balance: Some(inspected.balance),
             error: None,
         };
-        if let Ok(ack) = self.client.post_login_complete(login_id, &complete_payload)
-            && ack.discard_slot_dir
-            && !is_relogin
-        {
-            let _ = fs::remove_dir_all(&target_slot_dir);
+        if let Ok(ack) = self.client.post_login_complete(login_id, &complete_payload) {
+            if ack.discard_slot_dir && !is_relogin {
+                let _ = fs::remove_dir_all(&target_slot_dir);
+            } else {
+                self.sync_harness_models(Some(&target_home));
+            }
         }
     }
 
@@ -1722,6 +1954,9 @@ where
         };
         let mut reports = Vec::new();
         for entry in entries.flatten() {
+            if self.stop_flag.load(Ordering::Acquire) {
+                break;
+            }
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -1758,6 +1993,66 @@ where
                 harness: self.config.harness_name.clone(),
                 reports,
             });
+        }
+    }
+
+    fn first_credentialed_slot_home(&self) -> Option<PathBuf> {
+        let harness_seg = validate_harness_segment(&self.config.harness_name).ok()?;
+        let harness_dir = resolve_accounts_root(&self.config).join(harness_seg);
+        let entries = fs::read_dir(&harness_dir).ok()?;
+        for entry in entries.flatten() {
+            if !entry.file_type().ok().is_some_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || validate_slot_id(&name).is_err() {
+                continue;
+            }
+            let home = entry.path().join("home");
+            if slot_home_has_credentials(&home) {
+                return Some(home);
+            }
+        }
+        None
+    }
+
+    /// Discover real model IDs and reasoning efforts from the harness and push them to the Site Server
+    /// whenever non-empty and changed.
+    pub fn sync_harness_models(&self, preferred_slot_home: Option<&Path>) {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let slot_home = preferred_slot_home
+            .map(Path::to_path_buf)
+            .or_else(|| self.first_credentialed_slot_home());
+        let mut models = self.adapter.discover_models(slot_home.as_deref());
+        if models.is_empty() && slot_home.is_some() && !self.stop_flag.load(Ordering::Acquire) {
+            models = self.adapter.discover_models(None);
+        }
+        if models.is_empty() || self.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let last = lock_unpoisoned(&self.last_reported_models);
+            if last.as_ref() == Some(&models) {
+                return;
+            }
+        }
+        let default_model = models
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| models.first())
+            .map(|m| m.id.clone());
+        let req = HarnessModelsReportRequest {
+            worker_id: self.config.worker_id.clone(),
+            harness: self.config.harness_name.clone(),
+            default_model,
+            models: models.clone(),
+        };
+        if self.client.report_harness_models(&req).is_ok() {
+            *lock_unpoisoned(&self.last_reported_models) = Some(models);
         }
     }
 
@@ -1819,6 +2114,14 @@ where
     thread::Builder::new()
         .name("chobits-acct-ctl".to_owned())
         .spawn(move || {
+            let mgr_boot = Arc::clone(&mgr);
+            let boot_handle = thread::Builder::new()
+                .name("chobits-acct-boot".to_owned())
+                .spawn(move || {
+                    mgr_boot.probe_all_slots();
+                    mgr_boot.sync_harness_models(None);
+                })
+                .ok();
             let mut last_cooldown_probe = Instant::now();
             while !stop_flag.load(Ordering::Acquire) {
                 let req = AccountControlPollRequest {
@@ -1865,6 +2168,7 @@ where
                             {
                                 last_cooldown_probe = Instant::now();
                                 mgr.probe_all_slots();
+                                mgr.sync_harness_models(None);
                             }
                             sleep_interruptible_flag(&stop_flag, Duration::from_millis(100));
                         } else {
@@ -1889,6 +2193,9 @@ where
                 }
             }
             mgr.shutdown_all();
+            if let Some(h) = boot_handle {
+                let _ = h.join();
+            }
         })
         .ok()
 }
@@ -2198,6 +2505,7 @@ mod tests {
                         reset_at: None,
                         health: SlotHealth::Ready,
                         quota_hint: None,
+                        measured: false,
                     },
                 })
             }

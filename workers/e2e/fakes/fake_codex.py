@@ -69,6 +69,8 @@ def main() -> int:
 
     assert sys.argv[1:] == ["app-server", "--listen", "stdio://"], sys.argv[1:]
     active_tid = "codex-th-001"
+    used_primary_pct = float(os.environ.get("FAKE_CODEX_INITIAL_USED_PCT", "0.0"))
+    used_secondary_pct = float(os.environ.get("FAKE_CODEX_INITIAL_SECONDARY_USED_PCT", "0.0"))
 
     for raw in sys.stdin:
         line = raw.strip()
@@ -94,6 +96,89 @@ def main() -> int:
         elif method == "thread/resume":
             active_tid = params.get("threadId") or "codex-th-001"
             _emit({"jsonrpc": "2.0", "id": req_id, "result": {"thread": {"id": active_tid}}})
+        elif method == "account/rateLimits/read":
+            _emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "ordinaryUsageAllowed": used_primary_pct < 100.0,
+                        "rateLimits": {
+                            "limitId": "codex",
+                            "primary": {
+                                "usedPercent": used_primary_pct,
+                                "windowDurationMins": 300,
+                                "resetsAt": 1798321866,
+                            },
+                            "secondary": {
+                                "usedPercent": used_secondary_pct,
+                                "windowDurationMins": 10080,
+                                "resetsAt": 1798500000,
+                            },
+                        },
+                    },
+                }
+            )
+        elif method == "model/list":
+            _emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "data": [
+                            {
+                                "id": "gpt-6.3-astra",
+                                "model": "gpt-6.3-astra",
+                                "displayName": "GPT-6.3-Astra",
+                                "hidden": False,
+                                "isDefault": True,
+                                "defaultReasoningEffort": "medium",
+                                "supportedReasoningEfforts": [
+                                    {"reasoningEffort": "low", "description": "Fast"},
+                                    {"reasoningEffort": "medium", "description": "Balanced"},
+                                    {"reasoningEffort": "high", "description": "Deep"},
+                                    {"reasoningEffort": "xhigh", "description": "Extra high"},
+                                    {"reasoningEffort": "max", "description": "Max"},
+                                    {"reasoningEffort": "ultra", "description": "Ultra"},
+                                    {"reasoningEffort": "persistent", "description": "Persistent"},
+                                ],
+                            },
+                            {
+                                "id": "gpt-6.2-sol",
+                                "model": "gpt-6.2-sol",
+                                "displayName": "GPT-6.2-Sol",
+                                "hidden": False,
+                                "isDefault": False,
+                                "defaultReasoningEffort": "low",
+                                "supportedReasoningEfforts": [
+                                    {"reasoningEffort": "low", "description": "Fast"},
+                                    {"reasoningEffort": "medium", "description": "Balanced"},
+                                    {"reasoningEffort": "high", "description": "Deep"},
+                                    {"reasoningEffort": "xhigh", "description": "Extra high"},
+                                    {"reasoningEffort": "max", "description": "Max"},
+                                    {"reasoningEffort": "ultra", "description": "Ultra"},
+                                ],
+                            },
+                            {
+                                "id": "gpt-6-luna",
+                                "model": "gpt-6-luna",
+                                "displayName": "GPT-6-Luna",
+                                "hidden": False,
+                                "isDefault": False,
+                                "defaultReasoningEffort": "medium",
+                                "supportedReasoningEfforts": [
+                                    {"reasoningEffort": "low", "description": "Fast"},
+                                    {"reasoningEffort": "medium", "description": "Balanced"},
+                                    {"reasoningEffort": "high", "description": "Deep"},
+                                    {"reasoningEffort": "xhigh", "description": "Extra high"},
+                                    {"reasoningEffort": "max", "description": "Max"},
+                                ],
+                            },
+                        ],
+                        "nextCursor": None,
+                    },
+                }
+            )
         elif method == "turn/start":
             tid = params.get("threadId") or active_tid
             text = ((params.get("input") or [{}])[0]).get("text") or ""
@@ -125,6 +210,8 @@ def main() -> int:
                 continue
 
             if "REPORT_QUOTA_82" in text:
+                used_primary_pct = 18.0
+                used_secondary_pct = 8.0
                 _emit(
                     {
                         "jsonrpc": "2.0",
@@ -198,6 +285,14 @@ def main() -> int:
                     "jsonrpc": "2.0",
                     "method": "turn/completed",
                     "params": {"threadId": tid, "turn": {"id": "t-1", "status": "completed"}},
+                }
+            )
+        elif req_id is not None:
+            _emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unsupported method: {method}"},
                 }
             )
 

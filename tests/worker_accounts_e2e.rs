@@ -1163,3 +1163,186 @@ async fn federated_share_control_custodian_subpolicy_and_revocation() {
         "expected Reject after revocation, got {post_revoke:?}"
     );
 }
+
+#[tokio::test]
+async fn unmeasured_balance_probe_preserves_measured_quota_and_worker_models_federate() {
+    let (_dir_a, engine_a, url_a) = spawn_test_site("site-a", vec!["alice@site-a~*".into()]).await;
+    let (_dir_b, engine_b, url_b) = spawn_test_site("site-b", vec!["bob@site-b~*".into()]).await;
+
+    let worker_a = register_codex_worker(&engine_a).await;
+    let _alice = engine_a
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    engine_a
+        .grant_console_admin(&_alice.address.as_canonical())
+        .await
+        .unwrap();
+    let bob = engine_b
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+    engine_b
+        .grant_console_admin(&bob.address.as_canonical())
+        .await
+        .unwrap();
+
+    engine_a
+        .upsert_directory_site(&engine_b.local_site_entry())
+        .await
+        .unwrap();
+    engine_a
+        .pin_and_verify_remote_site("site-b", None, None, &engine_b.public_key_b64())
+        .await
+        .unwrap();
+    engine_b
+        .upsert_directory_site(&engine_a.local_site_entry())
+        .await
+        .unwrap();
+    engine_b
+        .pin_and_verify_remote_site("site-a", None, None, &engine_a.public_key_b64())
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+    let (_, comp) = complete_web_login(
+        &http,
+        &url_a,
+        "sub-alice",
+        &worker_a.as_canonical(),
+        "alice-prolite",
+        &"7".repeat(64),
+        14.0,
+    )
+    .await;
+    let slot_id = comp["committed_slot_id"].as_str().unwrap().to_owned();
+
+    // 1. An unmeasured credential-only probe (measured = false, remaining_pct = 100.0) MUST NOT clobber 14.0%!
+    let probe_res = http
+        .post(format!("{url_a}/fed/v1/worker/accounts/balance"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "harness": "codex",
+            "reports": [{
+                "slot_id": slot_id,
+                "remaining_pct": 100.0,
+                "health": "ready",
+                "measured": false,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_res.status(), StatusCode::OK);
+
+    let a_slots: Value = http
+        .get(format!("{url_a}/fed/v1/studio/worker-accounts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a_slots[0]["remainingPct"], json!(14.0));
+
+    // 2. Delegate slot to Bob on site-b, then report real Codex models + efforts from worker on site-a.
+    let patch_a = http
+        .patch(format!("{url_a}/fed/v1/studio/worker-accounts/{slot_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "externalPolicy": "share_control",
+            "delegations": [{
+                "peerSiteId": "site-b",
+                "custodianAddress": bob.address.as_canonical(),
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_a.status(), StatusCode::OK);
+
+    let models_res = http
+        .post(format!("{url_a}/fed/v1/worker/models"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "worker_id": "chobits-codex",
+            "harness": "codex",
+            "default_model": "gpt-6.3-astra",
+            "models": [
+                {
+                    "id": "gpt-6.3-astra",
+                    "displayName": "GPT-6.3-Astra",
+                    "isDefault": true,
+                    "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                    "defaultReasoningEffort": "medium"
+                },
+                {
+                    "id": "gpt-6.2-sol",
+                    "displayName": "GPT-6.2-Sol",
+                    "isDefault": false,
+                    "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    "defaultReasoningEffort": "low"
+                },
+                {
+                    "id": "gpt-6-luna",
+                    "displayName": "GPT-6-Luna",
+                    "isDefault": false,
+                    "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+                    "defaultReasoningEffort": "medium"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models_res.status(), StatusCode::OK);
+
+    // Verify local site-a /fed/v1/studio/workers exposes real models & efforts.
+    let a_workers: Value = http
+        .get(format!("{url_a}/fed/v1/studio/workers"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a_codex = a_workers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["address"] == worker_a.as_canonical())
+        .expect("local codex worker present");
+    assert_eq!(a_codex["defaultModel"], "gpt-6.3-astra");
+    assert_eq!(a_codex["models"][0]["id"], "gpt-6.3-astra");
+    assert_eq!(
+        a_codex["models"][0]["reasoningEfforts"],
+        json!(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
+    );
+
+    // Verify remote site-b /fed/v1/studio/workers ALSO received the live model catalog via PeerSlotSync!
+    let b_workers: Value = http
+        .get(format!("{url_b}/fed/v1/studio/workers"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b_codex = b_workers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["address"] == worker_a.as_canonical())
+        .expect("remote delegated codex worker mirrored on site-b");
+    assert_eq!(b_codex["defaultModel"], "gpt-6.3-astra");
+    assert_eq!(b_codex["models"][0]["id"], "gpt-6.3-astra");
+    assert_eq!(b_codex["models"][1]["id"], "gpt-6.2-sol");
+    assert_eq!(b_codex["models"][2]["id"], "gpt-6-luna");
+}

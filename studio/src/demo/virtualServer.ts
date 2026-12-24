@@ -2128,7 +2128,7 @@ export class DemoVirtualServer {
       displayName: input.displayName?.trim() || baseName,
       role: `由 @${this.state.viewer} 动态拉起的 ${worker.harness} 智能体实例`,
       harness: worker.harness,
-      model: input.model?.trim() || worker.defaultModel || 'gpt-5.3-codex',
+      model: input.model?.trim() || worker.defaultModel || 'gpt-6.3-astra',
       contextWindow: 256_000,
       sandboxMode: input.sandboxMode || 'workspace-write',
       reasoningEffort:

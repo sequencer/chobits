@@ -7,13 +7,14 @@ use chobits_core::sandbox::{
     get_default_spawner, read_stream_lines, scrub_child_environment, terminate_child_process_group,
 };
 use chobits_core::{
-    BtwRequest, HarnessAdapter, InspectedSlotAuth, MAX_FRAME_LINE_BYTES, SlotBalanceReport,
-    SlotHealth, TurnContext, TurnResult, WorkerConfig, WorkerError, WorkerStatusEvent,
+    BtwRequest, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, MAX_FRAME_LINE_BYTES,
+    SlotBalanceReport, TurnContext, TurnResult, WorkerConfig, WorkerError, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
     build_logged_out_balance_report, build_sandboxed_command_for_slot, ensure_slot_home_dir,
     hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error, make_status_event,
-    mask_email_or_label, resolve_accounts_root, resolve_slot_home, resolve_workspaces_root,
-    sha256_hex, slot_home_has_credentials, validate_slot_id, which, wipe_dir_contents_safe,
+    mask_email_or_label, parse_agy_usage_json, resolve_accounts_root, resolve_slot_home,
+    resolve_workspaces_root, sha256_hex, slot_home_has_credentials, validate_slot_id, which,
+    wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -28,6 +29,106 @@ use std::time::{Duration, Instant};
 
 /// Valid reasoning effort hints accepted by `agy --effort`.
 pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+fn default_agy_effort_for_model(model_id: &str) -> String {
+    let lower = model_id.trim().to_ascii_lowercase();
+    for suffix in ["xhigh", "medium", "high", "low", "max", "none"] {
+        if lower.ends_with(&format!("-{suffix}")) {
+            return suffix.to_owned();
+        }
+    }
+    "high".to_owned()
+}
+
+/// Parse `agy --output-format json models` (or TSV `agy models`) stdout into [`HarnessModelSpec`] items.
+pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let efforts: Vec<String> = VALID_AGY_EFFORTS.iter().map(|s| (*s).to_owned()).collect();
+
+    if let Some(val) = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{'))
+        .find_map(|l| serde_json::from_str::<Value>(l).ok())
+        && let Some(arr) = val
+            .get("command")
+            .and_then(|c| c.get("data"))
+            .and_then(|d| d.get("models"))
+            .or_else(|| val.get("models"))
+            .and_then(Value::as_array)
+    {
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(id) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(id.to_ascii_lowercase()) {
+                continue;
+            }
+            let display_name = obj
+                .get("label")
+                .or_else(|| obj.get("displayName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let default_eff = default_agy_effort_for_model(id);
+            out.push(HarnessModelSpec {
+                id: id.to_owned(),
+                display_name,
+                is_default: false,
+                reasoning_efforts: efforts.clone(),
+                default_reasoning_effort: Some(default_eff),
+            });
+        }
+    }
+
+    if out.is_empty() {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("Fetching ") {
+                continue;
+            }
+            let Some((id_raw, label_raw)) = trimmed.split_once('\t') else {
+                continue;
+            };
+            let id = id_raw.trim();
+            if id.is_empty() || !seen.insert(id.to_ascii_lowercase()) {
+                continue;
+            }
+            let label = label_raw.trim();
+            let default_eff = default_agy_effort_for_model(id);
+            out.push(HarnessModelSpec {
+                id: id.to_owned(),
+                display_name: (!label.is_empty()).then(|| label.to_owned()),
+                is_default: false,
+                reasoning_efforts: efforts.clone(),
+                default_reasoning_effort: Some(default_eff),
+            });
+        }
+    }
+
+    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
+        if let Some(preferred) = out
+            .iter_mut()
+            .find(|m| m.id.eq_ignore_ascii_case("gemini-4-carbon-high"))
+        {
+            preferred.is_default = true;
+        } else {
+            out[0].is_default = true;
+        }
+    }
+    out
+}
 
 const SESSION_LOST_MARKERS: &[&str] = &[
     "unknown conversation",
@@ -945,17 +1046,66 @@ impl HarnessAdapter for AgyWorkerAdapter {
             )
         };
 
+        let usage_cmd = vec![
+            resolved_bin.to_string_lossy().into_owned(),
+            "usage".to_owned(),
+            "--json".to_owned(),
+        ];
+        let balance = run_with_timeout(&usage_cmd, &env, Duration::from_secs(4), true)
+            .ok()
+            .flatten()
+            .and_then(|(st, out, _)| {
+                if !st.success() {
+                    return None;
+                }
+                let txt = String::from_utf8_lossy(&out);
+                txt.lines()
+                    .rev()
+                    .map(str::trim)
+                    .filter(|l| l.starts_with('{'))
+                    .find_map(|l| serde_json::from_str::<Value>(l).ok())
+            })
+            .and_then(|val| parse_agy_usage_json(&val))
+            .map(|parsed| SlotBalanceReport {
+                slot_id: slot_id.to_owned(),
+                remaining_pct: parsed.remaining_pct,
+                reset_at: parsed.reset_at,
+                health: parsed.health,
+                quota_hint: parsed.quota_hint,
+                measured: true,
+            })
+            .unwrap_or_else(|| SlotBalanceReport::unmeasured_ready(slot_id));
+
         Ok(InspectedSlotAuth {
             account_fingerprint: fp,
             suggested_label,
-            balance: SlotBalanceReport {
-                slot_id: slot_id.to_owned(),
-                remaining_pct: 100.0,
-                reset_at: None,
-                health: SlotHealth::Ready,
-                quota_hint: None,
-            },
+            balance,
         })
+    }
+
+    fn discover_models(&self, slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
+        let Some(resolved_bin) = which(&self.agy_bin) else {
+            return Vec::new();
+        };
+        let mut env = self.scrubbed_env_for_child(None);
+        if let Some(home) = slot_home {
+            env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        }
+        let cmd = vec![
+            resolved_bin.to_string_lossy().into_owned(),
+            "--output-format".to_owned(),
+            "json".to_owned(),
+            "models".to_owned(),
+        ];
+        let Ok(Some((status, stdout, _))) =
+            run_with_timeout(&cmd, &env, Duration::from_secs(8), true)
+        else {
+            return Vec::new();
+        };
+        if !status.success() {
+            return Vec::new();
+        }
+        parse_agy_models_output(&String::from_utf8_lossy(&stdout))
     }
 
     fn wipe_slot_credentials(&self, slot_home: &Path) -> Result<(), WorkerError> {
@@ -3448,5 +3598,30 @@ print(json.dumps({{
             assert_eq!(terminal["harness_binding"]["session_id"], expected_sid);
             assert!(!st.checkpoints.iter().any(|c| c["state"] == "session_lost"));
         }
+    }
+
+    #[test]
+    fn test_parse_agy_models_and_usage_json() {
+        let raw_models = "Fetching available models...\n{\"status\":\"SUCCESS\",\"command\":{\"name\":\"models\",\"data\":{\"models\":[{\"id\":\"gemini-4-neon-xhigh\",\"label\":\"Gemini Neon (XHigh)\"},{\"id\":\"gemini-4-carbon-high\",\"label\":\"Gemini Carbon (High)\"}]}}}\n";
+        let models = parse_agy_models_output(raw_models);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-4-neon-xhigh");
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(models[1].id, "gemini-4-carbon-high");
+        assert!(models[1].is_default);
+
+        let raw_usage: Value = serde_json::from_str(r#"{"command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.05,"reset_time":"2026-12-27T20:21:26Z"},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.80,"reset_time":"2026-12-24T14:28:13Z"}
+            ]},
+            {"name":"Claude and GPT models","buckets":[
+                {"id":"3p-weekly","window":"weekly","remaining_fraction":0.42,"reset_time":"2026-12-27T15:18:07Z"}
+            ]}
+        ]}}}"#).unwrap();
+        let parsed = chobits_core::parse_agy_usage_json(&raw_usage).unwrap();
+        assert!((parsed.remaining_pct - 5.0).abs() < 0.1);
+        assert_eq!(parsed.reset_at.as_deref(), Some("2026-12-27T20:21:26Z"));
+        assert!(parsed.quota_hint.unwrap().contains("Gemini Models (weekly): 5% left"));
     }
 }

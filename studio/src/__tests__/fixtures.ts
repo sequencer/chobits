@@ -191,7 +191,7 @@ export const INITIAL_WORKER_RESOURCES: WorkerResource[] = [
     name: 'codex-runner',
     site: 'laptop',
     harness: 'codex',
-    defaultModel: 'gpt-5.4',
+    defaultModel: 'gpt-6.3-astra',
     status: 'online',
     description: '本地 Codex CLI 工作器池（支持并发多 Agent 会话）',
     owners: ['alice@laptop'],

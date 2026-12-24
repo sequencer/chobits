@@ -16,8 +16,8 @@ use crate::sandbox::{
 };
 use crate::types::{
     BatchBalanceReportRequest, CheckpointResponse, ClaimTurnRequest, ClaimedTurn, ControlEvent,
-    DEFAULT_WAIT_MS, EXIT_PREFLIGHT_FAILED, HarnessBinding, ParsedAddress,
-    SHUTDOWN_TERMINAL_TIMEOUT_SECS, SlotBalanceReport, SlotHealth, TurnResult, TurnState,
+    DEFAULT_WAIT_MS, EXIT_PREFLIGHT_FAILED, HarnessBinding, HarnessModelSpec, ParsedAddress,
+    SHUTDOWN_TERMINAL_TIMEOUT_SECS, SlotBalanceReport, TurnResult, TurnState,
     WorkerError, WorkerStatusEvent, parse_address,
 };
 use serde_json::Value;
@@ -93,14 +93,13 @@ pub trait HarnessAdapter: Send + Sync {
         Ok(InspectedSlotAuth {
             account_fingerprint: sha256_hex(&format!("{}:{slot_id}", self.harness_name())),
             suggested_label: None,
-            balance: SlotBalanceReport {
-                slot_id: slot_id.to_owned(),
-                remaining_pct: 100.0,
-                reset_at: None,
-                health: SlotHealth::Ready,
-                quota_hint: None,
-            },
+            balance: SlotBalanceReport::unmeasured_ready(slot_id),
         })
+    }
+
+    /// Discover live models and per-model reasoning efforts supported by this harness.
+    fn discover_models(&self, _slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
+        Vec::new()
     }
 
     /// Wipe credential files from `slot_home` upon logout.
@@ -439,6 +438,10 @@ impl<A: HarnessAdapter> HarnessAdapter for BtwWorkerWrapper<A> {
         slot_id: &str,
     ) -> Result<InspectedSlotAuth, WorkerError> {
         self.0.verify_and_inspect_slot(slot_home, slot_id)
+    }
+
+    fn discover_models(&self, slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
+        self.0.discover_models(slot_home)
     }
 
     fn wipe_slot_credentials(&self, slot_home: &Path) -> Result<(), WorkerError> {
