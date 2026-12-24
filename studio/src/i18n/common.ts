@@ -1,28 +1,25 @@
-import type {
-  Identity,
-  SiteInfo,
-  ThreadAccessInfo,
-  ThreadRunItem,
-} from '../types/models';
+import type { Identity, SiteInfo, ThreadAccessInfo, ThreadRunItem } from '../types/models';
 
 export type Locale = 'zh-CN' | 'en';
-
 export type TranslationParams = Record<string, string | number>;
-
-export interface SliceCatalog<K extends string> {
-  'zh-CN': Record<K, string>;
-  en: Record<K, string>;
-}
+export interface SliceCatalog<K extends string> { 'zh-CN': Record<K, string>; en: Record<K, string>; }
 
 /** Define a compile-time checked bilingual UI message catalog (`zh-CN` & `en`). */
 export function defineSliceCatalog<const Zh extends Record<string, string>>(
   zh: Zh,
   en: Record<keyof Zh, string>,
 ): SliceCatalog<Extract<keyof Zh, string>> {
-  return {
-    'zh-CN': zh,
-    en,
-  } as SliceCatalog<Extract<keyof Zh, string>>;
+  return { 'zh-CN': zh, en } as SliceCatalog<Extract<keyof Zh, string>>;
+}
+
+/** Define a bilingual catalog from compact `[zh-CN, en]` tuple pairs. */
+export function definePairs<const T extends Record<string, readonly [string, string]>>(
+  pairs: T,
+): SliceCatalog<Extract<keyof T, string>> {
+  const zh = {} as Record<string, string>;
+  const en = {} as Record<string, string>;
+  for (const [k, [z, e]] of Object.entries(pairs)) { zh[k] = z; en[k] = e; }
+  return { 'zh-CN': zh, en } as SliceCatalog<Extract<keyof T, string>>;
 }
 
 /** Substitute `{param}` placeholders into a translated template string. */
@@ -34,149 +31,36 @@ export function interpolate(template: string, params?: TranslationParams): strin
   });
 }
 
-export const COMMON_MESSAGES = defineSliceCatalog(
-  {
-    roleCreator: '创建者',
-    roleAdmin: '管理员',
-    roleMemberTalk: '成员 · 可发言',
-    roleMemberRead: '成员 · 只读',
-    rolePublicTalk: '公开 · 可发言',
-    roleNoAccess: '无权限',
-    statusOpen: '开启',
-    statusClosed: '已关闭',
-    statusActive: '活跃',
-    statusArchived: '已归档',
-    statusOnline: '在线',
-    statusDegraded: '降级',
-    statusOffline: '离线',
-    statusIdle: '空闲',
-    statusBusy: '忙碌',
-    runRunning: '运行中',
-    runCompleted: '已完成',
-    runFailed: '失败',
-    runCancelled: '已取消',
-    runSessionLost: '会话丢失',
-    runUncertain: '状态不确定',
-    runExpired: '已过期',
-    kindHuman: '用户',
-    kindAgent: '智能体',
-    permAdmin: '管理员',
-    permTalk: '可发言',
-    permRead: '只读',
-    cancel: '取消',
-    close: '关闭',
-    save: '保存',
-    enabled: '已启用',
-    emptySelectThread: '请从左侧栏选择或新建一个话题。',
-    threadPrefix: '话题 #{iid}',
-  },
-  {
-    roleCreator: 'Creator',
-    roleAdmin: 'Admin',
-    roleMemberTalk: 'Member · Talk',
-    roleMemberRead: 'Member · Read-only',
-    rolePublicTalk: 'Public · Talk',
-    roleNoAccess: 'No access',
-    statusOpen: 'Open',
-    statusClosed: 'Closed',
-    statusActive: 'Active',
-    statusArchived: 'Archived',
-    statusOnline: 'Online',
-    statusDegraded: 'Degraded',
-    statusOffline: 'Offline',
-    statusIdle: 'Idle',
-    statusBusy: 'Busy',
-    runRunning: 'running',
-    runCompleted: 'completed',
-    runFailed: 'failed',
-    runCancelled: 'cancelled',
-    runSessionLost: 'session lost',
-    runUncertain: 'uncertain',
-    runExpired: 'expired',
-    kindHuman: 'Human',
-    kindAgent: 'Agent',
-    permAdmin: 'Admin',
-    permTalk: 'Talk',
-    permRead: 'Read-only',
-    cancel: 'Cancel',
-    close: 'Close',
-    save: 'Save',
-    enabled: 'Enabled',
-    emptySelectThread: 'Select or create a thread from the sidebar.',
-    threadPrefix: 'Thread #{iid}',
-  },
-);
+export const COMMON_MESSAGES = definePairs({
+  roleCreator: ["创建者", "Creator"], roleAdmin: ["管理员", "Admin"], roleMemberTalk: ["成员 · 可发言", "Member · Talk"],
+  roleMemberRead: ["成员 · 只读", "Member · Read-only"], rolePublicTalk: ["公开 · 可发言", "Public · Talk"], roleNoAccess: ["无权限", "No access"],
+  statusOpen: ["开启", "Open"], statusClosed: ["已关闭", "Closed"], statusActive: ["活跃", "Active"], statusArchived: ["已归档", "Archived"],
+  statusOnline: ["在线", "Online"], statusDegraded: ["降级", "Degraded"], statusOffline: ["离线", "Offline"], statusIdle: ["空闲", "Idle"],
+  statusBusy: ["忙碌", "Busy"], runRunning: ["运行中", "running"], runCompleted: ["已完成", "completed"], runFailed: ["失败", "failed"],
+  runCancelled: ["已取消", "cancelled"], runSessionLost: ["会话丢失", "session lost"], runUncertain: ["状态不确定", "uncertain"], runExpired: ["已过期", "expired"],
+  kindHuman: ["用户", "Human"], kindAgent: ["智能体", "Agent"], permAdmin: ["管理员", "Admin"], permTalk: ["可发言", "Talk"], permRead: ["只读", "Read-only"],
+  cancel: ["取消", "Cancel"], close: ["关闭", "Close"], save: ["保存", "Save"], enabled: ["已启用", "Enabled"],
+  emptySelectThread: ["请从左侧栏选择或新建一个话题。", "Select or create a thread from the sidebar."], threadPrefix: ["话题 #{iid}", "Thread #{iid}"],
+});
 
 export type CommonKey = Extract<keyof (typeof COMMON_MESSAGES)['zh-CN'], string>;
 
-export function translateRoleLabel(
-  roleLabel: ThreadAccessInfo['roleLabel'],
-  tc: (k: CommonKey) => string,
-): string {
-  switch (roleLabel) {
-    case 'Creator':
-      return tc('roleCreator');
-    case 'Admin':
-      return tc('roleAdmin');
-    case 'Member · Talk':
-      return tc('roleMemberTalk');
-    case 'Member · Read-only':
-      return tc('roleMemberRead');
-    case 'Public · Talk':
-      return tc('rolePublicTalk');
-    case 'No access':
-      return tc('roleNoAccess');
-  }
-}
+const ROLE_KEYS: Record<ThreadAccessInfo['roleLabel'], CommonKey> = {
+  Creator: 'roleCreator', Admin: 'roleAdmin', 'Member · Talk': 'roleMemberTalk',
+  'Member · Read-only': 'roleMemberRead', 'Public · Talk': 'rolePublicTalk', 'No access': 'roleNoAccess',
+};
+const RUN_KEYS: Record<ThreadRunItem['status'], CommonKey> = {
+  running: 'runRunning', completed: 'runCompleted', failed: 'runFailed', cancelled: 'runCancelled',
+  session_lost: 'runSessionLost', uncertain: 'runUncertain', expired: 'runExpired',
+};
+const SITE_KEYS: Record<SiteInfo['status'], CommonKey> = {
+  online: 'statusOnline', degraded: 'statusDegraded', offline: 'statusOffline',
+};
+const IDENTITY_KEYS: Record<Identity['status'], CommonKey> = {
+  online: 'statusOnline', idle: 'statusIdle', busy: 'statusBusy', archived: 'statusArchived',
+};
 
-export function translateRunStatus(
-  status: ThreadRunItem['status'],
-  tc: (k: CommonKey) => string,
-): string {
-  switch (status) {
-    case 'running':
-      return tc('runRunning');
-    case 'completed':
-      return tc('runCompleted');
-    case 'failed':
-      return tc('runFailed');
-    case 'cancelled':
-      return tc('runCancelled');
-    case 'session_lost':
-      return tc('runSessionLost');
-    case 'uncertain':
-      return tc('runUncertain');
-    case 'expired':
-      return tc('runExpired');
-  }
-}
-
-export function translateSiteStatus(
-  status: SiteInfo['status'],
-  tc: (k: CommonKey) => string,
-): string {
-  switch (status) {
-    case 'online':
-      return tc('statusOnline');
-    case 'degraded':
-      return tc('statusDegraded');
-    case 'offline':
-      return tc('statusOffline');
-  }
-}
-
-export function translateIdentityStatus(
-  status: Identity['status'],
-  tc: (k: CommonKey) => string,
-): string {
-  switch (status) {
-    case 'online':
-      return tc('statusOnline');
-    case 'idle':
-      return tc('statusIdle');
-    case 'busy':
-      return tc('statusBusy');
-    case 'archived':
-      return tc('statusArchived');
-  }
-}
+export const translateRoleLabel = (roleLabel: ThreadAccessInfo['roleLabel'], tc: (k: CommonKey) => string): string => tc(ROLE_KEYS[roleLabel]);
+export const translateRunStatus = (status: ThreadRunItem['status'], tc: (k: CommonKey) => string): string => tc(RUN_KEYS[status]);
+export const translateSiteStatus = (status: SiteInfo['status'], tc: (k: CommonKey) => string): string => tc(SITE_KEYS[status]);
+export const translateIdentityStatus = (status: Identity['status'], tc: (k: CommonKey) => string): string => tc(IDENTITY_KEYS[status]);

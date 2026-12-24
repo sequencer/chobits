@@ -1,1187 +1,453 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { JSX, ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Button,
-  Checkbox,
-  ComposedModal,
-  InlineNotification,
-  Layer,
-  ModalBody,
-  ModalFooter,
-  PasswordInput,
-  ProgressIndicator,
-  ProgressStep,
-  Select,
-  SelectItem,
-  Tag,
-  TextInput,
-  Theme,
-  Tooltip,
-  preview__IconIndicator as IconIndicator,
+  Button, Checkbox, ComposedModal, InlineNotification, Layer, ModalBody, ModalFooter,
+  PasswordInput, ProgressIndicator, ProgressStep, Select, SelectItem, Tag, TextInput,
+  Theme, Tooltip, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
-import {
-  Checkmark,
-  Close,
-  Copy,
-  Information,
-  Launch,
-  Renew,
-  Time,
-} from '@carbon/icons-react';
-import { useStudio } from '../api/studioContext';
+import { Checkmark, Close, Copy, Information, Launch, Renew, Time } from '@carbon/icons-react';
+import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
-import type { UpdateWorkerAccountSlotPatch } from '../api/httpClient';
+import type { StartWorkerLoginSessionInput, UpdateWorkerAccountSlotPatch } from '../api/httpClient';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';
 import type {
-  SlotExternalPolicy,
-  SlotLocalPolicy,
-  WorkerAccountSlot,
-  WorkerLoginAuthMethod,
-  WorkerLoginSession,
+  SlotExternalPolicy, SlotLocalPolicy, WorkerAccountSlot, WorkerLoginAuthMethod, WorkerLoginSession,
 } from '../types/models';
 import '../features/modals/modals.scss';
 
 export interface WebCliLoginModalProps {
-  workerAddress: string;
-  harness?: string;
-  initialLabel?: string;
-  reloginSlotId?: string;
-  initialSession?: WorkerLoginSession | null;
-  onClose: () => void;
-  onCompleted?: (slot: WorkerAccountSlot) => void;
+  workerAddress: string; harness?: string; initialLabel?: string; reloginSlotId?: string;
+  initialSession?: WorkerLoginSession | null; onClose: () => void; onCompleted?: (slot: WorkerAccountSlot) => void;
 }
 
 export type OAuthSubmissionValidationResult =
   | { ok: true; value: string }
-  | {
-      ok: false;
-      reason:
-        | 'empty'
-        | 'too_long'
-        | 'whitespace_or_control'
-        | 'invalid_callback_url'
-        | 'invalid_characters';
-    };
+  | { ok: false; reason: 'empty' | 'too_long' | 'whitespace_or_control' | 'invalid_callback_url' | 'invalid_characters' };
+
+type IdKey = keyof (typeof IDENTITY_MESSAGES)['en'];
+const LOCALHOST_CALLBACK_RE = /^http:\/\/(?:localhost|127\.0\.0\.1):(\d+)(\/.*)$/;
+const HARNESS_NAMES: Record<string, string> = {
+  codex: 'Codex', agy: 'Antigravity', omp: 'Oh My Pi', opencode: 'OpenCode', claude: 'Claude Code',
+};
+const LOGIN_STATUS_KIND: Record<WorkerLoginSession['status'], 'succeeded' | 'failed' | 'in-progress' | 'pending'> = {
+  completed: 'succeeded', failed: 'failed', cancelled: 'failed', running: 'in-progress', pending: 'pending',
+};
+const LOCAL_POLICIES: readonly [SlotLocalPolicy, IdKey][] = [
+  ['owner_only', 'workerAccountsPolicyOwnerOnly'], ['allow_borrow', 'workerAccountsPolicyAllowBorrow'],
+  ['allow_team', 'workerAccountsPolicyAllowTeam'], ['allow_global', 'workerAccountsPolicyAllowGlobal'],
+];
+const OMP_PROVIDERS: readonly ['anthropic' | 'openai' | 'google', IdKey][] = [
+  ['anthropic', 'webLoginProviderAnthropic'], ['openai', 'webLoginProviderOpenAI'], ['google', 'webLoginProviderGoogle'],
+];
 
 export function validateOAuthCodeOrCallbackInput(raw: string): OAuthSubmissionValidationResult {
   const trimmed = raw.trim();
-  if (!trimmed) {
-    return { ok: false, reason: 'empty' };
-  }
-  if (trimmed.length > 2048) {
-    return { ok: false, reason: 'too_long' };
-  }
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f || /\s/.test(trimmed[i]!)) {
-      return { ok: false, reason: 'whitespace_or_control' };
-    }
-  }
+  if (!trimmed) return { ok: false, reason: 'empty' };
+  if (trimmed.length > 2048) return { ok: false, reason: 'too_long' };
+  if (/[\x00-\x20\x7f\s]/.test(trimmed)) return { ok: false, reason: 'whitespace_or_control' };
   if (trimmed.includes('://')) {
-    const rest = trimmed.startsWith('http://localhost:')
-      ? trimmed.slice('http://localhost:'.length)
-      : trimmed.startsWith('http://127.0.0.1:')
-        ? trimmed.slice('http://127.0.0.1:'.length)
-        : null;
-    if (!rest) {
-      return { ok: false, reason: 'invalid_callback_url' };
-    }
-    const slashIdx = rest.indexOf('/');
-    if (slashIdx <= 0) {
-      return { ok: false, reason: 'invalid_callback_url' };
-    }
-    const portStr = rest.slice(0, slashIdx);
-    const pathAndQuery = rest.slice(slashIdx);
-    const port = Number(portStr);
-    if (
-      !/^\d+$/.test(portStr) ||
-      portStr.includes('@') ||
-      !Number.isInteger(port) ||
-      port < 1 ||
-      port > 65535
-    ) {
-      return { ok: false, reason: 'invalid_callback_url' };
-    }
-    if (!pathAndQuery.includes('/auth/callback') && !pathAndQuery.includes('code=')) {
+    const m = LOCALHOST_CALLBACK_RE.exec(trimmed);
+    const port = m ? Number(m[1]) : 0;
+    const pq = m?.[2] ?? '';
+    if (!m || !Number.isInteger(port) || port < 1 || port > 65535 || (!pq.includes('/auth/callback') && !pq.includes('code='))) {
       return { ok: false, reason: 'invalid_callback_url' };
     }
     return { ok: true, value: trimmed };
   }
-  if (trimmed.length < 4 || !/^[A-Za-z0-9._~+/=\-:@%#]+$/.test(trimmed)) {
-    return { ok: false, reason: 'invalid_characters' };
-  }
-  return { ok: true, value: trimmed };
+  return trimmed.length < 4 || !/^[A-Za-z0-9._~+/=\-:@%#]+$/.test(trimmed)
+    ? { ok: false, reason: 'invalid_characters' }
+    : { ok: true, value: trimmed };
 }
 
 export function sanitizeExternalAuthUrl(raw?: string | null): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048) return null;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) return null;
-  }
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed || trimmed.length > 2048 || /[\x00-\x20\x7f]/.test(trimmed)) return null;
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:') {
-      return parsed.toString();
+    const u = new URL(trimmed);
+    if (u.protocol === 'https:' || (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1'))) {
+      return u.toString();
     }
-    if (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
-    ) {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  } catch { /* invalid URL */ }
+  return null;
 }
 
 export function formatHarnessDisplayName(harness: string): string {
-  const normalized = harness.trim().toLowerCase();
-  switch (normalized) {
-    case 'codex':
-      return 'Codex';
-    case 'agy':
-      return 'Antigravity';
-    case 'omp':
-      return 'Oh My Pi';
-    case 'opencode':
-      return 'OpenCode';
-    case 'claude':
-      return 'Claude Code';
-    default:
-      return normalized
-        ? `${normalized.charAt(0).toUpperCase()}${normalized.slice(1)}`
-        : '';
-  }
+  const norm = harness.trim().toLowerCase();
+  return HARNESS_NAMES[norm] ?? (norm ? `${norm.charAt(0).toUpperCase()}${norm.slice(1)}` : '');
 }
 
 export function harnessSupportsApiKey(harness: string): boolean {
   return harness.trim().toLowerCase() !== 'agy';
 }
 
-function loginStatusIndicatorKind(
-  status: WorkerLoginSession['status'],
-): 'succeeded' | 'failed' | 'in-progress' | 'pending' {
-  if (status === 'completed') return 'succeeded';
-  if (status === 'failed' || status === 'cancelled') return 'failed';
-  if (status === 'running') return 'in-progress';
-  return 'pending';
-}
-
-interface FieldLabelWithTooltipProps {
-  label: string;
-  tooltip: string;
-}
-
-function FieldLabelWithTooltip({ label, tooltip }: FieldLabelWithTooltipProps): JSX.Element {
+function ConnectField({ label, tooltip, block, children }: { label: string; tooltip: string; block?: boolean; children: ReactNode }): JSX.Element {
   return (
-    <div className="cb-connect-field-head">
-      <span className="cb-connect-field-label" aria-hidden="true">
-        {label}
-      </span>
-      <Tooltip align="top" label={tooltip}>
-        <button type="button" className="cb-connect-info-trigger">
-          <Information size={16} />
-        </button>
-      </Tooltip>
+    <div className={block ? 'cb-connect-challenge-block' : 'cb-connect-field'}>
+      <div className="cb-connect-field-head">
+        <span className="cb-connect-field-label" aria-hidden="true">{label}</span>
+        <Tooltip align="top" label={tooltip}>
+          <button type="button" className="cb-connect-info-trigger"><Information size={16} /></button>
+        </Tooltip>
+      </div>
+      {children}
     </div>
   );
 }
 
-export function WebCliLoginModal({
-  workerAddress,
-  harness,
-  initialLabel,
-  reloginSlotId,
-  initialSession = null,
-  onClose,
-  onCompleted,
+function ConnectSelect({
+  id, label, tooltip, value, disabled, onChange, options,
+}: { id: string; label: string; tooltip: string; value: string; disabled?: boolean; onChange: (v: string) => void; options: readonly [string, string][] }): JSX.Element {
+  return (
+    <ConnectField label={label} tooltip={tooltip}>
+      <Select id={id} hideLabel labelText={label} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
+        {options.map(([v, text]) => <SelectItem key={v} value={v} text={text} />)}
+      </Select>
+    </ConnectField>
+  );
+}
+
+export const WebCliLoginModal = memo(function WebCliLoginModal({
+  workerAddress, harness, initialLabel, reloginSlotId, initialSession = null, onClose, onCompleted,
 }: WebCliLoginModalProps): JSX.Element {
-  const {
-    theme,
-    viewer,
-    peeringEnabled,
-    identities,
-    workerResources,
-    workerAccounts,
-    teams,
-    startWorkerLoginSession,
-    getWorkerLoginSession,
-    submitWorkerLoginSession,
-    cancelWorkerLoginSession,
-    updateWorkerAccountSlot,
-    subscribeWorkerLoginUpdates,
-  } = useStudio();
+  const actions = useStudioActions();
+  const { theme, viewer, peeringEnabled, identities, workerResources, workerAccounts, teams } = useStudioSelector(
+    (s) => ({ theme: s.theme, viewer: s.viewer, peeringEnabled: s.peeringEnabled, identities: s.identities, workerResources: s.workerResources, workerAccounts: s.workerAccounts, teams: s.teams }),
+    shallowEqual,
+  );
   const { tc } = useI18n();
   const t = useSliceT(IDENTITY_MESSAGES);
 
   const localSite = useMemo(() => {
     const parsed = parseIdentityAddress(viewer);
-    const viewerId = identities.find(
-      (id) => id.address === viewer || id.address === parsed.canonical,
-    );
-    return viewerId?.site || parsed.site || '';
+    return identities.find((id) => id.address === viewer || id.address === parsed.canonical)?.site || parsed.site || '';
   }, [identities, viewer]);
-
   const localWorkers = useMemo(() => {
-    const filtered = localSite
-      ? workerResources.filter((w) => w.site === localSite)
-      : workerResources;
-    if (filtered.some((w) => w.address === workerAddress)) {
-      return filtered;
-    }
-    const matching = workerResources.find((w) => w.address === workerAddress);
-    return matching ? [matching, ...filtered] : filtered;
+    const filtered = localSite ? workerResources.filter((w) => w.site === localSite) : workerResources;
+    if (filtered.some((w) => w.address === workerAddress)) return filtered;
+    const match = workerResources.find((w) => w.address === workerAddress);
+    return match ? [match, ...filtered] : filtered;
   }, [localSite, workerAddress, workerResources]);
+  const localTeams = useMemo(() => (localSite ? teams.filter((tm) => tm.siteId === localSite) : teams), [localSite, teams]);
+  const existingSlot = useMemo(() => (reloginSlotId ? (workerAccounts.find((s) => s.id === reloginSlotId) ?? null) : null), [reloginSlotId, workerAccounts]);
 
-  const localTeams = useMemo(
-    () => (localSite ? teams.filter((tm) => tm.siteId === localSite) : teams),
-    [localSite, teams],
-  );
-
-  const existingSlot = useMemo(
-    () =>
-      reloginSlotId
-        ? (workerAccounts.find((s) => s.id === reloginSlotId) ?? null)
-        : null,
-    [reloginSlotId, workerAccounts],
-  );
-
-  const [stepIndex, setStepIndex] = useState<0 | 1 | 2>(() => {
-    if (!initialSession) return 0;
-    return initialSession.status === 'completed' ? 2 : 1;
-  });
-  const [selectedWorkerAddr, setSelectedWorkerAddr] = useState<string>(
-    initialSession?.workerAddress || workerAddress,
-  );
-  const [connectionLabel, setConnectionLabel] = useState<string>(
-    initialSession?.committedSlot?.label ||
-      initialSession?.label ||
-      initialLabel ||
-      existingSlot?.label ||
-      '',
-  );
-  const [authMethod, setAuthMethod] = useState<WorkerLoginAuthMethod>(
-    initialSession?.authMethod ?? 'oauth',
-  );
-  const [ompProvider, setOmpProvider] = useState<'anthropic' | 'openai' | 'google'>('anthropic');
-  const [apiKeyInput, setApiKeyInput] = useState<string>('');
-  const [oauthCodeInput, setOauthCodeInput] = useState<string>('');
+  const [stepIndex, setStepIndex] = useState<0 | 1 | 2>(() => (!initialSession ? 0 : initialSession.status === 'completed' ? 2 : 1));
+  const [form, setForm] = useState(() => ({
+    workerAddr: initialSession?.workerAddress || workerAddress,
+    label: initialSession?.committedSlot?.label || initialSession?.label || initialLabel || existingSlot?.label || '',
+    authMethod: (initialSession?.authMethod ?? 'oauth') as WorkerLoginAuthMethod,
+    ompProvider: 'anthropic' as 'anthropic' | 'openai' | 'google',
+    apiKey: '', oauthCode: '',
+    localPolicy: (initialSession?.committedSlot?.localPolicy ?? existingSlot?.localPolicy ?? 'allow_borrow') as SlotLocalPolicy,
+    teamIds: initialSession?.committedSlot?.teamIds ?? existingSlot?.teamIds ?? (localTeams[0] ? [localTeams[0].id] : []),
+    externalPolicy: (initialSession?.committedSlot?.externalPolicy ?? existingSlot?.externalPolicy ?? 'local_only') as SlotExternalPolicy,
+  }));
   const [oauthInputError, setOauthInputError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
-
-  const [localPolicy, setLocalPolicy] = useState<SlotLocalPolicy>(
-    initialSession?.committedSlot?.localPolicy ??
-      existingSlot?.localPolicy ??
-      'allow_borrow',
-  );
-  const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>(() => {
-    if (initialSession?.committedSlot) return initialSession.committedSlot.teamIds;
-    if (existingSlot) return existingSlot.teamIds;
-    return localTeams[0] ? [localTeams[0].id] : [];
-  });
-  const [externalPolicy, setExternalPolicy] = useState<SlotExternalPolicy>(
-    initialSession?.committedSlot?.externalPolicy ??
-      existingSlot?.externalPolicy ??
-      'local_only',
-  );
-
   const [session, setSession] = useState<WorkerLoginSession | null>(initialSession);
-  const [committedSlot, setCommittedSlot] = useState<WorkerAccountSlot | null>(
-    initialSession?.committedSlot ?? null,
-  );
+  const [committedSlot, setCommittedSlot] = useState<WorkerAccountSlot | null>(initialSession?.committedSlot ?? null);
   const [error, setError] = useState<string | null>(initialSession?.error ?? null);
-  const [busy, setBusy] = useState<boolean>(false);
+  const [busy, setBusy] = useState(false);
+  const completedNotifiedRef = useRef(false);
 
-  const completedNotifiedRef = useRef<boolean>(false);
-
-  const selectedWorker = useMemo(
-    () => localWorkers.find((w) => w.address === selectedWorkerAddr) ?? null,
-    [localWorkers, selectedWorkerAddr],
-  );
-  const effectiveHarness =
-    session?.harness || selectedWorker?.harness || harness || 'codex';
+  const patchForm = (p: Partial<typeof form>) => setForm((prev) => ({ ...prev, ...p }));
+  const selectedWorker = useMemo(() => localWorkers.find((w) => w.address === form.workerAddr) ?? null, [localWorkers, form.workerAddr]);
+  const effectiveHarness = session?.harness || selectedWorker?.harness || harness || 'codex';
   const canUseApiKey = harnessSupportsApiKey(effectiveHarness);
-  const effectiveAuthMethod: WorkerLoginAuthMethod =
-    canUseApiKey ? authMethod : 'oauth';
-
+  const effectiveAuthMethod: WorkerLoginAuthMethod = canUseApiKey ? form.authMethod : 'oauth';
   const sessionId = session?.id ?? null;
   const sessionStatus = session?.status ?? 'pending';
-  const isSessionActive =
-    Boolean(sessionId) && (sessionStatus === 'pending' || sessionStatus === 'running');
+  const isSessionActive = Boolean(sessionId) && (sessionStatus === 'pending' || sessionStatus === 'running');
 
-  const notifyCompletedOnce = useCallback(
-    (slot: WorkerAccountSlot) => {
-      if (!completedNotifiedRef.current) {
-        completedNotifiedRef.current = true;
-        onCompleted?.(slot);
-      }
-    },
-    [onCompleted],
-  );
+  const notifyCompletedOnce = useCallback((slot: WorkerAccountSlot) => {
+    if (!completedNotifiedRef.current) { completedNotifiedRef.current = true; onCompleted?.(slot); }
+  }, [onCompleted]);
 
   const applySessionUpdate = useCallback((next: WorkerLoginSession) => {
     setSession(next);
-    if (next.error) {
-      setError(next.error);
-    }
+    if (next.error) setError(next.error);
     if (next.status === 'completed' && next.committedSlot) {
       const slot = next.committedSlot;
       setCommittedSlot(slot);
-      setConnectionLabel((prev) => prev.trim() || slot.label);
-      setLocalPolicy(slot.localPolicy);
-      setSelectedTeamIds(slot.teamIds);
-      setExternalPolicy(slot.externalPolicy);
-      setError(null);
-      setStepIndex(2);
+      setForm((f) => ({ ...f, label: f.label.trim() || slot.label, localPolicy: slot.localPolicy, teamIds: slot.teamIds, externalPolicy: slot.externalPolicy }));
+      setError(null); setStepIndex(2);
     }
   }, []);
 
   useEffect(() => {
     if (!sessionId) return;
-    return subscribeWorkerLoginUpdates((updated) => {
-      if (updated.id === sessionId) {
-        applySessionUpdate(updated);
-      }
-    });
-  }, [applySessionUpdate, sessionId, subscribeWorkerLoginUpdates]);
-
-  useEffect(() => {
-    if (!sessionId || !isSessionActive) return;
+    const unsub = actions.subscribeWorkerLoginUpdates((u) => { if (u.id === sessionId) applySessionUpdate(u); });
+    if (!isSessionActive) return unsub;
     let active = true;
     const timer = setInterval(() => {
-      void getWorkerLoginSession(sessionId).then((res) => {
-        if (!active) return;
-        if (res.session) {
-          applySessionUpdate(res.session);
-        }
-      });
+      void actions.getWorkerLoginSession(sessionId).then((res) => { if (active && res.session) applySessionUpdate(res.session); });
     }, 400);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [applySessionUpdate, getWorkerLoginSession, isSessionActive, sessionId]);
+    return () => { active = false; clearInterval(timer); unsub(); };
+  }, [actions, applySessionUpdate, isSessionActive, sessionId]);
 
-  const startOAuthSession = useCallback(async () => {
-    setError(null);
-    setOauthCodeInput('');
-    setOauthInputError(null);
-    setBusy(true);
-    const res = await startWorkerLoginSession({
-      workerAddress: selectedWorkerAddr,
-      authMethod: 'oauth',
-      label: connectionLabel.trim() || undefined,
-      reloginSlotId: reloginSlotId || undefined,
-      localPolicy,
-      teamIds: localPolicy === 'allow_team' ? selectedTeamIds : undefined,
-    });
-    setBusy(false);
-    if (res.error) {
-      setError(res.error);
-      return;
-    }
-    if (res.session) {
-      setStepIndex(res.session.status === 'completed' ? 2 : 1);
-      applySessionUpdate(res.session);
-    }
-  }, [
-    applySessionUpdate,
-    connectionLabel,
-    localPolicy,
-    reloginSlotId,
-    selectedTeamIds,
-    selectedWorkerAddr,
-    startWorkerLoginSession,
-  ]);
-
-  const handleStep1Next = async (): Promise<void> => {
-    if (!selectedWorkerAddr) return;
-    setError(null);
-    if (effectiveAuthMethod === 'api_key') {
-      setStepIndex(1);
-      return;
-    }
-    await startOAuthSession();
-  };
-
-  const handleStep2Back = async (): Promise<void> => {
-    setError(null);
-    setOauthInputError(null);
-    if (sessionId && isSessionActive) {
-      setBusy(true);
-      await cancelWorkerLoginSession(sessionId);
+  const startLogin = useCallback(
+    async (extra: Omit<StartWorkerLoginSessionInput, 'workerAddress' | 'label' | 'reloginSlotId' | 'localPolicy' | 'teamIds'>) => {
+      setError(null); setBusy(true);
+      const res = await actions.startWorkerLoginSession({
+        workerAddress: form.workerAddr, label: form.label.trim() || undefined, reloginSlotId: reloginSlotId || undefined,
+        localPolicy: form.localPolicy, teamIds: form.localPolicy === 'allow_team' ? form.teamIds : undefined, ...extra,
+      });
       setBusy(false);
-    }
-    setSession(null);
-    setStepIndex(0);
-  };
-
-  const handleSubmitApiKey = async (): Promise<void> => {
-    const cleanKey = apiKeyInput.trim();
-    if (!cleanKey) return;
-    setError(null);
-    setBusy(true);
-    const res = await startWorkerLoginSession({
-      workerAddress: selectedWorkerAddr,
-      authMethod: 'api_key',
-      apiKey: cleanKey,
-      provider: effectiveHarness.toLowerCase() === 'omp' ? ompProvider : undefined,
-      label: connectionLabel.trim() || undefined,
-      reloginSlotId: reloginSlotId || undefined,
-      localPolicy,
-      teamIds: localPolicy === 'allow_team' ? selectedTeamIds : undefined,
-    });
-    setBusy(false);
-    if (res.error) {
-      setError(res.error);
-      return;
-    }
-    setApiKeyInput('');
-    if (res.session) {
-      applySessionUpdate(res.session);
-    }
-  };
-
-  const handleSubmitOAuthVerification = async (): Promise<void> => {
-    if (!sessionId || !isSessionActive) return;
-    const challenge = session?.challenge;
-    const needsCode =
-      challenge?.awaitingCode || challenge?.phase === 'oauth_code' || Boolean(oauthCodeInput.trim());
-
-    setError(null);
-    setOauthInputError(null);
-
-    if (needsCode) {
-      const check = validateOAuthCodeOrCallbackInput(oauthCodeInput);
-      if (!check.ok) {
-        const msg =
-          check.reason === 'whitespace_or_control'
-            ? t('webLoginOAuthCodeInvalidWhitespace')
-            : check.reason === 'invalid_callback_url'
-              ? t('webLoginOAuthCodeInvalidUrl')
-              : t('webLoginOAuthCodeInvalidChars');
-        setOauthInputError(msg);
-        return;
-      }
-      setBusy(true);
-      const res = await submitWorkerLoginSession(sessionId, { code: check.value });
-      setBusy(false);
-      if (res.error) {
-        setError(res.error);
-      } else if (res.session) {
-        setOauthCodeInput('');
+      if (res.error) return setError(res.error);
+      if (extra.authMethod === 'api_key') setForm((f) => ({ ...f, apiKey: '' }));
+      if (res.session) {
+        if (extra.authMethod === 'oauth') setStepIndex(res.session.status === 'completed' ? 2 : 1);
         applySessionUpdate(res.session);
       }
-      return;
-    }
+    },
+    [actions, applySessionUpdate, form.label, form.localPolicy, form.teamIds, form.workerAddr, reloginSlotId],
+  );
 
-    setBusy(true);
-    const res = await submitWorkerLoginSession(sessionId, { confirm: true });
-    setBusy(false);
-    if (res.error) {
-      setError(res.error);
-    } else if (res.session) {
-      applySessionUpdate(res.session);
-    }
+  const startOAuthSession = () => { patchForm({ oauthCode: '' }); setOauthInputError(null); return startLogin({ authMethod: 'oauth' }); };
+
+  const handleStep2Back = async () => {
+    setError(null); setOauthInputError(null);
+    if (sessionId && isSessionActive) { setBusy(true); await actions.cancelWorkerLoginSession(sessionId); setBusy(false); }
+    setSession(null); setStepIndex(0);
   };
 
-  const handleFinishConnect = async (): Promise<void> => {
-    if (!committedSlot) {
-      onClose();
-      return;
-    }
-    setError(null);
-    const nextLabel = connectionLabel.trim() || committedSlot.label;
-    const nextTeams = localPolicy === 'allow_team' ? selectedTeamIds : [];
-    const patch: UpdateWorkerAccountSlotPatch = {};
-    let hasChanges = false;
-
-    if (nextLabel !== committedSlot.label) {
-      patch.label = nextLabel;
-      hasChanges = true;
-    }
-    if (localPolicy !== committedSlot.localPolicy) {
-      patch.localPolicy = localPolicy;
-      hasChanges = true;
-    }
-    if (
-      localPolicy === 'allow_team' &&
-      JSON.stringify([...nextTeams].sort()) !==
-        JSON.stringify([...committedSlot.teamIds].sort())
-    ) {
-      patch.teamIds = nextTeams;
-      hasChanges = true;
-    }
-    if (peeringEnabled && externalPolicy !== committedSlot.externalPolicy) {
-      patch.externalPolicy = externalPolicy;
-      if (externalPolicy === 'local_only') {
-        patch.delegations = [];
+  const handleSubmitOAuthVerification = async () => {
+    if (!sessionId || !isSessionActive) return;
+    const ch = session?.challenge;
+    const needsCode = ch?.awaitingCode || ch?.phase === 'oauth_code' || Boolean(form.oauthCode.trim());
+    setError(null); setOauthInputError(null);
+    let payload: { code?: string; confirm?: boolean } = { confirm: true };
+    if (needsCode) {
+      const check = validateOAuthCodeOrCallbackInput(form.oauthCode);
+      if (!check.ok) {
+        setOauthInputError(t(
+          check.reason === 'whitespace_or_control' ? 'webLoginOAuthCodeInvalidWhitespace'
+            : check.reason === 'invalid_callback_url' ? 'webLoginOAuthCodeInvalidUrl' : 'webLoginOAuthCodeInvalidChars',
+        ));
+        return;
       }
-      hasChanges = true;
+      payload = { code: check.value };
     }
-
-    if (!hasChanges) {
-      notifyCompletedOnce(committedSlot);
-      onClose();
-      return;
-    }
-
     setBusy(true);
-    const res = await updateWorkerAccountSlot(committedSlot.id, patch);
+    const res = await actions.submitWorkerLoginSession(sessionId, payload);
     setBusy(false);
-    if (res.error) {
-      setError(res.error);
-      return;
+    if (res.error) setError(res.error);
+    else if (res.session) { if (needsCode) patchForm({ oauthCode: '' }); applySessionUpdate(res.session); }
+  };
+
+  const handleFinishConnect = async () => {
+    if (!committedSlot) return onClose();
+    setError(null);
+    const nextLabel = form.label.trim() || committedSlot.label;
+    const nextTeams = form.localPolicy === 'allow_team' ? form.teamIds : [];
+    const patch: UpdateWorkerAccountSlotPatch = {};
+    if (nextLabel !== committedSlot.label) patch.label = nextLabel;
+    if (form.localPolicy !== committedSlot.localPolicy) patch.localPolicy = form.localPolicy;
+    if (form.localPolicy === 'allow_team' && [...nextTeams].sort().join('\0') !== [...committedSlot.teamIds].sort().join('\0')) patch.teamIds = nextTeams;
+    if (peeringEnabled && form.externalPolicy !== committedSlot.externalPolicy) {
+      patch.externalPolicy = form.externalPolicy;
+      if (form.externalPolicy === 'local_only') patch.delegations = [];
     }
+    if (Object.keys(patch).length === 0) { notifyCompletedOnce(committedSlot); return onClose(); }
+    setBusy(true);
+    const res = await actions.updateWorkerAccountSlot(committedSlot.id, patch);
+    setBusy(false);
+    if (res.error) return setError(res.error);
     const finalSlot = res.slot ?? committedSlot;
-    setCommittedSlot(finalSlot);
-    notifyCompletedOnce(finalSlot);
+    setCommittedSlot(finalSlot); notifyCompletedOnce(finalSlot); onClose();
+  };
+
+  const handleCancelOrClose = async () => {
+    if (sessionId && isSessionActive) await actions.cancelWorkerLoginSession(sessionId);
+    else if (committedSlot) notifyCompletedOnce(committedSlot);
     onClose();
-  };
-
-  const handleCancelOrClose = async (): Promise<void> => {
-    if (sessionId && isSessionActive) {
-      await cancelWorkerLoginSession(sessionId);
-    } else if (committedSlot) {
-      notifyCompletedOnce(committedSlot);
-    }
-    onClose();
-  };
-
-  const handleCopyCode = (code: string): void => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(code).catch(() => {});
-    }
-    setCopiedCode(code);
-    setTimeout(() => {
-      setCopiedCode((prev) => (prev === code ? null : prev));
-    }, 2000);
-  };
-
-  const handleToggleTeam = (teamId: string): void => {
-    setSelectedTeamIds((prev) =>
-      prev.includes(teamId) ? prev.filter((id) => id !== teamId) : [...prev, teamId],
-    );
   };
 
   const challenge = session?.challenge ?? null;
-  const safeAuthUrl = useMemo(
-    () => sanitizeExternalAuthUrl(challenge?.authUrl),
-    [challenge?.authUrl],
-  );
+  const safeAuthUrl = useMemo(() => sanitizeExternalAuthUrl(challenge?.authUrl), [challenge?.authUrl]);
   const deviceCode = challenge?.deviceCode?.trim() || null;
-  const requiresOAuthCode =
-    Boolean(challenge?.awaitingCode) || challenge?.phase === 'oauth_code';
-
-  const statusText =
-    sessionStatus === 'completed'
-      ? t('webLoginStatusCompleted')
-      : sessionStatus === 'failed'
-        ? t('webLoginStatusFailed')
-        : sessionStatus === 'cancelled'
-          ? t('webLoginStatusCancelled')
-          : challenge?.phase === 'verifying' || challenge?.codeSubmitted
-            ? t('webLoginStatusVerifying')
-            : sessionStatus === 'running'
-              ? t('webLoginStatusRunning')
-              : t('webLoginStatusPending');
-
+  const requiresOAuthCode = Boolean(challenge?.awaitingCode) || challenge?.phase === 'oauth_code';
+  const statusText = t(
+    sessionStatus === 'completed' ? 'webLoginStatusCompleted' : sessionStatus === 'failed' ? 'webLoginStatusFailed'
+      : sessionStatus === 'cancelled' ? 'webLoginStatusCancelled' : challenge?.phase === 'verifying' || challenge?.codeSubmitted ? 'webLoginStatusVerifying'
+        : sessionStatus === 'running' ? 'webLoginStatusRunning' : 'webLoginStatusPending',
+  );
   const harnessTitle = formatHarnessDisplayName(effectiveHarness);
-  const sidebarTitle = harnessTitle
-    ? t('webLoginTitle', { harness: harnessTitle })
-    : t('webLoginTitleFallback');
-  const isReloginFlow = Boolean(session?.isRelogin || reloginSlotId);
-  const carbonTheme = theme === 'dark' ? 'g100' : 'white';
+  const sidebarTitle = harnessTitle ? t('webLoginTitle', { harness: harnessTitle }) : t('webLoginTitleFallback');
+  const pwLabels = { showPasswordLabel: t('webLoginShowPasswordLabel'), hidePasswordLabel: t('webLoginHidePasswordLabel') };
 
-  const renderStep1 = (): ReactNode => (
+  const stepHeader = (titleKey: IdKey, descKey: IdKey) => (
+    <div className="cb-connect-step-header">
+      <h3 className="cb-connect-step-title">{t(titleKey)}</h3>
+      <p className="cb-connect-step-desc">{t(descKey)}</p>
+    </div>
+  );
+
+  const stepContent: ReactNode = stepIndex === 0 ? (
     <>
-      <div className="cb-connect-step-header">
-        <h3 className="cb-connect-step-title">{t('webLoginStep1Title')}</h3>
-        <p className="cb-connect-step-desc">{t('webLoginStep1Desc')}</p>
-      </div>
-
+      {stepHeader('webLoginStep1Title', 'webLoginStep1Desc')}
       <Layer>
         <div className="cb-connect-fields">
-          {localWorkers.length > 0 ? (
-            <div className="cb-connect-field">
-              <FieldLabelWithTooltip
-                label={t('webLoginWorkerLabel')}
-                tooltip={t('webLoginWorkerTooltip')}
-              />
-              <Select
-                id="cb-connect-worker"
-                hideLabel
-                labelText={t('webLoginWorkerLabel')}
-                value={selectedWorkerAddr}
-                disabled={isReloginFlow}
-                onChange={(e) => {
-                  const nextAddr = e.target.value;
-                  setSelectedWorkerAddr(nextAddr);
-                  const nextWorker = localWorkers.find((w) => w.address === nextAddr);
-                  if (nextWorker && !harnessSupportsApiKey(nextWorker.harness)) {
-                    setAuthMethod('oauth');
-                  }
-                }}
-              >
-                {localWorkers.map((w) => (
-                  <SelectItem
-                    key={w.address}
-                    value={w.address}
-                    text={`${w.name} (${w.harness}@${w.site})`}
-                  />
-                ))}
-              </Select>
-            </div>
-          ) : null}
-
-          <div className="cb-connect-field">
-            <FieldLabelWithTooltip
-              label={t('webLoginConfigNameLabel')}
-              tooltip={t('webLoginConfigNameTooltip')}
-            />
-            <TextInput
-              id="cb-connect-name"
-              hideLabel
-              labelText={t('webLoginConfigNameLabel')}
-              placeholder={t('webLoginConfigNamePlaceholder')}
-              value={connectionLabel}
-              onChange={(e) => setConnectionLabel(e.target.value)}
-            />
-          </div>
-
-          <div className="cb-connect-field">
-            <FieldLabelWithTooltip
-              label={t('webLoginAuthMethodLabel')}
-              tooltip={t('webLoginAuthMethodTooltip')}
-            />
-            <Select
-              id="cb-connect-auth-method"
-              hideLabel
-              labelText={t('webLoginAuthMethodLabel')}
-              value={effectiveAuthMethod}
-              disabled={!canUseApiKey}
-              onChange={(e) =>
-                setAuthMethod(e.target.value === 'api_key' ? 'api_key' : 'oauth')
-              }
-            >
-              <SelectItem value="oauth" text={t('webLoginAuthMethodOAuth')} />
-              {canUseApiKey ? (
-                <SelectItem value="api_key" text={t('webLoginAuthMethodApiKey')} />
-              ) : null}
-            </Select>
-          </div>
-
-          {effectiveAuthMethod === 'api_key' &&
-          effectiveHarness.toLowerCase() === 'omp' ? (
-            <div className="cb-connect-field">
-              <FieldLabelWithTooltip
-                label={t('webLoginProviderLabel')}
-                tooltip={t('webLoginProviderTooltip')}
-              />
-              <Select
-                id="cb-connect-provider"
-                hideLabel
-                labelText={t('webLoginProviderLabel')}
-                value={ompProvider}
-                onChange={(e) =>
-                  setOmpProvider(
-                    e.target.value === 'openai' || e.target.value === 'google'
-                      ? e.target.value
-                      : 'anthropic',
-                  )
-                }
-              >
-                <SelectItem value="anthropic" text={t('webLoginProviderAnthropic')} />
-                <SelectItem value="openai" text={t('webLoginProviderOpenAI')} />
-                <SelectItem value="google" text={t('webLoginProviderGoogle')} />
-              </Select>
-            </div>
-          ) : null}
+          {localWorkers.length > 0 && (
+            <ConnectSelect id="cb-connect-worker" label={t('webLoginWorkerLabel')} tooltip={t('webLoginWorkerTooltip')} value={form.workerAddr} disabled={Boolean(session?.isRelogin || reloginSlotId)} options={localWorkers.map((w) => [w.address, `${w.name} (${w.harness}@${w.site})`])} onChange={(workerAddr) => { const nextW = localWorkers.find((w) => w.address === workerAddr); patchForm({ workerAddr, ...(nextW && !harnessSupportsApiKey(nextW.harness) ? { authMethod: 'oauth' } : {}) }); }} />
+          )}
+          <ConnectField label={t('webLoginConfigNameLabel')} tooltip={t('webLoginConfigNameTooltip')}>
+            <TextInput id="cb-connect-name" hideLabel labelText={t('webLoginConfigNameLabel')} placeholder={t('webLoginConfigNamePlaceholder')} value={form.label} onChange={(e) => patchForm({ label: e.target.value })} />
+          </ConnectField>
+          <ConnectSelect id="cb-connect-auth-method" label={t('webLoginAuthMethodLabel')} tooltip={t('webLoginAuthMethodTooltip')} value={effectiveAuthMethod} disabled={!canUseApiKey} onChange={(v) => patchForm({ authMethod: v === 'api_key' ? 'api_key' : 'oauth' })} options={canUseApiKey ? [['oauth', t('webLoginAuthMethodOAuth')], ['api_key', t('webLoginAuthMethodApiKey')]] : [['oauth', t('webLoginAuthMethodOAuth')]]} />
+          {effectiveAuthMethod === 'api_key' && effectiveHarness.toLowerCase() === 'omp' && (
+            <ConnectSelect id="cb-connect-provider" label={t('webLoginProviderLabel')} tooltip={t('webLoginProviderTooltip')} value={form.ompProvider} onChange={(v) => patchForm({ ompProvider: v === 'openai' || v === 'google' ? v : 'anthropic' })} options={OMP_PROVIDERS.map(([v, k]) => [v, t(k)])} />
+          )}
         </div>
       </Layer>
     </>
-  );
-
-  const renderStep2 = (): ReactNode => {
-    if (effectiveAuthMethod === 'api_key') {
-      return (
-        <>
-          <div className="cb-connect-step-header">
-            <h3 className="cb-connect-step-title">{t('webLoginStep2Title')}</h3>
-            <p className="cb-connect-step-desc">{t('webLoginStep2DescApiKey')}</p>
-          </div>
-
-          {isSessionActive ? (
-            <div className="cb-connect-status-row">
-              <IconIndicator kind="in-progress" label={t('webLoginStatusVerifying')} />
-            </div>
-          ) : null}
-
-          <Layer>
-            <div className="cb-connect-fields">
-              <div className="cb-connect-field">
-                <FieldLabelWithTooltip
-                  label={t('webLoginApiTokenLabel')}
-                  tooltip={t('webLoginApiTokenTooltip')}
-                />
-                <PasswordInput
-                  id="cb-connect-api-token"
-                  hideLabel
-                  labelText={t('webLoginApiTokenLabel')}
-                  placeholder={t('webLoginApiTokenPlaceholder')}
-                  showPasswordLabel={t('webLoginShowPasswordLabel')}
-                  hidePasswordLabel={t('webLoginHidePasswordLabel')}
-                  value={apiKeyInput}
-                  disabled={busy || isSessionActive}
-                  onChange={(e) => setApiKeyInput(e.target.value)}
-                  data-testid="web-login-api-token-input"
-                />
-              </div>
-            </div>
-          </Layer>
-        </>
-      );
-    }
-
-    return (
+  ) : stepIndex === 1 ? (
+    effectiveAuthMethod === 'api_key' ? (
       <>
-        <div className="cb-connect-step-header">
-          <h3 className="cb-connect-step-title">{t('webLoginStep2Title')}</h3>
-          <p className="cb-connect-step-desc">{t('webLoginStep2DescOAuth')}</p>
-        </div>
-
+        {stepHeader('webLoginStep2Title', 'webLoginStep2DescApiKey')}
+        {isSessionActive && <div className="cb-connect-status-row"><IconIndicator kind="in-progress" label={t('webLoginStatusVerifying')} /></div>}
+        <Layer>
+          <div className="cb-connect-fields">
+            <ConnectField label={t('webLoginApiTokenLabel')} tooltip={t('webLoginApiTokenTooltip')}>
+              <PasswordInput id="cb-connect-api-token" hideLabel labelText={t('webLoginApiTokenLabel')} placeholder={t('webLoginApiTokenPlaceholder')} {...pwLabels} value={form.apiKey} disabled={busy || isSessionActive} onChange={(e) => patchForm({ apiKey: e.target.value })} data-testid="web-login-api-token-input" />
+            </ConnectField>
+          </div>
+        </Layer>
+      </>
+    ) : (
+      <>
+        {stepHeader('webLoginStep2Title', 'webLoginStep2DescOAuth')}
         <div className="cb-connect-status-row" data-testid="web-login-status-row">
-          <IconIndicator
-            kind={loginStatusIndicatorKind(sessionStatus)}
-            label={statusText}
-          />
-          {(sessionStatus === 'failed' || sessionStatus === 'cancelled') && !busy ? (
-            <Button
-              kind="tertiary"
-              size="sm"
-              renderIcon={Renew}
-              onClick={() => void startOAuthSession()}
-              data-testid="web-login-retry-btn"
-            >
-              {t('webLoginRetryBtn')}
-            </Button>
-          ) : null}
+          <IconIndicator kind={LOGIN_STATUS_KIND[sessionStatus]} label={statusText} />
+          {(sessionStatus === 'failed' || sessionStatus === 'cancelled') && !busy && (
+            <Button kind="tertiary" size="sm" renderIcon={Renew} onClick={() => void startOAuthSession()} data-testid="web-login-retry-btn">{t('webLoginRetryBtn')}</Button>
+          )}
         </div>
-
-        {(safeAuthUrl || deviceCode || requiresOAuthCode) ? (
-          <div
-            className="cb-connect-challenge-card"
-            data-testid="web-login-challenge-card"
-          >
-            {safeAuthUrl ? (
-              <div className="cb-connect-challenge-block">
-                <FieldLabelWithTooltip
-                  label={t('webLoginAuthUrlLabel')}
-                  tooltip={t('webLoginAuthUrlTooltip')}
-                />
+        {(safeAuthUrl || deviceCode || requiresOAuthCode) && (
+          <div className="cb-connect-challenge-card" data-testid="web-login-challenge-card">
+            {safeAuthUrl && (
+              <ConnectField block label={t('webLoginAuthUrlLabel')} tooltip={t('webLoginAuthUrlTooltip')}>
                 <div>
-                  <Button
-                    as="a"
-                    href={safeAuthUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    kind="tertiary"
-                    size="md"
-                    renderIcon={Launch}
-                    data-testid="web-login-open-url-btn"
-                  >
-                    {t('webLoginOpenBrowserBtn')}
-                  </Button>
+                  <Button as="a" href={safeAuthUrl} target="_blank" rel="noopener noreferrer" kind="tertiary" size="md" renderIcon={Launch} data-testid="web-login-open-url-btn">{t('webLoginOpenBrowserBtn')}</Button>
                 </div>
                 <span className="cb-connect-url-preview">{safeAuthUrl}</span>
-              </div>
-            ) : null}
-
-            {deviceCode ? (
-              <div className="cb-connect-challenge-block">
-                <FieldLabelWithTooltip
-                  label={t('webLoginDeviceCodeLabel')}
-                  tooltip={t('webLoginDeviceCodeTooltip')}
-                />
+              </ConnectField>
+            )}
+            {deviceCode && (
+              <ConnectField block label={t('webLoginDeviceCodeLabel')} tooltip={t('webLoginDeviceCodeTooltip')}>
                 <div className="cb-connect-device-code-row">
-                  <span
-                    className="cb-connect-device-code-value"
-                    data-testid="web-login-device-code"
-                  >
-                    {deviceCode}
-                  </span>
+                  <span className="cb-connect-device-code-value" data-testid="web-login-device-code">{deviceCode}</span>
                   <Button
-                    kind="ghost"
-                    size="sm"
-                    renderIcon={copiedCode === deviceCode ? Checkmark : Copy}
-                    onClick={() => handleCopyCode(deviceCode)}
-                    data-testid="web-login-copy-code-btn"
+                    kind="ghost" size="sm" renderIcon={copiedCode === deviceCode ? Checkmark : Copy} data-testid="web-login-copy-code-btn"
+                    onClick={() => { navigator.clipboard?.writeText?.(deviceCode).catch(() => {}); setCopiedCode(deviceCode); setTimeout(() => setCopiedCode((p) => (p === deviceCode ? null : p)), 2000); }}
                   >
-                    {copiedCode === deviceCode
-                      ? t('webLoginCopiedBtn')
-                      : t('webLoginCopyCodeBtn')}
+                    {t(copiedCode === deviceCode ? 'webLoginCopiedBtn' : 'webLoginCopyCodeBtn')}
                   </Button>
                 </div>
                 <span className="cb-modal-helper">{t('webLoginDeviceCodeHint')}</span>
-              </div>
-            ) : null}
-
-            {requiresOAuthCode ? (
+              </ConnectField>
+            )}
+            {requiresOAuthCode && (
               <Layer>
-                <div className="cb-connect-field">
-                  <FieldLabelWithTooltip
-                    label={t('webLoginOAuthCodeLabel')}
-                    tooltip={t('webLoginOAuthCodeTooltip')}
-                  />
+                <ConnectField label={t('webLoginOAuthCodeLabel')} tooltip={t('webLoginOAuthCodeTooltip')}>
                   <PasswordInput
-                    id="cb-connect-oauth-code"
-                    hideLabel
-                    labelText={t('webLoginOAuthCodeLabel')}
-                    placeholder={t('webLoginOAuthCodePlaceholder')}
-                    showPasswordLabel={t('webLoginShowPasswordLabel')}
-                    hidePasswordLabel={t('webLoginHidePasswordLabel')}
-                    value={oauthCodeInput}
-                    invalid={Boolean(oauthInputError)}
-                    invalidText={oauthInputError ?? undefined}
+                    id="cb-connect-oauth-code" hideLabel labelText={t('webLoginOAuthCodeLabel')} placeholder={t('webLoginOAuthCodePlaceholder')} {...pwLabels}
+                    value={form.oauthCode} invalid={Boolean(oauthInputError)} invalidText={oauthInputError ?? undefined}
                     disabled={!isSessionActive || Boolean(challenge?.codeSubmitted) || busy}
-                    onChange={(e) => {
-                      setOauthCodeInput(e.target.value);
-                      if (oauthInputError) setOauthInputError(null);
-                    }}
+                    onChange={(e) => { patchForm({ oauthCode: e.target.value }); if (oauthInputError) setOauthInputError(null); }}
                     data-testid="web-login-oauth-code-input"
                   />
-                </div>
+                </ConnectField>
               </Layer>
-            ) : null}
+            )}
           </div>
-        ) : null}
+        )}
       </>
-    );
-  };
-
-  const renderStep3 = (): ReactNode => (
+    )
+  ) : (
     <>
-      <div className="cb-connect-step-header">
-        <h3 className="cb-connect-step-title">{t('webLoginStep3Title')}</h3>
-        <p className="cb-connect-step-desc">{t('webLoginStep3Desc')}</p>
-      </div>
-
-      {committedSlot ? (
+      {stepHeader('webLoginStep3Title', 'webLoginStep3Desc')}
+      {committedSlot && (
         <div className="cb-connect-verified-card" data-testid="web-login-verified-slot">
-          <IconIndicator
-            kind="succeeded"
-            label={t('webLoginSlotSavedHint', { label: committedSlot.label })}
-          />
-          <span className="cb-connect-verified-meta">
-            {committedSlot.resourceAddress}
-          </span>
+          <IconIndicator kind="succeeded" label={t('webLoginSlotSavedHint', { label: committedSlot.label })} />
+          <span className="cb-connect-verified-meta">{committedSlot.resourceAddress}</span>
         </div>
-      ) : null}
-
+      )}
       <Layer>
         <div className="cb-connect-fields">
-          <div className="cb-connect-field">
-            <FieldLabelWithTooltip
-              label={t('webLoginConfigNameLabel')}
-              tooltip={t('webLoginConfigNameTooltip')}
-            />
-            <TextInput
-              id="cb-connect-final-name"
-              hideLabel
-              labelText={t('webLoginConfigNameLabel')}
-              value={connectionLabel}
-              onChange={(e) => setConnectionLabel(e.target.value)}
-            />
-          </div>
-
-          <div className="cb-connect-field">
-            <FieldLabelWithTooltip
-              label={t('workerAccountsLocalPolicyLabel')}
-              tooltip={t('webLoginLocalPolicyTooltip')}
-            />
-            <Select
-              id="cb-connect-local-policy"
-              hideLabel
-              labelText={t('workerAccountsLocalPolicyLabel')}
-              value={localPolicy}
-              onChange={(e) => setLocalPolicy(e.target.value as SlotLocalPolicy)}
-            >
-              <SelectItem
-                value="owner_only"
-                text={t('workerAccountsPolicyOwnerOnly')}
-              />
-              <SelectItem
-                value="allow_borrow"
-                text={t('workerAccountsPolicyAllowBorrow')}
-              />
-              <SelectItem
-                value="allow_team"
-                text={t('workerAccountsPolicyAllowTeam')}
-              />
-              <SelectItem
-                value="allow_global"
-                text={t('workerAccountsPolicyAllowGlobal')}
-              />
-            </Select>
-          </div>
-
-          {localPolicy === 'allow_team' ? (
+          <ConnectField label={t('webLoginConfigNameLabel')} tooltip={t('webLoginConfigNameTooltip')}>
+            <TextInput id="cb-connect-final-name" hideLabel labelText={t('webLoginConfigNameLabel')} value={form.label} onChange={(e) => patchForm({ label: e.target.value })} />
+          </ConnectField>
+          <ConnectSelect id="cb-connect-local-policy" label={t('workerAccountsLocalPolicyLabel')} tooltip={t('webLoginLocalPolicyTooltip')} value={form.localPolicy} onChange={(v) => patchForm({ localPolicy: v as SlotLocalPolicy })} options={LOCAL_POLICIES.map(([v, k]) => [v, t(k)])} />
+          {form.localPolicy === 'allow_team' && (
             <div className="cb-connect-field">
-              <span className="cb-connect-field-label">
-                {t('workerAccountsTeamsLabel')}
-              </span>
-              {localTeams.length === 0 ? (
-                <span className="cb-modal-helper">
-                  {t('workerAccountsNoTeamsHint')}
-                </span>
-              ) : (
+              <span className="cb-connect-field-label">{t('workerAccountsTeamsLabel')}</span>
+              {localTeams.length === 0 ? <span className="cb-modal-helper">{t('workerAccountsNoTeamsHint')}</span> : (
                 <div className="cb-connect-team-list">
                   {localTeams.map((team) => (
-                    <Checkbox
-                      key={team.id}
-                      id={`cb-connect-team-${team.id}`}
-                      labelText={team.name}
-                      checked={selectedTeamIds.includes(team.id)}
-                      onChange={() => handleToggleTeam(team.id)}
-                    />
+                    <Checkbox key={team.id} id={`cb-connect-team-${team.id}`} labelText={team.name} checked={form.teamIds.includes(team.id)} onChange={() => setForm((f) => ({ ...f, teamIds: f.teamIds.includes(team.id) ? f.teamIds.filter((x) => x !== team.id) : [...f.teamIds, team.id] }))} />
                   ))}
                 </div>
               )}
             </div>
-          ) : null}
-
-          {peeringEnabled ? (
-            <div className="cb-connect-field">
-              <FieldLabelWithTooltip
-                label={t('workerAccountsExternalPolicyLabel')}
-                tooltip={t('webLoginExternalPolicyTooltip')}
-              />
-              <Select
-                id="cb-connect-external-policy"
-                hideLabel
-                labelText={t('workerAccountsExternalPolicyLabel')}
-                value={externalPolicy}
-                onChange={(e) =>
-                  setExternalPolicy(e.target.value as SlotExternalPolicy)
-                }
-              >
-                <SelectItem
-                  value="local_only"
-                  text={t('workerAccountsExternalLocalOnly')}
-                />
-                <SelectItem
-                  value="share_control"
-                  text={t('workerAccountsExternalShareControl')}
-                />
-              </Select>
-            </div>
-          ) : null}
+          )}
+          {peeringEnabled && (
+            <ConnectSelect id="cb-connect-external-policy" label={t('workerAccountsExternalPolicyLabel')} tooltip={t('webLoginExternalPolicyTooltip')} value={form.externalPolicy} onChange={(v) => patchForm({ externalPolicy: v as SlotExternalPolicy })} options={[['local_only', t('workerAccountsExternalLocalOnly')], ['share_control', t('workerAccountsExternalShareControl')]]} />
+          )}
         </div>
       </Layer>
     </>
   );
 
-  const renderFooterButtons = (): ReactNode => {
-    if (stepIndex === 0) {
-      return (
-        <>
-          <Button
-            kind="secondary"
-            onClick={() => void handleCancelOrClose()}
-            disabled={busy}
-          >
-            {t('webLoginCancelBtn')}
-          </Button>
-          <Button
-            kind="primary"
-            onClick={() => void handleStep1Next()}
-            disabled={busy || !selectedWorkerAddr}
-            data-testid="web-login-next-btn"
-          >
-            {t('webLoginNextBtn')}
-          </Button>
-        </>
-      );
-    }
-
-    if (stepIndex === 1) {
-      if (effectiveAuthMethod === 'api_key') {
-        return (
-          <>
-            <Button
-              kind="secondary"
-              onClick={() => void handleStep2Back()}
-              disabled={busy || isSessionActive}
-              data-testid="web-login-back-btn"
-            >
-              {t('webLoginBackBtn')}
-            </Button>
-            <Button
-              kind="primary"
-              onClick={() => void handleSubmitApiKey()}
-              disabled={busy || isSessionActive || !apiKeyInput.trim()}
-              data-testid="web-login-verify-btn"
-            >
-              {busy || isSessionActive
-                ? t('webLoginVerifyingBtn')
-                : t('webLoginNextBtn')}
-            </Button>
-          </>
-        );
-      }
-
-      const canVerifyOAuth =
-        isSessionActive &&
-        !challenge?.codeSubmitted &&
-        !busy &&
-        (!requiresOAuthCode || Boolean(oauthCodeInput.trim()));
-
-      return (
-        <>
-          <Button
-            kind="secondary"
-            onClick={() => void handleStep2Back()}
-            disabled={busy}
-            data-testid="web-login-back-btn"
-          >
-            {t('webLoginBackBtn')}
-          </Button>
-          <Button
-            kind="primary"
-            onClick={() => void handleSubmitOAuthVerification()}
-            disabled={!canVerifyOAuth}
-            data-testid="web-login-verify-btn"
-          >
-            {busy || challenge?.codeSubmitted
-              ? t('webLoginVerifyingBtn')
-              : t('webLoginVerifyBtn')}
-          </Button>
-        </>
-      );
-    }
-
-    return (
-      <>
-        <Button
-          kind="secondary"
-          onClick={() => void handleCancelOrClose()}
-          disabled={busy}
-        >
-          {tc('close')}
-        </Button>
-        <Button
-          kind="primary"
-          onClick={() => void handleFinishConnect()}
-          disabled={busy}
-          data-testid="web-login-connect-btn"
-        >
-          {t('webLoginConnectBtn')}
-        </Button>
-      </>
-    );
-  };
+  const canVerifyOAuth = isSessionActive && !challenge?.codeSubmitted && !busy && (!requiresOAuthCode || Boolean(form.oauthCode.trim()));
+  const [secLabel, secDisabled, secClick, secTestId, priLabel, priDisabled, priClick, priTestId] =
+    stepIndex === 0
+      ? [t('webLoginCancelBtn'), busy, handleCancelOrClose, undefined, t('webLoginNextBtn'), busy || !form.workerAddr,
+          () => (!form.workerAddr ? Promise.resolve() : effectiveAuthMethod === 'api_key' ? (setError(null), setStepIndex(1), Promise.resolve()) : startOAuthSession()), 'web-login-next-btn']
+      : stepIndex === 1
+        ? effectiveAuthMethod === 'api_key'
+          ? [t('webLoginBackBtn'), busy || isSessionActive, handleStep2Back, 'web-login-back-btn',
+              t(busy || isSessionActive ? 'webLoginVerifyingBtn' : 'webLoginNextBtn'), busy || isSessionActive || !form.apiKey.trim(),
+              () => form.apiKey.trim() ? startLogin({ authMethod: 'api_key', apiKey: form.apiKey.trim(), provider: effectiveHarness.toLowerCase() === 'omp' ? form.ompProvider : undefined }) : Promise.resolve(), 'web-login-verify-btn']
+          : [t('webLoginBackBtn'), busy, handleStep2Back, 'web-login-back-btn',
+              t(busy || challenge?.codeSubmitted ? 'webLoginVerifyingBtn' : 'webLoginVerifyBtn'), !canVerifyOAuth, handleSubmitOAuthVerification, 'web-login-verify-btn']
+        : [tc('close'), busy, handleCancelOrClose, undefined, t('webLoginConnectBtn'), busy, handleFinishConnect, 'web-login-connect-btn'];
 
   const modalNode = (
-    <Theme theme={carbonTheme}>
+    <Theme theme={theme === 'dark' ? 'g100' : 'white'}>
       <ComposedModal
-        open
-        size="lg"
-        isFullWidth
-        className="cb-stacked-modal"
-        containerClassName="cb-connect-modal-container"
+        open size="lg" isFullWidth className="cb-stacked-modal" containerClassName="cb-connect-modal-container"
         preventCloseOnClickOutside={isSessionActive || busy}
-        onClose={() => {
-          void handleCancelOrClose();
-          return false;
-        }}
-        data-testid="web-cli-login-modal"
+        onClose={() => { void handleCancelOrClose(); return false; }} data-testid="web-cli-login-modal"
       >
         <ModalBody className="cb-connect-modal-body">
           <div className="cb-connect-shell">
             <aside className="cb-connect-sidebar" data-testid="web-login-sidebar">
               <div className="cb-connect-sidebar-header">
                 <h2 className="cb-connect-sidebar-title">{sidebarTitle}</h2>
-                <div className="cb-connect-setup-time">
-                  <Time size={16} />
-                  <span>{t('webLoginSetupTime')}</span>
-                </div>
+                <div className="cb-connect-setup-time"><Time size={16} /><span>{t('webLoginSetupTime')}</span></div>
                 <div className="cb-connect-sidebar-badges">
-                  <Tag size="sm" type="purple">
-                    {effectiveHarness}
-                  </Tag>
-                  {isReloginFlow ? (
-                    <Tag size="sm" type="blue">
-                      {t('webLoginReloginBadge')}
-                    </Tag>
-                  ) : null}
+                  <Tag size="sm" type="purple">{effectiveHarness}</Tag>
+                  {Boolean(session?.isRelogin || reloginSlotId) && <Tag size="sm" type="blue">{t('webLoginReloginBadge')}</Tag>}
                 </div>
               </div>
-
-              <ProgressIndicator
-                vertical
-                currentIndex={stepIndex}
-                className="cb-connect-progress"
-              >
-                <ProgressStep
-                  label={t('webLoginStep1Label')}
-                  complete={stepIndex > 0}
-                  current={stepIndex === 0}
-                />
-                <ProgressStep
-                  label={t('webLoginStep2Label')}
-                  complete={stepIndex > 1}
-                  current={stepIndex === 1}
-                  invalid={Boolean(error && stepIndex === 1)}
-                  disabled={stepIndex < 1}
-                />
-                <ProgressStep
-                  label={t('webLoginStep3Label')}
-                  complete={false}
-                  current={stepIndex === 2}
-                  invalid={Boolean(error && stepIndex === 2)}
-                  disabled={stepIndex < 2}
-                />
+              <ProgressIndicator vertical currentIndex={stepIndex} className="cb-connect-progress">
+                <ProgressStep label={t('webLoginStep1Label')} complete={stepIndex > 0} current={stepIndex === 0} />
+                <ProgressStep label={t('webLoginStep2Label')} complete={stepIndex > 1} current={stepIndex === 1} invalid={Boolean(error && stepIndex === 1)} disabled={stepIndex < 1} />
+                <ProgressStep label={t('webLoginStep3Label')} complete={false} current={stepIndex === 2} invalid={Boolean(error && stepIndex === 2)} disabled={stepIndex < 2} />
               </ProgressIndicator>
             </aside>
-
             <div className="cb-connect-main">
               <div className="cb-connect-close-bar">
-                <Button
-                  kind="ghost"
-                  size="md"
-                  hasIconOnly
-                  renderIcon={Close}
-                  iconDescription={tc('close')}
-                  onClick={() => void handleCancelOrClose()}
-                  data-testid="web-login-close-btn"
-                />
+                <Button kind="ghost" size="md" hasIconOnly renderIcon={Close} iconDescription={tc('close')} onClick={() => void handleCancelOrClose()} data-testid="web-login-close-btn" />
               </div>
-
               <div className="cb-connect-content">
-                {stepIndex === 0
-                  ? renderStep1()
-                  : stepIndex === 1
-                    ? renderStep2()
-                    : renderStep3()}
-
-                {error ? (
-                  <InlineNotification
-                    kind="error"
-                    lowContrast
-                    hideCloseButton
-                    title={error}
-                  />
-                ) : null}
+                {stepContent}
+                {error && <InlineNotification kind="error" lowContrast hideCloseButton title={error} />}
               </div>
-
               <ModalFooter className="cb-connect-footer">
-                {renderFooterButtons()}
+                <Button kind="secondary" onClick={() => void secClick()} disabled={secDisabled} data-testid={secTestId}>{secLabel}</Button>
+                <Button kind="primary" onClick={() => void priClick()} disabled={priDisabled} data-testid={priTestId}>{priLabel}</Button>
               </ModalFooter>
             </div>
           </div>
@@ -1190,8 +456,5 @@ export function WebCliLoginModal({
     </Theme>
   );
 
-  if (typeof document !== 'undefined' && document.body) {
-    return createPortal(modalNode, document.body);
-  }
-  return modalNode;
-}
+  return typeof document !== 'undefined' && document.body ? createPortal(modalNode, document.body) : modalNode;
+});

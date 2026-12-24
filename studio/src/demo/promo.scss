@@ -1,10 +1,20 @@
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 
-/* ==========================================================================
-   Chobits Studio — Pure Static Product Advertisement & Live Showcase Page
-   (100% Carbon v11 tokens & typography; 0 bytes in production studio/dist/)
-   ========================================================================== */
+// Chobits Studio — Static Product Showcase Page (demo bundle only)
+
+@mixin col($gap: 0) {
+  display: flex;
+  flex-direction: column;
+  @if $gap != 0 { gap: $gap; }
+}
+
+@mixin row($gap: $spacing-03, $align: center, $wrap: wrap) {
+  display: flex;
+  align-items: $align;
+  gap: $gap;
+  @if $wrap != nowrap { flex-wrap: $wrap; }
+}
 
 .cb-promo-root {
   flex: 1;
@@ -19,26 +29,18 @@
   scroll-padding-top: 3.5rem;
 }
 
-.cb-promo-content {
-  padding: 0;
-  margin-top: 3rem;
-  background: var(--cds-background);
-}
+.cb-promo-content { padding: 0; margin-top: 3rem; background: var(--cds-background); }
+.cb-promo-header-tag { margin-left: $spacing-03; }
+.cb-promo-header-cta { display: flex; align-items: center; padding: 0 $spacing-03; }
 
-.cb-promo-header-tag {
-  margin-left: $spacing-03;
-}
+// Shared typography resets
+.cb-promo-hero-title, .cb-promo-hero-subtitle, .cb-promo-mesh-eyebrow, .cb-promo-mesh-heading,
+.cb-promo-eyebrow, .cb-promo-section-title, .cb-promo-section-subtitle,
+.cb-promo-toolbar-scenario-title, .cb-promo-toolbar-try,
+.cb-promo-cap-title, .cb-promo-cap-body, .cb-promo-code-title, .cb-promo-code-desc,
+.cb-promo-footer-tagline, .cb-promo-footer-license { margin: 0; }
 
-.cb-promo-header-cta {
-  display: flex;
-  align-items: center;
-  padding: 0 $spacing-03;
-}
-
-/* --------------------------------------------------------------------------
-   1. Hero Section (Carbon g100 Enterprise Banner)
-   -------------------------------------------------------------------------- */
-
+// 1. Hero Section
 .cb-promo-hero {
   padding: $spacing-09 0 $spacing-09;
   background: var(--cds-background);
@@ -46,158 +48,50 @@
   border-bottom: 1px solid var(--cds-border-subtle-01);
 }
 
-.cb-promo-hero-grid {
-  row-gap: $spacing-07;
-  align-items: center;
-}
+.cb-promo-hero-grid { row-gap: $spacing-07; align-items: center; }
+.cb-promo-hero-stack { @include col($spacing-05); }
+.cb-promo-tag-row { @include row($spacing-02); }
+.cb-promo-hero-title { @include type.type-style('heading-06'); color: var(--cds-text-primary); }
+.cb-promo-hero-subtitle { @include type.type-style('body-02'); color: var(--cds-text-secondary); max-width: 64ch; }
+.cb-promo-cta-row { @include row($spacing-04); padding-top: $spacing-02; }
 
-.cb-promo-hero-stack {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-05;
-}
-
-.cb-promo-tag-row {
-  display: flex;
-  align-items: center;
-  gap: $spacing-02;
-  flex-wrap: wrap;
-}
-
-.cb-promo-hero-title {
-  @include type.type-style('heading-06');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-promo-hero-subtitle {
-  @include type.type-style('body-02');
-  color: var(--cds-text-secondary);
-  margin: 0;
-  max-width: 64ch;
-}
-
-.cb-promo-cta-row {
-  display: flex;
-  align-items: center;
-  gap: $spacing-04;
-  flex-wrap: wrap;
-  padding-top: $spacing-02;
-}
-
-.cb-promo-mesh-card {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-04;
-  padding: $spacing-05;
-  border: 1px solid var(--cds-border-subtle-01);
-}
-
-.cb-promo-mesh-eyebrow {
+.cb-promo-mesh-card { @include col($spacing-04); padding: $spacing-05; border: 1px solid var(--cds-border-subtle-01); }
+.cb-promo-mesh-eyebrow, .cb-promo-eyebrow {
   @include type.type-style('label-01');
   color: var(--cds-link-primary);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  margin: 0;
 }
+.cb-promo-mesh-heading { @include type.type-style('heading-03'); color: var(--cds-text-primary); }
+.cb-promo-mesh-nodes { @include col($spacing-03); }
+.cb-promo-node-tile { @include col($spacing-01); padding: $spacing-03 $spacing-04; border: 1px solid var(--cds-border-subtle-01); }
+.cb-promo-node-top { @include row($spacing-03); justify-content: space-between; }
 
-.cb-promo-mesh-heading {
-  @include type.type-style('heading-03');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-promo-mesh-nodes {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-03;
-}
-
-.cb-promo-node-tile {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-01;
-  padding: $spacing-03 $spacing-04;
-  border: 1px solid var(--cds-border-subtle-01);
-}
-
-.cb-promo-node-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: $spacing-03;
-  flex-wrap: wrap;
-}
-
-.cb-promo-node-name {
+.cb-promo-node-name, .cb-promo-toolbar-scenario-title, .cb-promo-footer-tagline {
   @include type.type-style('heading-compact-01');
   color: var(--cds-text-primary);
 }
-
-.cb-promo-node-spiffe {
-  @include type.type-style('code-01');
-  color: var(--cds-text-helper);
-}
-
-.cb-promo-node-agents {
+.cb-promo-node-spiffe { @include type.type-style('code-01'); color: var(--cds-text-helper); }
+.cb-promo-node-agents, .cb-promo-toolbar-try, .cb-promo-code-desc {
   @include type.type-style('helper-text-01');
   color: var(--cds-text-secondary);
 }
+.cb-promo-mesh-stats { @include row($spacing-03); padding-top: $spacing-02; border-top: 1px solid var(--cds-border-subtle-01); }
 
-.cb-promo-mesh-stats {
-  display: flex;
-  align-items: center;
-  gap: $spacing-03;
-  flex-wrap: wrap;
-  padding-top: $spacing-02;
-  border-top: 1px solid var(--cds-border-subtle-01);
-}
-
-/* --------------------------------------------------------------------------
-   2. Interactive Embedded Studio Playground Section
-   -------------------------------------------------------------------------- */
-
+// 2. Interactive Embedded Studio Playground Section
 .cb-promo-section {
   padding: $spacing-09 0;
   border-bottom: 1px solid var(--cds-border-subtle-01);
   scroll-margin-top: 3.5rem;
+  &--alt { background: var(--cds-layer-01); }
 }
 
-.cb-promo-section--alt {
-  background: var(--cds-layer-01);
-}
-
-.cb-promo-section-head {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-03;
-  margin-bottom: $spacing-06;
-}
-
-.cb-promo-eyebrow {
-  @include type.type-style('label-01');
-  color: var(--cds-link-primary);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin: 0;
-}
-
-.cb-promo-section-title {
-  @include type.type-style('heading-04');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-promo-section-subtitle {
-  @include type.type-style('body-01');
-  color: var(--cds-text-secondary);
-  margin: 0;
-  max-width: 72ch;
-}
+.cb-promo-section-head { @include col($spacing-03); margin-bottom: $spacing-06; }
+.cb-promo-section-title { @include type.type-style('heading-04'); color: var(--cds-text-primary); }
+.cb-promo-section-subtitle { @include type.type-style('body-01'); color: var(--cds-text-secondary); max-width: 72ch; }
 
 .cb-promo-workbench-card {
-  display: flex;
-  flex-direction: column;
+  @include col;
   border: 1px solid var(--cds-border-strong-01);
   background: var(--cds-layer-01);
   box-shadow: 0 8px 24px var(--cds-shadow);
@@ -205,9 +99,7 @@
 }
 
 .cb-promo-scenario-tabs {
-  display: flex;
-  align-items: center;
-  gap: $spacing-02;
+  @include row($spacing-02, center, nowrap);
   padding: $spacing-03 $spacing-04;
   background: var(--cds-layer-02);
   border-bottom: 1px solid var(--cds-border-subtle-01);
@@ -215,46 +107,16 @@
 }
 
 .cb-promo-toolbar {
-  display: flex;
-  align-items: flex-end;
+  @include row($spacing-04, flex-end);
   justify-content: space-between;
-  gap: $spacing-04;
   padding: $spacing-03 $spacing-04;
   background: var(--cds-layer-01);
   border-bottom: 1px solid var(--cds-border-subtle-01);
-  flex-wrap: wrap;
 }
 
-.cb-promo-toolbar-hint {
-  flex: 1;
-  min-width: 16rem;
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-01;
-}
-
-.cb-promo-toolbar-scenario-title {
-  @include type.type-style('heading-compact-01');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-promo-toolbar-try {
-  @include type.type-style('helper-text-01');
-  color: var(--cds-text-secondary);
-  margin: 0;
-}
-
-.cb-promo-toolbar-controls {
-  display: flex;
-  align-items: flex-end;
-  gap: $spacing-03;
-  flex-wrap: wrap;
-}
-
-.cb-promo-persona-select {
-  min-width: 14rem;
-}
+.cb-promo-toolbar-hint { @include col($spacing-01); flex: 1; min-width: 16rem; }
+.cb-promo-toolbar-controls { @include row($spacing-03, flex-end); }
+.cb-promo-persona-select { min-width: 14rem; }
 
 .cb-promo-frame-wrap {
   width: 100%;
@@ -262,96 +124,21 @@
   min-height: 32rem;
   background: var(--cds-background);
 }
+.cb-promo-iframe { display: block; width: 100%; height: 100%; border: 0; }
 
-.cb-promo-iframe {
-  display: block;
-  width: 100%;
+// 3. Capabilities Grid & NixOS Quickstart
+.cb-promo-cards-grid { row-gap: $spacing-05; }
+.cb-promo-cap-tile, .cb-promo-code-card {
+  @include col($spacing-03);
   height: 100%;
-  border: 0;
-}
-
-/* --------------------------------------------------------------------------
-   3. Capabilities Grid & NixOS Quickstart
-   -------------------------------------------------------------------------- */
-
-.cb-promo-cards-grid {
-  row-gap: $spacing-05;
-}
-
-.cb-promo-cap-tile {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-03;
   padding: $spacing-05;
   border: 1px solid var(--cds-border-subtle-01);
 }
+.cb-promo-cap-title, .cb-promo-code-title { @include type.type-style('heading-02'); color: var(--cds-text-primary); }
+.cb-promo-cap-body { @include type.type-style('body-compact-01'); color: var(--cds-text-secondary); }
 
-.cb-promo-cap-title {
-  @include type.type-style('heading-02');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-promo-cap-body {
-  @include type.type-style('body-compact-01');
-  color: var(--cds-text-secondary);
-  margin: 0;
-}
-
-.cb-promo-code-card {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-03;
-  padding: $spacing-05;
-  border: 1px solid var(--cds-border-subtle-01);
-}
-
-.cb-promo-code-title {
-  @include type.type-style('heading-02');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-promo-code-desc {
-  @include type.type-style('helper-text-01');
-  color: var(--cds-text-secondary);
-  margin: 0;
-}
-
-/* --------------------------------------------------------------------------
-   4. Footer
-   -------------------------------------------------------------------------- */
-
-.cb-promo-footer {
-  padding: $spacing-07 0;
-  background: var(--cds-background);
-  color: var(--cds-text-primary);
-}
-
-.cb-promo-footer-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: $spacing-05;
-  flex-wrap: wrap;
-}
-
-.cb-promo-footer-meta {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-01;
-}
-
-.cb-promo-footer-tagline {
-  @include type.type-style('heading-compact-01');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-promo-footer-license {
-  @include type.type-style('helper-text-01');
-  color: var(--cds-text-helper);
-  margin: 0;
-}
+// 4. Footer
+.cb-promo-footer { padding: $spacing-07 0; background: var(--cds-background); color: var(--cds-text-primary); }
+.cb-promo-footer-row { @include row($spacing-05); justify-content: space-between; }
+.cb-promo-footer-meta { @include col($spacing-01); }
+.cb-promo-footer-license { @include type.type-style('helper-text-01'); color: var(--cds-text-helper); }

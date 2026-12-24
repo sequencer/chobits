@@ -27,6 +27,13 @@ export interface DevtoolsCaptureSnapshot {
   totalRecorded: number;
 }
 
+export interface RecordHttpStartInput {
+  method: string;
+  url: string;
+  requestHeaders?: Record<string, string>;
+  requestBody?: unknown;
+}
+
 const MAX_HTTP = 200;
 const MAX_SSE = 300;
 const MAX_TOTAL = MAX_HTTP + MAX_SSE;
@@ -37,73 +44,60 @@ let totalRecordedCount = 0;
 let entriesState: DevtoolsNetworkEntry[] = [];
 const listeners = new Set<() => void>();
 const pendingHttpTimers = new Map<number, number>();
+let snapshotCache: DevtoolsCaptureSnapshot = { entries: entriesState, paused: false, totalRecorded: 0 };
 
-let snapshotCache: DevtoolsCaptureSnapshot = {
-  entries: entriesState,
-  paused: pausedState,
-  totalRecorded: totalRecordedCount,
-};
-
-function nowPerf(): number {
-  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
-    return performance.now();
-  }
-  return Date.now();
-}
-
-function formatLocalHmsMs(date = new Date()): string {
-  return formatLocalTime(date.toISOString(), { includeMs: true });
-}
+const nowPerf = () =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
 
 function estimateBytes(value: unknown): number {
   if (value === undefined || value === null) return 0;
   if (typeof value === 'string') return value.length;
-  try {
-    return JSON.stringify(value).length;
-  } catch {
-    return 0;
-  }
+  try { return JSON.stringify(value).length; } catch { return 0; }
 }
 
-function publishSnapshot() {
-  snapshotCache = {
-    entries: entriesState,
-    paused: pausedState,
-    totalRecorded: totalRecordedCount,
-  };
-  for (const listener of listeners) {
-    listener();
-  }
+function publishSnapshot(): void {
+  snapshotCache = { entries: entriesState, paused: pausedState, totalRecorded: totalRecordedCount };
+  for (const listener of listeners) listener();
 }
 
 function trimEntries(list: DevtoolsNetworkEntry[]): DevtoolsNetworkEntry[] {
-  let httpCount = 0;
-  let sseCount = 0;
+  let httpCount = 0, sseCount = 0;
   const kept: DevtoolsNetworkEntry[] = [];
   for (const entry of list) {
-    if (entry.kind === 'fetch') {
-      if (httpCount >= MAX_HTTP) continue;
-      httpCount += 1;
-    } else {
-      if (sseCount >= MAX_SSE) continue;
-      sseCount += 1;
-    }
+    if (entry.kind === 'fetch') { if (httpCount++ >= MAX_HTTP) continue; }
+    else if (sseCount++ >= MAX_SSE) continue;
     kept.push(entry);
     if (kept.length >= MAX_TOTAL) break;
   }
   return kept;
 }
 
-export function subscribeDevtoolsCapture(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
+function appendEntry(build: (id: number, startedAtIso: string, timeShort: string) => DevtoolsNetworkEntry): number {
+  if (pausedState) return -1;
+  const id = nextSeqId++;
+  const startedAtIso = new Date().toISOString();
+  totalRecordedCount += 1;
+  entriesState = trimEntries([build(id, startedAtIso, formatLocalTime(startedAtIso, { includeMs: true })), ...entriesState]);
+  publishSnapshot();
+  return id;
 }
 
-export function getDevtoolsCaptureSnapshot(): DevtoolsCaptureSnapshot {
-  return snapshotCache;
+function finishHttp(id: number, buildPatch: (durationMs: number | null) => Partial<DevtoolsNetworkEntry>): void {
+  if (id < 0) return;
+  const startedPerf = pendingHttpTimers.get(id);
+  pendingHttpTimers.delete(id);
+  const durationMs = startedPerf !== undefined ? Math.max(0, Math.round(nowPerf() - startedPerf)) : null;
+  let found = false;
+  entriesState = entriesState.map((entry) => (entry.id === id ? ((found = true), { ...entry, ...buildPatch(durationMs) }) : entry));
+  if (found) publishSnapshot();
 }
+
+export function subscribeDevtoolsCapture(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function getDevtoolsCaptureSnapshot(): DevtoolsCaptureSnapshot { return snapshotCache; }
 
 export function setDevtoolsCapturePaused(paused: boolean): void {
   if (pausedState === paused) return;
@@ -117,122 +111,38 @@ export function clearDevtoolsCapture(): void {
   publishSnapshot();
 }
 
-export interface RecordHttpStartInput {
-  method: string;
-  url: string;
-  requestHeaders?: Record<string, string>;
-  requestBody?: unknown;
-}
-
 export function recordHttpStart(input: RecordHttpStartInput): number {
-  if (pausedState) return -1;
-  const id = nextSeqId++;
-  const now = new Date();
-  pendingHttpTimers.set(id, nowPerf());
-  totalRecordedCount += 1;
-
-  const entry: DevtoolsNetworkEntry = {
-    id,
-    kind: 'fetch',
-    methodOrEvent: input.method.toUpperCase(),
-    urlOrChannel: input.url,
-    status: null,
-    statusLabel: 'pending',
-    ok: true,
-    durationMs: null,
-    sizeBytes: estimateBytes(input.requestBody),
-    startedAtIso: now.toISOString(),
-    timeShort: formatLocalHmsMs(now),
-    requestHeaders: input.requestHeaders,
-    requestBody: input.requestBody,
-  };
-
-  entriesState = trimEntries([entry, ...entriesState]);
-  publishSnapshot();
+  const id = appendEntry((seqId, startedAtIso, timeShort) => ({
+    id: seqId, kind: 'fetch', methodOrEvent: input.method.toUpperCase(), urlOrChannel: input.url,
+    status: null, statusLabel: 'pending', ok: true, durationMs: null, sizeBytes: estimateBytes(input.requestBody),
+    startedAtIso, timeShort, requestHeaders: input.requestHeaders, requestBody: input.requestBody,
+  }));
+  if (id >= 0) pendingHttpTimers.set(id, nowPerf());
   return id;
 }
 
 export function recordHttpSuccess(id: number, status: number, responseBody: unknown): void {
-  if (id < 0) return;
-  const startedPerf = pendingHttpTimers.get(id);
-  pendingHttpTimers.delete(id);
-  const durationMs =
-    startedPerf !== undefined ? Math.max(0, Math.round(nowPerf() - startedPerf)) : null;
-
-  let found = false;
-  entriesState = entriesState.map((entry) => {
-    if (entry.id !== id) return entry;
-    found = true;
-    return {
-      ...entry,
-      status,
-      statusLabel: String(status),
-      ok: status >= 200 && status < 400,
-      durationMs,
-      sizeBytes: estimateBytes(responseBody),
-      responseBody,
-    };
-  });
-  if (found) {
-    publishSnapshot();
-  }
+  finishHttp(id, (durationMs) => ({
+    status, statusLabel: String(status), ok: status >= 200 && status < 400,
+    durationMs, sizeBytes: estimateBytes(responseBody), responseBody,
+  }));
 }
 
 export function recordHttpFailure(id: number, status: number | null, errorMessage: string): void {
-  if (id < 0) return;
-  const startedPerf = pendingHttpTimers.get(id);
-  pendingHttpTimers.delete(id);
-  const durationMs =
-    startedPerf !== undefined ? Math.max(0, Math.round(nowPerf() - startedPerf)) : null;
-
-  let found = false;
-  entriesState = entriesState.map((entry) => {
-    if (entry.id !== id) return entry;
-    found = true;
-    return {
-      ...entry,
-      status,
-      statusLabel: status !== null ? String(status) : 'ERR',
-      ok: false,
-      durationMs,
-      errorMessage,
-      responseBody: { error: errorMessage },
-    };
-  });
-  if (found) {
-    publishSnapshot();
-  }
+  finishHttp(id, (durationMs) => ({
+    status, statusLabel: status !== null ? String(status) : 'ERR', ok: false,
+    durationMs, errorMessage, responseBody: { error: errorMessage },
+  }));
 }
 
 export function recordSseFrame(eventType: string, rawData: string, parsedPayload: unknown): void {
-  if (pausedState) return;
-  const id = nextSeqId++;
-  const now = new Date();
-  totalRecordedCount += 1;
-
-  const entry: DevtoolsNetworkEntry = {
-    id,
-    kind: 'sse',
-    methodOrEvent: eventType || 'message',
-    urlOrChannel: '/fed/v1/studio/events',
-    status: 200,
-    statusLabel: 'SSE',
-    ok: true,
-    durationMs: null,
-    sizeBytes: rawData.length,
-    startedAtIso: now.toISOString(),
-    timeShort: formatLocalHmsMs(now),
-    responseBody: parsedPayload ?? rawData,
-  };
-
-  entriesState = trimEntries([entry, ...entriesState]);
-  publishSnapshot();
+  appendEntry((id, startedAtIso, timeShort) => ({
+    id, kind: 'sse', methodOrEvent: eventType || 'message', urlOrChannel: '/fed/v1/studio/events',
+    status: 200, statusLabel: 'SSE', ok: true, durationMs: null, sizeBytes: rawData.length,
+    startedAtIso, timeShort, responseBody: parsedPayload ?? rawData,
+  }));
 }
 
 export function useDevtoolsCapture(): DevtoolsCaptureSnapshot {
-  return useSyncExternalStore(
-    subscribeDevtoolsCapture,
-    getDevtoolsCaptureSnapshot,
-    getDevtoolsCaptureSnapshot,
-  );
+  return useSyncExternalStore(subscribeDevtoolsCapture, getDevtoolsCaptureSnapshot, getDevtoolsCaptureSnapshot);
 }

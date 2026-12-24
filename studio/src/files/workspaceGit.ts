@@ -4,184 +4,99 @@ import { join, relative } from './paths';
 import type { Entry, Listed, Listings } from './tree-model';
 
 const utf8Encoder = new TextEncoder();
+export const utf8ByteLength = (text: string): number => utf8Encoder.encode(text).length;
 
-export function utf8ByteLength(text: string): number {
-  return utf8Encoder.encode(text).length;
-}
-
-/** Matches simple `.gitignore` rules or explicit repo `ignoredPaths`. */
 export function isPathIgnored(relPath: string, repo: WorkspaceGitRepo | undefined): boolean {
-  if (!repo) return false;
+  if (!repo?.ignoredPaths?.length) return false;
   const clean = relPath.replace(/^\/+/, '');
-  for (const pattern of repo.ignoredPaths ?? []) {
+  for (const pattern of repo.ignoredPaths) {
     const norm = pattern.replace(/^\/+/, '');
     if (!norm) continue;
-    if (norm.endsWith('/')) {
-      if (clean.startsWith(norm) || `${clean}/` === norm) return true;
-    } else if (norm.startsWith('*.')) {
-      const ext = norm.slice(1);
-      if (clean.endsWith(ext)) return true;
-    } else if (clean === norm || clean.startsWith(`${norm}/`)) {
-      return true;
-    }
+    if (norm.endsWith('/') ? (clean.startsWith(norm) || `${clean}/` === norm)
+      : norm.startsWith('*.') ? clean.endsWith(norm.slice(1))
+      : (clean === norm || clean.startsWith(`${norm}/`))) return true;
   }
   return false;
 }
 
-/**
- * Derives live Git status for a thread's virtual workspace root (`repoRoot = '/workspaces/' + slug`)
- * by comparing live editor/saved buffer contents against `repo.headFiles`.
- */
 export function deriveWorkspaceGitStatus(
   repoRoot: string,
   files: readonly WorkspaceFile[],
   repo: WorkspaceGitRepo | undefined,
 ): GitStatus {
-  if (!repo) {
-    return {
-      repo: repoRoot,
-      branch: 'main',
-      commit: null,
-      changes: [],
-    };
-  }
+  if (!repo) return { repo: repoRoot, branch: 'main', commit: null, changes: [] };
 
-  const fileMap = new Map<string, WorkspaceFile>();
-  for (const file of files) {
-    fileMap.set(file.path, file);
-  }
-
-  const renamedTargets = new Set<string>(Object.values(repo.renamedFrom ?? {}));
-  const stagedSet = new Set<string>(repo.stagedAdded ?? []);
+  const fileMap = new Map(files.map((f) => [f.path, f]));
+  const renamedTargets = new Set(Object.values(repo.renamedFrom ?? {}));
+  const stagedSet = new Set(repo.stagedAdded ?? []);
   const changes: GitChange[] = [];
 
-  for (const file of files) {
-    const path = file.path;
-    if (isPathIgnored(path, repo)) {
-      changes.push({ path, kind: 'ignored' });
-      continue;
-    }
-
-    const fromPath = repo.renamedFrom?.[path];
-    if (fromPath && !fileMap.has(fromPath)) {
-      changes.push({ path, kind: 'renamed', from: fromPath });
-      continue;
-    }
-
+  for (const { path, content } of files) {
+    if (isPathIgnored(path, repo)) { changes.push({ path, kind: 'ignored' }); continue; }
+    const from = repo.renamedFrom?.[path];
+    if (from && !fileMap.has(from)) { changes.push({ path, kind: 'renamed', from }); continue; }
     const headText = repo.headFiles[path];
     if (headText !== undefined) {
-      if (file.content !== headText) {
-        changes.push({ path, kind: 'modified' });
-      }
-      continue;
+      if (content !== headText) changes.push({ path, kind: 'modified' });
+    } else {
+      changes.push({ path, kind: stagedSet.has(path) ? 'added' : 'untracked' });
     }
-
-    changes.push({ path, kind: stagedSet.has(path) ? 'added' : 'untracked' });
   }
-
   for (const headPath of Object.keys(repo.headFiles)) {
-    if (fileMap.has(headPath) || renamedTargets.has(headPath)) continue;
-    if (!isPathIgnored(headPath, repo)) {
+    if (!fileMap.has(headPath) && !renamedTargets.has(headPath) && !isPathIgnored(headPath, repo)) {
       changes.push({ path: headPath, kind: 'deleted' });
     }
   }
-
   return {
-    repo: repoRoot,
-    branch: repo.branch,
-    commit: repo.commit,
-    upstream: repo.upstream ?? null,
-    ahead: repo.ahead ?? 0,
-    behind: repo.behind ?? 0,
-    changes,
+    repo: repoRoot, branch: repo.branch, commit: repo.commit,
+    upstream: repo.upstream ?? null, ahead: repo.ahead ?? 0, behind: repo.behind ?? 0, changes,
   };
 }
 
-/** Builds a hierarchical `Listings` view compatible with `meka-studio` `treeRows`. */
 export function buildWorkspaceListings(
   repoRoot: string,
   files: readonly WorkspaceFile[],
   extraFolders: readonly string[],
 ): Listings {
   const dirs = new Map<string, Map<string, Entry>>();
-
-  const ensureDir = (absDir: string): Map<string, Entry> => {
-    let map = dirs.get(absDir);
-    if (!map) {
-      map = new Map<string, Entry>();
-      dirs.set(absDir, map);
-    }
-    return map;
-  };
-
+  const ensureDir = (abs: string) => dirs.get(abs) ?? (dirs.set(abs, new Map()), dirs.get(abs)!);
   ensureDir(repoRoot);
 
-  const registerFolderChain = (relSegments: string[]) => {
-    let cursorAbs = repoRoot;
-    for (const seg of relSegments) {
+  const registerChain = (segments: string[]) => {
+    let cursor = repoRoot;
+    for (const seg of segments) {
       if (!seg) continue;
-      const parentMap = ensureDir(cursorAbs);
-      const nextAbs = join(cursorAbs, seg);
-      if (!parentMap.has(seg)) {
-        parentMap.set(seg, {
-          name: seg,
-          kind: 'folder',
-          size: 0,
-          hidden: seg.startsWith('.'),
-        });
-      }
-      ensureDir(nextAbs);
-      cursorAbs = nextAbs;
+      const map = ensureDir(cursor);
+      if (!map.has(seg)) map.set(seg, { name: seg, kind: 'folder', size: 0, hidden: seg.startsWith('.') });
+      cursor = join(cursor, seg);
+      ensureDir(cursor);
     }
+    return cursor;
   };
 
-  for (const folderRel of extraFolders) {
-    const clean = folderRel.replace(/^\/+|\/+$/g, '');
-    if (!clean) continue;
-    registerFolderChain(clean.split('/').filter(Boolean));
+  for (const rel of extraFolders) {
+    const clean = rel.replace(/^\/+|\/+$/g, '');
+    if (clean) registerChain(clean.split('/').filter(Boolean));
   }
-
   for (const file of files) {
-    const clean = file.path.replace(/^\/+|\/+$/g, '');
-    if (!clean) continue;
-    const segments = clean.split('/').filter(Boolean);
-    if (segments.length === 0) continue;
-    const folderSegments = segments.slice(0, -1);
-    const fileName = segments[segments.length - 1];
+    const segments = file.path.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+    const fileName = segments.pop();
     if (!fileName) continue;
-
-    registerFolderChain(folderSegments);
-    const parentAbs =
-      folderSegments.length > 0 ? join(repoRoot, folderSegments.join('/')) : repoRoot;
-    const parentMap = ensureDir(parentAbs);
-    parentMap.set(fileName, {
-      name: fileName,
-      kind: 'file',
-      size: utf8ByteLength(file.content),
-      hidden: fileName.startsWith('.'),
-      modified: null,
+    ensureDir(registerChain(segments)).set(fileName, {
+      name: fileName, kind: 'file', size: utf8ByteLength(file.content), hidden: fileName.startsWith('.'), modified: null,
     });
   }
 
   return {
     get(folder: string): Listed {
-      const normalized = folder === '/' ? repoRoot : folder.replace(/\/+$/, '') || '/';
-      const map = dirs.get(normalized);
-      if (!map) {
-        if (relative(normalized, repoRoot) !== undefined) {
-          return { entries: [], repo: repoRoot };
-        }
-        return { error: new Error(`Unknown folder: ${folder}`) };
-      }
-      return {
-        entries: Array.from(map.values()),
-        repo: repoRoot,
-      };
+      const norm = folder === '/' ? repoRoot : folder.replace(/\/+$/, '') || '/';
+      const map = dirs.get(norm);
+      if (map) return { entries: Array.from(map.values()), repo: repoRoot };
+      return relative(norm, repoRoot) !== undefined ? { entries: [], repo: repoRoot } : { error: new Error(`Unknown folder: ${folder}`) };
     },
   };
 }
 
-/** Fast LCS-free line delta counter for file-list badges. */
 export function estimateLineCounts(
   original: string | undefined,
   modified: string | undefined,
@@ -192,27 +107,9 @@ export function estimateLineCounts(
   if (modified === undefined) return { added: 0, removed: origLines.length };
 
   let prefix = 0;
-  while (
-    prefix < origLines.length &&
-    prefix < modLines.length &&
-    origLines[prefix] === modLines[prefix]
-  ) {
-    prefix++;
-  }
-
-  let origSuffix = origLines.length - 1;
-  let modSuffix = modLines.length - 1;
-  while (
-    origSuffix >= prefix &&
-    modSuffix >= prefix &&
-    origLines[origSuffix] === modLines[modSuffix]
-  ) {
-    origSuffix--;
-    modSuffix--;
-  }
-
-  return {
-    removed: Math.max(0, origSuffix - prefix + 1),
-    added: Math.max(0, modSuffix - prefix + 1),
-  };
+  while (prefix < origLines.length && prefix < modLines.length && origLines[prefix] === modLines[prefix]) prefix++;
+  let origEnd = origLines.length - 1;
+  let modEnd = modLines.length - 1;
+  while (origEnd >= prefix && modEnd >= prefix && origLines[origEnd] === modLines[modEnd]) { origEnd--; modEnd--; }
+  return { removed: Math.max(0, origEnd - prefix + 1), added: Math.max(0, modEnd - prefix + 1) };
 }

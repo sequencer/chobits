@@ -1,54 +1,33 @@
 import {
-  Fragment,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type JSX,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type RefObject,
+  Fragment, memo, useEffect, useMemo, useRef, useState,
+  type JSX, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject,
 } from 'react';
 import { Add, ArrowRight, Bot, Chip, Flash } from '@carbon/icons-react';
-import { useStudio } from '../api/studioContext';
+import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
-import {
-  bestFuzzyScore,
-  buildRootMentionGroups,
-  fuzzyMatchScore,
-  getSupportedModelsForHarness,
-  getThinkingEffortsForModel,
-} from '../features/modals/newThreadIsland';
+import { getSupportedModelsForHarness, getThinkingEffortsForModel } from '../features/modals/newThreadIsland';
 import { useI18n, useSliceT } from '../i18n';
 import { SHELL_MESSAGES } from '../i18n/shellMessages';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import type { Identity, Thread, WorkerResource } from '../types/models';
 import { Avatar } from './Avatar';
+import {
+  bestPreindexedScore, cycleListKey, filterPreindexed, getPopupPositionStyle,
+  handlePopupNavKey, measureTextareaCaretCoords, normalizeSearchFields, resolveActiveListKey,
+  useCompletionPopupCore, type BasePopupState, type CompletionAnchorCoords,
+  type CompletionPlacement, type CompletionTransitionPhase, type PreindexedEntry,
+} from './completionPopup';
 import { IdentityBadge } from './IdentityBadge';
 import { formatHarnessDisplayName } from './WebCliLoginModal';
 import './mentionCompletionWizard.scss';
 
+export { measureTextareaCaretCoords, type CompletionAnchorCoords, type CompletionPlacement, type CompletionTransitionPhase };
 export type CompletionStage = 'root' | 'harness' | 'model' | 'effort';
-export type CompletionTransitionPhase = 'entering' | 'idle' | 'exiting';
-export type CompletionPlacement = 'below-caret' | 'above-container';
 
-export interface CompletionAnchorCoords {
-  top: number;
-  left: number;
-}
-
-interface CompletionWizardState {
-  anchorStart: number;
-  anchorEnd: number;
-  coords: CompletionAnchorCoords;
+interface CompletionWizardState extends BasePopupState {
   stage: CompletionStage;
-  fuzzyQuery: string;
-  activeKey: string;
   selectedWorker: WorkerResource | null;
   selectedModel: string | null;
-  transitionPhase: CompletionTransitionPhase;
-  error: string | null;
 }
 
 interface SelectableCompletionItem {
@@ -64,107 +43,12 @@ interface SelectableCompletionItem {
   isRecommendedEffort?: boolean;
 }
 
-const EXIT_BASE_MS = 115;
-const EXIT_STAGGER_STEP_MS = 28;
-const EXIT_MAX_STAGGER_ITEMS = 8;
-const ENTER_SETTLE_MS = 260;
+const EXIT_BASE_MS = 115, EXIT_STAGGER_STEP_MS = 28, EXIT_MAX_STAGGER_ITEMS = 8, ENTER_SETTLE_MS = 260;
+const CREATE_ITEM: SelectableCompletionItem = { key: 'create', kind: 'create' };
+const EMPTY_STAGE = { items: [] as SelectableCompletionItem[], rootGroups: [] as SelectableCompletionItem[][], defaultRootActiveKey: '', visibleRowCount: 0 };
 
-/**
- * Measures the approximate `{ top, left }` pixel offset of `charIndex` inside a `<textarea>`
- * relative to `container`, clamping cleanly so the floating completion menu fits.
- */
-export function measureTextareaCaretCoords(
-  textarea: HTMLTextAreaElement | null,
-  container: HTMLElement | null,
-  charIndex: number,
-  placement: CompletionPlacement,
-): CompletionAnchorCoords {
-  const minMargin = placement === 'above-container' ? 0 : 20;
-  const fallback: CompletionAnchorCoords = {
-    top: 64,
-    left: placement === 'above-container' ? 0 : 32,
-  };
-  if (typeof document === 'undefined' || !textarea) {
-    return fallback;
-  }
-  const win = document.defaultView;
-  if (!win) return fallback;
-
-  const computed = win.getComputedStyle(textarea);
-  const mirror = document.createElement('div');
-  const propsToCopy = [
-    'boxSizing',
-    'width',
-    'fontFamily',
-    'fontSize',
-    'fontWeight',
-    'fontStyle',
-    'letterSpacing',
-    'lineHeight',
-    'textTransform',
-    'paddingTop',
-    'paddingRight',
-    'paddingBottom',
-    'paddingLeft',
-  ] as const;
-
-  mirror.style.position = 'absolute';
-  mirror.style.visibility = 'hidden';
-  mirror.style.pointerEvents = 'none';
-  mirror.style.whiteSpace = 'pre-wrap';
-  mirror.style.wordWrap = 'break-word';
-  mirror.style.overflowWrap = 'break-word';
-  mirror.style.top = '0';
-  mirror.style.left = '-9999px';
-
-  for (const prop of propsToCopy) {
-    mirror.style[prop] = computed[prop];
-  }
-  if (!mirror.style.width || mirror.style.width === '0px') {
-    mirror.style.width = `${Math.max(240, textarea.clientWidth || 560)}px`;
-  }
-
-  const textBefore = textarea.value.slice(0, Math.max(0, charIndex));
-  mirror.textContent = textBefore;
-  const marker = document.createElement('span');
-  marker.textContent = '@';
-  mirror.appendChild(marker);
-  document.body.appendChild(mirror);
-
-  const rawTop = marker.offsetTop - textarea.scrollTop;
-  let rawLeft = marker.offsetLeft - textarea.scrollLeft;
-  const lineH = parseFloat(computed.lineHeight) || 24;
-  document.body.removeChild(mirror);
-
-  if (rawTop === 0 && rawLeft === 0 && textBefore.length > 0 && textarea.clientWidth === 0) {
-    return fallback;
-  }
-
-  if (container && typeof textarea.getBoundingClientRect === 'function') {
-    const taRect = textarea.getBoundingClientRect();
-    const ctRect = container.getBoundingClientRect();
-    if (ctRect.width > 0 && taRect.width > 0) {
-      rawLeft += taRect.left - ctRect.left;
-    }
-  }
-
-  const containerW = container?.clientWidth || textarea.clientWidth || 640;
-  const containerH = container?.clientHeight || textarea.clientHeight || 340;
-  const menuW = 368;
-  const clampedLeft = Math.max(
-    minMargin,
-    Math.min(rawLeft, Math.max(minMargin, containerW - menuW - minMargin)),
-  );
-  const clampedTop = Math.max(
-    36,
-    Math.min(rawTop + lineH + 8, Math.max(56, containerH - 48)),
-  );
-
-  return {
-    top: Math.round(clampedTop),
-    left: Math.round(clampedLeft),
-  };
-}
+const exitMsForRows = (n: number) => EXIT_BASE_MS + (Math.min(Math.max(1, n), EXIT_MAX_STAGGER_ITEMS) - 1) * EXIT_STAGGER_STEP_MS;
+const normalizeAddrKey = (raw: string) => { const p = parseIdentityAddress(raw); return (p.shortAtSite || p.canonical).toLowerCase(); };
 
 export interface UseMentionCompletionWizardOptions {
   text: string;
@@ -172,41 +56,22 @@ export interface UseMentionCompletionWizardOptions {
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   anchorContainerRef?: RefObject<HTMLElement | null>;
   placement: CompletionPlacement;
-  /** Optional active thread when replying inside a thread (`spawnAgent.originThreadId`). */
   originThread?: Thread | null;
-  /** Whether the surrounding surface is active/mounted (defaults to true). */
   active?: boolean;
-  /** Whether focus restoration / capture is temporarily paused (e.g. a stacked confirm dialog). */
   paused?: boolean;
-  /** Fired before opening `@` completion (e.g. to clear ghost word completion or close popovers). */
   onBeforeOpen?: () => void;
-  /** Fired immediately after caret is restored on the textarea. */
   onCaretRestored?: () => void;
 }
 
 export interface MentionCompletionWizardController {
   isOpen: boolean;
   spawningAgent: boolean;
-  /** Call to schedule deterministic caret restoration on the textarea. */
   scheduleCaret: (caretPos?: number | null) => void;
-  /** Close completion immediately without modifying text. */
   closeReset: () => void;
-  /** Close completion and restore caret right after `@`. */
   dismissKeepAt: () => void;
-  /** Toggle `@` completion from an explicit toolbar `@` button. */
   toggleAtCursor: () => void;
-  /**
-   * Intercepts `<textarea onChange>`:
-   * - While completion is open, routes newly typed text into fuzzy search instead of mutating textarea text.
-   * - When `@` is typed at start-of-input or after whitespace, updates text with `@`, opens completion, and returns `true`.
-   * - Otherwise returns `false` so normal text handling can proceed.
-   */
   interceptTextareaChange: (rawValue: string, rawCursor: number) => boolean;
-  /**
-   * Intercepts `<textarea onKeyDown>` when completion is open. Returns `true` if handled.
-   */
   handleTextareaKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => boolean;
-  /** Props passed directly to `<MentionCompletionMenu {...wizard.menuProps} />`. */
   menuProps: MentionCompletionMenuProps;
 }
 
@@ -231,1208 +96,382 @@ export interface MentionCompletionMenuProps {
 }
 
 export function useMentionCompletionWizard({
-  text,
-  onChangeText,
-  textareaRef,
-  anchorContainerRef,
-  placement,
-  originThread = null,
-  active = true,
-  paused = false,
-  onBeforeOpen,
-  onCaretRestored,
+  text, onChangeText, textareaRef, anchorContainerRef, placement,
+  originThread = null, active = true, paused = false, onBeforeOpen, onCaretRestored,
 }: UseMentionCompletionWizardOptions): MentionCompletionWizardController {
   const t = useSliceT(SHELL_MESSAGES);
-  const { viewer, identities, workerResources, spawnAgent } = useStudio();
+  const { viewer, identities, workerResources } = useStudioSelector(
+    (s) => ({ viewer: s.viewer, identities: s.identities, workerResources: s.workerResources }),
+    shallowEqual,
+  );
+  const { spawnAgent } = useStudioActions();
 
   const [completion, setCompletion] = useState<CompletionWizardState | null>(null);
   const [spawningAgent, setSpawningAgent] = useState(false);
-
   const fuzzyInputRef = useRef<HTMLInputElement | null>(null);
   const completionListRef = useRef<HTMLDivElement | null>(null);
-  const transitionTimerRef = useRef<number | null>(null);
-  const settleTimerRef = useRef<number | null>(null);
-  const bufferedNextQueryRef = useRef<string>('');
-  const pendingCaretRef = useRef<number | null>(null);
+  const bufferedNextQueryRef = useRef('');
 
-  const clearTransitionTimers = useCallback(() => {
-    if (transitionTimerRef.current !== null && typeof window !== 'undefined') {
-      window.clearTimeout(transitionTimerRef.current);
-      transitionTimerRef.current = null;
-    }
-    if (settleTimerRef.current !== null && typeof window !== 'undefined') {
-      window.clearTimeout(settleTimerRef.current);
-      settleTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => () => clearTransitionTimers(), [clearTransitionTimers]);
-
-  const closeReset = useCallback(() => {
-    clearTransitionTimers();
-    setCompletion(null);
-    setSpawningAgent(false);
-    bufferedNextQueryRef.current = '';
-    pendingCaretRef.current = null;
-  }, [clearTransitionTimers]);
-
-  useEffect(() => {
-    if (!active) {
-      closeReset();
-    }
-  }, [active, closeReset]);
+  const core = useCompletionPopupCore({
+    state: completion, setState: setCompletion, active, paused, text, onChangeText,
+    textareaRef, anchorContainerRef, placement, enterSettleMs: ENTER_SETTLE_MS,
+    focusTargetRef: fuzzyInputRef, onBeforeOpen, onCaretRestored,
+    onResetExtra: () => { setSpawningAgent(false); bufferedNextQueryRef.current = ''; },
+  });
 
   const localSite = useMemo(() => {
     const parsed = parseIdentityAddress(viewer);
-    const viewerId = identities.find(
-      (id) => id.address === viewer || id.address === parsed.canonical,
-    );
-    return viewerId?.site || parsed.site || '';
+    return identities.find((id) => id.address === viewer || id.address === parsed.canonical)?.site || parsed.site || '';
   }, [identities, viewer]);
 
-  // Focus inline fuzzy search input synchronously so characters typed during completion never leak into textarea.
-  useLayoutEffect(() => {
-    if (!active || !completion || paused) return;
-    const input = fuzzyInputRef.current;
-    if (input && typeof document !== 'undefined' && document.activeElement !== input) {
-      try {
-        input.focus({ preventScroll: true });
-      } catch {
-        input.focus();
-      }
-    }
-  }, [active, completion, paused]);
+  const indexedWorkers = useMemo<PreindexedEntry<SelectableCompletionItem>[]>(
+    () =>
+      [...workerResources]
+        .sort((a, b) => Number(a.site !== localSite) - Number(b.site !== localSite) || formatHarnessDisplayName(a.harness).localeCompare(formatHarnessDisplayName(b.harness)))
+        .map((w) => ({
+          item: { key: `harness:${w.address}`, kind: 'harness', worker: w },
+          fields: normalizeSearchFields([formatHarnessDisplayName(w.harness), w.harness, w.name, w.site, w.address, w.defaultModel]),
+        })),
+    [localSite, workerResources],
+  );
 
-  // Deterministic caret restoration right after React commits `text` and unmounts the completion menu.
-  useLayoutEffect(() => {
-    if (
-      !active ||
-      completion !== null ||
-      paused ||
-      pendingCaretRef.current === null
-    ) {
-      return undefined;
-    }
-    const targetCaret = pendingCaretRef.current;
-    pendingCaretRef.current = null;
-    const el = textareaRef.current;
-    if (!el) return undefined;
+  const createKeywords = useMemo(
+    () => normalizeSearchFields(['create new agent', 'new agent', 'spawn agent', t('newThreadMentionCreateTitle'), '新建智能体', '创建智能体']),
+    [t],
+  );
 
-    const expectedVal = el.value;
-    const clamped = Math.max(0, Math.min(targetCaret, expectedVal.length));
-    try {
-      el.focus({ preventScroll: true });
-    } catch {
-      el.focus();
-    }
-    el.setSelectionRange(clamped, clamped);
-    onCaretRestored?.();
-
-    if (typeof window !== 'undefined') {
-      const rafId = window.requestAnimationFrame(() => {
-        if (textareaRef.current === el && el.value === expectedVal) {
-          if (typeof document !== 'undefined' && document.activeElement !== el) {
-            try {
-              el.focus({ preventScroll: true });
-            } catch {
-              el.focus();
-            }
-          }
-          el.setSelectionRange(clamped, clamped);
-          onCaretRestored?.();
-        }
-      });
-      return () => window.cancelAnimationFrame(rafId);
-    }
-    return undefined;
-  }, [active, completion, onCaretRestored, paused, text, textareaRef]);
-
-  // Settle 'entering' animation state back to 'idle' so subsequent 'exiting' CSS transitions always fire cleanly.
-  useEffect(() => {
-    if (!completion || completion.transitionPhase !== 'entering') return undefined;
-    if (typeof window === 'undefined') return undefined;
-    if (settleTimerRef.current !== null) {
-      window.clearTimeout(settleTimerRef.current);
-    }
-    settleTimerRef.current = window.setTimeout(() => {
-      settleTimerRef.current = null;
-      setCompletion((prev) =>
-        prev && prev.transitionPhase === 'entering'
-          ? { ...prev, transitionPhase: 'idle' }
-          : prev,
-      );
-    }, ENTER_SETTLE_MS);
-    return () => {
-      if (settleTimerRef.current !== null) {
-        window.clearTimeout(settleTimerRef.current);
-        settleTimerRef.current = null;
-      }
-    };
-  }, [completion]);
-
-  const sortedWorkers = useMemo(() => {
-    return [...workerResources].sort((a, b) => {
-      const aLocal = a.site === localSite ? 0 : 1;
-      const bLocal = b.site === localSite ? 0 : 1;
-      if (aLocal !== bLocal) return aLocal - bLocal;
-      return formatHarnessDisplayName(a.harness).localeCompare(
-        formatHarnessDisplayName(b.harness),
-      );
+  // Pre-index identities & thread attendees once per identities/thread change for O(k) keystroke filtering.
+  const rootIndex = useMemo(() => {
+    const viewerKey = normalizeAddrKey(viewer);
+    const activeIds = identities.filter((id) => !(id.kind === 'agent' && (id.archived || id.status === 'archived')));
+    const toEntry = (id: Identity, isThreadAttendee?: boolean): PreindexedEntry<SelectableCompletionItem> => ({
+      item: { key: `${id.kind}:${id.address}`, kind: id.kind, identity: id, ...(isThreadAttendee !== undefined ? { isThreadAttendee } : {}) },
+      fields: normalizeSearchFields([id.displayName, id.name, id.address, formatMentionHandle(id.address), id.kind === 'human' ? id.role : id.harness, id.model, id.originThreadTitle]),
     });
-  }, [localSite, workerResources]);
+    const attendeeKeys = new Set<string>();
+    const lastActivity = new Map<string, number>();
+    if (originThread) {
+      if (originThread.starter) attendeeKeys.add(normalizeAddrKey(originThread.starter));
+      for (const p of originThread.participants) if (p.subscribed) attendeeKeys.add(normalizeAddrKey(p.address));
+      originThread.items.forEach((item, idx) => {
+        const addr = item.type === 'post' ? item.author : item.type === 'run' ? item.agent : null;
+        if (addr) { const k = normalizeAddrKey(addr); attendeeKeys.add(k); lastActivity.set(k, idx); }
+      });
+    }
+
+    const attIds: Identity[] = [], humanIds: Identity[] = [], agentIds: Identity[] = [];
+    for (const id of activeIds) {
+      const isAtt = originThread !== null && (
+        attendeeKeys.has(normalizeAddrKey(id.address)) || id.originThreadId === originThread.id ||
+        Boolean(id.workingThreads?.some((wt) => wt.id === originThread.id))
+      );
+      if (isAtt) attIds.push(id); else if (id.kind === 'human') humanIds.push(id); else agentIds.push(id);
+    }
+
+    attIds.sort((a, b) => {
+      const ak = normalizeAddrKey(a.address), bk = normalizeAddrKey(b.address);
+      return Number(ak === viewerKey) - Number(bk === viewerKey) || (lastActivity.get(bk) ?? -1) - (lastActivity.get(ak) ?? -1) ||
+        Number(a.site !== localSite) - Number(b.site !== localSite) || a.displayName.localeCompare(b.displayName);
+    });
+    humanIds.sort((a, b) => Number(normalizeAddrKey(a.address) === viewerKey) - Number(normalizeAddrKey(b.address) === viewerKey) || a.displayName.localeCompare(b.displayName));
+    agentIds.sort((a, b) => Number(a.site !== localSite) - Number(b.site !== localSite) || a.displayName.localeCompare(b.displayName));
+
+    const attendees = attIds.map((id) => toEntry(id, true));
+    const humans = humanIds.map((id) => toEntry(id, originThread ? false : undefined));
+    const agents = agentIds.map((id) => toEntry(id, originThread ? false : undefined));
+    const defaultGroups = (originThread
+      ? [attendees.map((e) => e.item), [CREATE_ITEM], humans.map((e) => e.item), agents.map((e) => e.item)]
+      : [[CREATE_ITEM], humans.map((e) => e.item), agents.map((e) => e.item)]
+    ).filter((g) => g.length > 0);
+    const defaultItems = defaultGroups.flat();
+    return {
+      isThreadMode: originThread !== null, attendees, humans, agents,
+      emptyResult: { items: defaultItems, rootGroups: defaultGroups, defaultRootActiveKey: defaultItems[0]?.key ?? '', visibleRowCount: defaultItems.length + Math.max(0, defaultGroups.length - 1) },
+    };
+  }, [identities, localSite, originThread, viewer]);
+
+  const activeWorker = completion?.selectedWorker ?? indexedWorkers[0]?.item.worker ?? null;
+
+  const indexedModels = useMemo<PreindexedEntry<SelectableCompletionItem>[]>(() => {
+    const extra = activeWorker
+      ? identities.filter((id) => id.kind === 'agent' && id.harness?.toLowerCase() === activeWorker.harness.toLowerCase() && Boolean(id.model)).map((id) => id.model!)
+      : [];
+    return getSupportedModelsForHarness(activeWorker?.harness ?? 'codex', activeWorker?.defaultModel, extra, activeWorker?.models).map((opt) => ({
+      item: { key: `model:${opt.id}`, kind: 'model', modelId: opt.id, modelDisplayName: opt.displayName, isDefaultModel: opt.isDefault },
+      fields: normalizeSearchFields([opt.id, opt.displayName]),
+    }));
+  }, [activeWorker, identities]);
+
+  const activeModelId = completion?.selectedModel ?? activeWorker?.defaultModel ?? indexedModels[0]?.item.modelId ?? '';
+
+  const indexedEfforts = useMemo<PreindexedEntry<SelectableCompletionItem>[]>(
+    () =>
+      getThinkingEffortsForModel(activeWorker?.harness ?? 'codex', activeModelId, activeWorker?.models).map((opt) => ({
+        item: { key: `effort:${opt.value}`, kind: 'effort', effortValue: opt.value, isRecommendedEffort: opt.isRecommended },
+        fields: [opt.value.toLowerCase()],
+      })),
+    [activeModelId, activeWorker],
+  );
 
   const stageComputation = useMemo(() => {
-    if (!completion) {
-      return {
-        items: [] as SelectableCompletionItem[],
-        rootGroups: [] as SelectableCompletionItem[][],
-        defaultRootActiveKey: '',
-        visibleRowCount: 0,
-      };
-    }
-
-    const q = completion.fuzzyQuery.trim();
-
+    if (!completion) return EMPTY_STAGE;
+    const q = completion.fuzzyQuery.trim().toLowerCase();
     if (completion.stage === 'root') {
-      const { groups, flatItems, bestActiveKey } = buildRootMentionGroups({
-        query: q,
-        identities,
-        viewer,
-        localSite,
-        originThread,
-        createKeywords: [
-          'create new agent',
-          'new agent',
-          'spawn agent',
-          t('newThreadMentionCreateTitle'),
-          '新建智能体',
-          '创建智能体',
-        ],
-        formatHandle: formatMentionHandle,
-      });
+      if (!q) return rootIndex.emptyResult;
+      const createScore = bestPreindexedScore(q, createKeywords);
+      const createGrp = createScore !== null ? [CREATE_ITEM] : [];
+      const humans = filterPreindexed(rootIndex.humans, q);
+      const agents = filterPreindexed(rootIndex.agents, q);
+      const attendees = rootIndex.isThreadMode ? filterPreindexed(rootIndex.attendees, q) : [];
+      const rootGroups = (rootIndex.isThreadMode
+        ? [attendees.map((x) => x.item), createGrp, humans.map((x) => x.item), agents.map((x) => x.item)]
+        : [createGrp, humans.map((x) => x.item), agents.map((x) => x.item)]
+      ).filter((g) => g.length > 0);
+      const items = rootGroups.flat();
 
-      const rootGroups: SelectableCompletionItem[][] = groups.map((grp) =>
-        grp.map((entry) => ({
-          key: entry.key,
-          kind: entry.kind,
-          identity: entry.identity,
-          isThreadAttendee: entry.isThreadAttendee,
-        })),
+      let bestKey = items[0]?.key ?? '';
+      if (!rootIndex.isThreadMode) {
+        const nonCreate = humans[0] && agents[0] ? (agents[0].score > humans[0].score ? agents[0] : humans[0]) : (humans[0] ?? agents[0]);
+        if (nonCreate && (createScore === null || nonCreate.score >= createScore)) bestKey = nonCreate.item.key;
+        else if (createScore !== null) bestKey = CREATE_ITEM.key;
+      } else {
+        let bestScore = -1;
+        for (const c of [
+          attendees[0] && { key: attendees[0].item.key, score: attendees[0].score },
+          createScore !== null ? { key: CREATE_ITEM.key, score: createScore } : undefined,
+          humans[0] && { key: humans[0].item.key, score: humans[0].score },
+          agents[0] && { key: agents[0].item.key, score: agents[0].score },
+        ]) {
+          if (c && c.score > bestScore) { bestScore = c.score; bestKey = c.key; }
+        }
+      }
+      return { items, rootGroups, defaultRootActiveKey: bestKey, visibleRowCount: items.length + Math.max(0, rootGroups.length - 1) };
+    }
+    const source = completion.stage === 'harness' ? indexedWorkers : completion.stage === 'model' ? indexedModels : indexedEfforts;
+    const items = q ? filterPreindexed(source, q).map((x) => x.item) : source.map((e) => e.item);
+    return { items, rootGroups: [], defaultRootActiveKey: '', visibleRowCount: items.length };
+  }, [completion, createKeywords, indexedEfforts, indexedModels, indexedWorkers, rootIndex]);
+
+  const resolvedActiveKey = !completion
+    ? ''
+    : resolveActiveListKey(
+        stageComputation.items, completion.activeKey,
+        completion.stage === 'root' && stageComputation.defaultRootActiveKey
+          ? stageComputation.defaultRootActiveKey
+          : completion.stage === 'effort' && !completion.fuzzyQuery.trim()
+            ? stageComputation.items.find((it) => it.isRecommendedEffort)?.key
+            : undefined,
       );
-      const items: SelectableCompletionItem[] = flatItems.map((entry) => ({
-        key: entry.key,
-        kind: entry.kind,
-        identity: entry.identity,
-        isThreadAttendee: entry.isThreadAttendee,
-      }));
-      const sepCount = Math.max(0, rootGroups.length - 1);
-
-      return {
-        items,
-        rootGroups,
-        defaultRootActiveKey: bestActiveKey,
-        visibleRowCount: items.length + sepCount,
-      };
-    }
-
-    if (completion.stage === 'harness') {
-      const scored = sortedWorkers
-        .map((w) => ({
-          w,
-          score: bestFuzzyScore(q, [
-            formatHarnessDisplayName(w.harness),
-            w.harness,
-            w.name,
-            w.site,
-            w.address,
-            w.defaultModel,
-          ]),
-        }))
-        .filter((entry): entry is { w: WorkerResource; score: number } => entry.score !== null)
-        .sort((a, b) => (q && b.score !== a.score ? b.score - a.score : 0));
-
-      const items: SelectableCompletionItem[] = scored.map(({ w }) => ({
-        key: `harness:${w.address}`,
-        kind: 'harness',
-        worker: w,
-      }));
-      return {
-        items,
-        rootGroups: [],
-        defaultRootActiveKey: '',
-        visibleRowCount: items.length,
-      };
-    }
-
-    if (completion.stage === 'model') {
-      const worker = completion.selectedWorker ?? sortedWorkers[0] ?? null;
-      const extraModels = worker
-        ? identities
-            .filter(
-              (id) =>
-                id.kind === 'agent' &&
-                id.harness?.toLowerCase() === worker.harness.toLowerCase() &&
-                Boolean(id.model),
-            )
-            .map((id) => id.model!)
-        : [];
-      const catalog = getSupportedModelsForHarness(
-        worker?.harness ?? 'codex',
-        worker?.defaultModel,
-        extraModels,
-        worker?.models,
-      );
-      const scored = catalog
-        .map((opt) => ({
-          opt,
-          score: bestFuzzyScore(q, [opt.id, opt.displayName]),
-        }))
-        .filter(
-          (entry): entry is { opt: (typeof catalog)[number]; score: number } =>
-            entry.score !== null,
-        )
-        .sort((a, b) => (q && b.score !== a.score ? b.score - a.score : 0));
-
-      const items: SelectableCompletionItem[] = scored.map(({ opt }) => ({
-        key: `model:${opt.id}`,
-        kind: 'model',
-        modelId: opt.id,
-        modelDisplayName: opt.displayName,
-        isDefaultModel: opt.isDefault,
-      }));
-      return {
-        items,
-        rootGroups: [],
-        defaultRootActiveKey: '',
-        visibleRowCount: items.length,
-      };
-    }
-
-    // Stage 'effort'
-    const worker = completion.selectedWorker ?? sortedWorkers[0] ?? null;
-    const fallbackModel =
-      getSupportedModelsForHarness(
-        worker?.harness ?? 'codex',
-        worker?.defaultModel,
-        [],
-        worker?.models,
-      )[0]?.id ?? '';
-    const modelId = completion.selectedModel ?? worker?.defaultModel ?? fallbackModel;
-    const efforts = getThinkingEffortsForModel(
-      worker?.harness ?? 'codex',
-      modelId,
-      worker?.models,
-    );
-    const scored = efforts
-      .map((opt) => ({
-        opt,
-        score: fuzzyMatchScore(q, opt.value),
-      }))
-      .filter(
-        (entry): entry is { opt: (typeof efforts)[number]; score: number } =>
-          entry.score !== null,
-      )
-      .sort((a, b) => (q && b.score !== a.score ? b.score - a.score : 0));
-
-    const items: SelectableCompletionItem[] = scored.map(({ opt }) => ({
-      key: `effort:${opt.value}`,
-      kind: 'effort',
-      effortValue: opt.value,
-      isRecommendedEffort: opt.isRecommended,
-    }));
-    return {
-      items,
-      rootGroups: [],
-      defaultRootActiveKey: '',
-      visibleRowCount: items.length,
-    };
-  }, [completion, identities, localSite, originThread, sortedWorkers, t, viewer]);
-
-  const resolvedActiveKey = useMemo(() => {
-    if (!completion) return '';
-    const { items, defaultRootActiveKey } = stageComputation;
-    if (items.length === 0) return '';
-    if (items.some((it) => it.key === completion.activeKey)) {
-      return completion.activeKey;
-    }
-    if (completion.stage === 'root' && defaultRootActiveKey) {
-      return defaultRootActiveKey;
-    }
-    if (completion.stage === 'effort' && !completion.fuzzyQuery.trim()) {
-      const rec = items.find((it) => it.isRecommendedEffort);
-      if (rec) return rec.key;
-    }
-    return items[0]!.key;
-  }, [completion, stageComputation]);
 
   useEffect(() => {
     if (!completion || !completionListRef.current) return;
-    const activeEl = completionListRef.current.querySelector(
-      '.cb-nt-completion-option.is-active',
-    );
-    if (activeEl instanceof HTMLElement && typeof activeEl.scrollIntoView === 'function') {
-      activeEl.scrollIntoView({ block: 'nearest' });
-    }
+    const activeEl = completionListRef.current.querySelector('.cb-nt-completion-option.is-active');
+    if (activeEl instanceof HTMLElement && typeof activeEl.scrollIntoView === 'function') activeEl.scrollIntoView({ block: 'nearest' });
   }, [completion, resolvedActiveKey]);
 
-  const scheduleCaret = useCallback(
-    (caretPos?: number | null) => {
-      if (caretPos === null) {
-        pendingCaretRef.current = null;
-        return;
-      }
-      const el = textareaRef.current;
-      const fallbackEnd = el ? el.value.length : text.length;
-      const targetPos = typeof caretPos === 'number' ? caretPos : fallbackEnd;
-      pendingCaretRef.current = targetPos;
-      if (typeof window !== 'undefined') {
-        window.requestAnimationFrame(() => {
-          const target = textareaRef.current;
-          if (!target) return;
-          try {
-            target.focus({ preventScroll: true });
-          } catch {
-            target.focus();
-          }
-          const clamped = Math.max(0, Math.min(targetPos, target.value.length));
-          target.setSelectionRange(clamped, clamped);
-          onCaretRestored?.();
-        });
-      }
-    },
-    [onCaretRestored, text.length, textareaRef],
-  );
-
-  const insertMentionAndClose = useCallback(
-    (range: { start: number; end: number }, address: string) => {
-      clearTransitionTimers();
-      const inserted = `${formatMentionHandle(address)} `;
-      const base = textareaRef.current?.value ?? text;
-      const start = Math.max(0, Math.min(range.start, base.length));
-      const end = Math.max(start, Math.min(range.end, base.length));
-      const nextVal = `${base.slice(0, start)}${inserted}${base.slice(end)}`;
-      const nextCaret = start + inserted.length;
-      pendingCaretRef.current = nextCaret;
-      onChangeText(nextVal);
-      setCompletion(null);
-    },
-    [clearTransitionTimers, onChangeText, text, textareaRef],
-  );
-
-  const dismissKeepAt = useCallback(() => {
-    clearTransitionTimers();
-    const baseLen = (textareaRef.current?.value ?? text).length;
-    pendingCaretRef.current = completion?.anchorEnd ?? baseLen;
+  const dismissKeepAt = () => {
+    core.clearTimers();
+    core.pendingCaretRef.current = completion?.anchorEnd ?? (textareaRef.current?.value ?? text).length;
     setCompletion(null);
-  }, [clearTransitionTimers, completion?.anchorEnd, text, textareaRef]);
-
-  const deleteTriggerAtAndClose = useCallback(() => {
-    if (!completion) return;
-    clearTransitionTimers();
-    const { anchorStart, anchorEnd } = completion;
-    const base = textareaRef.current?.value ?? text;
-    const start = Math.max(0, Math.min(anchorStart, base.length));
-    const end = Math.max(start, Math.min(anchorEnd, base.length));
-    const nextVal = `${base.slice(0, start)}${base.slice(end)}`;
-    pendingCaretRef.current = start;
-    onChangeText(nextVal);
-    setCompletion(null);
-  }, [clearTransitionTimers, completion, onChangeText, text, textareaRef]);
-
-  const transitionToNextStage = useCallback(
-    (
-      nextStage: CompletionStage,
-      patch: Partial<Pick<CompletionWizardState, 'selectedWorker' | 'selectedModel'>>,
-      rowCount: number,
-    ) => {
-      clearTransitionTimers();
-      bufferedNextQueryRef.current = '';
-      setCompletion((prev) =>
-        prev
-          ? {
-              ...prev,
-              ...patch,
-              transitionPhase: 'exiting',
-              error: null,
-            }
-          : null,
-      );
-
-      const clampedRows = Math.min(Math.max(1, rowCount), EXIT_MAX_STAGGER_ITEMS);
-      const exitDurationMs = EXIT_BASE_MS + (clampedRows - 1) * EXIT_STAGGER_STEP_MS;
-
-      if (typeof window === 'undefined') return;
-      transitionTimerRef.current = window.setTimeout(() => {
-        transitionTimerRef.current = null;
-        const bufferedQuery = bufferedNextQueryRef.current;
-        bufferedNextQueryRef.current = '';
-
-        setCompletion((prev) => {
-          if (!prev) return null;
-          let defaultActiveKey = '';
-          if (nextStage === 'harness') {
-            const firstW = sortedWorkers[0];
-            defaultActiveKey = firstW ? `harness:${firstW.address}` : '';
-          } else if (nextStage === 'model') {
-            const w = patch.selectedWorker ?? prev.selectedWorker ?? sortedWorkers[0];
-            const models = getSupportedModelsForHarness(
-              w?.harness ?? 'codex',
-              w?.defaultModel,
-              [],
-              w?.models,
-            );
-            defaultActiveKey = models[0] ? `model:${models[0].id}` : '';
-          } else if (nextStage === 'effort') {
-            const w = patch.selectedWorker ?? prev.selectedWorker ?? sortedWorkers[0];
-            const fallbackModel =
-              getSupportedModelsForHarness(
-                w?.harness ?? 'codex',
-                w?.defaultModel,
-                [],
-                w?.models,
-              )[0]?.id ?? '';
-            const m =
-              patch.selectedModel ?? prev.selectedModel ?? w?.defaultModel ?? fallbackModel;
-            const efforts = getThinkingEffortsForModel(w?.harness ?? 'codex', m, w?.models);
-            const rec = efforts.find((e) => e.isRecommended) ?? efforts[0];
-            defaultActiveKey = rec ? `effort:${rec.value}` : '';
-          } else {
-            defaultActiveKey = 'create';
-          }
-
-          return {
-            ...prev,
-            ...patch,
-            stage: nextStage,
-            fuzzyQuery: bufferedQuery,
-            activeKey: defaultActiveKey,
-            transitionPhase: 'entering',
-            error: null,
-          };
-        });
-      }, exitDurationMs);
-    },
-    [clearTransitionTimers, sortedWorkers],
-  );
-
-  const finalizeAgentCreation = useCallback(
-    async (effortValue: string, rowCount: number) => {
-      if (!completion || spawningAgent) return;
-      const worker = completion.selectedWorker ?? sortedWorkers[0] ?? null;
-      if (!worker) {
-        setCompletion((prev) =>
-          prev ? { ...prev, error: t('spawnAgentNoWorkers') } : null,
-        );
-        return;
-      }
-      const modelId = completion.selectedModel ?? worker.defaultModel ?? undefined;
-      const range = { start: completion.anchorStart, end: completion.anchorEnd };
-
-      clearTransitionTimers();
-      setSpawningAgent(true);
-      setCompletion((prev) =>
-        prev ? { ...prev, transitionPhase: 'exiting', error: null } : null,
-      );
-
-      const clampedRows = Math.min(Math.max(1, rowCount), EXIT_MAX_STAGGER_ITEMS);
-      const exitDurationMs = EXIT_BASE_MS + (clampedRows - 1) * EXIT_STAGGER_STEP_MS;
-      const animWait = new Promise<void>((resolve) => {
-        if (typeof window === 'undefined') {
-          resolve();
-          return;
-        }
-        transitionTimerRef.current = window.setTimeout(() => {
-          transitionTimerRef.current = null;
-          resolve();
-        }, exitDurationMs);
-      });
-
-      const [res] = await Promise.all([
-        spawnAgent({
-          workerAddress: worker.address,
-          model: modelId,
-          reasoningEffort: effortValue,
-          originThreadId: originThread?.id,
-        }),
-        animWait,
-      ]);
-
-      setSpawningAgent(false);
-      if (res.error || !res.identity) {
-        setCompletion((prev) =>
-          prev
-            ? {
-                ...prev,
-                transitionPhase: 'idle',
-                error: res.error ?? t('spawnAgentNoWorkers'),
-              }
-            : null,
-        );
-        return;
-      }
-
-      insertMentionAndClose(range, res.identity.address);
-    },
-    [
-      clearTransitionTimers,
-      completion,
-      insertMentionAndClose,
-      originThread?.id,
-      sortedWorkers,
-      spawnAgent,
-      spawningAgent,
-      t,
-    ],
-  );
-
-  const confirmCompletionItem = useCallback(
-    (item: SelectableCompletionItem) => {
-      if (!completion || completion.transitionPhase === 'exiting' || spawningAgent) {
-        return;
-      }
-      const range = { start: completion.anchorStart, end: completion.anchorEnd };
-      const rowCount = stageComputation.visibleRowCount;
-
-      switch (item.kind) {
-        case 'human':
-        case 'agent': {
-          if (item.identity) {
-            insertMentionAndClose(range, item.identity.address);
-          }
-          break;
-        }
-        case 'create': {
-          transitionToNextStage('harness', {}, rowCount);
-          break;
-        }
-        case 'harness': {
-          if (item.worker) {
-            transitionToNextStage('model', { selectedWorker: item.worker }, rowCount);
-          }
-          break;
-        }
-        case 'model': {
-          if (item.modelId) {
-            transitionToNextStage('effort', { selectedModel: item.modelId }, rowCount);
-          }
-          break;
-        }
-        case 'effort': {
-          if (item.effortValue) {
-            void finalizeAgentCreation(item.effortValue, rowCount);
-          }
-          break;
-        }
-      }
-    },
-    [
-      completion,
-      finalizeAgentCreation,
-      insertMentionAndClose,
-      spawningAgent,
-      stageComputation.visibleRowCount,
-      transitionToNextStage,
-    ],
-  );
-
-  const cycleActiveOption = useCallback(
-    (delta: number) => {
-      const { items } = stageComputation;
-      if (!completion || items.length === 0 || completion.transitionPhase === 'exiting') {
-        return;
-      }
-      const curIdx = items.findIndex((it) => it.key === resolvedActiveKey);
-      const baseIdx = curIdx === -1 ? 0 : curIdx;
-      const nextIdx = (baseIdx + delta + items.length) % items.length;
-      const nextKey = items[nextIdx]?.key;
-      if (!nextKey) return;
-      setCompletion((prev) => (prev ? { ...prev, activeKey: nextKey } : null));
-    },
-    [completion, resolvedActiveKey, stageComputation],
-  );
-
-  const stepBackStage = useCallback(() => {
-    if (!completion) return;
-    if (completion.stage === 'root') {
-      deleteTriggerAtAndClose();
-      return;
-    }
-    clearTransitionTimers();
-    setCompletion((prev) => {
-      if (!prev) return null;
-      if (prev.stage === 'effort') {
-        return {
-          ...prev,
-          stage: 'model',
-          fuzzyQuery: '',
-          activeKey: prev.selectedModel ? `model:${prev.selectedModel}` : '',
-          transitionPhase: 'entering',
-          error: null,
-        };
-      }
-      if (prev.stage === 'model') {
-        return {
-          ...prev,
-          stage: 'harness',
-          fuzzyQuery: '',
-          activeKey: prev.selectedWorker ? `harness:${prev.selectedWorker.address}` : '',
-          transitionPhase: 'entering',
-          error: null,
-        };
-      }
-      return {
-        ...prev,
-        stage: 'root',
-        fuzzyQuery: '',
-        activeKey: 'create',
-        transitionPhase: 'entering',
-        error: null,
-      };
-    });
-  }, [clearTransitionTimers, completion, deleteTriggerAtAndClose]);
-
-  const handleCompletionKeyDown = useCallback(
-    (e: ReactKeyboardEvent<HTMLElement>): boolean => {
-      if (!completion) return false;
-      if (e.nativeEvent.isComposing) return true;
-
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        cycleActiveOption(e.shiftKey ? -1 : 1);
-        return true;
-      }
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        cycleActiveOption(1);
-        return true;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        cycleActiveOption(-1);
-        return true;
-      }
-      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-        e.preventDefault();
-        const target = stageComputation.items.find((it) => it.key === resolvedActiveKey);
-        if (target) {
-          confirmCompletionItem(target);
-        }
-        return true;
-      }
-      if (e.key === 'Backspace' && completion.fuzzyQuery.length === 0) {
-        e.preventDefault();
-        if (completion.transitionPhase !== 'exiting') {
-          stepBackStage();
-        }
-        return true;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        dismissKeepAt();
-        return true;
-      }
-      return false;
-    },
-    [
-      completion,
-      confirmCompletionItem,
-      cycleActiveOption,
-      dismissKeepAt,
-      resolvedActiveKey,
-      stageComputation.items,
-      stepBackStage,
-    ],
-  );
-
-  const interceptTextareaChange = useCallback(
-    (rawVal: string, rawCursor: number): boolean => {
-      if (completion) {
-        if (rawVal.length > text.length) {
-          const added = rawVal.slice(
-            Math.max(0, rawCursor - (rawVal.length - text.length)),
-            rawCursor,
-          );
-          if (completion.transitionPhase === 'exiting') {
-            bufferedNextQueryRef.current += added;
-          } else {
-            setCompletion((prev) =>
-              prev ? { ...prev, fuzzyQuery: prev.fuzzyQuery + added } : null,
-            );
-          }
-        }
-        return true;
-      }
-
-      const justTypedAt =
-        rawVal.length > text.length &&
-        rawCursor > 0 &&
-        rawVal[rawCursor - 1] === '@' &&
-        (rawCursor === 1 || /\s/.test(rawVal[rawCursor - 2] ?? ''));
-
-      if (justTypedAt) {
-        onBeforeOpen?.();
-        onChangeText(rawVal);
-        const anchorStart = rawCursor - 1;
-        const coords = measureTextareaCaretCoords(
-          textareaRef.current,
-          anchorContainerRef?.current ?? null,
-          anchorStart,
-          placement,
-        );
-        setCompletion({
-          anchorStart,
-          anchorEnd: rawCursor,
-          coords,
-          stage: 'root',
-          fuzzyQuery: '',
-          activeKey: '',
-          selectedWorker: null,
-          selectedModel: null,
-          transitionPhase: 'entering',
-          error: null,
-        });
-        return true;
-      }
-
-      return false;
-    },
-    [
-      anchorContainerRef,
-      completion,
-      onBeforeOpen,
-      onChangeText,
-      placement,
-      text.length,
-      textareaRef,
-    ],
-  );
-
-  const toggleAtCursor = useCallback(() => {
-    if (completion) {
-      dismissKeepAt();
-      return;
-    }
-    onBeforeOpen?.();
-    const el = textareaRef.current;
-    const base = el?.value ?? text;
-    const cursor = el?.selectionStart ?? base.length;
-    const end = el?.selectionEnd ?? cursor;
-    const needsSpace = cursor > 0 && !/\s/.test(base[cursor - 1] ?? '');
-    const prefix = needsSpace ? ' @' : '@';
-    const nextVal = `${base.slice(0, cursor)}${prefix}${base.slice(end)}`;
-    const anchorStart = cursor + (needsSpace ? 1 : 0);
-    const anchorEnd = anchorStart + 1;
-
-    onChangeText(nextVal);
-    const coords = measureTextareaCaretCoords(
-      el,
-      anchorContainerRef?.current ?? null,
-      anchorStart,
-      placement,
-    );
-    setCompletion({
-      anchorStart,
-      anchorEnd,
-      coords,
-      stage: 'root',
-      fuzzyQuery: '',
-      activeKey: '',
-      selectedWorker: null,
-      selectedModel: null,
-      transitionPhase: 'entering',
-      error: null,
-    });
-  }, [
-    anchorContainerRef,
-    completion,
-    dismissKeepAt,
-    onBeforeOpen,
-    onChangeText,
-    placement,
-    text,
-    textareaRef,
-  ]);
-
-  const stageBreadcrumb = useMemo(() => {
-    if (!completion) return '';
-    if (completion.stage === 'root') return '@';
-    const harnessName = completion.selectedWorker
-      ? formatHarnessDisplayName(completion.selectedWorker.harness)
-      : '';
-    if (completion.stage === 'harness') {
-      return t('newThreadCompletionStageHarness');
-    }
-    if (completion.stage === 'model') {
-      return `${harnessName} · ${t('newThreadCompletionStageModel')}`;
-    }
-    return `${completion.selectedModel ?? ''} · ${t('newThreadCompletionStageEffort')}`;
-  }, [completion, t]);
-
-  const onFuzzyChange = useCallback(
-    (val: string) => {
-      if (!completion) return;
-      if (completion.transitionPhase === 'exiting') {
-        bufferedNextQueryRef.current = val;
-        return;
-      }
-      // Reset explicit activeKey on query edit so best fuzzy match highlights automatically.
-      setCompletion((prev) =>
-        prev ? { ...prev, fuzzyQuery: val, activeKey: '' } : null,
-      );
-    },
-    [completion],
-  );
-
-  const onHoverItem = useCallback((key: string) => {
-    setCompletion((prev) => (prev ? { ...prev, activeKey: key } : null));
-  }, []);
-
-  const menuProps: MentionCompletionMenuProps = {
-    wizardState: completion,
-    placement,
-    spawningAgent,
-    stageBreadcrumb,
-    rootGroups: stageComputation.rootGroups,
-    items: stageComputation.items,
-    resolvedActiveKey,
-    hasWorkers: sortedWorkers.length > 0,
-    originThread,
-    localSite,
-    fuzzyInputRef,
-    completionListRef,
-    onFuzzyChange,
-    onFuzzyKeyDown: (e) => {
-      handleCompletionKeyDown(e);
-    },
-    onHoverItem,
-    onConfirmItem: confirmCompletionItem,
   };
 
+  const transitionToNextStage = (
+    nextStage: CompletionStage, patch: Partial<Pick<CompletionWizardState, 'selectedWorker' | 'selectedModel'>>, rows: number,
+  ) => {
+    bufferedNextQueryRef.current = '';
+    core.patchState({ ...patch, transitionPhase: 'exiting', error: null });
+    core.scheduleExit(exitMsForRows(rows), () => {
+      const fuzzyQuery = bufferedNextQueryRef.current;
+      bufferedNextQueryRef.current = '';
+      core.patchState({ ...patch, stage: nextStage, fuzzyQuery, activeKey: nextStage === 'root' ? 'create' : '', transitionPhase: 'entering', error: null });
+    });
+  };
+
+  const finalizeAgentCreation = async (effortValue: string, rows: number) => {
+    if (!completion || spawningAgent) return;
+    if (!activeWorker) { core.patchState({ error: t('spawnAgentNoWorkers') }); return; }
+    const { anchorStart, anchorEnd, selectedModel } = completion;
+    core.clearTimers();
+    setSpawningAgent(true);
+    core.patchState({ transitionPhase: 'exiting', error: null });
+    const animWait = new Promise<void>((resolve) => {
+      if (typeof window === 'undefined') return resolve();
+      core.timersRef.current.exit = window.setTimeout(() => { core.timersRef.current.exit = null; resolve(); }, exitMsForRows(rows));
+    });
+    const [res] = await Promise.all([
+      spawnAgent({ workerAddress: activeWorker.address, model: selectedModel ?? activeWorker.defaultModel ?? undefined, reasoningEffort: effortValue, originThreadId: originThread?.id }),
+      animWait,
+    ]);
+    setSpawningAgent(false);
+    if (res.error || !res.identity) { core.patchState({ transitionPhase: 'idle', error: res.error ?? t('spawnAgentNoWorkers') }); return; }
+    core.replaceRangeAndClose(anchorStart, anchorEnd, `${formatMentionHandle(res.identity.address)} `, true);
+  };
+
+  const confirmCompletionItem = (item: SelectableCompletionItem) => {
+    if (!completion || completion.transitionPhase === 'exiting' || spawningAgent) return;
+    const rows = stageComputation.visibleRowCount;
+    if ((item.kind === 'human' || item.kind === 'agent') && item.identity) {
+      core.replaceRangeAndClose(completion.anchorStart, completion.anchorEnd, `${formatMentionHandle(item.identity.address)} `, true);
+    } else if (item.kind === 'create') transitionToNextStage('harness', {}, rows);
+    else if (item.kind === 'harness' && item.worker) transitionToNextStage('model', { selectedWorker: item.worker }, rows);
+    else if (item.kind === 'model' && item.modelId) transitionToNextStage('effort', { selectedModel: item.modelId }, rows);
+    else if (item.kind === 'effort' && item.effortValue) void finalizeAgentCreation(item.effortValue, rows);
+  };
+
+  const stepBackStage = () => {
+    if (!completion) return;
+    if (completion.stage === 'root') { core.replaceRangeAndClose(completion.anchorStart, completion.anchorEnd, '', true); return; }
+    core.clearTimers();
+    setCompletion((prev) => {
+      if (!prev) return null;
+      const [stage, activeKey]: [CompletionStage, string] =
+        prev.stage === 'effort' ? ['model', prev.selectedModel ? `model:${prev.selectedModel}` : '']
+          : prev.stage === 'model' ? ['harness', prev.selectedWorker ? `harness:${prev.selectedWorker.address}` : '']
+            : ['root', 'create'];
+      return { ...prev, stage, fuzzyQuery: '', activeKey, transitionPhase: 'entering', error: null };
+    });
+  };
+
+  const handleCompletionKeyDown = (e: ReactKeyboardEvent<HTMLElement>): boolean => {
+    if (!completion) return false;
+    return handlePopupNavKey(e, {
+      queryEmpty: completion.fuzzyQuery.length === 0,
+      onCycle: (delta) => {
+        if (completion.transitionPhase === 'exiting') return;
+        const nextKey = cycleListKey(stageComputation.items, resolvedActiveKey, delta);
+        if (nextKey) core.patchState({ activeKey: nextKey });
+      },
+      onEnter: () => { const target = stageComputation.items.find((it) => it.key === resolvedActiveKey); if (target) confirmCompletionItem(target); },
+      onBackspaceEmpty: () => { if (completion.transitionPhase !== 'exiting') stepBackStage(); },
+      onEscape: dismissKeepAt,
+    });
+  };
+
+  const openAtAnchor = (anchorStart: number, anchorEnd: number, el?: HTMLTextAreaElement | null) =>
+    setCompletion({
+      anchorStart, anchorEnd, coords: core.measureAnchor(anchorStart, el),
+      stage: 'root', fuzzyQuery: '', activeKey: '', selectedWorker: null, selectedModel: null, transitionPhase: 'entering', error: null,
+    });
+
+  const stageBreadcrumb = !completion ? ''
+    : completion.stage === 'root' ? '@'
+      : completion.stage === 'harness' ? t('newThreadCompletionStageHarness')
+        : completion.stage === 'model'
+          ? `${completion.selectedWorker ? formatHarnessDisplayName(completion.selectedWorker.harness) : ''} · ${t('newThreadCompletionStageModel')}`
+          : `${completion.selectedModel ?? ''} · ${t('newThreadCompletionStageEffort')}`;
+
   return {
-    isOpen: completion !== null,
-    spawningAgent,
-    scheduleCaret,
-    closeReset,
-    dismissKeepAt,
-    toggleAtCursor,
-    interceptTextareaChange,
+    isOpen: completion !== null, spawningAgent, scheduleCaret: core.scheduleCaret, closeReset: core.closeReset, dismissKeepAt,
+    toggleAtCursor: () => core.toggleTrigger('@', dismissKeepAt, openAtAnchor),
+    interceptTextareaChange: (rawVal, rawCursor) =>
+      core.interceptTrigger(rawVal, rawCursor, '@', openAtAnchor, (added) => {
+        if (completion?.transitionPhase === 'exiting') bufferedNextQueryRef.current += added;
+        else setCompletion((prev) => (prev ? { ...prev, fuzzyQuery: prev.fuzzyQuery + added } : null));
+      }),
     handleTextareaKeyDown: handleCompletionKeyDown,
-    menuProps,
+    menuProps: {
+      wizardState: completion, placement, spawningAgent, stageBreadcrumb,
+      rootGroups: stageComputation.rootGroups, items: stageComputation.items, resolvedActiveKey,
+      hasWorkers: indexedWorkers.length > 0, originThread, localSite, fuzzyInputRef, completionListRef,
+      onFuzzyChange: (val) => {
+        if (!completion) return;
+        if (completion.transitionPhase === 'exiting') bufferedNextQueryRef.current = val;
+        else core.patchState({ fuzzyQuery: val, activeKey: '' });
+      },
+      onFuzzyKeyDown: (e) => { handleCompletionKeyDown(e); },
+      onHoverItem: core.onHoverItem,
+      onConfirmItem: confirmCompletionItem,
+    },
   };
 }
 
-export function MentionCompletionMenu({
-  wizardState,
-  placement,
-  spawningAgent,
-  stageBreadcrumb,
-  rootGroups,
-  items,
-  resolvedActiveKey,
-  hasWorkers,
-  originThread,
-  localSite,
-  fuzzyInputRef,
-  completionListRef,
-  onFuzzyChange,
-  onFuzzyKeyDown,
-  onHoverItem,
-  onConfirmItem,
+export const MentionCompletionMenu = memo(function MentionCompletionMenu({
+  wizardState, placement, spawningAgent, stageBreadcrumb, rootGroups, items,
+  resolvedActiveKey, hasWorkers, originThread, localSite, fuzzyInputRef,
+  completionListRef, onFuzzyChange, onFuzzyKeyDown, onHoverItem, onConfirmItem,
   testIdPrefix = 'nt-completion',
 }: MentionCompletionMenuProps): JSX.Element | null {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
-
   if (!wizardState) return null;
 
+  const badge = (icon: ReactNode) => <span className="cb-nt-completion-icon-badge" aria-hidden="true">{icon}</span>;
+  const arrow = <ArrowRight size={14} aria-hidden="true" />;
+
   const renderRow = (item: SelectableCompletionItem) => {
-    const isActive = resolvedActiveKey === item.key;
-
+    let testId = '', main: ReactNode = null, right: ReactNode = null;
     if (item.kind === 'create') {
-      return (
-        <button
-          key={item.key}
-          type="button"
-          role="option"
-          aria-selected={isActive}
-          className={`cb-nt-completion-row cb-nt-completion-option${
-            isActive ? ' is-active' : ''
-          }`}
-          onMouseEnter={() => onHoverItem(item.key)}
-          onClick={() => onConfirmItem(item)}
-          data-testid={`${testIdPrefix}-create-agent`}
-        >
-          <span className="cb-nt-completion-main">
-            <span className="cb-nt-completion-icon-badge" aria-hidden="true">
-              <Add size={16} />
-            </span>
-            <span className="cb-nt-completion-text-col">
-              <span className="cb-nt-completion-title">
-                {t('newThreadMentionCreateTitle')}
-              </span>
-              <span className="cb-nt-completion-sub">
-                {t('newThreadMentionCreateSub')}
-              </span>
-            </span>
-          </span>
-          <span className="cb-nt-completion-right">
-            <ArrowRight size={14} aria-hidden="true" />
-          </span>
-        </button>
-      );
-    }
-
-    if (item.kind === 'human' && item.identity) {
+      testId = `${testIdPrefix}-create-agent`;
+      main = (<>{badge(<Add size={16} />)}<span className="cb-nt-completion-text-col"><span className="cb-nt-completion-title">{t('newThreadMentionCreateTitle')}</span><span className="cb-nt-completion-sub">{t('newThreadMentionCreateSub')}</span></span></>);
+      right = arrow;
+    } else if ((item.kind === 'human' || item.kind === 'agent') && item.identity) {
       const id = item.identity;
-      return (
-        <button
-          key={item.key}
-          type="button"
-          role="option"
-          aria-selected={isActive}
-          className={`cb-nt-completion-row cb-nt-completion-option${
-            isActive ? ' is-active' : ''
-          }`}
-          onMouseEnter={() => onHoverItem(item.key)}
-          onClick={() => onConfirmItem(item)}
-          data-testid={`${testIdPrefix}-human-${id.address}`}
-        >
-          <span className="cb-nt-completion-main">
-            <Avatar address={id.address} size="xs" disablePopover />
-            <IdentityBadge address={id.address} alwaysFull disablePopover />
-          </span>
-          <span className="cb-nt-completion-right">
-            <span className="cb-nt-completion-meta">{id.displayName}</span>
-          </span>
-        </button>
-      );
-    }
-
-    if (item.kind === 'agent' && item.identity) {
-      const id = item.identity;
-      const threadRefIid =
-        originThread && (item.isThreadAttendee || id.originThreadId === originThread.id)
-          ? originThread.iid
-          : (id.originThreadIid ?? id.workingThreads?.[0]?.iid);
-      const metaParts = [
-        threadRefIid ? `#${threadRefIid}` : null,
-        id.model || id.harness || tc('kindAgent'),
-      ].filter(Boolean);
-      return (
-        <button
-          key={item.key}
-          type="button"
-          role="option"
-          aria-selected={isActive}
-          className={`cb-nt-completion-row cb-nt-completion-option${
-            isActive ? ' is-active' : ''
-          }`}
-          onMouseEnter={() => onHoverItem(item.key)}
-          onClick={() => onConfirmItem(item)}
-          data-testid={`${testIdPrefix}-agent-${id.address}`}
-        >
-          <span className="cb-nt-completion-main">
-            <Avatar address={id.address} size="xs" disablePopover />
-            <IdentityBadge address={id.address} alwaysFull disablePopover />
-          </span>
-          <span className="cb-nt-completion-right">
-            <span className="cb-nt-completion-meta">{metaParts.join(' · ')}</span>
-          </span>
-        </button>
-      );
-    }
-
-    if (item.kind === 'harness' && item.worker) {
+      const refIid = originThread && (item.isThreadAttendee || id.originThreadId === originThread.id) ? originThread.iid : (id.originThreadIid ?? id.workingThreads?.[0]?.iid);
+      testId = `${testIdPrefix}-${item.kind}-${id.address}`;
+      main = (<><Avatar address={id.address} size="xs" disablePopover /><IdentityBadge address={id.address} alwaysFull disablePopover /></>);
+      right = <span className="cb-nt-completion-meta">{item.kind === 'human' ? id.displayName : [refIid ? `#${refIid}` : null, id.model || id.harness || tc('kindAgent')].filter(Boolean).join(' · ')}</span>;
+    } else if (item.kind === 'harness' && item.worker) {
       const w = item.worker;
-      const title = formatHarnessDisplayName(w.harness);
-      const siteMeta = w.site === localSite ? w.harness : `${w.harness}@${w.site}`;
-      return (
-        <button
-          key={item.key}
-          type="button"
-          role="option"
-          aria-selected={isActive}
-          className={`cb-nt-completion-row cb-nt-completion-option${
-            isActive ? ' is-active' : ''
-          }`}
-          onMouseEnter={() => onHoverItem(item.key)}
-          onClick={() => onConfirmItem(item)}
-          data-testid={`${testIdPrefix}-harness-${w.harness}`}
-        >
-          <span className="cb-nt-completion-main">
-            <span className="cb-nt-completion-icon-badge" aria-hidden="true">
-              <Bot size={16} />
-            </span>
-            <span className="cb-nt-completion-title">{title}</span>
-          </span>
-          <span className="cb-nt-completion-right">
-            <span className="cb-nt-completion-meta">{siteMeta}</span>
-            <ArrowRight size={14} aria-hidden="true" />
-          </span>
-        </button>
-      );
-    }
+      testId = `${testIdPrefix}-harness-${w.harness}`;
+      main = (<>{badge(<Bot size={16} />)}<span className="cb-nt-completion-title">{formatHarnessDisplayName(w.harness)}</span></>);
+      right = (<><span className="cb-nt-completion-meta">{w.site === localSite ? w.harness : `${w.harness}@${w.site}`}</span>{arrow}</>);
+    } else if (item.kind === 'model' && item.modelId) {
+      const meta = [item.modelDisplayName && item.modelDisplayName.toLowerCase() !== item.modelId.toLowerCase() ? item.modelDisplayName : null, item.isDefaultModel ? t('newThreadCompletionDefaultTag') : null].filter(Boolean);
+      testId = `${testIdPrefix}-model-${item.modelId}`;
+      main = (<>{badge(<Chip size={16} />)}<span className="cb-nt-completion-mono">{item.modelId}</span></>);
+      right = (<>{meta.length > 0 && <span className="cb-nt-completion-meta">{meta.join(' · ')}</span>}{arrow}</>);
+    } else if (item.kind === 'effort' && item.effortValue) {
+      testId = `${testIdPrefix}-effort-${item.effortValue}`;
+      main = (<>{badge(<Flash size={16} />)}<span className="cb-nt-completion-mono">{item.effortValue}</span></>);
+      right = (<>{item.isRecommendedEffort && <span className="cb-nt-completion-meta">{t('newThreadCompletionRecommendedTag')}</span>}<span className="cb-nt-completion-key">Enter</span></>);
+    } else return null;
 
-    if (item.kind === 'model' && item.modelId) {
-      const showLabel =
-        item.modelDisplayName &&
-        item.modelDisplayName.toLowerCase() !== item.modelId.toLowerCase()
-          ? item.modelDisplayName
-          : null;
-      const rightMeta = [
-        showLabel,
-        item.isDefaultModel ? t('newThreadCompletionDefaultTag') : null,
-      ].filter(Boolean);
-      return (
-        <button
-          key={item.key}
-          type="button"
-          role="option"
-          aria-selected={isActive}
-          className={`cb-nt-completion-row cb-nt-completion-option${
-            isActive ? ' is-active' : ''
-          }`}
-          onMouseEnter={() => onHoverItem(item.key)}
-          onClick={() => onConfirmItem(item)}
-          data-testid={`${testIdPrefix}-model-${item.modelId}`}
-        >
-          <span className="cb-nt-completion-main">
-            <span className="cb-nt-completion-icon-badge" aria-hidden="true">
-              <Chip size={16} />
-            </span>
-            <span className="cb-nt-completion-mono">{item.modelId}</span>
-          </span>
-          <span className="cb-nt-completion-right">
-            {rightMeta.length > 0 ? (
-              <span className="cb-nt-completion-meta">{rightMeta.join(' · ')}</span>
-            ) : null}
-            <ArrowRight size={14} aria-hidden="true" />
-          </span>
-        </button>
-      );
-    }
-
-    if (item.kind === 'effort' && item.effortValue) {
-      return (
-        <button
-          key={item.key}
-          type="button"
-          role="option"
-          aria-selected={isActive}
-          className={`cb-nt-completion-row cb-nt-completion-option${
-            isActive ? ' is-active' : ''
-          }`}
-          onMouseEnter={() => onHoverItem(item.key)}
-          onClick={() => onConfirmItem(item)}
-          data-testid={`${testIdPrefix}-effort-${item.effortValue}`}
-        >
-          <span className="cb-nt-completion-main">
-            <span className="cb-nt-completion-icon-badge" aria-hidden="true">
-              <Flash size={16} />
-            </span>
-            <span className="cb-nt-completion-mono">{item.effortValue}</span>
-          </span>
-          <span className="cb-nt-completion-right">
-            {item.isRecommendedEffort ? (
-              <span className="cb-nt-completion-meta">
-                {t('newThreadCompletionRecommendedTag')}
-              </span>
-            ) : null}
-            <span className="cb-nt-completion-key">Enter</span>
-          </span>
-        </button>
-      );
-    }
-
-    return null;
+    const isActive = resolvedActiveKey === item.key;
+    return (
+      <button
+        key={item.key} type="button" role="option" aria-selected={isActive}
+        className={`cb-nt-completion-row cb-nt-completion-option${isActive ? ' is-active' : ''}`}
+        onMouseEnter={() => onHoverItem(item.key)} onClick={() => onConfirmItem(item)} data-testid={testId}
+      >
+        <span className="cb-nt-completion-main">{main}</span>
+        <span className="cb-nt-completion-right">{right}</span>
+      </button>
+    );
   };
-
-  const posStyle =
-    placement === 'above-container'
-      ? { left: `${wizardState.coords.left}px` }
-      : {
-          top: `${wizardState.coords.top}px`,
-          left: `${wizardState.coords.left}px`,
-        };
 
   return (
     <div
-      className={`cb-nt-completion-menu${
-        placement === 'above-container' ? ' cb-nt-completion-menu--above' : ''
-      }`}
-      style={posStyle}
-      data-stage={wizardState.stage}
-      data-testid={`${testIdPrefix}-menu`}
-      onMouseDown={(e) => {
-        if (e.target !== fuzzyInputRef.current) {
-          e.preventDefault();
-        }
-      }}
+      className={`cb-nt-completion-menu${placement === 'above-container' ? ' cb-nt-completion-menu--above' : ''}`}
+      style={getPopupPositionStyle(placement, wizardState.coords)}
+      data-stage={wizardState.stage} data-testid={`${testIdPrefix}-menu`}
+      onMouseDown={(e) => { if (e.target !== fuzzyInputRef.current) e.preventDefault(); }}
     >
       <div className="cb-nt-completion-head">
         <span className="cb-nt-completion-stage-label">{stageBreadcrumb}</span>
         <input
-          ref={fuzzyInputRef}
-          type="text"
-          className="cb-nt-completion-search"
-          aria-label={t('newThreadCompletionFilterRoot')}
-          placeholder={t('newThreadCompletionFilterRoot')}
-          value={wizardState.fuzzyQuery}
-          onChange={(e) => onFuzzyChange(e.target.value)}
-          onKeyDown={onFuzzyKeyDown}
-          data-testid={`${testIdPrefix}-fuzzy-input`}
+          ref={fuzzyInputRef} type="text" className="cb-nt-completion-search"
+          aria-label={t('newThreadCompletionFilterRoot')} placeholder={t('newThreadCompletionFilterRoot')}
+          value={wizardState.fuzzyQuery} onChange={(e) => onFuzzyChange(e.target.value)}
+          onKeyDown={onFuzzyKeyDown} data-testid={`${testIdPrefix}-fuzzy-input`}
         />
       </div>
-
-      <div
-        ref={completionListRef}
-        role="listbox"
-        aria-label={stageBreadcrumb}
-        className={`cb-nt-completion-list cb-nt-completion-list--${wizardState.transitionPhase}`}
-      >
-        {wizardState.stage === 'root' ? (
-          <>
-            {rootGroups.map((group, groupIdx) => (
-              <Fragment key={`grp-${group[0]?.key ?? groupIdx}`}>
-                {groupIdx > 0 ? (
-                  <div
-                    role="separator"
-                    className="cb-nt-completion-row cb-nt-completion-sep"
-                  />
-                ) : null}
-                {group.map((it) => renderRow(it))}
+      <div ref={completionListRef} role="listbox" aria-label={stageBreadcrumb} className={`cb-nt-completion-list cb-nt-completion-list--${wizardState.transitionPhase}`}>
+        {wizardState.stage === 'root'
+          ? rootGroups.map((group, idx) => (
+              <Fragment key={`grp-${group[0]?.key ?? idx}`}>
+                {idx > 0 && <div role="separator" className="cb-nt-completion-row cb-nt-completion-sep" />}
+                {group.map(renderRow)}
               </Fragment>
-            ))}
-
-            {items.length === 0 ? (
-              <div className="cb-nt-completion-empty">
-                {t('newThreadMentionEmpty')}
-              </div>
-            ) : null}
-          </>
-        ) : (
-          <>
-            {items.map((it) => renderRow(it))}
-            {items.length === 0 ? (
-              <div className="cb-nt-completion-empty">
-                {wizardState.stage === 'harness' && !hasWorkers
-                  ? t('spawnAgentNoWorkers')
-                  : t('newThreadMentionEmpty')}
-              </div>
-            ) : null}
-          </>
+            ))
+          : items.map(renderRow)}
+        {items.length === 0 && (
+          <div className="cb-nt-completion-empty">
+            {wizardState.stage === 'harness' && !hasWorkers ? t('spawnAgentNoWorkers') : t('newThreadMentionEmpty')}
+          </div>
         )}
       </div>
-
-      {spawningAgent ? (
-        <div className="cb-nt-completion-status">
-          {t('newThreadCompletionSpawning')}
-        </div>
-      ) : null}
-      {wizardState.error ? (
-        <div className="cb-nt-completion-error">{wizardState.error}</div>
-      ) : null}
+      {spawningAgent && <div className="cb-nt-completion-status">{t('newThreadCompletionSpawning')}</div>}
+      {wizardState.error && <div className="cb-nt-completion-error">{wizardState.error}</div>}
     </div>
   );
-}
+});

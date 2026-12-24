@@ -1,104 +1,59 @@
-import { useState, type CSSProperties, type ReactNode } from 'react';
-import { Button, IconButton, Layer, Search, Tag } from '@carbon/react';
-import {
-  Add,
-  Archive,
-  ArrowLeft,
-  ChevronDown,
-  ChevronRight,
-  Document,
-  Earth,
-  FolderOpen,
-} from '@carbon/icons-react';
-import { useStudio } from '../../api/studioContext';
+import { memo, useState, type CSSProperties, type ReactNode } from 'react';
+import { Button, Layer, Search } from '@carbon/react';
+import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
+import { Add, Archive, ArrowLeft, ChevronDown, ChevronRight, Document, Earth, FolderOpen } from '@carbon/icons-react';
+import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { groupWikiPages } from '../../lib/wikiToc';
-import type { Project } from '../../types/models';
+import type { Project, ProjectWikiPage } from '../../types/models';
 
 export interface WikiLeftSidebarProps {
   project: Project;
   resizeHandle?: ReactNode;
 }
 
-export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps) {
-  const t = useSliceT(SHELL_MESSAGES);
-  const {
-    viewer,
-    wikiByProject,
-    activeWikiSlugByProject,
-    wikiDraftMode,
-    canManageProject,
-    openProjectDashboard,
-    selectProjectWikiPage,
-    startNewWikiPage,
-    threads,
-    getThreadAccess,
-    isThreadUserArchived,
-    directoryOpen,
-    setDirectoryOpen,
-    archivedThreadsOpen,
-    setArchivedThreadsOpen,
-  } = useStudio();
+const EMPTY_PAGES: ProjectWikiPage[] = [];
 
-  const archivedCount = threads.filter(
-    (th) => isThreadUserArchived(th.id) && getThreadAccess(th).canRead,
-  ).length;
+export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps) {
+  const t = useSliceT(SHELL_MESSAGES);
+  const actions = useStudioActions();
+  const { pages, activeSlug, wikiDraftMode, canEdit, archivedCount, directoryOpen, archivedThreadsOpen } =
+    useStudioSelector((s) => {
+      const p = s.wikiByProject[project.id] ?? EMPTY_PAGES;
+      return {
+        pages: p,
+        activeSlug: s.activeWikiSlugByProject[project.id] ?? p[0]?.slug ?? '',
+        wikiDraftMode: s.wikiDraftMode,
+        canEdit: s.canManageProject(project) || project.members.find((m) => m.address === s.viewer)?.permission === 'talk',
+        archivedCount: s.threads.reduce((n, th) => n + (s.isThreadUserArchived(th.id) && s.getThreadAccess(th).canRead ? 1 : 0), 0),
+        directoryOpen: s.directoryOpen,
+        archivedThreadsOpen: s.archivedThreadsOpen,
+      };
+    }, shallowEqual);
 
   const [query, setQuery] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-
-  const pages = wikiByProject[project.id] ?? [];
-  const activeSlug = activeWikiSlugByProject[project.id] ?? pages[0]?.slug ?? '';
-  const canManage = canManageProject(project);
-  const viewerPerm = project.members.find((m) => m.address === viewer)?.permission;
-  const canEdit = canManage || viewerPerm === 'talk';
-
-  const groups = groupWikiPages(pages, t('wikiNavGeneralGroup'));
   const normalizedQuery = query.trim().toLowerCase();
 
-  const filteredGroups = groups
-    .map((grp) => {
-      if (!normalizedQuery) return grp;
-      if (grp.group.toLowerCase().includes(normalizedQuery)) {
-        return grp;
-      }
-      const matchingPages = grp.pages.filter(
-        (p) =>
-          p.title.toLowerCase().includes(normalizedQuery) ||
-          p.slug.toLowerCase().includes(normalizedQuery),
-      );
-      return { ...grp, pages: matchingPages };
-    })
+  const filteredGroups = groupWikiPages(pages, t('wikiNavGeneralGroup'))
+    .map((grp) =>
+      !normalizedQuery || grp.group.toLowerCase().includes(normalizedQuery)
+        ? grp
+        : { ...grp, pages: grp.pages.filter((p) => p.title.toLowerCase().includes(normalizedQuery) || p.slug.toLowerCase().includes(normalizedQuery)) },
+    )
     .filter((grp) => grp.pages.length > 0);
-
-  const toggleGroup = (groupName: string) => {
-    setCollapsedGroups((prev) => ({
-      ...prev,
-      [groupName]: !prev[groupName],
-    }));
-  };
 
   return (
     <aside className="gl-left gl-wiki-left" aria-label={t('wikiPagesListAria')}>
       <div className="cb-sidebar-header">
         <div className="cb-row-between">
-          <Button
-            kind="ghost"
-            size="sm"
-            renderIcon={ArrowLeft}
-            onClick={() => openProjectDashboard(project.id)}
-          >
+          <Button kind="ghost" size="sm" renderIcon={ArrowLeft} onClick={() => actions.openProjectDashboard(project.id)}>
             {t('wikiNavBackProject').replace(/^←\s*/, '')}
           </Button>
           {canEdit && (
-            <Button
-              kind="tertiary"
-              size="sm"
-              renderIcon={Add}
-              onClick={() => startNewWikiPage(project.id)}
-            >
+            <Button kind="tertiary" size="sm" renderIcon={Add} onClick={() => actions.startNewWikiPage(project.id)}>
               {t('wikiNavNewPage').replace(/^\+\s*/, '')}
             </Button>
           )}
@@ -107,21 +62,11 @@ export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps)
         <div className="cb-row-between">
           <ProjectIconBadge project={project} size="sm" />
           <strong className="cb-sidebar-heading cb-flex-1-truncate">{project.name}</strong>
-          <Tag size="sm" type="blue">
-            Wiki · {pages.length}
-          </Tag>
+          <Tag size="sm" type="blue">Wiki · {pages.length}</Tag>
         </div>
 
         <Layer>
-          <Search
-            size="sm"
-            labelText={t('wikiNavSearchPlaceholder')}
-            placeholder={t('wikiNavSearchPlaceholder')}
-            closeButtonLabelText={t('sidebarClearSearch')}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onClear={() => setQuery('')}
-          />
+          <Search size="sm" labelText={t('wikiNavSearchPlaceholder')} placeholder={t('wikiNavSearchPlaceholder')} closeButtonLabelText={t('sidebarClearSearch')} value={query} onChange={(e) => setQuery(e.target.value)} onClear={() => setQuery('')} />
         </Layer>
       </div>
 
@@ -132,52 +77,25 @@ export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps)
             return (
               <section key={grp.group} className="cb-sidebar-section">
                 <div className="cb-vdir-row">
-                  <button
-                    type="button"
-                    className="cb-nav-item is-flex-1"
-                    aria-expanded={!isCollapsed}
-                    onClick={() => toggleGroup(grp.group)}
-                  >
-                    {isCollapsed ? (
-                      <ChevronRight size={14} aria-hidden="true" />
-                    ) : (
-                      <ChevronDown size={14} aria-hidden="true" />
-                    )}
+                  <button type="button" className="cb-nav-item is-flex-1" aria-expanded={!isCollapsed} onClick={() => setCollapsedGroups((prev) => ({ ...prev, [grp.group]: !prev[grp.group] }))}>
+                    {isCollapsed ? <ChevronRight size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
                     <FolderOpen size={16} aria-hidden="true" />
                     <span className="cb-nav-item-main">{grp.group}</span>
-                    <span className="cb-helper-mono">
-                      {t('wikiNavGroupCount', { count: grp.pages.length })}
-                    </span>
+                    <span className="cb-helper-mono">{t('wikiNavGroupCount', { count: grp.pages.length })}</span>
                   </button>
-
                   {canEdit && (
-                    <IconButton
-                      kind="ghost"
-                      size="sm"
-                      label={t('wikiNavNewInGroupTitle', { group: grp.group })}
-                      onClick={() => startNewWikiPage(project.id, grp.group)}
-                    >
+                    <IconButton kind="ghost" size="sm" label={t('wikiNavNewInGroupTitle', { group: grp.group })} onClick={() => actions.startNewWikiPage(project.id, grp.group)}>
                       <Add size={14} />
                     </IconButton>
                   )}
                 </div>
 
-                {!isCollapsed &&
-                  grp.pages.map((page) => {
-                    const isActive = wikiDraftMode !== 'new' && page.slug === activeSlug;
-                    return (
-                      <button
-                        key={page.slug}
-                        type="button"
-                        className={`cb-nav-item${isActive ? ' is-active' : ''}`}
-                        style={{ '--nav-indent': '16px' } as CSSProperties}
-                        onClick={() => selectProjectWikiPage(project.id, page.slug)}
-                      >
-                        <Document size={14} aria-hidden="true" />
-                        <span className="cb-nav-item-main">{page.title}</span>
-                      </button>
-                    );
-                  })}
+                {!isCollapsed && grp.pages.map((page) => (
+                  <button key={page.slug} type="button" className={`cb-nav-item${wikiDraftMode !== 'new' && page.slug === activeSlug ? ' is-active' : ''}`} style={{ '--nav-indent': '16px' } as CSSProperties} onClick={() => actions.selectProjectWikiPage(project.id, page.slug)}>
+                    <Document size={14} aria-hidden="true" />
+                    <span className="cb-nav-item-main">{page.title}</span>
+                  </button>
+                ))}
               </section>
             );
           })
@@ -187,25 +105,12 @@ export function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps)
       </div>
 
       <div className="cb-sidebar-footer">
-        <Button
-          kind={directoryOpen ? 'secondary' : 'ghost'}
-          size="sm"
-          renderIcon={Earth}
-          onClick={() => setDirectoryOpen(true)}
-        >
+        <Button kind={directoryOpen ? 'secondary' : 'ghost'} size="sm" renderIcon={Earth} onClick={() => actions.setDirectoryOpen(true)}>
           {t('topbarDirectory')}
         </Button>
-
-        <Button
-          kind={archivedThreadsOpen ? 'secondary' : 'ghost'}
-          size="sm"
-          hasIconOnly
-          renderIcon={Archive}
-          iconDescription={t('sidebarArchivedThreadsTitle', { count: archivedCount })}
-          onClick={() => setArchivedThreadsOpen(true)}
-        />
+        <Button kind={archivedThreadsOpen ? 'secondary' : 'ghost'} size="sm" hasIconOnly renderIcon={Archive} iconDescription={t('sidebarArchivedThreadsTitle', { count: archivedCount })} onClick={() => actions.setArchivedThreadsOpen(true)} />
       </div>
       {resizeHandle}
     </aside>
   );
-}
+});

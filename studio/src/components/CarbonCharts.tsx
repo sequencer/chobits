@@ -1,27 +1,9 @@
-import { useMemo } from 'react';
-import {
-  ChartTheme,
-  DonutChart,
-  MeterChart,
-  SimpleBarChart,
-  StackedBarChart,
-  ScaleTypes,
-  type BarChartOptions,
-  type DonutChartOptions,
-  type MeterChartOptions,
-  type StackedBarChartOptions,
-} from '@carbon/charts-react';
-import { useStudio } from '../api/studioContext';
+import { lazy, Suspense, type ComponentType } from 'react';
 
 export interface ChartDatum {
   group: string;
   key?: string;
   value: number;
-}
-
-function useCarbonChartTheme(): ChartTheme {
-  const { theme } = useStudio();
-  return theme === 'dark' ? ChartTheme.G100 : ChartTheme.WHITE;
 }
 
 export interface CarbonQuotaMeterProps {
@@ -31,90 +13,11 @@ export interface CarbonQuotaMeterProps {
   height?: string;
 }
 
-export function CarbonQuotaMeter({
-  label,
-  percent,
-  status = 'success',
-  height = '48px',
-}: CarbonQuotaMeterProps) {
-  const chartTheme = useCarbonChartTheme();
-  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
-
-  const data = useMemo(() => [{ group: label, value: clamped }], [label, clamped]);
-  const options = useMemo<MeterChartOptions>(
-    () => ({
-      theme: chartTheme,
-      height,
-      toolbar: { enabled: false },
-      legend: { enabled: false },
-      meter: {
-        showLabels: false,
-        status: {
-          ranges:
-            status === 'danger'
-              ? [{ range: [0, 100], status: 'danger' as never }]
-              : status === 'warning'
-                ? [{ range: [0, 100], status: 'warning' as never }]
-                : [{ range: [0, 100], status: 'success' as never }],
-        },
-      },
-    }),
-    [chartTheme, height, status],
-  );
-
-  return <MeterChart data={data} options={options} />;
-}
-
 export interface CarbonProportionalMeterProps {
   segments: { group: string; value: number }[];
   total: number;
   unit?: string;
   height?: string;
-}
-
-export function CarbonProportionalMeter({
-  segments,
-  total,
-  unit = 'tok',
-  height,
-}: CarbonProportionalMeterProps) {
-  const chartTheme = useCarbonChartTheme();
-  const safeSegments = useMemo(
-    () => segments.filter((seg) => Number.isFinite(seg.value) && seg.value > 0),
-    [segments],
-  );
-  const resolvedHeight =
-    height ??
-    (safeSegments.length > 5
-      ? '118px'
-      : safeSegments.length > 3
-        ? '96px'
-        : '76px');
-  const safeTotal = Math.max(
-    1,
-    total,
-    safeSegments.reduce((acc, s) => acc + s.value, 0),
-  );
-
-  const options = useMemo<MeterChartOptions>(
-    () => ({
-      theme: chartTheme,
-      height: resolvedHeight,
-      toolbar: { enabled: false },
-      legend: { enabled: true },
-      meter: {
-        showLabels: false,
-        proportional: {
-          total: safeTotal,
-          unit,
-        },
-      },
-    }),
-    [chartTheme, resolvedHeight, safeTotal, unit],
-  );
-
-  if (safeSegments.length === 0) return null;
-  return <MeterChart data={safeSegments} options={options} />;
 }
 
 export interface CarbonDonutBreakdownProps {
@@ -124,86 +27,11 @@ export interface CarbonDonutBreakdownProps {
   height?: string;
 }
 
-export function CarbonDonutBreakdown({
-  title,
-  centerLabel,
-  data,
-  height = '210px',
-}: CarbonDonutBreakdownProps) {
-  const chartTheme = useCarbonChartTheme();
-  const nonEmpty = useMemo(
-    () => data.filter((d) => Number.isFinite(d.value) && d.value > 0),
-    [data],
-  );
-
-  const options = useMemo<DonutChartOptions>(
-    () => ({
-      title,
-      theme: chartTheme,
-      resizable: true,
-      height,
-      toolbar: { enabled: false },
-      legend: { alignment: 'center' as never },
-      donut: {
-        alignment: 'center' as never,
-        center: centerLabel ? { label: centerLabel } : undefined,
-      },
-    }),
-    [centerLabel, chartTheme, height, title],
-  );
-
-  if (nonEmpty.length === 0) return null;
-  return <DonutChart data={nonEmpty} options={options} />;
-}
-
 export interface CarbonSimpleBarChartProps {
   title?: string;
   data: { group: string; key: string; value: number }[];
   height?: string;
   horizontal?: boolean;
-}
-
-export function CarbonSimpleBarChart({
-  title,
-  data,
-  height = '180px',
-  horizontal = false,
-}: CarbonSimpleBarChartProps) {
-  const chartTheme = useCarbonChartTheme();
-
-  const valueAxis = useMemo(() => {
-    const allIntegers = data.every((d) => Number.isInteger(d.value));
-    const maxVal = data.reduce((m, d) => Math.max(m, d.value), 0);
-    if (allIntegers && maxVal > 0 && maxVal <= 6) {
-      const explicitTicks = Array.from({ length: maxVal + 1 }, (_, i) => i);
-      return { mapsTo: 'value', domain: [0, maxVal] as [number, number], ticks: { values: explicitTicks } };
-    }
-    return { mapsTo: 'value' };
-  }, [data]);
-
-  const options = useMemo<BarChartOptions>(
-    () => ({
-      title,
-      theme: chartTheme,
-      resizable: true,
-      height,
-      toolbar: { enabled: false },
-      legend: { enabled: false },
-      axes: horizontal
-        ? {
-            left: { mapsTo: 'key', scaleType: ScaleTypes.LABELS },
-            bottom: valueAxis,
-          }
-        : {
-            bottom: { mapsTo: 'key', scaleType: ScaleTypes.LABELS },
-            left: valueAxis,
-          },
-    }),
-    [chartTheme, height, horizontal, title, valueAxis],
-  );
-
-  if (data.length === 0) return null;
-  return <SimpleBarChart data={data} options={options} />;
 }
 
 export interface CarbonStackedBarChartProps {
@@ -213,34 +41,58 @@ export interface CarbonStackedBarChartProps {
   horizontal?: boolean;
 }
 
-export function CarbonStackedBarChart({
-  title,
-  data,
-  height = '190px',
-  horizontal = false,
-}: CarbonStackedBarChartProps) {
-  const chartTheme = useCarbonChartTheme();
+const LazyQuotaMeter = lazy(() =>
+  import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonQuotaMeterImpl })),
+);
+const LazyProportionalMeter = lazy(() =>
+  import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonProportionalMeterImpl })),
+);
+const LazyDonutBreakdown = lazy(() =>
+  import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonDonutBreakdownImpl })),
+);
+const LazySimpleBarChart = lazy(() =>
+  import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonSimpleBarChartImpl })),
+);
+const LazyStackedBarChart = lazy(() =>
+  import('./CarbonChartsImpl').then((m) => ({ default: m.CarbonStackedBarChartImpl })),
+);
 
-  const options = useMemo<StackedBarChartOptions>(
-    () => ({
-      title,
-      theme: chartTheme,
-      resizable: true,
-      height,
-      toolbar: { enabled: false },
-      axes: horizontal
-        ? {
-            left: { mapsTo: 'key', scaleType: ScaleTypes.LABELS },
-            bottom: { mapsTo: 'value', stacked: true },
-          }
-        : {
-            bottom: { mapsTo: 'key', scaleType: ScaleTypes.LABELS },
-            left: { mapsTo: 'value', stacked: true },
-          },
-    }),
-    [chartTheme, height, horizontal, title],
+function renderLazyChart<P extends { height?: string }>(
+  LazyComp: ComponentType<P>,
+  props: P,
+  defaultHeight: string,
+) {
+  const h = props.height ?? defaultHeight;
+  if (typeof window === 'undefined') {
+    return <div className="cds--chart-holder chart-holder cb-chart-placeholder" style={{ height: h }} />;
+  }
+  return (
+    <Suspense fallback={<div className="cb-chart-placeholder" style={{ height: h }} />}>
+      <LazyComp {...props} />
+    </Suspense>
   );
+}
 
-  if (data.length === 0) return null;
-  return <StackedBarChart data={data} options={options} />;
+export function CarbonQuotaMeter(props: CarbonQuotaMeterProps) {
+  return renderLazyChart(LazyQuotaMeter, props, '48px');
+}
+
+export function CarbonProportionalMeter(props: CarbonProportionalMeterProps) {
+  if (!props.segments.some((s) => Number.isFinite(s.value) && s.value > 0)) return null;
+  return renderLazyChart(LazyProportionalMeter, props, '76px');
+}
+
+export function CarbonDonutBreakdown(props: CarbonDonutBreakdownProps) {
+  if (!props.data.some((d) => Number.isFinite(d.value) && d.value > 0)) return null;
+  return renderLazyChart(LazyDonutBreakdown, props, '210px');
+}
+
+export function CarbonSimpleBarChart(props: CarbonSimpleBarChartProps) {
+  if (props.data.length === 0) return null;
+  return renderLazyChart(LazySimpleBarChart, props, '180px');
+}
+
+export function CarbonStackedBarChart(props: CarbonStackedBarChartProps) {
+  if (props.data.length === 0) return null;
+  return renderLazyChart(LazyStackedBarChart, props, '190px');
 }

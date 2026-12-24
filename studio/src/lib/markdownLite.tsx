@@ -3,6 +3,7 @@ import {
   cloneElement,
   createContext,
   isValidElement,
+  memo,
   useContext,
   useMemo,
   useRef,
@@ -11,12 +12,8 @@ import {
 } from 'react';
 import { Locked } from '@carbon/icons-react';
 import { durationModerate01 } from '@carbon/motion';
-import {
-  Streamdown,
-  defaultComponents,
-  type Components,
-} from 'streamdown/core';
-import { StudioContext } from '../api/studioContext';
+import { Streamdown, defaultComponents, type Components } from 'streamdown/core';
+import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioContext';
 import { isDeletedSentinelAddress } from '../api/wakePlan';
 import { Avatar } from '../components/Avatar';
 import { IdentityBadge } from '../components/IdentityBadge';
@@ -33,10 +30,12 @@ import {
   STUDIO_DISABLED_AUTOLINKS,
   STUDIO_REHYPE_PLUGINS,
   buildChobitsRemarkPlugins,
+  ensureKatexStyles,
   isAllowedRenderedImageSrc,
   isAllowedRenderedLinkHref,
   studioStreamdownPlugins,
 } from './streamdownPlugins';
+import { toHeadingSlug } from './wikiToc';
 
 export interface MarkdownBodyProps {
   text: string;
@@ -53,27 +52,50 @@ const MENTION_LOCAL_PART = '[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*';
 const MENTION_SITE_PART = '[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*';
 const HEX_UUID_PART = '[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]{4,}){0,4}';
 
-const INLINE_ENRICH_SOURCE = [
+const SECRET_PARTS = [
   'chobits-secret:\\/\\/(?<secretToken>[A-Za-z0-9_-]{16,128})\\/(?<secretName>[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_/-])',
   '🔒\\$(?<magicSecretName>[A-Za-z_][A-Za-z0-9_]*)',
-  'chobits-blob:\\/\\/sha256\\/(?<blobBareSha>[0-9a-f]{64})\\/(?<blobBareName>[^\\s)]+)',
-  'chobits-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
+];
+const MENTION_PARTS = [
   `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART}(?:~[A-Za-z0-9._-]+)?)`,
   `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${MENTION_LOCAL_PART}~${HEX_UUID_PART})(?![A-Za-z0-9_~@-])`,
   `(?<![A-Za-z0-9._~@-])@(?<bareMention>${MENTION_LOCAL_PART})(?![A-Za-z0-9_~@-])`,
-  '(?<seqPrefix>^|[\\s(（])#(?<seqNum>\\d+)\\b',
-].join('|');
+];
 
+const FULL_ENRICH_RE = new RegExp(
+  [
+    ...SECRET_PARTS,
+    'chobits-blob:\\/\\/sha256\\/(?<blobBareSha>[0-9a-f]{64})\\/(?<blobBareName>[^\\s)]+)',
+    'chobits-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
+    ...MENTION_PARTS,
+    '(?<seqPrefix>^|[\\s(（])#(?<seqNum>\\d+)\\b',
+  ].join('|'),
+  'g',
+);
+
+const GFM_ENRICH_RE = new RegExp([...SECRET_PARTS, ...MENTION_PARTS].join('|'), 'g');
+const INLINE_MENTION_RE = new RegExp(['`(?<inlineCode>[^`]+)`', ...MENTION_PARTS].join('|'), 'g');
+const FAST_SKIP_RE = /[@#~`$]|chobits-/;
+
+const EMPTY_IDENTITIES: readonly Identity[] = [];
 const EMPTY_SHA_SET: ReadonlySet<string> = new Set();
+const bareMentionCache = new WeakMap<readonly Identity[], Map<string, Identity | null>>();
 
-function renderMentionNode(
-  rawAddress: string,
-  key: string,
-  hasStudio: boolean,
-): ReactNode {
-  if (hasStudio) {
-    return <IdentityBadge key={key} asMentionChip address={rawAddress} />;
+function resolveBareCached(bare: string, identities: readonly Identity[]): Identity | null {
+  let map = bareMentionCache.get(identities);
+  if (!map) {
+    map = new Map<string, Identity | null>();
+    bareMentionCache.set(identities, map);
   }
+  const key = bare.toLowerCase();
+  if (map.has(key)) return map.get(key) ?? null;
+  const resolved = resolveUniqueBareMention(bare, identities) ?? null;
+  map.set(key, resolved);
+  return resolved;
+}
+
+export function renderMentionNode(rawAddress: string, key: string, hasStudio: boolean): ReactNode {
+  if (hasStudio) return <IdentityBadge key={key} asMentionChip address={rawAddress} />;
   if (isDeletedSentinelAddress(rawAddress)) {
     return (
       <span key={key} className="gl-id gl-mention-chip is-deleted">
@@ -95,45 +117,54 @@ interface MarkdownCallbacks {
   onOpenChain?: (seq: number) => void;
 }
 
-interface MarkdownRenderContextValue {
+export interface MarkdownRenderContextValue {
   identities: readonly Identity[];
   hasStudio: boolean;
   allowedBlobShas?: ReadonlySet<string>;
   openChainLabel?: string;
   hasOpenChain: boolean;
   callbacksRef: MutableRefObject<MarkdownCallbacks>;
+  wikiMode?: 'static' | 'streaming';
+  tocByLine?: ReadonlyMap<number, string>;
+  wrapImagesInLinks: boolean;
+  fullEnrich: boolean;
 }
 
 const DEFAULT_CALLBACKS_REF: MutableRefObject<MarkdownCallbacks> = { current: {} };
 
-const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
-  identities: [],
+export const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
+  identities: EMPTY_IDENTITIES,
   hasStudio: false,
   hasOpenChain: false,
   callbacksRef: DEFAULT_CALLBACKS_REF,
+  wrapImagesInLinks: true,
+  fullEnrich: true,
 });
 
 function enrichTextSegment(
   text: string,
   keyPrefix: string,
   ctx: MarkdownRenderContextValue,
-): ReactNode[] {
-  const pattern = new RegExp(INLINE_ENRICH_SOURCE, 'g');
+): ReactNode {
+  if (!FAST_SKIP_RE.test(text)) return text;
+  const pattern = ctx.fullEnrich ? FULL_ENRICH_RE : GFM_ENRICH_RE;
+  pattern.lastIndex = 0;
+  let match = pattern.exec(text);
+  if (!match) return stripAddressUuids(text);
+
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let tokenIdx = 0;
 
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
+  do {
     if (match.index > lastIndex) {
       nodes.push(stripAddressUuids(text.slice(lastIndex, match.index)));
     }
-
     const tokenKey = `${keyPrefix}-t-${tokenIdx++}`;
-    const groups = match.groups ?? {};
+    const g = match.groups ?? {};
 
-    if (groups.secretName !== undefined || groups.magicSecretName !== undefined) {
-      const secName = groups.secretName ?? groups.magicSecretName!;
+    if (g.secretName !== undefined || g.magicSecretName !== undefined) {
+      const secName = g.secretName ?? g.magicSecretName!;
       nodes.push(
         <span
           key={tokenKey}
@@ -145,13 +176,13 @@ function enrichTextSegment(
           <span className="cb-secret-lease-pill__name">${secName}</span>
         </span>,
       );
-    } else if (groups.blobBareSha !== undefined && groups.blobBareName !== undefined) {
-      const blobName = groups.blobBareName.replace(/[.,:;。，]+$/, '');
-      const trailing = groups.blobBareName.slice(blobName.length);
-      const rawUri = `chobits-blob://sha256/${groups.blobBareSha}/${blobName}`;
+    } else if (g.blobBareSha !== undefined && g.blobBareName !== undefined) {
+      const blobName = g.blobBareName.replace(/[.,:;。，]+$/, '');
+      const trailing = g.blobBareName.slice(blobName.length);
+      const rawUri = `chobits-blob://sha256/${g.blobBareSha}/${blobName}`;
       const blobUrl = blobName ? resolveBlobHttpUrl(rawUri, ctx.allowedBlobShas) : null;
-      if (blobUrl) {
-        nodes.push(
+      nodes.push(
+        blobUrl ? (
           <a
             key={tokenKey}
             href={blobUrl}
@@ -161,19 +192,17 @@ function enrichTextSegment(
             title={blobName}
           >
             <code className="mono">{rawUri}</code>
-          </a>,
-        );
-      } else {
-        nodes.push(rawUri);
-      }
-      if (trailing) {
-        nodes.push(trailing);
-      }
-    } else if (groups.fileRaw !== undefined) {
-      const filePath = groups.fileRaw.replace(/[.,:;。，]+$/, '');
-      const trailing = groups.fileRaw.slice(filePath.length);
-      if (filePath) {
-        nodes.push(
+          </a>
+        ) : (
+          rawUri
+        ),
+      );
+      if (trailing) nodes.push(trailing);
+    } else if (g.fileRaw !== undefined) {
+      const filePath = g.fileRaw.replace(/[.,:;。，]+$/, '');
+      const trailing = g.fileRaw.slice(filePath.length);
+      nodes.push(
+        filePath ? (
           <button
             key={tokenKey}
             type="button"
@@ -182,30 +211,22 @@ function enrichTextSegment(
             title={`Open ${filePath} in Studio Editor`}
           >
             <code className="mono">chobits-file://{filePath}</code>
-          </button>,
-        );
-      } else {
-        nodes.push(`chobits-file://${groups.fileRaw}`);
-      }
-      if (trailing) {
-        nodes.push(trailing);
-      }
-    } else if (groups.mention !== undefined) {
-      nodes.push(renderMentionNode(groups.mention, tokenKey, ctx.hasStudio));
-    } else if (groups.uuidMention !== undefined) {
-      nodes.push(renderMentionNode(groups.uuidMention, tokenKey, ctx.hasStudio));
-    } else if (groups.bareMention !== undefined) {
-      const resolved = resolveUniqueBareMention(groups.bareMention, ctx.identities);
-      if (resolved) {
-        nodes.push(renderMentionNode(resolved.address, tokenKey, ctx.hasStudio));
-      } else {
-        nodes.push(`@${groups.bareMention}`);
-      }
-    } else if (groups.seqNum !== undefined) {
-      const seqNum = Number(groups.seqNum);
-      if (groups.seqPrefix) {
-        nodes.push(groups.seqPrefix);
-      }
+          </button>
+        ) : (
+          `chobits-file://${g.fileRaw}`
+        ),
+      );
+      if (trailing) nodes.push(trailing);
+    } else if (g.mention !== undefined) {
+      nodes.push(renderMentionNode(g.mention, tokenKey, ctx.hasStudio));
+    } else if (g.uuidMention !== undefined) {
+      nodes.push(renderMentionNode(g.uuidMention, tokenKey, ctx.hasStudio));
+    } else if (g.bareMention !== undefined) {
+      const resolved = resolveBareCached(g.bareMention, ctx.identities);
+      nodes.push(resolved ? renderMentionNode(resolved.address, tokenKey, ctx.hasStudio) : `@${g.bareMention}`);
+    } else if (g.seqNum !== undefined) {
+      const seqNum = Number(g.seqNum);
+      if (g.seqPrefix) nodes.push(g.seqPrefix);
       nodes.push(
         <a
           key={tokenKey}
@@ -223,26 +244,18 @@ function enrichTextSegment(
         </a>,
       );
     }
-
     lastIndex = pattern.lastIndex;
-  }
+  } while ((match = pattern.exec(text)) !== null);
 
-  if (lastIndex < text.length) {
-    nodes.push(stripAddressUuids(text.slice(lastIndex)));
-  }
-
+  if (lastIndex < text.length) nodes.push(stripAddressUuids(text.slice(lastIndex)));
   return nodes;
 }
 
 function enrichChildren(children: ReactNode, ctx: MarkdownRenderContextValue): ReactNode {
   return Children.map(children, (child, idx) => {
-    if (typeof child === 'string') {
-      return enrichTextSegment(child, `en-${idx}`, ctx);
-    }
+    if (typeof child === 'string') return enrichTextSegment(child, `en-${idx}`, ctx);
     if (isValidElement<{ children?: ReactNode; className?: string }>(child)) {
       const cls = child.props.className ?? '';
-      // Recurse into generic inline spans (including Streamdown's animated word spans)
-      // while avoiding KaTeX trees and already-rendered Chobits chips.
       if (
         child.type === 'span' &&
         !cls.includes('katex') &&
@@ -260,9 +273,7 @@ function enrichChildren(children: ReactNode, ctx: MarkdownRenderContextValue): R
 
 function stripUuidsInReactChildren(children: ReactNode): ReactNode {
   return Children.map(children, (child) => {
-    if (typeof child === 'string') {
-      return stripAddressUuids(child);
-    }
+    if (typeof child === 'string') return stripAddressUuids(child);
     if (isValidElement<{ children?: ReactNode; className?: string }>(child)) {
       const cls = child.props.className ?? '';
       if (child.type === 'span' && !cls.includes('katex') && child.props.children !== undefined) {
@@ -273,6 +284,26 @@ function stripUuidsInReactChildren(children: ReactNode): ReactNode {
   });
 }
 
+function extractPlainHeadingText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractPlainHeadingText).join('');
+  if (isValidElement<{ children?: ReactNode }>(node)) return extractPlainHeadingText(node.props.children);
+  return '';
+}
+
+function resolveHeadingId(
+  ctx: MarkdownRenderContextValue,
+  node: { position?: { start?: { line?: number } } } | undefined,
+  children: ReactNode,
+): string | undefined {
+  if (!ctx.wikiMode) return undefined;
+  if (ctx.wikiMode === 'static') {
+    const line = node?.position?.start?.line;
+    if (line && ctx.tocByLine?.has(line)) return ctx.tocByLine.get(line);
+  }
+  return toHeadingSlug(stripAddressUuids(extractPlainHeadingText(children)).trim());
+}
+
 const DefaultH1 = defaultComponents.h1;
 const DefaultH2 = defaultComponents.h2;
 const DefaultH3 = defaultComponents.h3;
@@ -280,29 +311,29 @@ const DefaultH4 = defaultComponents.h4;
 const DefaultH5 = defaultComponents.h5;
 const DefaultH6 = defaultComponents.h6;
 const DefaultP = defaultComponents.p;
-const DefaultLi = defaultComponents.li;
 const DefaultTd = defaultComponents.td;
 const DefaultTh = defaultComponents.th;
-const DefaultBlockquote = defaultComponents.blockquote;
 
-// Module-level constant component map so Streamdown's React.memo and per-block memoization
-// stay referentially stable across parent re-renders and keystrokes.
-const MARKDOWN_COMPONENTS: Components = {
-  h1: ({ children, ...props }) => {
+export const SHARED_MARKDOWN_COMPONENTS: Components = {
+  h1: ({ node, children, ...props }) => {
     const ctx = useContext(MarkdownRenderContext);
-    return <DefaultH1 {...props}>{enrichChildren(children, ctx)}</DefaultH1>;
+    const id = resolveHeadingId(ctx, node, children);
+    return <DefaultH1 {...props} {...(id ? { id } : {})}>{enrichChildren(children, ctx)}</DefaultH1>;
   },
-  h2: ({ children, ...props }) => {
+  h2: ({ node, children, ...props }) => {
     const ctx = useContext(MarkdownRenderContext);
-    return <DefaultH2 {...props}>{enrichChildren(children, ctx)}</DefaultH2>;
+    const id = resolveHeadingId(ctx, node, children);
+    return <DefaultH2 {...props} {...(id ? { id } : {})}>{enrichChildren(children, ctx)}</DefaultH2>;
   },
-  h3: ({ children, ...props }) => {
+  h3: ({ node, children, ...props }) => {
     const ctx = useContext(MarkdownRenderContext);
-    return <DefaultH3 {...props}>{enrichChildren(children, ctx)}</DefaultH3>;
+    const id = resolveHeadingId(ctx, node, children);
+    return <DefaultH3 {...props} {...(id ? { id } : {})}>{enrichChildren(children, ctx)}</DefaultH3>;
   },
-  h4: ({ children, ...props }) => {
+  h4: ({ node, children, ...props }) => {
     const ctx = useContext(MarkdownRenderContext);
-    return <DefaultH4 {...props}>{enrichChildren(children, ctx)}</DefaultH4>;
+    const id = resolveHeadingId(ctx, node, children);
+    return <DefaultH4 {...props} {...(id ? { id } : {})}>{enrichChildren(children, ctx)}</DefaultH4>;
   },
   h5: ({ children, ...props }) => {
     const ctx = useContext(MarkdownRenderContext);
@@ -316,15 +347,22 @@ const MARKDOWN_COMPONENTS: Components = {
     const ctx = useContext(MarkdownRenderContext);
     return <DefaultP {...props}>{enrichChildren(children, ctx)}</DefaultP>;
   },
+  td: ({ children, ...props }) => {
+    const ctx = useContext(MarkdownRenderContext);
+    return <DefaultTd {...props}>{enrichChildren(children, ctx)}</DefaultTd>;
+  },
+  th: ({ children, ...props }) => {
+    const ctx = useContext(MarkdownRenderContext);
+    return <DefaultTh {...props}>{enrichChildren(children, ctx)}</DefaultTh>;
+  },
   li: ({ children, className, ...props }) => {
     const ctx = useContext(MarkdownRenderContext);
-    const isTask = typeof className === 'string' && className.includes('task-list-item');
-    const mergedClass = isTask ? `${className} md-task-item` : className;
-    return (
-      <DefaultLi className={mergedClass} {...props}>
-        {enrichChildren(children, ctx)}
-      </DefaultLi>
-    );
+    const DefaultLi = defaultComponents.li!;
+    const mergedClass =
+      typeof className === 'string' && className.includes('task-list-item')
+        ? `${className} md-task-item`
+        : className;
+    return <DefaultLi className={mergedClass} {...props}>{enrichChildren(children, ctx)}</DefaultLi>;
   },
   strong: ({ node: _node, children, className, ...props }) => {
     const ctx = useContext(MarkdownRenderContext);
@@ -346,14 +384,6 @@ const MARKDOWN_COMPONENTS: Components = {
     const ctx = useContext(MarkdownRenderContext);
     return <del {...props}>{enrichChildren(children, ctx)}</del>;
   },
-  td: ({ children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return <DefaultTd {...props}>{enrichChildren(children, ctx)}</DefaultTd>;
-  },
-  th: ({ children, ...props }) => {
-    const ctx = useContext(MarkdownRenderContext);
-    return <DefaultTh {...props}>{enrichChildren(children, ctx)}</DefaultTh>;
-  },
   inlineCode: ({ node: _node, children, className, ...props }) => (
     <code
       data-streamdown="inline-code"
@@ -365,10 +395,8 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
   a: ({ node: _node, href, title, children, ...props }) => {
     const ctx = useContext(MarkdownRenderContext);
-    const cleanedChildren = stripUuidsInReactChildren(children);
-    if (!href || !isAllowedRenderedLinkHref(href, ctx.allowedBlobShas)) {
-      return <>{cleanedChildren}</>;
-    }
+    const cleaned = stripUuidsInReactChildren(children);
+    if (!href || !isAllowedRenderedLinkHref(href, ctx.allowedBlobShas)) return <>{cleaned}</>;
     return (
       <a
         href={href}
@@ -378,7 +406,7 @@ const MARKDOWN_COMPONENTS: Components = {
         data-streamdown="link"
         {...props}
       >
-        {cleanedChildren}
+        {cleaned}
       </a>
     );
   },
@@ -389,33 +417,29 @@ const MARKDOWN_COMPONENTS: Components = {
     if (!verdict.allowed) return null;
     const cleanAlt = alt ? stripAddressUuids(alt) : '';
     const cleanTitle = title ? stripAddressUuids(title) : undefined;
+    const imgEl = (
+      <img
+        src={src}
+        alt={cleanAlt}
+        title={cleanTitle}
+        className="md-image"
+        loading="lazy"
+        referrerPolicy={verdict.isExternal ? 'no-referrer' : undefined}
+      />
+    );
+    if (!ctx.wrapImagesInLinks) return imgEl;
     return (
-      <a
-        href={src}
-        target="_blank"
-        rel="noreferrer"
-        className="md-image-link"
-        title={cleanTitle || cleanAlt || undefined}
-      >
-        <img
-          src={src}
-          alt={cleanAlt}
-          title={cleanTitle}
-          className="md-image"
-          loading="lazy"
-          referrerPolicy={verdict.isExternal ? 'no-referrer' : undefined}
-        />
+      <a href={src} target="_blank" rel="noreferrer" className="md-image-link" title={cleanTitle || cleanAlt || undefined}>
+        {imgEl}
       </a>
     );
   },
   blockquote: ({ children, ...props }) => {
     const ctx = useContext(MarkdownRenderContext);
-    const quoteProps = props as Record<string, unknown>;
-    const rawAuthor = quoteProps['data-quote-author'];
-    const rawSeq = quoteProps['data-quote-seq'];
-    const seq = typeof rawSeq === 'string' ? Number(rawSeq) : NaN;
-
-    if (typeof rawAuthor === 'string' && rawAuthor && Number.isFinite(seq) && seq > 0) {
+    const qp = props as Record<string, unknown>;
+    const rawAuthor = qp['data-quote-author'];
+    const seq = typeof qp['data-quote-seq'] === 'string' ? Number(qp['data-quote-seq']) : NaN;
+    if (ctx.fullEnrich && typeof rawAuthor === 'string' && rawAuthor && Number.isFinite(seq) && seq > 0) {
       const hasBody = Children.toArray(children).some(
         (child) => !(typeof child === 'string' && child.trim() === ''),
       );
@@ -447,74 +471,44 @@ const MARKDOWN_COMPONENTS: Components = {
         </div>
       );
     }
-
-    return (
-      <DefaultBlockquote {...props}>
-        {enrichChildren(children, ctx)}
-      </DefaultBlockquote>
-    );
+    const DefaultBq = defaultComponents.blockquote!;
+    return <DefaultBq {...props}>{enrichChildren(children, ctx)}</DefaultBq>;
   },
 };
 
-/**
- * Renders inline `@identity` mentions and strips `~<uuid>` tokens inside single-line prose
- * (such as timeline system events or sidebar project descriptions).
- */
-export function InlineMentionText({ text }: { text: string }) {
-  const studioCtx = useContext(StudioContext);
-  const identities = studioCtx?.identities ?? [];
-  const hasStudio = Boolean(studioCtx);
-  const pattern = new RegExp(
-    [
-      '`(?<inlineCode>[^`]+)`',
-      `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART}(?:~[A-Za-z0-9._-]+)?)`,
-      `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${MENTION_LOCAL_PART}~${HEX_UUID_PART})(?![A-Za-z0-9_~@-])`,
-      `(?<![A-Za-z0-9._~@-])@(?<bareMention>${MENTION_LOCAL_PART})(?![A-Za-z0-9_~@-])`,
-    ].join('|'),
-    'g',
-  );
+export const InlineMentionText = memo(function InlineMentionText({ text }: { text: string }) {
+  const hasStudio = Boolean(useContext(StudioStoreContext));
+  const identities = useOptionalStudioSelector((s) => s.identities, EMPTY_IDENTITIES);
+
+  if (!FAST_SKIP_RE.test(text)) return <>{text}</>;
+  INLINE_MENTION_RE.lastIndex = 0;
+  let match = INLINE_MENTION_RE.exec(text);
+  if (!match) return <>{stripAddressUuids(text)}</>;
+
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let tokenIdx = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(stripAddressUuids(text.slice(lastIndex, match.index)));
-    }
+  do {
+    if (match.index > lastIndex) nodes.push(stripAddressUuids(text.slice(lastIndex, match.index)));
     const tokenKey = `inline-m-${tokenIdx++}`;
-    const groups = match.groups ?? {};
-    if (groups.inlineCode !== undefined) {
-      nodes.push(
-        <code key={tokenKey} className="md-inline-code">
-          {stripAddressUuids(groups.inlineCode)}
-        </code>,
-      );
-    } else if (groups.mention !== undefined) {
-      nodes.push(renderMentionNode(groups.mention, tokenKey, hasStudio));
-    } else if (groups.uuidMention !== undefined) {
-      nodes.push(renderMentionNode(groups.uuidMention, tokenKey, hasStudio));
-    } else if (groups.bareMention !== undefined) {
-      const resolved = resolveUniqueBareMention(groups.bareMention, identities);
-      if (resolved) {
-        nodes.push(renderMentionNode(resolved.address, tokenKey, hasStudio));
-      } else {
-        nodes.push(`@${groups.bareMention}`);
-      }
+    const g = match.groups ?? {};
+    if (g.inlineCode !== undefined) {
+      nodes.push(<code key={tokenKey} className="md-inline-code">{stripAddressUuids(g.inlineCode)}</code>);
+    } else if (g.mention !== undefined) {
+      nodes.push(renderMentionNode(g.mention, tokenKey, hasStudio));
+    } else if (g.uuidMention !== undefined) {
+      nodes.push(renderMentionNode(g.uuidMention, tokenKey, hasStudio));
+    } else if (g.bareMention !== undefined) {
+      const resolved = resolveBareCached(g.bareMention, identities);
+      nodes.push(resolved ? renderMentionNode(resolved.address, tokenKey, hasStudio) : `@${g.bareMention}`);
     }
-    lastIndex = pattern.lastIndex;
-  }
-  if (lastIndex < text.length) {
-    nodes.push(stripAddressUuids(text.slice(lastIndex)));
-  }
+    lastIndex = INLINE_MENTION_RE.lastIndex;
+  } while ((match = INLINE_MENTION_RE.exec(text)) !== null);
+  if (lastIndex < text.length) nodes.push(stripAddressUuids(text.slice(lastIndex)));
   return <>{nodes}</>;
-}
+});
 
-/**
- * Interactive Streamdown GFM Markdown renderer for thread notes, summaries, and Composer preview,
- * preserving Chobits `@identity`, `chobits-file://`, `chobits-blob://`, `#seq`, and structured
- * quote blocks with Shiki syntax highlighting, KaTeX math, and CJK support.
- */
-export function MarkdownBody({
+export const MarkdownBody = memo(function MarkdownBody({
   text,
   attachments,
   mode,
@@ -524,15 +518,12 @@ export function MarkdownBody({
   onOpenChain,
   openChainLabel,
 }: MarkdownBodyProps) {
-  const studioCtx = useContext(StudioContext);
-  const identities = studioCtx?.identities ?? [];
-  const hasStudio = Boolean(studioCtx);
+  const hasStudio = Boolean(useContext(StudioStoreContext));
+  const identities = useOptionalStudioSelector((s) => s.identities, EMPTY_IDENTITIES);
 
   const callbacksRef = useRef<MarkdownCallbacks>({ onOpenFile, onJumpSeq, onOpenChain });
   callbacksRef.current = { onOpenFile, onJumpSeq, onOpenChain };
 
-  // Serialize allowed blob SHAs to a stable primitive key so fresh `[]` arrays from callers
-  // (like Composer) never invalidate Streamdown's remarkPlugins memoization.
   const blobShaKey =
     attachments === undefined
       ? '__unrestricted__'
@@ -562,24 +553,21 @@ export function MarkdownBody({
       openChainLabel,
       hasOpenChain,
       callbacksRef,
+      wrapImagesInLinks: true,
+      fullEnrich: true,
     }),
     [identities, hasStudio, allowedBlobShas, openChainLabel, hasOpenChain],
   );
 
   const normalized = (text || '').replace(/\r\n/g, '\n');
-  if (!normalized.trim()) {
-    return null;
-  }
+  if (!normalized.trim()) return null;
+  ensureKatexStyles(normalized);
 
   const effectiveMode = mode ?? (isStreaming ? 'streaming' : 'static');
   const animatedConfig = useMemo(
     () =>
       isStreaming
-        ? ({
-            animation: 'fadeIn',
-            duration: Number.parseInt(durationModerate01, 10),
-            sep: 'word',
-          } as const)
+        ? ({ animation: 'fadeIn', duration: Number.parseInt(durationModerate01, 10), sep: 'word' } as const)
         : false,
     [isStreaming],
   );
@@ -597,7 +585,7 @@ export function MarkdownBody({
           remarkPlugins={remarkPlugins}
           rehypePlugins={STUDIO_REHYPE_PLUGINS}
           disableAutolinkProtocols={STUDIO_DISABLED_AUTOLINKS}
-          components={MARKDOWN_COMPONENTS}
+          components={SHARED_MARKDOWN_COMPONENTS}
           lineNumbers={true}
           codeBlockMaxHeight={420}
           tableMaxHeight={360}
@@ -608,4 +596,4 @@ export function MarkdownBody({
       </div>
     </MarkdownRenderContext.Provider>
   );
-}
+});

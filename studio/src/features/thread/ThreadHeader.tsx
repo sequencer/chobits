@@ -1,18 +1,8 @@
-import {
-  Breadcrumb,
-  BreadcrumbItem,
-  IconButton,
-  preview__IconIndicator as IconIndicator,
-} from '@carbon/react';
-import {
-  Archive,
-  Locked,
-  Pin,
-  PinFilled,
-  Reset,
-  Unlocked,
-} from '@carbon/icons-react';
-import { useStudio } from '../../api/studioContext';
+import { memo } from 'react';
+import { Breadcrumb, BreadcrumbItem, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { FastIconButton as IconButton } from '../../components/FastCarbon';
+import { Archive, Locked, Pin, PinFilled, Reset, Unlocked } from '@carbon/icons-react';
+import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { translateRoleLabel } from '../../i18n/common';
@@ -26,109 +16,63 @@ export interface ThreadHeaderProps {
   thread: Thread;
 }
 
-export function ThreadHeader({ thread }: ThreadHeaderProps) {
-  const {
-    getThreadAccess,
-    getProject,
-    canPinThread,
-    isThreadUserPinned,
-    isThreadUserArchived,
-    toggleThreadPinned,
-    toggleUserThreadPinned,
-    toggleUserThreadArchived,
-    toggleThreadStatus,
-    openProjectDashboard,
-  } = useStudio();
+export const ThreadHeader = memo(function ThreadHeader({ thread }: ThreadHeaderProps) {
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
+  const actions = useStudioActions();
+  const { canRead, canTalk, roleLabel, project, canPin, isSidebarPinned, isSidebarArchived } =
+    useStudioSelector((s) => {
+      const access = s.getThreadAccess(thread);
+      return {
+        canRead: access.canRead,
+        canTalk: access.canTalk,
+        roleLabel: access.roleLabel,
+        project: thread.projectId !== null ? (access.project ?? s.getProject(thread.projectId)) : null,
+        canPin: s.canPinThread(thread),
+        isSidebarPinned: s.isThreadUserPinned(thread.id),
+        isSidebarArchived: s.isThreadUserArchived(thread.id),
+      };
+    }, shallowEqual);
 
-  const access = getThreadAccess(thread);
-  const canPin = canPinThread(thread);
   const isProjectPinned = thread.projectId !== null && Boolean(thread.pinned);
-  const isSidebarPinned = isThreadUserPinned(thread.id);
-  const isSidebarArchived = isThreadUserArchived(thread.id);
-  const project =
-    thread.projectId !== null ? (access.project ?? getProject(thread.projectId)) : null;
+  const crumbId = thread.projectId !== null && project ? project.id : UNCATEGORIZED_PROJECT_ID;
+  const crumbName = thread.projectId !== null && project ? project.name : ts('sidebarDefaultFolderName');
 
   return (
     <header className="cb-thread-header">
       <div className="cb-thread-eyebrow-row">
         <div className="cb-thread-breadcrumb">
           <Breadcrumb noTrailingSlash>
-            {thread.projectId !== null && project ? (
-              <BreadcrumbItem
-                href={`#project-${project.id}`}
-                onClick={(e) => {
-                  e.preventDefault();
-                  openProjectDashboard(project.id);
-                }}
-                title={t('openProjectDashboard', { name: project.name })}
-              >
-                {project.name}
-              </BreadcrumbItem>
-            ) : (
-              <BreadcrumbItem
-                href={`#project-${UNCATEGORIZED_PROJECT_ID}`}
-                onClick={(e) => {
-                  e.preventDefault();
-                  openProjectDashboard(UNCATEGORIZED_PROJECT_ID);
-                }}
-                title={t('openProjectDashboard', { name: ts('sidebarDefaultFolderName') })}
-              >
-                {ts('sidebarDefaultFolderName')}
-              </BreadcrumbItem>
-            )}
-            <BreadcrumbItem isCurrentPage>
-              <span className="mono">#{thread.iid}</span>
+            <BreadcrumbItem
+              href={`#project-${crumbId}`}
+              onClick={(e) => { e.preventDefault(); actions.openProjectDashboard(crumbId); }}
+              title={t('openProjectDashboard', { name: crumbName })}
+            >
+              {crumbName}
             </BreadcrumbItem>
+            <BreadcrumbItem isCurrentPage><span className="mono">#{thread.iid}</span></BreadcrumbItem>
           </Breadcrumb>
         </div>
 
         <div className="cb-thread-actions">
-          {access.canRead && (
-            <IconButton
-              kind="ghost"
-              size="sm"
-              className={isSidebarPinned ? 'is-toggled' : undefined}
-              aria-pressed={isSidebarPinned}
-              label={isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')}
-              onClick={() => toggleUserThreadPinned(thread.id)}
-            >
+          {canRead && (
+            <IconButton kind="ghost" size="sm" className={isSidebarPinned ? 'is-toggled' : undefined} aria-pressed={isSidebarPinned} label={isSidebarPinned ? t('unpinSidebarThread') : t('pinSidebarThread')} onClick={() => actions.toggleUserThreadPinned(thread.id)}>
               {isSidebarPinned ? <PinFilled size={16} /> : <Pin size={16} />}
             </IconButton>
           )}
           {thread.projectId !== null && canPin && (
-            <IconButton
-              kind="ghost"
-              size="sm"
-              className={isProjectPinned ? 'is-toggled' : undefined}
-              aria-pressed={isProjectPinned}
-              label={isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')}
-              onClick={() => toggleThreadPinned(thread.id)}
-            >
+            <IconButton kind="ghost" size="sm" className={isProjectPinned ? 'is-toggled' : undefined} aria-pressed={isProjectPinned} label={isProjectPinned ? t('unpinProjectThread') : t('pinProjectThread')} onClick={() => actions.toggleThreadPinned(thread.id)}>
               {isProjectPinned ? <PinFilled size={16} /> : <Pin size={16} />}
             </IconButton>
           )}
-          {access.canRead && (
-            <IconButton
-              kind="ghost"
-              size="sm"
-              className={isSidebarArchived ? 'is-toggled' : undefined}
-              aria-pressed={isSidebarArchived}
-              label={isSidebarArchived ? t('unarchiveThread') : t('archiveThread')}
-              onClick={() => toggleUserThreadArchived(thread.id)}
-            >
+          {canRead && (
+            <IconButton kind="ghost" size="sm" className={isSidebarArchived ? 'is-toggled' : undefined} aria-pressed={isSidebarArchived} label={isSidebarArchived ? t('unarchiveThread') : t('archiveThread')} onClick={() => actions.toggleUserThreadArchived(thread.id)}>
               {isSidebarArchived ? <Reset size={16} /> : <Archive size={16} />}
             </IconButton>
           )}
-          {access.canTalk && (
-            <IconButton
-              kind="ghost"
-              size="sm"
-              label={thread.status === 'open' ? t('closeThread') : t('reopenThread')}
-              onClick={() => toggleThreadStatus(thread.id)}
-            >
+          {canTalk && (
+            <IconButton kind="ghost" size="sm" label={thread.status === 'open' ? t('closeThread') : t('reopenThread')} onClick={() => actions.toggleThreadStatus(thread.id)}>
               {thread.status === 'open' ? <Locked size={16} /> : <Unlocked size={16} />}
             </IconButton>
           )}
@@ -138,15 +82,8 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
       <h1 className="cb-thread-title">{thread.title}</h1>
 
       <div className="cb-thread-meta-row">
-        <IconIndicator
-          kind={thread.status === 'open' ? 'succeeded' : 'not-started'}
-          label={thread.status === 'open' ? tc('statusOpen') : tc('statusClosed')}
-        />
-
-        <span className="cb-thread-meta-sep" aria-hidden="true">
-          &middot;
-        </span>
-
+        <IconIndicator kind={thread.status === 'open' ? 'succeeded' : 'not-started'} label={thread.status === 'open' ? tc('statusOpen') : tc('statusClosed')} />
+        <span className="cb-thread-meta-sep" aria-hidden="true">&middot;</span>
         <span className="cb-thread-starter-byline">
           {t('startedByBefore') ? <span>{t('startedByBefore')}</span> : null}
           <span className="cb-thread-author-inline">
@@ -155,18 +92,13 @@ export function ThreadHeader({ thread }: ThreadHeaderProps) {
           </span>
           {t('startedByAfter') ? <span>{t('startedByAfter')}</span> : null}
         </span>
-
-        {!access.canTalk && (
+        {!canTalk && (
           <>
-            <span className="cb-thread-meta-sep" aria-hidden="true">
-              &middot;
-            </span>
-            <span className="cb-thread-readonly-role">
-              {translateRoleLabel(access.roleLabel, tc)}
-            </span>
+            <span className="cb-thread-meta-sep" aria-hidden="true">&middot;</span>
+            <span className="cb-thread-readonly-role">{translateRoleLabel(roleLabel, tc)}</span>
           </>
         )}
       </div>
     </header>
   );
-}
+});

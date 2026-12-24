@@ -1,60 +1,40 @@
-import { useEffect, useState } from 'react';
-import {
-  Button,
-  Layer,
-  Modal,
-  Search,
-  Tag,
-  Tile,
-} from '@carbon/react';
+import { memo, useMemo, useState } from 'react';
+import { Button, Layer, Modal, Search, Tag, Tile } from '@carbon/react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import { Chat, Folder, Undo } from '@carbon/icons-react';
-import { useStudio } from '../api/studioContext';
+import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { useSliceT } from '../i18n';
 import { SHELL_MESSAGES } from '../i18n/shellMessages';
 import { fuzzyQueryScore } from '../lib/fuzzy';
 import { formatLocalDateTime } from '../lib/localTime';
 import '../features/modals/modals.scss';
 
-export function ArchivedThreadsModal() {
+const ArchivedThreadsModalBody = memo(function ArchivedThreadsModalBody() {
   const t = useSliceT(SHELL_MESSAGES);
-  const {
-    theme,
-    threads,
-    archivedThreadsOpen,
-    setArchivedThreadsOpen,
-    getProject,
-    getThreadAccess,
-    isThreadUserArchived,
-    toggleUserThreadArchived,
-    openThread,
-  } = useStudio();
-
+  const actions = useStudioActions();
+  const { theme, threads, getProject, getThreadAccess, isThreadUserArchived } = useStudioSelector(
+    (s) => ({
+      theme: s.theme, threads: s.threads, getProject: s.getProject,
+      getThreadAccess: s.getThreadAccess, isThreadUserArchived: s.isThreadUserArchived,
+    }),
+    shallowEqual,
+  );
   const [query, setQuery] = useState('');
 
-  useEffect(() => {
-    if (!archivedThreadsOpen) return;
-    setQuery('');
-  }, [archivedThreadsOpen]);
-
-  if (!archivedThreadsOpen) return null;
-
-  const trimmed = query.trim();
-  const archivedThreads = threads
-    .filter((th) => isThreadUserArchived(th.id) && getThreadAccess(th).canRead)
-    .filter((th) => {
+  const archivedThreads = useMemo(() => {
+    const trimmed = query.trim();
+    return threads.filter((th) => {
+      if (!isThreadUserArchived(th.id) || !getThreadAccess(th).canRead) return false;
       if (!trimmed) return true;
-      const proj = getProject(th.projectId);
-      return (
-        fuzzyQueryScore(trimmed, [`#${th.iid}`, String(th.iid), th.title, proj?.name]) > 0
-      );
+      return fuzzyQueryScore(trimmed, [`#${th.iid}`, String(th.iid), th.title, getProject(th.projectId)?.name]) > 0;
     });
+  }, [getProject, getThreadAccess, isThreadUserArchived, query, threads]);
 
   return (
     <Modal
-      open={archivedThreadsOpen}
+      open
       passiveModal
-      onRequestClose={() => setArchivedThreadsOpen(false)}
+      onRequestClose={() => actions.setArchivedThreadsOpen(false)}
       modalHeading={`${t('archivedThreadsModalTitle')} (${archivedThreads.length})`}
       modalLabel={t('archivedThreadsModalTitle')}
       size="md"
@@ -72,16 +52,11 @@ export function ArchivedThreadsModal() {
             onClear={() => setQuery('')}
           />
         </Layer>
-
         {archivedThreads.length > 0 ? (
           <ul className="cb-archived-list">
             {archivedThreads.map((th) => {
               const proj = getProject(th.projectId);
-              const postCount = th.items.filter((i) => i.type === 'post').length;
-              const handleOpen = () => {
-                openThread(th.id);
-                setArchivedThreadsOpen(false);
-              };
+              const postCount = th.items.reduce((n, i) => n + (i.type === 'post' ? 1 : 0), 0);
               return (
                 <li key={th.id}>
                   <Layer withBackground>
@@ -89,36 +64,21 @@ export function ArchivedThreadsModal() {
                       <button
                         type="button"
                         className="cb-archived-row-btn"
-                        onClick={handleOpen}
+                        onClick={() => { actions.openThread(th.id); actions.setArchivedThreadsOpen(false); }}
                       >
                         <div className="cb-archived-row-title-line">
                           <span className="cb-archived-row-title">
                             <span className="cb-archived-row-iid">#{th.iid}</span>
                             {th.title}
                           </span>
-                          {proj ? (
-                            <Tag size="sm" type="cool-gray" renderIcon={Folder}>
-                              {proj.name}
-                            </Tag>
-                          ) : null}
+                          {proj && <Tag size="sm" type="cool-gray" renderIcon={Folder}>{proj.name}</Tag>}
                         </div>
                         <div className="cb-archived-row-meta">
-                          <span className="cb-archived-meta-item">
-                            <Chat size={14} aria-hidden="true" />
-                            <span>{postCount}</span>
-                          </span>
-                          <time className="cb-modal-mono">
-                            {formatLocalDateTime(th.updatedAt)}
-                          </time>
+                          <span className="cb-archived-meta-item"><Chat size={14} aria-hidden="true" /><span>{postCount}</span></span>
+                          <time className="cb-modal-mono">{formatLocalDateTime(th.updatedAt)}</time>
                         </div>
                       </button>
-
-                      <Button
-                        kind="tertiary"
-                        size="sm"
-                        renderIcon={Undo}
-                        onClick={() => toggleUserThreadArchived(th.id)}
-                      >
+                      <Button kind="tertiary" size="sm" renderIcon={Undo} onClick={() => actions.toggleUserThreadArchived(th.id)}>
                         {t('archivedThreadsRestoreBtn')}
                       </Button>
                     </Tile>
@@ -129,14 +89,14 @@ export function ArchivedThreadsModal() {
           </ul>
         ) : (
           <div className="cb-modal-empty">
-            <NoDataEmptyState
-              size="sm"
-              title={t('archivedThreadsEmpty')}
-              illustrationTheme={theme === 'dark' ? 'dark' : 'light'}
-            />
+            <NoDataEmptyState size="sm" title={t('archivedThreadsEmpty')} illustrationTheme={theme === 'dark' ? 'dark' : 'light'} />
           </div>
         )}
       </div>
     </Modal>
   );
-}
+});
+
+export const ArchivedThreadsModal = memo(function ArchivedThreadsModal() {
+  return useStudioSelector((s) => s.archivedThreadsOpen) ? <ArchivedThreadsModalBody /> : null;
+});

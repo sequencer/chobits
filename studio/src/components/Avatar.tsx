@@ -1,8 +1,8 @@
-import type { JSX, KeyboardEvent, MouseEvent } from 'react';
-import { useStudio } from '../api/studioContext';
+import { memo, type JSX, type KeyboardEvent, type MouseEvent } from 'react';
+import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { isDeletedSentinelAddress } from '../api/wakePlan';
 import { formatMentionHandle } from '../lib/identityPrettifier';
-import { getAvatarDataUri } from '../lib/superformulaAvatar';
+import { getAvatarSvgDataUri } from '../lib/superformulaAvatarCore';
 
 export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl';
 
@@ -25,7 +25,7 @@ const SIZE_PX: Record<AvatarSize, number> = {
   '2xl': 80,
 };
 
-export function Avatar({
+export const Avatar = memo(function Avatar({
   address,
   size = 'md',
   className,
@@ -34,14 +34,8 @@ export function Avatar({
   title,
   alt,
 }: AvatarProps): JSX.Element {
-  const { getIdentity, identityPopover, setIdentityPopover } = useStudio();
-  const cleanAddr = address.replace(/^@/, '');
+  const cleanAddr = address.charCodeAt(0) === 64 ? address.slice(1) : address;
   const isDeleted = isDeletedSentinelAddress(cleanAddr);
-  const identity = isDeleted ? undefined : (getIdentity(cleanAddr) ?? getIdentity(address));
-  const kindClass = identity?.kind === 'agent' ? 'agent' : 'human';
-  const px = SIZE_PX[size];
-  const src = getAvatarDataUri(identity?.address || cleanAddr || address);
-
   const hasCustomClick = typeof onClick === 'function';
   const canOpenPopover =
     !hasCustomClick &&
@@ -51,37 +45,47 @@ export function Avatar({
     !address.startsWith('thread.') &&
     !cleanAddr.startsWith('project:') &&
     !address.startsWith('project:');
+
+  const { resolvedAddress, kind, isPopoverOpen } = useStudioSelector((s) => {
+    const identity = isDeleted ? undefined : (s.getIdentity(cleanAddr) ?? s.getIdentity(address));
+    return {
+      resolvedAddress: identity?.address || cleanAddr || address,
+      kind: identity?.kind === 'agent' ? 'agent' : 'human',
+      isPopoverOpen: canOpenPopover && s.identityPopover?.address === cleanAddr,
+    };
+  }, shallowEqual);
+  const { setIdentityPopover } = useStudioActions();
+
+  const px = SIZE_PX[size];
+  const src = getAvatarSvgDataUri(resolvedAddress);
   const interactive = hasCustomClick || canOpenPopover;
-  const isPopoverOpen = canOpenPopover && identityPopover?.address === cleanAddr;
 
   const cls = [
     'gl-avatar',
-    kindClass,
-    size,
-    interactive ? 'is-clickable' : undefined,
-    isPopoverOpen ? 'is-popover-open' : undefined,
-    className,
+    `gl-avatar-${size}`,
+    kind,
+    isDeleted ? 'is-deleted' : '',
+    interactive ? 'is-interactive' : '',
+    isPopoverOpen ? 'is-popover-open' : '',
+    className ?? '',
   ]
     .filter(Boolean)
     .join(' ');
 
   const togglePopover = (target: HTMLElement): void => {
-    const rect = target.getBoundingClientRect();
-    const isSameAnchor =
-      identityPopover?.address === cleanAddr &&
-      Math.abs(identityPopover.anchorRect.top - rect.top) < 2 &&
-      Math.abs(identityPopover.anchorRect.left - rect.left) < 2;
-    if (isSameAnchor) {
+    if (!canOpenPopover) return;
+    if (isPopoverOpen) {
       setIdentityPopover(null);
       return;
     }
+    const r = target.getBoundingClientRect();
     setIdentityPopover({
       address: cleanAddr,
       anchorRect: {
-        top: rect.top,
-        left: rect.left,
-        bottom: rect.bottom,
-        right: rect.right,
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
       },
     });
   };
@@ -91,21 +95,17 @@ export function Avatar({
       onClick(e);
       return;
     }
-    if (!canOpenPopover) return;
-    e.preventDefault();
-    e.stopPropagation();
-    togglePopover(e.currentTarget);
+    if (canOpenPopover) {
+      e.stopPropagation();
+      togglePopover(e.currentTarget);
+    }
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLImageElement>): void => {
-    if (!interactive) return;
+    if (!canOpenPopover) return;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       e.stopPropagation();
-      if (hasCustomClick) {
-        e.currentTarget.click();
-        return;
-      }
       togglePopover(e.currentTarget);
     }
   };
@@ -117,18 +117,19 @@ export function Avatar({
 
   return (
     <img
-      className={cls}
       src={src}
+      alt={alt ?? visibleLabel}
+      title={title ?? (isDeleted ? '已删除账号' : visibleLabel)}
       width={px}
       height={px}
-      decoding="sync"
-      alt={alt ?? visibleLabel}
-      title={title ?? alt ?? visibleLabel}
-      data-identity-addr={canOpenPopover ? cleanAddr : undefined}
+      className={cls}
+      draggable={false}
       role={interactive ? 'button' : undefined}
       tabIndex={interactive ? 0 : undefined}
+      aria-haspopup={canOpenPopover ? 'dialog' : undefined}
+      aria-expanded={canOpenPopover ? isPopoverOpen : undefined}
       onClick={interactive ? handleClick : undefined}
-      onKeyDown={interactive ? handleKeyDown : undefined}
+      onKeyDown={canOpenPopover ? handleKeyDown : undefined}
     />
   );
-}
+});

@@ -1,190 +1,91 @@
-@use '@carbon/react/scss/breakpoint' as *;
-@use '@carbon/react/scss/motion' as *;
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 
-/* ==========================================================================
-   Chobits Studio — Cronjobs & URL Event Pollers (Carbon v11)
-   ========================================================================== */
+// Chobits Studio — Cronjobs & URL Event Pollers (Carbon v11)
 
-.cb-cron-list {
+@mixin col($gap: 0) {
   display: flex;
   flex-direction: column;
-  gap: $spacing-05;
+  @if $gap != 0 { gap: $gap; }
 }
 
-.cb-cron-card {
+@mixin row($gap: $spacing-03, $align: center, $wrap: wrap) {
   display: flex;
-  flex-direction: column;
-  gap: $spacing-04;
-  padding: $spacing-05;
+  align-items: $align;
+  gap: $gap;
+  @if $wrap != nowrap { flex-wrap: $wrap; }
+}
+
+.cb-cron-list { @include col($spacing-05); }
+.cb-cron-card { @include col($spacing-04); padding: $spacing-05; border: 1px solid var(--cds-border-subtle-01); }
+.cb-cron-card-head { @include row($spacing-04, flex-start); justify-content: space-between; }
+.cb-cron-title-col { @include col($spacing-02); min-width: 0; flex: 1; }
+.cb-cron-title-row, .cb-cron-actions-group { @include row($spacing-03); }
+.cb-cron-head-controls { @include row($spacing-04); }
+
+.cb-cron-title, .cb-cron-desc, .cb-cron-history-title, .cb-cron-modal-section-title { margin: 0; }
+.cb-cron-title { @include type.type-style('heading-03'); color: var(--cds-text-primary); }
+.cb-cron-desc { @include type.type-style('body-compact-01'); color: var(--cds-text-secondary); }
+
+.cb-cron-meta-grid, .cb-cron-history-panel {
+  padding: $spacing-04;
+  background: var(--cds-layer-02);
   border: 1px solid var(--cds-border-subtle-01);
-}
-
-.cb-cron-card-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: $spacing-04;
-  flex-wrap: wrap;
-}
-
-.cb-cron-title-col {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-02;
-  min-width: 0;
-  flex: 1;
-}
-
-.cb-cron-title-row {
-  display: flex;
-  align-items: center;
-  gap: $spacing-03;
-  flex-wrap: wrap;
-}
-
-.cb-cron-title {
-  @include type.type-style('heading-03');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-cron-desc {
-  @include type.type-style('body-compact-01');
-  color: var(--cds-text-secondary);
-  margin: 0;
-}
-
-.cb-cron-head-controls {
-  display: flex;
-  align-items: center;
-  gap: $spacing-04;
-  flex-wrap: wrap;
 }
 
 .cb-cron-meta-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
   gap: $spacing-04;
-  padding: $spacing-04;
-  background: var(--cds-layer-02);
-  border: 1px solid var(--cds-border-subtle-01);
 }
 
-.cb-cron-meta-item {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-01;
-  min-width: 0;
-}
+.cb-cron-meta-item, .cb-cron-sidebar-item-info { @include col($spacing-01); min-width: 0; }
+.cb-cron-meta-label { @include type.type-style('label-01'); color: var(--cds-text-helper); }
 
-.cb-cron-meta-label {
-  @include type.type-style('label-01');
-  color: var(--cds-text-helper);
-}
+.cb-cron-meta-value, .cb-cron-meta-mono { color: var(--cds-text-primary); overflow-wrap: anywhere; }
+.cb-cron-meta-value { @include type.type-style('body-compact-01'); }
+.cb-cron-meta-mono { @include type.type-style('code-01'); }
 
-.cb-cron-meta-value {
-  @include type.type-style('body-compact-01');
-  color: var(--cds-text-primary);
-  overflow-wrap: anywhere;
-}
-
-.cb-cron-meta-mono {
-  @include type.type-style('code-01');
-  color: var(--cds-text-primary);
-  overflow-wrap: anywhere;
-}
-
-.cb-cron-prompt-box {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-02;
+.cb-cron-prompt-box, .cb-cron-error-banner {
   padding: $spacing-03 $spacing-04;
   background: var(--cds-layer-02);
-  border-inline-start: 3px solid var(--cds-border-interactive);
 }
 
-.cb-cron-prompt-text {
+.cb-cron-prompt-box { @include col($spacing-02); border-inline-start: 3px solid var(--cds-border-interactive); }
+
+.cb-cron-prompt-text, .cb-cron-history-preview {
   @include type.type-style('code-01');
-  color: var(--cds-text-primary);
-  margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 7.5rem;
   overflow-y: auto;
 }
+.cb-cron-prompt-text { color: var(--cds-text-primary); margin: 0; max-height: 7.5rem; }
 
 .cb-cron-error-banner {
   @include type.type-style('code-01');
   color: var(--cds-support-error);
-  padding: $spacing-03 $spacing-04;
-  background: var(--cds-layer-02);
   border-inline-start: 3px solid var(--cds-support-error);
   overflow-wrap: anywhere;
 }
 
 .cb-cron-actions-bar {
-  display: flex;
-  align-items: center;
+  @include row($spacing-03);
   justify-content: space-between;
-  gap: $spacing-03;
-  flex-wrap: wrap;
   padding-top: $spacing-03;
   border-top: 1px solid var(--cds-border-subtle-01);
 }
 
-.cb-cron-actions-group {
-  display: flex;
-  align-items: center;
-  gap: $spacing-03;
-  flex-wrap: wrap;
-}
+.cb-cron-history-panel { @include col($spacing-03); }
+.cb-cron-history-title { @include type.type-style('heading-01'); color: var(--cds-text-primary); }
+.cb-cron-history-preview { color: var(--cds-text-helper); margin-top: $spacing-01; max-height: 4.5rem; }
 
-.cb-cron-history-panel {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-03;
-  padding: $spacing-04;
-  background: var(--cds-layer-02);
-  border: 1px solid var(--cds-border-subtle-01);
-}
-
-.cb-cron-history-title {
-  @include type.type-style('heading-01');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-cron-history-preview {
-  @include type.type-style('code-01');
-  color: var(--cds-text-helper);
-  margin-top: $spacing-01;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  max-height: 4.5rem;
-  overflow-y: auto;
-}
-
-/* Modal form layout */
-
-.cb-cron-modal-body {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-06;
-  padding: $spacing-05 $spacing-06 $spacing-07;
-}
-
-.cb-cron-modal-section {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-04;
-}
+// Modal form & sidebar list
+.cb-cron-modal-body { @include col($spacing-06); padding: $spacing-05 $spacing-06 $spacing-07; }
+.cb-cron-modal-section { @include col($spacing-04); }
 
 .cb-cron-modal-section-title {
   @include type.type-style('heading-02');
   color: var(--cds-text-primary);
-  margin: 0;
   padding-bottom: $spacing-02;
   border-bottom: 1px solid var(--cds-border-subtle-01);
 }
@@ -196,44 +97,20 @@
   align-items: start;
 }
 
-.cb-cron-sidebar-list {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-02;
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
+.cb-cron-sidebar-list { @include col($spacing-02); list-style: none; padding: 0; margin: 0; }
 
 .cb-cron-sidebar-item {
-  display: flex;
-  align-items: center;
+  @include row($spacing-02, center, nowrap);
   justify-content: space-between;
-  gap: $spacing-02;
   padding: $spacing-02 $spacing-03;
   background: var(--cds-layer-02);
   border: 1px solid var(--cds-border-subtle-01);
 }
 
-.cb-cron-sidebar-item-info {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-01;
-  min-width: 0;
-}
-
-.cb-cron-sidebar-item-name {
-  @include type.type-style('heading-01');
-  color: var(--cds-text-primary);
+.cb-cron-sidebar-item-name, .cb-cron-sidebar-item-sub {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-.cb-cron-sidebar-item-sub {
-  @include type.type-style('code-01');
-  color: var(--cds-text-helper);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.cb-cron-sidebar-item-name { @include type.type-style('heading-01'); color: var(--cds-text-primary); }
+.cb-cron-sidebar-item-sub { @include type.type-style('code-01'); color: var(--cds-text-helper); }

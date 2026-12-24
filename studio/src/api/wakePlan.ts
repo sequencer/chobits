@@ -1,230 +1,96 @@
 import type { Identity, Thread, WakeEntry, WakePlan } from '../types/models';
 
+const LEADING_AT_RE = /^@+/;
 const IDENT_CHAR_RE = /[A-Za-z0-9._~-]/;
 const NAME_CONT_RE = /[A-Za-z0-9_~-]/;
+const FENCED_CODE_RE = /```[\s\S]*?```/g;
+const INLINE_CODE_RE = /`[^`]*`/g;
 
 export interface ParsedIdentityAddress {
-  canonical: string;
-  name: string;
-  uuid: string | null;
-  site: string;
-  shortAtSite: string;
+  canonical: string; name: string; uuid: string | null; site: string; shortAtSite: string;
 }
 
-/**
- * Parse a canonical v2 `<name>@<site>~<id>` (or legacy `<name>~<id>@<site>` / `<name>@<site>`) identity address.
- */
+const splitTilde = (v: string): [string, string | null] => {
+  const idx = v.indexOf('~');
+  return idx === -1 ? [v, null] : [v.slice(0, idx), v.slice(idx + 1) || null];
+};
+
 export function parseIdentityAddress(raw: string): ParsedIdentityAddress {
-  const canonical = raw.trim().replace(/^@+/, '');
+  const canonical = raw.trim().replace(LEADING_AT_RE, '');
   const atIdx = canonical.indexOf('@');
   if (atIdx === -1) {
-    const tildeIdx = canonical.indexOf('~');
-    const name = tildeIdx === -1 ? canonical : canonical.slice(0, tildeIdx);
-    const maybeUuid = tildeIdx === -1 ? '' : canonical.slice(tildeIdx + 1);
-    return {
-      canonical,
-      name,
-      uuid: maybeUuid.length > 0 ? maybeUuid : null,
-      site: '',
-      shortAtSite: name,
-    };
+    const [name, uuid] = splitTilde(canonical);
+    return { canonical, name, uuid, site: '', shortAtSite: name };
   }
-  const local = canonical.slice(0, atIdx);
-  const rest = canonical.slice(atIdx + 1);
-  const restTildeIdx = rest.indexOf('~');
-  if (restTildeIdx !== -1) {
-    const site = rest.slice(0, restTildeIdx);
-    const maybeUuid = rest.slice(restTildeIdx + 1);
-    const uuid = maybeUuid.length > 0 ? maybeUuid : null;
-    const shortAtSite = site ? `${local}@${site}` : local;
-    return {
-      canonical,
-      name: local,
-      uuid,
-      site,
-      shortAtSite,
-    };
-  }
-  const localTildeIdx = local.indexOf('~');
-  const name = localTildeIdx === -1 ? local : local.slice(0, localTildeIdx);
-  const maybeUuid = localTildeIdx === -1 ? '' : local.slice(localTildeIdx + 1);
-  const uuid = maybeUuid.length > 0 ? maybeUuid : null;
-  const shortAtSite = rest ? `${name}@${rest}` : name;
-  return {
-    canonical,
-    name,
-    uuid,
-    site: rest,
-    shortAtSite,
-  };
+  const local = canonical.slice(0, atIdx), rest = canonical.slice(atIdx + 1);
+  const hasRestTilde = rest.includes('~');
+  const [name, localUuid] = hasRestTilde ? [local, null] : splitTilde(local);
+  const [site, restUuid] = hasRestTilde ? splitTilde(rest) : [rest, null];
+  return { canonical, name, uuid: hasRestTilde ? restUuid : localUuid, site, shortAtSite: site ? `${name}@${site}` : name };
 }
 
-/**
- * Returns true if `raw` is a v2 deleted-account sentinel (`deleted@<site>~<deleted_uuid>`).
- */
 export function isDeletedSentinelAddress(raw: string): boolean {
-  const parsed = parseIdentityAddress(raw);
-  return (
-    parsed.name.toLowerCase() === 'deleted' &&
-    parsed.site.length > 0 &&
-    parsed.uuid !== null
-  );
+  const p = parseIdentityAddress(raw);
+  return p.name.toLowerCase() === 'deleted' && p.site.length > 0 && p.uuid !== null;
 }
 
-function isValidAfterToken(rest: string, len: number): boolean {
-  if (len >= rest.length) return true;
-  const next = rest[len];
-  if (!next) return true;
-  if (next === '@') return false;
-  if (NAME_CONT_RE.test(next)) return false;
-  if (next === '.') {
-    const afterDot = rest[len + 1];
-    if (afterDot && NAME_CONT_RE.test(afterDot)) {
-      return false;
-    }
-  }
-  return true;
-}
+interface Candidate { id: Identity; val: string; lower: string; }
 
-/**
- * Extract deduplicated identity addresses mentioned in markdown text.
- * Ignores fenced code blocks and inline code spans.
- * Matches `@name@site` (longest/exact first) and shorthand `@name` safely.
- */
 export function extractMentions(text: string, identities: Identity[]): string[] {
-  if (!text || identities.length === 0) return [];
+  if (!text || !text.includes('@') || identities.length === 0) return [];
+  const stripped = text.includes('`') ? text.replace(FENCED_CODE_RE, ' ').replace(INLINE_CODE_RE, ' ') : text;
+  if (!stripped.includes('@')) return [];
 
-  const stripped = text
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`]*`/g, ' ');
-
-  const byAddress = [...identities].sort((a, b) => b.address.length - a.address.length);
-  const byShortAtSite = identities
-    .map((id) => {
-      const parsed = parseIdentityAddress(id.address);
-      const shortAtSite = parsed.site ? `${parsed.name}@${parsed.site}` : parsed.name;
-      return { id, shortAtSite };
-    })
-    .filter((entry) => entry.shortAtSite.length > 0)
-    .sort((a, b) => b.shortAtSite.length - a.shortAtSite.length);
-
-  const byNameEntries: { id: Identity; name: string }[] = [];
+  const byAddress: Candidate[] = [], byShort: Candidate[] = [], byName: Candidate[] = [];
+  const push = (list: Candidate[], id: Identity, val: string) => list.push({ id, val, lower: val.toLowerCase() });
   for (const id of identities) {
+    push(byAddress, id, id.address);
     const parsed = parseIdentityAddress(id.address);
-    if (id.name) {
-      byNameEntries.push({ id, name: id.name });
-    }
-    if (parsed.name && parsed.name !== id.name) {
-      byNameEntries.push({ id, name: parsed.name });
-    }
+    const short = parsed.site ? `${parsed.name}@${parsed.site}` : parsed.name;
+    if (short) push(byShort, id, short);
+    if (id.name) push(byName, id, id.name);
+    if (parsed.name && parsed.name !== id.name) push(byName, id, parsed.name);
   }
-  byNameEntries.sort((a, b) => b.name.length - a.name.length);
+
+  const tiers = [byAddress, byShort, byName];
+  let maxLen = 0;
+  for (const tier of tiers) {
+    tier.sort((a, b) => b.val.length - a.val.length);
+    if (tier[0] && tier[0].val.length > maxLen) maxLen = tier[0].val.length;
+  }
 
   const found: string[] = [];
   const seen = new Set<string>();
+  for (let i = stripped.indexOf('@'); i !== -1; ) {
+    const prev = i > 0 ? stripped[i - 1] : undefined;
+    if (prev && (prev === '@' || IDENT_CHAR_RE.test(prev))) { i = stripped.indexOf('@', i + 1); continue; }
 
-  for (let i = 0; i < stripped.length; i++) {
-    if (stripped[i] !== '@') continue;
-    if (i > 0) {
-      const prev = stripped[i - 1];
-      if (prev && (prev === '@' || IDENT_CHAR_RE.test(prev))) {
-        continue;
-      }
-    }
-
-    const rest = stripped.slice(i + 1);
-    const restLower = rest.toLowerCase();
-    let matched: Identity | undefined;
-    let matchedLen = 0;
-
-    // 1. Exact @name~uuid@site or @name@site match (longest first)
-    for (const id of byAddress) {
-      if (rest.startsWith(id.address) && isValidAfterToken(rest, id.address.length)) {
-        matched = id;
-        matchedLen = id.address.length;
-        break;
-      }
-    }
-
-    // 2. Case-insensitive @name~uuid@site or @name@site fallback
-    if (!matched) {
-      for (const id of byAddress) {
-        const addrLower = id.address.toLowerCase();
-        if (restLower.startsWith(addrLower) && isValidAfterToken(rest, id.address.length)) {
-          matched = id;
-          matchedLen = id.address.length;
-          break;
+    const start = i + 1;
+    const slice = stripped.slice(start, start + maxLen);
+    const sliceLower = slice.toLowerCase();
+    let matched: Candidate | undefined;
+    outer: for (const tier of tiers) {
+      for (const ci of [false, true]) {
+        for (const c of tier) {
+          if (!(ci ? sliceLower.startsWith(c.lower) : slice.startsWith(c.val))) continue;
+          const endIdx = start + c.val.length, next = stripped[endIdx];
+          if (!next || (next !== '@' && !NAME_CONT_RE.test(next) && !(next === '.' && stripped[endIdx + 1] && NAME_CONT_RE.test(stripped[endIdx + 1]!)))) {
+            matched = c;
+            break outer;
+          }
         }
       }
     }
-
-    // 3. Exact @name@site shortAtSite fallback
-    if (!matched) {
-      for (const entry of byShortAtSite) {
-        if (
-          rest.startsWith(entry.shortAtSite) &&
-          isValidAfterToken(rest, entry.shortAtSite.length)
-        ) {
-          matched = entry.id;
-          matchedLen = entry.shortAtSite.length;
-          break;
-        }
-      }
-    }
-
-    // 4. Case-insensitive @name@site shortAtSite fallback
-    if (!matched) {
-      for (const entry of byShortAtSite) {
-        const shortLower = entry.shortAtSite.toLowerCase();
-        if (
-          restLower.startsWith(shortLower) &&
-          isValidAfterToken(rest, entry.shortAtSite.length)
-        ) {
-          matched = entry.id;
-          matchedLen = entry.shortAtSite.length;
-          break;
-        }
-      }
-    }
-
-    // 5. Exact shorthand @name match (longest first)
-    if (!matched) {
-      for (const entry of byNameEntries) {
-        if (rest.startsWith(entry.name) && isValidAfterToken(rest, entry.name.length)) {
-          matched = entry.id;
-          matchedLen = entry.name.length;
-          break;
-        }
-      }
-    }
-
-    // 6. Case-insensitive shorthand @name fallback
-    if (!matched) {
-      for (const entry of byNameEntries) {
-        const nameLower = entry.name.toLowerCase();
-        if (restLower.startsWith(nameLower) && isValidAfterToken(rest, entry.name.length)) {
-          matched = entry.id;
-          matchedLen = entry.name.length;
-          break;
-        }
-      }
-    }
-
     if (matched) {
-      if (!seen.has(matched.address)) {
-        seen.add(matched.address);
-        found.push(matched.address);
-      }
-      i += matchedLen;
+      if (!seen.has(matched.id.address)) { seen.add(matched.id.address); found.push(matched.id.address); }
+      i = stripped.indexOf('@', start + matched.val.length);
+    } else {
+      i = stripped.indexOf('@', start);
     }
   }
-
   return found;
 }
 
-/**
- * Compute which agents and humans will be woken/notified by posting `draftText`.
- */
 export function computeWakePlan(
   thread: Thread,
   draftText: string,
@@ -232,51 +98,28 @@ export function computeWakePlan(
   identities: Identity[],
   skippedMap?: Record<string, boolean>,
 ): WakePlan {
-  const byAddr = new Map<string, Identity>();
-  for (const id of identities) {
-    byAddr.set(id.address, id);
+  const byAddr = new Map(identities.map((id) => [id.address, id]));
+  const agents: WakeEntry[] = [], humans: WakeEntry[] = [];
+  const seenAgents = new Set<string>(), seenHumans = new Set<string>();
+
+  const add = (addr: string, id: Identity, reason: WakeEntry['reason']) => {
+    const isAgent = id.kind === 'agent', seen = isAgent ? seenAgents : seenHumans;
+    if (seen.has(addr)) return;
+    seen.add(addr);
+    (isAgent ? agents : humans).push({ address: addr, reason, skipped: Boolean(skippedMap?.[addr]) });
+  };
+
+  for (const addr of extractMentions(draftText, identities)) {
+    const id = addr === authorAddress ? undefined : byAddr.get(addr);
+    if (id && !id.archived) add(addr, id, 'mention');
   }
-
-  const mentions = extractMentions(draftText, identities);
-  const agents: WakeEntry[] = [];
-  const humans: WakeEntry[] = [];
-  const seenAgents = new Set<string>();
-  const seenHumans = new Set<string>();
-
-  for (const addr of mentions) {
-    if (addr === authorAddress) continue;
-    const id = byAddr.get(addr);
+  for (const p of thread.participants) {
+    const id = !p.subscribed || p.address === authorAddress ? undefined : byAddr.get(p.address);
     if (!id || id.archived) continue;
-    const skipped = Boolean(skippedMap?.[addr]);
     if (id.kind === 'agent') {
-      if (!seenAgents.has(addr)) {
-        seenAgents.add(addr);
-        agents.push({ address: addr, reason: 'mention', skipped });
-      }
-    } else if (!seenHumans.has(addr)) {
-      seenHumans.add(addr);
-      humans.push({ address: addr, reason: 'mention', skipped });
-    }
+      const policy = p.triggerPolicy as string | undefined;
+      if (policy === 'auto' || policy === 'free') add(p.address, id, 'auto-subscribe');
+    } else add(p.address, id, 'subscriber');
   }
-
-  for (const participant of thread.participants) {
-    if (!participant.subscribed) continue;
-    if (participant.address === authorAddress) continue;
-    const id = byAddr.get(participant.address);
-    if (!id || id.archived) continue;
-    const skipped = Boolean(skippedMap?.[participant.address]);
-
-    if (id.kind === 'agent') {
-      const policy = participant.triggerPolicy as string | undefined;
-      if ((policy === 'auto' || policy === 'free') && !seenAgents.has(participant.address)) {
-        seenAgents.add(participant.address);
-        agents.push({ address: participant.address, reason: 'auto-subscribe', skipped });
-      }
-    } else if (!seenHumans.has(participant.address)) {
-      seenHumans.add(participant.address);
-      humans.push({ address: participant.address, reason: 'subscriber', skipped });
-    }
-  }
-
   return { agents, humans };
 }

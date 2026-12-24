@@ -1,51 +1,19 @@
 import type { StudioBootstrapResponse } from '../api/httpClient';
 import { parseIdentityAddress } from '../api/wakePlan';
 import {
-  INITIAL_APPROVAL_HISTORY,
-  INITIAL_FILES_BY_THREAD,
-  INITIAL_GIT_BY_THREAD,
-  INITIAL_IDENTITIES,
-  INITIAL_MAIL_GATE_POLICY,
-  INITIAL_MAIL_HOLDS,
-  INITIAL_PROJECTS,
-  INITIAL_RESOURCE_SHARES,
-  INITIAL_SITES,
-  INITIAL_THREADS,
-  INITIAL_USER_PINNED_THREADS,
-  INITIAL_USER_THREAD_DRAFTS,
-  INITIAL_WIKI_BY_PROJECT,
-  INITIAL_WORKER_RESOURCES,
+  INITIAL_APPROVAL_HISTORY, INITIAL_FILES_BY_THREAD, INITIAL_GIT_BY_THREAD, INITIAL_IDENTITIES,
+  INITIAL_MAIL_GATE_POLICY, INITIAL_MAIL_HOLDS, INITIAL_PROJECTS, INITIAL_RESOURCE_SHARES,
+  INITIAL_SITES, INITIAL_THREADS, INITIAL_USER_PINNED_THREADS, INITIAL_USER_THREAD_DRAFTS,
+  INITIAL_WIKI_BY_PROJECT, INITIAL_WORKER_RESOURCES,
 } from '../__tests__/fixtures';
 import type {
-  ApprovalHistoryItem,
-  Cronjob,
-  CronjobRun,
-  Identity,
-  MailGateHold,
-  MailGatePolicy,
-  NewThreadDraft,
-  Project,
-  ProjectWikiPage,
-  ResourceShare,
-  SecretAccessLog,
-  SecretLease,
-  SiteInfo,
-  StudioTeam,
-  Thread,
-  ThreadRunFrame,
-  ThreadRunItem,
-  UserPreferences,
-  UserSecret,
-  WorkerAccountSlot,
-  WorkerLoginSession,
-  WorkerResource,
-  WorkspaceFile,
-  WorkspaceGitRepo,
+  ApprovalHistoryItem, Cronjob, CronjobRun, Identity, MailGateHold, MailGatePolicy, NewThreadDraft,
+  Project, ProjectWikiPage, ResourceShare, SecretAccessLog, SecretLease, SiteInfo, StudioTeam, Thread,
+  ThreadRunFrame, ThreadRunItem, UserPreferences, UserSecret, WorkerAccountSlot, WorkerLoginSession,
+  WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
 
-export type DemoAuthMode =
-  | { kind: 'ok' }
-  | { kind: 'unmapped'; issuer: string; subject: string };
+export type DemoAuthMode = { kind: 'ok' } | { kind: 'unmapped'; issuer: string; subject: string };
 
 export interface DemoWorldState {
   bootId: string;
@@ -80,53 +48,35 @@ export interface DemoWorldState {
   loginSessions: Record<string, WorkerLoginSession>;
 }
 
-function deepClone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
-}
+const DEFAULT_PREFS: UserPreferences = { theme: 'light', locale: 'zh-CN', editorWordWrap: false, compareSideBySide: true };
 
 export function sameDemoIdentity(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
-  const pa = parseIdentityAddress(a);
-  const pb = parseIdentityAddress(b);
-  return (
-    pa.shortAtSite.toLowerCase() === pb.shortAtSite.toLowerCase() &&
-    pa.shortAtSite.includes('@')
-  );
+  const pa = parseIdentityAddress(a).shortAtSite.toLowerCase();
+  return pa.includes('@') && pa === parseIdentityAddress(b).shortAtSite.toLowerCase();
 }
 
 function buildRunFramesForEvents(run: ThreadRunItem): ThreadRunFrame[] {
-  const frames: ThreadRunFrame[] = [
-    {
-      frameSeq: 1,
-      createdAt: run.startedAt,
-      rawJson: JSON.stringify({
-        event: 'init',
-        conversation_id: run.sessionId ?? `sess-${run.runId}`,
-        init: {
-          cwd: `/var/lib/chobits/workspaces/${run.runId}`,
-          harness: run.harness ?? 'codex',
-        },
-      }),
-    },
-  ];
-
+  const frames: ThreadRunFrame[] = [{
+    frameSeq: 1,
+    createdAt: run.startedAt,
+    rawJson: JSON.stringify({
+      event: 'init',
+      conversation_id: run.sessionId ?? `sess-${run.runId}`,
+      init: { cwd: `/var/lib/chobits/workspaces/${run.runId}`, harness: run.harness ?? 'codex' },
+    }),
+  }];
   let seq = 2;
   run.events.forEach((ev, idx) => {
-    const stepType =
-      ev.kind === 'thought'
-        ? 'thought'
-        : ev.kind === 'response'
-          ? 'agent_response'
-          : 'tool';
+    const stepType = ev.kind === 'thought' ? 'thought' : ev.kind === 'response' ? 'agent_response' : 'tool';
     frames.push({
       frameSeq: seq++,
       createdAt: ev.time,
       rawJson: JSON.stringify({
         event: 'step_update',
         step_update: {
-          step_index: idx + 1,
-          step_type: stepType,
+          step_index: idx + 1, step_type: stepType,
           state: ev.status === 'running' ? 'running' : ev.status === 'error' ? 'failed' : 'completed',
           duration_seconds: ev.durationMs ? ev.durationMs / 1000 : 1.35 + idx * 0.6,
           ...(stepType === 'tool' ? { tool_name: ev.label, detail: ev.detail } : {}),
@@ -136,7 +86,6 @@ function buildRunFramesForEvents(run: ThreadRunItem): ThreadRunFrame[] {
       }),
     });
   });
-
   if (run.status === 'completed' && run.summary) {
     frames.push({
       frameSeq: seq++,
@@ -144,11 +93,8 @@ function buildRunFramesForEvents(run: ThreadRunItem): ThreadRunFrame[] {
       rawJson: JSON.stringify({
         event: 'step_update',
         step_update: {
-          step_index: run.events.length + 1,
-          step_type: 'agent_response',
-          state: 'completed',
-          duration_seconds: 1.8,
-          response: run.summary,
+          step_index: run.events.length + 1, step_type: 'agent_response', state: 'completed',
+          duration_seconds: 1.8, response: run.summary,
           usage: {
             input_tokens: run.usage?.inputTokens ?? 18_420,
             cached_input_tokens: run.usage?.cachedInputTokens ?? 11_200,
@@ -158,440 +104,195 @@ function buildRunFramesForEvents(run: ThreadRunItem): ThreadRunFrame[] {
       }),
     });
   }
-
   return frames;
 }
 
-function enrichSeedThreads(
-  threads: Thread[],
-  identities: readonly Identity[],
-): Thread[] {
+function enrichSeedThreads(threads: Thread[], identities: readonly Identity[]): Thread[] {
   return threads.map((thread) => ({
     ...thread,
     items: thread.items.map((item, idx) => {
       if (item.type !== 'run') return item;
       const agentId = identities.find((id) => sameDemoIdentity(id.address, item.agent));
       const harness = item.harness ?? agentId?.harness ?? 'codex';
-      const contextLimit = agentId?.contextWindow ?? 200_000;
-      const turnId = item.turnId ?? `turn-${thread.iid}-${item.runId}`;
-      const attemptId = item.attemptId ?? `att-${item.runId}-1`;
       const inputTokens = 16_800 + idx * 2_150;
-      const cachedInputTokens = Math.round(inputTokens * 0.62);
       const outputTokens = item.status === 'running' ? 680 : 1_420 + (idx % 4) * 380;
-      const reasoningTokens = 540 + (idx % 3) * 290;
       const enriched: ThreadRunItem = {
         ...item,
-        turnId,
-        attemptId,
+        turnId: item.turnId ?? `turn-${thread.iid}-${item.runId}`,
+        attemptId: item.attemptId ?? `att-${item.runId}-1`,
         harness,
         workerId: item.workerId ?? agentId?.workerAddress ?? 'codex-runner@laptop',
         sessionId: item.sessionId ?? `sess-${thread.id}-${agentId?.name ?? 'agent'}`,
-        deliveryStage:
-          item.status === 'running' ? (item.deliveryStage ?? 'running') : undefined,
+        deliveryStage: item.status === 'running' ? (item.deliveryStage ?? 'running') : undefined,
         usage: item.usage ?? {
-          inputTokens,
-          cachedInputTokens,
-          outputTokens,
-          reasoningTokens,
-          contextUsedTokens: inputTokens + outputTokens,
-          contextLimitTokens: contextLimit,
-          costUsd: Number(((inputTokens * 0.0000025 + outputTokens * 0.000012)).toFixed(4)),
+          inputTokens, cachedInputTokens: Math.round(inputTokens * 0.62), outputTokens,
+          reasoningTokens: 540 + (idx % 3) * 290, contextUsedTokens: inputTokens + outputTokens,
+          contextLimitTokens: agentId?.contextWindow ?? 200_000,
+          costUsd: Number((inputTokens * 0.0000025 + outputTokens * 0.000012).toFixed(4)),
           tokensPerSec: harness === 'codex' ? 94.2 : 68.5,
         },
       };
-      const rawFrames =
-        enriched.rawFrames && enriched.rawFrames.length > 0
-          ? enriched.rawFrames
-          : buildRunFramesForEvents(enriched);
-      return {
-        ...enriched,
-        rawFrames,
-        lastFrameSeq: rawFrames[rawFrames.length - 1]?.frameSeq ?? 1,
-      };
+      const rawFrames = enriched.rawFrames?.length ? enriched.rawFrames : buildRunFramesForEvents(enriched);
+      return { ...enriched, rawFrames, lastFrameSeq: rawFrames[rawFrames.length - 1]?.frameSeq ?? 1 };
     }),
   }));
 }
 
-function deriveFoldersByThread(
-  filesByThread: Record<string, WorkspaceFile[]>,
-): Record<string, string[]> {
+function deriveFoldersByThread(filesByThread: Record<string, WorkspaceFile[]>): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   for (const [threadId, files] of Object.entries(filesByThread)) {
     const set = new Set<string>();
     for (const file of files) {
       const parts = file.path.split('/').filter(Boolean);
-      let acc = '';
-      for (let i = 0; i < parts.length - 1; i += 1) {
-        acc = acc ? `${acc}/${parts[i]}` : parts[i]!;
-        set.add(acc);
-      }
+      for (let i = 0, acc = ''; i < parts.length - 1; i += 1) set.add((acc = acc ? `${acc}/${parts[i]}` : parts[i]!));
     }
     out[threadId] = [...set].sort();
   }
   return out;
 }
 
+const mkTeam = (
+  id: string, siteId: string, name: string, description: string, creatorAddress: string,
+  members: [string, 'admin' | 'member', string][], canManage: boolean, createdAt: string, updatedAt: string,
+): StudioTeam => ({
+  id, siteId, name, description, creatorAddress,
+  members: members.map(([address, role, addedAt]) => ({ address, role, addedAt })),
+  canManage, createdAt, updatedAt,
+});
+
 const DEMO_INITIAL_TEAMS: StudioTeam[] = [
-  {
-    id: 'team-rtl-verify',
-    siteId: 'laptop',
-    name: 'AXI & Verilator 硬件验证组',
-    description: '共享本地 Codex Pro 与北京机房委托的 1TB Verilator Claude 算力槽位。',
-    creatorAddress: 'alice@laptop',
-    members: [
-      { address: 'alice@laptop', role: 'admin', addedAt: '2026-12-20T09:00:00Z' },
-      { address: 'bob@laptop', role: 'member', addedAt: '2026-12-20T09:05:00Z' },
-    ],
-    canManage: true,
-    createdAt: '2026-12-20T09:00:00Z',
-    updatedAt: '2026-12-22T14:20:00Z',
-  },
-  {
-    id: 'team-fed-sec',
-    siteId: 'laptop',
-    name: 'SPIFFE 联邦与 OpenBao 核心组',
-    description: '跨站点 Envelope v2 验签、mTLS 轮换与 OpenBao 门禁联调团队。',
-    creatorAddress: 'bob@laptop',
-    members: [
-      { address: 'bob@laptop', role: 'admin', addedAt: '2026-12-19T11:00:00Z' },
-      { address: 'alice@laptop', role: 'admin', addedAt: '2026-12-19T11:02:00Z' },
-    ],
-    canManage: true,
-    createdAt: '2026-12-19T11:00:00Z',
-    updatedAt: '2026-12-21T18:10:00Z',
-  },
-  {
-    id: 'team-idc-ops',
-    siteId: 'idc',
-    name: 'IDC 核心机房基础设施组',
-    description: '北京核心机房 Claude 算力集群与 HSM 安全飞地值守组。',
-    creatorAddress: 'carol@idc',
-    members: [
-      { address: 'carol@idc', role: 'admin', addedAt: '2026-12-18T08:00:00Z' },
-    ],
-    canManage: false,
-    createdAt: '2026-12-18T08:00:00Z',
-    updatedAt: '2026-12-21T10:00:00Z',
-  },
+  mkTeam('team-rtl-verify', 'laptop', 'AXI & Verilator 硬件验证组',
+    '共享本地 Codex Pro 与北京机房委托的 1TB Verilator Claude 算力槽位。', 'alice@laptop',
+    [['alice@laptop', 'admin', '2026-12-20T09:00:00Z'], ['bob@laptop', 'member', '2026-12-20T09:05:00Z']],
+    true, '2026-12-20T09:00:00Z', '2026-12-22T14:20:00Z'),
+  mkTeam('team-fed-sec', 'laptop', 'SPIFFE 联邦与 OpenBao 核心组',
+    '跨站点 Envelope v2 验签、mTLS 轮换与 OpenBao 门禁联调团队。', 'bob@laptop',
+    [['bob@laptop', 'admin', '2026-12-19T11:00:00Z'], ['alice@laptop', 'admin', '2026-12-19T11:02:00Z']],
+    true, '2026-12-19T11:00:00Z', '2026-12-21T18:10:00Z'),
+  mkTeam('team-idc-ops', 'idc', 'IDC 核心机房基础设施组',
+    '北京核心机房 Claude 算力集群与 HSM 安全飞地值守组。', 'carol@idc',
+    [['carol@idc', 'admin', '2026-12-18T08:00:00Z']],
+    false, '2026-12-18T08:00:00Z', '2026-12-21T10:00:00Z'),
 ];
+
+const mkSlot = (
+  id: string, resourceAddress: string, originSite: string, workerAddress: string,
+  harness: WorkerAccountSlot['harness'], ownerAddress: string, label: string,
+  health: WorkerAccountSlot['health'], remainingPct: number, resetAt: string, quotaHint: string,
+  localPolicy: WorkerAccountSlot['localPolicy'], viewerAccess: WorkerAccountSlot['viewerAccess'],
+  canManagePolicy: boolean, canLogout: boolean, createdAt: string, updatedAt: string,
+  extra?: Partial<WorkerAccountSlot>,
+): WorkerAccountSlot => ({
+  id, resourceAddress, originSite, workerAddress, harness, ownerAddress, custodianAddress: null,
+  label, health, remainingPct, resetAt, quotaHint, localPolicy, teamIds: [], externalPolicy: 'local_only',
+  delegations: [], activeTurnCount: 0, boundAgentCount: 1, viewerAccess, canManagePolicy, canLogout,
+  createdAt, updatedAt, ...extra,
+});
 
 const DEMO_INITIAL_WORKER_ACCOUNTS: WorkerAccountSlot[] = [
-  {
-    id: 'slot-codex-alice-pro',
-    resourceAddress: 'codex-runner:slot-alice-pro@laptop',
-    originSite: 'laptop',
-    workerAddress: 'codex-runner@laptop',
-    harness: 'codex',
-    ownerAddress: 'alice@laptop',
-    custodianAddress: null,
-    label: 'Codex Pro · RTL & Rust 主力槽',
-    health: 'ready',
-    remainingPct: 84,
-    resetAt: '2026-12-23T23:30:00Z',
-    quotaHint: '5h 窗口剩余 84% · 已授权硬件验证组直接使用',
-    localPolicy: 'allow_team',
-    teamIds: ['team-rtl-verify'],
-    externalPolicy: 'local_only',
-    delegations: [],
-    activeTurnCount: 0,
-    boundAgentCount: 1,
-    viewerAccess: 'allow',
-    canManagePolicy: true,
-    canLogout: true,
-    createdAt: '2026-12-18T10:00:00Z',
-    updatedAt: '2026-12-23T16:10:00Z',
-  },
-  {
-    id: 'slot-codex-alice-expired',
-    resourceAddress: 'codex-runner:slot-alice-lab@laptop',
-    originSite: 'laptop',
-    workerAddress: 'codex-runner@laptop',
-    harness: 'codex',
-    ownerAddress: 'alice@laptop',
-    custodianAddress: null,
-    label: 'Codex 备用账号 · OAuth 待重登（可体验安全连接向导）',
-    health: 'auth_expired',
-    remainingPct: 32,
-    resetAt: '2026-12-24T02:00:00Z',
-    quotaHint: 'CLI OAuth 令牌已过期 — 点击「重新登录」体验三步安全连接向导',
-    localPolicy: 'owner_only',
-    teamIds: [],
-    externalPolicy: 'local_only',
-    delegations: [],
-    activeTurnCount: 0,
-    boundAgentCount: 0,
-    viewerAccess: 'allow',
-    canManagePolicy: true,
-    canLogout: true,
-    createdAt: '2026-12-15T09:30:00Z',
-    updatedAt: '2026-12-23T11:40:00Z',
-  },
-  {
-    id: 'slot-opencode-bob-pool',
-    resourceAddress: 'opencode-runner:slot-bob-pool@laptop',
-    originSite: 'laptop',
-    workerAddress: 'opencode-runner@laptop',
-    harness: 'opencode',
-    ownerAddress: 'bob@laptop',
-    custodianAddress: null,
-    label: 'Qwen3-Coder 480B · Testbench 借用槽',
-    health: 'ready',
-    remainingPct: 67,
-    resetAt: '2026-12-24T00:00:00Z',
-    quotaHint: '今日额度剩余 67% · allow_borrow（触发 Mail Gate 审批借用）',
-    localPolicy: 'allow_borrow',
-    teamIds: [],
-    externalPolicy: 'local_only',
-    delegations: [],
-    activeTurnCount: 1,
-    boundAgentCount: 1,
-    viewerAccess: 'borrowable',
-    canManagePolicy: false,
-    canLogout: false,
-    createdAt: '2026-12-19T13:20:00Z',
-    updatedAt: '2026-12-23T16:15:00Z',
-  },
-  {
-    id: 'slot-claude-idc-delegated',
-    resourceAddress: 'claude-cluster:slot-idc-verilator@idc',
-    originSite: 'idc',
-    workerAddress: 'claude-cluster@idc',
-    harness: 'claude',
-    ownerAddress: 'carol@idc',
-    custodianAddress: 'alice@laptop',
-    label: 'Claude Max · 北京机房 64 核 Verilator 委托槽',
-    health: 'ready',
-    remainingPct: 76,
-    resetAt: '2026-12-23T22:00:00Z',
-    quotaHint: '跨站点 share_control 委托给 @alice@laptop 托管本地团队策略',
-    localPolicy: 'allow_team',
-    teamIds: ['team-rtl-verify'],
-    externalPolicy: 'share_control',
-    delegations: [
-      {
-        peerSiteId: 'laptop',
-        custodianAddress: 'alice@laptop',
-      },
-    ],
-    activeTurnCount: 0,
-    boundAgentCount: 1,
-    viewerAccess: 'allow',
-    canManagePolicy: true,
-    canLogout: false,
-    createdAt: '2026-12-17T15:00:00Z',
-    updatedAt: '2026-12-23T16:12:00Z',
-  },
-  {
-    id: 'slot-gemini-eu-h100',
-    resourceAddress: 'gemini-h100:slot-dave-fp8@eu-gpu',
-    originSite: 'eu-gpu',
-    workerAddress: 'gemini-h100@eu-gpu',
-    harness: 'omp',
-    ownerAddress: 'dave@eu-gpu',
-    custodianAddress: null,
-    label: 'Gemini 2.5 Pro · 欧洲 8×H100 性能剖析槽',
-    health: 'ready',
-    remainingPct: 91,
-    resetAt: '2026-12-24T04:00:00Z',
-    quotaHint: '1M 上下文窗口 · 跨站点调用由 @dave@eu-gpu 审批',
-    localPolicy: 'allow_borrow',
-    teamIds: [],
-    externalPolicy: 'local_only',
-    delegations: [],
-    activeTurnCount: 0,
-    boundAgentCount: 1,
-    viewerAccess: 'borrowable',
-    canManagePolicy: false,
-    canLogout: false,
-    createdAt: '2026-12-16T14:00:00Z',
-    updatedAt: '2026-12-23T15:50:00Z',
-  },
+  mkSlot('slot-codex-alice-pro', 'codex-runner:slot-alice-pro@laptop', 'laptop', 'codex-runner@laptop',
+    'codex', 'alice@laptop', 'Codex Pro · RTL & Rust 主力槽', 'ready', 84, '2026-12-23T23:30:00Z',
+    '5h 窗口剩余 84% · 已授权硬件验证组直接使用', 'allow_team', 'allow', true, true,
+    '2026-12-18T10:00:00Z', '2026-12-23T16:10:00Z', { teamIds: ['team-rtl-verify'] }),
+  mkSlot('slot-codex-alice-expired', 'codex-runner:slot-alice-lab@laptop', 'laptop', 'codex-runner@laptop',
+    'codex', 'alice@laptop', 'Codex 备用账号 · OAuth 待重登（可体验安全连接向导）', 'auth_expired', 32,
+    '2026-12-24T02:00:00Z', 'CLI OAuth 令牌已过期 — 点击「重新登录」体验三步安全连接向导', 'owner_only',
+    'allow', true, true, '2026-12-15T09:30:00Z', '2026-12-23T11:40:00Z', { boundAgentCount: 0 }),
+  mkSlot('slot-opencode-bob-pool', 'opencode-runner:slot-bob-pool@laptop', 'laptop', 'opencode-runner@laptop',
+    'opencode', 'bob@laptop', 'Qwen3-Coder 480B · Testbench 借用槽', 'ready', 67, '2026-12-24T00:00:00Z',
+    '今日额度剩余 67% · allow_borrow（触发 Mail Gate 审批借用）', 'allow_borrow', 'borrowable', false, false,
+    '2026-12-19T13:20:00Z', '2026-12-23T16:15:00Z', { activeTurnCount: 1 }),
+  mkSlot('slot-claude-idc-delegated', 'claude-cluster:slot-idc-verilator@idc', 'idc', 'claude-cluster@idc',
+    'claude', 'carol@idc', 'Claude Max · 北京机房 64 核 Verilator 委托槽', 'ready', 76, '2026-12-23T22:00:00Z',
+    '跨站点 share_control 委托给 @alice@laptop 托管本地团队策略', 'allow_team', 'allow', true, false,
+    '2026-12-17T15:00:00Z', '2026-12-23T16:12:00Z', {
+      custodianAddress: 'alice@laptop', teamIds: ['team-rtl-verify'], externalPolicy: 'share_control',
+      delegations: [{ peerSiteId: 'laptop', custodianAddress: 'alice@laptop' }],
+    }),
+  mkSlot('slot-gemini-eu-h100', 'gemini-h100:slot-dave-fp8@eu-gpu', 'eu-gpu', 'gemini-h100@eu-gpu',
+    'omp', 'dave@eu-gpu', 'Gemini 2.5 Pro · 欧洲 8×H100 性能剖析槽', 'ready', 91, '2026-12-24T04:00:00Z',
+    '1M 上下文窗口 · 跨站点调用由 @dave@eu-gpu 审批', 'allow_borrow', 'borrowable', false, false,
+    '2026-12-16T14:00:00Z', '2026-12-23T15:50:00Z'),
 ];
 
-export function computeTeamForViewer(
-  team: StudioTeam,
-  viewer: string,
-  isSiteAdmin: boolean,
-): StudioTeam {
-  const viewerSite = parseIdentityAddress(viewer).site;
-  const isCreator = sameDemoIdentity(team.creatorAddress, viewer);
-  const isAdminMember = team.members.some(
-    (m) => sameDemoIdentity(m.address, viewer) && m.role === 'admin',
-  );
+const SEED_SLOT_BINDINGS: Record<string, string> = {
+  'codex-5.3@laptop': 'slot-codex-alice-pro',
+  'qwen-coder@laptop': 'slot-opencode-bob-pool',
+  'claude-opus@idc': 'slot-claude-idc-delegated',
+  'gemini-pro@eu-gpu': 'slot-gemini-eu-h100',
+};
+
+export function computeTeamForViewer(team: StudioTeam, viewer: string, isSiteAdmin: boolean): StudioTeam {
   return {
     ...team,
     canManage:
-      isCreator || isAdminMember || (isSiteAdmin && viewerSite === team.siteId),
+      sameDemoIdentity(team.creatorAddress, viewer) ||
+      team.members.some((m) => sameDemoIdentity(m.address, viewer) && m.role === 'admin') ||
+      (isSiteAdmin && parseIdentityAddress(viewer).site === team.siteId),
   };
 }
 
 export function computeAccountSlotForViewer(
-  slot: WorkerAccountSlot,
-  viewer: string,
-  teams: readonly StudioTeam[],
-  isSiteAdmin: boolean,
+  slot: WorkerAccountSlot, viewer: string, teams: readonly StudioTeam[], isSiteAdmin: boolean,
 ): WorkerAccountSlot {
   const viewerSite = parseIdentityAddress(viewer).site;
   const isOwner = sameDemoIdentity(slot.ownerAddress, viewer);
-  const isCustodian =
-    Boolean(slot.custodianAddress) && sameDemoIdentity(slot.custodianAddress, viewer);
-  const isDelegatedCustodian = slot.delegations.some(
-    (d) => d.peerSiteId === viewerSite && sameDemoIdentity(d.custodianAddress, viewer),
-  );
-  const canManagePolicy =
-    isOwner ||
-    isCustodian ||
-    isDelegatedCustodian ||
-    (isSiteAdmin && slot.originSite === viewerSite);
-  const canLogout = isOwner || (isSiteAdmin && slot.originSite === viewerSite);
-
-  let viewerAccess: WorkerAccountSlot['viewerAccess'] = 'denied';
-  if (isOwner || isCustodian || isDelegatedCustodian) {
-    viewerAccess = 'allow';
-  } else if (slot.localPolicy === 'allow_global') {
-    viewerAccess = 'allow';
-  } else if (slot.localPolicy === 'allow_team') {
-    const inAllowedTeam = teams.some(
-      (tm) =>
-        slot.teamIds.includes(tm.id) &&
-        tm.members.some((m) => sameDemoIdentity(m.address, viewer)),
-    );
-    viewerAccess = inAllowedTeam ? 'allow' : 'borrowable';
-  } else if (slot.localPolicy === 'allow_borrow') {
-    viewerAccess = 'borrowable';
-  } else {
-    viewerAccess = 'denied';
-  }
-
+  const isCustodian = Boolean(slot.custodianAddress) && sameDemoIdentity(slot.custodianAddress, viewer);
+  const isDelegated = slot.delegations.some((d) => d.peerSiteId === viewerSite && sameDemoIdentity(d.custodianAddress, viewer));
+  const viewerAccess: WorkerAccountSlot['viewerAccess'] =
+    isOwner || isCustodian || isDelegated || slot.localPolicy === 'allow_global' ? 'allow'
+      : slot.localPolicy === 'allow_team'
+        ? teams.some((tm) => slot.teamIds.includes(tm.id) && tm.members.some((m) => sameDemoIdentity(m.address, viewer))) ? 'allow' : 'borrowable'
+        : slot.localPolicy === 'allow_borrow' ? 'borrowable' : 'denied';
   return {
     ...slot,
-    custodianAddress:
-      slot.custodianAddress ??
-      slot.delegations.find((d) => d.peerSiteId === viewerSite)?.custodianAddress ??
-      null,
+    custodianAddress: slot.custodianAddress ?? slot.delegations.find((d) => d.peerSiteId === viewerSite)?.custodianAddress ?? null,
     viewerAccess,
-    canManagePolicy,
-    canLogout,
+    canManagePolicy: isOwner || isCustodian || isDelegated || (isSiteAdmin && slot.originSite === viewerSite),
+    canLogout: isOwner || (isSiteAdmin && slot.originSite === viewerSite),
   };
 }
 
 export function isDemoViewerSiteAdmin(viewer: string): boolean {
-  return (
-    sameDemoIdentity(viewer, 'alice@laptop') ||
-    sameDemoIdentity(viewer, 'carol@idc') ||
-    sameDemoIdentity(viewer, 'dave@eu-gpu')
-  );
+  return ['alice@laptop', 'carol@idc', 'dave@eu-gpu'].some((a) => sameDemoIdentity(viewer, a));
 }
 
 export function createInitialDemoWorldState(): DemoWorldState {
-  const identities = deepClone(INITIAL_IDENTITIES).map((id) => {
-    if (id.address === 'codex-5.3@laptop') {
-      return { ...id, accountSlotId: 'slot-codex-alice-pro' };
-    }
-    if (id.address === 'qwen-coder@laptop') {
-      return { ...id, accountSlotId: 'slot-opencode-bob-pool' };
-    }
-    if (id.address === 'claude-opus@idc') {
-      return { ...id, accountSlotId: 'slot-claude-idc-delegated' };
-    }
-    if (id.address === 'gemini-pro@eu-gpu') {
-      return { ...id, accountSlotId: 'slot-gemini-eu-h100' };
-    }
-    return id;
+  const identities = structuredClone(INITIAL_IDENTITIES).map((id) =>
+    SEED_SLOT_BINDINGS[id.address] ? { ...id, accountSlotId: SEED_SLOT_BINDINGS[id.address] } : id,
+  );
+  const filesByThread = structuredClone(INITIAL_FILES_BY_THREAD);
+  return structuredClone({
+    bootId: 'demo-boot-v2', currentSeq: 100, authMode: { kind: 'ok' as const }, viewer: 'alice@laptop', peeringEnabled: true,
+    sites: INITIAL_SITES, identities, workerResources: INITIAL_WORKER_RESOURCES,
+    workerAccounts: DEMO_INITIAL_WORKER_ACCOUNTS, teams: DEMO_INITIAL_TEAMS,
+    cronjobs: [], cronjobRunsByJob: {}, secrets: [], secretLeasesBySecret: {}, secretAccessesBySecret: {},
+    projects: INITIAL_PROJECTS, threads: enrichSeedThreads(structuredClone(INITIAL_THREADS), identities),
+    wikiByProject: INITIAL_WIKI_BY_PROJECT, mailHolds: INITIAL_MAIL_HOLDS, mailGatePolicy: INITIAL_MAIL_GATE_POLICY,
+    userPinnedByViewer: INITIAL_USER_PINNED_THREADS, userArchivedByViewer: {}, userThreadDraftsByViewer: INITIAL_USER_THREAD_DRAFTS,
+    resourceShares: INITIAL_RESOURCE_SHARES, approvalHistory: INITIAL_APPROVAL_HISTORY,
+    preferencesByViewer: { 'alice@laptop': { ...DEFAULT_PREFS } },
+    filesByThread, foldersByThread: deriveFoldersByThread(filesByThread), gitByThread: INITIAL_GIT_BY_THREAD, loginSessions: {},
   });
-
-  const filesByThread = deepClone(INITIAL_FILES_BY_THREAD);
-  const foldersByThread = deriveFoldersByThread(filesByThread);
-  const threads = enrichSeedThreads(deepClone(INITIAL_THREADS), identities);
-
-  return {
-    bootId: 'demo-boot-v2',
-    currentSeq: 100,
-    authMode: { kind: 'ok' },
-    viewer: 'alice@laptop',
-    peeringEnabled: true,
-    sites: deepClone(INITIAL_SITES),
-    identities,
-    workerResources: deepClone(INITIAL_WORKER_RESOURCES),
-    workerAccounts: deepClone(DEMO_INITIAL_WORKER_ACCOUNTS),
-    teams: deepClone(DEMO_INITIAL_TEAMS),
-    cronjobs: [],
-    cronjobRunsByJob: {},
-    secrets: [],
-    secretLeasesBySecret: {},
-    secretAccessesBySecret: {},
-    projects: deepClone(INITIAL_PROJECTS),
-    threads,
-    wikiByProject: deepClone(INITIAL_WIKI_BY_PROJECT),
-    mailHolds: deepClone(INITIAL_MAIL_HOLDS),
-    mailGatePolicy: deepClone(INITIAL_MAIL_GATE_POLICY),
-    userPinnedByViewer: deepClone(INITIAL_USER_PINNED_THREADS),
-    userArchivedByViewer: {},
-    userThreadDraftsByViewer: deepClone(INITIAL_USER_THREAD_DRAFTS),
-    resourceShares: deepClone(INITIAL_RESOURCE_SHARES),
-    approvalHistory: deepClone(INITIAL_APPROVAL_HISTORY),
-    preferencesByViewer: {
-      'alice@laptop': {
-        theme: 'light',
-        locale: 'zh-CN',
-        editorWordWrap: false,
-        compareSideBySide: true,
-      },
-    },
-    filesByThread,
-    foldersByThread,
-    gitByThread: deepClone(INITIAL_GIT_BY_THREAD),
-    loginSessions: {},
-  };
 }
 
 export function buildBootstrapForWorld(state: DemoWorldState): StudioBootstrapResponse {
-  const viewer = state.viewer;
+  const { viewer } = state;
   const isSiteAdmin = isDemoViewerSiteAdmin(viewer);
   const teams = state.teams.map((tm) => computeTeamForViewer(tm, viewer, isSiteAdmin));
-  const workerAccounts = state.workerAccounts.map((slot) =>
-    computeAccountSlotForViewer(slot, viewer, teams, isSiteAdmin),
-  );
-  const prefs = state.preferencesByViewer[viewer] ?? {
-    theme: 'light',
-    locale: 'zh-CN',
-    editorWordWrap: false,
-    compareSideBySide: true,
-  };
-
-  return deepClone({
-    bootId: state.bootId,
-    currentSeq: state.currentSeq,
-    peeringEnabled: state.peeringEnabled,
-    viewer,
-    isSiteAdmin,
-    sites: state.sites,
-    identities: state.identities,
-    workerResources: state.workerResources,
-    workerAccounts,
-    teams,
-    projects: state.projects,
-    threads: state.threads,
-    wikiByProject: state.wikiByProject,
-    mailHolds: state.mailHolds,
-    mailGatePolicy: state.mailGatePolicy,
-    userPinnedThreads: state.userPinnedByViewer[viewer] ?? [],
-    userPinnedByViewer: state.userPinnedByViewer,
-    userArchivedThreads: state.userArchivedByViewer[viewer] ?? [],
-    userArchivedByViewer: state.userArchivedByViewer,
-    userThreadDrafts: state.userThreadDraftsByViewer[viewer] ?? [],
-    userThreadDraftsByViewer: state.userThreadDraftsByViewer,
-    resourceShares: state.resourceShares,
-    approvalHistory: state.approvalHistory,
-    cronjobs: (state.cronjobs ?? []).filter(
-      (j) => isSiteAdmin || sameDemoIdentity(j.ownerAddress, viewer),
-    ),
-    secrets: (state.secrets ?? []).filter((s) =>
-      sameDemoIdentity(s.ownerAddress, viewer),
-    ),
-    preferences: prefs,
-    filesByThread: state.filesByThread,
-    foldersByThread: state.foldersByThread,
-    gitByThread: state.gitByThread,
+  return structuredClone({
+    bootId: state.bootId, currentSeq: state.currentSeq, peeringEnabled: state.peeringEnabled, viewer, isSiteAdmin,
+    sites: state.sites, identities: state.identities, workerResources: state.workerResources,
+    workerAccounts: state.workerAccounts.map((s) => computeAccountSlotForViewer(s, viewer, teams, isSiteAdmin)),
+    teams, projects: state.projects, threads: state.threads, wikiByProject: state.wikiByProject,
+    mailHolds: state.mailHolds, mailGatePolicy: state.mailGatePolicy,
+    userPinnedThreads: state.userPinnedByViewer[viewer] ?? [], userPinnedByViewer: state.userPinnedByViewer,
+    userArchivedThreads: state.userArchivedByViewer[viewer] ?? [], userArchivedByViewer: state.userArchivedByViewer,
+    userThreadDrafts: state.userThreadDraftsByViewer[viewer] ?? [], userThreadDraftsByViewer: state.userThreadDraftsByViewer,
+    resourceShares: state.resourceShares, approvalHistory: state.approvalHistory,
+    cronjobs: (state.cronjobs ?? []).filter((j) => isSiteAdmin || sameDemoIdentity(j.ownerAddress, viewer)),
+    secrets: (state.secrets ?? []).filter((s) => sameDemoIdentity(s.ownerAddress, viewer)),
+    preferences: state.preferencesByViewer[viewer] ?? { ...DEFAULT_PREFS },
+    filesByThread: state.filesByThread, foldersByThread: state.foldersByThread, gitByThread: state.gitByThread,
   });
 }

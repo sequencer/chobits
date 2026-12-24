@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, JSX } from 'react';
 import {
   Button,
   Content,
   Form,
   GlobalTheme,
-  IconButton,
   InlineNotification,
   Stack,
   TextInput,
@@ -14,38 +13,15 @@ import {
 import { Close } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import { StudioProvider } from './api/studioStore';
-import { useStudio } from './api/studioContext';
+import { shallowEqual, useStudioActions, useStudioSelector } from './api/studioContext';
 import { I18nProvider, useI18n, useSliceT } from './i18n';
 import { PANEL_MESSAGES } from './i18n/panelMessages';
 import { SHELL_MESSAGES } from './i18n/shellMessages';
-import { ArchivedThreadsModal } from './components/ArchivedThreadsModal';
-import { DirectoryModal } from './components/DirectoryModal';
-import { IdentityPopover } from './components/IdentityPopover';
+import { FastIconButton as IconButton } from './components/FastCarbon';
 import { PanelResizeHandle } from './components/PanelResizeHandle';
 import { InboxDashboard } from './features/dashboard/InboxDashboard';
-import { CronjobsPage } from './features/cronjobs/CronjobsPage';
-import { StudioEditorPane } from './features/editor/StudioEditorPane';
-import { CronjobModal } from './features/modals/CronjobModal';
-import { NewProjectModal } from './features/modals/NewProjectModal';
-import { NewThreadModal } from './features/modals/NewThreadModal';
-import { SpawnAgentModal } from './features/modals/SpawnAgentModal';
-import { GlobalWikiDashboard } from './features/projects/GlobalWikiDashboard';
-import { ProjectDashboard } from './features/projects/ProjectDashboard';
-import { ProjectWikiPage } from './features/projects/ProjectWikiPage';
-import { UserSettingsPage } from './features/settings/UserSettingsPage';
-import { AgentRunsSidebar } from './features/right-panel/AgentRunsSidebar';
-import { DshDevtoolsSidebar } from './features/right-panel/DshDevtoolsSidebar';
-import { ProjectMembersSidebar } from './features/right-panel/ProjectMembersSidebar';
-import { RightRailSwitcher } from './features/right-panel/RightRailSwitcher';
-import { ThreadInfoSidebar } from './features/right-panel/ThreadInfoSidebar';
-import { WikiTocSidebar } from './features/right-panel/WikiTocSidebar';
 import { Topbar } from './features/shell/Topbar';
 import { LeftSidebar } from './features/sidebar/LeftSidebar';
-import { WikiLeftSidebar } from './features/sidebar/WikiLeftSidebar';
-import { Composer } from './features/thread/Composer';
-import { ThreadHeader } from './features/thread/ThreadHeader';
-import { ThreadSummaryBox } from './features/thread/ThreadSummaryBox';
-import { ThreadTimeline } from './features/thread/ThreadTimeline';
 import {
   computeEffectiveShellWidths,
   isMobileViewport,
@@ -54,30 +30,131 @@ import {
 } from './lib/panelSizing';
 import { isUncategorizedProjectId } from './types/models';
 
+const ArchivedThreadsModal = lazy(() =>
+  import('./components/ArchivedThreadsModal').then((m) => ({ default: m.ArchivedThreadsModal })),
+);
+const DirectoryModal = lazy(() =>
+  import('./components/DirectoryModal').then((m) => ({ default: m.DirectoryModal })),
+);
+const IdentityPopover = lazy(() =>
+  import('./components/IdentityPopover').then((m) => ({ default: m.IdentityPopover })),
+);
+const CronjobsPage = lazy(() =>
+  import('./features/cronjobs/CronjobsPage').then((m) => ({ default: m.CronjobsPage })),
+);
+const StudioEditorPane = lazy(() =>
+  import('./features/editor/StudioEditorPane').then((m) => ({ default: m.StudioEditorPane })),
+);
+const CronjobModal = lazy(() =>
+  import('./features/modals/CronjobModal').then((m) => ({ default: m.CronjobModal })),
+);
+const NewProjectModal = lazy(() =>
+  import('./features/modals/NewProjectModal').then((m) => ({ default: m.NewProjectModal })),
+);
+const NewThreadModal = lazy(() =>
+  import('./features/modals/NewThreadModal').then((m) => ({ default: m.NewThreadModal })),
+);
+const SpawnAgentModal = lazy(() =>
+  import('./features/modals/SpawnAgentModal').then((m) => ({ default: m.SpawnAgentModal })),
+);
+const GlobalWikiDashboard = lazy(() =>
+  import('./features/projects/GlobalWikiDashboard').then((m) => ({ default: m.GlobalWikiDashboard })),
+);
+const ProjectDashboard = lazy(() =>
+  import('./features/projects/ProjectDashboard').then((m) => ({ default: m.ProjectDashboard })),
+);
+const ProjectWikiPage = lazy(() =>
+  import('./features/projects/ProjectWikiPage').then((m) => ({ default: m.ProjectWikiPage })),
+);
+const UserSettingsPage = lazy(() =>
+  import('./features/settings/UserSettingsPage').then((m) => ({ default: m.UserSettingsPage })),
+);
+const AgentRunsSidebar = lazy(() =>
+  import('./features/right-panel/AgentRunsSidebar').then((m) => ({ default: m.AgentRunsSidebar })),
+);
+const DshDevtoolsSidebar = lazy(() =>
+  import('./features/right-panel/DshDevtoolsSidebar').then((m) => ({ default: m.DshDevtoolsSidebar })),
+);
+const ProjectMembersSidebar = lazy(() =>
+  import('./features/right-panel/ProjectMembersSidebar').then((m) => ({ default: m.ProjectMembersSidebar })),
+);
+const RightRailSwitcher = lazy(() =>
+  import('./features/right-panel/RightRailSwitcher').then((m) => ({ default: m.RightRailSwitcher })),
+);
+const ThreadInfoSidebar = lazy(() =>
+  import('./features/right-panel/ThreadInfoSidebar').then((m) => ({ default: m.ThreadInfoSidebar })),
+);
+const WikiTocSidebar = lazy(() =>
+  import('./features/right-panel/WikiTocSidebar').then((m) => ({ default: m.WikiTocSidebar })),
+);
+const WikiLeftSidebar = lazy(() =>
+  import('./features/sidebar/WikiLeftSidebar').then((m) => ({ default: m.WikiLeftSidebar })),
+);
+const Composer = lazy(() =>
+  import('./features/thread/Composer').then((m) => ({ default: m.Composer })),
+);
+const ThreadHeader = lazy(() =>
+  import('./features/thread/ThreadHeader').then((m) => ({ default: m.ThreadHeader })),
+);
+const ThreadSummaryBox = lazy(() =>
+  import('./features/thread/ThreadSummaryBox').then((m) => ({ default: m.ThreadSummaryBox })),
+);
+const ThreadTimeline = lazy(() =>
+  import('./features/thread/ThreadTimeline').then((m) => ({ default: m.ThreadTimeline })),
+);
+
 function StudioShell(): JSX.Element {
   const {
     theme,
     bootstrapSettled,
     authState,
-    completeOnboarding,
     centerView,
     activeProjectId,
     activeThreadId,
-    threads,
+    activeProject,
+    activeThread,
     rightPanelOpen,
     rightPanelMode,
     threadFocusSeq,
     fileBrowserOpen,
+    identityPopoverOpen,
     archivedThreadsOpen,
     directoryOpen,
     newThreadModalOpen,
     newProjectModalOpen,
     spawnAgentModalOpen,
-    cronjobModalState,
-    getProject,
-    getVisibleThreads,
-    toggleRightPanelMode,
-  } = useStudio();
+    cronjobModalOpen,
+  } = useStudioSelector((s) => {
+    const isUncat = s.centerView === 'project' && isUncategorizedProjectId(s.activeProjectId);
+    const proj = isUncat ? null : s.getProject(s.activeProjectId);
+    const matched = s.threads.find(
+      (t) => t.id === s.activeThreadId || String(t.iid) === s.activeThreadId,
+    );
+    const visible = matched || !s.bootstrapSettled ? null : s.getVisibleThreads();
+    const thread = matched ?? (s.bootstrapSettled ? (visible?.[0] ?? s.threads[0]) : undefined);
+    return {
+      theme: s.theme,
+      bootstrapSettled: s.bootstrapSettled,
+      authState: s.authState,
+      centerView: s.centerView,
+      activeProjectId: s.activeProjectId,
+      activeThreadId: s.activeThreadId,
+      activeProject: proj,
+      activeThread: thread,
+      rightPanelOpen: s.rightPanelOpen,
+      rightPanelMode: s.rightPanelMode,
+      threadFocusSeq: s.threadFocusSeq,
+      fileBrowserOpen: s.fileBrowserOpen,
+      identityPopoverOpen: s.identityPopover !== null,
+      archivedThreadsOpen: s.archivedThreadsOpen,
+      directoryOpen: s.directoryOpen,
+      newThreadModalOpen: s.newThreadModalOpen,
+      newProjectModalOpen: s.newProjectModalOpen,
+      spawnAgentModalOpen: s.spawnAgentModalOpen,
+      cronjobModalOpen: s.cronjobModalState.open,
+    };
+  }, shallowEqual);
+  const { completeOnboarding, toggleRightPanelMode } = useStudioActions();
 
   const carbonTheme = theme === 'dark' ? 'g100' : 'white';
   const { tc } = useI18n();
@@ -91,27 +168,14 @@ function StudioShell(): JSX.Element {
 
   const isUncategorizedOverview =
     centerView === 'project' && isUncategorizedProjectId(activeProjectId);
-  const activeProject = isUncategorizedOverview ? null : getProject(activeProjectId);
-  const visibleThreads = getVisibleThreads();
-  const matchedThread = threads.find(
-    (t) => t.id === activeThreadId || String(t.iid) === activeThreadId,
-  );
-  const activeThread =
-    matchedThread ?? (bootstrapSettled ? (visibleThreads[0] ?? threads[0]) : undefined);
-
   const isThreadView = centerView === 'thread' && Boolean(activeThread);
   const isProjectOverview =
     centerView === 'project' && (Boolean(activeProject) || isUncategorizedOverview);
   const isProjectWikiView = centerView === 'project-wiki' && Boolean(activeProject);
-  const hasAuxRightTarget =
-    (centerView === 'project' && Boolean(activeProject)) ||
-    (isProjectWikiView && Boolean(activeProject));
+  const hasAuxRightTarget = (centerView === 'project' || isProjectWikiView) && Boolean(activeProject);
   const hasThreadRightOpen = isThreadView && Boolean(activeThread) && rightPanelOpen;
-  const isMobileRightOpen = isThreadView
-    ? hasThreadRightOpen
-    : hasAuxRightTarget && mobileAuxRightOpen;
-  const hasRightPane =
-    hasThreadRightOpen || (hasAuxRightTarget && (!isMobile || mobileAuxRightOpen));
+  const isMobileRightOpen = isThreadView ? hasThreadRightOpen : hasAuxRightTarget && mobileAuxRightOpen;
+  const hasRightPane = hasThreadRightOpen || (hasAuxRightTarget && (!isMobile || mobileAuxRightOpen));
   const hasRightEditor = isThreadView && rightPanelOpen && rightPanelMode === 'editor';
   const hasRightDevtools = isThreadView && rightPanelOpen && rightPanelMode === 'devtools';
   const hasRightWide = hasRightEditor || hasRightDevtools;
@@ -144,9 +208,7 @@ function StudioShell(): JSX.Element {
   }, [activeThread, isMobile, isThreadView, rightPanelMode, rightPanelOpen, toggleRightPanelMode]);
 
   useEffect(() => {
-    if (isMobile && isMobileRightOpen) {
-      setMobileNavOpen(false);
-    }
+    if (isMobile && isMobileRightOpen) setMobileNavOpen(false);
   }, [isMobile, isMobileRightOpen]);
 
   useEffect(() => {
@@ -157,13 +219,13 @@ function StudioShell(): JSX.Element {
         newThreadModalOpen ||
         newProjectModalOpen ||
         spawnAgentModalOpen ||
-        cronjobModalState.open)
+        cronjobModalOpen)
     ) {
       setMobileNavOpen(false);
     }
   }, [
     archivedThreadsOpen,
-    cronjobModalState.open,
+    cronjobModalOpen,
     directoryOpen,
     isMobile,
     newProjectModalOpen,
@@ -174,9 +236,7 @@ function StudioShell(): JSX.Element {
   useEffect(() => {
     if (!isMobile || (!mobileNavOpen && !isMobileRightOpen)) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        closeMobilePanels();
-      }
+      if (event.key === 'Escape') closeMobilePanels();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
@@ -257,12 +317,7 @@ function StudioShell(): JSX.Element {
   const mobileSheetBar = isMobile ? (
     <div className="gl-mobile-sheet-bar">
       <span className="gl-mobile-sheet-title">{mobileSheetTitle}</span>
-      <IconButton
-        kind="ghost"
-        size="sm"
-        label={ts('topbarClosePanel')}
-        onClick={closeMobilePanels}
-      >
+      <IconButton kind="ghost" size="sm" label={ts('topbarClosePanel')} onClick={closeMobilePanels}>
         <Close size={16} />
       </IconButton>
     </div>
@@ -298,10 +353,7 @@ function StudioShell(): JSX.Element {
   if (authState.kind === 'unmapped') {
     return (
       <GlobalTheme theme={carbonTheme}>
-        <div
-          className="gl-auth-screen cb-auth-screen"
-          data-studio-settled={bootstrapSettled ? 'true' : 'false'}
-        >
+        <div className="gl-auth-screen cb-auth-screen" data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
           <Tile className="cb-auth-tile">
             <Form
               onSubmit={async (e) => {
@@ -310,9 +362,7 @@ function StudioShell(): JSX.Element {
                 setOnboardBusy(true);
                 const err = await completeOnboarding(onboardHandle, onboardDisplay);
                 setOnboardBusy(false);
-                if (err) {
-                  setOnboardError(err);
-                }
+                if (err) setOnboardError(err);
               }}
             >
               <Stack gap={5}>
@@ -320,11 +370,9 @@ function StudioShell(): JSX.Element {
                   <h1 className="cb-auth-heading">Complete Your Chobits Account</h1>
                   <p className="cb-auth-subtitle">
                     Choose a local handle for this site. Your identity is verified by your site
-                    proxy
-                    {authState.subject ? ` (${authState.subject})` : ''}.
+                    proxy{authState.subject ? ` (${authState.subject})` : ''}.
                   </p>
                 </div>
-
                 <TextInput
                   id="chobits-onboard-handle"
                   labelText="Handle"
@@ -333,7 +381,6 @@ function StudioShell(): JSX.Element {
                   value={onboardHandle}
                   onChange={(e) => setOnboardHandle(e.target.value)}
                 />
-
                 <TextInput
                   id="chobits-onboard-display"
                   labelText="Display Name"
@@ -341,17 +388,9 @@ function StudioShell(): JSX.Element {
                   value={onboardDisplay}
                   onChange={(e) => setOnboardDisplay(e.target.value)}
                 />
-
                 {onboardError && (
-                  <InlineNotification
-                    kind="error"
-                    lowContrast
-                    hideCloseButton
-                    title="Error"
-                    subtitle={onboardError}
-                  />
+                  <InlineNotification kind="error" lowContrast hideCloseButton title="Error" subtitle={onboardError} />
                 )}
-
                 <Button type="submit" disabled={onboardBusy}>
                   {onboardBusy ? 'Creating account...' : 'Create account'}
                 </Button>
@@ -366,10 +405,7 @@ function StudioShell(): JSX.Element {
   if (authState.kind === 'unauthorized') {
     return (
       <GlobalTheme theme={carbonTheme}>
-        <div
-          className="gl-auth-screen cb-auth-screen"
-          data-studio-settled={bootstrapSettled ? 'true' : 'false'}
-        >
+        <div className="gl-auth-screen cb-auth-screen" data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
           <Tile className="cb-auth-tile">
             <Stack gap={5}>
               <h1 className="cb-auth-heading">Sign in required</h1>
@@ -392,23 +428,19 @@ function StudioShell(): JSX.Element {
         mobileNavAvailable={isMobile}
         mobileNavOpen={isMobile && mobileNavOpen}
         onToggleMobileNav={handleToggleMobileNav}
-        mobileRightAvailable={
-          isMobile && ((isThreadView && Boolean(activeThread)) || hasAuxRightTarget)
-        }
+        mobileRightAvailable={isMobile && ((isThreadView && Boolean(activeThread)) || hasAuxRightTarget)}
         mobileRightOpen={isMobile && isMobileRightOpen}
         onToggleMobileRight={handleToggleMobileRight}
       />
       <Content className="cb-shell-content">
-        <div
-          className={shellCls}
-          style={shellStyle}
-          data-studio-settled={bootstrapSettled ? 'true' : 'false'}
-        >
+        <div className={shellCls} style={shellStyle} data-studio-settled={bootstrapSettled ? 'true' : 'false'}>
           {isMobile && (mobileNavOpen || isMobileRightOpen) && (
             <div className="gl-mobile-backdrop" aria-hidden="true" onClick={closeMobilePanels} />
           )}
           {isProjectWikiView && activeProject ? (
-            <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} />
+            <Suspense fallback={null}>
+              <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} />
+            </Suspense>
           ) : (
             <LeftSidebar
               collapsed={isLeftRail}
@@ -423,45 +455,45 @@ function StudioShell(): JSX.Element {
           )}
 
           {centerView === 'dashboard' && <InboxDashboard />}
-          {centerView === 'wiki' && <GlobalWikiDashboard />}
-          {centerView === 'cronjobs' && <CronjobsPage />}
-          {centerView === 'project' && <ProjectDashboard />}
-          {centerView === 'project-wiki' && (
-            <ProjectWikiPage
-              splitPct={sizes.wikiSplitPct}
-              onSplitPctChange={(next) => setPanelSize('wikiSplitPct', next)}
-            />
-          )}
-          {centerView === 'settings' && <UserSettingsPage />}
-          {centerView === 'thread' && (
-            <div
-              className={`gl-center${
-                activeThread && threadFocusSeq !== null ? ' is-chain-page' : ''
-              }`}
-            >
-              <div className={`gl-scroll${activeThread ? ' has-docked-composer' : ''}`}>
-                <div className="gl-container">
-                  {activeThread ? (
-                    <>
-                      {threadFocusSeq === null && (
-                        <div className="cb-main-thread-chromes">
-                          <ThreadHeader thread={activeThread} />
-                          <ThreadSummaryBox thread={activeThread} />
-                        </div>
+          {centerView !== 'dashboard' && (
+            <Suspense fallback={null}>
+              {centerView === 'wiki' && <GlobalWikiDashboard />}
+              {centerView === 'cronjobs' && <CronjobsPage />}
+              {centerView === 'project' && <ProjectDashboard />}
+              {centerView === 'project-wiki' && (
+                <ProjectWikiPage
+                  splitPct={sizes.wikiSplitPct}
+                  onSplitPctChange={(next) => setPanelSize('wikiSplitPct', next)}
+                />
+              )}
+              {centerView === 'settings' && <UserSettingsPage />}
+              {centerView === 'thread' && (
+                <div className={`gl-center${activeThread && threadFocusSeq !== null ? ' is-chain-page' : ''}`}>
+                  <div className={`gl-scroll${activeThread ? ' has-docked-composer' : ''}`}>
+                    <div className="gl-container">
+                      {activeThread ? (
+                        <>
+                          {threadFocusSeq === null && (
+                            <div className="cb-main-thread-chromes">
+                              <ThreadHeader thread={activeThread} />
+                              <ThreadSummaryBox thread={activeThread} />
+                            </div>
+                          )}
+                          <ThreadTimeline thread={activeThread} />
+                        </>
+                      ) : (
+                        <NoDataEmptyState
+                          size="sm"
+                          illustrationTheme={theme === 'dark' ? 'dark' : 'light'}
+                          title={tc('emptySelectThread')}
+                        />
                       )}
-                      <ThreadTimeline thread={activeThread} />
-                    </>
-                  ) : (
-                    <NoDataEmptyState
-                      size="sm"
-                      illustrationTheme={theme === 'dark' ? 'dark' : 'light'}
-                      title={tc('emptySelectThread')}
-                    />
-                  )}
+                    </div>
+                  </div>
+                  {activeThread && <Composer thread={activeThread} />}
                 </div>
-              </div>
-              {activeThread && <Composer thread={activeThread} />}
-            </div>
+              )}
+            </Suspense>
           )}
 
           {hasRightPane && isProjectOverview && activeProject && (
@@ -469,7 +501,9 @@ function StudioShell(): JSX.Element {
               {rightResizeHandle}
               {mobileSheetBar}
               <div className="gl-right-scroll">
-                <ProjectMembersSidebar project={activeProject} />
+                <Suspense fallback={null}>
+                  <ProjectMembersSidebar project={activeProject} />
+                </Suspense>
               </div>
             </aside>
           )}
@@ -479,7 +513,9 @@ function StudioShell(): JSX.Element {
               {rightResizeHandle}
               {mobileSheetBar}
               <div className="gl-right-scroll">
-                <WikiTocSidebar project={activeProject} />
+                <Suspense fallback={null}>
+                  <WikiTocSidebar project={activeProject} />
+                </Suspense>
               </div>
             </aside>
           )}
@@ -488,42 +524,50 @@ function StudioShell(): JSX.Element {
             <aside className="gl-right">
               {rightResizeHandle}
               {mobileSheetBar}
-              {rightPanelMode === 'editor' ? (
-                <StudioEditorPane
-                  thread={activeThread}
-                  fileBrowserWidth={sizes.fileBrowserWidth}
-                  rightPaneWidth={rightWidth}
-                  onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
-                />
-              ) : rightPanelMode === 'devtools' ? (
-                <DshDevtoolsSidebar
-                  thread={activeThread}
-                  detailHeight={sizes.devtoolsDetailHeight}
-                  onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
-                />
-              ) : rightPanelMode === 'runs' ? (
-                <div className="gl-right-scroll">
-                  <AgentRunsSidebar thread={activeThread} />
-                </div>
-              ) : (
-                <div className="gl-right-scroll">
-                  <ThreadInfoSidebar thread={activeThread} />
-                </div>
-              )}
+              <Suspense fallback={null}>
+                {rightPanelMode === 'editor' ? (
+                  <StudioEditorPane
+                    thread={activeThread}
+                    fileBrowserWidth={sizes.fileBrowserWidth}
+                    rightPaneWidth={rightWidth}
+                    onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
+                  />
+                ) : rightPanelMode === 'devtools' ? (
+                  <DshDevtoolsSidebar
+                    thread={activeThread}
+                    detailHeight={sizes.devtoolsDetailHeight}
+                    onDetailHeightChange={(next) => setPanelSize('devtoolsDetailHeight', next)}
+                  />
+                ) : rightPanelMode === 'runs' ? (
+                  <div className="gl-right-scroll">
+                    <AgentRunsSidebar thread={activeThread} />
+                  </div>
+                ) : (
+                  <div className="gl-right-scroll">
+                    <ThreadInfoSidebar thread={activeThread} />
+                  </div>
+                )}
+              </Suspense>
             </aside>
           )}
 
-          {isThreadView && activeThread && <RightRailSwitcher thread={activeThread} />}
+          {isThreadView && activeThread && (
+            <Suspense fallback={null}>
+              <RightRailSwitcher thread={activeThread} />
+            </Suspense>
+          )}
         </div>
       </Content>
 
-      <IdentityPopover />
-      <DirectoryModal />
-      <ArchivedThreadsModal />
-      <NewThreadModal />
-      <NewProjectModal />
-      <SpawnAgentModal />
-      <CronjobModal />
+      <Suspense fallback={null}>
+        {identityPopoverOpen && <IdentityPopover />}
+        {directoryOpen && <DirectoryModal />}
+        {archivedThreadsOpen && <ArchivedThreadsModal />}
+        {newThreadModalOpen && <NewThreadModal />}
+        {newProjectModalOpen && <NewProjectModal />}
+        {spawnAgentModalOpen && <SpawnAgentModal />}
+        {cronjobModalOpen && <CronjobModal />}
+      </Suspense>
     </GlobalTheme>
   );
 }

@@ -1,110 +1,65 @@
 import type { ProjectWikiPage } from '../types/models';
 
-export interface WikiTocItem {
-  id: string;
-  text: string;
-  level: 1 | 2 | 3 | 4;
-  line: number;
-}
+export interface WikiTocItem { id: string; text: string; level: 1 | 2 | 3 | 4; line: number; }
+export interface WikiContentGroup { group: string; pages: ProjectWikiPage[]; }
 
-export interface WikiContentGroup {
-  group: string;
-  pages: ProjectWikiPage[];
-}
-
-function stripInlineFormatting(raw: string): string {
-  return raw
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\*([^*]+)\*/g, '$1')
-    .replace(/~~([^~]+)~~/g, '$1')
-    .replace(/\s+#+\s*$/, '')
-    .trim();
-}
+const LINK_RE = /\[([^\]]+)\]\([^)]+\)/g;
+const CODE_RE = /`([^`]+)`/g;
+const BOLD_RE = /\*\*([^*]+)\*\*/g;
+const ITALIC_RE = /\*([^*]+)\*/g;
+const STRIKE_RE = /~~([^~]+)~~/g;
+const TRAILING_HASH_RE = /\s+#+\s*$/;
+const SLUG_PARTS_RE = /[\p{L}\p{N}]+/gu;
+const FENCE_RE = /^\s{0,3}(`{3,}|~{3,})/;
+const FENCE_CLOSE_RE = /^\s{0,3}(?:`{3,}|~{3,})\s*$/;
+const HEADING_RE = /^(#{1,4})\s+(.+?)\s*$/;
 
 export function toHeadingSlug(text: string): string {
-  const parts = text.toLowerCase().match(/[\p{L}\p{N}]+/gu);
+  const parts = text.toLowerCase().match(SLUG_PARTS_RE);
   return parts && parts.length > 0 ? parts.join('-') : 'section';
 }
 
-/**
- * Extracts h1-h4 table-of-contents entries with 1-based source line numbers and unique anchor IDs,
- * skipping headings inside fenced code blocks.
- */
 export function extractWikiToc(markdown: string): WikiTocItem[] {
-  const normalized = (markdown || '').replace(/\r\n/g, '\n');
-  if (!normalized.trim()) return [];
-
-  const lines = normalized.split('\n');
+  if (!markdown || !markdown.includes('#')) return [];
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const items: WikiTocItem[] = [];
   const usedIds = new Map<string, number>();
-
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? '';
-    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch && fenceMatch[1]) {
-      const marker = fenceMatch[1];
-      const ch = marker[0] as '`' | '~';
-      if (fenceChar === null) {
-        fenceChar = ch;
-        fenceLen = marker.length;
-        continue;
-      }
-      if (ch === fenceChar && marker.length >= fenceLen && /^\s{0,3}(?:`{3,}|~{3,})\s*$/.test(line)) {
-        fenceChar = null;
-        fenceLen = 0;
-        continue;
-      }
+    const line = lines[i]!;
+    const fence = FENCE_RE.exec(line);
+    if (fence?.[1]) {
+      const ch = fence[1][0] as '`' | '~';
+      if (fenceChar === null) { fenceChar = ch; fenceLen = fence[1].length; continue; }
+      if (ch === fenceChar && fence[1].length >= fenceLen && FENCE_CLOSE_RE.test(line)) { fenceChar = null; fenceLen = 0; continue; }
     }
+    if (fenceChar !== null || line[0] !== '#') continue;
 
-    if (fenceChar !== null) continue;
+    const m = HEADING_RE.exec(line);
+    if (!m?.[1] || !m[2]) continue;
+    const text = m[2]
+      .replace(LINK_RE, '$1').replace(CODE_RE, '$1').replace(BOLD_RE, '$1')
+      .replace(ITALIC_RE, '$1').replace(STRIKE_RE, '$1').replace(TRAILING_HASH_RE, '').trim();
+    if (!text) continue;
 
-    const headingMatch = /^(#{1,4})\s+(.+?)\s*$/.exec(line);
-    if (!headingMatch || !headingMatch[1] || !headingMatch[2]) continue;
-
-    const cleanText = stripInlineFormatting(headingMatch[2]);
-    if (!cleanText) continue;
-
-    const base = toHeadingSlug(cleanText);
+    const base = toHeadingSlug(text);
     const seen = usedIds.get(base) ?? 0;
     usedIds.set(base, seen + 1);
-    const id = seen === 0 ? `wiki-h-${base}` : `wiki-h-${base}-${seen + 1}`;
-
-    items.push({
-      id,
-      text: cleanText,
-      level: headingMatch[1].length as 1 | 2 | 3 | 4,
-      line: i + 1,
-    });
+    items.push({ id: seen === 0 ? `wiki-h-${base}` : `wiki-h-${base}-${seen + 1}`, text, level: m[1].length as 1 | 2 | 3 | 4, line: i + 1 });
   }
-
   return items;
 }
 
-/**
- * Groups Wiki pages by their Content Group in first-appearance order.
- */
-export function groupWikiPages(
-  pages: readonly ProjectWikiPage[],
-  fallbackGroup: string,
-): WikiContentGroup[] {
+export function groupWikiPages(pages: readonly ProjectWikiPage[], fallbackGroup: string): WikiContentGroup[] {
   const groups: WikiContentGroup[] = [];
   const byName = new Map<string, WikiContentGroup>();
-
   for (const page of pages) {
-    const groupName = page.group?.trim() || fallbackGroup;
-    let bucket = byName.get(groupName);
-    if (!bucket) {
-      bucket = { group: groupName, pages: [] };
-      byName.set(groupName, bucket);
-      groups.push(bucket);
-    }
+    const group = page.group?.trim() || fallbackGroup;
+    let bucket = byName.get(group);
+    if (!bucket) { bucket = { group, pages: [] }; byName.set(group, bucket); groups.push(bucket); }
     bucket.pages.push(page);
   }
-
   return groups;
 }

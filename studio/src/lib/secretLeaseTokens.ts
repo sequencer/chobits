@@ -2,119 +2,65 @@ import type { MintedSecretLease } from '../types/models';
 import { findMarkdownCodeRanges } from './identityPrettifier';
 
 export const SECRET_MAGIC_PREFIX = '🔒$';
+const SECRET_IDENT_RE = /[A-Za-z_][A-Za-z0-9_]*/y;
 
 export interface SecretLeaseRegistry {
-  /** Record newly minted leases so subsequent composer submits expand `🔒$NAME` -> `chobits-secret://...`. */
   record(leases: readonly MintedSecretLease[]): void;
-  /** Consume/resolve the next minted `chobits-secret://` URI for `secretName`, if registered. */
   consume(secretName: string): string | undefined;
-  /** Clear recorded leases (useful for isolated unit tests). */
   clear(): void;
 }
 
 export function createSecretLeaseRegistry(): SecretLeaseRegistry {
   const queues = new Map<string, string[]>();
   const latest = new Map<string, string>();
-
   return {
-    record(leases: readonly MintedSecretLease[]) {
+    record(leases) {
       for (const lease of leases) {
         const name = lease.secretName.trim();
         const uri = lease.uri.trim();
         if (!name || !uri) continue;
-        const q = queues.get(name) ?? [];
-        q.push(uri);
-        queues.set(name, q);
+        const q = queues.get(name);
+        if (q) q.push(uri); else queues.set(name, [uri]);
         latest.set(name, uri);
       }
     },
-    consume(secretName: string): string | undefined {
+    consume: (secretName) => {
       const q = queues.get(secretName);
-      if (q && q.length > 0) {
-        return q.shift();
-      }
-      return latest.get(secretName);
+      return q && q.length > 0 ? q.shift() : latest.get(secretName);
     },
-    clear() {
-      queues.clear();
-      latest.clear();
-    },
+    clear: () => { queues.clear(); latest.clear(); },
   };
 }
 
 const defaultRegistry = createSecretLeaseRegistry();
+export const recordMintedSecretLeases = (leases: readonly MintedSecretLease[]): void => defaultRegistry.record(leases);
+export const clearMintedSecretLeases = (): void => defaultRegistry.clear();
+export const formatSecretMagicPlaceholder = (secretName: string): string => `${SECRET_MAGIC_PREFIX}${secretName}`;
 
-export function recordMintedSecretLeases(leases: readonly MintedSecretLease[]): void {
-  defaultRegistry.record(leases);
-}
-
-export function clearMintedSecretLeases(): void {
-  defaultRegistry.clear();
-}
-
-export function formatSecretMagicPlaceholder(secretName: string): string {
-  return `${SECRET_MAGIC_PREFIX}${secretName}`;
-}
-
-const IDENT_FIRST_RE = /^[A-Za-z_]$/;
-const IDENT_CONT_RE = /^[A-Za-z0-9_]$/;
-
-/**
- * Expands `🔒$<SECRET_NAME>` composer magic placeholders outside Markdown fenced code blocks
- * and inline code spans into their minted `chobits-secret://<lease_token>/<SECRET_NAME>` URIs.
- */
-export function expandSecretMagicTokensForWire(
-  text: string,
-  registry: SecretLeaseRegistry = defaultRegistry,
-): string {
-  if (!text || !text.includes(SECRET_MAGIC_PREFIX)) {
-    return text;
-  }
-
+export function expandSecretMagicTokensForWire(text: string, registry: SecretLeaseRegistry = defaultRegistry): string {
+  if (!text || !text.includes(SECRET_MAGIC_PREFIX)) return text;
   const codeRanges = findMarkdownCodeRanges(text);
   const prefixLen = SECRET_MAGIC_PREFIX.length;
   let out = '';
   let cursor = 0;
-  let rangeIdx = 0;
-  let i = 0;
 
-  while (i < text.length) {
-    while (rangeIdx < codeRanges.length && i >= codeRanges[rangeIdx]![1]) {
-      rangeIdx += 1;
-    }
+  for (let rangeIdx = 0, i = text.indexOf(SECRET_MAGIC_PREFIX); i !== -1; ) {
+    while (rangeIdx < codeRanges.length && i >= codeRanges[rangeIdx]![1]) rangeIdx++;
     if (rangeIdx < codeRanges.length && i >= codeRanges[rangeIdx]![0]) {
-      const codeEnd = codeRanges[rangeIdx]![1];
-      out += text.slice(cursor, codeEnd);
-      i = codeEnd;
-      cursor = codeEnd;
+      i = text.indexOf(SECRET_MAGIC_PREFIX, codeRanges[rangeIdx]![1]);
       continue;
     }
-
-    if (text.startsWith(SECRET_MAGIC_PREFIX, i)) {
-      const nameStart = i + prefixLen;
-      const firstChar = text[nameStart];
-      if (firstChar && IDENT_FIRST_RE.test(firstChar)) {
-        let nameEnd = nameStart + 1;
-        while (nameEnd < text.length && IDENT_CONT_RE.test(text[nameEnd]!)) {
-          nameEnd += 1;
-        }
-        const secretName = text.slice(nameStart, nameEnd);
-        const resolvedUri = registry.consume(secretName);
-        if (resolvedUri) {
-          out += text.slice(cursor, i);
-          out += resolvedUri;
-          i = nameEnd;
-          cursor = nameEnd;
-          continue;
-        }
-      }
+    const nameStart = i + prefixLen;
+    SECRET_IDENT_RE.lastIndex = nameStart;
+    const match = SECRET_IDENT_RE.exec(text);
+    const resolvedUri = match ? registry.consume(match[0]) : undefined;
+    if (match && resolvedUri) {
+      out += text.slice(cursor, i) + resolvedUri;
+      cursor = nameStart + match[0].length;
+      i = text.indexOf(SECRET_MAGIC_PREFIX, cursor);
+    } else {
+      i = text.indexOf(SECRET_MAGIC_PREFIX, nameStart);
     }
-
-    i += 1;
   }
-
-  if (cursor < text.length) {
-    out += text.slice(cursor);
-  }
-  return out;
+  return cursor === 0 ? text : out + text.slice(cursor);
 }

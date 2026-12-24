@@ -2,10 +2,12 @@
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 
-/* ==========================================================================
-   Shared Floating Multi-Stage @ Mention & Agent Creation Wizard
-   (Used by NewThreadModal and Thread Reply Composer)
-   ========================================================================== */
+// Shared Floating Multi-Stage @ Mention, Agent Creation & / Slash Command Wizard
+
+@mixin focus-inset {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
 
 .cb-nt-completion-menu {
   position: absolute;
@@ -17,21 +19,19 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+
+  &--above { inset-block-end: calc(100% + #{$spacing-02}); inset-block-start: auto; }
 }
 
-.cb-nt-completion-menu--above {
-  inset-block-end: calc(100% + #{$spacing-02});
-  inset-block-start: auto;
-}
-
-.cb-nt-completion-head {
+.cb-nt-completion-head, .cb-slash-footer {
   display: flex;
   align-items: center;
   gap: $spacing-03;
   padding: $spacing-02 $spacing-04;
-  border-block-end: 1px solid var(--cds-border-subtle-00);
   background: var(--cds-layer-01);
 }
+.cb-nt-completion-head { border-block-end: 1px solid var(--cds-border-subtle-00); }
+.cb-slash-footer { justify-content: space-between; border-block-start: 1px solid var(--cds-border-subtle-00); }
 
 .cb-nt-completion-stage-label {
   @include type.type-style('label-01');
@@ -49,10 +49,7 @@
   padding: $spacing-01 0;
   @include type.type-style('body-compact-01');
   color: var(--cds-text-primary);
-}
-
-.cb-nt-completion-search::placeholder {
-  color: var(--cds-text-placeholder);
+  &::placeholder { color: var(--cds-text-placeholder); }
 }
 
 .cb-nt-completion-list {
@@ -62,20 +59,23 @@
   overflow-x: hidden;
   overflow-y: auto;
   padding-block: $spacing-01;
+
+  &--exiting {
+    pointer-events: none;
+    > .cb-nt-completion-row {
+      transform: translate3d(-3.25rem, 0, 0);
+      opacity: 0;
+      transition: transform $duration-fast-02 motion(exit, productive), opacity $duration-fast-02 motion(exit, productive);
+    }
+  }
+
+  &--entering > .cb-nt-completion-row {
+    animation: cb-nt-row-enter-rtl $duration-moderate-01 motion(entrance, productive) both;
+  }
 }
 
-.cb-nt-completion-row {
-  transform: translate3d(0, 0, 0);
-  opacity: 1;
-  will-change: transform, opacity;
-}
-
-.cb-nt-completion-sep {
-  block-size: 1px;
-  background: var(--cds-border-subtle-00);
-  margin: $spacing-01 0;
-  flex-shrink: 0;
-}
+.cb-nt-completion-row { transform: translate3d(0, 0, 0); opacity: 1; will-change: transform, opacity; }
+.cb-nt-completion-sep { block-size: 1px; background: var(--cds-border-subtle-00); margin: $spacing-01 0; flex-shrink: 0; }
 
 .cb-nt-completion-option {
   display: flex;
@@ -91,125 +91,46 @@
   cursor: pointer;
   min-block-size: 2.375rem;
   transition: background-color $duration-fast-01 motion(standard, productive);
-}
 
-.cb-nt-completion-option:hover,
-.cb-nt-completion-option.is-active {
-  background: var(--cds-layer-hover-01);
-}
-
-.cb-nt-completion-option:focus-visible {
-  outline: 2px solid var(--cds-focus);
-  outline-offset: -2px;
-}
-
-/* Staggered Right-to-Left Swipe Transitions (Carbon Motion) */
-
-.cb-nt-completion-list--exiting {
-  pointer-events: none;
-}
-
-.cb-nt-completion-list--exiting > .cb-nt-completion-row {
-  transform: translate3d(-3.25rem, 0, 0);
-  opacity: 0;
-  transition:
-    transform $duration-fast-02 motion(exit, productive),
-    opacity $duration-fast-02 motion(exit, productive);
+  &:hover, &.is-active { background: var(--cds-layer-hover-01); }
+  &:focus-visible { @include focus-inset; }
+  &:disabled { opacity: 0.55; cursor: not-allowed; }
 }
 
 @keyframes cb-nt-row-enter-rtl {
-  from {
-    opacity: 0;
-    transform: translate3d(1.5rem, 0, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-.cb-nt-completion-list--entering > .cb-nt-completion-row {
-  animation: cb-nt-row-enter-rtl $duration-moderate-01 motion(entrance, productive) both;
+  from { opacity: 0; transform: translate3d(1.5rem, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
 @for $i from 1 through 18 {
-  .cb-nt-completion-list--exiting > .cb-nt-completion-row:nth-child(#{$i}) {
-    transition-delay: #{min($i - 1, 7) * 28}ms;
-  }
-  .cb-nt-completion-list--entering > .cb-nt-completion-row:nth-child(#{$i}) {
-    animation-delay: #{min($i - 1, 7) * 20}ms;
-  }
+  .cb-nt-completion-list--exiting > .cb-nt-completion-row:nth-child(#{$i}) { transition-delay: #{min($i - 1, 7) * 28}ms; }
+  .cb-nt-completion-list--entering > .cb-nt-completion-row:nth-child(#{$i}) { animation-delay: #{min($i - 1, 7) * 20}ms; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .cb-nt-completion-list--exiting > .cb-nt-completion-row,
-  .cb-nt-completion-list--entering > .cb-nt-completion-row {
-    transition: none;
-    animation: none;
-    transform: none;
-  }
+  .cb-nt-completion-list--entering > .cb-nt-completion-row { transition: none; animation: none; transform: none; }
 }
 
-.cb-nt-completion-main {
-  display: inline-flex;
-  align-items: center;
-  gap: $spacing-03;
-  min-inline-size: 0;
-}
+.cb-nt-completion-main { display: inline-flex; align-items: center; gap: $spacing-03; min-inline-size: 0; }
+.cb-nt-completion-text-col { display: flex; flex-direction: column; gap: 1px; min-inline-size: 0; }
 
-.cb-nt-completion-icon-badge {
+.cb-nt-completion-icon-badge, .cb-slash-back-btn, .cb-slash-check-box {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: 1.25rem;
-  block-size: 1.25rem;
-  color: var(--cds-icon-secondary);
   flex-shrink: 0;
 }
+.cb-nt-completion-icon-badge { inline-size: 1.25rem; block-size: 1.25rem; color: var(--cds-icon-secondary); }
 
-.cb-nt-completion-text-col {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-inline-size: 0;
-}
+.cb-nt-completion-title { @include type.type-style('body-compact-01'); font-weight: 600; color: var(--cds-text-primary); }
+.cb-nt-completion-sub { @include type.type-style('helper-text-01'); color: var(--cds-text-secondary); }
+.cb-nt-completion-mono { @include type.type-style('code-01'); color: var(--cds-text-primary); }
+.cb-nt-completion-right { display: inline-flex; align-items: center; gap: $spacing-02; flex-shrink: 0; color: var(--cds-icon-secondary); }
+.cb-nt-completion-meta { @include type.type-style('label-01'); color: var(--cds-text-helper); }
+.cb-nt-completion-key { @include type.type-style('code-01'); color: var(--cds-text-helper); }
 
-.cb-nt-completion-title {
-  @include type.type-style('body-compact-01');
-  font-weight: 600;
-  color: var(--cds-text-primary);
-}
-
-.cb-nt-completion-sub {
-  @include type.type-style('helper-text-01');
-  color: var(--cds-text-secondary);
-}
-
-.cb-nt-completion-mono {
-  @include type.type-style('code-01');
-  color: var(--cds-text-primary);
-}
-
-.cb-nt-completion-right {
-  display: inline-flex;
-  align-items: center;
-  gap: $spacing-02;
-  flex-shrink: 0;
-  color: var(--cds-icon-secondary);
-}
-
-.cb-nt-completion-meta {
-  @include type.type-style('label-01');
-  color: var(--cds-text-helper);
-}
-
-.cb-nt-completion-key {
-  @include type.type-style('code-01');
-  color: var(--cds-text-helper);
-}
-
-.cb-nt-completion-empty,
-.cb-nt-completion-status {
+.cb-nt-completion-empty, .cb-nt-completion-status {
   @include type.type-style('helper-text-01');
   color: var(--cds-text-helper);
   padding: $spacing-03 $spacing-04;
@@ -222,18 +143,10 @@
   border-block-start: 1px solid var(--cds-border-subtle-00);
 }
 
-/* ==========================================================================
-   / Slash Command & Secret Lease Multi-Select Wizard Extensions
-   ========================================================================== */
-
-.cb-slash-completion-menu {
-  inline-size: min(24rem, calc(100vw - #{$spacing-07}));
-}
+// / Slash Command & Secret Lease Multi-Select Wizard Extensions
+.cb-slash-completion-menu { inline-size: min(24rem, calc(100vw - #{$spacing-07})); }
 
 .cb-slash-back-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   inline-size: 1.5rem;
   block-size: 1.5rem;
   padding: 0;
@@ -241,93 +154,28 @@
   border: none;
   color: var(--cds-icon-secondary);
   cursor: pointer;
-  flex-shrink: 0;
   transition: background-color $duration-fast-01 motion(standard, productive);
-}
-
-.cb-slash-back-btn:hover {
-  background: var(--cds-layer-hover-01);
-  color: var(--cds-icon-primary);
-}
-
-.cb-slash-back-btn:focus-visible {
-  outline: 2px solid var(--cds-focus);
-  outline-offset: -2px;
+  &:hover { background: var(--cds-layer-hover-01); color: var(--cds-icon-primary); }
+  &:focus-visible { @include focus-inset; }
 }
 
 .cb-slash-check-box {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   inline-size: 1rem;
   block-size: 1rem;
   border: 1px solid var(--cds-icon-primary);
   background: transparent;
   color: var(--cds-icon-on-color);
-  flex-shrink: 0;
-  transition:
-    background-color $duration-fast-01 motion(standard, productive),
-    border-color $duration-fast-01 motion(standard, productive);
+  transition: background-color $duration-fast-01 motion(standard, productive), border-color $duration-fast-01 motion(standard, productive);
+  &.is-checked { background: var(--cds-interactive); border-color: var(--cds-interactive); }
 }
 
-.cb-slash-check-box.is-checked {
-  background: var(--cds-interactive);
-  border-color: var(--cds-interactive);
-}
+.cb-slash-lease-form { display: flex; flex-direction: column; gap: $spacing-04; padding-block-start: $spacing-03; }
+.cb-slash-field { display: flex; flex-direction: column; gap: $spacing-02; padding-inline: $spacing-04; }
+.cb-slash-field-label { @include type.type-style('label-01'); color: var(--cds-text-secondary); }
+.cb-slash-field-hint { @include type.type-style('helper-text-01'); color: var(--cds-text-helper); }
 
-.cb-nt-completion-option:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.cb-slash-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: $spacing-03;
-  padding: $spacing-02 $spacing-04;
-  background: var(--cds-layer-01);
-  border-block-start: 1px solid var(--cds-border-subtle-00);
-}
-
-.cb-slash-lease-form {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-04;
-  padding-block-start: $spacing-03;
-}
-
-.cb-slash-selected-chips {
-  display: flex;
-  align-items: center;
-  gap: $spacing-02;
-  flex-wrap: wrap;
-  padding-inline: $spacing-04;
-}
-
-.cb-slash-field {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-02;
-  padding-inline: $spacing-04;
-}
-
-.cb-slash-field-label {
-  @include type.type-style('label-01');
-  color: var(--cds-text-secondary);
-}
-
-.cb-slash-field-hint {
-  @include type.type-style('helper-text-01');
-  color: var(--cds-text-helper);
-}
-
-.cb-slash-presets {
-  display: flex;
-  align-items: center;
-  gap: $spacing-02;
-  flex-wrap: wrap;
-}
+.cb-slash-selected-chips, .cb-slash-presets { display: flex; align-items: center; gap: $spacing-02; flex-wrap: wrap; }
+.cb-slash-selected-chips { padding-inline: $spacing-04; }
 
 .cb-slash-preset-chip {
   @include type.type-style('code-01');
@@ -340,23 +188,9 @@
     background-color $duration-fast-01 motion(standard, productive),
     border-color $duration-fast-01 motion(standard, productive),
     color $duration-fast-01 motion(standard, productive);
-}
-
-.cb-slash-preset-chip:hover {
-  background: var(--cds-layer-hover-01);
-  color: var(--cds-text-primary);
-}
-
-.cb-slash-preset-chip.is-selected {
-  background: var(--cds-layer-selected-01);
-  border-color: var(--cds-interactive);
-  color: var(--cds-text-primary);
-  font-weight: 600;
-}
-
-.cb-slash-preset-chip:focus-visible {
-  outline: 2px solid var(--cds-focus);
-  outline-offset: -2px;
+  &:hover { background: var(--cds-layer-hover-01); color: var(--cds-text-primary); }
+  &.is-selected { background: var(--cds-layer-selected-01); border-color: var(--cds-interactive); color: var(--cds-text-primary); font-weight: 600; }
+  &:focus-visible { @include focus-inset; }
 }
 
 .cb-slash-input {
@@ -368,17 +202,9 @@
   border-block-end: 1px solid var(--cds-border-strong-01);
   color: var(--cds-text-primary);
   @include type.type-style('code-01');
-}
-
-.cb-slash-input:focus {
-  outline: 2px solid var(--cds-focus);
-  outline-offset: -2px;
+  &:focus { @include focus-inset; }
 }
 
 @media (max-width: 42rem) {
-  .cb-nt-completion-menu {
-    left: $spacing-03 !important;
-    right: $spacing-03;
-    inline-size: auto;
-  }
+  .cb-nt-completion-menu { left: $spacing-03 !important; right: $spacing-03; inline-size: auto; }
 }

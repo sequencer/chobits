@@ -1,346 +1,134 @@
-import type {
-  CenterViewMode,
-  RightPanelMode,
-  SettingsSection,
-  Thread,
-} from '../types/models';
+import type { CenterViewMode, RightPanelMode, SettingsSection, Thread } from '../types/models';
 
-export interface StudioLocationLike {
-  pathname: string;
-  search: string;
-  hash: string;
-}
+export interface StudioLocationLike { pathname: string; search: string; hash: string; }
 
 export interface ParsedStudioRoute {
-  centerView: CenterViewMode;
-  threadRef: string | null;
-  projectId: string | null;
-  wikiSlug: string | null;
-  settingsSection?: SettingsSection;
-  rightPanelOpen?: boolean;
-  rightPanelMode?: RightPanelMode;
-  fileBrowserOpen?: boolean;
-  editorFile?: string | null;
-  postSeq?: number;
-  focusSeq?: number;
+  centerView: CenterViewMode; threadRef: string | null; projectId: string | null; wikiSlug: string | null;
+  settingsSection?: SettingsSection; rightPanelOpen?: boolean; rightPanelMode?: RightPanelMode;
+  fileBrowserOpen?: boolean; editorFile?: string | null; postSeq?: number; focusSeq?: number;
 }
 
 export interface StudioUrlState {
-  centerView: CenterViewMode;
-  threadId: string | null;
-  projectId: string | null;
-  wikiSlug: string | null;
-  settingsSection?: SettingsSection;
-  rightPanelOpen: boolean;
-  rightPanelMode: RightPanelMode;
-  fileBrowserOpen: boolean;
-  activeEditorFile?: string | null;
-  scrollPostSeq?: number;
-  focusPostSeq?: number;
+  centerView: CenterViewMode; threadId: string | null; projectId: string | null; wikiSlug: string | null;
+  settingsSection?: SettingsSection; rightPanelOpen: boolean; rightPanelMode: RightPanelMode;
+  fileBrowserOpen: boolean; activeEditorFile?: string | null; scrollPostSeq?: number; focusPostSeq?: number;
 }
 
-function decodeSegment(seg: string): string {
-  try {
-    return decodeURIComponent(seg);
-  } catch {
-    return seg;
-  }
-}
+const VALID_PANEL_MODES: Record<string, true> = { info: true, runs: true, editor: true, devtools: true };
+const TRAILING_SLASH_RE = /\/+$/;
+const LEGACY_THREAD_HASH_RE = /^#thread-(\d+)(?:-post-(\d+))?$/;
+const DIGITS_ONLY_RE = /^\d+$/;
+const POST_HASH_RE = /^#post-(\d+)$/;
+const SETTINGS_PATHS: Record<SettingsSection, string> = {
+  general: '/settings', secrets: '/settings/secrets',
+  resources: '/settings/resources', 'resources-history': '/settings/resources/history',
+};
 
-const VALID_PANEL_MODES: ReadonlySet<string> = new Set([
-  'info',
-  'runs',
-  'editor',
-  'devtools',
-]);
+const route = (centerView: CenterViewMode, extra?: Partial<ParsedStudioRoute>): ParsedStudioRoute => ({
+  centerView, threadRef: null, projectId: null, wikiSlug: null, ...extra,
+});
 
-function resolveDefaultBasePath(): string {
-  const raw =
-    typeof import.meta !== 'undefined' &&
-    import.meta.env &&
-    typeof import.meta.env.BASE_URL === 'string'
-      ? import.meta.env.BASE_URL
-      : '/';
-  return normalizeStudioBasePath(raw);
-}
-
-/**
- * Normalizes a base path (such as Vite `BASE_URL`) to `""` for root or `"/subpath"` without a trailing slash.
- */
 export function normalizeStudioBasePath(basePath?: string | null): string {
-  if (!basePath) return '';
-  const trimmed = basePath.trim();
+  const trimmed = basePath?.trim();
   if (!trimmed || trimmed === '/' || trimmed === '.') return '';
-  const withLead = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  return withLead.replace(/\/+$/, '');
+  return (trimmed.startsWith('/') ? trimmed : `/${trimmed}`).replace(TRAILING_SLASH_RE, '');
 }
 
-function stripBasePath(pathname: string, basePrefix: string): string {
-  if (!basePrefix) return pathname || '/';
-  if (pathname === basePrefix) return '/';
-  if (pathname.startsWith(`${basePrefix}/`)) {
-    return pathname.slice(basePrefix.length) || '/';
-  }
-  return pathname || '/';
-}
+const resolveBase = (options?: { basePath?: string }): string =>
+  normalizeStudioBasePath(
+    options?.basePath !== undefined
+      ? options.basePath
+      : typeof import.meta !== 'undefined' && typeof import.meta.env?.BASE_URL === 'string'
+        ? import.meta.env.BASE_URL
+        : '/',
+  );
 
-function withBasePath(routePath: string, basePrefix: string): string {
-  if (!basePrefix) return routePath;
-  if (routePath === '/') return `${basePrefix}/`;
-  return `${basePrefix}${routePath}`;
-}
+const withBasePath = (routePath: string, base: string): string =>
+  !base ? routePath : routePath === '/' ? `${base}/` : `${base}${routePath}`;
 
-/**
- * Parses `window.location` (pathname + search + hash) into initial Studio view state.
- * Safe in headless Node environments when passed `null` or `undefined`.
- */
 export function parseStudioLocation(
   loc: StudioLocationLike | null | undefined,
   options?: { basePath?: string },
 ): ParsedStudioRoute {
-  if (!loc) {
-    return {
-      centerView: 'dashboard',
-      threadRef: null,
-      projectId: null,
-      wikiSlug: null,
-    };
-  }
-
-  const basePrefix =
-    options?.basePath !== undefined
-      ? normalizeStudioBasePath(options.basePath)
-      : resolveDefaultBasePath();
-  const relativePathname = stripBasePath(loc.pathname || '/', basePrefix);
-
-  const segments = relativePathname
-    .split('/')
-    .filter((s) => s.length > 0)
-    .map(decodeSegment);
-
+  if (!loc) return route('dashboard');
+  const base = resolveBase(options);
+  const rawPath = loc.pathname || '/';
+  const relPath = !base ? rawPath : rawPath === base ? '/' : rawPath.startsWith(`${base}/`) ? rawPath.slice(base.length) || '/' : rawPath;
+  const segments = relPath.split('/').filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
   const hash = loc.hash || '';
-  const search = loc.search || '';
 
   if (segments.length === 0) {
-    const legacyMatch = hash.match(/^#thread-(\d+)(?:-post-(\d+))?$/);
-    if (legacyMatch?.[1]) {
-      const postSeq = legacyMatch[2] ? Number.parseInt(legacyMatch[2], 10) : undefined;
-      return {
-        centerView: 'thread',
-        threadRef: legacyMatch[1],
-        projectId: null,
-        wikiSlug: null,
-        postSeq: postSeq !== undefined && Number.isFinite(postSeq) ? postSeq : undefined,
-      };
-    }
-    return {
-      centerView: 'dashboard',
-      threadRef: null,
-      projectId: null,
-      wikiSlug: null,
-    };
+    const legacy = LEGACY_THREAD_HASH_RE.exec(hash);
+    const seq = legacy?.[2] ? Number.parseInt(legacy[2], 10) : undefined;
+    return legacy?.[1] ? route('thread', { threadRef: legacy[1], postSeq: Number.isFinite(seq) ? seq : undefined }) : route('dashboard');
   }
 
-  const head = segments[0];
-
-  if (head === 'wiki' && segments.length === 1) {
-    return {
-      centerView: 'wiki',
-      threadRef: null,
-      projectId: null,
-      wikiSlug: null,
-    };
-  }
-
-  if ((head === 'cronjobs' || head === 'automations') && segments.length === 1) {
-    return {
-      centerView: 'cronjobs',
-      threadRef: null,
-      projectId: null,
-      wikiSlug: null,
-    };
-  }
-
+  const [head, s1, s2, s3] = segments;
+  if (head === 'wiki' && segments.length === 1) return route('wiki');
+  if ((head === 'cronjobs' || head === 'automations') && segments.length === 1) return route('cronjobs');
   if (head === 'settings') {
-    const sub = segments[1];
-    const sub2 = segments[2];
     const settingsSection: SettingsSection =
-      (sub === 'resources' && sub2 === 'history') || sub === 'approvals'
-        ? 'resources-history'
-        : sub === 'resources'
-          ? 'resources'
-          : sub === 'secrets' || sub === 'credentials'
-            ? 'secrets'
-            : 'general';
-    return {
-      centerView: 'settings',
-      threadRef: null,
-      projectId: null,
-      wikiSlug: null,
-      settingsSection,
-    };
+      (s1 === 'resources' && s2 === 'history') || s1 === 'approvals' ? 'resources-history'
+      : s1 === 'resources' ? 'resources'
+      : s1 === 'secrets' || s1 === 'credentials' ? 'secrets'
+      : 'general';
+    return route('settings', { settingsSection });
   }
-
-  if (head === 'projects' && segments[1]) {
-    const projectId = segments[1];
-    if (segments[2] === 'wiki') {
-      const wikiSlug = segments[3] ?? null;
-      return {
-        centerView: 'project-wiki',
-        threadRef: null,
-        projectId,
-        wikiSlug,
-      };
-    }
-    if (segments.length === 2) {
-      return {
-        centerView: 'project',
-        threadRef: null,
-        projectId,
-        wikiSlug: null,
-      };
-    }
+  if (head === 'projects' && s1) {
+    if (s2 === 'wiki') return route('project-wiki', { projectId: s1, wikiSlug: s3 ?? null });
+    if (segments.length === 2) return route('project', { projectId: s1 });
   }
-
-  if ((head === 'threads' || head === 't') && segments[1]) {
-    const threadRef = segments[1];
-    const params = new URLSearchParams(search);
-    const panelParam = params.get('panel');
-
-    let rightPanelOpen: boolean | undefined;
-    let rightPanelMode: RightPanelMode | undefined;
-    if (panelParam === 'none') {
-      rightPanelOpen = false;
-    } else if (panelParam && VALID_PANEL_MODES.has(panelParam)) {
-      rightPanelOpen = true;
-      rightPanelMode = panelParam as RightPanelMode;
-    }
-
-    const fileParam = params.get('file');
-    const treeParam = params.get('tree');
-    const fileBrowserOpen = treeParam === '1' ? true : undefined;
-
+  if ((head === 'threads' || head === 't') && s1) {
+    const params = new URLSearchParams(loc.search || '');
+    const panel = params.get('panel');
+    const rightPanelOpen = panel === 'none' ? false : panel && VALID_PANEL_MODES[panel] ? true : undefined;
     const focusParam = params.get('focus');
-    let focusSeq: number | undefined;
-    if (focusParam && /^\d+$/.test(focusParam)) {
-      const parsedFocus = Number.parseInt(focusParam, 10);
-      if (Number.isSafeInteger(parsedFocus) && parsedFocus >= 1) {
-        focusSeq = parsedFocus;
-      }
-    }
-
-    const postMatch = hash.match(/^#post-(\d+)$/);
-    const parsedSeq = postMatch?.[1] ? Number.parseInt(postMatch[1], 10) : undefined;
-
-    return {
-      centerView: 'thread',
-      threadRef,
-      projectId: null,
-      wikiSlug: null,
+    const parsedFocus = focusParam && DIGITS_ONLY_RE.test(focusParam) ? Number.parseInt(focusParam, 10) : undefined;
+    const postSeqRaw = POST_HASH_RE.exec(hash)?.[1];
+    const postSeq = postSeqRaw ? Number.parseInt(postSeqRaw, 10) : undefined;
+    return route('thread', {
+      threadRef: s1,
       rightPanelOpen,
-      rightPanelMode,
-      fileBrowserOpen,
-      editorFile: fileParam || undefined,
-      postSeq: parsedSeq !== undefined && Number.isFinite(parsedSeq) ? parsedSeq : undefined,
-      focusSeq,
-    };
+      rightPanelMode: rightPanelOpen ? (panel as RightPanelMode) : undefined,
+      fileBrowserOpen: params.get('tree') === '1' ? true : undefined,
+      editorFile: params.get('file') || undefined,
+      postSeq: Number.isFinite(postSeq) ? postSeq : undefined,
+      focusSeq: parsedFocus !== undefined && Number.isSafeInteger(parsedFocus) && parsedFocus >= 1 ? parsedFocus : undefined,
+    });
   }
-
-  return {
-    centerView: 'dashboard',
-    threadRef: null,
-    projectId: null,
-    wikiSlug: null,
-  };
+  return route('dashboard');
 }
 
-/**
- * Resolves a thread from either its canonical `id` or numeric `iid`.
- */
-export function resolveThreadFromRef(
-  threads: readonly Thread[],
-  threadRef: string | null | undefined,
-): Thread | undefined {
-  if (!threadRef) return undefined;
-  const exact = threads.find((t) => t.id === threadRef);
-  if (exact) return exact;
-  return threads.find((t) => String(t.iid) === threadRef);
-}
+export const resolveThreadFromRef = (threads: readonly Thread[], threadRef: string | null | undefined): Thread | undefined =>
+  threadRef ? threads.find((t) => t.id === threadRef) ?? threads.find((t) => String(t.iid) === threadRef) : undefined;
 
-/**
- * Serializes Studio navigation & sub-panel state into a canonical URL (`pathname + search + hash`).
- */
-export function buildStudioUrl(
-  input: StudioUrlState,
-  options?: { basePath?: string },
-): string {
-  const basePrefix =
-    options?.basePath !== undefined
-      ? normalizeStudioBasePath(options.basePath)
-      : resolveDefaultBasePath();
-
+export function buildStudioUrl(input: StudioUrlState, options?: { basePath?: string }): string {
+  const base = resolveBase(options);
   switch (input.centerView) {
-    case 'dashboard':
-      return withBasePath('/', basePrefix);
-    case 'wiki':
-      return withBasePath('/wiki', basePrefix);
-    case 'cronjobs':
-      return withBasePath('/cronjobs', basePrefix);
-    case 'settings':
-      if (input.settingsSection === 'secrets') {
-        return withBasePath('/settings/secrets', basePrefix);
-      }
-      if (input.settingsSection === 'resources-history') {
-        return withBasePath('/settings/resources/history', basePrefix);
-      }
-      if (input.settingsSection === 'resources') {
-        return withBasePath('/settings/resources', basePrefix);
-      }
-      return withBasePath('/settings', basePrefix);
-    case 'project':
-      return input.projectId
-        ? withBasePath(`/projects/${encodeURIComponent(input.projectId)}`, basePrefix)
-        : withBasePath('/', basePrefix);
+    case 'dashboard': return withBasePath('/', base);
+    case 'wiki': return withBasePath('/wiki', base);
+    case 'cronjobs': return withBasePath('/cronjobs', base);
+    case 'settings': return withBasePath(SETTINGS_PATHS[input.settingsSection ?? 'general'] ?? '/settings', base);
+    case 'project': return withBasePath(input.projectId ? `/projects/${encodeURIComponent(input.projectId)}` : '/', base);
     case 'project-wiki':
-      if (!input.projectId) return withBasePath('/', basePrefix);
-      return input.wikiSlug
-        ? withBasePath(
-            `/projects/${encodeURIComponent(input.projectId)}/wiki/${encodeURIComponent(input.wikiSlug)}`,
-            basePrefix,
-          )
-        : withBasePath(`/projects/${encodeURIComponent(input.projectId)}/wiki`, basePrefix);
+      return withBasePath(input.projectId ? `/projects/${encodeURIComponent(input.projectId)}/wiki${input.wikiSlug ? `/${encodeURIComponent(input.wikiSlug)}` : ''}` : '/', base);
     case 'thread': {
-      if (!input.threadId) return withBasePath('/', basePrefix);
-      const basePath = withBasePath(`/threads/${encodeURIComponent(input.threadId)}`, basePrefix);
+      if (!input.threadId) return withBasePath('/', base);
+      const basePath = withBasePath(`/threads/${encodeURIComponent(input.threadId)}`, base);
       const params = new URLSearchParams();
-
-      if (!input.rightPanelOpen) {
-        params.set('panel', 'none');
-      } else if (input.rightPanelMode !== 'info') {
+      if (!input.rightPanelOpen) params.set('panel', 'none');
+      else if (input.rightPanelMode !== 'info') {
         params.set('panel', input.rightPanelMode);
         if (input.rightPanelMode === 'editor') {
-          if (input.activeEditorFile) {
-            params.set('file', input.activeEditorFile);
-          }
-          if (input.fileBrowserOpen) {
-            params.set('tree', '1');
-          }
+          if (input.activeEditorFile) params.set('file', input.activeEditorFile);
+          if (input.fileBrowserOpen) params.set('tree', '1');
         }
       }
-
-      if (
-        input.focusPostSeq !== undefined &&
-        Number.isSafeInteger(input.focusPostSeq) &&
-        input.focusPostSeq >= 1
-      ) {
+      if (input.focusPostSeq !== undefined && Number.isSafeInteger(input.focusPostSeq) && input.focusPostSeq >= 1) {
         params.set('focus', String(input.focusPostSeq));
       }
-
       const query = params.toString();
-      const hash =
-        input.scrollPostSeq !== undefined && Number.isFinite(input.scrollPostSeq)
-          ? `#post-${input.scrollPostSeq}`
-          : '';
+      const hash = input.scrollPostSeq !== undefined && Number.isFinite(input.scrollPostSeq) ? `#post-${input.scrollPostSeq}` : '';
       return `${basePath}${query ? `?${query}` : ''}${hash}`;
     }
   }

@@ -2,10 +2,13 @@
 @use '@carbon/react/scss/spacing' as *;
 @use '@carbon/react/scss/type';
 
-/* ==========================================================================
-   Chobits Studio — Standalone Demo Overlay & Product Introduction Tour
-   (Loaded exclusively by src/demo/main.tsx; 0 bytes in production dist/)
-   ========================================================================== */
+// Standalone Demo Overlay & Product Introduction Tour (demo bundle only)
+
+@mixin col($gap: 0) {
+  display: flex;
+  flex-direction: column;
+  @if $gap != 0 { gap: $gap; }
+}
 
 .cb-demo-dock {
   position: fixed;
@@ -18,11 +21,8 @@
   border: 1px solid var(--cds-border-strong-01);
   box-shadow: 0 4px 16px var(--cds-shadow);
   transition: box-shadow $duration-fast-02 motion(standard, productive);
-}
 
-.cb-demo-dock--collapsed {
-  width: auto;
-  max-width: calc(100vw - #{$spacing-07});
+  &--collapsed { width: auto; max-width: calc(100vw - #{$spacing-07}); }
 }
 
 .cb-demo-bar {
@@ -38,222 +38,69 @@
   align-items: center;
   min-width: 0;
   flex-wrap: nowrap;
+
+  .cds--btn--sm {
+    padding-inline: $spacing-03 $spacing-07;
+    white-space: nowrap;
+    .cds--btn__icon { inset-inline-end: $spacing-03; }
+  }
 }
 
-.cb-demo-bar-left .cds--btn--sm {
-  padding-inline: $spacing-03 $spacing-07;
-  white-space: nowrap;
-}
+.cb-demo-bar-actions { display: flex; align-items: center; flex-shrink: 0; }
+.cb-demo-lang-btn.cds--btn--sm { padding-inline: $spacing-03; min-inline-size: 2rem; }
+.cb-demo-bar-divider { inline-size: 1px; block-size: $spacing-05; background: var(--cds-border-subtle-01); margin-inline: $spacing-01; }
 
-.cb-demo-bar-left .cds--btn--sm .cds--btn__icon {
-  inset-inline-end: $spacing-03;
-}
+.cb-demo-panel { @include col; border-top: 1px solid var(--cds-border-subtle-01); background: var(--cds-background); }
+.cb-demo-scene { @include col($spacing-03); padding: $spacing-05; }
+.cb-demo-scene-meta { display: flex; align-items: center; justify-content: space-between; gap: $spacing-03; }
+.cb-demo-scene-counter { @include type.type-style('code-01'); color: var(--cds-text-secondary); letter-spacing: 0.04em; }
 
-.cb-demo-bar-actions {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-}
+.cb-demo-scene-title, .cb-demo-scene-summary, .cb-demo-scene-try,
+.cb-demo-tour-subtitle, .cb-demo-section-heading, .cb-demo-section-sub,
+.cb-demo-pillar-title, .cb-demo-pillar-text,
+.cb-demo-scenario-title, .cb-demo-scenario-desc, .cb-demo-scenario-try { margin: 0; }
 
-.cb-demo-lang-btn.cds--btn--sm {
-  padding-inline: $spacing-03;
-  min-inline-size: 2rem;
-}
-
-.cb-demo-bar-divider {
-  inline-size: 1px;
-  block-size: $spacing-05;
-  background: var(--cds-border-subtle-01);
-  margin-inline: $spacing-01;
-}
-
-.cb-demo-panel {
-  display: flex;
-  flex-direction: column;
-  border-top: 1px solid var(--cds-border-subtle-01);
-  background: var(--cds-background);
-}
-
-.cb-demo-scene {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-03;
-  padding: $spacing-05;
-}
-
-.cb-demo-scene-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: $spacing-03;
-}
-
-.cb-demo-scene-counter {
-  @include type.type-style('code-01');
-  color: var(--cds-text-secondary);
-  letter-spacing: 0.04em;
-}
-
-.cb-demo-scene-title {
-  @include type.type-style('heading-compact-02');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-demo-scene-summary {
+.cb-demo-scene-title { @include type.type-style('heading-compact-02'); color: var(--cds-text-primary); }
+.cb-demo-scene-summary, .cb-demo-pillar-text, .cb-demo-scenario-desc {
   @include type.type-style('body-compact-01');
   color: var(--cds-text-secondary);
-  margin: 0;
 }
 
-.cb-demo-scene-try {
+.cb-demo-scene-try, .cb-demo-scenario-try {
   @include type.type-style('helper-text-01');
   color: var(--cds-text-primary);
-  margin: 0;
-  padding: $spacing-03;
-  background: var(--cds-layer-01);
   border-left: 2px solid var(--cds-border-interactive);
 }
+.cb-demo-scene-try { padding: $spacing-03; background: var(--cds-layer-01); }
+.cb-demo-scenario-try { padding: $spacing-02 $spacing-03; background: var(--cds-layer-02); }
 
 .cb-demo-scene-nav {
   display: grid;
   grid-template-columns: 1fr 1fr;
   border-top: 1px solid var(--cds-border-subtle-01);
+  .cb-demo-scene-btn { inline-size: 100%; max-inline-size: none; }
 }
 
-.cb-demo-scene-nav .cb-demo-scene-btn {
-  inline-size: 100%;
-  max-inline-size: none;
-}
+// Product Introduction & Interactive Feature Tour Modal
+.cb-demo-tour-body { @include col($spacing-06); padding-bottom: $spacing-03; }
+.cb-demo-tour-lead, .cb-demo-section-block { @include col($spacing-03); }
+.cb-demo-tour-subtitle { @include type.type-style('body-01'); color: var(--cds-text-secondary); }
+.cb-demo-tour-tags { display: flex; align-items: center; gap: $spacing-02; flex-wrap: wrap; }
+.cb-demo-section-heading { @include type.type-style('heading-02'); color: var(--cds-text-primary); }
+.cb-demo-section-sub { @include type.type-style('helper-text-01'); color: var(--cds-text-secondary); }
+.cb-demo-grid-col { margin-bottom: $spacing-04; }
 
-/* ==========================================================================
-   Product Introduction & Interactive Feature Tour Modal
-   ========================================================================== */
-
-.cb-demo-tour-body {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-06;
-  padding-bottom: $spacing-03;
-}
-
-.cb-demo-tour-lead {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-03;
-}
-
-.cb-demo-tour-subtitle {
-  @include type.type-style('body-01');
-  color: var(--cds-text-secondary);
-  margin: 0;
-}
-
-.cb-demo-tour-tags {
-  display: flex;
-  align-items: center;
-  gap: $spacing-02;
-  flex-wrap: wrap;
-}
-
-.cb-demo-section-block {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-03;
-}
-
-.cb-demo-section-heading {
-  @include type.type-style('heading-02');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-demo-section-sub {
-  @include type.type-style('helper-text-01');
-  color: var(--cds-text-secondary);
-  margin: 0;
-}
-
-.cb-demo-grid-col {
-  margin-bottom: $spacing-04;
-}
-
-.cb-demo-pillar-tile {
+.cb-demo-pillar-tile, .cb-demo-scenario-tile {
   height: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-02;
   border: 1px solid var(--cds-border-subtle-01);
 }
-
-.cb-demo-pillar-title {
-  @include type.type-style('heading-compact-01');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-demo-pillar-text {
-  @include type.type-style('body-compact-01');
-  color: var(--cds-text-secondary);
-  margin: 0;
-}
-
-.cb-demo-scenario-tile {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: $spacing-04;
-  border: 1px solid var(--cds-border-subtle-01);
-}
-
-.cb-demo-scenario-top {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-02;
-}
-
-.cb-demo-scenario-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: $spacing-02;
-  flex-wrap: wrap;
-}
-
-.cb-demo-scenario-title {
-  @include type.type-style('heading-compact-01');
-  color: var(--cds-text-primary);
-  margin: 0;
-}
-
-.cb-demo-scenario-desc {
-  @include type.type-style('body-compact-01');
-  color: var(--cds-text-secondary);
-  margin: 0;
-}
-
-.cb-demo-scenario-try {
-  @include type.type-style('helper-text-01');
-  color: var(--cds-text-primary);
-  padding: $spacing-02 $spacing-03;
-  background: var(--cds-layer-02);
-  border-left: 2px solid var(--cds-border-interactive);
-  margin: 0;
-}
-
-.cb-demo-scenario-footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-}
+.cb-demo-pillar-tile { @include col($spacing-02); }
+.cb-demo-scenario-tile { @include col($spacing-04); justify-content: space-between; }
+.cb-demo-scenario-top { @include col($spacing-02); }
+.cb-demo-scenario-head { display: flex; align-items: center; justify-content: space-between; gap: $spacing-02; flex-wrap: wrap; }
+.cb-demo-pillar-title, .cb-demo-scenario-title { @include type.type-style('heading-compact-01'); color: var(--cds-text-primary); }
+.cb-demo-scenario-footer { display: flex; align-items: center; justify-content: flex-end; }
 
 @media (max-width: 42rem) {
-  .cb-demo-dock {
-    left: $spacing-03;
-    right: $spacing-03;
-    bottom: $spacing-03;
-    width: auto;
-    max-width: none;
-  }
+  .cb-demo-dock { left: $spacing-03; right: $spacing-03; bottom: $spacing-03; width: auto; max-width: none; }
 }

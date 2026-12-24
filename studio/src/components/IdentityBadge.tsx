@@ -1,5 +1,5 @@
-import type { JSX, KeyboardEvent, MouseEvent } from 'react';
-import { useStudio } from '../api/studioContext';
+import { memo, type JSX, type KeyboardEvent, type MouseEvent } from 'react';
+import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { isDeletedSentinelAddress, parseIdentityAddress } from '../api/wakePlan';
 import { DELETED_ACCOUNT_LABEL } from '../lib/identityPrettifier';
 
@@ -11,15 +11,13 @@ export interface IdentityBadgeProps {
   className?: string;
 }
 
-export function IdentityBadge({
+export const IdentityBadge = memo(function IdentityBadge({
   address,
   alwaysFull = false,
   disablePopover = false,
   asMentionChip = false,
   className,
 }: IdentityBadgeProps): JSX.Element {
-  const { getIdentity, identityPopover, setIdentityPopover } = useStudio();
-
   const parsed = parseIdentityAddress(address);
   const isDeleted = isDeletedSentinelAddress(address);
   const raw = parsed.canonical;
@@ -27,15 +25,23 @@ export function IdentityBadge({
   const site = parsed.site;
   const displayName = isDeleted ? DELETED_ACCOUNT_LABEL : name;
 
-  const identity = isDeleted ? undefined : (getIdentity(raw) ?? getIdentity(address));
-  const isAgent = identity?.kind === 'agent';
   const interactive =
     !disablePopover &&
     !isDeleted &&
     !name.startsWith('thread.') &&
     !raw.startsWith('thread.') &&
     !address.startsWith('thread.');
-  const isPopoverOpen = interactive && identityPopover?.address === raw;
+
+  const { isAgent, isPopoverOpen, popoverRect } = useStudioSelector((s) => {
+    const identity = isDeleted ? undefined : (s.getIdentity(raw) ?? s.getIdentity(address));
+    const pop = interactive && s.identityPopover?.address === raw ? s.identityPopover : null;
+    return {
+      isAgent: identity?.kind === 'agent',
+      isPopoverOpen: Boolean(pop),
+      popoverRect: pop?.anchorRect ?? null,
+    };
+  }, shallowEqual);
+  const { setIdentityPopover } = useStudioActions();
 
   const cls = [
     'gl-id',
@@ -50,22 +56,17 @@ export function IdentityBadge({
 
   const togglePopover = (target: HTMLElement): void => {
     const rect = target.getBoundingClientRect();
-    const isSameAnchor =
-      identityPopover?.address === raw &&
-      Math.abs(identityPopover.anchorRect.top - rect.top) < 2 &&
-      Math.abs(identityPopover.anchorRect.left - rect.left) < 2;
-    if (isSameAnchor) {
+    if (
+      popoverRect &&
+      Math.abs(popoverRect.top - rect.top) < 2 &&
+      Math.abs(popoverRect.left - rect.left) < 2
+    ) {
       setIdentityPopover(null);
       return;
     }
     setIdentityPopover({
       address: raw,
-      anchorRect: {
-        top: rect.top,
-        left: rect.left,
-        bottom: rect.bottom,
-        right: rect.right,
-      },
+      anchorRect: { top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right },
     });
   };
 
@@ -107,4 +108,4 @@ export function IdentityBadge({
       {site ? <span className="id-site">@{site}</span> : null}
     </span>
   );
-}
+});
