@@ -165,6 +165,38 @@ pub fn claude_flags_for_permission(permission: Option<&str>) -> Result<Vec<Strin
     Ok(base)
 }
 
+/// Interactive PTY CLI permission flags for Antigravity (`agy`) without `-p` or `--output-format`.
+pub fn agy_pty_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
+    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
+    let flags = match norm.as_str() {
+        "full-access" => vec!["--mode", "auto", "--dangerously-skip-permissions"],
+        "workspace-write" => vec!["--mode", "accept-edits", "--dangerously-skip-permissions"],
+        _ => vec!["--mode", "plan"],
+    };
+    Ok(flags.into_iter().map(str::to_owned).collect())
+}
+
+/// Interactive PTY CLI permission flags for Claude Code (`claude`) without `-p` or `--output-format`.
+pub fn claude_pty_flags_for_permission(
+    permission: Option<&str>,
+) -> Result<Vec<String>, WorkerError> {
+    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
+    let flags = match norm.as_str() {
+        "full-access" => vec![
+            "--permission-mode",
+            "bypassPermissions",
+            "--dangerously-skip-permissions",
+        ],
+        "workspace-write" => vec![
+            "--permission-mode",
+            "acceptEdits",
+            "--dangerously-skip-permissions",
+        ],
+        _ => vec!["--permission-mode", "plan"],
+    };
+    Ok(flags.into_iter().map(str::to_owned).collect())
+}
+
 fn trimmed_env(env: &HashMap<String, String>, name: &str) -> Option<String> {
     env.get(name)
         .map(|s| s.trim().to_owned())
@@ -1336,5 +1368,44 @@ mod tests {
         assert!(
             load_worker_config_from_env("codex", None, &env, dir.path().to_path_buf()).is_err()
         );
+    }
+
+    #[test]
+    fn pty_permission_flags_for_agy_and_claude() {
+        assert_eq!(
+            agy_pty_flags_for_permission(Some("full-access")).unwrap(),
+            vec!["--mode", "auto", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            agy_pty_flags_for_permission(Some("workspace-write")).unwrap(),
+            vec!["--mode", "accept-edits", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            agy_pty_flags_for_permission(Some("read-only")).unwrap(),
+            vec!["--mode", "plan"]
+        );
+        assert!(agy_pty_flags_for_permission(Some("bogus")).is_err());
+
+        assert_eq!(
+            claude_pty_flags_for_permission(Some("full-access")).unwrap(),
+            vec![
+                "--permission-mode",
+                "bypassPermissions",
+                "--dangerously-skip-permissions"
+            ]
+        );
+        assert_eq!(
+            claude_pty_flags_for_permission(Some("workspace-write")).unwrap(),
+            vec![
+                "--permission-mode",
+                "acceptEdits",
+                "--dangerously-skip-permissions"
+            ]
+        );
+        assert_eq!(
+            claude_pty_flags_for_permission(Some("read-only")).unwrap(),
+            vec!["--permission-mode", "plan"]
+        );
+        assert!(claude_pty_flags_for_permission(Some("bogus")).is_err());
     }
 }

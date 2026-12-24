@@ -5,6 +5,7 @@ pub mod account_pool;
 pub mod checkpoint;
 pub mod client;
 pub mod config;
+pub mod hook_bridge;
 pub mod pool;
 pub mod prompt;
 pub mod pty;
@@ -27,13 +28,18 @@ pub use account_pool::{
 pub use checkpoint::AttemptCheckpointer;
 pub use client::{WorkerApi, WorkerClient};
 pub use config::{
-    WorkerConfig, agy_flags_for_permission, claude_flags_for_permission,
-    codex_sandbox_for_permission, ensure_slot_home_dir, expand_user, is_executable_file,
-    load_file_settings, load_file_settings_with, load_worker_config, load_worker_config_from_env,
+    WorkerConfig, agy_flags_for_permission, agy_pty_flags_for_permission,
+    claude_flags_for_permission, claude_pty_flags_for_permission, codex_sandbox_for_permission,
+    ensure_slot_home_dir, expand_user, is_executable_file, load_file_settings,
+    load_file_settings_with, load_worker_config, load_worker_config_from_env,
     load_worker_config_from_env_with, normalize_permission, omp_flags_for_permission,
     realpath_best_effort, resolve_accounts_root, resolve_effective_permission, resolve_slot_dir,
     resolve_slot_home, resolve_turn_workspace, resolve_worker_config_path, resolve_workspaces_root,
     validate_harness_segment, validate_slot_id, validate_worker_paths, which,
+};
+pub use hook_bridge::{
+    HOOK_BRIDGE_URL_ENV, HookBridgeServer, HookEvent, HookResponder, HookSessionHandle,
+    TranscriptTailer, resolve_hook_relay_command, run_hook_relay_cli, sanitize_pty_prompt,
 };
 pub use pool::{WarmChild, WarmPoolKey, WarmSessionPool};
 pub use prompt::{

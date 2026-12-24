@@ -52,6 +52,9 @@ pub struct PtyConfig {
     pub working_dir: Option<PathBuf>,
     pub env: HashMap<String, String>,
     pub scrub_env: bool,
+    /// When `true`, replace the entire child environment with `env` (adding `TERM`/`COLORTERM`
+    /// only if absent) instead of inheriting the parent process environment.
+    pub replace_env: bool,
     pub term: String,
 }
 
@@ -64,6 +67,7 @@ impl Default for PtyConfig {
             working_dir: None,
             env: HashMap::new(),
             scrub_env: true,
+            replace_env: false,
             term: "xterm-256color".to_owned(),
         }
     }
@@ -922,18 +926,30 @@ impl PtySession {
         cmd.args(args);
         cmd.env_clear();
 
-        let base_env = if config.scrub_env {
-            crate::sandbox::scrub_child_environment(None)
+        if config.replace_env {
+            for (k, v) in &config.env {
+                cmd.env(k, v);
+            }
+            if !config.env.contains_key("TERM") {
+                cmd.env("TERM", &config.term);
+            }
+            if !config.env.contains_key("COLORTERM") {
+                cmd.env("COLORTERM", "truecolor");
+            }
         } else {
-            std::env::vars().collect::<HashMap<String, String>>()
-        };
-        for (k, v) in base_env {
-            cmd.env(k, v);
-        }
-        cmd.env("TERM", &config.term);
-        cmd.env("COLORTERM", "truecolor");
-        for (k, v) in &config.env {
-            cmd.env(k, v);
+            let base_env = if config.scrub_env {
+                crate::sandbox::scrub_child_environment(None)
+            } else {
+                std::env::vars().collect::<HashMap<String, String>>()
+            };
+            for (k, v) in base_env {
+                cmd.env(k, v);
+            }
+            cmd.env("TERM", &config.term);
+            cmd.env("COLORTERM", "truecolor");
+            for (k, v) in &config.env {
+                cmd.env(k, v);
+            }
         }
 
         if let Some(ref dir) = config.working_dir {
@@ -1067,6 +1083,32 @@ impl PtySession {
 
     pub fn send_key(&self, key: TerminalKey) -> Result<(), PtyError> {
         self.write_bytes(&key.as_bytes())
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.poll_exit_code().is_none()
+    }
+
+    /// Wrap `text` in terminal bracketed-paste escapes (`\x1b[200~` .. `\x1b[201~`),
+    /// stripping any embedded paste markers so untrusted input cannot escape the paste.
+    pub fn send_bracketed_paste(&self, text: &str) -> Result<(), PtyError> {
+        let cleaned = text
+            .replace("\x1b[200~", "")
+            .replace("\x1b[201~", "");
+        let mut buf = Vec::with_capacity(cleaned.len() + 12);
+        buf.extend_from_slice(b"\x1b[200~");
+        buf.extend_from_slice(cleaned.as_bytes());
+        buf.extend_from_slice(b"\x1b[201~");
+        self.write_bytes(&buf)
+    }
+
+    /// Send `text` as a bracketed paste, wait `settle`, and submit with `Enter` (`\r`).
+    pub fn send_prompt_enter(&self, text: &str, settle: Duration) -> Result<(), PtyError> {
+        self.send_bracketed_paste(text)?;
+        if !settle.is_zero() {
+            thread::sleep(settle);
+        }
+        self.send_key(TerminalKey::Enter)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), PtyError> {
@@ -1772,5 +1814,54 @@ printf '\\nLARGE_OK\\n'
             drop_elapsed < Duration::from_secs(2),
             "drop blocked for {drop_elapsed:?} with detached grandchild holding slave PTY"
         );
+    }
+
+    #[test]
+    fn pty_replace_env_excludes_parent_env_and_bracketed_paste_sanitizes() {
+        // SAFETY: test-local env var set before spawning isolated child.
+        let marker = "CHOBITS_PTY_PARENT_MARKER_TEST";
+        let mut cfg = PtyConfig::default();
+        cfg.replace_env = true;
+        cfg.env.insert("KEEP_ONLY_THIS".to_owned(), "yes42".to_owned());
+        cfg.env
+            .insert("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
+        let args = vec![
+            "-c".to_owned(),
+            format!("printf 'KEEP=%s|PARENT=%s|TERM=%s\\n' \"$KEEP_ONLY_THIS\" \"${{{marker}:-UNSET}}\" \"$TERM\""),
+        ];
+        unsafe {
+            std::env::set_var(marker, "SHOULD_NOT_LEAK");
+        }
+        let Some(session) = try_spawn_pty_for_test("sh", &args, cfg) else {
+            return;
+        };
+        let snap = session
+            .wait_for_text("KEEP=yes42|PARENT=UNSET|TERM=xterm-256color", Duration::from_secs(5))
+            .unwrap();
+        assert!(snap.visible_text.contains("PARENT=UNSET"));
+        assert!(session.wait_exit(Duration::from_secs(2)).is_ok());
+        assert!(!session.is_alive());
+
+        // Verify send_bracketed_paste strips embedded end markers and wraps cleanly.
+        let mut cfg2 = PtyConfig::default();
+        cfg2.replace_env = false;
+        let args2 = vec![
+            "-c".to_owned(),
+            "stty raw -echo; head -c 18 | od -An -tx1 | tr -d ' \\n'; echo ''".to_owned(),
+        ];
+        let Some(session2) = try_spawn_pty_for_test("sh", &args2, cfg2) else {
+            return;
+        };
+        assert!(session2.is_alive());
+        session2
+            .send_bracketed_paste("a\x1b[201~b\x1b[200~c")
+            .unwrap();
+        // Expect: \x1b[200~ (6 bytes) + "abc" (3 bytes) + \x1b[201~ (6 bytes) = 15 bytes.
+        // Send 3 trailing bytes so head -c 18 finishes.
+        session2.write_str("xyz").unwrap();
+        let snap2 = session2
+            .wait_for_text("1b5b3230307e6162631b5b3230317e", Duration::from_secs(5))
+            .unwrap();
+        assert!(snap2.visible_text.contains("1b5b3230307e6162631b5b3230317e"));
     }
 }

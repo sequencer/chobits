@@ -17,15 +17,18 @@ use chobits_core::sandbox::{
     get_default_spawner, read_stream_lines, scrub_child_environment, terminate_child_process_group,
 };
 use chobits_core::{
-    BtwRequest, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, LoginSnapshotPayload,
-    MAX_FRAME_LINE_BYTES, ParsedRateLimit, PtyConfig, PtySession, ScreenSnapshot,
-    SlotBalanceReport, SlotHealth, TerminalKey, TurnContext, TurnResult, TurnState, WorkerConfig,
-    WorkerError, WorkerStatusEvent, build_auth_expired_balance_report,
-    build_exhausted_balance_report, build_logged_out_balance_report, build_login_sandboxed_command,
-    build_sandboxed_command_for_slot, claude_flags_for_permission, decode_base64url,
-    ensure_slot_home_dir, expand_user, extract_sanitized_login_challenge, hash_slot_home_contents,
-    is_auth_expired_error, is_local_oauth_callback_url, is_rate_limit_error, make_status_event,
-    mask_email_or_label, resolve_accounts_root, resolve_slot_home, resolve_workspaces_root,
+    BtwRequest, ControlKind, HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec,
+    HookBridgeServer, HookEvent, HookResponder, HookSessionHandle, InspectedSlotAuth,
+    LoginSnapshotPayload, MAX_FRAME_LINE_BYTES, ParsedRateLimit, PtyConfig, PtySession,
+    ScreenSnapshot, SlotBalanceReport, SlotHealth, TerminalKey, TranscriptTailer, TurnContext,
+    TurnResult, TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError,
+    WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
+    build_logged_out_balance_report, build_login_sandboxed_command,
+    build_sandboxed_command_for_slot, claude_flags_for_permission, claude_pty_flags_for_permission,
+    decode_base64url, ensure_slot_home_dir, expand_user, extract_sanitized_login_challenge,
+    hash_slot_home_contents, is_auth_expired_error, is_local_oauth_callback_url,
+    is_rate_limit_error, make_status_event, mask_email_or_label, resolve_accounts_root,
+    resolve_hook_relay_command, resolve_slot_home, resolve_workspaces_root, sanitize_pty_prompt,
     sha256_hex, slot_home_has_credentials, try_deliver_local_oauth_callback,
     validate_oauth_login_submission, validate_slot_id, which, wipe_dir_contents_safe,
 };
@@ -72,8 +75,23 @@ const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const READER_CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+/// Supported Claude Code execution transports.
+pub const CLAUDE_TRANSPORT_PTY: &str = "pty";
+pub const CLAUDE_TRANSPORT_PIPE: &str = "pipe";
+
 const LOGIN_PTY_COLS: u16 = 120;
 const LOGIN_PTY_ROWS: u16 = 32;
+const PTY_COLS: u16 = 120;
+const PTY_ROWS: u16 = 40;
+const PTY_SCROLLBACK: usize = 500;
+const PTY_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+const PTY_SETTLE_AFTER_START: Duration = Duration::from_millis(300);
+const PTY_PROMPT_ENTER_SETTLE: Duration = Duration::from_millis(250);
+const PTY_SUBMIT_RETRY_DELAY: Duration = Duration::from_millis(2500);
+const PTY_TRANSCRIPT_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
+const PTY_CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const PTY_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+const PTY_MODAL_ENTER_DELAY: Duration = Duration::from_millis(150);
 
 fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
     mu.lock().unwrap_or_else(|e| e.into_inner())
@@ -104,6 +122,30 @@ pub fn default_claude_state_dirs() -> Vec<String> {
 /// Return `claude` CLI flags for a normalized Chobits permission tier.
 pub fn claude_cli_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
     claude_flags_for_permission(permission)
+}
+
+/// Resolve the configured Claude Code execution transport:
+/// `CHOBITS_CLAUDE_TRANSPORT` -> `worker.claude.transport` -> `"pty"` default.
+pub fn resolve_claude_transport(cfg: &WorkerConfig) -> String {
+    if let Ok(env_val) = std::env::var("CHOBITS_CLAUDE_TRANSPORT") {
+        let norm = env_val.trim().to_ascii_lowercase();
+        if norm == CLAUDE_TRANSPORT_PIPE || norm == CLAUDE_TRANSPORT_PTY {
+            return norm;
+        }
+    }
+    if let Some(cfg_val) = cfg
+        .worker_section()
+        .and_then(|w| w.get("claude"))
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("transport"))
+        .and_then(Value::as_str)
+    {
+        let norm = cfg_val.trim().to_ascii_lowercase();
+        if norm == CLAUDE_TRANSPORT_PIPE || norm == CLAUDE_TRANSPORT_PTY {
+            return norm;
+        }
+    }
+    CLAUDE_TRANSPORT_PTY.to_owned()
 }
 
 /// Resolve the `claude` binary path:
@@ -788,6 +830,7 @@ where
         working_dir: Some(slot_home.to_path_buf()),
         env: extra_env,
         scrub_env: true,
+        replace_env: false,
         term: "xterm-256color".to_owned(),
     };
 
@@ -1172,11 +1215,256 @@ impl Drop for TurnCleanup<'_> {
     }
 }
 
+/// Build inline `--settings <json>` hybrid hooks configuration for interactive Claude PTY mode.
+///
+/// Uses `"type": "command"` for `SessionStart`/`SessionEnd` (since HTTP hooks silently break
+/// lifecycle hooks in Claude Code 2.1.347) and `"type": "http"` for turn/tool hooks.
+pub fn build_claude_hooks_settings_json(hook_url: &str, relay_cmd: &str) -> String {
+    let cmd_hook = || {
+        json!([{
+            "hooks": [{
+                "type": "command",
+                "command": relay_cmd,
+                "timeout": 10,
+            }]
+        }])
+    };
+    let http_hook = || {
+        json!([{
+            "hooks": [{
+                "type": "http",
+                "url": hook_url,
+                "timeout": 10,
+            }]
+        }])
+    };
+    let http_tool_hook = || {
+        json!([{
+            "matcher": "",
+            "hooks": [{
+                "type": "http",
+                "url": hook_url,
+                "timeout": 10,
+            }]
+        }])
+    };
+    serde_json::to_string(&json!({
+        "hooks": {
+            "SessionStart": cmd_hook(),
+            "SessionEnd": cmd_hook(),
+            "UserPromptSubmit": http_hook(),
+            "PreToolUse": http_tool_hook(),
+            "PostToolUse": http_tool_hook(),
+            "PostToolUseFailure": http_tool_hook(),
+            "Stop": http_hook(),
+        }
+    }))
+    .expect("serialize Claude hooks settings JSON")
+}
+
+fn build_claude_pty_raw_cmd(
+    resolved_bin: &str,
+    perm_flags: &[String],
+    settings_json: &str,
+    is_resume: bool,
+    bound_sid: &str,
+    model_hint: Option<&str>,
+    effort_hint: Option<&str>,
+) -> Vec<String> {
+    let mut cmd = Vec::with_capacity(perm_flags.len() + 10);
+    cmd.push(resolved_bin.to_owned());
+    cmd.extend(perm_flags.iter().cloned());
+    cmd.push("--settings".to_owned());
+    cmd.push(settings_json.to_owned());
+    if is_resume {
+        cmd.push("--resume".to_owned());
+        cmd.push(bound_sid.to_owned());
+    }
+    if let Some(model) = model_hint {
+        cmd.push("--model".to_owned());
+        cmd.push(model.to_owned());
+    }
+    if let Some(effort) = effort_hint {
+        cmd.push("--effort".to_owned());
+        cmd.push(effort.to_owned());
+    }
+    cmd
+}
+
+/// Dismiss known Claude Code interactive startup modals using `VirtualTerminal` `visible_text`.
+/// Each modal type is answered at most once per session via `Down` + 150ms + `Enter`.
+pub fn handle_claude_startup_modals(
+    snap: &ScreenSnapshot,
+    pty: &PtySession,
+    handled_modals: &Mutex<HashSet<String>>,
+) -> Option<&'static str> {
+    if snap.exited.is_some() {
+        return None;
+    }
+    let lower = snap.visible_text.to_ascii_lowercase();
+    if lower.trim().is_empty() {
+        return None;
+    }
+    let candidates: [(&str, bool); 3] = [
+        (
+            "workspace_trust",
+            lower.contains("quick safety check") || lower.contains("yes, i trust this folder"),
+        ),
+        (
+            "bypass_permissions",
+            lower.contains("bypass permissions mode") || lower.contains("yes, i accept"),
+        ),
+        (
+            "fullscreen_renderer",
+            lower.contains("try the new fullscreen renderer"),
+        ),
+    ];
+    let modal = {
+        let mut seen = lock_unpoisoned(handled_modals);
+        candidates
+            .into_iter()
+            .find_map(|(tag, matched)| (matched && seen.insert(tag.to_owned())).then_some(tag))
+    }?;
+    let _ = pty.send_key(TerminalKey::Down);
+    thread::sleep(PTY_MODAL_ENTER_DELAY);
+    let _ = pty.send_key(TerminalKey::Enter);
+    Some(modal)
+}
+
+struct WarmClaudePty {
+    pty: PtySession,
+    hook_session: HookSessionHandle,
+    transcript: Mutex<TranscriptTailer>,
+    observed_sid: Mutex<String>,
+    handled_modals: Mutex<HashSet<String>>,
+    hook_cursor: Mutex<usize>,
+    closed: AtomicBool,
+}
+
+impl WarmClaudePty {
+    fn new(pty: PtySession, hook_session: HookSessionHandle, initial_sid: &str) -> Self {
+        Self {
+            pty,
+            hook_session,
+            transcript: Mutex::new(TranscriptTailer::new()),
+            observed_sid: Mutex::new(initial_sid.to_owned()),
+            handled_modals: Mutex::new(HashSet::new()),
+            hook_cursor: Mutex::new(0),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn set_observed_sid(&self, sid: &str) {
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() {
+            *lock_unpoisoned(&self.observed_sid) = trimmed.to_owned();
+        }
+    }
+
+    fn get_observed_sid(&self) -> String {
+        lock_unpoisoned(&self.observed_sid).clone()
+    }
+}
+
+#[derive(Clone)]
+struct WarmClaudePtyHandle(Arc<WarmClaudePty>);
+
+impl std::ops::Deref for WarmClaudePtyHandle {
+    type Target = WarmClaudePty;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl WarmChild for WarmClaudePtyHandle {
+    fn is_alive(&self) -> bool {
+        !self.0.closed.load(Ordering::Acquire) && self.0.pty.is_alive()
+    }
+
+    fn close(&self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.hook_session.set_responder(None);
+        self.0.pty.terminate(TERMINATE_GRACE);
+    }
+}
+
+#[derive(Default)]
+struct SteerQueueState {
+    pending: VecDeque<(u64, String)>,
+    stop_decisions: VecDeque<bool>,
+    injected_seqs: Vec<u64>,
+}
+
+struct PtyTurnAbortGuard<'a> {
+    adapter: &'a ClaudeWorkerAdapter,
+    ctx: &'a TurnContext,
+    abort_tok: u64,
+}
+
+impl Drop for PtyTurnAbortGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.set_abort_handler(None);
+        self.adapter.unregister_abort(self.abort_tok);
+    }
+}
+
+fn extract_hook_string(payload: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = payload.get(*key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn trigger_pty_abort(
+    reason: &str,
+    abort_reason: &Mutex<Option<String>>,
+    aborted: &AtomicBool,
+    active_pty: &Mutex<Option<WarmClaudePtyHandle>>,
+) {
+    if !reason.is_empty() {
+        let mut r = lock_unpoisoned(abort_reason);
+        if r.is_none() {
+            *r = Some(reason.to_owned());
+        }
+    }
+    aborted.store(true, Ordering::Release);
+    let maybe_child = lock_unpoisoned(active_pty).clone();
+    if let Some(child) = maybe_child {
+        child.close();
+    }
+}
+
+fn drain_pty_screen_after_exit(pty: &PtySession, last_gen: u64) -> ScreenSnapshot {
+    let deadline = Instant::now() + PTY_EXIT_DRAIN_TIMEOUT;
+    let mut cur_gen = last_gen;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let (next_gen, _, reader_done) =
+            pty.wait_screen_change(cur_gen, rem.min(Duration::from_millis(25)));
+        cur_gen = next_gen;
+        if reader_done {
+            break;
+        }
+    }
+    pty.snapshot()
+}
+
 /// Chobits worker adapter for Anthropic Claude Code CLI (`claude`).
 pub struct ClaudeWorkerAdapter {
     pub cfg: WorkerConfig,
     pub harness_name: String,
     pub claude_bin: String,
+    hook_bridge: Arc<HookBridgeServer>,
+    warm_pool: WarmSessionPool<WarmClaudePtyHandle>,
     active_aborts: Mutex<(u64, HashMap<u64, (Option<String>, AbortCallback)>)>,
     login_auto_prompts: Mutex<HashSet<String>>,
     #[cfg(test)]
@@ -1186,10 +1474,18 @@ pub struct ClaudeWorkerAdapter {
 impl ClaudeWorkerAdapter {
     pub fn new(cfg: WorkerConfig, claude_bin: impl Into<String>) -> Self {
         let harness_name = cfg.harness_name.clone();
+        let hook_bridge =
+            HookBridgeServer::bind().expect("failed to bind Claude hook bridge loopback server");
+        let warm_pool = WarmSessionPool::new(
+            cfg.max_warm_sessions,
+            Duration::from_secs(cfg.session_idle_ttl_secs),
+        );
         Self {
             cfg,
             harness_name,
             claude_bin: claude_bin.into(),
+            hook_bridge,
+            warm_pool,
             active_aborts: Mutex::new((0, HashMap::new())),
             login_auto_prompts: Mutex::new(HashSet::new()),
             #[cfg(test)]
@@ -2023,6 +2319,995 @@ impl ClaudeWorkerAdapter {
         };
         TurnResult::completed(final_text, "", ctx.make_binding(binding_sid))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_warm_claude_pty(
+        &self,
+        ctx: &TurnContext,
+        resolved_bin: &str,
+        perm_flags: &[String],
+        bound_sid: &str,
+        is_resume: bool,
+        model_hint: Option<&str>,
+        effort_hint: Option<&str>,
+        active_slot_home: Option<&Path>,
+    ) -> Result<WarmClaudePtyHandle, WorkerError> {
+        let hook_session = self.hook_bridge.register_session();
+        let hook_url = hook_session.url();
+        let relay_cmd = resolve_hook_relay_command("claude-chan");
+        let settings_json = build_claude_hooks_settings_json(&hook_url, &relay_cmd);
+        let raw_cmd = build_claude_pty_raw_cmd(
+            resolved_bin,
+            perm_flags,
+            &settings_json,
+            is_resume,
+            bound_sid,
+            model_hint,
+            effort_hint,
+        );
+        let sandboxed_cmd =
+            ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home)?;
+        let mut child_env = self.scrubbed_env_for_child(Some(ctx));
+        if let Some(home) = active_slot_home {
+            Self::apply_slot_env(&mut child_env, home);
+        }
+        child_env.insert(HOOK_BRIDGE_URL_ENV.to_owned(), hook_url);
+
+        let pty_cfg = PtyConfig {
+            cols: PTY_COLS,
+            rows: PTY_ROWS,
+            scrollback: PTY_SCROLLBACK,
+            working_dir: Some(ctx.working_dir.clone()),
+            env: child_env,
+            scrub_env: false,
+            replace_env: true,
+            term: "xterm-256color".to_owned(),
+        };
+        let pty = PtySession::spawn(&sandboxed_cmd[0], &sandboxed_cmd[1..], pty_cfg)
+            .map_err(|e| WorkerError::Preflight(format!("Failed to spawn claude PTY: {e}")))?;
+        Ok(WarmClaudePtyHandle(Arc::new(WarmClaudePty::new(
+            pty,
+            hook_session,
+            bound_sid,
+        ))))
+    }
+
+    fn flush_held_pty_state(ctx: &TurnContext, st: &mut TurnParseState) {
+        let (frames, statuses) = st.confirm_resume();
+        if !frames.is_empty() {
+            ctx.emit_frames(&frames);
+        }
+        for ev in statuses {
+            ctx.emit_status_event(ev);
+        }
+    }
+
+    fn flush_acked_steers(ctx: &TurnContext, steer_state: &Mutex<SteerQueueState>) {
+        let seqs: Vec<u64> = {
+            let mut sq = lock_unpoisoned(steer_state);
+            std::mem::take(&mut sq.injected_seqs)
+        };
+        for seq in seqs {
+            ctx.ack_steer(seq);
+        }
+    }
+
+    fn process_pty_transcript_records(
+        ctx: &TurnContext,
+        warm: &WarmClaudePty,
+        st: &mut TurnParseState,
+    ) -> bool {
+        let records = lock_unpoisoned(&warm.transcript).read_new_records();
+        if records.is_empty() {
+            return false;
+        }
+        let mut saw_assistant_text = false;
+        let mut to_emit: Vec<String> = Vec::new();
+        let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
+        let mut balance_reports: Vec<SlotBalanceReport> = Vec::new();
+
+        for (raw_line, val) in records {
+            let Some(map) = val.as_object() else {
+                continue;
+            };
+            let ev_type = map
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            match ev_type.as_str() {
+                "rate_limit_event" => {
+                    if let Some(slot_id) = ctx.account_slot_id.as_deref()
+                        && let Some(parsed) = parse_claude_rate_limit_event(map)
+                    {
+                        balance_reports.push(SlotBalanceReport {
+                            slot_id: slot_id.to_owned(),
+                            remaining_pct: parsed.remaining_pct,
+                            reset_at: parsed.reset_at,
+                            health: parsed.health,
+                            quota_hint: parsed.quota_hint,
+                            measured: true,
+                        });
+                    }
+                    st.emit_or_hold(raw_line, &mut to_emit);
+                }
+                "assistant" => {
+                    if let Some(content_arr) = map
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                    {
+                        let mut text_parts: Vec<String> = Vec::new();
+                        for block in content_arr {
+                            let Some(bobj) = block.as_object() else {
+                                continue;
+                            };
+                            match bobj.get("type").and_then(Value::as_str).unwrap_or_default() {
+                                "thinking" => {
+                                    let txt = bobj
+                                        .get("thinking")
+                                        .or_else(|| bobj.get("text"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .trim();
+                                    if !txt.is_empty() {
+                                        st.thought_seq += 1;
+                                        let id = format!("claude-thought-{}", st.thought_seq);
+                                        let ev = make_status_event(
+                                            Some(&id),
+                                            "thought",
+                                            "done",
+                                            "thinking",
+                                            txt,
+                                            None,
+                                            None,
+                                        );
+                                        st.emit_status_or_hold(ev, &mut status_to_emit);
+                                    }
+                                }
+                                "text" => {
+                                    if let Some(t) = bobj.get("text").and_then(Value::as_str)
+                                        && !t.is_empty()
+                                    {
+                                        text_parts.push(t.to_owned());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !text_parts.is_empty() {
+                            saw_assistant_text = true;
+                            st.last_assistant_text = text_parts.concat();
+                        }
+                    }
+                    st.emit_or_hold(raw_line, &mut to_emit);
+                }
+                _ => {
+                    st.emit_or_hold(raw_line, &mut to_emit);
+                }
+            }
+        }
+
+        if !to_emit.is_empty() {
+            ctx.emit_frames(&to_emit);
+        }
+        for ev in status_to_emit {
+            ctx.emit_status_event(ev);
+        }
+        for report in balance_reports {
+            ctx.report_slot_balance(report);
+        }
+        saw_assistant_text
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_pty_hook_events(
+        ctx: &TurnContext,
+        warm: &WarmClaudePty,
+        st: &mut TurnParseState,
+        steer_state: &Mutex<SteerQueueState>,
+        user_prompt_submitted: &mut bool,
+        saw_session_end: &mut bool,
+        turn_completed: &mut bool,
+        stop_last_message: &mut Option<String>,
+        tool_fallback_seq: &mut u64,
+    ) {
+        let events: Vec<HookEvent> = {
+            let mut cursor = lock_unpoisoned(&warm.hook_cursor);
+            warm.hook_session.pop_new_events(&mut cursor)
+        };
+        if events.is_empty() {
+            return;
+        }
+
+        for ev in events {
+            let raw_frame = serde_json::to_string(&ev.payload).unwrap_or_default();
+            if let Some(tp) = extract_hook_string(&ev.payload, &["transcript_path", "transcriptPath"])
+            {
+                lock_unpoisoned(&warm.transcript).set_path(tp);
+            }
+            let ev_sid = extract_hook_string(&ev.payload, &["session_id", "sessionId"])
+                .unwrap_or_default();
+
+            let mut to_emit = Vec::new();
+            let mut status_to_emit = Vec::new();
+            match ev.event_name.as_str() {
+                "SessionStart" => {
+                    if !ev_sid.is_empty() && st.resume_confirmed {
+                        st.observed_sid = ev_sid.clone();
+                        warm.set_observed_sid(&ev_sid);
+                        ctx.bind_session(&ev_sid);
+                    }
+                    if !raw_frame.is_empty() {
+                        st.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                }
+                "UserPromptSubmit" => {
+                    *user_prompt_submitted = true;
+                    Self::flush_held_pty_state(ctx, st);
+                    if !ev_sid.is_empty() {
+                        st.observed_sid = ev_sid.clone();
+                        warm.set_observed_sid(&ev_sid);
+                        ctx.bind_session(&ev_sid);
+                    }
+                    if !raw_frame.is_empty() {
+                        st.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                }
+                "PreToolUse" => {
+                    Self::flush_held_pty_state(ctx, st);
+                    if !ev_sid.is_empty() {
+                        st.observed_sid = ev_sid.clone();
+                        warm.set_observed_sid(&ev_sid);
+                        ctx.bind_session(&ev_sid);
+                    }
+                    let tool_name = extract_hook_string(&ev.payload, &["tool_name", "toolName"])
+                        .unwrap_or_else(|| "tool".to_owned());
+                    let tool_id = extract_hook_string(
+                        &ev.payload,
+                        &["tool_use_id", "toolUseId", "id"],
+                    )
+                    .unwrap_or_else(|| {
+                        *tool_fallback_seq += 1;
+                        format!("claude-tool-{}", *tool_fallback_seq)
+                    });
+                    let tool_input = ev
+                        .payload
+                        .get("tool_input")
+                        .or_else(|| ev.payload.get("toolInput"))
+                        .or_else(|| ev.payload.get("input"));
+                    let detail = summarize_claude_tool_input(&tool_name, tool_input);
+                    st.pending_tools.insert(
+                        tool_id.clone(),
+                        PendingToolCall {
+                            name: tool_name.clone(),
+                            detail: detail.clone(),
+                            started_at: Instant::now(),
+                        },
+                    );
+                    let status_ev = make_status_event(
+                        Some(&tool_id),
+                        "tool",
+                        "running",
+                        &tool_name,
+                        &detail,
+                        None,
+                        None,
+                    );
+                    st.emit_status_or_hold(status_ev, &mut status_to_emit);
+                    if !raw_frame.is_empty() {
+                        st.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                }
+                "PostToolUse" | "PostToolUseFailure" => {
+                    Self::flush_held_pty_state(ctx, st);
+                    if !ev_sid.is_empty() {
+                        st.observed_sid = ev_sid.clone();
+                        warm.set_observed_sid(&ev_sid);
+                        ctx.bind_session(&ev_sid);
+                    }
+                    let is_err = ev.event_name == "PostToolUseFailure"
+                        || ev
+                            .payload
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    let status = if is_err { "error" } else { "done" };
+                    let tool_name_hint =
+                        extract_hook_string(&ev.payload, &["tool_name", "toolName"]);
+                    let tool_id = extract_hook_string(
+                        &ev.payload,
+                        &["tool_use_id", "toolUseId", "id"],
+                    )
+                    .or_else(|| {
+                        tool_name_hint.as_ref().and_then(|name| {
+                            st.pending_tools
+                                .iter()
+                                .find(|(_, p)| &p.name == name)
+                                .map(|(k, _)| k.clone())
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        *tool_fallback_seq += 1;
+                        format!("claude-tool-{}", *tool_fallback_seq)
+                    });
+                    let explicit_dur_ms = ev
+                        .payload
+                        .get("duration_ms")
+                        .or_else(|| ev.payload.get("durationMs"))
+                        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)));
+                    let (name, detail, dur_ms) = if let Some(pending) =
+                        st.pending_tools.remove(&tool_id)
+                    {
+                        (
+                            pending.name,
+                            pending.detail,
+                            explicit_dur_ms
+                                .or_else(|| Some(pending.started_at.elapsed().as_millis() as u64)),
+                        )
+                    } else {
+                        let fallback_name = tool_name_hint.unwrap_or_else(|| "tool".to_owned());
+                        let tool_input = ev
+                            .payload
+                            .get("tool_input")
+                            .or_else(|| ev.payload.get("toolInput"))
+                            .or_else(|| ev.payload.get("input"));
+                        let detail = summarize_claude_tool_input(&fallback_name, tool_input);
+                        (fallback_name, detail, explicit_dur_ms)
+                    };
+                    let status_ev = make_status_event(
+                        Some(&tool_id),
+                        "tool",
+                        status,
+                        &name,
+                        &detail,
+                        None,
+                        dur_ms,
+                    );
+                    st.emit_status_or_hold(status_ev, &mut status_to_emit);
+                    if !raw_frame.is_empty() {
+                        st.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                }
+                "Stop" => {
+                    Self::flush_acked_steers(ctx, steer_state);
+                    let was_blocked = lock_unpoisoned(steer_state)
+                        .stop_decisions
+                        .pop_front()
+                        .unwrap_or(false);
+                    if !st.saw_session_lost {
+                        Self::flush_held_pty_state(ctx, st);
+                    }
+                    if !ev_sid.is_empty() && st.resume_confirmed {
+                        st.observed_sid = ev_sid.clone();
+                        warm.set_observed_sid(&ev_sid);
+                        ctx.bind_session(&ev_sid);
+                    }
+                    if !raw_frame.is_empty() {
+                        st.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                    let msg = extract_hook_string(
+                        &ev.payload,
+                        &["last_assistant_message", "lastAssistantMessage"],
+                    );
+                    if was_blocked {
+                        if let Some(ref m) = msg {
+                            st.last_assistant_text = m.clone();
+                        }
+                    } else {
+                        *stop_last_message = msg;
+                        *turn_completed = true;
+                    }
+                }
+                "SessionEnd" => {
+                    *saw_session_end = true;
+                    if !raw_frame.is_empty() {
+                        st.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                }
+                _ => {
+                    if !raw_frame.is_empty() {
+                        st.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                }
+            }
+
+            if !to_emit.is_empty() {
+                ctx.emit_frames(&to_emit);
+            }
+            for s_ev in status_to_emit {
+                ctx.emit_status_event(s_ev);
+            }
+        }
+    }
+
+    fn cancel_warm_pty(
+        &self,
+        ctx: &TurnContext,
+        pool_key: chobits_core::WarmPoolKey,
+        warm: WarmClaudePtyHandle,
+        reason: String,
+        binding_sid: &str,
+    ) -> TurnResult {
+        if warm.pty.is_alive() {
+            let _ = warm.pty.send_key(TerminalKey::Escape);
+            let deadline = Instant::now() + PTY_CANCEL_WAIT_TIMEOUT;
+            while Instant::now() < deadline {
+                if !warm.pty.is_alive() {
+                    break;
+                }
+                let lower = warm.pty.visible_text().to_ascii_lowercase();
+                if lower.contains("interrupted") {
+                    break;
+                }
+                thread::sleep(CONTROL_POLL_TIMEOUT);
+            }
+        }
+        self.warm_pool
+            .release(pool_key, warm, TurnState::Cancelled, true);
+        TurnResult::cancelled(reason, ctx.make_binding(binding_sid))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_turn_pty(
+        &self,
+        ctx: &TurnContext,
+        resolved_bin: &str,
+        perm_flags: &[String],
+        bound_sid: &str,
+        is_resume: bool,
+        model_hint: Option<String>,
+        effort_val: Option<String>,
+        active_slot_home: Option<&Path>,
+    ) -> TurnResult {
+        let prompt = ctx.build_prompt();
+        let active_pty: Arc<Mutex<Option<WarmClaudePtyHandle>>> = Arc::new(Mutex::new(None));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let abort_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let abort_cb: AbortCallback = {
+            let abort_reason = Arc::clone(&abort_reason);
+            let aborted = Arc::clone(&aborted);
+            let active_pty = Arc::clone(&active_pty);
+            Arc::new(move || trigger_pty_abort("Aborted", &abort_reason, &aborted, &active_pty))
+        };
+
+        let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
+        let _abort_guard = PtyTurnAbortGuard {
+            adapter: self,
+            ctx,
+            abort_tok,
+        };
+        ctx.set_abort_handler(Some(abort_cb));
+
+        let entered = ctx.enter_running().unwrap_or(false);
+        if !entered {
+            return TurnResult::cancelled(
+                "Cancelled or lease terminated before execution",
+                ctx.make_binding(""),
+            );
+        }
+
+        let mut is_cold_spawn = false;
+        let acquire_res = self.warm_pool.acquire_for_slot(
+            &ctx.parsed_address,
+            bound_sid,
+            &ctx.effective_permission,
+            &ctx.working_dir,
+            model_hint.as_deref(),
+            effort_val.as_deref(),
+            ctx.account_slot_id.as_deref(),
+            |_sid, _perm, _canon_dir, _model, _effort| {
+                is_cold_spawn = true;
+                self.spawn_warm_claude_pty(
+                    ctx,
+                    resolved_bin,
+                    perm_flags,
+                    bound_sid,
+                    is_resume,
+                    model_hint.as_deref(),
+                    effort_val.as_deref(),
+                    active_slot_home,
+                )
+            },
+        );
+        let warm = match acquire_res {
+            Ok(w) => w,
+            Err(err) => {
+                return TurnResult::failed(err.to_string(), ctx.make_binding(bound_sid));
+            }
+        };
+        let initial_pool_key = WarmSessionPool::<WarmClaudePtyHandle>::make_key_for_slot(
+            &ctx.parsed_address,
+            bound_sid,
+            &ctx.effective_permission,
+            &ctx.working_dir,
+            model_hint.as_deref(),
+            effort_val.as_deref(),
+            ctx.account_slot_id.as_deref(),
+        );
+        *lock_unpoisoned(&active_pty) = Some(warm.clone());
+
+        if aborted.load(Ordering::Acquire) {
+            let reason = lock_unpoisoned(&abort_reason)
+                .clone()
+                .unwrap_or_else(|| "Cancelled".to_owned());
+            self.warm_pool
+                .release(initial_pool_key, warm, TurnState::Cancelled, true);
+            return TurnResult::cancelled(reason, ctx.make_binding(bound_sid));
+        }
+
+        let mut st = TurnParseState::new(bound_sid, is_resume, false);
+        let mut last_screen_gen: Option<u64> = None;
+        let steer_state = Arc::new(Mutex::new(SteerQueueState::default()));
+
+        // Cold startup: wait up to PTY_STARTUP_TIMEOUT for eager SessionStart hook.
+        if is_cold_spawn {
+            let start_deadline = Instant::now() + PTY_STARTUP_TIMEOUT;
+            let mut saw_session_start = false;
+            loop {
+                if aborted.load(Ordering::Acquire) {
+                    let reason = lock_unpoisoned(&abort_reason)
+                        .clone()
+                        .unwrap_or_else(|| "Cancelled".to_owned());
+                    self.warm_pool
+                        .release(initial_pool_key, warm, TurnState::Cancelled, true);
+                    return TurnResult::cancelled(reason, ctx.make_binding(&st.observed_sid));
+                }
+                while let Some(ev) = ctx.poll_control(Some(Duration::ZERO)) {
+                    match ev.kind {
+                        ControlKind::Cancel => {
+                            let reason = if ev.instruction.is_empty() {
+                                "Cancelled by server".to_owned()
+                            } else {
+                                ev.instruction
+                            };
+                            let binding_sid = st.observed_sid.clone();
+                            return self.cancel_warm_pty(
+                                ctx,
+                                initial_pool_key,
+                                warm,
+                                reason,
+                                &binding_sid,
+                            );
+                        }
+                        ControlKind::Steer => {
+                            let instr = ev.instruction.trim().to_owned();
+                            if !instr.is_empty() {
+                                lock_unpoisoned(&steer_state)
+                                    .pending
+                                    .push_back((ev.steer_seq, instr));
+                            } else {
+                                ctx.ack_steer(ev.steer_seq);
+                            }
+                        }
+                    }
+                }
+
+                let cur_gen = warm.pty.screen_generation();
+                if last_screen_gen != Some(cur_gen) {
+                    last_screen_gen = Some(cur_gen);
+                    let snap = warm.pty.snapshot();
+                    let _ = handle_claude_startup_modals(&snap, &warm.pty, &warm.handled_modals);
+                    if is_resume && is_session_lost_message(&snap.visible_text) {
+                        st.saw_session_lost = true;
+                        if st.session_lost_summary.is_empty() {
+                            st.session_lost_summary = snap.visible_text.trim().to_owned();
+                        }
+                    } else if is_auth_required_message(&snap.visible_text) {
+                        st.saw_auth_error = true;
+                        if st.auth_error_summary.is_empty() {
+                            st.auth_error_summary = snap.visible_text.trim().to_owned();
+                        }
+                    }
+                }
+
+                let events: Vec<HookEvent> = {
+                    let mut cursor = lock_unpoisoned(&warm.hook_cursor);
+                    warm.hook_session.pop_new_events(&mut cursor)
+                };
+                for ev in events {
+                    if let Some(tp) =
+                        extract_hook_string(&ev.payload, &["transcript_path", "transcriptPath"])
+                    {
+                        lock_unpoisoned(&warm.transcript).set_path(tp);
+                    }
+                    let ev_sid = extract_hook_string(&ev.payload, &["session_id", "sessionId"])
+                        .unwrap_or_default();
+                    let raw_frame = serde_json::to_string(&ev.payload).unwrap_or_default();
+                    if ev.event_name == "SessionStart" {
+                        saw_session_start = true;
+                        if !ev_sid.is_empty() && !is_resume {
+                            st.observed_sid = ev_sid.clone();
+                            warm.set_observed_sid(&ev_sid);
+                            ctx.bind_session(&ev_sid);
+                        }
+                    }
+                    if !raw_frame.is_empty() {
+                        let mut to_emit = Vec::new();
+                        st.emit_or_hold(raw_frame, &mut to_emit);
+                        if !to_emit.is_empty() {
+                            ctx.emit_frames(&to_emit);
+                        }
+                    }
+                }
+
+                if saw_session_start {
+                    break;
+                }
+
+                if !warm.pty.is_alive() {
+                    let final_snap =
+                        drain_pty_screen_after_exit(&warm.pty, last_screen_gen.unwrap_or(0));
+                    let events: Vec<HookEvent> = {
+                        let mut cursor = lock_unpoisoned(&warm.hook_cursor);
+                        warm.hook_session.pop_new_events(&mut cursor)
+                    };
+                    for ev in events {
+                        if ev.event_name == "SessionStart" {
+                            saw_session_start = true;
+                            if let Some(tp) = extract_hook_string(
+                                &ev.payload,
+                                &["transcript_path", "transcriptPath"],
+                            ) {
+                                lock_unpoisoned(&warm.transcript).set_path(tp);
+                            }
+                            let ev_sid =
+                                extract_hook_string(&ev.payload, &["session_id", "sessionId"])
+                                    .unwrap_or_default();
+                            if !ev_sid.is_empty() && !is_resume {
+                                st.observed_sid = ev_sid.clone();
+                                warm.set_observed_sid(&ev_sid);
+                                ctx.bind_session(&ev_sid);
+                            }
+                            let raw_frame = serde_json::to_string(&ev.payload).unwrap_or_default();
+                            if !raw_frame.is_empty() {
+                                let mut to_emit = Vec::new();
+                                st.emit_or_hold(raw_frame, &mut to_emit);
+                                if !to_emit.is_empty() {
+                                    ctx.emit_frames(&to_emit);
+                                }
+                            }
+                        }
+                    }
+                    if saw_session_start {
+                        break;
+                    }
+                    if is_resume && is_session_lost_message(&final_snap.visible_text) {
+                        st.saw_session_lost = true;
+                        if st.session_lost_summary.is_empty() {
+                            st.session_lost_summary = final_snap.visible_text.trim().to_owned();
+                        }
+                    } else if is_auth_required_message(&final_snap.visible_text) {
+                        st.saw_auth_error = true;
+                        if st.auth_error_summary.is_empty() {
+                            st.auth_error_summary = final_snap.visible_text.trim().to_owned();
+                        }
+                    }
+                    let rc = final_snap.exited.unwrap_or(-1);
+                    self.warm_pool
+                        .release(initial_pool_key, warm, TurnState::Failed, true);
+                    if is_resume && st.saw_session_lost {
+                        let summary = if st.session_lost_summary.is_empty() {
+                            format!("Conversation {bound_sid} not found")
+                        } else {
+                            st.session_lost_summary
+                        };
+                        return TurnResult::session_lost(summary, ctx.make_binding(bound_sid));
+                    }
+                    let summary = if st.saw_auth_error && !st.auth_error_summary.is_empty() {
+                        st.auth_error_summary
+                    } else {
+                        let last_line = final_snap
+                            .visible_lines
+                            .iter()
+                            .rev()
+                            .map(|s| s.trim())
+                            .find(|s| !s.is_empty())
+                            .unwrap_or_default();
+                        if last_line.is_empty() {
+                            format!("claude PTY exited with code {rc} before SessionStart")
+                        } else {
+                            last_line.to_owned()
+                        }
+                    };
+                    Self::report_slot_error_if_needed(ctx, &summary, None);
+                    return TurnResult::failed(summary, ctx.make_binding(&st.observed_sid));
+                }
+
+                if Instant::now() >= start_deadline {
+                    self.warm_pool
+                        .release(initial_pool_key, warm, TurnState::Failed, true);
+                    let summary = if st.saw_auth_error && !st.auth_error_summary.is_empty() {
+                        st.auth_error_summary
+                    } else {
+                        "Timed out waiting for Claude SessionStart hook".to_owned()
+                    };
+                    Self::report_slot_error_if_needed(ctx, &summary, None);
+                    return TurnResult::failed(summary, ctx.make_binding(&st.observed_sid));
+                }
+
+                thread::sleep(CONTROL_POLL_TIMEOUT);
+            }
+
+            // Brief settle after SessionStart to dismiss late fullscreen renderer modal.
+            let settle_deadline = Instant::now() + PTY_SETTLE_AFTER_START;
+            while Instant::now() < settle_deadline {
+                if aborted.load(Ordering::Acquire) || !warm.pty.is_alive() {
+                    break;
+                }
+                let snap = warm.pty.snapshot();
+                let _ = handle_claude_startup_modals(&snap, &warm.pty, &warm.handled_modals);
+                thread::sleep(CONTROL_POLL_TIMEOUT);
+            }
+        }
+
+        // Snap transcript to EOF before sending the prompt and install per-turn steer responder.
+        lock_unpoisoned(&warm.transcript).snap_to_eof();
+
+        let responder: HookResponder = {
+            let steer_state = Arc::clone(&steer_state);
+            Arc::new(move |ev: &HookEvent| {
+                if ev.event_name == "Stop" {
+                    let mut sq = lock_unpoisoned(&steer_state);
+                    if let Some((seq, instruction)) = sq.pending.pop_front() {
+                        sq.stop_decisions.push_back(true);
+                        sq.injected_seqs.push(seq);
+                        return json!({
+                            "decision": "block",
+                            "reason": instruction,
+                        });
+                    }
+                    sq.stop_decisions.push_back(false);
+                }
+                json!({})
+            })
+        };
+        warm.hook_session.set_responder(Some(responder));
+
+        let sanitized_prompt = sanitize_pty_prompt(&prompt);
+        if let Err(err) = warm
+            .pty
+            .send_prompt_enter(&sanitized_prompt, PTY_PROMPT_ENTER_SETTLE)
+        {
+            warm.hook_session.set_responder(None);
+            let final_snap = drain_pty_screen_after_exit(&warm.pty, last_screen_gen.unwrap_or(0));
+            self.warm_pool
+                .release(initial_pool_key, warm, TurnState::Failed, true);
+            if is_resume && is_session_lost_message(&final_snap.visible_text) {
+                return TurnResult::session_lost(
+                    final_snap.visible_text.trim().to_owned(),
+                    ctx.make_binding(bound_sid),
+                );
+            }
+            return TurnResult::failed(
+                format!("Failed sending prompt to claude PTY: {err}"),
+                ctx.make_binding(&st.observed_sid),
+            );
+        }
+
+        let prompt_sent_at = Instant::now();
+        let mut enter_retried = false;
+        let mut user_prompt_submitted = false;
+        let mut saw_session_end = false;
+        let mut turn_completed = false;
+        let mut stop_last_message: Option<String> = None;
+        let mut saw_transcript_assistant_text = false;
+        let mut tool_fallback_seq = 0u64;
+
+        loop {
+            if aborted.load(Ordering::Acquire) {
+                warm.hook_session.set_responder(None);
+                Self::flush_acked_steers(ctx, &steer_state);
+                let reason = lock_unpoisoned(&abort_reason)
+                    .clone()
+                    .unwrap_or_else(|| "Cancelled".to_owned());
+                self.warm_pool
+                    .release(initial_pool_key, warm, TurnState::Cancelled, true);
+                return TurnResult::cancelled(reason, ctx.make_binding(&st.observed_sid));
+            }
+
+            Self::process_pty_hook_events(
+                ctx,
+                &warm,
+                &mut st,
+                &steer_state,
+                &mut user_prompt_submitted,
+                &mut saw_session_end,
+                &mut turn_completed,
+                &mut stop_last_message,
+                &mut tool_fallback_seq,
+            );
+            Self::flush_acked_steers(ctx, &steer_state);
+            if Self::process_pty_transcript_records(ctx, &warm, &mut st) {
+                saw_transcript_assistant_text = true;
+            }
+
+            if turn_completed {
+                break;
+            }
+
+            let cur_gen = warm.pty.screen_generation();
+            if last_screen_gen != Some(cur_gen) {
+                last_screen_gen = Some(cur_gen);
+                let snap = warm.pty.snapshot();
+                let _ = handle_claude_startup_modals(&snap, &warm.pty, &warm.handled_modals);
+                if is_resume && !st.resume_confirmed && is_session_lost_message(&snap.visible_text)
+                {
+                    st.saw_session_lost = true;
+                    if st.session_lost_summary.is_empty() {
+                        st.session_lost_summary = snap.visible_text.trim().to_owned();
+                    }
+                } else if is_auth_required_message(&snap.visible_text) {
+                    st.saw_auth_error = true;
+                    if st.auth_error_summary.is_empty() {
+                        st.auth_error_summary = snap.visible_text.trim().to_owned();
+                    }
+                }
+            }
+
+            if !user_prompt_submitted
+                && !enter_retried
+                && prompt_sent_at.elapsed() >= PTY_SUBMIT_RETRY_DELAY
+                && warm.pty.is_alive()
+                && !st.saw_auth_error
+                && !st.saw_session_lost
+            {
+                enter_retried = true;
+                let _ = warm.pty.send_key(TerminalKey::Enter);
+            }
+
+            if let Some(ev) = ctx.poll_control(Some(CONTROL_POLL_TIMEOUT)) {
+                match ev.kind {
+                    ControlKind::Cancel => {
+                        warm.hook_session.set_responder(None);
+                        Self::flush_acked_steers(ctx, &steer_state);
+                        let reason = if ev.instruction.is_empty() {
+                            "Cancelled by server".to_owned()
+                        } else {
+                            ev.instruction
+                        };
+                        let binding_sid = st.observed_sid.clone();
+                        return self.cancel_warm_pty(
+                            ctx,
+                            initial_pool_key,
+                            warm,
+                            reason,
+                            &binding_sid,
+                        );
+                    }
+                    ControlKind::Steer => {
+                        let instr = ev.instruction.trim().to_owned();
+                        if !instr.is_empty() {
+                            lock_unpoisoned(&steer_state)
+                                .pending
+                                .push_back((ev.steer_seq, instr));
+                        } else {
+                            ctx.ack_steer(ev.steer_seq);
+                        }
+                    }
+                }
+            }
+
+            if saw_session_end || !warm.pty.is_alive() {
+                let final_snap =
+                    drain_pty_screen_after_exit(&warm.pty, last_screen_gen.unwrap_or(0));
+                Self::process_pty_hook_events(
+                    ctx,
+                    &warm,
+                    &mut st,
+                    &steer_state,
+                    &mut user_prompt_submitted,
+                    &mut saw_session_end,
+                    &mut turn_completed,
+                    &mut stop_last_message,
+                    &mut tool_fallback_seq,
+                );
+                Self::flush_acked_steers(ctx, &steer_state);
+                if Self::process_pty_transcript_records(ctx, &warm, &mut st) {
+                    saw_transcript_assistant_text = true;
+                }
+                if turn_completed {
+                    break;
+                }
+                if is_resume
+                    && !st.resume_confirmed
+                    && is_session_lost_message(&final_snap.visible_text)
+                {
+                    st.saw_session_lost = true;
+                    if st.session_lost_summary.is_empty() {
+                        st.session_lost_summary = final_snap.visible_text.trim().to_owned();
+                    }
+                } else if is_auth_required_message(&final_snap.visible_text) {
+                    st.saw_auth_error = true;
+                    if st.auth_error_summary.is_empty() {
+                        st.auth_error_summary = final_snap.visible_text.trim().to_owned();
+                    }
+                }
+                warm.hook_session.set_responder(None);
+                self.warm_pool
+                    .release(initial_pool_key, warm, TurnState::Failed, true);
+
+                if is_resume && !st.resume_confirmed && st.saw_session_lost {
+                    let summary = if st.session_lost_summary.is_empty() {
+                        format!("Conversation {bound_sid} not found")
+                    } else {
+                        st.session_lost_summary
+                    };
+                    return TurnResult::session_lost(summary, ctx.make_binding(bound_sid));
+                }
+
+                // Flush any held state if we are failing after non-session-lost exit.
+                Self::flush_held_pty_state(ctx, &mut st);
+                let rc = final_snap.exited.unwrap_or(-1);
+                let summary = if st.saw_auth_error && !st.auth_error_summary.is_empty() {
+                    st.auth_error_summary
+                } else {
+                    let last_line = final_snap
+                        .visible_lines
+                        .iter()
+                        .rev()
+                        .map(|s| s.trim())
+                        .find(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    if last_line.is_empty() {
+                        format!("claude PTY exited with code {rc}")
+                    } else {
+                        last_line.to_owned()
+                    }
+                };
+                Self::report_slot_error_if_needed(ctx, &summary, None);
+                return TurnResult::failed(summary, ctx.make_binding(&st.observed_sid));
+            }
+        }
+
+        // Clean completion on Stop: brief bounded transcript drain for trailing records.
+        let has_transcript = lock_unpoisoned(&warm.transcript).path().is_some();
+        if has_transcript && !saw_transcript_assistant_text {
+            let drain_deadline = Instant::now() + PTY_TRANSCRIPT_DRAIN_TIMEOUT;
+            while Instant::now() < drain_deadline {
+                if Self::process_pty_transcript_records(ctx, &warm, &mut st) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        } else if has_transcript {
+            let _ = Self::process_pty_transcript_records(ctx, &warm, &mut st);
+        }
+
+        Self::flush_acked_steers(ctx, &steer_state);
+        warm.hook_session.set_responder(None);
+        *lock_unpoisoned(&active_pty) = None;
+
+        let final_sid = {
+            let obs = warm.get_observed_sid();
+            if !obs.is_empty() {
+                obs
+            } else if !st.observed_sid.is_empty() {
+                st.observed_sid.clone()
+            } else {
+                bound_sid.to_owned()
+            }
+        };
+        let final_pool_key = WarmSessionPool::<WarmClaudePtyHandle>::make_key_for_slot(
+            &ctx.parsed_address,
+            &final_sid,
+            &ctx.effective_permission,
+            &ctx.working_dir,
+            model_hint.as_deref(),
+            effort_val.as_deref(),
+            ctx.account_slot_id.as_deref(),
+        );
+        let final_text = stop_last_message
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| st.last_assistant_text.clone());
+
+        self.warm_pool
+            .release(final_pool_key, warm, TurnState::Completed, false);
+
+        TurnResult::completed(final_text, "", ctx.make_binding(&final_sid))
+    }
 }
 
 impl HarnessAdapter for ClaudeWorkerAdapter {
@@ -2031,11 +3316,16 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
     }
 
     fn supports_steer(&self) -> bool {
-        false
+        true
     }
 
     fn supports_per_attempt_abort(&self) -> bool {
         true
+    }
+
+    fn shutdown(&self) {
+        self.warm_pool.close();
+        self.abort_execution();
     }
 
     fn check_launch_preflight(&self) -> Result<(), WorkerError> {
@@ -2270,6 +3560,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
     }
 
     fn on_slot_logged_out(&self, slot_id: &str) {
+        self.warm_pool.evict_slot(slot_id);
         let callbacks: Vec<AbortCallback> = {
             let st = lock_unpoisoned(&self.active_aborts);
             st.1.values()
@@ -2294,17 +3585,36 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             Ok(v) => v,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
         };
-        let perm_flags = match claude_cli_flags_for_permission(Some(&ctx.effective_permission)) {
-            Ok(flags) => flags,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
-
         let bound_sid = ctx.bound_session_id().trim().to_owned();
         let active_slot_home = match self.resolve_active_slot_home(ctx) {
             Ok(home) => home,
             Err(msg) => return TurnResult::failed(msg, ctx.make_binding(&bound_sid)),
         };
         let is_resume = !bound_sid.is_empty();
+        let model_hint = ctx.model_hint();
+
+        if resolve_claude_transport(&ctx.config) != CLAUDE_TRANSPORT_PIPE {
+            let perm_flags =
+                match claude_pty_flags_for_permission(Some(&ctx.effective_permission)) {
+                    Ok(flags) => flags,
+                    Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+                };
+            return self.execute_turn_pty(
+                ctx,
+                &resolved_bin,
+                &perm_flags,
+                &bound_sid,
+                is_resume,
+                model_hint,
+                effort_val,
+                active_slot_home.as_deref(),
+            );
+        }
+
+        let perm_flags = match claude_cli_flags_for_permission(Some(&ctx.effective_permission)) {
+            Ok(flags) => flags,
+            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+        };
 
         let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 8);
         raw_cmd.push(resolved_bin);
@@ -2314,7 +3624,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             raw_cmd.push(bound_sid.clone());
             raw_cmd.push("--allow-account-switch".to_owned());
         }
-        if let Some(model) = ctx.model_hint() {
+        if let Some(model) = model_hint {
             raw_cmd.push("--model".to_owned());
             raw_cmd.push(model);
         }
@@ -2571,6 +3881,7 @@ mod tests {
         completions: Mutex<Vec<(String, LoginCompletePayload)>>,
         models: Mutex<Vec<HarnessModelsReportRequest>>,
         cancel_on_seq: Mutex<Option<u64>>,
+        steers_to_send: Mutex<Vec<chobits_core::TurnSteerDirective>>,
     }
 
     impl RecordingApi {
@@ -2582,6 +3893,7 @@ mod tests {
                 completions: Mutex::new(Vec::new()),
                 models: Mutex::new(Vec::new()),
                 cancel_on_seq: Mutex::new(None),
+                steers_to_send: Mutex::new(Vec::new()),
             })
         }
     }
@@ -2605,6 +3917,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_some_and(|target| seq >= target);
+            let steers = if state == "running" {
+                std::mem::take(&mut *self.steers_to_send.lock().unwrap())
+            } else {
+                Vec::new()
+            };
             Ok(CheckpointResponse {
                 attempt_id: attempt_id.to_owned(),
                 turn_id: "turn-1".to_owned(),
@@ -2613,7 +3930,7 @@ mod tests {
                 lease_expires_at: "2026-12-25T00:00:00Z".to_owned(),
                 cancel_requested: cancel,
                 cancel_reason: cancel.then(|| "User cancelled".to_owned()),
-                steers: Vec::new(),
+                steers,
             })
         }
 
@@ -2826,6 +4143,10 @@ sys.exit(1)
         let mut cfg = WorkerConfig::test_default("claude", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
         cfg.workspaces_dir = Some(dir.path().join("workspaces").to_string_lossy().into_owned());
+        cfg.file_cfg.insert(
+            "worker".to_owned(),
+            json!({ "claude": { "transport": "pipe" } }),
+        );
 
         let adapter = Arc::new(ClaudeWorkerAdapter::new(
             cfg.clone(),
@@ -3081,6 +4402,10 @@ print(json.dumps({
         let mut cfg = WorkerConfig::test_default("claude", "http://127.0.0.1:8787");
         cfg.state_dir = Some(dir.path().join("state").to_string_lossy().into_owned());
         cfg.workspaces_dir = Some(dir.path().join("workspaces").to_string_lossy().into_owned());
+        cfg.file_cfg.insert(
+            "worker".to_owned(),
+            json!({ "claude": { "transport": "pipe" } }),
+        );
 
         let slot_id = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
         let slot_home = resolve_slot_home(&cfg, "claude", slot_id).unwrap();
@@ -3242,5 +4567,575 @@ print(json.dumps({
         assert_eq!(parsed[0].default_reasoning_effort.as_deref(), Some("high"));
         assert_eq!(parsed[1].id, "claude-sonnet-5-6");
         assert!(parsed[1].is_default);
+    }
+
+    fn write_fake_pty_claude(script_path: &Path, spawn_log: &Path) {
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, termios, tty, urllib.request, time
+
+spawn_log = pathlib.Path({spawn_log:?})
+with spawn_log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\n")
+
+args = sys.argv[1:]
+assert "-p" not in args, f"unexpected -p in PTY mode: {{args}}"
+assert "--allow-account-switch" not in args, f"unexpected --allow-account-switch in PTY mode: {{args}}"
+settings = json.loads(args[args.index("--settings") + 1])
+resume_sid = args[args.index("--resume") + 1] if "--resume" in args else None
+
+cmd_hooks, http_hooks = {{}}, {{}}
+for ev, entries in (settings.get("hooks") or {{}}).items():
+    for entry in entries:
+        for h in entry.get("hooks") or []:
+            if h.get("type") == "command":
+                cmd_hooks.setdefault(ev, []).append(h["command"])
+            elif h.get("type") == "http":
+                http_hooks.setdefault(ev, []).append(h["url"])
+
+def fire(event_name, payload):
+    obj = dict(payload)
+    obj["hook_event_name"] = event_name
+    raw = json.dumps(obj).encode("utf-8")
+    out_obj = {{}}
+    for cmd in cmd_hooks.get(event_name) or []:
+        r = subprocess.run(cmd, shell=True, input=raw, env=os.environ.copy(), capture_output=True, timeout=10)
+        s = (r.stdout or b"").decode("utf-8", "replace").strip()
+        if s.startswith("{{"):
+            out_obj = json.loads(s)
+    for url in http_hooks.get(event_name) or []:
+        req = urllib.request.Request(url, data=raw, headers={{"Content-Type": "application/json"}}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            s = resp.read().decode("utf-8", "replace").strip()
+            if s.startswith("{{"):
+                out_obj = json.loads(s)
+    return out_obj
+
+def append_jsonl(path, obj):
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj) + "\n")
+        fh.flush()
+
+def read_bytes_until(timeout_s=0.1):
+    import select
+    r, _, _ = select.select([sys.stdin.fileno()], [], [], timeout_s)
+    if not r:
+        return b""
+    return os.read(sys.stdin.fileno(), 4096)
+
+if resume_sid == "missing-pty-sid":
+    sys.stdout.write(f"No conversation found with session ID: {{resume_sid}}\n")
+    sys.stdout.flush()
+    sys.exit(1)
+
+old_t = None
+if sys.stdin.isatty():
+    old_t = termios.tcgetattr(sys.stdin.fileno())
+    tty.setraw(sys.stdin.fileno())
+
+try:
+    if os.environ.get("FAKE_SHOW_MODALS") == "1":
+        sys.stdout.write("Quick safety check: Is this a project you created?\r\n> No, exit\r\n  Yes, I trust this folder\r\n")
+        sys.stdout.flush()
+        keys = b""
+        while b"\r" not in keys:
+            keys += read_bytes_until(0.2)
+        assert b"\x1b[B" in keys, f"expected Down before Enter for trust modal, got {{keys!r}}"
+
+        sys.stdout.write("\r\nBypass Permissions mode\r\n> No, exit\r\n  Yes, I accept\r\n")
+        sys.stdout.flush()
+        keys = b""
+        while b"\r" not in keys:
+            keys += read_bytes_until(0.2)
+        assert b"\x1b[B" in keys, f"expected Down before Enter for bypass modal, got {{keys!r}}"
+
+        sys.stdout.write("\r\nTry the new fullscreen renderer?\r\n> 1. Yes, try it\r\n  2. Not now\r\n")
+        sys.stdout.flush()
+        keys = b""
+        while b"\r" not in keys:
+            keys += read_bytes_until(0.2)
+        assert b"\x1b[B" in keys, f"expected Down before Enter for fullscreen modal, got {{keys!r}}"
+
+    sid = resume_sid or "claude-pty-sid-1"
+    tr_path = pathlib.Path.cwd() / f"{{sid}}.jsonl"
+    fire("SessionStart", {{"session_id": sid, "transcript_path": str(tr_path)}})
+    sys.stdout.write("❯ ")
+    sys.stdout.flush()
+
+    turn = 0
+    while True:
+        buf = bytearray()
+        in_paste = False
+        prompt = None
+        while prompt is None:
+            chunk = os.read(sys.stdin.fileno(), 4096)
+            if not chunk or (chunk == b"\x04" and not buf):
+                fire("SessionEnd", {{"session_id": sid, "transcript_path": str(tr_path)}})
+                sys.exit(0)
+            buf.extend(chunk)
+            if b"\x1b[200~" in buf:
+                in_paste = True
+            if in_paste:
+                end = buf.find(b"\x1b[201~")
+                if end != -1 and (b"\r" in buf[end:] or b"\n" in buf[end:]):
+                    prompt = buf[:end].replace(b"\x1b[200~", b"").decode("utf-8", "replace")
+            elif b"\r" in buf or b"\n" in buf:
+                prompt = buf.split(b"\r", 1)[0].split(b"\n", 1)[0].decode("utf-8", "replace")
+
+        if "WARM_SESSION_LOST" in prompt:
+            sys.stdout.write(f"\r\nNo conversation found with session ID: {{sid}}\r\n")
+            sys.stdout.flush()
+            sys.exit(1)
+
+        turn += 1
+        fire("UserPromptSubmit", {{"session_id": sid, "transcript_path": str(tr_path), "prompt": prompt}})
+
+        if "SLOW_CANCEL" in prompt:
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                data = read_bytes_until(0.05)
+                if b"\x1b" in data:
+                    sys.stdout.write("\r\nInterrupted · What should Claude do instead?\r\n")
+                    sys.stdout.flush()
+                    time.sleep(0.5)
+                    sys.exit(0)
+            sys.exit(1)
+
+        fire("PreToolUse", {{
+            "session_id": sid,
+            "transcript_path": str(tr_path),
+            "tool_use_id": f"tu_{{turn}}",
+            "tool_name": "Bash",
+            "tool_input": {{"command": "cargo check"}},
+        }})
+        if "WAIT_FOR_STEER" in prompt:
+            time.sleep(0.3)
+        fire("PostToolUse", {{
+            "session_id": sid,
+            "transcript_path": str(tr_path),
+            "tool_use_id": f"tu_{{turn}}",
+            "tool_name": "Bash",
+            "tool_input": {{"command": "cargo check"}},
+            "duration_ms": 55,
+        }})
+
+        append_jsonl(tr_path, {{
+            "type": "assistant",
+            "session_id": sid,
+            "message": {{"role": "assistant", "content": [{{"type": "thinking", "thinking": "Thinking step"}}]}},
+        }})
+        if "EMIT_RATE_LIMIT" in prompt:
+            append_jsonl(tr_path, {{
+                "type": "rate_limit_event",
+                "rate_limit_info": {{
+                    "status": "allowed",
+                    "utilization": 0.30,
+                    "rateLimitType": "5h",
+                    "resetsAt": "2026-12-25T05:00:00Z",
+                }},
+            }})
+        if "LAG_TRANSCRIPT" not in prompt:
+            append_jsonl(tr_path, {{
+                "type": "assistant",
+                "session_id": sid,
+                "message": {{"role": "assistant", "content": [{{"type": "text", "text": f"stale transcript text {{turn}}"}}]}},
+            }})
+
+        reply = f"Authoritative Stop reply turn={{turn}} sid={{sid}}"
+        active = False
+        while True:
+            resp = fire("Stop", {{
+                "session_id": sid,
+                "transcript_path": str(tr_path),
+                "last_assistant_message": reply,
+                "stop_hook_active": active,
+            }})
+            if isinstance(resp, dict) and resp.get("decision") == "block":
+                reply = f"{{reply}} | steered: {{resp.get('reason', '')}}"
+                active = True
+                continue
+            break
+
+        sys.stdout.write(f"\r\n{{reply}}\r\n❯ ")
+        sys.stdout.flush()
+finally:
+    if old_t is not None:
+        try:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_t)
+        except termios.error:
+            pass
+"#,
+            spawn_log = spawn_log.to_string_lossy(),
+        );
+        write_executable(script_path, &script);
+    }
+
+    fn make_pty_test_env(
+        dir: &Path,
+        fake_claude: &Path,
+        extra: &[(&str, &str)],
+    ) -> (WorkerConfig, Arc<ClaudeWorkerAdapter>) {
+        let mut cfg = WorkerConfig::test_default("claude", "http://127.0.0.1:8787");
+        cfg.state_dir = Some(dir.join("state").to_string_lossy().into_owned());
+        cfg.workspaces_dir = Some(dir.join("workspaces").to_string_lossy().into_owned());
+        cfg.max_warm_sessions = 4;
+        cfg.session_idle_ttl_secs = 60;
+        let adapter = Arc::new(ClaudeWorkerAdapter::new(
+            cfg.clone(),
+            fake_claude.to_string_lossy().into_owned(),
+        ));
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        for (k, v) in extra {
+            env.insert((*k).to_owned(), (*v).to_owned());
+        }
+        adapter.set_env_override_for_test(Some(env));
+        (cfg, adapter)
+    }
+
+    #[test]
+    fn pty_startup_modals_dismissed_once_each_with_down_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude");
+        let spawn_log = dir.path().join("spawns.log");
+        write_fake_pty_claude(&fake_claude, &spawn_log);
+
+        let (cfg, adapter) =
+            make_pty_test_env(dir.path(), &fake_claude, &[("FAKE_SHOW_MODALS", "1")]);
+        let api = RecordingApi::new();
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            make_claimed_turn("", "hello after modals", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+
+        let cps = api.checkpoints.lock().unwrap().clone();
+        let term = cps.last().unwrap();
+        assert_eq!(term["state"], "completed", "{cps:?}");
+        assert_eq!(
+            term["final_text"],
+            "Authoritative Stop reply turn=1 sid=claude-pty-sid-1"
+        );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_warm_pool_reuses_single_process_across_two_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude");
+        let spawn_log = dir.path().join("spawns.log");
+        write_fake_pty_claude(&fake_claude, &spawn_log);
+
+        let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
+
+        let api1 = RecordingApi::new();
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api1),
+            make_claimed_turn("", "first turn", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+        let term1 = api1.checkpoints.lock().unwrap().last().unwrap().clone();
+        assert_eq!(term1["state"], "completed");
+        assert_eq!(
+            term1["final_text"],
+            "Authoritative Stop reply turn=1 sid=claude-pty-sid-1"
+        );
+        assert_eq!(term1["harness_binding"]["session_id"], "claude-pty-sid-1");
+
+        let api2 = RecordingApi::new();
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api2),
+            make_claimed_turn("claude-pty-sid-1", "second turn", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+        let term2 = api2.checkpoints.lock().unwrap().last().unwrap().clone();
+        assert_eq!(term2["state"], "completed");
+        assert_eq!(
+            term2["final_text"],
+            "Authoritative Stop reply turn=2 sid=claude-pty-sid-1"
+        );
+
+        let spawns = fs::read_to_string(&spawn_log).unwrap();
+        assert_eq!(
+            spawns.lines().count(),
+            1,
+            "expected warm pool reuse (1 spawn), got:\n{spawns}"
+        );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_hybrid_hooks_emit_tool_events_and_transcript_thought() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude");
+        let spawn_log = dir.path().join("spawns.log");
+        write_fake_pty_claude(&fake_claude, &spawn_log);
+
+        let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
+        let api = RecordingApi::new();
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            make_claimed_turn("", "inspect repo", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+
+        let cps = api.checkpoints.lock().unwrap().clone();
+        let all_events: Vec<&Value> = cps
+            .iter()
+            .filter_map(|c| c.get("status_events").and_then(Value::as_array))
+            .flatten()
+            .collect();
+        assert!(
+            all_events.iter().any(|ev| ev["kind"] == "tool"
+                && ev["status"] == "running"
+                && ev["label"] == "Bash"
+                && ev["detail"] == "cargo check"),
+            "missing running Bash tool event in {all_events:?}"
+        );
+        assert!(
+            all_events.iter().any(|ev| ev["kind"] == "tool"
+                && ev["status"] == "done"
+                && ev["label"] == "Bash"
+                && ev["durationMs"] == 55),
+            "missing done Bash tool event with durationMs in {all_events:?}"
+        );
+        assert!(
+            all_events
+                .iter()
+                .any(|ev| ev["kind"] == "thought" && ev["detail"] == "Thinking step"),
+            "missing thought event from transcript in {all_events:?}"
+        );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_stop_last_assistant_message_wins_over_lagging_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude");
+        let spawn_log = dir.path().join("spawns.log");
+        write_fake_pty_claude(&fake_claude, &spawn_log);
+
+        let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
+        let api = RecordingApi::new();
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            make_claimed_turn("", "LAG_TRANSCRIPT", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+
+        let term = api.checkpoints.lock().unwrap().last().unwrap().clone();
+        assert_eq!(term["state"], "completed");
+        assert_eq!(
+            term["final_text"],
+            "Authoritative Stop reply turn=1 sid=claude-pty-sid-1"
+        );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_transcript_rate_limit_event_reports_slot_balance() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude");
+        let spawn_log = dir.path().join("spawns.log");
+        write_fake_pty_claude(&fake_claude, &spawn_log);
+
+        let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
+        let slot_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let slot_home = resolve_slot_home(&cfg, "claude", slot_id).unwrap();
+        adapter
+            .authenticate_with_api_key(&slot_home, "sk-ant-pty-slot-key", None)
+            .unwrap();
+
+        let api = RecordingApi::new();
+        let mut claimed = make_claimed_turn("", "EMIT_RATE_LIMIT", "full-access");
+        claimed.account_slot_id = Some(slot_id.to_owned());
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            claimed,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+
+        let balances = api.balances.lock().unwrap().clone();
+        assert_eq!(balances.len(), 1, "{balances:?}");
+        assert!((balances[0].reports[0].remaining_pct - 70.0).abs() < 0.1);
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_session_lost_on_resume_emits_zero_frames_and_closes_pty() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude");
+        let spawn_log = dir.path().join("spawns.log");
+        write_fake_pty_claude(&fake_claude, &spawn_log);
+
+        let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
+
+        // Cold resume missing session
+        let api_lost = RecordingApi::new();
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_lost),
+            make_claimed_turn("missing-pty-sid", "hello", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+        let lost_cps = api_lost.checkpoints.lock().unwrap().clone();
+        assert_eq!(lost_cps.len(), 2, "{lost_cps:?}");
+        assert_eq!(lost_cps[0]["checkpoint_seq"], 0);
+        assert_eq!(lost_cps[1]["state"], "session_lost");
+        assert_eq!(lost_cps[1]["checkpoint_seq"], 1);
+        assert_eq!(lost_cps[1]["lost_session_id"], "missing-pty-sid");
+        assert!(adapter.warm_pool.is_empty());
+
+        // Warm session lost on resume
+        let api1 = RecordingApi::new();
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api1),
+            make_claimed_turn("", "warm up", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(adapter.warm_pool.len(), 1);
+
+        let api_warm_lost = RecordingApi::new();
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_warm_lost),
+            make_claimed_turn("claude-pty-sid-1", "WARM_SESSION_LOST", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+        let warm_lost_cps = api_warm_lost.checkpoints.lock().unwrap().clone();
+        assert_eq!(warm_lost_cps.len(), 2, "{warm_lost_cps:?}");
+        assert_eq!(warm_lost_cps[0]["checkpoint_seq"], 0);
+        assert_eq!(warm_lost_cps[1]["state"], "session_lost");
+        assert_eq!(warm_lost_cps[1]["checkpoint_seq"], 1);
+        assert_eq!(warm_lost_cps[1]["lost_session_id"], "claude-pty-sid-1");
+        assert!(adapter.warm_pool.is_empty());
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_steer_injected_via_stop_responder_and_acked() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude");
+        let spawn_log = dir.path().join("spawns.log");
+        write_fake_pty_claude(&fake_claude, &spawn_log);
+
+        let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
+        let api = RecordingApi::new();
+        api.steers_to_send
+            .lock()
+            .unwrap()
+            .push(chobits_core::TurnSteerDirective {
+                steer_seq: 7,
+                id: "steer-7".to_owned(),
+                instruction: "also mention tests".to_owned(),
+                requested_by: "alice".to_owned(),
+                created_at: "2026-12-25T00:00:00Z".to_owned(),
+            });
+
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            make_claimed_turn("", "WAIT_FOR_STEER", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+
+        let cps = api.checkpoints.lock().unwrap().clone();
+        let term = cps.last().unwrap();
+        assert_eq!(term["state"], "completed", "{cps:?}");
+        assert_eq!(
+            term["final_text"],
+            "Authoritative Stop reply turn=1 sid=claude-pty-sid-1 | steered: also mention tests"
+        );
+        assert!(
+            cps.iter().any(|c| c.get("acked_steer_seq").and_then(Value::as_u64) == Some(7)),
+            "expected acked_steer_seq == 7 in {cps:?}"
+        );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_escape_cancel_returns_cancelled_and_closes_pty() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude");
+        let spawn_log = dir.path().join("spawns.log");
+        write_fake_pty_claude(&fake_claude, &spawn_log);
+
+        let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
+        let api = RecordingApi::new();
+        *api.cancel_on_seq.lock().unwrap() = Some(1);
+
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            make_claimed_turn("", "SLOW_CANCEL", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+
+        let cps = api.checkpoints.lock().unwrap().clone();
+        let term = cps.last().unwrap();
+        assert_eq!(term["state"], "cancelled", "{cps:?}");
+        assert!(adapter.warm_pool.is_empty());
+        adapter.shutdown();
     }
 }

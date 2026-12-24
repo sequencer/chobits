@@ -7,25 +7,28 @@ use chobits_core::sandbox::{
     get_default_spawner, read_stream_lines, scrub_child_environment, terminate_child_process_group,
 };
 use chobits_core::{
-    BtwRequest, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, MAX_FRAME_LINE_BYTES,
-    SlotBalanceReport, TurnContext, TurnResult, WorkerConfig, WorkerError, WorkerStatusEvent,
-    build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_sandboxed_command_for_slot, ensure_slot_home_dir,
-    hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error, make_status_event,
-    mask_email_or_label, parse_agy_usage_json, resolve_accounts_root, resolve_slot_home,
-    resolve_workspaces_root, sha256_hex, slot_home_has_credentials, validate_slot_id, which,
-    wipe_dir_contents_safe,
+    BtwRequest, HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec, HookBridgeServer, HookEvent,
+    HookResponder, HookSessionHandle, InspectedSlotAuth, MAX_FRAME_LINE_BYTES, PtyConfig,
+    PtySession, SlotBalanceReport, TerminalKey, TranscriptTailer, TurnContext, TurnResult,
+    TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
+    agy_pty_flags_for_permission, build_auth_expired_balance_report,
+    build_exhausted_balance_report, build_logged_out_balance_report,
+    build_sandboxed_command_for_slot, ensure_slot_home_dir, hash_slot_home_contents,
+    is_auth_expired_error, is_rate_limit_error, make_status_event, mask_email_or_label,
+    parse_agy_usage_json, resolve_accounts_root, resolve_hook_relay_command, resolve_slot_home,
+    resolve_workspaces_root, sanitize_pty_prompt, sha256_hex, slot_home_has_credentials,
+    validate_slot_id, which, wipe_dir_contents_safe,
 };
-use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Valid reasoning effort hints accepted by `agy --effort`.
 pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
@@ -153,6 +156,16 @@ const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const READER_CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+const AGY_BRIDGE_PLUGIN_NAME: &str = "chobits-bridge";
+const AGY_PTY_COLS: u16 = 120;
+const AGY_PTY_ROWS: u16 = 32;
+const AGY_PTY_SCROLLBACK: usize = 500;
+const COLD_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const PROMPT_ENTER_SETTLE: Duration = Duration::from_millis(250);
+const PROMPT_ENTER_RETRY_AFTER: Duration = Duration::from_millis(2500);
+const CANCEL_ESCAPE_TIMEOUT: Duration = Duration::from_secs(2);
+
+static PLUGIN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
     mu.lock().unwrap_or_else(|e| e.into_inner())
@@ -815,12 +828,427 @@ impl Drop for TurnCleanup<'_> {
     }
 }
 
-/// One-shot CLI Chobits adapter for Antigravity CLI (`agy`).
+/// Resolve the `agy` execution transport: `CHOBITS_AGY_TRANSPORT` -> `worker.agy.transport` -> `"pty"`.
+///
+/// Defaults to `"pty"`; supports `"pipe"` fallback.
+pub fn resolve_agy_transport(cfg: &WorkerConfig) -> String {
+    if let Ok(raw) = std::env::var("CHOBITS_AGY_TRANSPORT") {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    if let Some(worker) = cfg.worker_section()
+        && let Some(agy_cfg) = worker.get("agy").and_then(Value::as_object)
+        && let Some(raw) = agy_cfg.get("transport").and_then(Value::as_str)
+    {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    "pty".to_owned()
+}
+
+fn write_file_if_changed_atomic(path: &Path, content: &str) -> Result<(), WorkerError> {
+    if let Ok(existing) = std::fs::read_to_string(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or_else(|| {
+        WorkerError::Config(format!("plugin path has no parent: {}", path.display()))
+    })?;
+    let seq = PLUGIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(WorkerError::Config(format!(
+            "failed to write {}: {err}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Stage the `chobits-bridge` plugin (`plugin.json` + camelCase `hooks.json`) atomically and
+/// idempotently under `<home_dir>/.gemini/config/plugins/chobits-bridge/`.
+pub fn ensure_agy_bridge_plugin(home_dir: &Path) -> Result<PathBuf, WorkerError> {
+    let plugin_dir = home_dir
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join(AGY_BRIDGE_PLUGIN_NAME);
+    std::fs::create_dir_all(&plugin_dir).map_err(|err| {
+        WorkerError::Config(format!(
+            "failed to create agy bridge plugin dir {}: {err}",
+            plugin_dir.display()
+        ))
+    })?;
+
+    let relay_cmd = resolve_hook_relay_command("agy-chan");
+    let plugin_json = serde_json::to_string_pretty(&json!({
+        "name": AGY_BRIDGE_PLUGIN_NAME
+    }))
+    .map_err(|err| WorkerError::Config(err.to_string()))?
+        + "\n";
+
+    let flat_handler = json!([
+        {
+            "type": "command",
+            "command": relay_cmd,
+            "timeout": 10
+        }
+    ]);
+    let grouped_handler = json!([
+        {
+            "matcher": "*",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": relay_cmd,
+                    "timeout": 10
+                }
+            ]
+        }
+    ]);
+    let hooks_json = serde_json::to_string_pretty(&json!({
+        AGY_BRIDGE_PLUGIN_NAME: {
+            "SessionStart": flat_handler,
+            "PreInvocation": flat_handler,
+            "PostInvocation": flat_handler,
+            "Stop": flat_handler,
+            "PreToolUse": grouped_handler,
+            "PostToolUse": grouped_handler
+        }
+    }))
+    .map_err(|err| WorkerError::Config(err.to_string()))?
+        + "\n";
+
+    write_file_if_changed_atomic(&plugin_dir.join("plugin.json"), &plugin_json)?;
+    write_file_if_changed_atomic(&plugin_dir.join("hooks.json"), &hooks_json)?;
+    Ok(plugin_dir)
+}
+
+const AGY_MUTATING_TOOLS: &[&str] = &[
+    "run_command",
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "send_command_input",
+];
+
+/// Return the explicit JSON decision required by Antigravity `PreToolUse` hooks.
+///
+/// Returning empty `{}` with exit code `0` causes `agy` to deny tool calls; always return
+/// an explicit `allow` or `deny` decision.
+pub fn agy_pre_tool_use_decision(effective_permission: &str, payload: &Value) -> Value {
+    if effective_permission.eq_ignore_ascii_case("read-only") {
+        let tool_name = payload
+            .get("toolCall")
+            .or_else(|| payload.get("tool_call"))
+            .and_then(|tc| tc.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if AGY_MUTATING_TOOLS
+            .iter()
+            .any(|m| tool_name.eq_ignore_ascii_case(m))
+        {
+            return json!({
+                "decision": "deny",
+                "reason": "Blocked by read-only permission tier"
+            });
+        }
+    }
+    json!({"decision": "allow"})
+}
+
+fn is_agy_trust_modal(visible_lower: &str) -> bool {
+    visible_lower.contains("do you trust the contents of this project")
+        || visible_lower.contains("yes, i trust this folder")
+}
+
+fn is_agy_prompt_ready(visible_text: &str, trust_handled: bool) -> bool {
+    let low = visible_text.to_lowercase();
+    if !trust_handled && is_agy_trust_modal(&low) {
+        return false;
+    }
+    if low.contains("? for shortcuts")
+        || low.contains("shift+tab to cycle")
+        || low.contains("auto ·")
+        || low.contains("accept-edits")
+        || low.contains("plan ·")
+    {
+        return true;
+    }
+    visible_text.lines().any(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.contains("yes, i trust this folder") {
+            return false;
+        }
+        trimmed == ">" || trimmed.starts_with("> ")
+    })
+}
+
+fn extract_hook_session_id(payload: &Value) -> String {
+    for key in ["conversationId", "conversation_id", "sessionId", "session_id"] {
+        if let Some(s) = payload.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_hook_transcript_path(payload: &Value) -> Option<String> {
+    for key in ["transcriptPath", "transcript_path"] {
+        if let Some(s) = payload.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn last_non_empty_screen_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .next_back()
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn is_planner_response_record(val: &Value) -> bool {
+    val.get("type")
+        .or_else(|| val.get("step_type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("PLANNER_RESPONSE"))
+}
+
+fn is_user_input_record(val: &Value) -> bool {
+    val.get("type")
+        .or_else(|| val.get("step_type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("USER_INPUT"))
+}
+
+fn record_has_tool_calls(val: &Value) -> bool {
+    match val.get("tool_calls").or_else(|| val.get("toolCalls")) {
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        _ => false,
+    }
+}
+
+struct PendingTools {
+    order: Vec<String>,
+    by_id: HashMap<String, (String, String, Instant)>,
+    next_synthetic_id: u64,
+}
+
+impl PendingTools {
+    fn new() -> Self {
+        Self {
+            order: Vec::new(),
+            by_id: HashMap::new(),
+            next_synthetic_id: 0,
+        }
+    }
+
+    fn start(&mut self, raw_id: Option<&str>, name: &str, detail: &str) -> String {
+        let id = match raw_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => explicit.to_owned(),
+            None => {
+                self.next_synthetic_id += 1;
+                format!("agy-tool-{}", self.next_synthetic_id)
+            }
+        };
+        if !self.by_id.contains_key(&id) {
+            self.order.push(id.clone());
+        }
+        self.by_id
+            .insert(id.clone(), (name.to_owned(), detail.to_owned(), Instant::now()));
+        id
+    }
+
+    fn finish_one(
+        &mut self,
+        raw_id: Option<&str>,
+        name_fallback: &str,
+        detail_fallback: &str,
+        status: &str,
+    ) -> WorkerStatusEvent {
+        let key = raw_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|id| self.by_id.contains_key(*id))
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.order
+                    .iter()
+                    .rev()
+                    .find(|id| {
+                        self.by_id
+                            .get(*id)
+                            .is_some_and(|(n, _, _)| n == name_fallback)
+                    })
+                    .cloned()
+            });
+        if let Some(matched_id) = key
+            && let Some((name, detail, started_at)) = self.by_id.remove(&matched_id)
+        {
+            self.order.retain(|item| item != &matched_id);
+            let duration_ms = started_at.elapsed().as_millis() as u64;
+            return make_status_event(
+                Some(&matched_id),
+                "tool",
+                status,
+                &name,
+                &detail,
+                None,
+                Some(duration_ms),
+            );
+        }
+        let fallback_id = raw_id.map(str::trim).filter(|s| !s.is_empty());
+        make_status_event(
+            fallback_id,
+            "tool",
+            status,
+            name_fallback,
+            detail_fallback,
+            None,
+            None,
+        )
+    }
+
+    fn close_all_done(&mut self) -> Vec<WorkerStatusEvent> {
+        let ids = std::mem::take(&mut self.order);
+        let mut events = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some((name, detail, started_at)) = self.by_id.remove(&id) {
+                let duration_ms = started_at.elapsed().as_millis() as u64;
+                events.push(make_status_event(
+                    Some(&id),
+                    "tool",
+                    "done",
+                    &name,
+                    &detail,
+                    None,
+                    Some(duration_ms),
+                ));
+            }
+        }
+        self.by_id.clear();
+        events
+    }
+}
+
+struct WarmAgyPty {
+    pty: PtySession,
+    hook_session: HookSessionHandle,
+    transcript: Mutex<TranscriptTailer>,
+    observed_sid: Mutex<String>,
+    handled_modals: Mutex<HashSet<String>>,
+    hook_cursor: Mutex<usize>,
+    closed: AtomicBool,
+}
+
+impl WarmAgyPty {
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.hook_session.set_responder(None);
+            self.pty.terminate(TERMINATE_GRACE);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WarmAgyPtyHandle(Arc<WarmAgyPty>);
+
+impl std::ops::Deref for WarmAgyPtyHandle {
+    type Target = WarmAgyPty;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl WarmChild for WarmAgyPtyHandle {
+    fn is_alive(&self) -> bool {
+        !self.0.closed.load(Ordering::Acquire) && self.0.pty.is_alive()
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+struct PtyTurnCleanup<'a> {
+    adapter: &'a AgyWorkerAdapter,
+    ctx: &'a TurnContext,
+    abort_tok: u64,
+    warm: Option<WarmAgyPtyHandle>,
+}
+
+impl PtyTurnCleanup<'_> {
+    fn finish(mut self, key: chobits_core::WarmPoolKey, outcome: TurnState, cancelled_or_aborted: bool) {
+        if let Some(w) = self.warm.take() {
+            w.hook_session.set_responder(None);
+            self.adapter
+                .warm_pool
+                .release(key, w, outcome, cancelled_or_aborted);
+        }
+    }
+}
+
+impl Drop for PtyTurnCleanup<'_> {
+    fn drop(&mut self) {
+        self.ctx.set_abort_handler(None);
+        self.adapter.unregister_abort(self.abort_tok);
+        if let Some(w) = self.warm.take() {
+            w.close();
+        }
+    }
+}
+
+/// Interactive PTY (+ plugin hooks + transcript tailer) Chobits adapter for Antigravity CLI (`agy`),
+/// with optional fallback to one-shot `--input-format text --output-format stream-json` pipe mode.
 pub struct AgyWorkerAdapter {
     pub cfg: WorkerConfig,
     pub harness_name: String,
     pub agy_bin: String,
+    hook_bridge: Arc<HookBridgeServer>,
+    warm_pool: WarmSessionPool<WarmAgyPtyHandle>,
     active_aborts: Mutex<(u64, HashMap<u64, (Option<String>, AbortCallback)>)>,
+    staged_host_plugin_dirs: Mutex<HashSet<PathBuf>>,
     #[cfg(test)]
     env_override: Mutex<Option<HashMap<String, String>>>,
 }
@@ -828,13 +1256,33 @@ pub struct AgyWorkerAdapter {
 impl AgyWorkerAdapter {
     pub fn new(cfg: WorkerConfig, agy_bin: impl Into<String>) -> Self {
         let harness_name = cfg.harness_name.clone();
+        let hook_bridge =
+            HookBridgeServer::bind().expect("failed to bind loopback hook bridge server");
+        let warm_pool = WarmSessionPool::new(
+            cfg.max_warm_sessions,
+            Duration::from_secs(cfg.session_idle_ttl_secs),
+        );
         Self {
             cfg,
             harness_name,
             agy_bin: agy_bin.into(),
+            hook_bridge,
+            warm_pool,
             active_aborts: Mutex::new((0, HashMap::new())),
+            staged_host_plugin_dirs: Mutex::new(HashSet::new()),
             #[cfg(test)]
             env_override: Mutex::new(None),
+        }
+    }
+
+    fn cleanup_staged_host_plugins(&self) {
+        let dirs: Vec<PathBuf> = lock_unpoisoned(&self.staged_host_plugin_dirs)
+            .drain()
+            .collect();
+        for dir in dirs {
+            if dir.file_name().and_then(|s| s.to_str()) == Some(AGY_BRIDGE_PLUGIN_NAME) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 
@@ -944,7 +1392,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
     }
 
     fn supports_steer(&self) -> bool {
-        false
+        true
     }
 
     fn supports_per_attempt_abort(&self) -> bool {
@@ -964,6 +1412,12 @@ impl HarnessAdapter for AgyWorkerAdapter {
         for cb in callbacks {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
         }
+    }
+
+    fn shutdown(&self) {
+        self.warm_pool.close();
+        self.abort_execution();
+        self.cleanup_staged_host_plugins();
     }
 
     fn build_login_command(
@@ -1113,6 +1567,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
     }
 
     fn on_slot_logged_out(&self, slot_id: &str) {
+        self.warm_pool.evict_slot(slot_id);
         let callbacks: Vec<AbortCallback> = {
             let st = lock_unpoisoned(&self.active_aborts);
             st.1.values()
@@ -1126,6 +1581,1307 @@ impl HarnessAdapter for AgyWorkerAdapter {
     }
 
     fn execute_turn(&self, ctx: &TurnContext) -> TurnResult {
+        if resolve_agy_transport(&self.cfg) == "pipe" {
+            self.execute_turn_pipe(ctx)
+        } else {
+            self.execute_turn_pty(ctx)
+        }
+    }
+
+    fn execute_btw(&self, ctx: &TurnContext, _btw: &BtwRequest) -> TurnResult {
+        // Execute an ephemeral read-only `/btw` query without `--conversation` or rebinding.
+        let Some(resolved_bin) = which(&self.agy_bin) else {
+            return TurnResult::failed(
+                format!("agy binary not found: {}", self.agy_bin),
+                ctx.make_binding(""),
+            );
+        };
+        let resolved_bin_str = resolved_bin.to_string_lossy().into_owned();
+        let effort_val = match validate_effort_hint(ctx) {
+            Ok(v) => v,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+        };
+        let perm_flags = match agy_cli_flags_for_permission(Some("read-only")) {
+            Ok(flags) => flags,
+            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+        };
+
+        let bound_sid = ctx.bound_session_id().trim().to_owned();
+        let active_slot_home = match self.resolve_active_slot_home(ctx) {
+            Ok(home) => home,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+        };
+        let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 5);
+        raw_cmd.push(resolved_bin_str.clone());
+        raw_cmd.extend(perm_flags);
+        if let Some(model) = ctx.model_hint() {
+            raw_cmd.push("--model".to_owned());
+            raw_cmd.push(model);
+        }
+        if let Some(effort) = effort_val {
+            raw_cmd.push("--effort".to_owned());
+            raw_cmd.push(effort);
+        }
+
+        let ws_root = resolve_workspaces_root(&ctx.config);
+        let accounts_root = resolve_accounts_root(&ctx.config);
+        let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
+        let sandboxed_cmd = match build_sandboxed_command_for_slot(
+            &raw_cmd,
+            "read-only",
+            &ctx.working_dir,
+            &ws_root,
+            state_dir,
+            Some(&accounts_root),
+            active_slot_home.as_deref(),
+            ctx.config.bwrap_bin.as_deref(),
+            &ctx.config.sandbox_mask_paths,
+            &ctx.config.harness_state_dirs,
+            Some(&ctx.config.working_dir),
+        ) {
+            Ok(cmd) => cmd,
+            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+        };
+        let mut child_env = self.scrubbed_env_for_child(Some(ctx));
+        if let Some(ref home) = active_slot_home {
+            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        }
+        let prompt = ctx.build_btw_prompt();
+
+        let proc_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let abort_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let abort_cb: AbortCallback = {
+            let abort_reason = Arc::clone(&abort_reason);
+            let aborted = Arc::clone(&aborted);
+            let proc_slot = Arc::clone(&proc_slot);
+            Arc::new(move || trigger_abort("Aborted", &abort_reason, &aborted, &proc_slot))
+        };
+
+        let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
+        let mut cleanup = TurnCleanup {
+            adapter: self,
+            ctx,
+            abort_tok,
+            proc_slot: Arc::clone(&proc_slot),
+            out_join: None,
+            out_done: None,
+            err_join: None,
+            err_done: None,
+            btw_cleanup: None,
+        };
+        ctx.set_abort_handler(Some(abort_cb));
+
+        let entered = ctx.enter_running().unwrap_or(false);
+        if !entered {
+            return TurnResult::cancelled(
+                "Cancelled or lease terminated before BTW execution",
+                ctx.make_binding(""),
+            );
+        }
+
+        let ephemeral_sid = Arc::new(Mutex::new(String::new()));
+        cleanup.btw_cleanup = Some((
+            resolved_bin_str,
+            bound_sid,
+            Arc::clone(&ephemeral_sid),
+            child_env.clone(),
+        ));
+
+        let parse_state = Arc::new(Mutex::new(TurnParseState::new("", false)));
+
+        let mut child = match ctx.spawner().spawn(
+            &sandboxed_cmd,
+            Some(&ctx.working_dir),
+            Some(&child_env),
+            Stdio::piped(),
+            Stdio::piped(),
+            Stdio::piped(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                return TurnResult::failed(
+                    format!("Failed to spawn agy: {err}"),
+                    ctx.make_binding(""),
+                );
+            }
+        };
+
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        *lock_unpoisoned(&proc_slot) = Some(child);
+
+        if aborted.load(Ordering::Acquire) {
+            terminate_proc_slot(&proc_slot);
+        }
+
+        if let Some(stdout) = stdout_pipe {
+            let ps = Arc::clone(&parse_state);
+            let eph = Arc::clone(&ephemeral_sid);
+            let ctx_out = ctx.clone();
+            let slot_out = Arc::clone(&proc_slot);
+            let (h, rx) = spawn_line_reader(
+                stdout,
+                move |line: String| {
+                    let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
+                    let mut should_kill_auth = false;
+                    let mut emit_line = true;
+
+                    let stripped = line.trim().to_owned();
+                    let obj = parse_json_object_line(&line);
+
+                    {
+                        let mut st = lock_unpoisoned(&ps);
+                        match obj {
+                            None => {
+                                if !st.saw_structured_event && is_auth_required_message(&line) {
+                                    st.saw_auth_required = true;
+                                    if st.auth_required_msg.is_empty() {
+                                        st.auth_required_msg = stripped;
+                                    }
+                                    should_kill_auth = true;
+                                    emit_line = false;
+                                }
+                            }
+                            Some(map) => {
+                                let ev_name = first_truthy_str(&map, &["event", "type"])
+                                    .trim()
+                                    .to_lowercase();
+                                let ev_sid = extract_session_id(&map);
+                                if !ev_sid.is_empty() {
+                                    let mut eph_guard = lock_unpoisoned(&eph);
+                                    if eph_guard.is_empty() {
+                                        *eph_guard = ev_sid;
+                                    }
+                                }
+
+                                if ev_name == "init" {
+                                    st.saw_structured_event = true;
+                                } else if ev_name == "step_update" {
+                                    st.saw_structured_event = true;
+                                    let su = map
+                                        .get("step_update")
+                                        .and_then(Value::as_object)
+                                        .unwrap_or(&map);
+                                    let step_type = python_str_or_empty(su.get("step_type"))
+                                        .trim()
+                                        .to_lowercase();
+                                    let delta = su
+                                        .get("text_delta")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| su.get("delta").and_then(Value::as_str));
+                                    if let Some(d) = delta
+                                        && !d.is_empty()
+                                        && !matches!(
+                                            step_type.as_str(),
+                                            "thinking" | "thought" | "reasoning"
+                                        )
+                                    {
+                                        st.streamed_deltas.push(d.to_owned());
+                                    }
+                                    if let Some(resp_part) =
+                                        su.get("response").and_then(Value::as_str)
+                                        && !resp_part.is_empty()
+                                    {
+                                        st.last_step_response = resp_part.to_owned();
+                                    }
+                                    if let Some(ev) = translate_agy_step_update(su) {
+                                        status_to_emit.push(ev);
+                                    }
+                                } else if ev_name == "result" {
+                                    st.saw_structured_event = true;
+                                    let res_obj = map
+                                        .get("result")
+                                        .and_then(Value::as_object)
+                                        .unwrap_or(&map);
+                                    let status_raw = first_truthy_str_pair(res_obj, &map, "status")
+                                        .trim()
+                                        .to_uppercase();
+                                    let err_raw = first_truthy_str_pair(res_obj, &map, "error")
+                                        .trim()
+                                        .to_owned();
+                                    let fin_raw =
+                                        first_truthy_str_pair(res_obj, &map, "finished_reason")
+                                            .trim()
+                                            .to_lowercase();
+                                    if !status_raw.is_empty() {
+                                        st.result_status = status_raw;
+                                    }
+                                    if !err_raw.is_empty() {
+                                        st.result_error = err_raw;
+                                    }
+                                    if !fin_raw.is_empty() {
+                                        st.finished_reason = fin_raw;
+                                    }
+                                    let resp_val = res_obj
+                                        .get("response")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| map.get("final_text").and_then(Value::as_str));
+                                    if let Some(rv) = resp_val {
+                                        st.result_response = Some(rv.to_owned());
+                                    }
+                                } else if matches!(
+                                    ev_name.as_str(),
+                                    "assistant" | "message" | "text" | "text_delta"
+                                ) {
+                                    let txt = extract_assistant_text_from_message(&map);
+                                    if !txt.is_empty() {
+                                        st.last_assistant_text = txt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if emit_line {
+                        ctx_out.emit_frames(&[line]);
+                    }
+                    for status_ev in status_to_emit {
+                        ctx_out.emit_status_event(status_ev);
+                    }
+                    if should_kill_auth {
+                        terminate_proc_slot(&slot_out);
+                    }
+                },
+                MAX_FRAME_LINE_BYTES,
+            );
+            cleanup.out_join = Some(h);
+            cleanup.out_done = Some(rx);
+        }
+
+        if let Some(stderr) = stderr_pipe {
+            let ps = Arc::clone(&parse_state);
+            let ctx_err = ctx.clone();
+            let slot_err = Arc::clone(&proc_slot);
+            let (h, rx) = spawn_line_reader(
+                stderr,
+                move |line: String| {
+                    let mut should_kill_auth = false;
+                    let mut emit_line = true;
+                    {
+                        let mut st = lock_unpoisoned(&ps);
+                        push_stderr_tail(&mut st.stderr_lines, line.clone());
+                        if !st.saw_structured_event && is_auth_required_message(&line) {
+                            st.saw_auth_required = true;
+                            if st.auth_required_msg.is_empty() {
+                                st.auth_required_msg = line.trim().to_owned();
+                            }
+                            should_kill_auth = true;
+                            emit_line = false;
+                        }
+                    }
+                    if emit_line {
+                        ctx_err.emit_frames(&[line]);
+                    }
+                    if should_kill_auth {
+                        terminate_proc_slot(&slot_err);
+                    }
+                },
+                MAX_FRAME_LINE_BYTES,
+            );
+            cleanup.err_join = Some(h);
+            cleanup.err_done = Some(rx);
+        }
+
+        if let Err(msg) = deliver_stdin_best_effort(stdin_pipe, &prompt) {
+            return TurnResult::failed(msg, ctx.make_binding(""));
+        }
+
+        while try_wait_proc_slot(&proc_slot).is_none() {
+            if let Some(ev) = ctx.poll_control(Some(CONTROL_POLL_TIMEOUT))
+                && ev.kind == chobits_core::ControlKind::Cancel
+            {
+                let reason = if ev.instruction.is_empty() {
+                    "Cancelled by server"
+                } else {
+                    ev.instruction.as_str()
+                };
+                trigger_abort(reason, &abort_reason, &aborted, &proc_slot);
+                break;
+            }
+            if aborted.load(Ordering::Acquire) {
+                terminate_proc_slot(&proc_slot);
+                break;
+            }
+        }
+
+        join_reader_timeout(
+            cleanup.out_join.take(),
+            cleanup.out_done.take(),
+            READER_JOIN_TIMEOUT,
+        );
+        join_reader_timeout(
+            cleanup.err_join.take(),
+            cleanup.err_done.take(),
+            READER_JOIN_TIMEOUT,
+        );
+
+        let rc = wait_proc_slot_timeout(&proc_slot, CHILD_WAIT_TIMEOUT)
+            .map(exit_status_code)
+            .unwrap_or(-1);
+
+        if !aborted.load(Ordering::Acquire)
+            && let Some(ev) = ctx.poll_control(Some(Duration::ZERO))
+            && ev.kind == chobits_core::ControlKind::Cancel
+        {
+            let reason = if ev.instruction.is_empty() {
+                "Cancelled by server"
+            } else {
+                ev.instruction.as_str()
+            };
+            trigger_abort(reason, &abort_reason, &aborted, &proc_slot);
+        }
+
+        if aborted.load(Ordering::Acquire) {
+            let reason = lock_unpoisoned(&abort_reason)
+                .clone()
+                .unwrap_or_else(|| "Cancelled".to_owned());
+            return TurnResult::cancelled(reason, ctx.make_binding(""));
+        }
+
+        let (
+            auth_hit,
+            auth_detail,
+            res_status,
+            res_err,
+            fin_reason,
+            res_resp,
+            deltas_joined,
+            step_resp,
+            asst_resp,
+            err_tail,
+        ) = {
+            let st = lock_unpoisoned(&parse_state);
+            (
+                st.saw_auth_required && !st.saw_structured_event,
+                st.auth_required_msg.clone(),
+                st.result_status.clone(),
+                st.result_error.clone(),
+                st.finished_reason.clone(),
+                st.result_response.clone(),
+                st.streamed_deltas.concat(),
+                st.last_step_response.clone(),
+                st.last_assistant_text.clone(),
+                st.stderr_lines.back().cloned().unwrap_or_default(),
+            )
+        };
+
+        if auth_hit {
+            let summary = format_auth_failure_summary(&auth_detail, &child_env);
+            if let Some(slot_id) = ctx.account_slot_id.as_deref() {
+                ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, &summary));
+            }
+            return TurnResult::failed(summary, ctx.make_binding(""));
+        }
+
+        if matches!(res_status.as_str(), "CANCELED" | "CANCELLED")
+            || matches!(fin_reason.as_str(), "cancelled" | "canceled" | "interrupted")
+        {
+            let summary = if res_err.is_empty() {
+                "Cancelled by agy".to_owned()
+            } else {
+                res_err
+            };
+            return TurnResult::cancelled(summary, ctx.make_binding(""));
+        }
+
+        if matches!(res_status.as_str(), "ERROR" | "FAILED" | "NOT_FOUND") || rc != 0 {
+            let summary = if !res_err.is_empty() {
+                res_err
+            } else if !err_tail.is_empty() {
+                err_tail
+            } else {
+                format!("agy exited with code {rc}")
+            };
+            Self::report_slot_error_if_needed(ctx, &summary);
+            return TurnResult::failed(summary, ctx.make_binding(""));
+        }
+
+        let final_text = match res_resp {
+            Some(r) if !r.is_empty() => r,
+            _ => {
+                if !deltas_joined.is_empty() {
+                    deltas_joined
+                } else if !step_resp.is_empty() {
+                    step_resp
+                } else {
+                    asst_resp
+                }
+            }
+        };
+        TurnResult::completed(final_text, "", ctx.make_binding(""))
+    }
+}
+
+impl Drop for AgyWorkerAdapter {
+    fn drop(&mut self) {
+        self.cleanup_staged_host_plugins();
+    }
+}
+
+impl AgyWorkerAdapter {
+    fn execute_turn_pty(&self, ctx: &TurnContext) -> TurnResult {
+        // 1. Pre-flight checks strictly BEFORE ctx.enter_running()
+        let Some(resolved_bin) = which(&self.agy_bin) else {
+            return TurnResult::failed(
+                format!("agy binary not found: {}", self.agy_bin),
+                ctx.make_binding(""),
+            );
+        };
+        let effort_hint = match validate_effort_hint(ctx) {
+            Ok(v) => v,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
+        };
+        let perm_flags = match agy_pty_flags_for_permission(Some(&ctx.effective_permission)) {
+            Ok(flags) => flags,
+            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+        };
+
+        let bound_sid = ctx.bound_session_id().trim().to_owned();
+        let active_slot_home = match self.resolve_active_slot_home(ctx) {
+            Ok(home) => home,
+            Err(msg) => return TurnResult::failed(msg, ctx.make_binding(&bound_sid)),
+        };
+        let is_resume = !bound_sid.is_empty();
+        let model_hint = ctx.model_hint();
+
+        let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 7);
+        raw_cmd.push(resolved_bin.to_string_lossy().into_owned());
+        raw_cmd.extend(perm_flags);
+        if is_resume {
+            raw_cmd.push("--conversation".to_owned());
+            raw_cmd.push(bound_sid.clone());
+        }
+        if let Some(ref model) = model_hint {
+            raw_cmd.push("--model".to_owned());
+            raw_cmd.push(model.clone());
+        }
+        if let Some(ref effort) = effort_hint {
+            raw_cmd.push("--effort".to_owned());
+            raw_cmd.push(effort.clone());
+        }
+
+        let sandboxed_cmd =
+            match ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home.as_deref()) {
+                Ok(cmd) => cmd,
+                Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
+            };
+
+        let mut child_env = self.scrubbed_env_for_child(Some(ctx));
+        if let Some(ref home) = active_slot_home {
+            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        }
+        let effective_home = active_slot_home
+            .clone()
+            .or_else(|| {
+                child_env
+                    .get("HOME")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+        let Some(plugin_home) = effective_home else {
+            return TurnResult::failed(
+                "HOME directory could not be resolved for agy bridge plugin",
+                ctx.make_binding(&bound_sid),
+            );
+        };
+        child_env.insert(
+            "HOME".to_owned(),
+            plugin_home.to_string_lossy().into_owned(),
+        );
+        let plugin_dir = match ensure_agy_bridge_plugin(&plugin_home) {
+            Ok(dir) => dir,
+            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding(&bound_sid)),
+        };
+        if active_slot_home.is_none() {
+            lock_unpoisoned(&self.staged_host_plugin_dirs).insert(plugin_dir);
+        }
+        child_env.insert("TERM".to_owned(), "xterm-256color".to_owned());
+        child_env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+
+        let prompt = ctx.build_prompt();
+
+        // 2. Register per-attempt abort handler before seq=0 barrier
+        let active_warm: Arc<Mutex<Option<WarmAgyPtyHandle>>> = Arc::new(Mutex::new(None));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let abort_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let abort_cb: AbortCallback = {
+            let abort_reason = Arc::clone(&abort_reason);
+            let aborted = Arc::clone(&aborted);
+            let active_warm = Arc::clone(&active_warm);
+            Arc::new(move || {
+                let mut r = lock_unpoisoned(&abort_reason);
+                if r.is_none() {
+                    *r = Some("Aborted".to_owned());
+                }
+                drop(r);
+                aborted.store(true, Ordering::Release);
+                if let Some(w) = lock_unpoisoned(&active_warm).clone() {
+                    w.close();
+                }
+            })
+        };
+
+        let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
+        let mut cleanup = PtyTurnCleanup {
+            adapter: self,
+            ctx,
+            abort_tok,
+            warm: None,
+        };
+        ctx.set_abort_handler(Some(abort_cb));
+
+        let entered = ctx.enter_running().unwrap_or(false);
+        if !entered {
+            return TurnResult::cancelled(
+                "Cancelled or lease terminated before execution",
+                ctx.make_binding(""),
+            );
+        }
+
+        // 3. Acquire warm PTY or spawn a fresh one strictly after enter_running() returns Ok(true)
+        let was_fresh = Arc::new(AtomicBool::new(false));
+        let was_fresh_spawn = Arc::clone(&was_fresh);
+        let warm = match self.warm_pool.acquire_for_slot(
+            &ctx.parsed_address,
+            &bound_sid,
+            &ctx.effective_permission,
+            &ctx.working_dir,
+            model_hint.as_deref(),
+            effort_hint.as_deref(),
+            ctx.account_slot_id.as_deref(),
+            |sid, _perm, canon_dir, _model, _effort| {
+                was_fresh_spawn.store(true, Ordering::Release);
+                let hook_session = self.hook_bridge.register_session();
+                let mut spawn_env = child_env.clone();
+                spawn_env.insert(HOOK_BRIDGE_URL_ENV.to_owned(), hook_session.url());
+                let pty_cfg = PtyConfig {
+                    cols: AGY_PTY_COLS,
+                    rows: AGY_PTY_ROWS,
+                    scrollback: AGY_PTY_SCROLLBACK,
+                    working_dir: Some(canon_dir.to_path_buf()),
+                    env: spawn_env,
+                    scrub_env: false,
+                    replace_env: true,
+                    term: "xterm-256color".to_owned(),
+                };
+                let pty = PtySession::spawn(&sandboxed_cmd[0], &sandboxed_cmd[1..], pty_cfg)
+                    .map_err(|err| WorkerError::Config(format!("Failed to spawn agy PTY: {err}")))?;
+                Ok(WarmAgyPtyHandle(Arc::new(WarmAgyPty {
+                    pty,
+                    hook_session,
+                    transcript: Mutex::new(TranscriptTailer::new()),
+                    observed_sid: Mutex::new(sid.to_owned()),
+                    handled_modals: Mutex::new(HashSet::new()),
+                    hook_cursor: Mutex::new(0),
+                    closed: AtomicBool::new(false),
+                })))
+            },
+        ) {
+            Ok(w) => w,
+            Err(err) => {
+                return TurnResult::failed(err.to_string(), ctx.make_binding(&bound_sid));
+            }
+        };
+
+        *lock_unpoisoned(&active_warm) = Some(warm.clone());
+        cleanup.warm = Some(warm.clone());
+
+        if aborted.load(Ordering::Acquire) {
+            let reason = lock_unpoisoned(&abort_reason)
+                .clone()
+                .unwrap_or_else(|| "Cancelled".to_owned());
+            let key = WarmSessionPool::<WarmAgyPtyHandle>::make_key_for_slot(
+                &ctx.parsed_address,
+                &bound_sid,
+                &ctx.effective_permission,
+                &ctx.working_dir,
+                model_hint.as_deref(),
+                effort_hint.as_deref(),
+                ctx.account_slot_id.as_deref(),
+            );
+            cleanup.finish(key, TurnState::Cancelled, true);
+            return TurnResult::cancelled(reason, ctx.make_binding(&bound_sid));
+        }
+
+        let is_fresh = was_fresh.load(Ordering::Acquire);
+        let mut hook_cursor = if is_fresh {
+            0
+        } else {
+            warm.hook_session.event_count()
+        };
+        *lock_unpoisoned(&warm.hook_cursor) = hook_cursor;
+
+        let hold_for_resume = is_resume;
+        let mut parse_state = TurnParseState::new(&bound_sid, hold_for_resume);
+        if !is_fresh && bound_sid.is_empty() {
+            let prev_sid = lock_unpoisoned(&warm.observed_sid).clone();
+            if !prev_sid.is_empty() {
+                parse_state.observed_sid = prev_sid;
+            }
+        }
+
+        let steer_queue: Arc<Mutex<VecDeque<(u64, String)>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let stop_continued: Arc<Mutex<VecDeque<bool>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+        let make_release_key = |sid: &str| {
+            WarmSessionPool::<WarmAgyPtyHandle>::make_key_for_slot(
+                &ctx.parsed_address,
+                sid,
+                &ctx.effective_permission,
+                &ctx.working_dir,
+                model_hint.as_deref(),
+                effort_hint.as_deref(),
+                ctx.account_slot_id.as_deref(),
+            )
+        };
+
+        let abort_cancelled = |cleanup: PtyTurnCleanup<'_>,
+                               sid: &str,
+                               abort_reason: &Mutex<Option<String>>,
+                               make_key: &dyn Fn(&str) -> chobits_core::WarmPoolKey| {
+            let reason = lock_unpoisoned(abort_reason)
+                .clone()
+                .unwrap_or_else(|| "Cancelled".to_owned());
+            cleanup.finish(make_key(sid), TurnState::Cancelled, true);
+            TurnResult::cancelled(reason, ctx.make_binding(sid))
+        };
+
+        // 4. Cold boot readiness loop (auto-dismiss trust modal once; catch session_lost / auth error)
+        if is_fresh {
+            let boot_deadline = Instant::now() + COLD_BOOT_READY_TIMEOUT;
+            loop {
+                if aborted.load(Ordering::Acquire) {
+                    return abort_cancelled(cleanup, &bound_sid, &abort_reason, &make_release_key);
+                }
+                while let Some(ev) = ctx.poll_control(Some(Duration::ZERO)) {
+                    match ev.kind {
+                        chobits_core::ControlKind::Cancel => {
+                            let reason = if ev.instruction.is_empty() {
+                                "Cancelled by server".to_owned()
+                            } else {
+                                ev.instruction
+                            };
+                            cleanup.finish(make_release_key(&bound_sid), TurnState::Cancelled, true);
+                            return TurnResult::cancelled(reason, ctx.make_binding(&bound_sid));
+                        }
+                        chobits_core::ControlKind::Steer => {
+                            if ev.instruction.trim().is_empty() {
+                                ctx.ack_steer(ev.steer_seq);
+                            } else {
+                                lock_unpoisoned(&steer_queue)
+                                    .push_back((ev.steer_seq, ev.instruction));
+                            }
+                        }
+                    }
+                }
+
+                let early_ready = warm
+                    .hook_session
+                    .events_since(hook_cursor)
+                    .iter()
+                    .any(|ev| matches!(ev.event_name.as_str(), "SessionStart" | "PreInvocation"));
+                if early_ready {
+                    break;
+                }
+
+                let vis = warm.pty.visible_text();
+                let vis_low = vis.to_lowercase();
+
+                if is_resume && is_session_lost_message(&vis) {
+                    let summary = last_non_empty_screen_line(&vis);
+                    let msg = if summary.is_empty() {
+                        format!("Conversation {bound_sid} not found")
+                    } else {
+                        summary
+                    };
+                    cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
+                    return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
+                }
+
+                if is_auth_required_message(&vis) {
+                    let detail = last_non_empty_screen_line(&vis);
+                    let summary = format_auth_failure_summary(&detail, &child_env);
+                    if let Some(slot_id) = ctx.account_slot_id.as_deref() {
+                        ctx.report_slot_balance(build_auth_expired_balance_report(
+                            slot_id, &summary,
+                        ));
+                    }
+                    cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
+                    return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
+                }
+
+                if is_agy_trust_modal(&vis_low) {
+                    let should_send = lock_unpoisoned(&warm.handled_modals)
+                        .insert("trust".to_owned());
+                    if should_send {
+                        let _ = warm.pty.send_key(TerminalKey::Enter);
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                }
+
+                let trust_handled = lock_unpoisoned(&warm.handled_modals).contains("trust");
+                if is_agy_prompt_ready(&vis, trust_handled) {
+                    break;
+                }
+
+                if !warm.pty.is_alive() {
+                    let drain_deadline = Instant::now() + Duration::from_millis(200);
+                    let mut last_gen = warm.pty.screen_generation();
+                    while Instant::now() < drain_deadline {
+                        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+                        let (next_gen, _exit, reader_done) =
+                            warm.pty.wait_screen_change(last_gen, remaining);
+                        last_gen = next_gen;
+                        if reader_done {
+                            break;
+                        }
+                    }
+                    let full = warm.pty.full_text();
+                    let screen = if !full.trim().is_empty() { full } else { vis };
+                    if is_resume && is_session_lost_message(&screen) {
+                        let summary = last_non_empty_screen_line(&screen);
+                        let msg = if summary.is_empty() {
+                            format!("Conversation {bound_sid} not found")
+                        } else {
+                            summary
+                        };
+                        cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
+                        return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
+                    }
+                    if is_auth_required_message(&screen) {
+                        let detail = last_non_empty_screen_line(&screen);
+                        let summary = format_auth_failure_summary(&detail, &child_env);
+                        if let Some(slot_id) = ctx.account_slot_id.as_deref() {
+                            ctx.report_slot_balance(build_auth_expired_balance_report(
+                                slot_id, &summary,
+                            ));
+                        }
+                        cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
+                        return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
+                    }
+                    let tail = last_non_empty_screen_line(&screen);
+                    let summary = if tail.is_empty() {
+                        format!(
+                            "agy exited before prompt became ready (exit {:?})",
+                            warm.pty.try_wait().ok().flatten()
+                        )
+                    } else {
+                        tail
+                    };
+                    Self::report_slot_error_if_needed(ctx, &summary);
+                    cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
+                    return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
+                }
+
+                if Instant::now() >= boot_deadline {
+                    let summary = "Timed out waiting for agy interactive prompt".to_owned();
+                    cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
+                    return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
+                }
+
+                thread::sleep(CONTROL_POLL_TIMEOUT);
+            }
+        }
+
+        // 5. Snap transcript to EOF on warm reuse & install HookResponder for steering
+        {
+            let mut tailer = lock_unpoisoned(&warm.transcript);
+            if tailer.path().is_some() {
+                tailer.snap_to_eof();
+            }
+        }
+
+        let responder: HookResponder = {
+            let steer_q = Arc::clone(&steer_queue);
+            let stop_cont = Arc::clone(&stop_continued);
+            let ctx_resp = ctx.clone();
+            let perm_for_resp = ctx.effective_permission.clone();
+            Arc::new(move |ev: &HookEvent| match ev.event_name.as_str() {
+                "PreToolUse" => agy_pre_tool_use_decision(&perm_for_resp, &ev.payload),
+                "PreInvocation" | "PostInvocation" => {
+                    let next_steer = lock_unpoisoned(&steer_q).pop_front();
+                    if let Some((seq, instruction)) = next_steer {
+                        ctx_resp.ack_steer(seq);
+                        json!({"injectSteps": [{"userMessage": instruction}]})
+                    } else {
+                        json!({})
+                    }
+                }
+                "Stop" => {
+                    let next_steer = lock_unpoisoned(&steer_q).pop_front();
+                    if let Some((seq, instruction)) = next_steer {
+                        ctx_resp.ack_steer(seq);
+                        lock_unpoisoned(&stop_cont).push_back(true);
+                        json!({"decision": "continue", "reason": instruction})
+                    } else {
+                        lock_unpoisoned(&stop_cont).push_back(false);
+                        json!({})
+                    }
+                }
+                _ => json!({}),
+            })
+        };
+        warm.hook_session.set_responder(Some(responder));
+
+        // 6. Send sanitized prompt via bracketed paste + Enter
+        let sanitized_prompt = sanitize_pty_prompt(&prompt);
+        if let Err(err) = warm
+            .pty
+            .send_prompt_enter(&sanitized_prompt, PROMPT_ENTER_SETTLE)
+        {
+            if aborted.load(Ordering::Acquire) {
+                return abort_cancelled(
+                    cleanup,
+                    &parse_state.observed_sid,
+                    &abort_reason,
+                    &make_release_key,
+                );
+            }
+            let screen = {
+                let f = warm.pty.full_text();
+                if !f.trim().is_empty() {
+                    f
+                } else {
+                    warm.pty.visible_text()
+                }
+            };
+            if is_resume && is_session_lost_message(&screen) {
+                let summary = last_non_empty_screen_line(&screen);
+                let msg = if summary.is_empty() {
+                    format!("Conversation {bound_sid} not found")
+                } else {
+                    summary
+                };
+                cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
+                return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
+            }
+            let summary = format!("Failed to send prompt to agy PTY: {err}");
+            cleanup.finish(
+                make_release_key(&parse_state.observed_sid),
+                TurnState::Failed,
+                true,
+            );
+            return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
+        }
+
+        let prompt_sent_at = Instant::now();
+        let mut retried_enter = false;
+        let mut saw_turn_hook = false;
+        let mut pending_tools = PendingTools::new();
+        let mut last_planner_final_text: Option<String> = None;
+        let mut thought_seq: u64 = 0;
+
+        let drain_transcript = |parse_state: &mut TurnParseState,
+                                last_final: &mut Option<String>,
+                                thought_seq: &mut u64,
+                                out_frames: &mut Vec<String>,
+                                out_statuses: &mut Vec<WorkerStatusEvent>| {
+            let records = lock_unpoisoned(&warm.transcript).read_new_records();
+            for (raw_line, val) in records {
+                parse_state.emit_or_hold(raw_line, out_frames);
+                if is_user_input_record(&val) {
+                    *last_final = None;
+                    continue;
+                }
+                if is_planner_response_record(&val) {
+                    if let Some(thinking) = val
+                        .get("thinking")
+                        .or_else(|| val.get("thought"))
+                        .and_then(Value::as_str)
+                    {
+                        let trimmed = thinking.trim();
+                        if !trimmed.is_empty() {
+                            *thought_seq += 1;
+                            let id = format!("agy-thought-{thought_seq}");
+                            parse_state.emit_status_or_hold(
+                                Some(make_status_event(
+                                    Some(&id),
+                                    "thought",
+                                    "done",
+                                    "thinking",
+                                    trimmed,
+                                    None,
+                                    None,
+                                )),
+                                out_statuses,
+                            );
+                        }
+                    }
+                    if !record_has_tool_calls(&val)
+                        && let Some(content) = val.get("content").and_then(Value::as_str)
+                        && !content.is_empty()
+                    {
+                        *last_final = Some(content.to_owned());
+                    }
+                }
+            }
+        };
+
+        // 7. Main event loop (50ms poll)
+        loop {
+            let new_events = warm.hook_session.pop_new_events(&mut hook_cursor);
+            if !new_events.is_empty() {
+                *lock_unpoisoned(&warm.hook_cursor) = hook_cursor;
+            }
+
+            let mut stop_outcome: Option<StopOutcome> = None;
+
+            for ev in new_events {
+                let mut to_emit: Vec<String> = Vec::new();
+                let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
+                let mut sid_to_bind: Option<String> = None;
+
+                let raw_frame =
+                    serde_json::to_string(&ev.payload).unwrap_or_else(|_| "{}".to_owned());
+                let ev_sid = extract_hook_session_id(&ev.payload);
+                let ev_transcript = extract_hook_transcript_path(&ev.payload);
+
+                match ev.event_name.as_str() {
+                    "SessionStart" | "PreInvocation" => {
+                        saw_turn_hook = true;
+                        let (ff, fs) = parse_state.confirm_resume();
+                        to_emit.extend(ff);
+                        status_to_emit.extend(fs);
+                        if !ev_sid.is_empty() {
+                            parse_state.observed_sid = ev_sid.clone();
+                            *lock_unpoisoned(&warm.observed_sid) = ev_sid.clone();
+                            sid_to_bind = Some(ev_sid);
+                        }
+                        if let Some(tp) = ev_transcript {
+                            lock_unpoisoned(&warm.transcript).set_path(tp);
+                        }
+                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                    "PreToolUse" => {
+                        saw_turn_hook = true;
+                        let tc = ev
+                            .payload
+                            .get("toolCall")
+                            .or_else(|| ev.payload.get("tool_call"))
+                            .and_then(Value::as_object);
+                        let raw_id = tc.and_then(|t| t.get("id")).and_then(Value::as_str);
+                        let name = tc
+                            .and_then(|t| t.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("tool");
+                        let args = tc.and_then(|t| t.get("args").or_else(|| t.get("parameters")));
+                        let detail = summarize_agy_tool_params(name, args);
+                        let id = pending_tools.start(raw_id, name, &detail);
+                        parse_state.emit_status_or_hold(
+                            Some(make_status_event(
+                                Some(&id),
+                                "tool",
+                                "running",
+                                name,
+                                &detail,
+                                None,
+                                None,
+                            )),
+                            &mut status_to_emit,
+                        );
+                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                    "PostToolUse" => {
+                        saw_turn_hook = true;
+                        let tc = ev
+                            .payload
+                            .get("toolCall")
+                            .or_else(|| ev.payload.get("tool_call"))
+                            .and_then(Value::as_object);
+                        let raw_id = tc.and_then(|t| t.get("id")).and_then(Value::as_str);
+                        let name = tc
+                            .and_then(|t| t.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("tool");
+                        let args = tc.and_then(|t| t.get("args").or_else(|| t.get("parameters")));
+                        let detail = summarize_agy_tool_params(name, args);
+                        let has_err = !python_str_or_empty(ev.payload.get("error"))
+                            .trim()
+                            .is_empty();
+                        let status = if has_err { "error" } else { "done" };
+                        let status_ev = pending_tools.finish_one(raw_id, name, &detail, status);
+                        parse_state.emit_status_or_hold(Some(status_ev), &mut status_to_emit);
+                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                    "PostInvocation" => {
+                        saw_turn_hook = true;
+                        for status_ev in pending_tools.close_all_done() {
+                            parse_state.emit_status_or_hold(Some(status_ev), &mut status_to_emit);
+                        }
+                        if let Some(tp) = ev_transcript {
+                            lock_unpoisoned(&warm.transcript).set_path(tp);
+                        }
+                        drain_transcript(
+                            &mut parse_state,
+                            &mut last_planner_final_text,
+                            &mut thought_seq,
+                            &mut to_emit,
+                            &mut status_to_emit,
+                        );
+                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                    "Stop" => {
+                        saw_turn_hook = true;
+                        let (ff, fs) = parse_state.confirm_resume();
+                        to_emit.extend(ff);
+                        status_to_emit.extend(fs);
+                        if !ev_sid.is_empty() {
+                            parse_state.observed_sid = ev_sid.clone();
+                            *lock_unpoisoned(&warm.observed_sid) = ev_sid.clone();
+                            sid_to_bind = Some(ev_sid);
+                        }
+                        for status_ev in pending_tools.close_all_done() {
+                            parse_state.emit_status_or_hold(Some(status_ev), &mut status_to_emit);
+                        }
+                        if let Some(tp) = ev_transcript {
+                            lock_unpoisoned(&warm.transcript).set_path(tp);
+                        }
+                        drain_transcript(
+                            &mut parse_state,
+                            &mut last_planner_final_text,
+                            &mut thought_seq,
+                            &mut to_emit,
+                            &mut status_to_emit,
+                        );
+                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
+
+                        let was_continued = lock_unpoisoned(&stop_continued)
+                            .pop_front()
+                            .unwrap_or(false);
+                        if !was_continued {
+                            let reason = ev
+                                .payload
+                                .get("terminationReason")
+                                .or_else(|| ev.payload.get("termination_reason"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_uppercase();
+                            let err = python_str_or_empty(ev.payload.get("error"))
+                                .trim()
+                                .to_owned();
+                            stop_outcome = Some(if matches!(
+                                reason.as_str(),
+                                "USER_CANCELED" | "USER_CANCELLED" | "CANCELED" | "CANCELLED"
+                            ) {
+                                StopOutcome::Cancelled(if err.is_empty() {
+                                    "Cancelled by agy".to_owned()
+                                } else {
+                                    err
+                                })
+                            } else if reason == "ERROR" || !err.is_empty() {
+                                StopOutcome::Failed(if err.is_empty() {
+                                    "agy stopped with ERROR".to_owned()
+                                } else {
+                                    err
+                                })
+                            } else {
+                                StopOutcome::Completed
+                            });
+                        }
+                    }
+                    _ => {
+                        if !ev_sid.is_empty() && parse_state.resume_confirmed {
+                            parse_state.observed_sid = ev_sid.clone();
+                            *lock_unpoisoned(&warm.observed_sid) = ev_sid.clone();
+                            sid_to_bind = Some(ev_sid);
+                        }
+                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
+                    }
+                }
+
+                if let Some(sid) = sid_to_bind {
+                    ctx.bind_session(&sid);
+                }
+                if !to_emit.is_empty() {
+                    ctx.emit_frames(&to_emit);
+                }
+                for status_ev in status_to_emit {
+                    ctx.emit_status_event(status_ev);
+                }
+
+                if stop_outcome.is_some() {
+                    break;
+                }
+            }
+
+            if let Some(outcome) = stop_outcome {
+                let final_sid = parse_state.observed_sid.clone();
+                match outcome {
+                    StopOutcome::Completed => {
+                        let final_text = last_planner_final_text.unwrap_or_default();
+                        cleanup.finish(make_release_key(&final_sid), TurnState::Completed, false);
+                        return TurnResult::completed(final_text, "", ctx.make_binding(&final_sid));
+                    }
+                    StopOutcome::Cancelled(msg) => {
+                        cleanup.finish(make_release_key(&final_sid), TurnState::Cancelled, true);
+                        return TurnResult::cancelled(msg, ctx.make_binding(&final_sid));
+                    }
+                    StopOutcome::Failed(msg) => {
+                        Self::report_slot_error_if_needed(ctx, &msg);
+                        cleanup.finish(make_release_key(&final_sid), TurnState::Failed, true);
+                        return TurnResult::failed(msg, ctx.make_binding(&final_sid));
+                    }
+                }
+            }
+
+            if aborted.load(Ordering::Acquire) {
+                return abort_cancelled(
+                    cleanup,
+                    &parse_state.observed_sid,
+                    &abort_reason,
+                    &make_release_key,
+                );
+            }
+
+            // Retry Enter once if neither SessionStart nor PreInvocation arrived within 2.5s
+            if !saw_turn_hook
+                && !retried_enter
+                && prompt_sent_at.elapsed() >= PROMPT_ENTER_RETRY_AFTER
+                && warm.pty.is_alive()
+            {
+                let vis = warm.pty.visible_text();
+                if is_resume && !parse_state.resume_confirmed && is_session_lost_message(&vis) {
+                    let summary = last_non_empty_screen_line(&vis);
+                    let msg = if summary.is_empty() {
+                        format!("Conversation {bound_sid} not found")
+                    } else {
+                        summary
+                    };
+                    cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
+                    return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
+                }
+                if is_auth_required_message(&vis) {
+                    let detail = last_non_empty_screen_line(&vis);
+                    let summary = format_auth_failure_summary(&detail, &child_env);
+                    if let Some(slot_id) = ctx.account_slot_id.as_deref() {
+                        ctx.report_slot_balance(build_auth_expired_balance_report(
+                            slot_id, &summary,
+                        ));
+                    }
+                    cleanup.finish(
+                        make_release_key(&parse_state.observed_sid),
+                        TurnState::Failed,
+                        true,
+                    );
+                    return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
+                }
+                let _ = warm.pty.send_key(TerminalKey::Enter);
+                retried_enter = true;
+            }
+
+            if !warm.pty.is_alive() {
+                // One more check for hook events that may have raced right before child exit
+                if warm.hook_session.event_count() > hook_cursor {
+                    continue;
+                }
+                let drain_deadline = Instant::now() + Duration::from_millis(200);
+                let mut last_gen = warm.pty.screen_generation();
+                while Instant::now() < drain_deadline {
+                    let remaining = drain_deadline.saturating_duration_since(Instant::now());
+                    let (next_gen, _exit, reader_done) =
+                        warm.pty.wait_screen_change(last_gen, remaining);
+                    last_gen = next_gen;
+                    if reader_done {
+                        break;
+                    }
+                }
+                let full = warm.pty.full_text();
+                let vis = warm.pty.visible_text();
+                let screen = if !full.trim().is_empty() { full } else { vis };
+                if is_resume && !parse_state.resume_confirmed && is_session_lost_message(&screen) {
+                    let summary = last_non_empty_screen_line(&screen);
+                    let msg = if summary.is_empty() {
+                        format!("Conversation {bound_sid} not found")
+                    } else {
+                        summary
+                    };
+                    cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
+                    return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
+                }
+                if is_auth_required_message(&screen) {
+                    let detail = last_non_empty_screen_line(&screen);
+                    let summary = format_auth_failure_summary(&detail, &child_env);
+                    if let Some(slot_id) = ctx.account_slot_id.as_deref() {
+                        ctx.report_slot_balance(build_auth_expired_balance_report(
+                            slot_id, &summary,
+                        ));
+                    }
+                    cleanup.finish(
+                        make_release_key(&parse_state.observed_sid),
+                        TurnState::Failed,
+                        true,
+                    );
+                    return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
+                }
+                let tail = last_non_empty_screen_line(&screen);
+                let rc_opt = warm.pty.try_wait().ok().flatten();
+                let summary = if !tail.is_empty() {
+                    tail
+                } else {
+                    format!("agy exited unexpectedly (code {rc_opt:?})")
+                };
+                Self::report_slot_error_if_needed(ctx, &summary);
+                let final_sid = parse_state.observed_sid.clone();
+                cleanup.finish(make_release_key(&final_sid), TurnState::Failed, true);
+                return TurnResult::failed(summary, ctx.make_binding(&final_sid));
+            }
+
+            if let Some(ev) = ctx.poll_control(Some(CONTROL_POLL_TIMEOUT)) {
+                match ev.kind {
+                    chobits_core::ControlKind::Cancel => {
+                        let reason = if ev.instruction.is_empty() {
+                            "Cancelled by server".to_owned()
+                        } else {
+                            ev.instruction
+                        };
+                        let _ = warm.pty.send_key(TerminalKey::Escape);
+                        let wait_deadline = Instant::now() + CANCEL_ESCAPE_TIMEOUT;
+                        while Instant::now() < wait_deadline {
+                            let saw_stop = warm
+                                .hook_session
+                                .events_since(hook_cursor)
+                                .iter()
+                                .any(|h| h.event_name == "Stop");
+                            if saw_stop {
+                                break;
+                            }
+                            if warm.pty.visible_text().to_lowercase().contains("interrupted") {
+                                break;
+                            }
+                            if !warm.pty.is_alive() {
+                                break;
+                            }
+                            thread::sleep(CONTROL_POLL_TIMEOUT);
+                        }
+                        let final_sid = parse_state.observed_sid.clone();
+                        cleanup.finish(make_release_key(&final_sid), TurnState::Cancelled, true);
+                        return TurnResult::cancelled(reason, ctx.make_binding(&final_sid));
+                    }
+                    chobits_core::ControlKind::Steer => {
+                        lock_unpoisoned(&steer_queue).push_back((ev.steer_seq, ev.instruction));
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_turn_pipe(&self, ctx: &TurnContext) -> TurnResult {
         // 1. Non-prompt pre-flight checks strictly BEFORE ctx.enter_running()
         let Some(resolved_bin) = which(&self.agy_bin) else {
             return TurnResult::failed(
@@ -1654,432 +3410,12 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
         TurnResult::completed(final_text, "", ctx.make_binding(&sid_final))
     }
+}
 
-    fn execute_btw(&self, ctx: &TurnContext, _btw: &BtwRequest) -> TurnResult {
-        // Execute an ephemeral read-only `/btw` query without `--conversation` or rebinding.
-        let Some(resolved_bin) = which(&self.agy_bin) else {
-            return TurnResult::failed(
-                format!("agy binary not found: {}", self.agy_bin),
-                ctx.make_binding(""),
-            );
-        };
-        let resolved_bin_str = resolved_bin.to_string_lossy().into_owned();
-        let effort_val = match validate_effort_hint(ctx) {
-            Ok(v) => v,
-            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
-        };
-        let perm_flags = match agy_cli_flags_for_permission(Some("read-only")) {
-            Ok(flags) => flags,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
-
-        let bound_sid = ctx.bound_session_id().trim().to_owned();
-        let active_slot_home = match self.resolve_active_slot_home(ctx) {
-            Ok(home) => home,
-            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
-        };
-        let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 5);
-        raw_cmd.push(resolved_bin_str.clone());
-        raw_cmd.extend(perm_flags);
-        if let Some(model) = ctx.model_hint() {
-            raw_cmd.push("--model".to_owned());
-            raw_cmd.push(model);
-        }
-        if let Some(effort) = effort_val {
-            raw_cmd.push("--effort".to_owned());
-            raw_cmd.push(effort);
-        }
-
-        let ws_root = resolve_workspaces_root(&ctx.config);
-        let accounts_root = resolve_accounts_root(&ctx.config);
-        let state_dir = ctx.config.state_dir.as_deref().map(Path::new);
-        let sandboxed_cmd = match build_sandboxed_command_for_slot(
-            &raw_cmd,
-            "read-only",
-            &ctx.working_dir,
-            &ws_root,
-            state_dir,
-            Some(&accounts_root),
-            active_slot_home.as_deref(),
-            ctx.config.bwrap_bin.as_deref(),
-            &ctx.config.sandbox_mask_paths,
-            &ctx.config.harness_state_dirs,
-            Some(&ctx.config.working_dir),
-        ) {
-            Ok(cmd) => cmd,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
-        let mut child_env = self.scrubbed_env_for_child(Some(ctx));
-        if let Some(ref home) = active_slot_home {
-            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
-        }
-        let prompt = ctx.build_btw_prompt();
-
-        let proc_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let aborted = Arc::new(AtomicBool::new(false));
-        let abort_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-        let abort_cb: AbortCallback = {
-            let abort_reason = Arc::clone(&abort_reason);
-            let aborted = Arc::clone(&aborted);
-            let proc_slot = Arc::clone(&proc_slot);
-            Arc::new(move || trigger_abort("Aborted", &abort_reason, &aborted, &proc_slot))
-        };
-
-        let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
-        let mut cleanup = TurnCleanup {
-            adapter: self,
-            ctx,
-            abort_tok,
-            proc_slot: Arc::clone(&proc_slot),
-            out_join: None,
-            out_done: None,
-            err_join: None,
-            err_done: None,
-            btw_cleanup: None,
-        };
-        ctx.set_abort_handler(Some(abort_cb));
-
-        let entered = ctx.enter_running().unwrap_or(false);
-        if !entered {
-            return TurnResult::cancelled(
-                "Cancelled or lease terminated before BTW execution",
-                ctx.make_binding(""),
-            );
-        }
-
-        let ephemeral_sid = Arc::new(Mutex::new(String::new()));
-        cleanup.btw_cleanup = Some((
-            resolved_bin_str,
-            bound_sid,
-            Arc::clone(&ephemeral_sid),
-            child_env.clone(),
-        ));
-
-        let parse_state = Arc::new(Mutex::new(TurnParseState::new("", false)));
-
-        let mut child = match ctx.spawner().spawn(
-            &sandboxed_cmd,
-            Some(&ctx.working_dir),
-            Some(&child_env),
-            Stdio::piped(),
-            Stdio::piped(),
-            Stdio::piped(),
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                return TurnResult::failed(
-                    format!("Failed to spawn agy: {err}"),
-                    ctx.make_binding(""),
-                );
-            }
-        };
-
-        let stdin_pipe = child.stdin.take();
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        *lock_unpoisoned(&proc_slot) = Some(child);
-
-        if aborted.load(Ordering::Acquire) {
-            terminate_proc_slot(&proc_slot);
-        }
-
-        if let Some(stdout) = stdout_pipe {
-            let ps = Arc::clone(&parse_state);
-            let eph = Arc::clone(&ephemeral_sid);
-            let ctx_out = ctx.clone();
-            let slot_out = Arc::clone(&proc_slot);
-            let (h, rx) = spawn_line_reader(
-                stdout,
-                move |line: String| {
-                    let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
-                    let mut should_kill_auth = false;
-                    let mut emit_line = true;
-
-                    let stripped = line.trim().to_owned();
-                    let obj = parse_json_object_line(&line);
-
-                    {
-                        let mut st = lock_unpoisoned(&ps);
-                        match obj {
-                            None => {
-                                if !st.saw_structured_event && is_auth_required_message(&line) {
-                                    st.saw_auth_required = true;
-                                    if st.auth_required_msg.is_empty() {
-                                        st.auth_required_msg = stripped;
-                                    }
-                                    should_kill_auth = true;
-                                    emit_line = false;
-                                }
-                            }
-                            Some(map) => {
-                                let ev_name = first_truthy_str(&map, &["event", "type"])
-                                    .trim()
-                                    .to_lowercase();
-                                let ev_sid = extract_session_id(&map);
-                                if !ev_sid.is_empty() {
-                                    let mut eph_guard = lock_unpoisoned(&eph);
-                                    if eph_guard.is_empty() {
-                                        *eph_guard = ev_sid;
-                                    }
-                                }
-
-                                if ev_name == "init" {
-                                    st.saw_structured_event = true;
-                                } else if ev_name == "step_update" {
-                                    st.saw_structured_event = true;
-                                    let su = map
-                                        .get("step_update")
-                                        .and_then(Value::as_object)
-                                        .unwrap_or(&map);
-                                    let step_type = python_str_or_empty(su.get("step_type"))
-                                        .trim()
-                                        .to_lowercase();
-                                    let delta = su
-                                        .get("text_delta")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| su.get("delta").and_then(Value::as_str));
-                                    if let Some(d) = delta
-                                        && !d.is_empty()
-                                        && !matches!(
-                                            step_type.as_str(),
-                                            "thinking" | "thought" | "reasoning"
-                                        )
-                                    {
-                                        st.streamed_deltas.push(d.to_owned());
-                                    }
-                                    if let Some(resp_part) =
-                                        su.get("response").and_then(Value::as_str)
-                                        && !resp_part.is_empty()
-                                    {
-                                        st.last_step_response = resp_part.to_owned();
-                                    }
-                                    if let Some(ev) = translate_agy_step_update(su) {
-                                        status_to_emit.push(ev);
-                                    }
-                                } else if ev_name == "result" {
-                                    st.saw_structured_event = true;
-                                    let res_obj = map
-                                        .get("result")
-                                        .and_then(Value::as_object)
-                                        .unwrap_or(&map);
-                                    let status_raw = first_truthy_str_pair(res_obj, &map, "status")
-                                        .trim()
-                                        .to_uppercase();
-                                    let err_raw = first_truthy_str_pair(res_obj, &map, "error")
-                                        .trim()
-                                        .to_owned();
-                                    let fin_raw =
-                                        first_truthy_str_pair(res_obj, &map, "finished_reason")
-                                            .trim()
-                                            .to_lowercase();
-                                    if !status_raw.is_empty() {
-                                        st.result_status = status_raw;
-                                    }
-                                    if !err_raw.is_empty() {
-                                        st.result_error = err_raw;
-                                    }
-                                    if !fin_raw.is_empty() {
-                                        st.finished_reason = fin_raw;
-                                    }
-                                    let resp_val = res_obj
-                                        .get("response")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| map.get("final_text").and_then(Value::as_str));
-                                    if let Some(rv) = resp_val {
-                                        st.result_response = Some(rv.to_owned());
-                                    }
-                                } else if matches!(
-                                    ev_name.as_str(),
-                                    "assistant" | "message" | "text" | "text_delta"
-                                ) {
-                                    let txt = extract_assistant_text_from_message(&map);
-                                    if !txt.is_empty() {
-                                        st.last_assistant_text = txt;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if emit_line {
-                        ctx_out.emit_frames(&[line]);
-                    }
-                    for status_ev in status_to_emit {
-                        ctx_out.emit_status_event(status_ev);
-                    }
-                    if should_kill_auth {
-                        terminate_proc_slot(&slot_out);
-                    }
-                },
-                MAX_FRAME_LINE_BYTES,
-            );
-            cleanup.out_join = Some(h);
-            cleanup.out_done = Some(rx);
-        }
-
-        if let Some(stderr) = stderr_pipe {
-            let ps = Arc::clone(&parse_state);
-            let ctx_err = ctx.clone();
-            let slot_err = Arc::clone(&proc_slot);
-            let (h, rx) = spawn_line_reader(
-                stderr,
-                move |line: String| {
-                    let mut should_kill_auth = false;
-                    let mut emit_line = true;
-                    {
-                        let mut st = lock_unpoisoned(&ps);
-                        push_stderr_tail(&mut st.stderr_lines, line.clone());
-                        if !st.saw_structured_event && is_auth_required_message(&line) {
-                            st.saw_auth_required = true;
-                            if st.auth_required_msg.is_empty() {
-                                st.auth_required_msg = line.trim().to_owned();
-                            }
-                            should_kill_auth = true;
-                            emit_line = false;
-                        }
-                    }
-                    if emit_line {
-                        ctx_err.emit_frames(&[line]);
-                    }
-                    if should_kill_auth {
-                        terminate_proc_slot(&slot_err);
-                    }
-                },
-                MAX_FRAME_LINE_BYTES,
-            );
-            cleanup.err_join = Some(h);
-            cleanup.err_done = Some(rx);
-        }
-
-        if let Err(msg) = deliver_stdin_best_effort(stdin_pipe, &prompt) {
-            return TurnResult::failed(msg, ctx.make_binding(""));
-        }
-
-        while try_wait_proc_slot(&proc_slot).is_none() {
-            if let Some(ev) = ctx.poll_control(Some(CONTROL_POLL_TIMEOUT))
-                && ev.kind == chobits_core::ControlKind::Cancel
-            {
-                let reason = if ev.instruction.is_empty() {
-                    "Cancelled by server"
-                } else {
-                    ev.instruction.as_str()
-                };
-                trigger_abort(reason, &abort_reason, &aborted, &proc_slot);
-                break;
-            }
-            if aborted.load(Ordering::Acquire) {
-                terminate_proc_slot(&proc_slot);
-                break;
-            }
-        }
-
-        join_reader_timeout(
-            cleanup.out_join.take(),
-            cleanup.out_done.take(),
-            READER_JOIN_TIMEOUT,
-        );
-        join_reader_timeout(
-            cleanup.err_join.take(),
-            cleanup.err_done.take(),
-            READER_JOIN_TIMEOUT,
-        );
-
-        let rc = wait_proc_slot_timeout(&proc_slot, CHILD_WAIT_TIMEOUT)
-            .map(exit_status_code)
-            .unwrap_or(-1);
-
-        if !aborted.load(Ordering::Acquire)
-            && let Some(ev) = ctx.poll_control(Some(Duration::ZERO))
-            && ev.kind == chobits_core::ControlKind::Cancel
-        {
-            let reason = if ev.instruction.is_empty() {
-                "Cancelled by server"
-            } else {
-                ev.instruction.as_str()
-            };
-            trigger_abort(reason, &abort_reason, &aborted, &proc_slot);
-        }
-
-        if aborted.load(Ordering::Acquire) {
-            let reason = lock_unpoisoned(&abort_reason)
-                .clone()
-                .unwrap_or_else(|| "Cancelled".to_owned());
-            return TurnResult::cancelled(reason, ctx.make_binding(""));
-        }
-
-        let (
-            auth_hit,
-            auth_detail,
-            res_status,
-            res_err,
-            fin_reason,
-            res_resp,
-            deltas_joined,
-            step_resp,
-            asst_resp,
-            err_tail,
-        ) = {
-            let st = lock_unpoisoned(&parse_state);
-            (
-                st.saw_auth_required && !st.saw_structured_event,
-                st.auth_required_msg.clone(),
-                st.result_status.clone(),
-                st.result_error.clone(),
-                st.finished_reason.clone(),
-                st.result_response.clone(),
-                st.streamed_deltas.concat(),
-                st.last_step_response.clone(),
-                st.last_assistant_text.clone(),
-                st.stderr_lines.back().cloned().unwrap_or_default(),
-            )
-        };
-
-        if auth_hit {
-            let summary = format_auth_failure_summary(&auth_detail, &child_env);
-            if let Some(slot_id) = ctx.account_slot_id.as_deref() {
-                ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, &summary));
-            }
-            return TurnResult::failed(summary, ctx.make_binding(""));
-        }
-
-        if matches!(res_status.as_str(), "CANCELED" | "CANCELLED")
-            || matches!(fin_reason.as_str(), "cancelled" | "canceled" | "interrupted")
-        {
-            let summary = if res_err.is_empty() {
-                "Cancelled by agy".to_owned()
-            } else {
-                res_err
-            };
-            return TurnResult::cancelled(summary, ctx.make_binding(""));
-        }
-
-        if matches!(res_status.as_str(), "ERROR" | "FAILED" | "NOT_FOUND") || rc != 0 {
-            let summary = if !res_err.is_empty() {
-                res_err
-            } else if !err_tail.is_empty() {
-                err_tail
-            } else {
-                format!("agy exited with code {rc}")
-            };
-            Self::report_slot_error_if_needed(ctx, &summary);
-            return TurnResult::failed(summary, ctx.make_binding(""));
-        }
-
-        let final_text = match res_resp {
-            Some(r) if !r.is_empty() => r,
-            _ => {
-                if !deltas_joined.is_empty() {
-                    deltas_joined
-                } else if !step_resp.is_empty() {
-                    step_resp
-                } else {
-                    asst_resp
-                }
-            }
-        };
-        TurnResult::completed(final_text, "", ctx.make_binding(""))
-    }
+enum StopOutcome {
+    Completed,
+    Cancelled(String),
+    Failed(String),
 }
 
 #[cfg(test)]
@@ -2088,9 +3424,9 @@ mod tests {
     use chobits_core::checkpoint::CheckpointerOptions;
     use chobits_core::{
         AttemptCheckpointer, BtwWorkerWrapper, CheckpointResponse, ClaimTurnRequest, ClaimedTurn,
-        HarnessBinding, InputSnapshot, Payload, WorkerApi, execute_claimed_attempt, expand_user,
-        load_worker_config_from_env, parse_btw_request, realpath_best_effort,
-        resolve_turn_workspace,
+        HarnessBinding, InputSnapshot, Payload, TurnSteerDirective, WorkerApi,
+        execute_claimed_attempt, expand_user, load_worker_config_from_env, parse_btw_request,
+        realpath_best_effort, resolve_turn_workspace,
     };
     use serde_json::json;
     use std::fs;
@@ -2164,6 +3500,9 @@ mod tests {
         cancel_on_seq: Option<u64>,
         cancel_reason: String,
         enter_running_err: bool,
+        steer_on_seq: Option<(u64, TurnSteerDirective)>,
+        steer_sent: bool,
+        acked_steer_seqs: Vec<u64>,
     }
 
     struct MockWorkerApi {
@@ -2210,8 +3549,23 @@ mod tests {
                 .as_secs_f64();
             st.events
                 .push((format!("ckpt:{state_str}:seq={seq}"), now_ts));
+            if let Some(n) = body.get("acked_steer_seq").and_then(Value::as_u64)
+                && n > 0
+                && !st.acked_steer_seqs.contains(&n)
+            {
+                st.acked_steer_seqs.push(n);
+            }
             st.checkpoints.push(body);
             let cancel_req = st.cancel_on_seq.is_some_and(|n| seq >= n);
+            let steers = if !st.steer_sent
+                && let Some((trigger_seq, instr)) = st.steer_on_seq.clone()
+                && seq >= trigger_seq
+            {
+                st.steer_sent = true;
+                vec![instr]
+            } else {
+                Vec::new()
+            };
             Ok(CheckpointResponse {
                 attempt_id: attempt_id.to_owned(),
                 turn_id: "t-agy-1".to_owned(),
@@ -2224,7 +3578,7 @@ mod tests {
                 lease_expires_at: "2026-12-17T12:05:00Z".to_owned(),
                 cancel_requested: cancel_req,
                 cancel_reason: cancel_req.then(|| st.cancel_reason.clone()),
-                steers: Vec::new(),
+                steers,
             })
         }
     }
@@ -2246,6 +3600,26 @@ mod tests {
         cfg.bwrap_bin = bwrap_bin.map(ToOwned::to_owned);
         cfg.harness_state_dirs = vec![agy_state_dir.to_string_lossy().into_owned()];
         cfg
+    }
+
+    fn make_pipe_cfg(root: &Path, bwrap_bin: Option<&str>) -> WorkerConfig {
+        let mut cfg = make_cfg(root, bwrap_bin);
+        cfg.file_cfg = json!({
+            "worker": {
+                "agy": {"transport": "pipe"}
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        cfg
+    }
+
+    fn pty_test_env(home_dir: &Path) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        env.insert("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
+        env.insert("HOME".to_owned(), home_dir.to_string_lossy().into_owned());
+        env
     }
 
     fn write_fake_agy(path: &Path, body: &str) -> PathBuf {
@@ -2303,7 +3677,7 @@ mod tests {
         assert_eq!(cfg.harness_state_dirs, expected_state);
 
         let adapter = AgyWorkerAdapter::new(cfg, "agy");
-        assert!(!adapter.supports_steer());
+        assert!(adapter.supports_steer());
         assert!(adapter.supports_per_attempt_abort());
     }
 
@@ -2430,7 +3804,7 @@ mod tests {
             assert!(!flags.iter().any(|f| f == "--sandbox"));
         }
 
-        let cfg = make_cfg(root, None);
+        let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
 
         for (tier, expected_flags) in cases {
@@ -2506,7 +3880,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
     fn preflight_failures_and_enter_running_barrier() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
 
         // 1. Missing binary fails strictly BEFORE enter_running()
@@ -2713,7 +4087,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-ts", 
     fn conversation_resume_and_session_lost_holds_frames() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
 
         // 1. Missing conversation -> holds frames so acked_seq == 0, commits session_lost
@@ -2975,7 +4349,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-exist
     fn cancel_via_checkpoint_and_abort_execution_kills_pgid() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
 
         let pid_file = root.join("child-pids.json");
@@ -3093,7 +4467,7 @@ while True:
     fn seq0_failure_does_not_abort_sibling_attempt() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
 
         let fake_sib = write_fake_agy(
@@ -3183,7 +4557,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response":
     fn auth_required_strict_fast_fail_with_ssh_hint() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
         let inv_file = root.join("oauth-invocations.txt");
         let fake_oauth = write_fake_agy(
@@ -3252,7 +4626,7 @@ time.sleep(30)
     fn auth_required_fails_fast_when_unrecoverable() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
         let fake_unauth = write_fake_agy(
             &root.join("fake-agy-unauth"),
@@ -3390,7 +4764,7 @@ sys.exit(2)
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
         let fake_tools = write_fake_agy(
             &root.join("fake-agy-tools"),
@@ -3544,7 +4918,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let cfg = make_cfg(root, None);
+        let cfg = make_pipe_cfg(root, None);
         let api = MockWorkerApi::new();
 
         for (label, err_json, expected_sid) in [
@@ -3623,5 +4997,641 @@ print(json.dumps({{
         assert!((parsed.remaining_pct - 5.0).abs() < 0.1);
         assert_eq!(parsed.reset_at.as_deref(), Some("2026-12-27T20:21:26Z"));
         assert!(parsed.quota_hint.unwrap().contains("Gemini Models (weekly): 5% left"));
+    }
+
+    const PY_HOOK_HELPER: &str = r#"
+import json, os, sys, termios, urllib.request
+
+def set_noncanon():
+    fd = sys.stdin.fileno()
+    if os.isatty(fd):
+        attrs = termios.tcgetattr(fd)
+        attrs[3] &= ~(termios.ICANON | termios.ECHO)
+        attrs[6][termios.VMIN] = 1
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+
+def read_prompt(buf):
+    fd = sys.stdin.fileno()
+    ps, pe = b"\x1b[200~", b"\x1b[201~"
+    while True:
+        if ps in buf:
+            si = buf.index(ps)
+            ei = buf.find(pe, si + len(ps))
+            if ei != -1:
+                after = ei + len(pe)
+                for i in range(after, len(buf)):
+                    if buf[i] in (10, 13):
+                        raw = bytes(buf[si + len(ps):ei])
+                        del buf[:i + 1]
+                        return raw.decode("utf-8", "replace")
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+
+def post_hook(event_name, payload):
+    url = os.environ["CHOBITS_HOOK_BRIDGE_URL"]
+    body = dict(payload)
+    body["hookEventName"] = event_name
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+"#;
+
+    #[test]
+    fn ensure_agy_bridge_plugin_writes_valid_atomic_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let plugin_dir = ensure_agy_bridge_plugin(&home).unwrap();
+        assert_eq!(
+            plugin_dir,
+            home.join(".gemini/config/plugins/chobits-bridge")
+        );
+
+        let plugin_path = plugin_dir.join("plugin.json");
+        let hooks_path = plugin_dir.join("hooks.json");
+        let plugin: Value = serde_json::from_str(&fs::read_to_string(&plugin_path).unwrap()).unwrap();
+        assert_eq!(plugin, json!({"name": "chobits-bridge"}));
+
+        let hooks: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        let spec = hooks["chobits-bridge"].as_object().unwrap();
+
+        for flat_event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+            let arr = spec[flat_event].as_array().unwrap();
+            assert_eq!(arr.len(), 1, "{flat_event}");
+            assert_eq!(arr[0]["type"], "command");
+            assert_eq!(arr[0]["timeout"], 10);
+            assert!(arr[0]["command"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(arr[0].get("matcher").is_none());
+        }
+        for grouped_event in ["PreToolUse", "PostToolUse"] {
+            let arr = spec[grouped_event].as_array().unwrap();
+            assert_eq!(arr.len(), 1, "{grouped_event}");
+            assert_eq!(arr[0]["matcher"], "*");
+            let inner = arr[0]["hooks"].as_array().unwrap();
+            assert_eq!(inner.len(), 1);
+            assert_eq!(inner[0]["type"], "command");
+            assert_eq!(inner[0]["timeout"], 10);
+        }
+
+        // Calling again is idempotent (preserves exact bytes & leaves no temp files).
+        let before_hooks = fs::read_to_string(&hooks_path).unwrap();
+        let mtime_before = fs::metadata(&hooks_path).unwrap().modified().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        ensure_agy_bridge_plugin(&home).unwrap();
+        let after_hooks = fs::read_to_string(&hooks_path).unwrap();
+        let mtime_after = fs::metadata(&hooks_path).unwrap().modified().unwrap();
+        assert_eq!(before_hooks, after_hooks);
+        assert_eq!(mtime_before, mtime_after);
+        let names: Vec<String> = fs::read_dir(&plugin_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2);
+
+        // Transport selector defaults to "pty" and honors config "pipe".
+        let cfg_default = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
+        if std::env::var("CHOBITS_AGY_TRANSPORT").unwrap_or_default().is_empty() {
+            assert_eq!(resolve_agy_transport(&cfg_default), "pty");
+            let cfg_pipe = make_pipe_cfg(tmp.path(), None);
+            assert_eq!(resolve_agy_transport(&cfg_pipe), "pipe");
+        }
+    }
+
+    #[test]
+    fn pty_trust_modal_auto_dismissed_with_enter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let transcript = root.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-trust"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+set_noncanon()
+print("Do you trust the contents of this project?", flush=True)
+print("> Yes, I trust this folder", flush=True)
+ch = os.read(sys.stdin.fileno(), 16)
+assert b"\r" in ch or b"\n" in ch, f"expected Enter, got {{ch!r}}"
+print("> \n? for shortcuts", flush=True)
+buf = bytearray()
+prompt = read_prompt(buf)
+assert prompt is not None
+tp = {tp:?}
+with open(tp, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
+    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "trusted-ok"}}) + "\n")
+common = {{"conversationId": "sid-trust-1", "transcriptPath": tp}}
+post_hook("SessionStart", common)
+post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+"#,
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-trust", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+        let st = lock_unpoisoned(&api.state);
+        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "trusted-ok");
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_lazy_session_start_and_warm_pool_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let spawn_log = root.join("spawns.log");
+        let transcript = root.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-warm"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+with open({spawn_log:?}, "a", encoding="utf-8") as sf:
+    sf.write(str(os.getpid()) + "\n")
+set_noncanon()
+print("> \n? for shortcuts", flush=True)
+buf = bytearray()
+tp = {tp:?}
+turn = 0
+while True:
+    prompt = read_prompt(buf)
+    if prompt is None:
+        break
+    turn += 1
+    common = {{"conversationId": "sid-warm-1", "transcriptPath": tp}}
+    with open(tp, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
+        fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": f"warm-reply-{{turn}}"}}) + "\n")
+    if turn == 1:
+        post_hook("SessionStart", common)
+    post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+    post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+    post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+    print("\n> \n? for shortcuts", flush=True)
+"#,
+                spawn_log = spawn_log.to_string_lossy(),
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        // Turn 1: cold boot (no session_id yet) -> binds sid-warm-1 and returns warm PTY to pool.
+        let r1 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-warm-1", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r1.state, "completed");
+        assert_eq!(adapter.warm_pool.len(), 1);
+        {
+            let st = lock_unpoisoned(&api.state);
+            assert_eq!(st.checkpoints.last().unwrap()["final_text"], "warm-reply-1");
+            assert_eq!(
+                st.checkpoints.last().unwrap()["harness_binding"]["session_id"],
+                "sid-warm-1"
+            );
+        }
+
+        // Turn 2: same session_id -> reuses warm PTY (still 1 spawn!).
+        api.clear();
+        let r2 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-warm-2", "sid-warm-1", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r2.state, "completed");
+        {
+            let st = lock_unpoisoned(&api.state);
+            assert_eq!(st.checkpoints.last().unwrap()["final_text"], "warm-reply-2");
+        }
+
+        let spawns: Vec<String> = fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(spawns.len(), 1, "expected 1 spawn for 2 turns, got {spawns:?}");
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_post_invocation_closes_pending_tool_without_post_tool_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let transcript = root.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-tool-close"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+import time
+set_noncanon()
+print("> \n? for shortcuts", flush=True)
+buf = bytearray()
+prompt = read_prompt(buf)
+tp = {tp:?}
+with open(tp, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
+    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "tool-closed-ok"}}) + "\n")
+common = {{"conversationId": "sid-tool-1", "transcriptPath": tp}}
+post_hook("SessionStart", common)
+post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+post_hook("PreToolUse", {{**common, "stepIdx": 1, "toolCall": {{"id": "tc-42", "name": "run_command", "args": {{"CommandLine": "cargo check"}}}}}})
+time.sleep(0.05)
+# Intentionally omit PostToolUse.
+post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+"#,
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-tool-close", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+
+        let st = lock_unpoisoned(&api.state);
+        let all_status: Vec<&Value> = st
+            .checkpoints
+            .iter()
+            .filter_map(|cp| cp.get("status_events").and_then(Value::as_array))
+            .flatten()
+            .collect();
+        let saw_running = all_status
+            .iter()
+            .any(|ev| ev["id"] == "tc-42" && ev["status"] == "running" && ev["label"] == "run_command");
+        let done_ev = all_status
+            .iter()
+            .find(|ev| ev["id"] == "tc-42" && ev["status"] == "done" && ev["label"] == "run_command");
+        assert!(saw_running, "expected running tool event: {all_status:?}");
+        let done_ev = done_ev.expect("expected PostInvocation to close tool as done");
+        let dur = done_ev
+            .get("durationMs")
+            .or_else(|| done_ev.get("duration_ms"))
+            .and_then(Value::as_u64);
+        assert!(dur.is_some(), "expected durationMs on done tool event: {done_ev}");
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_transcript_extracts_final_text_and_thinking_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let transcript = root.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-transcript"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+set_noncanon()
+print("> \n? for shortcuts", flush=True)
+buf = bytearray()
+prompt = read_prompt(buf)
+tp = {tp:?}
+with open(tp, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
+    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "thinking": "Inspecting cache lock", "content": "intermediate text", "tool_calls": [{{"id": "t1", "name": "read_file", "args": {{"Path": "lib.rs"}}}}]}}) + "\n")
+    fh.write(json.dumps({{"type": "GENERIC", "content": "file contents"}}) + "\n")
+    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "thinking": "Formulating final answer", "content": "REAL FINAL RESPONSE"}}) + "\n")
+common = {{"conversationId": "sid-tr-1", "transcriptPath": tp}}
+post_hook("SessionStart", common)
+post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+"#,
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-tr", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+
+        let st = lock_unpoisoned(&api.state);
+        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "REAL FINAL RESPONSE");
+        let thoughts: Vec<&str> = st
+            .checkpoints
+            .iter()
+            .filter_map(|cp| cp.get("status_events").and_then(Value::as_array))
+            .flatten()
+            .filter(|ev| ev["kind"] == "thought")
+            .filter_map(|ev| ev["detail"].as_str())
+            .collect();
+        assert!(thoughts.contains(&"Inspecting cache lock"), "{thoughts:?}");
+        assert!(thoughts.contains(&"Formulating final answer"), "{thoughts:?}");
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_session_lost_on_resume_emits_zero_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let fake = write_fake_agy(
+            &root.join("fake-agy-pty-lost"),
+            r#"import sys
+print("Error: conversation agy-sid-001 not found", flush=True)
+sys.exit(1)
+"#,
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-pty-lost", "agy-sid-001", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "session_lost");
+        assert_eq!(adapter.warm_pool.len(), 0);
+        let st = lock_unpoisoned(&api.state);
+        let total_frames: usize = st
+            .checkpoints
+            .iter()
+            .filter_map(|cp| cp.get("raw_frames").and_then(Value::as_array))
+            .map(Vec::len)
+            .sum();
+        assert_eq!(total_frames, 0);
+        assert_eq!(st.checkpoints.last().unwrap()["lost_session_id"], "agy-sid-001");
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_steer_injected_via_pre_invocation_and_acked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        {
+            let mut st = lock_unpoisoned(&api.state);
+            st.steer_on_seq = Some((
+                0,
+                TurnSteerDirective {
+                    steer_seq: 7,
+                    id: "steer-7".to_owned(),
+                    instruction: "Please also run unit tests".to_owned(),
+                    requested_by: "tester".to_owned(),
+                    created_at: "2026-12-24T00:00:00Z".to_owned(),
+                },
+            ));
+        }
+        let transcript = root.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-steer"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+import time
+set_noncanon()
+print("> \n? for shortcuts", flush=True)
+buf = bytearray()
+prompt = read_prompt(buf)
+tp = {tp:?}
+common = {{"conversationId": "sid-steer-1", "transcriptPath": tp}}
+post_hook("SessionStart", common)
+# Allow the worker loop to poll the steer queued on seq=0 before PreInvocation.
+time.sleep(0.25)
+resp = post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+steps = resp.get("injectSteps", [])
+injected = steps[0]["userMessage"] if steps else "NONE"
+with open(tp, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
+    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": f"steered:{{injected}}"}}) + "\n")
+post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+"#,
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-steer", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+
+        let st = lock_unpoisoned(&api.state);
+        assert_eq!(
+            st.checkpoints.last().unwrap()["final_text"],
+            "steered:Please also run unit tests"
+        );
+        assert!(
+            st.acked_steer_seqs.contains(&7),
+            "expected steer_seq 7 to be acked, got {:?}",
+            st.acked_steer_seqs
+        );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_escape_cancel_closes_pty_without_pooling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        {
+            let mut st = lock_unpoisoned(&api.state);
+            st.cancel_on_seq = Some(1);
+            st.cancel_reason = "User hit Escape".to_owned();
+        }
+        let pid_file = root.join("pty-cancel.pid");
+        let esc_file = root.join("pty-saw-esc.txt");
+        let transcript = root.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-esc"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+import select
+set_noncanon()
+open({pid_file:?}, "w").write(str(os.getpid()))
+print("> \n? for shortcuts", flush=True)
+buf = bytearray()
+prompt = read_prompt(buf)
+tp = {tp:?}
+common = {{"conversationId": "sid-esc-1", "transcriptPath": tp}}
+post_hook("SessionStart", common)
+post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+fd = sys.stdin.fileno()
+while True:
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if r:
+        data = os.read(fd, 64)
+        if b"\x1b" in data:
+            open({esc_file:?}, "w").write("esc")
+            print("Interrupted \u00b7 What should Antigravity CLI do instead?", flush=True)
+            select.select([], [], [], 5.0)
+"#,
+                pid_file = pid_file.to_string_lossy(),
+                esc_file = esc_file.to_string_lossy(),
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-esc", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "cancelled");
+        assert!(esc_file.exists(), "expected Escape byte to reach PTY child");
+        assert_eq!(adapter.warm_pool.len(), 0, "cancelled PTY must not be pooled");
+        let pid: i64 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        wait_pids_dead(&[pid], Duration::from_secs(2));
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn agy_pre_tool_use_decision_respects_permission_tier() {
+        let mutating = json!({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command"}});
+        let read_only = json!({"hookEventName": "PreToolUse", "toolCall": {"name": "read_file"}});
+
+        assert_eq!(
+            agy_pre_tool_use_decision("workspace-write", &mutating),
+            json!({"decision": "allow"})
+        );
+        assert_eq!(
+            agy_pre_tool_use_decision("full-access", &mutating),
+            json!({"decision": "allow"})
+        );
+        assert_eq!(
+            agy_pre_tool_use_decision("read-only", &read_only),
+            json!({"decision": "allow"})
+        );
+        let denied = agy_pre_tool_use_decision("read-only", &mutating);
+        assert_eq!(denied["decision"], "deny");
+        assert!(denied["reason"].as_str().unwrap_or("").contains("read-only"));
+
+        let alt_mut = json!({"hookEventName": "PreToolUse", "tool_call": {"name": "edit_file"}});
+        assert_eq!(agy_pre_tool_use_decision("read-only", &alt_mut)["decision"], "deny");
+    }
+
+    #[test]
+    fn adapter_shutdown_and_drop_cleanup_staged_host_plugin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = make_cfg(tmp.path(), None);
+
+        // Verify shutdown() cleans up tracked host plugin dir.
+        let home1 = tmp.path().join("host-home-1");
+        let plugin_dir1 = ensure_agy_bridge_plugin(&home1).unwrap();
+        assert!(plugin_dir1.exists());
+        let adapter1 = AgyWorkerAdapter::new(cfg.clone(), "agy");
+        lock_unpoisoned(&adapter1.staged_host_plugin_dirs).insert(plugin_dir1.clone());
+        adapter1.shutdown();
+        assert!(!plugin_dir1.exists(), "shutdown() must remove staged host plugin dir");
+
+        // Verify Drop cleans up tracked host plugin dir.
+        let home2 = tmp.path().join("host-home-2");
+        let plugin_dir2 = ensure_agy_bridge_plugin(&home2).unwrap();
+        assert!(plugin_dir2.exists());
+        {
+            let adapter2 = AgyWorkerAdapter::new(cfg, "agy");
+            lock_unpoisoned(&adapter2.staged_host_plugin_dirs).insert(plugin_dir2.clone());
+        }
+        assert!(!plugin_dir2.exists(), "Drop must remove staged host plugin dir");
     }
 }

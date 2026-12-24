@@ -9,6 +9,11 @@ use agy_chan::{AgyWorkerAdapter, resolve_agy_binary};
 use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--hook-relay") {
+        std::process::exit(chobits_core::run_hook_relay_cli(
+            chobits_core::HOOK_BRIDGE_URL_ENV,
+        ));
+    }
     let default_state_dirs = vec![
         expand_user("~/.gemini/antigravity-cli")
             .to_string_lossy()

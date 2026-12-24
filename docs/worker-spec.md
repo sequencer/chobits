@@ -832,11 +832,13 @@ function resolve_effective_permission(config: WorkerConfig, claimed: ClaimedTurn
         ?? "full-access"
 ```
 
-| Canonical Tier | Codex (`app-server`) | Oh My Pi (`omp --mode rpc`) | Antigravity CLI (`agy`) | Claude Code (`claude`) |
+| Canonical Tier | Codex (`app-server`) | Oh My Pi (`omp --mode rpc`) | Antigravity CLI (`agy`) *(PTY default)* | Claude Code (`claude`) *(PTY default)* |
 |---|---|---|---|---|
-| `full-access` *(default)* | `sandbox="danger-full-access"`, `approvalPolicy="never"` | `--mode rpc` | `--input-format text --output-format stream-json --disable-slash-commands --mode auto --dangerously-skip-permissions` | `-p --input-format text --output-format stream-json --verbose --disable-slash-commands --permission-mode bypassPermissions --dangerously-skip-permissions` |
-| `workspace-write` | `sandbox="workspace-write"`, `approvalPolicy="never"` | `--mode rpc` | `--input-format text --output-format stream-json --disable-slash-commands --mode accept-edits --dangerously-skip-permissions` | `-p --input-format text --output-format stream-json --verbose --disable-slash-commands --permission-mode acceptEdits --dangerously-skip-permissions` |
-| `read-only` | `sandbox="read-only"`, `approvalPolicy="never"` | `--mode rpc --tools read,grep,find,ls` | `--input-format text --output-format stream-json --disable-slash-commands --mode plan` | `-p --input-format text --output-format stream-json --verbose --disable-slash-commands --permission-mode plan --permission-prompts none` |
+| `full-access` *(default)* | `sandbox="danger-full-access"`, `approvalPolicy="never"` | `--mode rpc` | `--mode auto --dangerously-skip-permissions` | `--permission-mode bypassPermissions --dangerously-skip-permissions` |
+| `workspace-write` | `sandbox="workspace-write"`, `approvalPolicy="never"` | `--mode rpc` | `--mode accept-edits --dangerously-skip-permissions` | `--permission-mode acceptEdits --dangerously-skip-permissions` |
+| `read-only` | `sandbox="read-only"`, `approvalPolicy="never"` | `--mode rpc --tools read,grep,find,ls` | `--mode plan` | `--permission-mode plan` |
+
+*(Both `agy-chan` and `claude-chan` default to **interactive PTY input + loopback plugin/hooks + JSONL transcript output** pooled in `WarmSessionPool` with `supports_steer = true`. `claude-chan` passes inline `--settings <json>` using hybrid hooks (`type: "command"` via `--hook-relay` for `SessionStart`/`SessionEnd`, `type: "http"` for turn/tool events and `Stop.last_assistant_message`). `agy-chan` stages `chobits-bridge` under `$HOME/.gemini/config/plugins/chobits-bridge/` using `--hook-relay` and tails `transcript_full.jsonl`. Set `CHOBITS_AGY_TRANSPORT=pipe` / `CHOBITS_CLAUDE_TRANSPORT=pipe` — or `worker.{agy,claude}.transport = "pipe"` — to opt back into the legacy one-shot `--input-format text --output-format stream-json` flags. `/btw` retains its one-shot read-only mode.)*
 
 ### 5.4 `/btw` Ephemeral Side-Query Wrapper
 

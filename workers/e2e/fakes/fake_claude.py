@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import termios
+import tty
+import urllib.request
 
 
 def _claude_dir() -> Path:
@@ -109,6 +113,321 @@ def _handle_auth_login() -> int:
     return 0
 
 
+def _parse_hooks_settings(raw_settings: str | None) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    cmd_hooks: dict[str, list[str]] = {}
+    http_hooks: dict[str, list[str]] = {}
+    if not raw_settings:
+        return cmd_hooks, http_hooks
+    text = raw_settings.strip()
+    if text.startswith("{"):
+        data = json.loads(text)
+    else:
+        p = Path(text)
+        if not p.is_file():
+            return cmd_hooks, http_hooks
+        data = json.loads(p.read_text(encoding="utf-8"))
+    hooks_root = data.get("hooks") or {}
+    for event_name, entries in hooks_root.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for hook in entry.get("hooks") or []:
+                if not isinstance(hook, dict):
+                    continue
+                htype = hook.get("type")
+                if htype == "command" and hook.get("command"):
+                    cmd_hooks.setdefault(event_name, []).append(str(hook["command"]))
+                elif htype == "http" and hook.get("url"):
+                    http_hooks.setdefault(event_name, []).append(str(hook["url"]))
+    return cmd_hooks, http_hooks
+
+
+def _fire_hook(
+    event_name: str,
+    payload: dict,
+    cmd_hooks: dict[str, list[str]],
+    http_hooks: dict[str, list[str]],
+) -> dict:
+    body_obj = dict(payload)
+    body_obj.setdefault("hook_event_name", event_name)
+    raw = json.dumps(body_obj).encode("utf-8")
+    last_resp: dict = {}
+
+    for cmd in cmd_hooks.get(event_name) or []:
+        try:
+            res = subprocess.run(
+                cmd,
+                shell=True,
+                input=raw,
+                env=os.environ.copy(),
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            out = (res.stdout or b"").decode("utf-8", errors="replace").strip()
+            if out.startswith("{"):
+                parsed = json.loads(out)
+                if isinstance(parsed, dict):
+                    last_resp = parsed
+        except Exception:
+            pass
+
+    for url in http_hooks.get(event_name) or []:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=raw,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                out = resp.read().decode("utf-8", errors="replace").strip()
+                if out.startswith("{"):
+                    parsed = json.loads(out)
+                    if isinstance(parsed, dict):
+                        last_resp = parsed
+        except Exception:
+            pass
+
+    return last_resp
+
+
+def _append_jsonl(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+        fh.flush()
+
+
+def _read_pty_prompt() -> str | None:
+    fd = sys.stdin.fileno()
+    buf = bytearray()
+    in_paste = False
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            return None
+        if not chunk:
+            return None if not buf else buf.decode("utf-8", errors="replace")
+        if chunk == b"\x04" and not buf:
+            return None
+        buf.extend(chunk)
+        if b"\x1b[200~" in buf:
+            in_paste = True
+        if in_paste:
+            end_idx = buf.find(b"\x1b[201~")
+            if end_idx != -1:
+                after = buf[end_idx + len(b"\x1b[201~") :]
+                if b"\r" in after or b"\n" in after:
+                    raw = buf[:end_idx].replace(b"\x1b[200~", b"")
+                    return raw.decode("utf-8", errors="replace")
+        else:
+            if b"\r" in buf or b"\n" in buf:
+                raw = buf.split(b"\r", 1)[0].split(b"\n", 1)[0]
+                return raw.decode("utf-8", errors="replace")
+
+
+def _run_interactive_pty(args: list[str]) -> int:
+    raw_settings = args[args.index("--settings") + 1] if "--settings" in args else None
+    resume_sid = args[args.index("--resume") + 1] if "--resume" in args else None
+    cmd_hooks, http_hooks = _parse_hooks_settings(raw_settings)
+
+    if resume_sid == "missing-session-uuid":
+        sys.stdout.write(f"No conversation found with session ID: {resume_sid}\n")
+        sys.stdout.flush()
+        return 1
+
+    cdir = _claude_dir()
+    slot_tag = ""
+    if cdir.parent.name == "home":
+        slot_tag = f" slot={cdir.parent.parent.name}"
+
+    transcript_dir = cdir / "fake-transcripts"
+    try:
+        transcript_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        transcript_dir = Path.cwd() / ".fake-claude-transcripts"
+        transcript_dir.mkdir(parents=True, exist_ok=True)
+
+    if resume_sid:
+        sid = resume_sid
+    elif os.environ.get("FAKE_CLAUDE_SID", "").strip():
+        sid = os.environ.get("FAKE_CLAUDE_SID", "").strip()
+    elif (transcript_dir / "claude-sid-001.jsonl").exists():
+        sid = "claude-sid-002"
+    else:
+        sid = "claude-sid-001"
+    transcript_path = transcript_dir / f"{sid}.jsonl"
+
+    old_termios = None
+    if sys.stdin.isatty():
+        try:
+            old_termios = termios.tcgetattr(sys.stdin.fileno())
+            tty.setraw(sys.stdin.fileno())
+        except termios.error:
+            old_termios = None
+
+    try:
+        _fire_hook(
+            "SessionStart",
+            {
+                "session_id": sid,
+                "transcript_path": str(transcript_path),
+                "source": "resume" if resume_sid else "startup",
+            },
+            cmd_hooks,
+            http_hooks,
+        )
+        sys.stdout.write("❯ ")
+        sys.stdout.flush()
+
+        turn_num = 0
+        while True:
+            prompt = _read_pty_prompt()
+            if prompt is None:
+                _fire_hook(
+                    "SessionEnd",
+                    {
+                        "session_id": sid,
+                        "transcript_path": str(transcript_path),
+                    },
+                    cmd_hooks,
+                    http_hooks,
+                )
+                return 0
+
+            prompt = prompt.replace("\x1b[200~", "").replace("\x1b[201~", "")
+            if not prompt.strip():
+                sys.stdout.write("❯ ")
+                sys.stdout.flush()
+                continue
+
+            if sid == "claude-sid-001" and "TRIGGER_SESSION_LOST" in prompt:
+                sys.stdout.write(f"\r\nNo conversation found with session ID: {sid}\r\n")
+                sys.stdout.flush()
+                return 1
+
+            turn_num += 1
+            _fire_hook(
+                "UserPromptSubmit",
+                {
+                    "session_id": sid,
+                    "transcript_path": str(transcript_path),
+                    "prompt": prompt,
+                },
+                cmd_hooks,
+                http_hooks,
+            )
+            _fire_hook(
+                "PreToolUse",
+                {
+                    "session_id": sid,
+                    "transcript_path": str(transcript_path),
+                    "tool_use_id": f"toolu_e2e_{turn_num}",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git status --short"},
+                },
+                cmd_hooks,
+                http_hooks,
+            )
+            _fire_hook(
+                "PostToolUse",
+                {
+                    "session_id": sid,
+                    "transcript_path": str(transcript_path),
+                    "tool_use_id": f"toolu_e2e_{turn_num}",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git status --short"},
+                    "tool_response": "clean",
+                    "duration_ms": 42,
+                },
+                cmd_hooks,
+                http_hooks,
+            )
+
+            Path("claude-report.txt").write_text("generated by fake claude\n", encoding="utf-8")
+
+            _append_jsonl(
+                transcript_path,
+                {
+                    "type": "assistant",
+                    "session_id": sid,
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "thinking", "thinking": "Checking files"}],
+                    },
+                },
+            )
+            if "REPORT_QUOTA_75" in prompt:
+                _append_jsonl(
+                    transcript_path,
+                    {
+                        "type": "rate_limit_event",
+                        "rate_limit_info": {
+                            "status": "allowed",
+                            "utilization": 0.25,
+                            "rateLimitType": "5h",
+                            "resetsAt": "2026-12-25T12:00:00Z",
+                        },
+                    },
+                )
+            reply = f"Fake claude reply on {sid}{slot_tag} with chobits-file://claude-report.txt"
+            _append_jsonl(
+                transcript_path,
+                {
+                    "type": "assistant",
+                    "session_id": sid,
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": reply}],
+                    },
+                },
+            )
+
+            stop_hook_active = False
+            while True:
+                resp = _fire_hook(
+                    "Stop",
+                    {
+                        "session_id": sid,
+                        "transcript_path": str(transcript_path),
+                        "last_assistant_message": reply,
+                        "stop_hook_active": stop_hook_active,
+                    },
+                    cmd_hooks,
+                    http_hooks,
+                )
+                if isinstance(resp, dict) and resp.get("decision") == "block":
+                    reason = str(resp.get("reason") or "")
+                    reply = f"{reply} [steered: {reason}]"
+                    stop_hook_active = True
+                    _append_jsonl(
+                        transcript_path,
+                        {
+                            "type": "assistant",
+                            "session_id": sid,
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": reply}],
+                            },
+                        },
+                    )
+                    continue
+                break
+
+            sys.stdout.write(f"\r\n{reply}\r\n❯ ")
+            sys.stdout.flush()
+    finally:
+        if old_termios is not None:
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_termios)
+            except termios.error:
+                pass
+
+
 def main() -> int:
     args = sys.argv[1:]
 
@@ -116,6 +435,9 @@ def main() -> int:
         return _handle_auth_status()
     if args[:2] == ["auth", "login"]:
         return _handle_auth_login()
+
+    if "-p" not in args:
+        return _run_interactive_pty(args)
 
     prompt = sys.stdin.read()
     is_btw = "[BTW Side Request]" in prompt

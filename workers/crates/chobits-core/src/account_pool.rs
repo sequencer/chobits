@@ -1518,6 +1518,7 @@ where
             working_dir: Some(staging_home.clone()),
             env: extra_env,
             scrub_env: true,
+            replace_env: false,
             term: "xterm-256color".to_owned(),
         };
 

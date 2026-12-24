@@ -47,6 +47,11 @@ fn parse_login_cli_slot_home(args: &[String]) -> Result<Option<PathBuf>> {
 
 fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("--hook-relay") {
+        std::process::exit(chobits_core::run_hook_relay_cli(
+            chobits_core::HOOK_BRIDGE_URL_ENV,
+        ));
+    }
     if let Some(first) = raw_args.first()
         && matches!(first.as_str(), "-h" | "--help")
     {
