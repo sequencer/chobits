@@ -25,6 +25,10 @@ import { formatLocalDateTime, formatLocalTime } from '../../lib/localTime';
 import type { RunToolEvent, Thread, ThreadRunItem } from '../../types/models';
 import '../../styles/carbon-accordion.scss';
 import './workbench.scss';
+import '../../lib/carbonSetup';
+import '../../styles/carbon-empty-states.scss';
+import '../../styles/carbon-form-controls.scss';
+import '../../styles/carbon-tabs.scss';
 
 
 export interface AgentRunsSidebarProps { thread: Thread }

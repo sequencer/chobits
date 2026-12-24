@@ -1,2 +1,20 @@
 @use '@carbon/styles/scss/components/code-snippet';
 @use '@carbon/styles/scss/components/copy-button';
+
+.cb-fast-copy-btn {
+  position: relative;
+}
+
+.cb-copy-feedback {
+  position: absolute;
+  inset-block-end: calc(100% + 4px);
+  inset-inline-end: 0;
+  z-index: 20;
+  padding: 2px 8px;
+  background: var(--cds-background-inverse);
+  color: var(--cds-text-inverse);
+  font-size: 0.75rem;
+  line-height: 1.33333;
+  white-space: nowrap;
+  pointer-events: none;
+}

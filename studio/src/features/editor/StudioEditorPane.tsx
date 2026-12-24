@@ -1,7 +1,10 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Button, Modal, TextInput } from '@carbon/react';
 import { FastTag as Tag } from '../../components/FastCarbon';
 import { NoDataEmptyState } from '@carbon/ibm-products';
+import '../../lib/carbonSetup';
+import '../../styles/carbon-empty-states.scss';
+import '../../styles/carbon-modal.scss';
 import { Add, At, Book, ChevronDown, ChevronUp, Close, Code, Column, Compare, Copy, Download, FolderOpen, OpenPanelLeft, Pin, Reset, Save, SplitScreen, TextWrap, Undo } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { GfmMarkdown } from '../../components/GfmMarkdown';
@@ -17,11 +20,36 @@ import type { Thread, WorkspaceFile } from '../../types/models';
 import { copyToClipboard, downloadTextFile } from './editorUtils';
 import { FileBrowser } from './FileBrowser';
 import { ActionOverflowMenu, FloatingContextMenu, menuAction, ToolBtn, type ContextMenuAction } from './FileTree';
-import { LanguagePicker } from './LanguagePicker';
+import { LanguagePicker, type LanguageOptionInfo } from './LanguagePicker';
 import { LineCounts } from './LineCounts';
-import { listEditorLanguages, MonacoCompareSurface, MonacoSurface, type CompareControls } from './MonacoSurface';
+import type { CompareControls } from './MonacoCompareSurface';
 import { appleKeyboard } from './textZoom';
 import './editor.scss';
+
+const MonacoSurface = lazy(() =>
+  import('./MonacoSurface').then((m) => ({ default: m.MonacoSurface })),
+);
+const MonacoCompareSurface = lazy(() =>
+  import('./MonacoCompareSurface').then((m) => ({ default: m.MonacoCompareSurface })),
+);
+
+let cachedEditorLanguages: LanguageOptionInfo[] | null = null;
+let loadingEditorLanguages: Promise<LanguageOptionInfo[]> | null = null;
+const PLAINTEXT_ONLY: LanguageOptionInfo[] = [{ id: 'plaintext', name: 'Plain text' }];
+
+function getCachedEditorLanguages(): readonly LanguageOptionInfo[] {
+  return cachedEditorLanguages ?? PLAINTEXT_ONLY;
+}
+
+function loadEditorLanguagesAsync(): Promise<LanguageOptionInfo[]> {
+  if (cachedEditorLanguages) return Promise.resolve(cachedEditorLanguages);
+  return (loadingEditorLanguages ??= import('./highlighter').then((m) => {
+    cachedEditorLanguages = m.listEditorLanguages();
+    return cachedEditorLanguages;
+  }));
+}
+
+const EDITOR_SUSPENSE_FALLBACK = <div className="cb-editor-surface cb-route-loading" aria-busy="true" />;
 
 const DEFAULT_FONT_SIZE = 13;
 const MIN_FONT_SIZE = 10;
@@ -198,12 +226,14 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const closeTabMenu = useCallback(() => setTabContextMenu(null), []);
 
   const monacoSurface = activePath ? (
-    <MonacoSurface
-      threadId={thread.id} filePath={activePath} value={activeText} chosenLanguage={chosenLanguage}
-      theme={s.theme} readOnly={!s.canTalk} fontSize={fontSize} wordWrap={s.editorWordWrap}
-      onChange={onMonacoChange} onSave={onMonacoSave} onWrapToggle={onWrapToggle} onZoom={zoomBy}
-      onCursorChange={setCursorPos} onLanguageName={setHighlightedLang} onIndentation={setIndentation} onEol={setEolLabel}
-    />
+    <Suspense fallback={EDITOR_SUSPENSE_FALLBACK}>
+      <MonacoSurface
+        threadId={thread.id} filePath={activePath} value={activeText} chosenLanguage={chosenLanguage}
+        theme={s.theme} readOnly={!s.canTalk} fontSize={fontSize} wordWrap={s.editorWordWrap}
+        onChange={onMonacoChange} onSave={onMonacoSave} onWrapToggle={onWrapToggle} onZoom={zoomBy}
+        onCursorChange={setCursorPos} onLanguageName={setHighlightedLang} onIndentation={setIndentation} onEol={setEolLabel}
+      />
+    </Suspense>
   ) : null;
   const mdPreview = (
     <div className="cb-code-preview" style={{ '--editor-font-size': `${fontSize}px` } as CSSProperties}>
@@ -342,12 +372,14 @@ export const StudioEditorPane = memo(function StudioEditorPane({
               {markdownMode === 'preview' ? mdPreview : markdownMode === 'split' ? (
                 <div className="cb-md-split"><div className="cb-md-split-editor">{monacoSurface}</div>{mdPreview}</div>
               ) : comparing && activeHead !== undefined ? (
-                <MonacoCompareSurface
-                  threadId={thread.id} filePath={activePath} original={activeHead} modifiedValue={activeDeleted ? '' : activeText}
-                  fileExists={!activeDeleted} chosenLanguage={chosenLanguage} theme={s.theme} readOnly={!s.canTalk}
-                  fontSize={fontSize} wordWrap={s.editorWordWrap} sideBySide={s.compareSideBySide} controlsRef={controlsRef}
-                  onChange={onMonacoChange} onSave={onMonacoSave} onZoom={zoomBy} onStats={onDiffStats} onLanguageName={setHighlightedLang}
-                />
+                <Suspense fallback={EDITOR_SUSPENSE_FALLBACK}>
+                  <MonacoCompareSurface
+                    threadId={thread.id} filePath={activePath} original={activeHead} modifiedValue={activeDeleted ? '' : activeText}
+                    fileExists={!activeDeleted} chosenLanguage={chosenLanguage} theme={s.theme} readOnly={!s.canTalk}
+                    fontSize={fontSize} wordWrap={s.editorWordWrap} sideBySide={s.compareSideBySide} controlsRef={controlsRef}
+                    onChange={onMonacoChange} onSave={onMonacoSave} onZoom={zoomBy} onStats={onDiffStats} onLanguageName={setHighlightedLang}
+                  />
+                </Suspense>
               ) : monacoSurface}
 
               <div className="cb-editor-status">
@@ -363,7 +395,13 @@ export const StudioEditorPane = memo(function StudioEditorPane({
                 <span>{indentation}</span>
                 <span>{eolLabel}</span>
                 <span>UTF-8</span>
-                <LanguagePicker name={highlightedLang} chosen={chosenLanguage} languages={listEditorLanguages} onChoose={onChooseLang} />
+                <LanguagePicker
+                  name={highlightedLang}
+                  chosen={chosenLanguage}
+                  languages={getCachedEditorLanguages}
+                  loadLanguages={loadEditorLanguagesAsync}
+                  onChoose={onChooseLang}
+                />
               </div>
             </>
           ) : (

@@ -1,4 +1,5 @@
 import { memo, useEffect, useState } from 'react';
+import '../../lib/carbonSetup';
 import { TearsheetNarrow } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';

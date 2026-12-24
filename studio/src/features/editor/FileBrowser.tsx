@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { Breadcrumb, BreadcrumbItem, Tab, TabList, Tabs } from '@carbon/react';
+import { Breadcrumb, BreadcrumbItem } from '@carbon/react';
+import { FastTabs } from '../../components/FastCarbon';
 import { ArrowUp, At, CollapseAll, Compare, Copy, DocumentAdd, Download, Edit, FolderAdd, FolderOpen, TrashCan, View, ViewOff } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { LETTERS, gitMarks, markWords, type GitMark, type GitMarks, type GitStatus } from '../../files/git';
@@ -15,6 +16,8 @@ import { DRAGGED_PATHS, FileTree, menuAction, ToolBtn, type Choosing, type Conte
 import { GitBranchPopover } from './GitBranchPopover';
 import { LineCounts } from './LineCounts';
 import { treeMeasures } from './fileTreeMeasures';
+import '../../styles/carbon-breadcrumb.scss';
+import '../../styles/carbon-tabs.scss';
 import './editor.scss';
 
 export interface FileBrowserProps {
@@ -216,12 +219,16 @@ export const FileBrowser = memo(function FileBrowser({
       </div>
 
       <div className="cb-browser-switcher">
-        <Tabs selectedIndex={browserTab === 'files' ? 0 : 1} onChange={({ selectedIndex }) => setBrowserTab(selectedIndex === 1 ? 'changes' : 'files')}>
-          <TabList aria-label={t('filesTabFiles')} size="sm">
-            <Tab>{`${t('filesTabFiles')} (${files.length})`}</Tab>
-            <Tab>{visibleChanges.length > 0 ? `${t('filesTabChanges')} (${visibleChanges.length})` : t('filesTabChanges')}</Tab>
-          </TabList>
-        </Tabs>
+        <FastTabs
+          selectedIndex={browserTab === 'files' ? 0 : 1}
+          onChange={({ selectedIndex }) => setBrowserTab(selectedIndex === 1 ? 'changes' : 'files')}
+          ariaLabel={t('filesTabFiles')}
+          size="sm"
+          tabs={[
+            `${t('filesTabFiles')} (${files.length})`,
+            visibleChanges.length > 0 ? `${t('filesTabChanges')} (${visibleChanges.length})` : t('filesTabChanges'),
+          ]}
+        />
       </div>
 
       <div className="cb-file-toolbar" role="toolbar" aria-label={t('filesTabFiles')}>

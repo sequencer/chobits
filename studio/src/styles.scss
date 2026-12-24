@@ -22,31 +22,25 @@
     g100: themes.$g100,
   )
 );
-@use '@carbon/styles/scss/components/breadcrumb';
 @use '@carbon/styles/scss/components/button';
-
-@use '@carbon/styles/scss/components/checkbox';
 @use '@carbon/styles/scss/components/form';
 @use '@carbon/styles/scss/components/icon-indicator';
-@use '@carbon/styles/scss/components/inline-loading';
 @use '@carbon/styles/scss/components/link';
-@use '@carbon/styles/scss/components/modal';
-@use '@carbon/styles/scss/components/notification';
-@use '@carbon/styles/scss/components/popover';
+@use '@carbon/styles/scss/components/notification/tokens' as notification-tokens;
+@use '@carbon/styles/scss/components/notification/inline-notification';
 @use '@carbon/styles/scss/components/search';
-@use '@carbon/styles/scss/components/select';
 @use '@carbon/styles/scss/components/skeleton-styles';
 @use '@carbon/styles/scss/components/stack';
-@use '@carbon/styles/scss/components/tabs';
 @use '@carbon/styles/scss/components/tag';
-@use '@carbon/styles/scss/components/text-area';
 @use '@carbon/styles/scss/components/text-input';
 @use '@carbon/styles/scss/components/tile';
-@use '@carbon/styles/scss/components/toggle';
-@use '@carbon/styles/scss/components/tooltip';
-@use '@carbon/styles/scss/components/ui-shell';
-@use '@carbon/ibm-products/scss/global/styles/project-settings';
-@use '@carbon/ibm-products/scss/components/EmptyStates';
+@use '@carbon/styles/scss/components/ui-shell/content';
+@use '@carbon/styles/scss/components/ui-shell/header';
+
+@include theme.add-component-tokens(notification-tokens.$notification-tokens);
+@include inline-notification.inline-notification;
+@include content.content;
+@include header.header;
 
 
 @mixin focus-inset($offset: -2px) { outline: 2px solid var(--cds-focus); outline-offset: $offset; }

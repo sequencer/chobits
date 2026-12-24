@@ -9,6 +9,9 @@ import { SHELL_MESSAGES } from '../i18n/shellMessages';
 import { fuzzyQueryScore } from '../lib/fuzzy';
 import { formatLocalDateTime } from '../lib/localTime';
 import '../features/modals/modals.scss';
+import '../lib/carbonSetup';
+import '../styles/carbon-modal.scss';
+import '../styles/carbon-empty-states.scss';
 
 const ArchivedThreadsModalBody = memo(function ArchivedThreadsModalBody() {
   const t = useSliceT(SHELL_MESSAGES);

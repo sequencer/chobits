@@ -11,6 +11,8 @@ import '../../styles/carbon-number-input.scss';
 import '../../styles/carbon-tearsheet.scss';
 import '../cronjobs/cronjobs.scss';
 import './modals.scss';
+import '../../lib/carbonSetup';
+import '../../styles/carbon-form-controls.scss';
 
 
 type CronMsgKey = keyof (typeof CRONJOB_MESSAGES)['en'];

@@ -3,19 +3,25 @@ import {
   type ComponentProps, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode,
 } from 'react';
 import {
-  Breadcrumb, BreadcrumbItem, Button, Checkbox, CodeSnippet, InlineNotification,
-  Layer, Popover, PopoverContent, Search, Tab, TabList, TabPanel, TabPanels,
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tabs, Tile,
+  Breadcrumb, BreadcrumbItem, Button, Checkbox, InlineNotification,
+  Layer, Popover, PopoverContent, Search,
+  Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
-import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
+import { FastCodeSnippet as CodeSnippet, FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import {
   CenterCircle, Checkmark, ChevronDown, ChevronRight, Close, Code, Copy, Debug,
   Filter, Pause, Play, Renew, TrashCan,
 } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
+import '../../lib/carbonSetup';
+import '../../styles/carbon-breadcrumb.scss';
 import '../../styles/carbon-code-snippet.scss';
 import '../../styles/carbon-data-table.scss';
+import '../../styles/carbon-empty-states.scss';
+import '../../styles/carbon-form-controls.scss';
+import '../../styles/carbon-popover.scss';
+import '../../styles/carbon-tabs.scss';
 
 import {
   clearDevtoolsCapture, setDevtoolsCapturePaused, useDevtoolsCapture, type DevtoolsNetworkEntry,
@@ -430,34 +436,31 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
       </header>
 
       <div className="cb-dt-tabs-wrap">
-        <Tabs
+        <FastTabs
+          contained
           selectedIndex={DEVTOOLS_TABS.indexOf(activeTab)}
           onChange={({ selectedIndex }) => { const next = DEVTOOLS_TABS[selectedIndex]; if (next) setActiveTab(next); }}
-        >
-          <TabList aria-label={t('dtTitle')} contained>
-            <Tab data-testid="dt-tab-session-log">{t('dtTabSessionLog')}</Tab>
-            <Tab data-testid="dt-tab-profiler">{t('dtTabProfiler')}</Tab>
-            <Tab data-testid="dt-tab-network">{t('dtTabNetwork')}</Tab>
-          </TabList>
+          ariaLabel={t('dtTitle')}
+          tabTestIds={['dt-tab-session-log', 'dt-tab-profiler', 'dt-tab-network']}
+          tabs={[t('dtTabSessionLog'), t('dtTabProfiler'), t('dtTabNetwork')]}
+        />
 
-          <TabPanels>
-            {/* TAB 1: Official Session Inspector (Raw Log / Chat Group) */}
-            <TabPanel className="cb-dt-tab-panel">
+        <div className="cds--tab-content cb-dt-tab-panel" role="tabpanel">
+          {activeTab === 'session-log' && (
+            <>
               <div className="cb-dt-toolbar">
                 <div className="cb-dt-toolbar-group">
                   <div className="cb-dt-switcher" data-testid="dt-presentation-select">
-                    <Tabs
+                    <FastTabs
+                      size="sm"
                       selectedIndex={presentation === 'session-log' ? 0 : 1}
                       onChange={({ selectedIndex }) => {
                         setPresentation(selectedIndex === 1 ? 'chat-node' : 'session-log');
                         setSelectedRowKey(null); setBreadcrumbs([]); setPicking(false);
                       }}
-                    >
-                      <TabList aria-label={t('dtRawLogOption')} size="sm">
-                        <Tab>{t('dtRawLogOption')}</Tab>
-                        <Tab>{t('dtChatGroupOption')}</Tab>
-                      </TabList>
-                    </Tabs>
+                      ariaLabel={t('dtRawLogOption')}
+                      tabs={[t('dtRawLogOption'), t('dtChatGroupOption')]}
+                    />
                   </div>
 
                   <Tag type="cool-gray" size="sm" title={t('dtRowsCount')}>
@@ -469,43 +472,50 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
                     <CenterCircle size={16} />
                   </IconButton>
 
-                  <Popover open={filterPopoverOpen} align="bottom-start" onRequestClose={() => setFilterPopoverOpen(false)}>
+                  {filterPopoverOpen ? (
+                    <Popover open align="bottom-start" onRequestClose={() => setFilterPopoverOpen(false)}>
+                      <IconButton kind={typeFilter.trim() ? 'primary' : 'ghost'} size="sm" label={t('dtFilterTitle')} data-testid="dt-type-filter-btn"
+                        onClick={() => { setFilterDraft(typeFilter); setFilterPopoverOpen(false); }}>
+                        <Filter size={16} />
+                      </IconButton>
+                      <PopoverContent>
+                        <div className="cb-dt-popover-body">
+                          <Search
+                            size="sm" labelText={t('dtFilterTitle')} placeholder={t('dtFilterPlaceholder')}
+                            value={filterDraft} data-testid="dt-type-filter-input"
+                            onChange={(e) => setFilterDraft(e.target.value)} onClear={() => setFilterDraft('')}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') { e.preventDefault(); setTypeFilter(filterDraft.trim()); setFilterPopoverOpen(false); }
+                              else if (e.key === 'Escape') setFilterPopoverOpen(false);
+                            }}
+                          />
+                          {typeSuggestions.length > 0 && (
+                            <div className="cb-dt-suggestions">
+                              {typeSuggestions.map((cand) => (
+                                <Button key={cand} kind={typeFilter === cand ? 'primary' : 'ghost'} size="sm"
+                                  onClick={() => { setTypeFilter(cand); setFilterDraft(cand); setFilterPopoverOpen(false); }}>
+                                  {cand}
+                                </Button>
+                              ))}
+                            </div>
+                          )}
+                          <div className="cb-wb-actions-end">
+                            <Button kind="secondary" size="sm" onClick={() => { setTypeFilter(''); setFilterDraft(''); setFilterPopoverOpen(false); }}>
+                              {t('dtFilterClear')}
+                            </Button>
+                            <Button kind="primary" size="sm" onClick={() => { setTypeFilter(filterDraft.trim()); setFilterPopoverOpen(false); }}>
+                              {t('dtFilterApply')}
+                            </Button>
+                          </div>
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  ) : (
                     <IconButton kind={typeFilter.trim() ? 'primary' : 'ghost'} size="sm" label={t('dtFilterTitle')} data-testid="dt-type-filter-btn"
-                      onClick={() => { setFilterDraft(typeFilter); setFilterPopoverOpen((o) => !o); }}>
+                      onClick={() => { setFilterDraft(typeFilter); setFilterPopoverOpen(true); }}>
                       <Filter size={16} />
                     </IconButton>
-                    <PopoverContent>
-                      <div className="cb-dt-popover-body">
-                        <Search
-                          size="sm" labelText={t('dtFilterTitle')} placeholder={t('dtFilterPlaceholder')}
-                          value={filterDraft} data-testid="dt-type-filter-input"
-                          onChange={(e) => setFilterDraft(e.target.value)} onClear={() => setFilterDraft('')}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') { e.preventDefault(); setTypeFilter(filterDraft.trim()); setFilterPopoverOpen(false); }
-                            else if (e.key === 'Escape') setFilterPopoverOpen(false);
-                          }}
-                        />
-                        {typeSuggestions.length > 0 && (
-                          <div className="cb-dt-suggestions">
-                            {typeSuggestions.map((cand) => (
-                              <Button key={cand} kind={typeFilter === cand ? 'primary' : 'ghost'} size="sm"
-                                onClick={() => { setTypeFilter(cand); setFilterDraft(cand); setFilterPopoverOpen(false); }}>
-                                {cand}
-                              </Button>
-                            ))}
-                          </div>
-                        )}
-                        <div className="cb-wb-actions-end">
-                          <Button kind="secondary" size="sm" onClick={() => { setTypeFilter(''); setFilterDraft(''); setFilterPopoverOpen(false); }}>
-                            {t('dtFilterClear')}
-                          </Button>
-                          <Button kind="primary" size="sm" onClick={() => { setTypeFilter(filterDraft.trim()); setFilterPopoverOpen(false); }}>
-                            {t('dtFilterApply')}
-                          </Button>
-                        </div>
-                      </div>
-                    </PopoverContent>
-                  </Popover>
+                  )}
                 </div>
 
                 <div className="cb-dt-toolbar-group">
@@ -643,10 +653,11 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
                   ) : <JsonNodeView value={inspectedDetailValue} depth={0} />}
                 </DevtoolsDetailPane>
               )}
-            </TabPanel>
+            </>
+          )}
 
-            {/* TAB 2: Runtime Profiler + Carbon Stacked Bar Chart */}
-            <TabPanel className="cb-dt-tab-panel">
+          {/* TAB 2: Runtime Profiler + Carbon Stacked Bar Chart */}
+          {activeTab === 'profiler' && (
               <div className="cb-dt-scroll">
                 <div className="cb-dt-prof-bar">
                   <IconIndicator kind={profiler.traceComplete ? 'succeeded' : 'in-progress'} label={profiler.traceComplete ? t('dtTraceComplete') : t('dtTraceLive')} />
@@ -678,12 +689,13 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
                         <div className="cb-wb-card-head">
                           <span className="cb-wb-card-title">{profilerChartMetric === 'latency' ? t('dtSummaryPerformance') : t('dtSummaryTokens')}</span>
                         </div>
-                        <Tabs selectedIndex={profilerChartMetric === 'latency' ? 0 : 1} onChange={({ selectedIndex }) => setProfilerChartMetric(selectedIndex === 1 ? 'tokens' : 'latency')}>
-                          <TabList aria-label={t('dtSummaryPerformance')} size="sm">
-                            <Tab>{t('dtSummaryPerformance')}</Tab>
-                            <Tab>{t('dtSummaryTokens')}</Tab>
-                          </TabList>
-                        </Tabs>
+                        <FastTabs
+                          size="sm"
+                          selectedIndex={profilerChartMetric === 'latency' ? 0 : 1}
+                          onChange={({ selectedIndex }) => setProfilerChartMetric(selectedIndex === 1 ? 'tokens' : 'latency')}
+                          ariaLabel={t('dtSummaryPerformance')}
+                          tabs={[t('dtSummaryPerformance'), t('dtSummaryTokens')]}
+                        />
                         <div className="cb-wb-chart-box"><CarbonStackedBarChart data={profilerChartData} height="190px" /></div>
                       </Tile>
                     )}
@@ -796,21 +808,21 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
                   </>
                 )}
               </div>
-            </TabPanel>
+          )}
 
-            {/* TAB 3: Captured Host/Client Fetch + SSE + Runtime Host State */}
-            <TabPanel className="cb-dt-tab-panel">
+          {/* TAB 3: Captured Host/Client Fetch + SSE + Runtime Host State */}
+          {activeTab === 'network' && (
+            <>
               <div className="cb-dt-toolbar">
                 <div className="cb-dt-net-switcher">
-                  <Tabs selectedIndex={NETWORK_FILTERS.indexOf(networkFilter)}
-                    onChange={({ selectedIndex }) => { const next = NETWORK_FILTERS[selectedIndex ?? 0]; if (next) setNetworkFilter(next); }}>
-                    <TabList aria-label={t('dtNetAll')} size="sm">
-                      <Tab data-testid="dt-net-filter-all">{t('dtNetAll')}</Tab>
-                      <Tab data-testid="dt-net-filter-fetch">Fetch</Tab>
-                      <Tab data-testid="dt-net-filter-sse">SSE</Tab>
-                      <Tab data-testid="dt-net-filter-state">{t('dtHostStateTab')}</Tab>
-                    </TabList>
-                  </Tabs>
+                  <FastTabs
+                    size="sm"
+                    selectedIndex={NETWORK_FILTERS.indexOf(networkFilter)}
+                    onChange={({ selectedIndex }) => { const next = NETWORK_FILTERS[selectedIndex ?? 0]; if (next) setNetworkFilter(next); }}
+                    ariaLabel={t('dtNetAll')}
+                    tabTestIds={['dt-net-filter-all', 'dt-net-filter-fetch', 'dt-net-filter-sse', 'dt-net-filter-state']}
+                    tabs={[t('dtNetAll'), 'Fetch', 'SSE', t('dtHostStateTab')]}
+                  />
                 </div>
 
                 {networkFilter !== 'state' && (
@@ -914,9 +926,9 @@ export const DshDevtoolsSidebar = memo(function DshDevtoolsSidebar({ thread, det
                   )}
                 </>
               )}
-            </TabPanel>
-          </TabPanels>
-        </Tabs>
+            </>
+          )}
+        </div>
       </div>
 
       {picking && <div className="dsh-dt-pick-mask" style={centerRect ? rectStyle(centerRect) : undefined} aria-hidden="true" />}

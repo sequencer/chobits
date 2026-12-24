@@ -1,12 +1,12 @@
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX, type RefObject } from 'react';
 import {
   Button,
   Layer,
-  Tag,
   Theme,
   Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { FastTag as Tag } from '../components/FastCarbon';
 import {
   Activity,
   Book,
@@ -24,6 +24,7 @@ function usePreviewCycle(
   stepCount: number,
   intervalMs: number,
   initialStep = 0,
+  containerRef?: RefObject<HTMLDivElement | null>,
 ): number {
   const [step, setStep] = useState(initialStep);
 
@@ -34,11 +35,47 @@ function usePreviewCycle(
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (reduced) return undefined;
 
-    const timer = window.setInterval(() => {
-      setStep((prev) => (prev + 1) % stepCount);
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [intervalMs, stepCount]);
+    let timer: number | null = null;
+    let inView = !containerRef || typeof IntersectionObserver === 'undefined';
+
+    const sync = () => {
+      const shouldRun = inView && (typeof document === 'undefined' || !document.hidden);
+      if (shouldRun && timer === null) {
+        timer = window.setInterval(() => {
+          setStep((prev) => (prev + 1) % stepCount);
+        }, intervalMs);
+      } else if (!shouldRun && timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    let obs: IntersectionObserver | null = null;
+    if (containerRef?.current && typeof IntersectionObserver !== 'undefined') {
+      obs = new IntersectionObserver(
+        (entries) => {
+          inView = entries.some((e) => e.isIntersecting);
+          sync();
+        },
+        { threshold: 0.05 },
+      );
+      obs.observe(containerRef.current);
+    }
+
+    const onVisibility = () => sync();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    sync();
+
+    return () => {
+      if (timer !== null) window.clearInterval(timer);
+      obs?.disconnect();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [containerRef, intervalMs, stepCount]);
 
   return step;
 }
@@ -117,8 +154,9 @@ export function WorkbenchFlowStudioPreview({
 }: {
   locale: DemoLocale;
 }): JSX.Element {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   // Default to phase 3 (diff open) for SSR and reduced-motion readability.
-  const phase = usePreviewCycle(4, 2400, 3);
+  const phase = usePreviewCycle(4, 2400, 3, stageRef);
   const zh = locale === 'zh-CN';
   const submitted = phase >= 1;
   const diffFocused = phase >= 2;
@@ -126,6 +164,7 @@ export function WorkbenchFlowStudioPreview({
 
   return (
     <div
+      ref={stageRef}
       className="cb-preview-stage cb-preview-workflow"
       aria-hidden="true"
       data-preview="workbench-workflow"
@@ -263,12 +302,14 @@ export function TeamThreadStudioPreview({
 }: {
   locale: DemoLocale;
 }): JSX.Element {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   // Default to phase 2 (all 3 steps visible) for SSR and reduced-motion readability.
-  const phase = usePreviewCycle(3, 2600, 2);
+  const phase = usePreviewCycle(3, 2600, 2, stageRef);
   const zh = locale === 'zh-CN';
 
   return (
     <div
+      ref={stageRef}
       className="cb-preview-stage cb-preview-collab"
       aria-hidden="true"
       data-preview="team-thread"
@@ -409,12 +450,14 @@ export function AccountPoolStudioPreview({
 }: {
   locale: DemoLocale;
 }): JSX.Element {
-  const cycle = usePreviewCycle(2, 3200, 0);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const cycle = usePreviewCycle(2, 3200, 0, stageRef);
   const zh = locale === 'zh-CN';
   const borrowGranted = cycle === 1;
 
   return (
     <div
+      ref={stageRef}
       className="cb-preview-stage cb-preview-pool"
       aria-hidden="true"
       data-preview="account-pool"
@@ -552,13 +595,15 @@ export function MailGateStudioPreview({
 }: {
   locale: DemoLocale;
 }): JSX.Element {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   // Default to phase 1 (Confirm & policy) for SSR and reduced-motion readability.
-  const phase = usePreviewCycle(3, 2800, 1);
+  const phase = usePreviewCycle(3, 2800, 1, stageRef);
   const zh = locale === 'zh-CN';
   const isReleased = phase === 2;
 
   return (
     <div
+      ref={stageRef}
       className="cb-preview-stage cb-preview-gate"
       aria-hidden="true"
       data-preview="mail-gate"

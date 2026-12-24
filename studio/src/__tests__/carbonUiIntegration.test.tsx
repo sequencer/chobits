@@ -5,6 +5,8 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('../features/editor/MonacoSurface', () => ({
   listEditorLanguages: () => [{ id: 'typescript', name: 'TypeScript' }],
   MonacoSurface: () => <div data-surface="monaco-mock" />,
+}));
+vi.mock('../features/editor/MonacoCompareSurface', () => ({
   MonacoCompareSurface: () => <div data-surface="monaco-compare-mock" />,
 }));
 

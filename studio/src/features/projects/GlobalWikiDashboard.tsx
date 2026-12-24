@@ -17,6 +17,8 @@ import type { Project } from '../../types/models';
 import '../../styles/carbon-page-header.scss';
 import '../../styles/carbon-productive-card.scss';
 import '../dashboard/dashboard.scss';
+import '../../lib/carbonSetup';
+import '../../styles/carbon-empty-states.scss';
 
 
 type CarbonTagType = 'blue' | 'purple' | 'teal' | 'warm-gray';

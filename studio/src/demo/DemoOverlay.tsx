@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useState, type JSX } from 'react';
-import {
-  Button, Column, ComposedModal, Grid, InlineNotification, Layer, ModalBody,
-  ModalFooter, ModalHeader, Theme, Tile,
-} from '@carbon/react';
+import { lazy, Suspense, useCallback, useEffect, useState, type JSX } from 'react';
+import { Button, Theme } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../components/FastCarbon';
-import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, Compass, Launch, Play, Renew, ViewOff } from '@carbon/icons-react';
+import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, Compass, Play, Renew, ViewOff } from '@carbon/icons-react';
 import { buildStudioUrl, parseStudioLocation, type StudioUrlState } from '../lib/studioRouter';
 import { DEMO_CATALOG, type DemoLocale, type DemoScenarioCopy } from './demoMessages';
 import type { DemoInspectorSnapshot, DemoVirtualServer } from './virtualServer';
 import './demo.scss';
+
+const DemoTourModal = lazy(() =>
+  import('./DemoTourModal').then((m) => ({ default: m.DemoTourModal })),
+);
 
 export type DemoEmbedCommand =
   | { type: 'chobits-demo:scenario'; scenarioId: DemoScenarioCopy['id'] }
@@ -111,8 +112,20 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
     return Boolean(p && (p.get('demo_ui') === '0' || p.get('embed') === '1'));
   });
   const [expanded, setExpanded] = useState(true);
-  const [tourOpen, setTourOpen] = useState(shouldOpenTourInitially);
+  const [tourOpen, setTourOpen] = useState(false);
   const [activeScenarioIdx, setActiveScenarioIdx] = useState(0);
+
+  useEffect(() => {
+    if (!shouldOpenTourInitially() || typeof window === 'undefined') return undefined;
+    let timer: number | null = null;
+    const raf = window.requestAnimationFrame(() => {
+      timer = window.setTimeout(() => setTourOpen(true), 0);
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, []);
 
   useEffect(() => server.subscribeState(setSnap), [server]);
 
@@ -231,11 +244,6 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
   if (hidden) return null;
 
   const sceneStepCounter = `${String(activeScenarioIdx + 1).padStart(2, '0')} / ${String(scenarios.length).padStart(2, '0')}`;
-  const pillars: [number, string, string][] = [
-    [5, copy.pillar1Title, copy.pillar1Body],
-    [5, copy.pillar2Title, copy.pillar2Body],
-    [6, copy.pillar3Title, copy.pillar3Body],
-  ];
 
   return (
     <>
@@ -285,78 +293,17 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
         </aside>
       </Theme>
 
-      {tourOpen && (
-        <Theme theme={hostTheme}>
-          <ComposedModal open size="lg" onClose={closeTour}>
-            <ModalHeader label={copy.modalLabel} title={copy.modalTitle} closeModal={closeTour} />
-          <ModalBody>
-            <div className="cb-demo-tour-body">
-              <div className="cb-demo-tour-lead">
-                <p className="cb-demo-tour-subtitle">{copy.modalSubtitle}</p>
-                <div className="cb-demo-tour-tags">
-                  <Tag type="purple">{copy.modalTagZeroSetup}</Tag>
-                  <Tag type="blue">{copy.modalTagTopology}</Tag>
-                  <Tag type="teal">{copy.modalTagHarnesses}</Tag>
-                  <Button kind="ghost" size="sm" onClick={toggleLocale}>{copy.pillLangToggle}</Button>
-                </div>
-              </div>
-
-              <div className="cb-demo-section-block">
-                <h3 className="cb-demo-section-heading">{copy.pillarsHeading}</h3>
-                <Grid narrow>
-                  {pillars.map(([lg, title, body]) => (
-                    <Column key={title} sm={4} md={8} lg={lg} className="cb-demo-grid-col">
-                      <Layer withBackground>
-                        <Tile className="cb-demo-pillar-tile">
-                          <h4 className="cb-demo-pillar-title">{title}</h4>
-                          <p className="cb-demo-pillar-text">{body}</p>
-                        </Tile>
-                      </Layer>
-                    </Column>
-                  ))}
-                </Grid>
-              </div>
-
-              <div className="cb-demo-section-block">
-                <h3 className="cb-demo-section-heading">{copy.scenariosHeading}</h3>
-                <p className="cb-demo-section-sub">{copy.scenariosSubheading}</p>
-                <Grid narrow>
-                  {scenarios.map((scenario) => (
-                    <Column key={scenario.id} sm={4} md={4} lg={8} className="cb-demo-grid-col">
-                      <Layer withBackground>
-                        <Tile className="cb-demo-scenario-tile">
-                          <div className="cb-demo-scenario-top">
-                            <div className="cb-demo-scenario-head">
-                              <h4 className="cb-demo-scenario-title">{scenario.title}</h4>
-                              <Tag size="sm" type={scenario.badgeType}>{scenario.badge}</Tag>
-                            </div>
-                            <p className="cb-demo-scenario-desc">{scenario.summary}</p>
-                            <p className="cb-demo-scenario-try"><strong>{copy.scenarioTryLabel}</strong> {scenario.tryHint}</p>
-                          </div>
-                          <div className="cb-demo-scenario-footer">
-                            <Button kind="tertiary" size="sm" renderIcon={Launch} onClick={() => activateScenario(scenario.id)}>
-                              {copy.scenarioLaunchBtn}
-                            </Button>
-                          </div>
-                        </Tile>
-                      </Layer>
-                    </Column>
-                  ))}
-                </Grid>
-              </div>
-
-              <InlineNotification kind="info" lowContrast hideCloseButton title={copy.designerNoteTitle} subtitle={copy.designerNoteBody} />
-            </div>
-          </ModalBody>
-            <ModalFooter>
-              <Button kind="secondary" onClick={closeTour}>{copy.modalCloseBtn}</Button>
-              <Button kind="primary" data-modal-primary-focus renderIcon={Play} onClick={() => activateScenario(scenarios[0]!.id)}>
-                {copy.modalStartTourBtn}
-              </Button>
-            </ModalFooter>
-          </ComposedModal>
-        </Theme>
-      )}
+      <Suspense fallback={null}>
+        {tourOpen && (
+          <DemoTourModal
+            hostTheme={hostTheme}
+            copy={copy}
+            onClose={closeTour}
+            onToggleLocale={toggleLocale}
+            onActivateScenario={activateScenario}
+          />
+        )}
+      </Suspense>
     </>
   );
 }

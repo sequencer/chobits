@@ -34,6 +34,8 @@ import type {
   ComposerQuoteItem, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem, TimelineFilter,
 } from '../../types/models';
 import { MailGateHoldCard } from './MailGateHoldCard';
+import '../../styles/carbon-inline-loading.scss';
+import '../../styles/carbon-tabs.scss';
 import './thread.scss';
 
 export interface ThreadTimelineProps { thread: Thread; }
@@ -83,39 +85,22 @@ interface ViewportTurnSlotProps {
   loading: boolean;
   estimatedHeight: number;
   registerSlot: (postKey: string, el: HTMLElement | null) => void;
-  onMeasureHeight: (postKey: string, height: number) => void;
   children: ReactNode;
 }
 
 const ViewportTurnSlot = memo(function ViewportTurnSlot({
   postKey, seq, turnClass, isSameSpeaker, hydrated, loading, estimatedHeight,
-  registerSlot, onMeasureHeight, children,
+  registerSlot, children,
 }: ViewportTurnSlotProps) {
-  const slotRef = useRef<HTMLDivElement | null>(null);
   const hadPlaceholderRef = useRef(!hydrated);
   if (!hydrated) hadPlaceholderRef.current = true;
 
   const setRef = useCallback(
     (el: HTMLDivElement | null) => {
-      slotRef.current = el;
       registerSlot(postKey, el);
     },
     [postKey, registerSlot],
   );
-
-  useEffect(() => {
-    if (!hydrated || !slotRef.current) return;
-    const node = slotRef.current;
-    const h = node.offsetHeight;
-    if (h > 0) onMeasureHeight(postKey, h);
-    if (typeof ResizeObserver === 'undefined') return undefined;
-    const ro = new ResizeObserver((entries) => {
-      const nextH = entries[0]?.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight;
-      if (nextH > 0) onMeasureHeight(postKey, Math.round(nextH));
-    });
-    ro.observe(node);
-    return () => ro.disconnect();
-  }, [hydrated, onMeasureHeight, postKey]);
 
   if (hydrated) {
     return (
@@ -536,6 +521,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const measuredHeightsRef = useRef<Map<string, number>>(new Map());
   const loadObserverRef = useRef<IntersectionObserver | null>(null);
   const evictObserverRef = useRef<IntersectionObserver | null>(null);
+  const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const hydrationQueueRef = useRef<Set<string>>(new Set());
   const hydrationRafRef = useRef<number | null>(null);
   const foldSentinelRef = useRef<HTMLDivElement | null>(null);
@@ -670,29 +656,40 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     hydrationRafRef.current = window.requestAnimationFrame(drain);
   }, []);
 
-  const handleMeasureHeight = useCallback((postKey: string, height: number) => {
-    measuredHeightsRef.current.set(postKey, height);
-  }, []);
-
   const registerSlot = useCallback((postKey: string, el: HTMLElement | null) => {
     const prev = slotElementsRef.current.get(postKey);
     if (prev && prev !== el) {
       loadObserverRef.current?.unobserve(prev);
       evictObserverRef.current?.unobserve(prev);
+      resizeObserverRef.current?.unobserve(prev);
     }
     if (el) {
       slotElementsRef.current.set(postKey, el);
       loadObserverRef.current?.observe(el);
       evictObserverRef.current?.observe(el);
+      if (el.dataset.lazyState === 'hydrated') resizeObserverRef.current?.observe(el);
     } else {
       slotElementsRef.current.delete(postKey);
     }
   }, []);
 
-  // Single shared IntersectionObserver pair for the viewport slice window
+  // Single shared IntersectionObserver pair + shared ResizeObserver for the viewport slice window
   useEffect(() => {
     if (!CAN_OBSERVE_VIEWPORT || !shouldVirtualize) return undefined;
     const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+
+    const resizeObs = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const el = entry.target as HTMLElement;
+            if (el.dataset.lazyState !== 'hydrated') continue;
+            const key = el.dataset.lazyTurnKey;
+            if (!key) continue;
+            const nextH = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+            if (nextH > 0) measuredHeightsRef.current.set(key, Math.round(nextH));
+          }
+        })
+      : null;
 
     const loadObs = new IntersectionObserver(
       (entries) => {
@@ -754,18 +751,32 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
 
     loadObserverRef.current = loadObs;
     evictObserverRef.current = evictObs;
+    resizeObserverRef.current = resizeObs;
     for (const el of slotElementsRef.current.values()) {
       loadObs.observe(el);
       evictObs.observe(el);
+      if (el.dataset.lazyState === 'hydrated') resizeObs?.observe(el);
     }
 
     return () => {
       loadObs.disconnect();
       evictObs.disconnect();
+      resizeObs?.disconnect();
       if (loadObserverRef.current === loadObs) loadObserverRef.current = null;
       if (evictObserverRef.current === evictObs) evictObserverRef.current = null;
+      if (resizeObserverRef.current === resizeObs) resizeObserverRef.current = null;
     };
   }, [scheduleHydrationDrain, shouldVirtualize, thread.id]);
+
+  // Keep shared ResizeObserver synced with newly hydrated slots.
+  useEffect(() => {
+    const resizeObs = resizeObserverRef.current;
+    if (!resizeObs || !shouldVirtualize) return;
+    for (const el of slotElementsRef.current.values()) {
+      if (el.dataset.lazyState === 'hydrated') resizeObs.observe(el);
+      else resizeObs.unobserve(el);
+    }
+  }, [alwaysHydratedKeys, hydratedKeys, shouldVirtualize]);
 
   // Preserve reading position when earlier folded turns are prepended
   useIsomorphicLayoutEffect(() => {
@@ -899,12 +910,17 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     };
     const onMouseUp = (e: MouseEvent) => { if (!(e.target as HTMLElement | null)?.closest('[data-selection-quote-btn="true"]')) window.setTimeout(updateSel, 0); };
     const onKeyUp = () => window.setTimeout(updateSel, 0);
-    const onScroll = () => setSelectionQuote(null);
     document.addEventListener('mouseup', onMouseUp);
     document.addEventListener('keyup', onKeyUp);
-    window.addEventListener('scroll', onScroll, true);
-    return () => { document.removeEventListener('mouseup', onMouseUp); document.removeEventListener('keyup', onKeyUp); window.removeEventListener('scroll', onScroll, true); };
+    return () => { document.removeEventListener('mouseup', onMouseUp); document.removeEventListener('keyup', onKeyUp); };
   }, [canTalk]);
+
+  useEffect(() => {
+    if (!selectionQuote) return undefined;
+    const onScroll = () => setSelectionQuote(null);
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    return () => window.removeEventListener('scroll', onScroll, true);
+  }, [selectionQuote]);
 
   const commitQuote = useCallback(
     (post: ThreadPostItem, displayBody: string, explicitText?: string, closeChain = false) => {
@@ -1108,7 +1124,6 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
                   loading={isLoading}
                   estimatedHeight={estimatedHeight}
                   registerSlot={registerSlot}
-                  onMeasureHeight={handleMeasureHeight}
                 >
                   {turnNode}
                 </ViewportTurnSlot>

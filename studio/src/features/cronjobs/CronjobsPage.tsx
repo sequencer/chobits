@@ -2,11 +2,12 @@ import { memo, useCallback, useState, type ComponentProps } from 'react';
 import {
   Button, Column, Grid, InlineNotification, Layer,
   StructuredListBody, StructuredListCell, StructuredListHead, StructuredListRow, StructuredListWrapper,
-  Tab, TabList, Tabs, Tile, Toggle, preview__IconIndicator as IconIndicator,
+  Tile, Toggle, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
-import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
+import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, ArrowRight, Edit, EventSchedule, Flash, Play, RecentlyViewed, Renew, TrashCan, Webhook } from '@carbon/icons-react';
 import { NoDataEmptyState, PageHeader } from '@carbon/ibm-products';
+import '../../lib/carbonSetup';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
@@ -14,8 +15,11 @@ import { CRONJOB_MESSAGES } from '../../i18n/cronjobMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatLocalDateTime } from '../../lib/localTime';
 import type { Cronjob, CronjobRun } from '../../types/models';
+import '../../styles/carbon-empty-states.scss';
+import '../../styles/carbon-form-controls.scss';
 import '../../styles/carbon-page-header.scss';
 import '../../styles/carbon-structured-list.scss';
+import '../../styles/carbon-tabs.scss';
 import '../dashboard/dashboard.scss';
 import './cronjobs.scss';
 
@@ -287,13 +291,16 @@ export const CronjobsPage = memo(function CronjobsPage() {
       <div className="cb-page-body">
         <Grid fullWidth>
           <Column sm={4} md={8} lg={16}>
-            <Tabs selectedIndex={filterTab} onChange={({ selectedIndex }) => setFilterTab(selectedIndex)}>
-              <TabList aria-label={t('pageTitle')}>
-                <Tab>{t('tabAll')} ({cronjobs.length})</Tab>
-                <Tab>{t('tabCron')} ({cronCount})</Tab>
-                <Tab>{t('tabUrlPoll')} ({pollCount})</Tab>
-              </TabList>
-            </Tabs>
+            <FastTabs
+              selectedIndex={filterTab}
+              onChange={({ selectedIndex }) => setFilterTab(selectedIndex)}
+              ariaLabel={t('pageTitle')}
+              tabs={[
+                `${t('tabAll')} (${cronjobs.length})`,
+                `${t('tabCron')} (${cronCount})`,
+                `${t('tabUrlPoll')} (${pollCount})`,
+              ]}
+            />
           </Column>
         </Grid>
 

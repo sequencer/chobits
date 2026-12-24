@@ -23,6 +23,7 @@ import type { IconIndicatorKind } from './ActivityReplay';
 import '../../styles/carbon-accordion.scss';
 import './workbench.scss';
 import '../cronjobs/cronjobs.scss';
+import '../../styles/carbon-form-controls.scss';
 
 
 export interface ThreadInfoSidebarProps { thread: Thread }

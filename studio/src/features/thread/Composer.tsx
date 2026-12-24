@@ -4,9 +4,9 @@ import {
 } from 'react';
 import {
   Button, DismissibleTag, InlineNotification, Layer,
-  OperationalTag, Popover, PopoverContent,
+  Popover, PopoverContent,
 } from '@carbon/react';
-import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
+import { FastIconButton as IconButton, FastOperationalTag as OperationalTag, FastTag as Tag } from '../../components/FastCarbon';
 import {
   Add, At, Attachment as AttachmentIcon, Checkmark, Close, Flash,
   Locked, NotificationOff, Quotes, Return, SendAlt,
@@ -28,6 +28,7 @@ import { findBlockIndexAtOffset, replaceBlockInDraft, splitMarkdownBlocks } from
 import { MarkdownBody } from '../../lib/markdownRenderer';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
 import type { Attachment, ComposerQuoteItem, Thread, ThreadPostItem, WakeEntry, WorkspaceFile } from '../../types/models';
+import '../../styles/carbon-tooltip.scss';
 import './thread.scss';
 
 export interface ComposerProps { thread: Thread; }

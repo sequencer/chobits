@@ -11,6 +11,7 @@ import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { UNCATEGORIZED_PROJECT_ID, type Thread } from '../../types/models';
 import './thread.scss';
+import '../../styles/carbon-breadcrumb.scss';
 
 export interface ThreadHeaderProps {
   thread: Thread;

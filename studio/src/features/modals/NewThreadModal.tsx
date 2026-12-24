@@ -9,6 +9,7 @@ import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { prettifyComposerChange, replaceAgentMentionHandles } from '../../lib/identityPrettifier';
 import './modals.scss';
+import '../../styles/carbon-modal.scss';
 
 const NewThreadModalBody = memo(function NewThreadModalBody() {
   const { tc } = useI18n();

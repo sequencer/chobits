@@ -11,7 +11,6 @@ import {
   Tile,
 } from '@carbon/react';
 import { Close } from '@carbon/icons-react';
-import { NoDataEmptyState } from '@carbon/ibm-products';
 import { StudioProvider } from './api/studioStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from './api/studioContext';
 import { I18nProvider, useI18n, useSliceT } from './i18n';
@@ -30,6 +29,9 @@ import {
 } from './lib/panelSizing';
 import { isUncategorizedProjectId } from './types/models';
 
+const LazyNoDataEmptyState = lazy(() =>
+  import('./components/CarbonEmptyState').then((m) => ({ default: m.NoDataEmptyState })),
+);
 const ArchivedThreadsModal = lazy(() =>
   import('./components/ArchivedThreadsModal').then((m) => ({ default: m.ArchivedThreadsModal })),
 );
@@ -483,11 +485,13 @@ function StudioShell(): JSX.Element {
                           <ThreadTimeline thread={activeThread} />
                         </>
                       ) : (
-                        <NoDataEmptyState
-                          size="sm"
-                          illustrationTheme={theme === 'dark' ? 'dark' : 'light'}
-                          title={tc('emptySelectThread')}
-                        />
+                        <Suspense fallback={null}>
+                          <LazyNoDataEmptyState
+                            size="sm"
+                            illustrationTheme={theme === 'dark' ? 'dark' : 'light'}
+                            title={tc('emptySelectThread')}
+                          />
+                        </Suspense>
                       )}
                     </div>
                   </div>

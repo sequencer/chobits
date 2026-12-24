@@ -16,6 +16,8 @@ import type { SlotExternalPolicy, SlotHealth, SlotLocalPolicy, WorkerAccountSlot
 import { CarbonQuotaMeter } from './CarbonCharts';
 import { IdentityBadge } from './IdentityBadge';
 import '../features/modals/modals.scss';
+import '../styles/carbon-form-controls.scss';
+import '../styles/carbon-tooltip.scss';
 
 export interface OpenWorkerLoginRequest {
   workerAddress: string;

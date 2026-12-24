@@ -1,10 +1,11 @@
 import { lazy, memo, Suspense, useMemo, useState, type JSX, type ReactNode } from 'react';
 import {
-  Button, DismissibleTag, Layer, Search, Select, SelectItem, Tab, TabList,
-  Tabs, Tile, Toggle, preview__IconIndicator as IconIndicator,
+  Button, DismissibleTag, Layer, Search, Select, SelectItem,
+  Tile, Toggle, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
-import { FastTag as Tag } from './FastCarbon';
+import { FastTabs, FastTag as Tag } from './FastCarbon';
 import { Tearsheet } from '@carbon/ibm-products';
+import '../lib/carbonSetup';
 import { Chat, Share } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { getSameSiteShareTargetsHelper } from '../api/studioStore';
@@ -21,7 +22,10 @@ const WebCliLoginModal = lazy(() =>
   import('./WebCliLoginModal').then((m) => ({ default: m.WebCliLoginModal })),
 );
 import { WorkerAccountsSection, type OpenWorkerLoginRequest } from './WorkerAccountsSection';
+import '../styles/carbon-form-controls.scss';
+import '../styles/carbon-tabs.scss';
 import '../styles/carbon-tearsheet.scss';
+import '../styles/carbon-tooltip.scss';
 import '../features/modals/modals.scss';
 
 
@@ -203,15 +207,18 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
         description={`${sites.length} ${t('sitesHeading')} · ${workerAccountCount} ${t('workerAccountsHeading')} · ${teamCount} ${t('teamsHeading')} · ${identities.length} ${t('humansHeading')} / ${t('agentsHeading')}`}
         headerActions={isViewingThread && canTalkInThread ? <Button kind="tertiary" size="sm" renderIcon={Chat} onClick={() => openAndFocusComposer()}>{t('openComposer')}</Button> : undefined}
         navigation={
-          <Tabs selectedIndex={activeTab} onChange={({ selectedIndex }) => setActiveTab(selectedIndex)}>
-            <TabList aria-label={t('directoryAriaLabel')}>
-              <Tab>{`${t('directoryAriaLabel')} (${identities.length})`}</Tab>
-              <Tab>{`${t('sitesHeading')} (${sites.length})`}</Tab>
-              <Tab>{`${t('workerAccountsHeading')} (${workerAccountCount})`}</Tab>
-              <Tab>{`${t('teamsHeading')} (${teamCount})`}</Tab>
-              <Tab>{`${t('humansHeading')} & ${t('agentsHeading')}`}</Tab>
-            </TabList>
-          </Tabs>
+          <FastTabs
+            selectedIndex={activeTab}
+            onChange={({ selectedIndex }) => setActiveTab(selectedIndex)}
+            ariaLabel={t('directoryAriaLabel')}
+            tabs={[
+              `${t('directoryAriaLabel')} (${identities.length})`,
+              `${t('sitesHeading')} (${sites.length})`,
+              `${t('workerAccountsHeading')} (${workerAccountCount})`,
+              `${t('teamsHeading')} (${teamCount})`,
+              `${t('humansHeading')} & ${t('agentsHeading')}`,
+            ]}
+          />
         }
       >
         <div className="cb-dir-body">

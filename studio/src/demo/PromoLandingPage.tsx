@@ -1,7 +1,6 @@
 import { useCallback, useState, type JSX } from 'react';
 import {
   Button,
-  CodeSnippet,
   Column,
   Content,
   GlobalTheme,
@@ -13,7 +12,7 @@ import {
   HeaderNavigation,
   Theme,
 } from '@carbon/react';
-import { FastHeaderGlobalAction as HeaderGlobalAction } from '../components/FastCarbon';
+import { FastCodeSnippet as CodeSnippet, FastHeaderGlobalAction as HeaderGlobalAction } from '../components/FastCarbon';
 import { ArrowDown, ArrowRight, Asleep, Launch, Light } from '@carbon/icons-react';
 import type { DemoLocale, DemoScenarioCopy } from './demoMessages';
 import {

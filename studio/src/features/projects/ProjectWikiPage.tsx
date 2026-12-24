@@ -19,6 +19,11 @@ import { formatLocalDateTime } from '../../lib/localTime';
 import { PANEL_SIZE_BOUNDS } from '../../lib/panelSizing';
 import { groupWikiPages } from '../../lib/wikiToc';
 import '../dashboard/dashboard.scss';
+import '../../lib/carbonSetup';
+import '../../styles/carbon-breadcrumb.scss';
+import '../../styles/carbon-empty-states.scss';
+import '../../styles/carbon-form-controls.scss';
+import '../../styles/carbon-tabs.scss';
 
 export interface ProjectWikiPageProps {
 

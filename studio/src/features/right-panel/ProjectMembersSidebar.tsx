@@ -14,6 +14,7 @@ import { formatLocalDate } from '../../lib/localTime';
 import { InlineMentionText } from '../../lib/inlineMention';
 import type { Project, ProjectPermission, ProjectWikiPage } from '../../types/models';
 import './workbench.scss';
+import '../../styles/carbon-form-controls.scss';
 
 export interface ProjectMembersSidebarProps { project: Project }
 

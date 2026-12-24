@@ -12,6 +12,7 @@ import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { formatLocalTime } from '../../lib/localTime';
 import '../../styles/carbon-accordion.scss';
 import './workbench.scss';
+import '../../styles/carbon-inline-loading.scss';
 
 
 export type IconIndicatorKind = ComponentProps<typeof IconIndicator>['kind'];

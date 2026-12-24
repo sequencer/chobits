@@ -62,6 +62,11 @@ export function grammars(): { id: string; name: string }[] {
   return bundledLanguagesInfo.map(({ id, name }) => ({ id, name }));
 }
 
+/** Sorted list of language options including plaintext for editor pickers. */
+export function listEditorLanguages(): { id: string; name: string }[] {
+  return [{ id: 'plaintext', name: 'Plain text' }, ...grammars()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
 /** Shiki highlighter instance preloaded with light & dark GitHub themes. */
 export function loadThemes() {
   return getHighlighter();

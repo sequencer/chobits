@@ -1,4 +1,4 @@
-import type { JSX } from 'react';
+import { useEffect, useRef, useState, type JSX, type RefObject } from 'react';
 
 export type PromoSvgDiagramId = 'federation';
 
@@ -8,6 +8,46 @@ export type PromoDiagramId =
   | 'pool'
   | 'gate'
   | PromoSvgDiagramId;
+
+function useDiagramActive(svgRef: RefObject<SVGSVGElement | null>): boolean {
+  const [active, setActive] = useState(true);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    let inView = typeof IntersectionObserver === 'undefined';
+
+    const sync = () => {
+      const visible = typeof document === 'undefined' || !document.hidden;
+      setActive(inView && visible);
+    };
+
+    let obs: IntersectionObserver | null = null;
+    if (svgRef.current && typeof IntersectionObserver !== 'undefined') {
+      obs = new IntersectionObserver(
+        (entries) => {
+          inView = entries.some((e) => e.isIntersecting);
+          sync();
+        },
+        { threshold: 0.05 },
+      );
+      obs.observe(svgRef.current);
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', sync);
+    }
+    sync();
+
+    return () => {
+      obs?.disconnect();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', sync);
+      }
+    };
+  }, [svgRef]);
+
+  return active;
+}
 
 function GridPattern({ id, size = 20 }: { id: string; size?: number }): JSX.Element {
   return (
@@ -33,9 +73,13 @@ function Crosshair({ x, y, r = 5 }: { x: number; y: number; r?: number }): JSX.E
 }
 
 export function HeroPosterDiagram(): JSX.Element {
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const active = useDiagramActive(svgRef);
+
   return (
     <svg
-      className="cb-diagram-svg cb-diagram-hero"
+      ref={svgRef}
+      className={`cb-diagram-svg cb-diagram-hero${active ? '' : ' is-paused'}`}
       viewBox="0 0 480 440"
       role="img"
       aria-hidden="true"
@@ -70,10 +114,10 @@ export function HeroPosterDiagram(): JSX.Element {
       <line x1="140" y1="120" x2="140" y2="320" className="cb-diag-stroke-strong" />
       <line x1="140" y1="220" x2="206" y2="220" className="cb-diag-stroke-strong" />
 
-      {/* Animated orthogonal pulses into gate */}
-      <path d="M 60 120 H 140 V 220 H 206" className="cb-diag-pulse cb-diag-pulse--a" fill="none" />
-      <path d="M 60 220 H 206" className="cb-diag-pulse cb-diag-pulse--b" fill="none" />
-      <path d="M 60 320 H 140 V 220 H 206" className="cb-diag-pulse cb-diag-pulse--c" fill="none" />
+      {/* GPU-composited orthogonal pulse packets into gate */}
+      <rect x="-7" y="-2" width="14" height="4" rx="2" className="cb-diag-pulse cb-diag-pulse--a" />
+      <rect x="-7" y="-2" width="14" height="4" rx="2" className="cb-diag-pulse cb-diag-pulse--b" />
+      <rect x="-7" y="-2" width="14" height="4" rx="2" className="cb-diag-pulse cb-diag-pulse--c" />
 
       {/* Left harness terminal blocks */}
       <rect x="44" y="108" width="24" height="24" className="cb-diag-fill-layer" />
@@ -104,8 +148,8 @@ export function HeroPosterDiagram(): JSX.Element {
       <line x1="320" y1="140" x2="360" y2="140" className="cb-diag-stroke-strong" />
       <line x1="320" y1="300" x2="360" y2="300" className="cb-diag-stroke-strong" />
 
-      <path d="M 274 220 H 320 V 140 H 360" className="cb-diag-pulse cb-diag-pulse--out-a" fill="none" />
-      <path d="M 274 220 H 320 V 300 H 360" className="cb-diag-pulse cb-diag-pulse--out-b" fill="none" />
+      <rect x="-7" y="-2" width="14" height="4" rx="2" className="cb-diag-pulse cb-diag-pulse--out-a" />
+      <rect x="-7" y="-2" width="14" height="4" rx="2" className="cb-diag-pulse cb-diag-pulse--out-b" />
 
       {/* Paired site modules */}
       <g>
@@ -136,8 +180,17 @@ export function HeroPosterDiagram(): JSX.Element {
 }
 
 function FederationDiagram(): JSX.Element {
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const active = useDiagramActive(svgRef);
+
   return (
-    <svg className="cb-diagram-svg" viewBox="0 0 560 220" role="img" aria-hidden="true">
+    <svg
+      ref={svgRef}
+      className={`cb-diagram-svg${active ? '' : ' is-paused'}`}
+      viewBox="0 0 560 220"
+      role="img"
+      aria-hidden="true"
+    >
       <GridPattern id="cb-grid-federation" size={20} />
       <rect x="0" y="0" width="560" height="220" fill="url(#cb-grid-federation)" />
 
@@ -146,10 +199,10 @@ function FederationDiagram(): JSX.Element {
       <path d="M 340 110 H 410" className="cb-diag-stroke-strong" fill="none" />
       <path d="M 90 60 V 30 H 470 V 60" className="cb-diag-stroke-subtle" fill="none" />
 
-      {/* Animated bidirectional envelope ticks */}
-      <path d="M 150 110 H 220" className="cb-diag-pulse cb-diag-pulse--short" fill="none" />
-      <path d="M 410 110 H 340" className="cb-diag-pulse cb-diag-pulse--short-rev" fill="none" />
-      <path d="M 90 60 V 30 H 470 V 60" className="cb-diag-pulse cb-diag-pulse--fed-top" fill="none" />
+      {/* GPU-composited bidirectional envelope packets */}
+      <rect x="-7" y="-2" width="14" height="4" rx="2" className="cb-diag-pulse cb-diag-pulse--short" />
+      <rect x="-7" y="-2" width="14" height="4" rx="2" className="cb-diag-pulse cb-diag-pulse--short-rev" />
+      <rect x="-8" y="-2" width="16" height="4" rx="2" className="cb-diag-pulse cb-diag-pulse--fed-top" />
 
       <text x="264" y="24" className="cb-diag-label">mTLS</text>
       <text x="170" y="102" className="cb-diag-label">mTLS</text>

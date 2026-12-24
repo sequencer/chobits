@@ -24,6 +24,9 @@ import type {
 } from '../types/models';
 import '../styles/carbon-progress-indicator.scss';
 import '../features/modals/modals.scss';
+import '../styles/carbon-form-controls.scss';
+import '../styles/carbon-modal.scss';
+import '../styles/carbon-tooltip.scss';
 
 export {
   formatHarnessDisplayName,

@@ -2,15 +2,16 @@ import { memo, useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
   Button, Column, Grid, InlineNotification, Layer, Modal, PasswordInput, RadioTile,
   Select, SelectItem, StructuredListBody, StructuredListCell, StructuredListHead,
-  StructuredListRow, StructuredListWrapper, Tab, TabList, TabPanel, TabPanels,
+  StructuredListRow, StructuredListWrapper,
   Table, TableBody, TableCell, TableContainer, TableExpandHeader, TableExpandRow,
   TableExpandedRow, TableHead, TableHeader, TableRow, TableToolbar, TableToolbarContent,
-  TableToolbarSearch, Tabs, TextArea, TextInput, Tile, TileGroup,
+  TableToolbarSearch, TextArea, TextInput, Tile, TileGroup,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
-import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
+import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
 import { NoDataEmptyState, PageHeader } from '@carbon/ibm-products';
+import '../../lib/carbonSetup';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
@@ -22,8 +23,13 @@ import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identity
 import { formatLocalDateTime } from '../../lib/localTime';
 import type { ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretLease, UserSecret } from '../../types/models';
 import '../../styles/carbon-data-table.scss';
+import '../../styles/carbon-empty-states.scss';
+import '../../styles/carbon-form-controls.scss';
+import '../../styles/carbon-modal.scss';
 import '../../styles/carbon-page-header.scss';
 import '../../styles/carbon-structured-list.scss';
+import '../../styles/carbon-tabs.scss';
+import '../../styles/carbon-tooltip.scss';
 import '../dashboard/dashboard.scss';
 
 type ShellKey = keyof (typeof SHELL_MESSAGES)['en'];
@@ -208,23 +214,27 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
         subtitle={<span className="cb-inline-flex"><span>{t('settingsSubtitlePrefix')}</span><IdentityBadge address={viewer} alwaysFull /></span>}
       />
 
-      <Tabs selectedIndex={selectedTabIndex} onChange={({ selectedIndex }) => openUserSettings(SETTINGS_SECTIONS[selectedIndex] ?? 'general')}>
-        <div className="cb-settings-tabs-bar">
-          <Grid fullWidth>
-            <Column sm={4} md={8} lg={16}>
-              <TabList aria-label={t('settingsTitle')}>
-                <Tab>{t('settingsTabGeneral')}</Tab>
-                <Tab>{t('settingsTabSecrets')}{secrets.length > 0 ? ` (${secrets.length})` : ''}</Tab>
-                <Tab>{t('settingsTabResources')}{myShares.length > 0 ? ` (${myShares.length})` : ''}</Tab>
-                <Tab>{t('settingsTabApprovals')}{sortedApprovals.length > 0 ? ` (${sortedApprovals.length})` : ''}</Tab>
-              </TabList>
-            </Column>
-          </Grid>
-        </div>
+      <div className="cb-settings-tabs-bar">
+        <Grid fullWidth>
+          <Column sm={4} md={8} lg={16}>
+            <FastTabs
+              selectedIndex={selectedTabIndex}
+              onChange={({ selectedIndex }) => openUserSettings(SETTINGS_SECTIONS[selectedIndex] ?? 'general')}
+              ariaLabel={t('settingsTitle')}
+              tabs={[
+                t('settingsTabGeneral'),
+                `${t('settingsTabSecrets')}${secrets.length > 0 ? ` (${secrets.length})` : ''}`,
+                `${t('settingsTabResources')}${myShares.length > 0 ? ` (${myShares.length})` : ''}`,
+                `${t('settingsTabApprovals')}${sortedApprovals.length > 0 ? ` (${sortedApprovals.length})` : ''}`,
+              ]}
+            />
+          </Column>
+        </Grid>
+      </div>
 
-        <TabPanels>
-          <TabPanel className="cb-settings-tab-panel">
-            <div className="cb-settings-panel-stack">
+      <div className="cds--tab-content cb-settings-tab-panel" role="tabpanel">
+        {selectedTabIndex === 0 && (
+          <div className="cb-settings-panel-stack">
               <Grid fullWidth className="cb-grid-default">
                 <Column sm={4} md={8} lg={16}>
                   <section aria-labelledby="settings-profile-heading">
@@ -354,9 +364,9 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                 </Column>
               </Grid>
             </div>
-          </TabPanel>
+        )}
 
-          <TabPanel className="cb-settings-tab-panel">
+        {selectedTabIndex === 1 && (
             <div className="cb-settings-panel-stack">
               {secretBannerError && (
                 <Grid fullWidth className="cb-grid-default">
@@ -432,9 +442,9 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                 </Column>
               </Grid>
             </div>
-          </TabPanel>
+        )}
 
-          <TabPanel className="cb-settings-tab-panel">
+        {selectedTabIndex === 2 && (
             <div className="cb-settings-panel-stack">
               <Grid fullWidth className="cb-grid-default">
                 <Column sm={4} md={8} lg={16}>
@@ -531,9 +541,9 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                 </Column>
               </Grid>
             </div>
-          </TabPanel>
+        )}
 
-          <TabPanel className="cb-settings-tab-panel">
+        {selectedTabIndex === 3 && (
             <div className="cb-settings-panel-stack">
               <Grid fullWidth className="cb-grid-default">
                 <Column sm={4} md={8} lg={16}>
@@ -607,9 +617,8 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                 </Column>
               </Grid>
             </div>
-          </TabPanel>
-        </TabPanels>
-      </Tabs>
+        )}
+      </div>
 
       {secretModalOpen && (
         <Modal

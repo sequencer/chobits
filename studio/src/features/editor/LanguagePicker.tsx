@@ -3,6 +3,7 @@ import { Layer, Popover, PopoverContent, Search } from '@carbon/react';
 import { Checkmark } from '@carbon/icons-react';
 import { useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
+import '../../styles/carbon-popover.scss';
 
 export interface LanguageOptionInfo { id: string; name: string; }
 interface Option { id: string | undefined; name: string; }
@@ -23,24 +24,38 @@ function matching(languages: readonly LanguageOptionInfo[], query: string, autoL
 
 /** Status-bar syntax language selector backed by Shiki's bundled grammars using Carbon Popover + Search. */
 export const LanguagePicker = memo(function LanguagePicker({
-  name, chosen, languages, onChoose,
+  name, chosen, languages, loadLanguages, onChoose,
 }: {
   name: string;
   chosen: string | undefined;
   languages: () => readonly LanguageOptionInfo[];
+  loadLanguages?: () => Promise<readonly LanguageOptionInfo[]>;
   onChoose: (id: string | undefined) => void;
 }) {
   const t = useSliceT(PANEL_MESSAGES);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
+  const [loadedLangs, setLoadedLangs] = useState<readonly LanguageOptionInfo[] | null>(null);
   const listId = useId();
   const searchId = useId();
   const listRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const autoLabel = t('langAutoDetect');
-  const options = useMemo(() => (open ? matching(languages(), query, autoLabel) : []), [open, languages, query, autoLabel]);
+  const options = useMemo(
+    () => (open ? matching(loadedLangs ?? languages(), query, autoLabel) : []),
+    [open, loadedLangs, languages, query, autoLabel],
+  );
+
+  useEffect(() => {
+    if (!open || !loadLanguages || loadedLangs) return undefined;
+    let cancelled = false;
+    void loadLanguages().then((list) => {
+      if (!cancelled) setLoadedLangs(list);
+    });
+    return () => { cancelled = true; };
+  }, [open, loadLanguages, loadedLangs]);
 
   useEffect(() => { if (open) requestAnimationFrame(() => searchRef.current?.focus()); }, [open]);
   useEffect(() => { listRef.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' }); }, [active, options.length]);
@@ -62,15 +77,21 @@ export const LanguagePicker = memo(function LanguagePicker({
     else if (e.key === 'End') { e.preventDefault(); setActive(options.length - 1); }
   };
 
+  const trigger = (
+    <button
+      type="button" className="cb-status-trigger" title={t('langPickerTitle')}
+      aria-expanded={open} aria-haspopup="dialog" aria-label={`${name} (${t('langPickerTitle')})`}
+      onClick={() => setOpen((p) => { if (!p) { setQuery(''); setActive(0); } return !p; })}
+    >
+      {name}
+    </button>
+  );
+
+  if (!open) return trigger;
+
   return (
-    <Popover open={open} onRequestClose={() => setOpen(false)} align="top-end" dropShadow border>
-      <button
-        type="button" className="cb-status-trigger" title={t('langPickerTitle')}
-        aria-expanded={open} aria-haspopup="dialog" aria-label={`${name} (${t('langPickerTitle')})`}
-        onClick={() => setOpen((p) => { if (!p) { setQuery(''); setActive(0); } return !p; })}
-      >
-        {name}
-      </button>
+    <Popover open onRequestClose={() => setOpen(false)} align="top-end" dropShadow border>
+      {trigger}
       <PopoverContent>
         <Layer>
           <div className="cb-lang-picker-content">

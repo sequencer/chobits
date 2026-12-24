@@ -15,6 +15,7 @@ import {
 } from '../../lib/threadSummaryController';
 import type { Thread } from '../../types/models';
 import './thread.scss';
+import '../../styles/carbon-form-controls.scss';
 
 export interface ThreadSummaryBoxProps { thread: Thread; }
 

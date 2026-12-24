@@ -1,4 +1,3 @@
-import '../lib/carbonSetup';
 import { lazy, StrictMode, Suspense, useCallback, useState, type JSX } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles.scss';

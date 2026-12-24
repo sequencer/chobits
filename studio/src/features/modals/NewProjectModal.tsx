@@ -9,6 +9,8 @@ import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleAddress } from '../../lib/identityPrettifier';
 import type { ProjectColorKey, ProjectIconKey, ProjectPermission } from '../../types/models';
 import './modals.scss';
+import '../../styles/carbon-form-controls.scss';
+import '../../styles/carbon-modal.scss';
 
 const NewProjectModalBody = memo(function NewProjectModalBody() {
   const { tc } = useI18n();

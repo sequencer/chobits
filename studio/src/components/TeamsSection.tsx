@@ -9,6 +9,8 @@ import { formatVisibleAddress } from '../lib/identityPrettifier';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useSliceT } from '../i18n/index';
 import '../features/modals/modals.scss';
+import '../styles/carbon-form-controls.scss';
+import '../styles/carbon-tooltip.scss';
 
 export interface TeamsSectionProps {
   query: string;

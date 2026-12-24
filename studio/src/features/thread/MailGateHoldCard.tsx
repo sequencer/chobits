@@ -17,6 +17,7 @@ import {
 import { formatLocalDateTime } from '../../lib/localTime';
 import type { MailGateHold, ResourceSharePolicy, Thread } from '../../types/models';
 import './thread.scss';
+import '../../styles/carbon-form-controls.scss';
 
 export interface MailGateHoldCardProps {
   hold: MailGateHold;

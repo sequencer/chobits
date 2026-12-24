@@ -120,6 +120,76 @@ function dedupeCssAgainstBase(css: string, baseStatements: ReadonlySet<string>, 
   return kept.join('');
 }
 
+function splitCssSelectors(prelude: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < prelude.length; i++) {
+    const ch = prelude[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '(') parenDepth++;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === ',' && parenDepth === 0) {
+      const sel = prelude.slice(start, i).trim();
+      if (sel) out.push(sel);
+      start = i + 1;
+    }
+  }
+  const tail = prelude.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+const LAZY_POPOVER_SELECTOR_RE = /\.cds--(?:popover|tooltip|toggletip|definition-tooltip|definition-term)\b/;
+const KEEP_ENTRY_SELECTOR_RE = /\.cds--(?:header|btn)\b/;
+
+/**
+ * Strips transitive `.cds--popover` / `.cds--tooltip` rules pulled into
+ * `index-*.css` by `@carbon/styles/scss/components/button` (`@use '../tooltip'`)
+ * so lazy-loaded popover/tooltip/overflow-menu partials own them instead.
+ */
+function stripLazyPopoverCssFromEntry(css: string): string {
+  const kept: string[] = [];
+  for (const stmt of splitTopLevelCssStatements(css)) {
+    if (/^@(?:media|supports|layer)\b/.test(stmt)) {
+      const openIdx = stmt.indexOf('{');
+      const closeIdx = stmt.lastIndexOf('}');
+      if (openIdx !== -1 && closeIdx > openIdx) {
+        const header = stmt.slice(0, openIdx + 1);
+        const inner = stmt.slice(openIdx + 1, closeIdx);
+        const filteredInner = stripLazyPopoverCssFromEntry(inner);
+        if (filteredInner) kept.push(`${header}${filteredInner}}`);
+        continue;
+      }
+    }
+    if (stmt.startsWith('@')) {
+      kept.push(stmt);
+      continue;
+    }
+    const openIdx = stmt.indexOf('{');
+    if (openIdx === -1) {
+      kept.push(stmt);
+      continue;
+    }
+    const prelude = stmt.slice(0, openIdx).trim();
+    const selectors = splitCssSelectors(prelude);
+    if (
+      selectors.length > 0 &&
+      selectors.every((sel) => LAZY_POPOVER_SELECTOR_RE.test(sel) && !KEEP_ENTRY_SELECTOR_RE.test(sel))
+    ) {
+      continue;
+    }
+    kept.push(stmt);
+  }
+  return kept.join('');
+}
+
 function dedupeEntryCssPlugin(): Plugin {
   return {
     name: 'chobits-dedupe-entry-css',
@@ -135,6 +205,8 @@ function dedupeEntryCssPlugin(): Plugin {
       if (!entryCssFile) return;
       const entryAsset = bundle[entryCssFile];
       if (!entryAsset || entryAsset.type !== 'asset' || typeof entryAsset.source !== 'string') return;
+
+      entryAsset.source = stripLazyPopoverCssFromEntry(entryAsset.source);
 
       const baseStatements = new Set<string>();
       const collectBase = (css: string, scope = '') => {
@@ -194,7 +266,7 @@ export default defineConfig(({ mode }) => {
               },
               {
                 name: 'carbon-shared',
-                test: /[\\/]node_modules[\\/]@carbon[\\/](react|motion|icons-react)[\\/]/,
+                test: /[\\/]node_modules[\\/]@carbon[\\/](?:react[\\/]es[\\/](?:components[\\/](?:UIShell|Button|Grid|Theme|Layer|Tile|IconIndicator|Search|Form|Stack|Notification|Link|InlineNotification)|internal|prop-types)|motion|icons-react)[\\/]/,
                 minShareCount: 2,
                 priority: 30,
               },
