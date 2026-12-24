@@ -1,5 +1,6 @@
 import { memo, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { Button, Tag } from '@carbon/react';
+import { Button } from '@carbon/react';
+import { FastTag as Tag } from './FastCarbon';
 import { ArrowLeft, ArrowRight, Checkmark, Locked, Settings } from '@carbon/icons-react';
 import { useStudioActions, useStudioSelector } from '../api/studioContext';
 import { useSliceT } from '../i18n';

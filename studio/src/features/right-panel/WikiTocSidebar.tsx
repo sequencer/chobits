@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useState } from 'react';
-import { Layer, Tag, Tile } from '@carbon/react';
+import { Layer, Tile } from '@carbon/react';
+import { FastTag as Tag } from '../../components/FastCarbon';
 import { TableOfContents } from '@carbon/icons-react';
 import { shallowEqual, useStudioSelector } from '../../api/studioContext';
 import { Avatar } from '../../components/Avatar';

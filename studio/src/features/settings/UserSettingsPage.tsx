@@ -5,9 +5,10 @@ import {
   StructuredListRow, StructuredListWrapper, Tab, TabList, TabPanel, TabPanels,
   Table, TableBody, TableCell, TableContainer, TableExpandHeader, TableExpandRow,
   TableExpandedRow, TableHead, TableHeader, TableRow, TableToolbar, TableToolbarContent,
-  TableToolbarSearch, Tabs, Tag, TextArea, TextInput, Tile, TileGroup,
+  TableToolbarSearch, Tabs, TextArea, TextInput, Tile, TileGroup,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
 import { NoDataEmptyState, PageHeader } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -691,8 +692,8 @@ function SecretTableRow({ sec, isExpanded, expandRowId, detail, isLoadingDetail,
         <TableCell><time className="cb-mono-meta">{formatLocalDateTime(sec.updatedAt)}</time></TableCell>
         <TableCell>
           <div className="cb-secret-row-actions">
-            <Button kind="ghost" size="sm" hasIconOnly renderIcon={Edit} iconDescription={t('settingsSecretsEditBtn')} onClick={onEdit} />
-            <Button kind="danger--ghost" size="sm" hasIconOnly renderIcon={TrashCan} iconDescription={t('settingsSecretsDeleteBtn')} onClick={onDelete} />
+            <IconButton kind="ghost" size="sm" label={t('settingsSecretsEditBtn')} onClick={onEdit}><Edit size={16} /></IconButton>
+            <IconButton kind="danger--ghost" size="sm" label={t('settingsSecretsDeleteBtn')} onClick={onDelete}><TrashCan size={16} /></IconButton>
           </div>
         </TableCell>
       </TableExpandRow>

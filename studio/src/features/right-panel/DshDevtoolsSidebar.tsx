@@ -3,11 +3,12 @@ import {
   type ComponentProps, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode,
 } from 'react';
 import {
-  Breadcrumb, BreadcrumbItem, Button, Checkbox, CodeSnippet, IconButton, InlineNotification,
+  Breadcrumb, BreadcrumbItem, Button, Checkbox, CodeSnippet, InlineNotification,
   Layer, Popover, PopoverContent, Search, Tab, TabList, TabPanel, TabPanels,
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tabs, Tag, Tile,
+  Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tabs, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import {
   CenterCircle, Checkmark, ChevronDown, ChevronRight, Close, Code, Copy, Debug,
   Filter, Pause, Play, Renew, TrashCan,

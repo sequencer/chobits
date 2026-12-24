@@ -11,7 +11,7 @@ import type { CommonKey } from '../../i18n/common';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { formatMentionHandle, formatVisibleAddress, prettifyComposerText } from '../../lib/identityPrettifier';
 import { formatLocalDate } from '../../lib/localTime';
-import { InlineMentionText } from '../../lib/markdownLite';
+import { InlineMentionText } from '../../lib/inlineMention';
 import type { Project, ProjectPermission, ProjectWikiPage } from '../../types/models';
 import './workbench.scss';
 

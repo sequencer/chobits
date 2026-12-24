@@ -1,19 +1,24 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
-import { Button, IconButton, Layer, Tag, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
+import { Button, Layer, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
 import { Archive, Chat, Checkmark, ChevronDown, ChevronRight, Close, Copy, Save } from '@carbon/icons-react';
-import * as THREE from 'three';
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
-import { SpawnAgentFields } from '../features/modals/SpawnAgentModal';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus, translateRoleLabel, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
 import { useI18n, useSliceT } from '../i18n/index';
-import { getAvatarDataUri, mountIdentityAvatarScene, type MountedAvatarScene } from '../lib/superformulaAvatar';
+import { getAvatarSvgDataUri } from '../lib/superformulaAvatarCore';
 import type { Identity, IdentityPopoverState, SiteInfo, ThreadAccessInfo } from '../types/models';
 import { IdentityBadge } from './IdentityBadge';
 import '../features/modals/modals.scss';
+
+const IdentityAvatar3DStage = lazy(() =>
+  import('./IdentityAvatar3DStage').then((m) => ({ default: m.IdentityAvatar3DStage })),
+);
+const SpawnAgentFields = lazy(() =>
+  import('../features/modals/SpawnAgentFields').then((m) => ({ default: m.SpawnAgentFields })),
+);
 
 const SITE_KIND: Record<SiteInfo['status'], 'succeeded' | 'caution-minor' | 'failed'> = {
   online: 'succeeded', degraded: 'caution-minor', offline: 'failed',
@@ -55,7 +60,6 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const t = useSliceT(IDENTITY_MESSAGES);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const stageRef = useRef<HTMLDivElement | null>(null);
   const [copied, setCopied] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
   const [pos, setPos] = useState({ left: 24, top: 64 });
@@ -64,6 +68,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const rawAddr = identityPopover.address.replace(/^@/, '');
   const resolvedInfo = rawAddr ? getIdentity(rawAddr) : undefined;
   const addr = resolvedInfo?.address ?? rawAddr;
+  const handleWebglFailed = useCallback(() => setWebglFailed(true), []);
 
   useEffect(() => { setCopied(false); setWebglFailed(false); setEdit(null); }, [addr]);
   useEffect(() => {
@@ -85,62 +90,6 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
     window.addEventListener('resize', close);
     return () => { document.removeEventListener('keydown', onKeyDown, true); document.removeEventListener('pointerdown', onPointerDown); window.removeEventListener('resize', close); };
   }, [actions]);
-
-  useEffect(() => {
-    if (!addr || !stageRef.current) return;
-    const stageEl = stageRef.current;
-    let rafId = 0;
-    let disposed = false;
-    let resizeObserver: ResizeObserver | null = null;
-    let renderer: THREE.WebGLRenderer | null = null;
-    let controls: OrbitControls | null = null;
-    let mounted: MountedAvatarScene | null = null;
-
-    try {
-      const width = Math.max(stageEl.clientWidth, 148);
-      const height = Math.max(stageEl.clientHeight, 148);
-      const scene = new THREE.Scene();
-      const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 100);
-      camera.position.set(0, 0.25, 5.15);
-
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      renderer.setSize(width, height);
-      Object.assign(renderer, { toneMapping: THREE.ACESFilmicToneMapping, toneMappingExposure: 1.22 });
-      stageEl.innerHTML = '';
-      stageEl.appendChild(renderer.domElement);
-
-      controls = new OrbitControls(camera, renderer.domElement);
-      Object.assign(controls, {
-        enableDamping: true, dampingFactor: 0.06, enablePan: false,
-        minDistance: 2.6, maxDistance: 9.0, autoRotate: true, autoRotateSpeed: 1.5,
-      });
-
-      const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
-      keyLight.position.set(4, 6, 5);
-      scene.add(keyLight);
-      mounted = mountIdentityAvatarScene(renderer, scene, addr);
-
-      if (typeof ResizeObserver !== 'undefined') {
-        resizeObserver = new ResizeObserver(() => {
-          if (disposed || !renderer) return;
-          const w = Math.max(stageEl.clientWidth, 1);
-          const h = Math.max(stageEl.clientHeight, 1);
-          camera.aspect = w / h; camera.updateProjectionMatrix(); renderer.setSize(w, h);
-        });
-        resizeObserver.observe(stageEl);
-      }
-      const animate = () => { if (!disposed && renderer && controls) { rafId = window.requestAnimationFrame(animate); controls.update(); renderer.render(scene, camera); } };
-      animate();
-    } catch { setWebglFailed(true); }
-
-    return () => {
-      disposed = true;
-      if (rafId) window.cancelAnimationFrame(rafId);
-      resizeObserver?.disconnect(); controls?.dispose(); mounted?.dispose(); renderer?.dispose();
-      stageEl.innerHTML = '';
-    };
-  }, [addr]);
 
   useLayoutEffect(() => {
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
@@ -190,10 +139,23 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
           <div className="cb-identity-popover-stage-col">
             {webglFailed ? (
               <div className="cb-identity-popover-fallback">
-                <img src={getAvatarDataUri(addr)} alt={formatMentionHandle(addr)} className={`cb-identity-popover-fallback-img${isAgent ? ' is-agent' : ''}`} />
+                <img src={getAvatarSvgDataUri(addr)} alt={formatMentionHandle(addr)} className={`cb-identity-popover-fallback-img${isAgent ? ' is-agent' : ''}`} />
               </div>
             ) : (
-              <><div ref={stageRef} className="cb-identity-popover-canvas" /><div className="cb-identity-popover-stage-hint">{t('viewerHint')}</div></>
+              <>
+                <div className="cb-identity-popover-canvas">
+                  <Suspense
+                    fallback={
+                      <div className="cb-identity-popover-fallback">
+                        <img src={getAvatarSvgDataUri(addr)} alt={formatMentionHandle(addr)} className={`cb-identity-popover-fallback-img${isAgent ? ' is-agent' : ''}`} />
+                      </div>
+                    }
+                  >
+                    <IdentityAvatar3DStage address={addr} onWebglFailed={handleWebglFailed} />
+                  </Suspense>
+                </div>
+                <div className="cb-identity-popover-stage-hint">{t('viewerHint')}</div>
+              </>
             )}
           </div>
 
@@ -288,12 +250,14 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                 </Button>
                 {edit && (
                   <Layer withBackground className="cb-identity-edit-panel">
-                    <SpawnAgentFields
-                      workerAddress={edit.worker} onWorkerAddressChange={(worker) => patchEdit({ worker })} workerReadOnly
-                      name={edit.name} onNameChange={(name) => patchEdit({ name })} model={edit.model} onModelChange={(model) => patchEdit({ model })}
-                      reasoningEffort={edit.effort} onReasoningEffortChange={(effort) => patchEdit({ effort })}
-                      sandboxMode={edit.sandboxMode} onSandboxModeChange={(sandboxMode) => patchEdit({ sandboxMode })} error={edit.error}
-                    />
+                    <Suspense fallback={null}>
+                      <SpawnAgentFields
+                        workerAddress={edit.worker} onWorkerAddressChange={(worker) => patchEdit({ worker })} workerReadOnly
+                        name={edit.name} onNameChange={(name) => patchEdit({ name })} model={edit.model} onModelChange={(model) => patchEdit({ model })}
+                        reasoningEffort={edit.effort} onReasoningEffortChange={(effort) => patchEdit({ effort })}
+                        sandboxMode={edit.sandboxMode} onSandboxModeChange={(sandboxMode) => patchEdit({ sandboxMode })} error={edit.error}
+                      />
+                    </Suspense>
                     <div className="cb-identity-edit-actions">
                       <Button kind="secondary" size="sm" onClick={() => setEdit(null)}>{t('editAgentCancelBtn')}</Button>
                       <Button kind="primary" size="sm" renderIcon={Save} disabled={edit.saving} onClick={() => void handleSaveAgent()}>{t(edit.saving ? 'editAgentSavingBtn' : 'editAgentSaveBtn')}</Button>

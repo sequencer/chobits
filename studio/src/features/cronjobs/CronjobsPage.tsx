@@ -1,9 +1,10 @@
 import { memo, useCallback, useState, type ComponentProps } from 'react';
 import {
-  Button, Column, Grid, IconButton, InlineNotification, Layer,
+  Button, Column, Grid, InlineNotification, Layer,
   StructuredListBody, StructuredListCell, StructuredListHead, StructuredListRow, StructuredListWrapper,
-  Tab, TabList, Tabs, Tag, Tile, Toggle, preview__IconIndicator as IconIndicator,
+  Tab, TabList, Tabs, Tile, Toggle, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, ArrowRight, Edit, EventSchedule, Flash, Play, RecentlyViewed, Renew, TrashCan, Webhook } from '@carbon/icons-react';
 import { NoDataEmptyState, PageHeader } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';

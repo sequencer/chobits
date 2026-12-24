@@ -2,16 +2,79 @@ import '@carbon/charts-react/styles.css';
 import { useMemo } from 'react';
 import {
   ChartTheme,
-  DonutChart,
-  MeterChart,
-  SimpleBarChart,
-  StackedBarChart,
+  DonutChart as RawDonutChart,
+  MeterChart as RawMeterChart,
+  SimpleBarChart as RawSimpleBarChart,
+  StackedBarChart as RawStackedBarChart,
   ScaleTypes,
   type BarChartOptions,
   type DonutChartOptions,
   type MeterChartOptions,
   type StackedBarChartOptions,
 } from '@carbon/charts-react';
+
+/**
+ * `@carbon/charts-react` BaseChart omits `componentWillUnmount`, and
+ * `@carbon/charts` DOMUtils attaches an anonymous `document` `fullscreenchange`
+ * listener per chart instance that is never removed—leaking every unmounted
+ * chart's SVG subtree, ResizeObserver, and d3 model forever.
+ * Subclassing fixes unmount cleanup while keeping full chart & fullscreen behavior.
+ */
+interface CarbonBaseChartInstance {
+  chart?: { destroy?: () => void };
+  createChart(el: HTMLDivElement, data: unknown, options: unknown): unknown;
+  componentWillUnmount?(): void;
+}
+
+// Subclassing React class components requires a generic constructor signature over unknown[].
+function withChartCleanup<T extends abstract new (...args: never[]) => CarbonBaseChartInstance>(Base: T): T {
+  const Ctor = Base as unknown as new (...args: unknown[]) => CarbonBaseChartInstance;
+  class ManagedCarbonChart extends Ctor {
+    private _fsListeners: EventListenerOrEventListenerObject[] = [];
+
+    override createChart(el: HTMLDivElement, data: unknown, options: unknown): unknown {
+      if (typeof document === 'undefined') return super.createChart(el, data, options);
+      const captured = this._fsListeners;
+      const origAdd = document.addEventListener;
+      document.addEventListener = function (
+        this: Document,
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        opts?: boolean | AddEventListenerOptions,
+      ) {
+        if (type === 'fullscreenchange' && listener) captured.push(listener);
+        if (listener) origAdd.call(this, type, listener, opts);
+      } as typeof document.addEventListener;
+      try {
+        return super.createChart(el, data, options);
+      } finally {
+        document.addEventListener = origAdd;
+      }
+    }
+
+    override componentWillUnmount(): void {
+      if (typeof document !== 'undefined') {
+        for (const listener of this._fsListeners) {
+          document.removeEventListener('fullscreenchange', listener);
+        }
+      }
+      this._fsListeners.length = 0;
+      try {
+        this.chart?.destroy?.();
+      } catch {
+        /* ignore teardown errors on partially initialized charts */
+      }
+      this.chart = undefined;
+      super.componentWillUnmount?.();
+    }
+  }
+  return ManagedCarbonChart as unknown as T;
+}
+
+const MeterChart = withChartCleanup(RawMeterChart);
+const DonutChart = withChartCleanup(RawDonutChart);
+const SimpleBarChart = withChartCleanup(RawSimpleBarChart);
+const StackedBarChart = withChartCleanup(RawStackedBarChart);
 import { useStudioSelector } from '../api/studioContext';
 import type {
   CarbonDonutBreakdownProps,

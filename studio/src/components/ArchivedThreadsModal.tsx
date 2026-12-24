@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from 'react';
-import { Button, Layer, Modal, Search, Tag, Tile } from '@carbon/react';
+import { Button, Layer, Modal, Search, Tile } from '@carbon/react';
+import { FastTag as Tag } from './FastCarbon';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import { Chat, Folder, Undo } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';

@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from 'react';
-import { ClickableTile, Column, Grid, Layer, Search, Tag, Tile } from '@carbon/react';
+import { ClickableTile, Column, Grid, Layer, Search, Tile } from '@carbon/react';
+import { FastTag as Tag } from '../../components/FastCarbon';
 import { ArrowRight, Chat, Document, FolderOpen } from '@carbon/icons-react';
 import { NoDataEmptyState, NotFoundEmptyState, PageHeader, ProductiveCard } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';

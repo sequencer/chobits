@@ -25,7 +25,7 @@ import {
   prettifyComposerChange, prettifyComposerText, prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { findBlockIndexAtOffset, replaceBlockInDraft, splitMarkdownBlocks } from '../../lib/liveMarkdownBlocks';
-import { MarkdownBody } from '../../lib/markdownLite';
+import { MarkdownBody } from '../../lib/markdownRenderer';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
 import type { Attachment, ComposerQuoteItem, Thread, ThreadPostItem, WakeEntry, WorkspaceFile } from '../../types/models';
 import './thread.scss';

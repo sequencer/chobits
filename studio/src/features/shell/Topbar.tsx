@@ -1,9 +1,9 @@
 import { memo, type MouseEvent } from 'react';
 import {
-  Header, HeaderGlobalAction, HeaderGlobalBar, HeaderMenuButton,
+  Header, HeaderGlobalBar, HeaderMenuButton,
   HeaderMenuItem, HeaderName, HeaderNavigation, Theme,
 } from '@carbon/react';
-import { FastTag as Tag } from '../../components/FastCarbon';
+import { FastHeaderGlobalAction as HeaderGlobalAction, FastTag as Tag } from '../../components/FastCarbon';
 import {
   Archive, Book, Earth, EventSchedule, Settings, SidePanelClose, SidePanelOpen, WifiOff,
 } from '@carbon/icons-react';

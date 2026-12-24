@@ -5,7 +5,7 @@ import {
   MarkdownRenderContext,
   SHARED_MARKDOWN_COMPONENTS,
   type MarkdownRenderContextValue,
-} from '../lib/markdownLite';
+} from '../lib/markdownRenderer';
 import {
   STUDIO_CONTROLS,
   STUDIO_DISABLED_AUTOLINKS,

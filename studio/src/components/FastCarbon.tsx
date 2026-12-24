@@ -134,6 +134,62 @@ export const FastIconButton = forwardRef<HTMLButtonElement, FastIconButtonProps>
   );
 });
 
+export interface FastHeaderGlobalActionProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  isActive?: boolean;
+  tooltipAlignment?: 'start' | 'center' | 'end';
+  tooltipDropShadow?: boolean;
+  tooltipHighContrast?: boolean;
+  children: ReactNode;
+}
+
+/**
+ * Zero-reflow Carbon HeaderGlobalAction: renders exact `.cds--header__action`
+ * markup without Carbon `<Button hasIconOnly>` / `<Popover>` mount-time
+ * `getComputedStyle('--cds-popover-offset')` style recalculations.
+ */
+export const FastHeaderGlobalAction = forwardRef<HTMLButtonElement, FastHeaderGlobalActionProps>(
+  function FastHeaderGlobalAction(
+    {
+      'aria-label': ariaLabel,
+      className,
+      isActive,
+      title,
+      type = 'button',
+      children,
+      tooltipAlignment: _ta,
+      tooltipDropShadow: _td,
+      tooltipHighContrast: _thc,
+      ...rest
+    },
+    ref,
+  ) {
+    const cls = [
+      'cds--header__action',
+      isActive ? 'cds--header__action--active' : '',
+      'cds--btn',
+      'cds--btn--lg',
+      'cds--layout--size-lg',
+      'cds--btn--primary',
+      'cds--btn--icon-only',
+      className ?? '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return (
+      <button
+        ref={ref}
+        type={type}
+        className={cls}
+        aria-label={ariaLabel}
+        title={title ?? ariaLabel}
+        {...rest}
+      >
+        {children}
+      </button>
+    );
+  },
+);
+
 export interface FastTabsProps {
   selectedIndex: number;
   onChange: (next: { selectedIndex: number }) => void;

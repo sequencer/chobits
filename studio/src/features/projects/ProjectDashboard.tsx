@@ -1,8 +1,9 @@
 import { memo, useState } from 'react';
 import {
-  Button, Column, Grid, InlineNotification, Tab, TabList, Tabs, Tag, Tile,
+  Button, Column, Grid, InlineNotification, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { FastTabs, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, Attachment, Book, Bot, Chat, Pin, PinFilled, UserMultiple } from '@carbon/icons-react';
 import { NoDataEmptyState, PageHeader } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -279,17 +280,13 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
                 <Tag type="cool-gray" size="sm">{filteredThreads.length}</Tag>
               </div>
               <div className="cb-feed-switcher">
-                <Tabs
+                <FastTabs
+                  size="sm"
+                  ariaLabel={t('projectThreadsTitle')}
                   selectedIndex={Math.max(0, SORT_MODES.indexOf(sortMode))}
                   onChange={({ selectedIndex }) => { const next = SORT_MODES[selectedIndex]; if (next) setSortMode(next); }}
-                >
-                  <TabList aria-label={t('projectThreadsTitle')} size="sm">
-                    <Tab>{t('redditSortHot')}</Tab>
-                    <Tab>{t('redditSortNew')}</Tab>
-                    <Tab>{t('redditSortOpen')}</Tab>
-                    <Tab>{t('redditSortClosed')}</Tab>
-                  </TabList>
-                </Tabs>
+                  tabs={[t('redditSortHot'), t('redditSortNew'), t('redditSortOpen'), t('redditSortClosed')]}
+                />
               </div>
             </div>
           </Column>

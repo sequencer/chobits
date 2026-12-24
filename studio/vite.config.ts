@@ -46,6 +46,130 @@ function studioDemoEntryPlugin(outDir: string): Plugin {
   };
 }
 
+/**
+ * Splits minified CSS into top-level statements (rules, `@media`, `@supports`,
+ * `@keyframes`, `@charset`, etc.) while respecting string literals and comments.
+ */
+function splitTopLevelCssStatements(css: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) {
+        const stmt = css.slice(start, i + 1).trim();
+        if (stmt) out.push(stmt);
+        start = i + 1;
+      }
+    } else if (ch === ';' && depth === 0) {
+      const stmt = css.slice(start, i + 1).trim();
+      if (stmt) out.push(stmt);
+      start = i + 1;
+    }
+  }
+  const tail = css.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+/**
+ * Strips exact duplicate CSS rules from lazy-loaded stylesheets when those
+ * identical rules are already emitted in the always-loaded entry `index-*.css`
+ * (e.g. Carbon's `.cds--popover`, `.cds--btn`, `.cds--layer-*` dependencies
+ * re-emitted by standalone Sass entry partials).
+ */
+function dedupeCssAgainstBase(css: string, baseStatements: ReadonlySet<string>, scope = ''): string {
+  const kept: string[] = [];
+  for (const stmt of splitTopLevelCssStatements(css)) {
+    if (baseStatements.has(`${scope}\0${stmt}`)) continue;
+    if (/^@(?:media|supports|layer)\b/.test(stmt)) {
+      const openIdx = stmt.indexOf('{');
+      const closeIdx = stmt.lastIndexOf('}');
+      if (openIdx !== -1 && closeIdx > openIdx) {
+        const header = stmt.slice(0, openIdx + 1);
+        const inner = stmt.slice(openIdx + 1, closeIdx);
+        const nextScope = `${scope}\u0001${header}`;
+        const filteredInner = dedupeCssAgainstBase(inner, baseStatements, nextScope);
+        if (filteredInner) kept.push(`${header}${filteredInner}}`);
+        continue;
+      }
+    }
+    kept.push(stmt);
+  }
+  return kept.join('');
+}
+
+function dedupeEntryCssPlugin(): Plugin {
+  return {
+    name: 'chobits-dedupe-entry-css',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      let entryCssFile: string | null = null;
+      for (const [fileName, item] of Object.entries(bundle)) {
+        if (item.type === 'asset' && /^assets\/index-[^/]+\.css$/.test(fileName)) {
+          entryCssFile = fileName;
+          break;
+        }
+      }
+      if (!entryCssFile) return;
+      const entryAsset = bundle[entryCssFile];
+      if (!entryAsset || entryAsset.type !== 'asset' || typeof entryAsset.source !== 'string') return;
+
+      const baseStatements = new Set<string>();
+      const collectBase = (css: string, scope = '') => {
+        for (const stmt of splitTopLevelCssStatements(css)) {
+          baseStatements.add(`${scope}\0${stmt}`);
+          if (/^@(?:media|supports|layer)\b/.test(stmt)) {
+            const openIdx = stmt.indexOf('{');
+            const closeIdx = stmt.lastIndexOf('}');
+            if (openIdx !== -1 && closeIdx > openIdx) {
+              const header = stmt.slice(0, openIdx + 1);
+              collectBase(stmt.slice(openIdx + 1, closeIdx), `${scope}\u0001${header}`);
+            }
+          }
+        }
+      };
+      collectBase(entryAsset.source);
+
+      for (const [fileName, item] of Object.entries(bundle)) {
+        if (
+          fileName === entryCssFile ||
+          item.type !== 'asset' ||
+          !fileName.endsWith('.css') ||
+          typeof item.source !== 'string'
+        ) {
+          continue;
+        }
+        const deduped = dedupeCssAgainstBase(item.source, baseStatements);
+        if (deduped.length < item.source.length) {
+          item.source = deduped;
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const isDemo = mode === 'demo';
   const base = process.env.VITE_BASE_URL || '/';
@@ -53,7 +177,9 @@ export default defineConfig(({ mode }) => {
 
   return {
     base,
-    plugins: isDemo ? [studioDemoEntryPlugin(outDir), react()] : [react()],
+    plugins: isDemo
+      ? [studioDemoEntryPlugin(outDir), react(), dedupeEntryCssPlugin()]
+      : [react(), dedupeEntryCssPlugin()],
     build: {
       outDir,
       sourcemap: false,
@@ -71,6 +197,12 @@ export default defineConfig(({ mode }) => {
                 test: /[\\/]node_modules[\\/]@carbon[\\/](react|motion|icons-react)[\\/]/,
                 minShareCount: 2,
                 priority: 30,
+              },
+              {
+                name: 'studio-core',
+                test: /[\\/]src[\\/](?:api[\\/](?:devtools|devtoolsRecorder|studioContext|wakePlan)|components[\\/](?:FastCarbon|Avatar|IdentityBadge)|i18n[\\/](?:common|index)|lib[\\/](?:identityPrettifier|inlineMention|localTime|panelSizing|secretLeaseTokens|studioRouter|superformulaAvatarCore|threadStream|webCliLoginHelpers)|types[\\/]models)\.[jt]sx?$/,
+                minShareCount: 2,
+                priority: 20,
               },
             ],
           },

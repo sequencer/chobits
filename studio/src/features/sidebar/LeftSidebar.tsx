@@ -289,7 +289,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         <section className="cb-sidebar-section">
           <div className="cb-sidebar-section-head">
             <span className="cb-row-inline"><span>{t('sidebarThreads')}</span><Tag size="sm" type="gray">{rankedThreads.length}</Tag></span>
-            <Button kind="ghost" size="sm" hasIconOnly renderIcon={FolderAdd} iconDescription={t('sidebarCreateProjectTitle')} onClick={() => actions.setNewProjectModalOpen(true)} />
+            <IconButton kind="ghost" size="sm" label={t('sidebarCreateProjectTitle')} onClick={() => actions.setNewProjectModalOpen(true)}><FolderAdd size={16} /></IconButton>
           </div>
 
           {displayedProjects.map(({ proj, projThreads }) => {
@@ -317,7 +317,7 @@ export const LeftSidebar = memo(function LeftSidebar({
 
       <div className="cb-sidebar-footer">
         <Button kind={directoryOpen ? 'secondary' : 'ghost'} size="sm" renderIcon={Earth} onClick={() => actions.setDirectoryOpen(true)}>{t('topbarDirectory')}</Button>
-        <Button kind={archivedThreadsOpen ? 'secondary' : 'ghost'} size="sm" hasIconOnly renderIcon={Archive} iconDescription={t('sidebarArchivedThreadsTitle', { count: archivedCount })} onClick={() => actions.setArchivedThreadsOpen(true)} />
+        <IconButton kind={archivedThreadsOpen ? 'secondary' : 'ghost'} size="sm" label={t('sidebarArchivedThreadsTitle', { count: archivedCount })} onClick={() => actions.setArchivedThreadsOpen(true)}><Archive size={16} /></IconButton>
       </div>
       {resizeHandle}
     </aside>

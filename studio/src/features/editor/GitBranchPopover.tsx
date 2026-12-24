@@ -1,5 +1,6 @@
 import { memo, useState } from 'react';
-import { Popover, PopoverContent, Tag } from '@carbon/react';
+import { Popover, PopoverContent } from '@carbon/react';
+import { FastTag as Tag } from '../../components/FastCarbon';
 import { Branch, WarningAlt } from '@carbon/icons-react';
 import type { GitStatus } from '../../files/git';
 import { useSliceT } from '../../i18n';

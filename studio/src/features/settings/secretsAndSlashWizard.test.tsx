@@ -20,7 +20,7 @@ import { GfmMarkdown } from '../../components/GfmMarkdown';
 import { SlashCommandMenu } from '../../components/SlashCommandWizard';
 import { DemoVirtualServer } from '../../demo/virtualServer';
 import { I18nProvider } from '../../i18n';
-import { MarkdownBody } from '../../lib/markdownLite';
+import { MarkdownBody } from '../../lib/markdownRenderer';
 import {
   clearMintedSecretLeases,
   createSecretLeaseRegistry,

@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
-import { Button, DismissibleTag, InlineNotification, Layer, Select, SelectItem, Tag, TextInput, Tile } from '@carbon/react';
+import { Button, DismissibleTag, InlineNotification, Layer, Select, SelectItem, TextInput, Tile } from '@carbon/react';
+import { FastTag as Tag } from './FastCarbon';
 import { Add, TrashCan } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';

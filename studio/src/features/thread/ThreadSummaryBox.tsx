@@ -8,7 +8,7 @@ import { useI18n, useSliceT } from '../../i18n/index';
 import { THREAD_MESSAGES } from '../../i18n/threadMessages';
 import { formatVisibleAddress, formatVisibleName, prettifyComposerChange, prettifyComposerText } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import { MarkdownBody } from '../../lib/markdownLite';
+import { MarkdownBody } from '../../lib/markdownRenderer';
 import {
   AUTO_SUMMARY_SETTLE_MS, computeSummaryRefreshAnchor, hasActiveThreadTurn,
   isThreadSummaryRefreshing, resolveEffectiveSummaryAgent,

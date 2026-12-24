@@ -18,7 +18,7 @@ import {
   type CompletionPlacement, type CompletionTransitionPhase, type PreindexedEntry,
 } from './completionPopup';
 import { IdentityBadge } from './IdentityBadge';
-import { formatHarnessDisplayName } from './WebCliLoginModal';
+import { formatHarnessDisplayName } from '../lib/webCliLoginHelpers';
 import './mentionCompletionWizard.scss';
 
 export { measureTextareaCaretCoords, type CompletionAnchorCoords, type CompletionPlacement, type CompletionTransitionPhase };

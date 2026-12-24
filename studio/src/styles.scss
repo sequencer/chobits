@@ -1,7 +1,6 @@
 @use '@carbon/react/scss/config' with (
   $font-path: '@ibm/plex',
-  $use-akamai-cdn: false,
-  $use-flexbox-grid: true
+  $use-akamai-cdn: false
 );
 @use '@carbon/react/scss/motion' as *;
 @use '@carbon/react/scss/spacing' as *;
@@ -17,7 +16,12 @@
 @use '@carbon/styles/scss/grid';
 @use '@carbon/styles/scss/layer';
 @use '@carbon/styles/scss/layout';
-@use '@carbon/styles/scss/zone';
+@use '@carbon/styles/scss/zone' with (
+  $zones: (
+    white: themes.$white,
+    g100: themes.$g100,
+  )
+);
 @use '@carbon/styles/scss/components/breadcrumb';
 @use '@carbon/styles/scss/components/button';
 

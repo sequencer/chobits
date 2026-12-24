@@ -22,7 +22,8 @@ import {
   formatVisibleAddress, formatVisibleName, prettifyComposerText, prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import { InlineMentionText, MarkdownBody } from '../../lib/markdownLite';
+import { InlineMentionText } from '../../lib/inlineMention';
+import { MarkdownBody } from '../../lib/markdownRenderer';
 import { formatEventDuration, resolveEventStatus, summarizeRunActivity } from '../../lib/runStatus';
 import {
   DEFAULT_VISIBLE_TAIL_TURNS, REVEAL_MORE_STEP, buildStreamUnits, buildThreadStreamData,

@@ -2,8 +2,9 @@ import { memo, useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
 import {
   Button, Checkbox, DismissibleTag, InlineNotification, Layer, Select, SelectItem,
-  Tag, TextInput, Tile, preview__IconIndicator as IconIndicator,
+  TextInput, Tile, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { FastTag as Tag } from './FastCarbon';
 import { Login, Logout, Renew, Send, Share } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';

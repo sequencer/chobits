@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { Button, Modal, Tag, TextInput } from '@carbon/react';
+import { Button, Modal, TextInput } from '@carbon/react';
+import { FastTag as Tag } from '../../components/FastCarbon';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import { Add, At, Book, ChevronDown, ChevronUp, Close, Code, Column, Compare, Copy, Download, FolderOpen, OpenPanelLeft, Pin, Reset, Save, SplitScreen, TextWrap, Undo } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';

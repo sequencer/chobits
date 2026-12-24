@@ -1,8 +1,9 @@
 import { memo, useEffect, useEffectEvent, useState, type ComponentProps } from 'react';
 import {
-  Accordion, AccordionItem, Button, IconButton, InlineLoading, InlineNotification,
+  Accordion, AccordionItem, Button, InlineLoading, InlineNotification,
   Layer, Tile, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { FastIconButton as IconButton } from '../../components/FastCarbon';
 import { Pause, Play, Renew, SkipBack, SkipForward } from '@carbon/icons-react';
 import { apiGetTurnActivities, type ActivityPage } from '../../api/httpClient';
 import { translateRunStatus } from '../../i18n/common';

@@ -1,8 +1,9 @@
-import { memo, useMemo, useState, type JSX, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useMemo, useState, type JSX, type ReactNode } from 'react';
 import {
   Button, DismissibleTag, Layer, Search, Select, SelectItem, Tab, TabList,
-  Tabs, Tag, Tile, Toggle, preview__IconIndicator as IconIndicator,
+  Tabs, Tile, Toggle, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
+import { FastTag as Tag } from './FastCarbon';
 import { Tearsheet } from '@carbon/ibm-products';
 import { Chat, Share } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
@@ -16,7 +17,9 @@ import type { Identity, SiteInfo } from '../types/models';
 import { Avatar } from './Avatar';
 import { IdentityBadge } from './IdentityBadge';
 import { TeamsSection } from './TeamsSection';
-import { WebCliLoginModal } from './WebCliLoginModal';
+const WebCliLoginModal = lazy(() =>
+  import('./WebCliLoginModal').then((m) => ({ default: m.WebCliLoginModal })),
+);
 import { WorkerAccountsSection, type OpenWorkerLoginRequest } from './WorkerAccountsSection';
 import '../styles/carbon-tearsheet.scss';
 import '../features/modals/modals.scss';
@@ -246,7 +249,9 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
       </Tearsheet>
 
       {loginModalReq && (
-        <WebCliLoginModal workerAddress={loginModalReq.workerAddress} harness={loginModalReq.harness} initialLabel={loginModalReq.label} reloginSlotId={loginModalReq.reloginSlotId} onClose={() => setLoginModalReq(null)} />
+        <Suspense fallback={null}>
+          <WebCliLoginModal workerAddress={loginModalReq.workerAddress} harness={loginModalReq.harness} initialLabel={loginModalReq.label} reloginSlotId={loginModalReq.reloginSlotId} onClose={() => setLoginModalReq(null)} />
+        </Suspense>
       )}
     </>
   );

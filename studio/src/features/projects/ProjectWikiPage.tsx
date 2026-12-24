@@ -1,8 +1,9 @@
 import { memo, useRef, useState, type CSSProperties } from 'react';
 import {
   Breadcrumb, BreadcrumbItem, Button, ClickableTile, Column, Grid, Layer, SelectableTag,
-  Tab, TabList, Tabs, Tag, TextArea, TextInput, Tile,
+  Tab, TabList, Tabs, TextArea, TextInput, Tile,
 } from '@carbon/react';
+import { FastTag as Tag } from '../../components/FastCarbon';
 import { Add, ArrowLeft, ArrowRight, Edit, FolderOpen, TrashCan } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';

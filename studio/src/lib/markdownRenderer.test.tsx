@@ -6,7 +6,7 @@ import { GfmMarkdown } from '../components/GfmMarkdown';
 import { I18nProvider } from '../i18n';
 import type { Attachment } from '../types/models';
 import { extractEmbeddedBlobShas } from './blobUri';
-import { MarkdownBody } from './markdownLite';
+import { MarkdownBody } from './markdownRenderer';
 
 function renderBody(
   text: string,
