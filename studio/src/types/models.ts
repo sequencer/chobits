@@ -17,7 +17,7 @@ export function normalizeTriggerPolicy(raw?: string | null): AgentTriggerPolicy 
   const norm = raw?.trim().toLowerCase();
   return norm === 'auto' || norm === 'free' ? 'auto' : 'mention';
 }
-export type SettingsSection = 'general' | 'resources' | 'resources-history';
+export type SettingsSection = 'general' | 'secrets' | 'resources' | 'resources-history';
 export type ResourceSharePolicy =
   | 'always_ask'
   | '1d'
@@ -635,4 +635,83 @@ export interface CronjobModalState {
   editJob?: Cronjob | null;
   defaultKind?: CronjobTriggerKind;
   defaultThreadId?: string | null;
+}
+
+export interface UserSecret {
+  id: string;
+  ownerAddress: string;
+  name: string;
+  description: string;
+  needsUpdate: boolean;
+  activeLeaseCount: number;
+  totalLeaseCount: number;
+  totalAccessCount: number;
+  lastAccessedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SecretLeaseStatus = 'active' | 'expired' | 'exhausted' | 'revoked';
+
+export interface SecretLease {
+  id: string;
+  secretId: string;
+  secretName: string;
+  ttlSpec: string;
+  maxUses: number;
+  usedCount: number;
+  expiresAt: string;
+  revoked: boolean;
+  status: SecretLeaseStatus;
+  createdAt: string;
+}
+
+export interface SecretAccessLog {
+  id: string;
+  secretId: string;
+  leaseId: string;
+  accessedAt: string;
+  sourceIp: string;
+  workerId: string;
+  harness: string;
+  agentAddress: string;
+  turnId: string;
+  attemptId: string;
+  userAgent: string;
+  leaseUsedCount: number;
+  leaseMaxUses: number;
+}
+
+export interface SecretAccessDetail {
+  secretId: string;
+  leases: SecretLease[];
+  accesses: SecretAccessLog[];
+}
+
+export interface MintedSecretLease {
+  leaseId: string;
+  secretId: string;
+  secretName: string;
+  uri: string;
+  ttlSpec: string;
+  maxUses: number;
+  expiresAt: string;
+}
+
+export interface CreateUserSecretInput {
+  name: string;
+  description?: string;
+  value: string;
+}
+
+export interface UpdateUserSecretInput {
+  name?: string;
+  description?: string;
+  value?: string;
+}
+
+export interface MintSecretLeasesInput {
+  secretIds: string[];
+  ttl: string;
+  maxUses: number;
 }

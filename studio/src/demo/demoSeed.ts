@@ -27,12 +27,15 @@ import type {
   Project,
   ProjectWikiPage,
   ResourceShare,
+  SecretAccessLog,
+  SecretLease,
   SiteInfo,
   StudioTeam,
   Thread,
   ThreadRunFrame,
   ThreadRunItem,
   UserPreferences,
+  UserSecret,
   WorkerAccountSlot,
   WorkerLoginSession,
   WorkerResource,
@@ -57,6 +60,9 @@ export interface DemoWorldState {
   teams: StudioTeam[];
   cronjobs: Cronjob[];
   cronjobRunsByJob: Record<string, CronjobRun[]>;
+  secrets?: UserSecret[];
+  secretLeasesBySecret?: Record<string, SecretLease[]>;
+  secretAccessesBySecret?: Record<string, SecretAccessLog[]>;
   projects: Project[];
   threads: Thread[];
   wikiByProject: Record<string, ProjectWikiPage[]>;
@@ -511,6 +517,9 @@ export function createInitialDemoWorldState(): DemoWorldState {
     teams: deepClone(DEMO_INITIAL_TEAMS),
     cronjobs: [],
     cronjobRunsByJob: {},
+    secrets: [],
+    secretLeasesBySecret: {},
+    secretAccessesBySecret: {},
     projects: deepClone(INITIAL_PROJECTS),
     threads,
     wikiByProject: deepClone(INITIAL_WIKI_BY_PROJECT),
@@ -576,6 +585,9 @@ export function buildBootstrapForWorld(state: DemoWorldState): StudioBootstrapRe
     approvalHistory: state.approvalHistory,
     cronjobs: (state.cronjobs ?? []).filter(
       (j) => isSiteAdmin || sameDemoIdentity(j.ownerAddress, viewer),
+    ),
+    secrets: (state.secrets ?? []).filter((s) =>
+      sameDemoIdentity(s.ownerAddress, viewer),
     ),
     preferences: prefs,
     filesByThread: state.filesByThread,

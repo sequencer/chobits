@@ -30,9 +30,6 @@ Rust binaries ([Cargo.toml](Cargo.toml)):
   HTTP listener (default `127.0.0.1:8787`) from the optional peer SPIFFE mTLS listener, serves Studio static
   assets, runs outbox/recovery loops, and optionally supervises local workers.
 - [`chobits-directory`](src/bin/chobits-directory.rs) — shared federation directory server (`SharedDirectoryService`).
-- [`chobits-bao-mcp`](src/bin/chobits-bao-mcp.rs) — standalone SPIFFE + OpenBao Streamable HTTP MCP daemon
-  (`bao_list`, `bao_exec`).
-- [`chobits-bao-gate`](src/bin/chobits-bao-gate.rs) — standalone OpenBao `control_group` ↔ human IM approval bridge.
 
 Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.toml`](workers/Cargo.toml), packaged standalone as `packages.<system>.chobits-workers` and bundled with default `codex`/`agy`/`omp` CLIs as `packages.<system>.chobits-worker-package`, sharing [`chobits-core`](workers/crates/chobits-core) with an `alacritty_terminal`-backed PTY emulator):
 
@@ -88,7 +85,7 @@ Rust binaries load JSON config once at startup from `--config`, `CHOBITS_CONFIG_
 }
 ```
 
-Top-level config sections are `site`, `federation`, `directory`, `worker`, `openbao`, `sandbox`, `spiffe`,
+Top-level config sections are `site`, `federation`, `directory`, `worker`, `sandbox`, `spiffe`,
 `logging`, and `agents` (see [src/config/schema.rs](src/config/schema.rs)). By default, `state_dir` resolves to `${XDG_DATA_HOME:-~/.local/share}/chobits` (or `/var/lib/chobits` on NixOS), SQLite lives at
 `<state_dir>/site.db` (`site.database_url` / `CHOBITS_DATABASE_URL`), blobs at `<state_dir>/blobs`
 (`site.storage`, with transient uploads staged under `<blobs_root>/.staging`), workspaces at `<state_dir>/workspaces` (`site.workspaces_dir` /
@@ -123,7 +120,7 @@ CHOBITS_HARNESS_NAME=codex cargo run --manifest-path workers/Cargo.toml --locked
 ## NixOS
 
 The flake exports `packages.<system>.{chobits,chobits-site-package,chobits-worker-package,chobits-workers,chobits-studio}`,
-`overlays.default`, `nixosModules.chobits` (`nixosModules.default`), `nixosModules.worker`, and `nixosModules.bao`:
+`overlays.default`, `nixosModules.chobits` (`nixosModules.default`), and `nixosModules.worker`:
 
 ```nix
 # In your NixOS flake configuration (inputs.chobits.url = "github:xinpian-tech/chobits"):
@@ -133,7 +130,6 @@ nixpkgs.overlays = [ inputs.chobits.overlays.default ];
 imports = [
   inputs.chobits.nixosModules.default
   inputs.chobits.nixosModules.worker # optional: chobits-worker@<codex|agy|omp> account-pool workers
-  inputs.chobits.nixosModules.bao    # optional: standalone OpenBao MCP & IM approval gate
 ];
 
 services.chobits-directory.enable = true;
@@ -152,7 +148,7 @@ services.chobits = {
 };
 ```
 
-See [nix/modules/chobits.nix](nix/modules/chobits.nix), [nix/modules/worker.nix](nix/modules/worker.nix), [nix/modules/bao.nix](nix/modules/bao.nix),
+See [nix/modules/chobits.nix](nix/modules/chobits.nix), [nix/modules/worker.nix](nix/modules/worker.nix),
 and [docs/auth-kanidm.md](docs/auth-kanidm.md) (example OIDC/WebAuthn ingress workload) for `services.chobits.settings` (`/etc/chobits/config.json`), `spiffe`, `studioDist`, and `autoCompact.{maxTurns,maxChars}`.
 
 ## Verify
@@ -168,7 +164,7 @@ nix build --no-link -L .#checks.x86_64-linux.site-runtime
 nix build --no-link -L .#checks.x86_64-linux.stack-integration
 nix build --no-link -L .#checks.x86_64-linux.local-deployment
 nix build --no-link -L .#checks.x86_64-linux.federation-demo
-nix build --no-link -L .#checks.x86_64-linux.spiffe-openbao
+nix build --no-link -L .#checks.x86_64-linux.spiffe-zero-trust
 nix run .#federation-demo-interactive
 ```
 

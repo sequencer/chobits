@@ -429,3 +429,56 @@ CREATE TABLE IF NOT EXISTS studio_cronjob_runs (
 
 CREATE INDEX IF NOT EXISTS idx_studio_cronjob_runs_job
     ON studio_cronjob_runs (job_id, started_at DESC);
+
+-- Encrypted-at-rest user secrets, bounded capability leases, and per-access audit logs.
+CREATE TABLE IF NOT EXISTS studio_secrets (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    owner_address TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    value_ciphertext_b64 TEXT NOT NULL,
+    nonce_b64 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (site_id, owner_address, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_secrets_owner
+    ON studio_secrets (site_id, owner_address, name);
+
+CREATE TABLE IF NOT EXISTS studio_secret_leases (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    secret_id TEXT NOT NULL REFERENCES studio_secrets(id) ON DELETE CASCADE,
+    secret_name TEXT NOT NULL,
+    owner_address TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    ttl_spec TEXT NOT NULL DEFAULT '',
+    max_uses INTEGER NOT NULL,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    expires_at_ms INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_secret_leases_secret
+    ON studio_secret_leases (site_id, secret_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS studio_secret_access_logs (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    secret_id TEXT NOT NULL REFERENCES studio_secrets(id) ON DELETE CASCADE,
+    lease_id TEXT NOT NULL REFERENCES studio_secret_leases(id) ON DELETE CASCADE,
+    accessed_at TEXT NOT NULL,
+    source_ip TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    agent_address TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_secret_access_logs_secret
+    ON studio_secret_access_logs (site_id, secret_id, accessed_at DESC);

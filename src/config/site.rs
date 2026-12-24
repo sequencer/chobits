@@ -81,6 +81,7 @@ pub struct SiteSettings {
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub workspaces_dir: PathBuf,
+    pub secrets_key_file: Option<PathBuf>,
     pub storage: BlobStorageConfig,
     pub studio_dist: Option<PathBuf>,
     pub worker_entries: Vec<ManagedWorkerSpec>,
@@ -455,6 +456,11 @@ impl Settings {
             state_dir,
             runtime_dir,
             workspaces_dir,
+            secrets_key_file: self
+                .site
+                .secrets_key_file
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty()),
             storage,
             studio_dist: self.site.studio_dist.clone(),
             worker_entries,

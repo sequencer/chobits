@@ -3,8 +3,9 @@
 //! All external actors (Studio browser, approval bridge, peer Chobits sites, and worker
 //! adapters `chobits-codex` / `chobits-omp` / `chobits-agy`) interact exclusively over HTTP APIs — never SQL.
 
-use crate::config::{TrustedProxyNet, is_trusted_proxy_peer};
+use crate::config::{TrustedProxyNet, canonical_ip, is_trusted_proxy_peer};
 use crate::federation::FederationEngine;
+use crate::federation::secrets::{CreateUserSecretReq, MintSecretLeasesReq, UpdateUserSecretReq};
 use crate::federation::account_pool::{
     BorrowWorkerAccountReq, CreateTeamReq, StartLoginSessionReq, SubmitLoginSessionReq,
     UpdateTeamReq, UpdateWorkerAccountReq, UpsertTeamMemberReq, WorkerAccountPollRequest,
@@ -28,7 +29,8 @@ use crate::federation::studio_store::{
 };
 use crate::federation::types::{Actor, Address, FedError, FedResult};
 use crate::federation::worker_api::{
-    CancelTurnRequest, CheckpointRequest, ClaimTurnRequest, ReconcileTurnRequest, SteerTurnRequest,
+    AttemptTokenContext, CancelTurnRequest, CheckpointRequest, ClaimTurnRequest,
+    ReconcileTurnRequest, SteerTurnRequest,
 };
 use crate::federation::workspace_fs;
 use crate::spiffe::PeerSpiffeId;
@@ -80,6 +82,7 @@ pub fn routes(engine: FederationEngine) -> Router {
         authenticate_test_local_middleware,
     ));
     let worker_routes = worker_routes_inner(engine.clone());
+    let secret_lease_routes = agent_secret_lease_routes(engine.clone());
 
     Router::new()
         .merge(operator_probe_routes())
@@ -87,6 +90,7 @@ pub fn routes(engine: FederationEngine) -> Router {
         .route("/fed/v1/users/map", post(map_human_user))
         .merge(authed_test)
         .merge(worker_routes)
+        .merge(secret_lease_routes)
         .with_state(engine.clone())
         .merge(peer_only_routes(engine))
         .route("/fed/{*rest}", any(api_not_found))
@@ -127,6 +131,18 @@ pub fn wrap_trusted_proxy_router(app: Router, trusted_proxies: Vec<TrustedProxyN
     ))
 }
 
+fn agent_secret_lease_routes(engine: FederationEngine) -> Router<FederationEngine> {
+    Router::new()
+        .route(
+            "/fed/v1/secret-leases/{lease_token}",
+            get(redeem_secret_lease),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            engine,
+            authenticate_agent_middleware,
+        ))
+}
+
 /// Worker & agent router exposed on the loopback TCP listener (`site.http.listen_addr`).
 /// Never accepts `x-auth-*` human proxy headers or exposes human/Studio mutation routes.
 pub fn worker_agent_routes(engine: FederationEngine) -> Router {
@@ -135,6 +151,10 @@ pub fn worker_agent_routes(engine: FederationEngine) -> Router {
         .route("/fed/v1/discover", get(discover))
         .route("/fed/v1/threads/{thread_id}", get(get_studio_thread))
         .route("/fed/v1/blobs/{sha256}", get(download_blob))
+        .route(
+            "/fed/v1/secret-leases/{lease_token}",
+            get(redeem_secret_lease),
+        )
         .route_layer(middleware::from_fn_with_state(
             engine.clone(),
             authenticate_agent_middleware,
@@ -454,6 +474,27 @@ fn human_routes_inner() -> Router<FederationEngine> {
                 .delete(delete_cronjob),
         )
         .route("/fed/v1/cronjobs/{job_id}/run", post(run_cronjob_now))
+        // Encrypted User Secrets & Bounded Capability Leases
+        .route(
+            "/fed/v1/me/secrets",
+            get(list_my_secrets).post(create_my_secret),
+        )
+        .route(
+            "/fed/v1/me/secrets/leases",
+            post(mint_my_secret_leases),
+        )
+        .route(
+            "/fed/v1/me/secrets/{secret_id}",
+            patch(update_my_secret).delete(delete_my_secret),
+        )
+        .route(
+            "/fed/v1/me/secrets/{secret_id}/accesses",
+            get(get_my_secret_accesses),
+        )
+        .route(
+            "/fed/v1/me/secret-leases/{lease_id}/revoke",
+            post(revoke_my_secret_lease),
+        )
 }
 
 fn peer_only_routes(engine: FederationEngine) -> Router {
@@ -542,6 +583,9 @@ fn route_allowed_for_agent(method: &Method, path: &str) -> bool {
         return !rest.is_empty() && !rest.contains('/');
     }
     if let Some(rest) = path.strip_prefix("/fed/v1/blobs/") {
+        return !rest.is_empty() && !rest.contains('/');
+    }
+    if let Some(rest) = path.strip_prefix("/fed/v1/secret-leases/") {
         return !rest.is_empty() && !rest.contains('/');
     }
     false
@@ -686,7 +730,7 @@ async fn authenticate_agent_headers(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
-) -> FedResult<Actor> {
+) -> FedResult<(Actor, AttemptTokenContext)> {
     if headers.contains_key("x-auth-issuer")
         || headers.contains_key("x-auth-subject")
         || headers.contains_key("x-chobits-actor")
@@ -700,13 +744,13 @@ async fn authenticate_agent_headers(
             "Missing valid agent bearer token".into(),
         ));
     };
-    let actor = engine.authenticate_agent_token(token).await?;
+    let (actor, attempt_ctx) = engine.authenticate_agent_token_context(token).await?;
     if !route_allowed_for_agent(method, path) {
         return Err(FedError::Forbidden(format!(
             "Agent token is not permitted to access {method} {path}"
         )));
     }
-    Ok(actor)
+    Ok((actor, attempt_ctx))
 }
 
 async fn authenticate_proxy_middleware(
@@ -729,10 +773,12 @@ async fn authenticate_agent_middleware(
 ) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
-    let actor = match authenticate_agent_headers(&engine, &method, &path, req.headers()).await {
-        Ok(a) => a,
-        Err(err) => return err.into_response(),
-    };
+    let (actor, attempt_ctx) =
+        match authenticate_agent_headers(&engine, &method, &path, req.headers()).await {
+            Ok(pair) => pair,
+            Err(err) => return err.into_response(),
+        };
+    req.extensions_mut().insert(attempt_ctx);
     req.extensions_mut().insert(actor);
     next.run(req).await
 }
@@ -745,23 +791,28 @@ async fn authenticate_test_local_middleware(
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let headers = req.headers();
-    let actor = if headers.contains_key("x-chobits-actor")
+    if headers.contains_key("x-chobits-actor")
         || headers.contains_key("x-auth-issuer")
         || headers.contains_key("x-auth-subject")
     {
-        authenticate_proxy_headers(&engine, headers).await
+        match authenticate_proxy_headers(&engine, headers).await {
+            Ok(actor) => {
+                req.extensions_mut().insert(actor);
+            }
+            Err(err) => return err.into_response(),
+        }
     } else if extract_bearer_token(headers).is_some() {
-        authenticate_agent_headers(&engine, &method, &path, headers).await
+        match authenticate_agent_headers(&engine, &method, &path, headers).await {
+            Ok((actor, attempt_ctx)) => {
+                req.extensions_mut().insert(attempt_ctx);
+                req.extensions_mut().insert(actor);
+            }
+            Err(err) => return err.into_response(),
+        }
     } else {
-        Err(FedError::Unauthorized(
-            "Missing valid authentication credentials".into(),
-        ))
-    };
-    let actor = match actor {
-        Ok(a) => a,
-        Err(err) => return err.into_response(),
-    };
-    req.extensions_mut().insert(actor);
+        return FedError::Unauthorized("Missing valid authentication credentials".into())
+            .into_response();
+    }
     next.run(req).await
 }
 
@@ -3208,6 +3259,115 @@ async fn run_cronjob_now(
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let resp = engine.run_cronjob_now(&actor, &job_id, req).await?;
     Ok(Json(serde_json::to_value(resp).map_err(anyhow::Error::from)?))
+}
+
+async fn list_my_secrets(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let secrets = engine.list_user_secrets(&actor).await?;
+    Ok(Json(json!({ "secrets": secrets })))
+}
+
+async fn create_my_secret(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<CreateUserSecretReq>,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    require_human(&actor)?;
+    let dto = engine.create_user_secret(&actor, req).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?),
+    ))
+}
+
+async fn update_my_secret(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(secret_id): Path<String>,
+    Json(req): Json<UpdateUserSecretReq>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let dto = engine.update_user_secret(&actor, &secret_id, req).await?;
+    Ok(Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?))
+}
+
+async fn delete_my_secret(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(secret_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let resp = engine.delete_user_secret(&actor, &secret_id).await?;
+    Ok(Json(resp))
+}
+
+async fn get_my_secret_accesses(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(secret_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let detail = engine.get_user_secret_access_detail(&actor, &secret_id).await?;
+    Ok(Json(serde_json::to_value(detail).map_err(anyhow::Error::from)?))
+}
+
+async fn mint_my_secret_leases(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Json(req): Json<MintSecretLeasesReq>,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    require_human(&actor)?;
+    let leases = engine.mint_secret_leases(&actor, req).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "leases": leases }))))
+}
+
+async fn revoke_my_secret_lease(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(lease_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let dto = engine.revoke_secret_lease(&actor, &lease_id).await?;
+    Ok(Json(serde_json::to_value(dto).map_err(anyhow::Error::from)?))
+}
+
+async fn redeem_secret_lease(
+    State(engine): State<FederationEngine>,
+    Extension(attempt): Extension<AttemptTokenContext>,
+    Path(lease_token): Path<String>,
+    req: Request,
+) -> FedResult<Response> {
+    let source_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| canonical_ip(ci.0.ip()).to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let user_agent = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let raw_secret = engine
+        .redeem_secret_lease(&lease_token, &attempt, &source_ip, user_agent)
+        .await?;
+    let mut resp = Response::new(Body::from(raw_secret.as_str().to_owned()));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
 }
 
 #[cfg(test)]

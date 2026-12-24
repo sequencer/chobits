@@ -2,6 +2,7 @@ import type {
   AgentTriggerPolicy,
   ApprovalHistoryItem,
   Attachment,
+  CreateUserSecretInput,
   Cronjob,
   CronjobInput,
   CronjobPatch,
@@ -9,6 +10,8 @@ import type {
   Identity,
   MailGateHold,
   MailGatePolicy,
+  MintSecretLeasesInput,
+  MintedSecretLease,
   NewThreadDraft,
   Project,
   ProjectColorKey,
@@ -18,6 +21,8 @@ import type {
   ResourceShare,
   ResourceSharePolicy,
   RunToolEvent,
+  SecretAccessDetail,
+  SecretLease,
   SiteInfo,
   SlotExternalPolicy,
   SlotLocalPolicy,
@@ -28,7 +33,9 @@ import type {
   ThreadPostItem,
   ThreadRunItem,
   UpdateAgentInput,
+  UpdateUserSecretInput,
   UserPreferences,
+  UserSecret,
   WorkerAccountSlot,
   WorkerLoginSession,
   WorkerResource,
@@ -79,6 +86,7 @@ export interface StudioBootstrapResponse {
   resourceShares?: ResourceShare[];
   approvalHistory?: ApprovalHistoryItem[];
   cronjobs?: Cronjob[];
+  secrets?: UserSecret[];
   preferences?: Partial<UserPreferences>;
   filesByThread?: Record<string, WorkspaceFile[]>;
   foldersByThread?: Record<string, string[]>;
@@ -251,6 +259,8 @@ export function openStudioEventStream(
     'teams_updated',
     'cronjob_updated',
     'cronjob_deleted',
+    'secret_updated',
+    'secret_deleted',
   ];
   function connect() {
     const after = cursor ? '?after=' + enc(cursor) : '';
@@ -1205,5 +1215,57 @@ export function apiRunCronjobNow(
   return requestJson<CronjobRunNowApiResponse>(`/fed/v1/cronjobs/${enc(jobId)}/run`, {
     method: 'POST',
     body: JSON.stringify({ forcePrompt }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted User Secrets & Bounded Capability Leases
+// ---------------------------------------------------------------------------
+
+export async function fetchUserSecrets(): Promise<UserSecret[]> {
+  const res = await requestJson<{ secrets: UserSecret[] }>('/fed/v1/me/secrets');
+  return res.secrets ?? [];
+}
+
+export function apiCreateUserSecret(input: CreateUserSecretInput): Promise<UserSecret> {
+  return requestJson<UserSecret>('/fed/v1/me/secrets', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function apiUpdateUserSecret(
+  secretId: string,
+  patch: UpdateUserSecretInput,
+): Promise<UserSecret> {
+  return requestJson<UserSecret>(`/fed/v1/me/secrets/${enc(secretId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function apiDeleteUserSecret(secretId: string): Promise<{ deleted: boolean; id: string }> {
+  return requestJson<{ deleted: boolean; id: string }>(`/fed/v1/me/secrets/${enc(secretId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function fetchUserSecretAccesses(secretId: string): Promise<SecretAccessDetail> {
+  return requestJson<SecretAccessDetail>(`/fed/v1/me/secrets/${enc(secretId)}/accesses`);
+}
+
+export async function apiMintSecretLeases(
+  input: MintSecretLeasesInput,
+): Promise<MintedSecretLease[]> {
+  const res = await requestJson<{ leases: MintedSecretLease[] }>('/fed/v1/me/secrets/leases', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return res.leases ?? [];
+}
+
+export function apiRevokeSecretLease(leaseId: string): Promise<SecretLease> {
+  return requestJson<SecretLease>(`/fed/v1/me/secret-leases/${enc(leaseId)}/revoke`, {
+    method: 'POST',
   });
 }

@@ -6,6 +6,7 @@ import type {
   Attachment,
   CenterViewMode,
   ComposerQuoteItem,
+  CreateUserSecretInput,
   Cronjob,
   CronjobInput,
   CronjobModalState,
@@ -16,6 +17,8 @@ import type {
   IdentityPopoverState,
   MailGateHold,
   MailGatePolicy,
+  MintSecretLeasesInput,
+  MintedSecretLease,
   MultiQuoteMode,
   NewThreadDraft,
   Project,
@@ -28,6 +31,8 @@ import type {
   ResourceSharePolicy,
   RightPanelMode,
   RunToolEvent,
+  SecretAccessDetail,
+  SecretLease,
   SettingsSection,
   SidebarThreadFilter,
   SiteInfo,
@@ -43,6 +48,8 @@ import type {
   ThreadTimelineItem,
   TimelineFilter,
   UpdateAgentInput,
+  UpdateUserSecretInput,
+  UserSecret,
   WakePlan,
   WorkerAccountSlot,
   WorkerLoginSession,
@@ -68,6 +75,7 @@ import {
   apiCreateResourceShare,
   apiCreateThread,
   apiCreateThreadDraft,
+  apiCreateUserSecret,
   apiCreateWikiPage,
   apiCreateWorkspaceFolder,
   apiDecideStudioHold,
@@ -75,6 +83,7 @@ import {
   apiDeleteProject,
   apiDeleteResourceShare,
   apiDeleteThreadDraft,
+  apiDeleteUserSecret,
   apiDeleteWikiPage,
   apiDeleteWorkspaceEntries,
   apiGetThread,
@@ -85,6 +94,7 @@ import {
   apiMarkAllRead,
   apiMarkMentionHandled,
   apiMarkThreadRead,
+  apiMintSecretLeases,
   apiPauseGateSender,
   apiPinThread,
   apiPinUserThread,
@@ -95,6 +105,7 @@ import {
   apiRemoveThreadParticipant,
   apiRenameWorkspaceEntry,
   apiResumeGateSender,
+  apiRevokeSecretLease,
   apiRunCronjobNow,
   apiSetInboundGatePolicy,
   apiSetResourceSharePolicy,
@@ -112,6 +123,7 @@ import {
   apiUpdateThread,
   apiUpdateThreadDraft,
   apiUpdateThreadSummary,
+  apiUpdateUserSecret,
   apiUpsertThreadParticipant,
   apiUpsertWikiPage,
   addStudioTeamMember as apiAddStudioTeamMember,
@@ -121,6 +133,8 @@ import {
   fetchCronjobDetail as apiFetchCronjobDetail,
   fetchStudioBootstrap,
   fetchStudioTeams as apiFetchStudioTeams,
+  fetchUserSecretAccesses as apiFetchUserSecretAccesses,
+  fetchUserSecrets as apiFetchUserSecrets,
   fetchWorkerAccounts as apiFetchWorkerAccounts,
   getWorkerLoginSession as apiGetWorkerLoginSession,
   logoutWorkerAccountSlot as apiLogoutWorkerAccountSlot,
@@ -148,6 +162,10 @@ import {
   prettifyComposerText,
   replaceAgentMentionHandles,
 } from '../lib/identityPrettifier';
+import {
+  expandSecretMagicTokensForWire,
+  recordMintedSecretLeases,
+} from '../lib/secretLeaseTokens';
 import {
   buildStudioUrl,
   parseStudioLocation,
@@ -725,7 +743,9 @@ export function buildCreateThreadWirePayloadHelper(
 } {
   return {
     title: input.title,
-    prompt: canonicalizeMentionsForWire(input.prompt, identities),
+    prompt: expandSecretMagicTokensForWire(
+      canonicalizeMentionsForWire(input.prompt, identities),
+    ),
     projectId: input.projectId,
     summaryAgent: input.summaryAgent,
     spawnAgent: input.spawnAgent,
@@ -747,7 +767,9 @@ export function buildCreatePostWirePayloadHelper(
   skippedTargets: string[];
 } {
   return {
-    body: canonicalizeMentionsForWire(input.body, identities),
+    body: expandSecretMagicTokensForWire(
+      canonicalizeMentionsForWire(input.body, identities),
+    ),
     inReplyTo: input.inReplyTo,
     attachments: input.attachments,
     skippedTargets: input.skippedTargets,
@@ -835,6 +857,9 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
   const [cronjobModalState, setCronjobModalState] = useState<CronjobModalState>({
     open: false,
   });
+  const [secrets, setSecrets] = useState<UserSecret[]>(
+    () => initialBootstrap?.secrets ?? [],
+  );
   const loginUpdateListenersRef = useRef<Set<(session: WorkerLoginSession) => void>>(new Set());
 
   const [theme, setThemeState] = useState<ThemeMode>('light');
@@ -1066,6 +1091,9 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
     }
     if (Array.isArray(data.cronjobs)) {
       setCronjobs(data.cronjobs);
+    }
+    if (Array.isArray(data.secrets)) {
+      setSecrets(data.secrets);
     }
     if (Array.isArray(data.projects)) {
       setProjects(data.projects);
@@ -1579,6 +1607,32 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
                 : undefined;
             if (delId) {
               setCronjobs((prev) => prev.filter((j) => j.id !== delId));
+            }
+            return;
+          }
+
+          if (evt.type === 'secret_updated') {
+            if (innerPayload && typeof innerPayload === 'object' && 'id' in innerPayload) {
+              const updatedSecret = innerPayload as UserSecret;
+              setSecrets((prev) => {
+                const idx = prev.findIndex((s) => s.id === updatedSecret.id);
+                const next =
+                  idx === -1
+                    ? [...prev, updatedSecret]
+                    : prev.map((s) => (s.id === updatedSecret.id ? updatedSecret : s));
+                return [...next].sort((a, b) => a.name.localeCompare(b.name));
+              });
+            }
+            return;
+          }
+
+          if (evt.type === 'secret_deleted') {
+            const delId =
+              innerPayload && typeof innerPayload === 'object'
+                ? (innerPayload as { id?: string }).id
+                : undefined;
+            if (delId) {
+              setSecrets((prev) => prev.filter((s) => s.id !== delId));
             }
             return;
           }
@@ -2253,6 +2307,107 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
         const detail = await apiFetchCronjobDetail(jobId);
         setCronjobs((prev) => prev.map((j) => (j.id === detail.job.id ? detail.job : j)));
         return { runs: detail.runs };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const createUserSecret = useCallback(
+    async (input: CreateUserSecretInput): Promise<{ secret?: UserSecret; error?: string }> => {
+      try {
+        const secret = await apiCreateUserSecret(input);
+        setSecrets((prev) => {
+          const exists = prev.some((s) => s.id === secret.id);
+          const next = exists
+            ? prev.map((s) => (s.id === secret.id ? secret : s))
+            : [...prev, secret];
+          return [...next].sort((a, b) => a.name.localeCompare(b.name));
+        });
+        return { secret };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const updateUserSecret = useCallback(
+    async (
+      secretId: string,
+      patch: UpdateUserSecretInput,
+    ): Promise<{ secret?: UserSecret; error?: string }> => {
+      try {
+        const secret = await apiUpdateUserSecret(secretId, patch);
+        setSecrets((prev) =>
+          [...prev.map((s) => (s.id === secret.id ? secret : s))].sort((a, b) =>
+            a.name.localeCompare(b.name),
+          ),
+        );
+        return { secret };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const deleteUserSecret = useCallback(
+    async (secretId: string): Promise<{ deleted?: boolean; error?: string }> => {
+      try {
+        await apiDeleteUserSecret(secretId);
+        setSecrets((prev) => prev.filter((s) => s.id !== secretId));
+        return { deleted: true };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const fetchUserSecretAccesses = useCallback(
+    async (secretId: string): Promise<{ detail?: SecretAccessDetail; error?: string }> => {
+      try {
+        const detail = await apiFetchUserSecretAccesses(secretId);
+        return { detail };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const mintSecretLeases = useCallback(
+    async (
+      input: MintSecretLeasesInput,
+    ): Promise<{ leases?: MintedSecretLease[]; error?: string }> => {
+      try {
+        const leases = await apiMintSecretLeases(input);
+        recordMintedSecretLeases(leases);
+        void apiFetchUserSecrets()
+          .then((list) => {
+            if (Array.isArray(list)) setSecrets(list);
+          })
+          .catch(() => {});
+        return { leases };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    [],
+  );
+
+  const revokeSecretLease = useCallback(
+    async (leaseId: string): Promise<{ lease?: SecretLease; error?: string }> => {
+      try {
+        const lease = await apiRevokeSecretLease(leaseId);
+        void apiFetchUserSecrets()
+          .then((list) => {
+            if (Array.isArray(list)) setSecrets(list);
+          })
+          .catch(() => {});
+        return { lease };
       } catch (err) {
         return { error: err instanceof Error ? err.message : String(err) };
       }
@@ -5641,6 +5796,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       teams,
       cronjobs,
       cronjobModalState,
+      secrets,
       projects,
       threads,
       centerView,
@@ -5709,6 +5865,12 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       deleteCronjob,
       runCronjobNow,
       fetchCronjobRuns,
+      createUserSecret,
+      updateUserSecret,
+      deleteUserSecret,
+      fetchUserSecretAccesses,
+      mintSecretLeases,
+      revokeSecretLease,
       openUserSettings,
       openProjectDashboard,
       openProjectWiki,
@@ -5868,6 +6030,7 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       teams,
       cronjobs,
       cronjobModalState,
+      secrets,
       projects,
       threads,
       centerView,
@@ -5936,6 +6099,12 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       deleteCronjob,
       runCronjobNow,
       fetchCronjobRuns,
+      createUserSecret,
+      updateUserSecret,
+      deleteUserSecret,
+      fetchUserSecretAccesses,
+      mintSecretLeases,
+      revokeSecretLease,
       openUserSettings,
       openProjectDashboard,
       openProjectWiki,

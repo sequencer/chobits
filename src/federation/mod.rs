@@ -15,6 +15,7 @@ pub mod http;
 pub mod mail;
 pub mod outbox;
 pub mod peering;
+pub mod secrets;
 mod studio_replay;
 pub mod studio_store;
 pub mod types;
@@ -92,6 +93,12 @@ pub struct SiteConfig {
     /// Optional base64 ML-DSA-44 seed (useful for deterministic configs or restarts in tests).
     #[builder(default, setter(into))]
     pub signing_seed_b64: Option<String>,
+    /// Optional path to persist/load the site's 256-bit AES-GCM user secrets key (`0600`).
+    #[builder(default, setter(into))]
+    pub secrets_key_path: Option<PathBuf>,
+    /// Optional base64/hex 256-bit AES-GCM user secrets key (useful for deterministic tests).
+    #[builder(default, setter(into))]
+    pub secrets_key_b64: Option<String>,
     /// Bearer token required on `/fed/v1/worker/*` endpoints.
     #[builder(default, setter(into))]
     pub worker_token: Option<String>,
@@ -173,6 +180,12 @@ impl SiteConfig {
             .workspaces_dir(Some(settings.workspaces_dir.clone()))
             .max_blob_bytes(settings.max_blob_bytes)
             .key_path(settings.credentials_dir().join("site-ml-dsa-44.key"))
+            .secrets_key_path(Some(
+                settings
+                    .secrets_key_file
+                    .clone()
+                    .unwrap_or_else(|| settings.credentials_dir().join("site-secrets.key")),
+            ))
             .shared_directory_url(settings.directory_url.clone())
             .auto_publish(settings.publish.clone())
             .auto_wake_on_result(settings.auto_wake_on_result)
@@ -274,6 +287,7 @@ fn resolve_default_storage_config(config: &SiteConfig) -> BlobStorageConfig {
 pub struct FederationEngine {
     pub config: Arc<SiteConfig>,
     pub identity: Arc<SiteIdentity>,
+    pub(crate) secrets_key: Arc<secrets::SiteSecretsKey>,
     pub db: FedDb,
     pub blobs: BlobStore,
     pub http_client: reqwest::Client,
@@ -363,6 +377,20 @@ impl FederationEngine {
             SiteIdentity::generate(&config.site_id)
         };
 
+        let secrets_key = if let Some(encoded) = &config.secrets_key_b64 {
+            secrets::SiteSecretsKey::from_encoded(encoded)?
+        } else if let Some(path) = &config.secrets_key_path {
+            secrets::SiteSecretsKey::load_or_create(path)?
+        } else if !is_in_memory || config.state_dir.is_some() || config.key_path.is_some() {
+            let default_path = config
+                .effective_state_dir()
+                .join("credentials")
+                .join("site-secrets.key");
+            secrets::SiteSecretsKey::load_or_create(&default_path)?
+        } else {
+            secrets::SiteSecretsKey::generate()
+        };
+
         let db = FedDb::open(&config.database_url).await?;
         let storage_cfg = resolve_default_storage_config(&config);
         let blobs = BlobStore::from_config(&storage_cfg)?;
@@ -380,6 +408,7 @@ impl FederationEngine {
         let engine = Self {
             config: Arc::new(config),
             identity: Arc::new(identity),
+            secrets_key: Arc::new(secrets_key),
             db,
             blobs,
             http_client,

@@ -222,6 +222,159 @@
   border-block-start: 1px solid var(--cds-border-subtle-00);
 }
 
+/* ==========================================================================
+   / Slash Command & Secret Lease Multi-Select Wizard Extensions
+   ========================================================================== */
+
+.cb-slash-completion-menu {
+  inline-size: min(24rem, calc(100vw - #{$spacing-07}));
+}
+
+.cb-slash-back-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--cds-icon-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color $duration-fast-01 motion(standard, productive);
+}
+
+.cb-slash-back-btn:hover {
+  background: var(--cds-layer-hover-01);
+  color: var(--cds-icon-primary);
+}
+
+.cb-slash-back-btn:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-slash-check-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 1rem;
+  block-size: 1rem;
+  border: 1px solid var(--cds-icon-primary);
+  background: transparent;
+  color: var(--cds-icon-on-color);
+  flex-shrink: 0;
+  transition:
+    background-color $duration-fast-01 motion(standard, productive),
+    border-color $duration-fast-01 motion(standard, productive);
+}
+
+.cb-slash-check-box.is-checked {
+  background: var(--cds-interactive);
+  border-color: var(--cds-interactive);
+}
+
+.cb-nt-completion-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.cb-slash-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: $spacing-03;
+  padding: $spacing-02 $spacing-04;
+  background: var(--cds-layer-01);
+  border-block-start: 1px solid var(--cds-border-subtle-00);
+}
+
+.cb-slash-lease-form {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-04;
+  padding-block-start: $spacing-03;
+}
+
+.cb-slash-selected-chips {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+  padding-inline: $spacing-04;
+}
+
+.cb-slash-field {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-02;
+  padding-inline: $spacing-04;
+}
+
+.cb-slash-field-label {
+  @include type.type-style('label-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-slash-field-hint {
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-helper);
+}
+
+.cb-slash-presets {
+  display: flex;
+  align-items: center;
+  gap: $spacing-02;
+  flex-wrap: wrap;
+}
+
+.cb-slash-preset-chip {
+  @include type.type-style('code-01');
+  padding: 2px $spacing-03;
+  background: var(--cds-layer-01);
+  border: 1px solid var(--cds-border-subtle-01);
+  color: var(--cds-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color $duration-fast-01 motion(standard, productive),
+    border-color $duration-fast-01 motion(standard, productive),
+    color $duration-fast-01 motion(standard, productive);
+}
+
+.cb-slash-preset-chip:hover {
+  background: var(--cds-layer-hover-01);
+  color: var(--cds-text-primary);
+}
+
+.cb-slash-preset-chip.is-selected {
+  background: var(--cds-layer-selected-01);
+  border-color: var(--cds-interactive);
+  color: var(--cds-text-primary);
+  font-weight: 600;
+}
+
+.cb-slash-preset-chip:focus-visible {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
+.cb-slash-input {
+  inline-size: 100%;
+  block-size: 2rem;
+  padding: 0 $spacing-03;
+  background: var(--cds-field-01);
+  border: none;
+  border-block-end: 1px solid var(--cds-border-strong-01);
+  color: var(--cds-text-primary);
+  @include type.type-style('code-01');
+}
+
+.cb-slash-input:focus {
+  outline: 2px solid var(--cds-focus);
+  outline-offset: -2px;
+}
+
 @media (max-width: 42rem) {
   .cb-nt-completion-menu {
     left: $spacing-03 !important;

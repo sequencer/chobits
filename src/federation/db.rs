@@ -387,6 +387,9 @@ mod tests {
             "fed_worker_account_delegations",
             "studio_cronjobs",
             "studio_cronjob_runs",
+            "studio_secrets",
+            "studio_secret_leases",
+            "studio_secret_access_logs",
         ] {
             assert!(
                 tables.iter().any(|t| t == required),

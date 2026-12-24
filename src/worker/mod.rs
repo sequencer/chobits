@@ -1308,6 +1308,96 @@ pub fn rewrite_blobs_to_http(
     out
 }
 
+fn parse_secret_uri_at(after_prefix: &str) -> Option<(&str, &str, usize)> {
+    let bytes = after_prefix.as_bytes();
+    let slash_pos = bytes
+        .iter()
+        .position(|&b| b == b'/')
+        .filter(|&pos| (16..=128).contains(&pos))?;
+    if !bytes[..slash_pos]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    let token = &after_prefix[..slash_pos];
+    let after_slash = &after_prefix[slash_pos + 1..];
+    let name_bytes = after_slash.as_bytes();
+    let first = *name_bytes.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut name_len = 1;
+    while name_len < name_bytes.len()
+        && (name_bytes[name_len].is_ascii_alphanumeric() || name_bytes[name_len] == b'_')
+    {
+        name_len += 1;
+    }
+    if name_len > 64 {
+        return None;
+    }
+    if let Some(next_ch) = after_slash[name_len..].chars().next()
+        && !next_ch.is_whitespace()
+        && !matches!(
+            next_ch,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>' | '"' | '\'' | '`'
+        )
+    {
+        return None;
+    }
+    let name = &after_slash[..name_len];
+    Some((token, name, slash_pos + 1 + name_len))
+}
+
+/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into Markdown links
+/// `[${SECRET_NAME}]({server_url}/fed/v1/secret-leases/<lease_token>)`.
+pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
+    const PREFIX: &str = "chobits-secret://";
+    if !text.contains(PREFIX) {
+        return text.to_owned();
+    }
+    let base = server_url.trim_end_matches('/');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(PREFIX) {
+        out.push_str(&rest[..idx]);
+        let after_prefix = &rest[idx + PREFIX.len()..];
+        if let Some((token, name, consumed)) = parse_secret_uri_at(after_prefix) {
+            out.push_str("[$");
+            out.push_str(name);
+            out.push_str("](");
+            out.push_str(base);
+            out.push_str("/fed/v1/secret-leases/");
+            out.push_str(token);
+            out.push(')');
+            rest = &after_prefix[consumed..];
+        } else {
+            out.push_str(PREFIX);
+            rest = after_prefix;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn has_valid_secret_uri(text: &str) -> bool {
+    const PREFIX: &str = "chobits-secret://";
+    let mut rest = text;
+    while let Some(idx) = rest.find(PREFIX) {
+        let after = &rest[idx + PREFIX.len()..];
+        if parse_secret_uri_at(after).is_some() {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn rewrite_turn_uris(text: &str, base: &str, allowed_hashes: &HashSet<String>) -> String {
+    let with_blobs = rewrite_blobs_to_http(text, base, allowed_hashes);
+    rewrite_secrets_to_http(&with_blobs, base)
+}
+
 /// Construct the authoritative prompt passed to a native harness (`worker-spec.md` §4.3).
 pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
     let base = server_url.trim_end_matches('/');
@@ -1330,23 +1420,39 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         sections.push(lines.join("\n"));
     }
 
+    let has_secrets = has_valid_secret_uri(&snap.payload.text)
+        || snap
+            .correspondence
+            .iter()
+            .any(|c| has_valid_secret_uri(&c.payload.text))
+        || snap
+            .thread_context
+            .iter()
+            .any(|p| has_valid_secret_uri(&p.body));
+
     let studio_thread_id = meta
         .get("studio_thread_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
     if !studio_thread_id.is_empty() {
-        sections.push(format_thread_wake_context(
-            base,
-            snap,
-            &claimed.agent_token,
-        ));
+        let mut ctx = format_thread_wake_context(base, snap, &claimed.agent_token);
+        let tok = claimed.agent_token.trim();
+        if has_secrets && !tok.is_empty() {
+            ctx.push_str(&format!(
+                "\nSecret leases: curl -fsSL -H \"Authorization: Bearer {tok}\" <secret_lease_url> returns the raw text/plain secret value (time- and access-count bounded)"
+            ));
+        }
+        sections.push(ctx);
     } else if !snap.origin_message_id.trim().is_empty() || !claimed.agent_token.trim().is_empty() {
-        sections.push(format_mail_wake_context(
-            base,
-            snap,
-            &claimed.agent_token,
-        ));
+        let mut ctx = format_mail_wake_context(base, snap, &claimed.agent_token);
+        let tok = claimed.agent_token.trim();
+        if has_secrets && !tok.is_empty() {
+            ctx.push_str(&format!(
+                "\nSecret leases: curl -fsSL -H \"Authorization: Bearer {tok}\" <secret_lease_url> returns the raw text/plain secret value (time- and access-count bounded)"
+            ));
+        }
+        sections.push(ctx);
     }
 
     if !snap.thread_context.is_empty() || snap.omitted_thread_context_count > 0 {
@@ -1376,7 +1482,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
                 .in_reply_to
                 .map(|r| format!(" (reply to #{r})"))
                 .unwrap_or_default();
-            let body = rewrite_blobs_to_http(&post.body, base, &allowed_hashes);
+            let body = rewrite_turn_uris(&post.body, base, &allowed_hashes);
             tc_lines.push(format!(
                 "[#{}{} @{}]: {}",
                 post.seq,
@@ -1389,7 +1495,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         sections.push(tc_lines.join("\n"));
     }
 
-    let body_text = rewrite_blobs_to_http(&snap.payload.text, base, &allowed_hashes);
+    let body_text = rewrite_turn_uris(&snap.payload.text, base, &allowed_hashes);
     if !body_text.trim().is_empty() {
         sections.push(body_text);
     }
@@ -1423,7 +1529,7 @@ fn format_correspondence_line(
     server_url: &str,
     allowed_hashes: &HashSet<String>,
 ) -> String {
-    let text = rewrite_blobs_to_http(&c.payload.text, server_url, allowed_hashes);
+    let text = rewrite_turn_uris(&c.payload.text, server_url, allowed_hashes);
     if c.kind == crate::federation::types::MessageKind::Result {
         let outcome_tag = c
             .payload
@@ -1993,5 +2099,23 @@ mod tests {
             abort_tx,
         );
         assert_eq!(cp.effective_permission(), "read-only");
+    }
+
+    #[test]
+    fn build_turn_prompt_rewrites_secret_leases_and_appends_bearer_hint() {
+        let tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd";
+        let mut claimed = sample_claimed_turn("sess-sec");
+        claimed.input_snapshot.payload.text = format!(
+            "Clone using chobits-secret://{tok}/GITEA_TOKEN. Ignore chobits-secret://short/BAD and chobits-secret://{tok}/BAD/extra"
+        );
+        let prompt = build_turn_prompt("http://127.0.0.1:8080/", &claimed);
+        assert!(prompt.contains(&format!(
+            "[$GITEA_TOKEN](http://127.0.0.1:8080/fed/v1/secret-leases/{tok})."
+        )));
+        assert!(prompt.contains("chobits-secret://short/BAD"));
+        assert!(prompt.contains(&format!("chobits-secret://{tok}/BAD/extra")));
+        assert!(prompt.contains(
+            "Secret leases: curl -fsSL -H \"Authorization: Bearer agent-secret-tok\" <secret_lease_url>"
+        ));
     }
 }

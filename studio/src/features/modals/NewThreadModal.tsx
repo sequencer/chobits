@@ -14,6 +14,10 @@ import {
   useMentionCompletionWizard,
 } from '../../components/MentionCompletionWizard';
 import {
+  SlashCommandMenu,
+  useSlashCommandWizard,
+} from '../../components/SlashCommandWizard';
+import {
   GhostMirrorOverlay,
   useGhostWordCompletion,
   type GhostWordCompletionBinding,
@@ -54,6 +58,7 @@ export function NewThreadModal() {
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const ghostCompletionRef = useRef<GhostWordCompletionBinding | null>(null);
+  const closeSlashRef = useRef<() => void>(() => {});
 
   const mentionWizard = useMentionCompletionWizard({
     text: prompt,
@@ -65,6 +70,7 @@ export function NewThreadModal() {
     active: newThreadModalOpen,
     paused: draftConfirmOpen,
     onBeforeOpen: () => {
+      closeSlashRef.current();
       ghostCompletionRef.current?.clearGhost();
     },
     onCaretRestored: () => {
@@ -72,12 +78,37 @@ export function NewThreadModal() {
     },
   });
 
+  const slashWizard = useSlashCommandWizard({
+    text: prompt,
+    onChangeText: setPrompt,
+    textareaRef: promptRef,
+    anchorContainerRef: canvasRef,
+    placement: 'below-caret',
+    active: newThreadModalOpen,
+    paused: draftConfirmOpen,
+    onBeforeOpen: () => {
+      mentionWizard.closeReset();
+      ghostCompletionRef.current?.clearGhost();
+    },
+    onCaretRestored: () => {
+      ghostCompletionRef.current?.handleSelect();
+    },
+    onNavigateSettings: () => {
+      closeNewThreadModal();
+    },
+  });
+  closeSlashRef.current = slashWizard.closeReset;
+
   const ghostCompletion = useGhostWordCompletion({
     text: prompt,
     viewerScope: viewer,
     textareaRef: promptRef,
     disabled: Boolean(
-      mentionWizard.isOpen || mentionWizard.spawningAgent || draftConfirmOpen,
+      mentionWizard.isOpen ||
+        mentionWizard.spawningAgent ||
+        slashWizard.isOpen ||
+        slashWizard.mintingLease ||
+        draftConfirmOpen,
     ),
     onApplyText: (nextValue, nextCursor) => {
       mentionWizard.scheduleCaret(nextCursor);
@@ -104,6 +135,7 @@ export function NewThreadModal() {
   useEffect(() => {
     if (!newThreadModalOpen) {
       mentionWizard.closeReset();
+      slashWizard.closeReset();
       return undefined;
     }
 
@@ -116,6 +148,7 @@ export function NewThreadModal() {
     setResolvedProjectId(targetProjectId);
     setPrompt(savedDraft ? savedDraft.prompt : '');
     mentionWizard.closeReset();
+    slashWizard.closeReset();
     setDraftConfirmOpen(false);
 
     const rafId = window.requestAnimationFrame(() => {
@@ -144,6 +177,7 @@ export function NewThreadModal() {
 
   const requestExit = useCallback((): boolean => {
     mentionWizard.closeReset();
+    slashWizard.closeReset();
     if (prompt.trim().length > 0) {
       setDraftConfirmOpen(true);
       return false;
@@ -159,10 +193,11 @@ export function NewThreadModal() {
 
   const handleSubmit = () => {
     const trimmedPrompt = prompt.trim();
-    if (!trimmedPrompt || mentionWizard.spawningAgent) return;
+    if (!trimmedPrompt || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
 
     ghostCompletion.clearGhost();
     mentionWizard.closeReset();
+    slashWizard.closeReset();
 
     const createdId = createThread({
       title: '',
@@ -211,9 +246,11 @@ export function NewThreadModal() {
         isFullWidth
         className="cb-stacked-modal cb-nt-floating-modal"
         containerClassName="cb-nt-floating-container"
-        preventCloseOnClickOutside={Boolean(mentionWizard.isOpen || draftConfirmOpen)}
+        preventCloseOnClickOutside={Boolean(
+          mentionWizard.isOpen || slashWizard.isOpen || draftConfirmOpen,
+        )}
         onClose={() => {
-          if (mentionWizard.isOpen || draftConfirmOpen) return false;
+          if (mentionWizard.isOpen || slashWizard.isOpen || draftConfirmOpen) return false;
           return requestExit();
         }}
         data-testid="new-thread-floating-modal"
@@ -245,11 +282,17 @@ export function NewThreadModal() {
                 if (mentionWizard.isOpen) {
                   mentionWizard.closeReset();
                 }
+                if (slashWizard.isOpen) {
+                  slashWizard.closeReset();
+                }
               }}
               onChange={(e) => {
                 const rawVal = e.target.value;
                 const rawCursor = e.target.selectionStart ?? rawVal.length;
                 if (mentionWizard.interceptTextareaChange(rawVal, rawCursor)) {
+                  return;
+                }
+                if (slashWizard.interceptTextareaChange(rawVal, rawCursor)) {
                   return;
                 }
                 const settled = ghostCompletion.preprocessChange(rawVal, rawCursor);
@@ -261,6 +304,9 @@ export function NewThreadModal() {
               }}
               onKeyDown={(e) => {
                 if (mentionWizard.handleTextareaKeyDown(e)) {
+                  return;
+                }
+                if (slashWizard.handleTextareaKeyDown(e)) {
                   return;
                 }
                 if (ghostCompletion.handleKeyDown(e)) {
@@ -276,6 +322,10 @@ export function NewThreadModal() {
             <MentionCompletionMenu
               {...mentionWizard.menuProps}
               testIdPrefix="nt-completion"
+            />
+            <SlashCommandMenu
+              {...slashWizard.menuProps}
+              testIdPrefix="nt-slash"
             />
           </div>
 
@@ -295,7 +345,11 @@ export function NewThreadModal() {
               kind="primary"
               size="2xl"
               className="cb-nt-action-btn"
-              disabled={!prompt.trim() || mentionWizard.spawningAgent}
+              disabled={
+                !prompt.trim() ||
+                mentionWizard.spawningAgent ||
+                slashWizard.mintingLease
+              }
               onClick={handleSubmit}
               data-testid="new-thread-create-btn"
             >

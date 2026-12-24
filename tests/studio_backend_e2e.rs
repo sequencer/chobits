@@ -3155,3 +3155,412 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
         h.abort();
     }
 }
+
+#[tokio::test]
+async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
+    use std::net::SocketAddr;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_local_site(dir.path(), "secrets-site", |_| {}).await;
+
+    // Also bind a dedicated worker_agent_routes TCP listener with ConnectInfo<SocketAddr>
+    // matching `src/main.rs` production `:8787` listener behavior.
+    let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_addr = agent_listener.local_addr().unwrap();
+    let agent_base = format!("http://{agent_addr}");
+    let agent_app = chobits::federation::http::worker_agent_routes(engine.clone());
+    let agent_srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            agent_listener,
+            agent_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let http = reqwest::Client::new();
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let _bob = engine
+        .ensure_human_user("idp", "sub-bob", "bob", "Bob")
+        .await
+        .unwrap();
+
+    let worker_addr = Address::new("codex", "secrets-site").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let agent_dto = engine
+        .spawn_studio_agent(
+            &alice,
+            chobits::federation::studio_store::SpawnAgentReq {
+                name: Some("coder".into()),
+                display_name: Some("Coder".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: Some("gpt-5".into()),
+                reasoning_effort: Some("medium".into()),
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: None,
+                account_slot_id: None,
+                sponsored_by: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let coder_addr = agent_dto.address.clone();
+
+    // 1. Create two encrypted secrets for Alice; verify encryption at rest and RBAC isolation.
+    let gitea_sec: Value = http
+        .post(format!("{url}/fed/v1/me/secrets"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "GITEA_TOKEN",
+            "description": "Private Gitea clone token",
+            "value": "gitea_pat_super_secret_value_999"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gitea_id = gitea_sec["id"].as_str().unwrap().to_owned();
+    assert_eq!(gitea_sec["name"], "GITEA_TOKEN");
+    assert_eq!(gitea_sec["needsUpdate"], false);
+    assert!(gitea_sec.get("value").is_none());
+
+    let npm_sec: Value = http
+        .post(format!("{url}/fed/v1/me/secrets"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "NPM_TOKEN",
+            "description": "Registry token",
+            "value": "npm_secret_xyz"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let npm_id = npm_sec["id"].as_str().unwrap().to_owned();
+
+    // Duplicate secret name returns 409 Conflict.
+    let dup_res = http
+        .post(format!("{url}/fed/v1/me/secrets"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "GITEA_TOKEN",
+            "value": "another"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status(), reqwest::StatusCode::CONFLICT);
+
+    // Ciphertext in SQLite must never contain the plaintext secret.
+    let raw_ct: String = sqlx::query_scalar(
+        "SELECT value_ciphertext_b64 FROM studio_secrets WHERE id = $1",
+    )
+    .bind(&gitea_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert!(!raw_ct.contains("gitea_pat_super_secret_value_999"));
+
+    // Bob sees 0 secrets and cannot inspect Alice's secret accesses (404).
+    let bob_list: Value = http
+        .get(format!("{url}/fed/v1/me/secrets"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_list["secrets"].as_array().unwrap().len(), 0);
+    let bob_detail = http
+        .get(format!("{url}/fed/v1/me/secrets/{gitea_id}/accesses"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-bob")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_detail.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 2. Mint multi-select leases with jiff compound span (`1mo1w1d1h30m`, maxUses = 2); reject ISO `P1M`.
+    let bad_ttl = http
+        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "secretIds": [gitea_id],
+            "ttl": "P1M",
+            "maxUses": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ttl.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let minted_res: Value = http
+        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "secretIds": [gitea_id, npm_id],
+            "ttl": "1mo1w1d1h30m",
+            "maxUses": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let leases = minted_res["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 2);
+    let gitea_uri = leases[0]["uri"].as_str().unwrap().to_owned();
+    let npm_lease_id = leases[1]["leaseId"].as_str().unwrap().to_owned();
+    let npm_uri = leases[1]["uri"].as_str().unwrap().to_owned();
+    assert!(gitea_uri.starts_with("chobits-secret://"));
+    assert!(gitea_uri.ends_with("/GITEA_TOKEN"));
+
+    let gitea_token = gitea_uri
+        .strip_prefix("chobits-secret://")
+        .unwrap()
+        .strip_suffix("/GITEA_TOKEN")
+        .unwrap()
+        .to_owned();
+    let npm_token = npm_uri
+        .strip_prefix("chobits-secret://")
+        .unwrap()
+        .strip_suffix("/NPM_TOKEN")
+        .unwrap()
+        .to_owned();
+
+    // 3. Post a thread containing the chobits-secret:// URI waking @coder, claim turn, and check prompt rewrite.
+    let _th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Clone Private Repo",
+            "prompt": format!("Hi @{coder_addr}, clone using {gitea_uri} and publish with {npm_uri}."),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let worker_client =
+        WorkerClient::new(&agent_base, engine.config.worker_token.clone()).unwrap();
+    let inst = Uuid::new_v4();
+    let claimed = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected queued turn for @coder");
+
+    let prompt = build_turn_prompt(&agent_base, &claimed);
+    let expected_url = format!("{agent_base}/fed/v1/secret-leases/{gitea_token}");
+    assert!(prompt.contains(&format!("[$GITEA_TOKEN]({expected_url})")));
+    assert!(prompt.contains("Secret leases: curl -fsSL -H \"Authorization: Bearer "));
+
+    // 4. Unauthenticated curl and human x-auth-* headers MUST fail with 401 without burning usedCount!
+    let unauth_resp = http.get(&expected_url).send().await.unwrap();
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let human_resp = http
+        .get(&expected_url)
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(human_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 5. Redeem with active agent_token twice (maxUses = 2) -> 200 OK; 3rd redemption -> 410 Gone!
+    for _ in 0..2 {
+        let ok_resp = http
+            .get(&expected_url)
+            .bearer_auth(&claimed.agent_token)
+            .header(reqwest::header::USER_AGENT, "curl/8.11.0")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            ok_resp.text().await.unwrap(),
+            "gitea_pat_super_secret_value_999"
+        );
+    }
+
+    let third_resp = http
+        .get(&expected_url)
+        .bearer_auth(&claimed.agent_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third_resp.status(), reqwest::StatusCode::GONE);
+
+    // 6. Manual revoke on NPM_TOKEN lease -> 410 Gone, and short TTL expiry -> 410 Gone!
+    http.post(format!("{url}/fed/v1/me/secret-leases/{npm_lease_id}/revoke"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let revoked_resp = http
+        .get(format!("{agent_base}/fed/v1/secret-leases/{npm_token}"))
+        .bearer_auth(&claimed.agent_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_resp.status(), reqwest::StatusCode::GONE);
+
+    let short_lease_res: Value = http
+        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "secretIds": [gitea_id],
+            "ttl": "40ms",
+            "maxUses": 5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let short_token = short_lease_res["leases"][0]["uri"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("chobits-secret://")
+        .unwrap()
+        .strip_suffix("/GITEA_TOKEN")
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let expired_resp = http
+        .get(format!("{agent_base}/fed/v1/secret-leases/{short_token}"))
+        .bearer_auth(&claimed.agent_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_resp.status(), reqwest::StatusCode::GONE);
+
+    // 7. Inspect audit detail on GITEA_TOKEN and verify worker, harness, agent, source IP, turn, and user-agent!
+    let audit: Value = http
+        .get(format!("{url}/fed/v1/me/secrets/{gitea_id}/accesses"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let accesses = audit["accesses"].as_array().unwrap();
+    assert_eq!(accesses.len(), 2);
+    assert_eq!(accesses[0]["workerId"], "w-codex");
+    assert_eq!(accesses[0]["harness"], "codex");
+    assert_eq!(accesses[0]["agentAddress"], coder_addr);
+    assert_eq!(accesses[0]["sourceIp"], "127.0.0.1");
+    assert_eq!(accesses[0]["userAgent"], "curl/8.11.0");
+    assert_eq!(accesses[0]["turnId"], claimed.turn_id.hyphenated().to_string());
+    assert_eq!(accesses[0]["leaseUsedCount"], 2);
+    assert_eq!(accesses[0]["leaseMaxUses"], 2);
+
+    // Cleanly finish turn and tear down listeners.
+    worker_client
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            claimed.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "codex-sec-1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                final_text: "Cloned repository successfully.".into(),
+                summary: "Done".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    agent_srv.abort();
+    for h in handles {
+        h.abort();
+    }
+}

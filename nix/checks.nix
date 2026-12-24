@@ -121,13 +121,12 @@
           chobitsModule = self.nixosModules.chobits;
         };
 
-        spiffe-openbao = import ./spiffe-openbao-test.nix {
+        spiffe-zero-trust = import ./spiffe-zero-trust-test.nix {
           inherit pkgs;
           chobitsPkg = self'.packages.chobits;
           workersPkg = self'.packages.chobits-workers;
           chobitsModule = self.nixosModules.chobits;
           workerModule = self.nixosModules.worker;
-          baoModule = self.nixosModules.bao;
         };
 
         stack-integration = import ./stack-test.nix {

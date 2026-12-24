@@ -1403,6 +1403,7 @@ pub enum FedError {
         details: Value,
     },
     NotFound(String),
+    Gone(String),
     Conflict {
         message: String,
         details: Option<Value>,
@@ -1447,6 +1448,7 @@ impl FedError {
             Self::Unauthorized(_) | Self::UnauthorizedWithDetails { .. } => 401,
             Self::Forbidden(_) | Self::ForbiddenWithDetails { .. } => 403,
             Self::NotFound(_) => 404,
+            Self::Gone(_) => 410,
             Self::Conflict { .. } => 409,
             Self::PayloadTooLarge(_) => 413,
             Self::Unavailable(_) => 503,
@@ -1460,6 +1462,7 @@ impl FedError {
             | Self::Unauthorized(m)
             | Self::Forbidden(m)
             | Self::NotFound(m)
+            | Self::Gone(m)
             | Self::PayloadTooLarge(m)
             | Self::Unavailable(m) => (m.clone(), None),
             Self::Conflict { message, details } => (message.clone(), details.clone()),
@@ -1487,6 +1490,7 @@ impl fmt::Display for FedError {
                 write!(f, "forbidden: {m}")
             }
             Self::NotFound(m) => write!(f, "not found: {m}"),
+            Self::Gone(m) => write!(f, "gone: {m}"),
             Self::Conflict { message, .. } => write!(f, "conflict: {message}"),
             Self::PayloadTooLarge(m) => write!(f, "payload too large: {m}"),
             Self::Unavailable(m) => write!(f, "unavailable: {m}"),

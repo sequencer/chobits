@@ -1117,6 +1117,8 @@ pub struct StudioBootstrapDto {
     pub approval_history: Vec<ApprovalHistoryItemDto>,
     #[serde(default)]
     pub cronjobs: Vec<crate::federation::cronjob::CronjobDto>,
+    #[serde(default)]
+    pub secrets: Vec<crate::federation::secrets::UserSecretDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1904,6 +1906,15 @@ impl FederationEngine {
         .bind(&canonical)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE studio_secret_leases
+             SET revoked = 1
+             WHERE site_id = $1 AND owner_address = $2 AND revoked = 0",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         self.notify_cronjobs();
 
@@ -2210,6 +2221,11 @@ impl FederationEngine {
             .bind(&canonical)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM studio_secrets WHERE site_id = $1 AND owner_address = $2")
+            .bind(self.site_id())
+            .bind(&canonical)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM fed_users WHERE site_id = $1 AND address = $2")
             .bind(self.site_id())
             .bind(&canonical)
@@ -2369,6 +2385,7 @@ impl FederationEngine {
         let mail_gate_policy = self.get_studio_gate_policy().await?;
         let approval_history = self.list_approval_history(viewer).await?;
         let cronjobs = self.list_cronjobs(viewer).await?;
+        let secrets = self.list_user_secrets(viewer).await?;
 
         let raw_shares = self.list_resource_shares(viewer).await?;
         let resource_shares = raw_shares
@@ -2399,6 +2416,7 @@ impl FederationEngine {
             resource_shares,
             approval_history,
             cronjobs,
+            secrets,
         })
     }
 
@@ -4744,6 +4762,15 @@ impl FederationEngine {
             "UPDATE studio_cronjobs
              SET enabled = 0, next_run_at = NULL
              WHERE site_id = $1 AND owner_address = $2",
+        )
+        .bind(self.site_id())
+        .bind(&canonical)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_secret_leases
+             SET revoked = 1
+             WHERE site_id = $1 AND owner_address = $2 AND revoked = 0",
         )
         .bind(self.site_id())
         .bind(&canonical)
@@ -10333,6 +10360,14 @@ impl FederationEngine {
     ) -> FedResult<bool> {
         if !viewer.is_human {
             return Ok(false);
+        }
+        if matches!(ev.kind.as_str(), "secret_updated" | "secret_deleted") {
+            return Ok(ev
+                .payload
+                .get("ownerAddress")
+                .and_then(Value::as_str)
+                .and_then(|s| Address::from_str(s).ok())
+                .is_some_and(|o| same_account_id(&o, &viewer.address)));
         }
         if matches!(ev.kind.as_str(), "cronjob_updated" | "cronjob_deleted") {
             let is_owner = ev

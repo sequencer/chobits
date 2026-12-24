@@ -27,6 +27,7 @@ import {
   Checkmark,
   Close,
   Flash,
+  Locked,
   NotificationOff,
   Quotes,
   Return,
@@ -38,6 +39,10 @@ import {
   MentionCompletionMenu,
   useMentionCompletionWizard,
 } from '../../components/MentionCompletionWizard';
+import {
+  SlashCommandMenu,
+  useSlashCommandWizard,
+} from '../../components/SlashCommandWizard';
 import {
   GhostMirrorOverlay,
   useGhostWordCompletion,
@@ -188,6 +193,9 @@ export function Composer({ thread }: ComposerProps) {
     [activeBlock, draft, setComposerDraft, thread.id],
   );
 
+  const mentionWizardRef = useRef<{ closeReset: () => void } | null>(null);
+  const slashWizardRef = useRef<{ closeReset: () => void } | null>(null);
+
   const mentionWizard = useMentionCompletionWizard({
     text: activeTextareaValue,
     onChangeText: (nextBlockValue) => applyActiveBlockText(nextBlockValue),
@@ -197,6 +205,7 @@ export function Composer({ thread }: ComposerProps) {
     originThread: thread,
     active: access.canTalk && threadFocusSeq === null,
     onBeforeOpen: () => {
+      slashWizardRef.current?.closeReset();
       ghostCompletionRef.current?.clearGhost();
       setAttachOpen(false);
       setIsEditorFocused(true);
@@ -205,6 +214,26 @@ export function Composer({ thread }: ComposerProps) {
       ghostCompletionRef.current?.handleSelect();
     },
   });
+  mentionWizardRef.current = mentionWizard;
+
+  const slashWizard = useSlashCommandWizard({
+    text: activeTextareaValue,
+    onChangeText: (nextBlockValue) => applyActiveBlockText(nextBlockValue),
+    textareaRef,
+    anchorContainerRef: capsuleRef,
+    placement: 'above-container',
+    active: access.canTalk && threadFocusSeq === null,
+    onBeforeOpen: () => {
+      mentionWizardRef.current?.closeReset();
+      ghostCompletionRef.current?.clearGhost();
+      setAttachOpen(false);
+      setIsEditorFocused(true);
+    },
+    onCaretRestored: () => {
+      ghostCompletionRef.current?.handleSelect();
+    },
+  });
+  slashWizardRef.current = slashWizard;
 
   const ghostCompletion = useGhostWordCompletion({
     text: activeTextareaValue,
@@ -213,6 +242,8 @@ export function Composer({ thread }: ComposerProps) {
     disabled:
       mentionWizard.isOpen ||
       mentionWizard.spawningAgent ||
+      slashWizard.isOpen ||
+      slashWizard.mintingLease ||
       attachOpen ||
       !showActiveBlockAsTextarea ||
       threadFocusSeq !== null,
@@ -242,6 +273,7 @@ export function Composer({ thread }: ComposerProps) {
     isComposingRef.current = false;
     pendingLocalCaretRef.current = null;
     mentionWizard.closeReset();
+    slashWizard.closeReset();
     setAttachOpen(false);
     setSilentMode(false);
     // Reset local composer UI state when switching threads.
@@ -306,16 +338,17 @@ export function Composer({ thread }: ComposerProps) {
   ]);
 
   useEffect(() => {
-    if (!attachOpen && !mentionWizard.isOpen) return;
+    if (!attachOpen && !mentionWizard.isOpen && !slashWizard.isOpen) return;
     const handleDocClick = (e: MouseEvent) => {
       if (capsuleRef.current && !capsuleRef.current.contains(e.target as Node)) {
         setAttachOpen(false);
         mentionWizard.closeReset();
+        slashWizard.closeReset();
       }
     };
     document.addEventListener('mousedown', handleDocClick);
     return () => document.removeEventListener('mousedown', handleDocClick);
-  }, [attachOpen, mentionWizard]);
+  }, [attachOpen, mentionWizard, slashWizard]);
 
   const maxPostSeq = useMemo(() => {
     let max = 0;
@@ -410,6 +443,7 @@ export function Composer({ thread }: ComposerProps) {
   useEffect(() => {
     if (!isChainMode) return undefined;
     mentionWizard.closeReset();
+    slashWizard.closeReset();
     setAttachOpen(false);
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.defaultPrevented) return;
@@ -511,6 +545,9 @@ export function Composer({ thread }: ComposerProps) {
     if (mentionWizard.interceptTextareaChange(rawVal, rawCursor)) {
       return;
     }
+    if (slashWizard.interceptTextareaChange(rawVal, rawCursor)) {
+      return;
+    }
     const settled = ghostCompletion.preprocessChange(rawVal, rawCursor);
     const prettified = prettifyComposerChange(settled.value, settled.cursor);
     applyActiveBlockText(prettified.value, prettified.cursor);
@@ -521,6 +558,7 @@ export function Composer({ thread }: ComposerProps) {
     const target = blocks[safeIdx]!;
     ghostCompletion.clearGhost();
     mentionWizard.closeReset();
+    slashWizard.closeReset();
     setComposingRawOverride(null);
     setActiveBlockIndex(safeIdx);
     setIsEditorFocused(true);
@@ -543,7 +581,12 @@ export function Composer({ thread }: ComposerProps) {
     if (nextFocused && capsuleRef.current?.contains(nextFocused)) {
       return;
     }
-    if (mentionWizard.isOpen || mentionWizard.spawningAgent) {
+    if (
+      mentionWizard.isOpen ||
+      mentionWizard.spawningAgent ||
+      slashWizard.isOpen ||
+      slashWizard.mintingLease
+    ) {
       return;
     }
     setComposingRawOverride(null);
@@ -604,11 +647,12 @@ export function Composer({ thread }: ComposerProps) {
     Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0;
 
   const handleSubmit = (forceSilent = false) => {
-    if (!canSubmit || mentionWizard.spawningAgent) return;
+    if (!canSubmit || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
     const sent = submitPost(thread.id, { silent: forceSilent || silentMode });
     if (sent) {
       ghostCompletion.clearGhost();
       mentionWizard.closeReset();
+      slashWizard.closeReset();
       setComposingRawOverride(null);
       setActiveBlockIndex(0);
       setAttachOpen(false);
@@ -631,6 +675,9 @@ export function Composer({ thread }: ComposerProps) {
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (mentionWizard.handleTextareaKeyDown(e)) {
+      return;
+    }
+    if (slashWizard.handleTextareaKeyDown(e)) {
       return;
     }
     if (ghostCompletion.handleKeyDown(e)) {
@@ -971,6 +1018,10 @@ export function Composer({ thread }: ComposerProps) {
                   {...mentionWizard.menuProps}
                   testIdPrefix="reply-completion"
                 />
+                <SlashCommandMenu
+                  {...slashWizard.menuProps}
+                  testIdPrefix="reply-slash"
+                />
 
                 {attachments.length > 0 && (
                   <div className="cb-composer-atts">
@@ -1038,6 +1089,9 @@ export function Composer({ thread }: ComposerProps) {
                               onMouseDown={() => {
                                 if (mentionWizard.isOpen) {
                                   mentionWizard.closeReset();
+                                }
+                                if (slashWizard.isOpen) {
+                                  slashWizard.closeReset();
                                 }
                               }}
                               onChange={handleDraftChange}
@@ -1135,6 +1189,7 @@ export function Composer({ thread }: ComposerProps) {
                       label={t('btnMention')}
                       onClick={() => {
                         setAttachOpen(false);
+                        slashWizard.closeReset();
                         if (!showActiveBlockAsTextarea) {
                           activateBlock(blocks.length - 1, 'end');
                           window.requestAnimationFrame(() => {
@@ -1146,6 +1201,26 @@ export function Composer({ thread }: ComposerProps) {
                       }}
                     >
                       <At size={16} />
+                    </IconButton>
+
+                    <IconButton
+                      kind={slashWizard.isOpen ? 'tertiary' : 'ghost'}
+                      size="sm"
+                      label={t('btnInsertSecret')}
+                      onClick={() => {
+                        setAttachOpen(false);
+                        mentionWizard.closeReset();
+                        if (!showActiveBlockAsTextarea) {
+                          activateBlock(blocks.length - 1, 'end');
+                          window.requestAnimationFrame(() => {
+                            slashWizard.toggleAtCursor();
+                          });
+                        } else {
+                          slashWizard.toggleAtCursor();
+                        }
+                      }}
+                    >
+                      <Locked size={16} />
                     </IconButton>
 
                     <Popover

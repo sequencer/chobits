@@ -16,6 +16,11 @@ static CHOBITS_BLOB_URI_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("CHOBITS_BLOB_URI_RE must compile")
 });
 
+static CHOBITS_SECRET_URI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"chobits-secret://([A-Za-z0-9_-]{16,128})/([A-Za-z_][A-Za-z0-9_]*)([^\s\)\]\}>"'`,;.:?!]*)"#)
+        .expect("CHOBITS_SECRET_URI_RE must compile")
+});
+
 static LEADING_MENTIONS_BTW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)^\s*(?:@[^\s]+\s+)*/btw(?:\s+(.*))?$")
         .expect("LEADING_MENTIONS_BTW_RE must compile")
@@ -94,7 +99,7 @@ fn format_correspondence_section(
     let mut lines = Vec::with_capacity(corrs.len() + 1);
     lines.push(header.to_owned());
     for c in corrs {
-        let c_text = rewrite_blobs_to_http(&c.payload.text, base, allowed_hashes);
+        let c_text = rewrite_turn_uris(&c.payload.text, base, allowed_hashes);
         let c_from = if c.from.is_empty() {
             "unknown"
         } else {
@@ -151,7 +156,7 @@ fn format_thread_context_section(
             .in_reply_to
             .map(|r| format!(" (reply to #{r})"))
             .unwrap_or_default();
-        let p_text = rewrite_blobs_to_http(&p.body, base, allowed_hashes);
+        let p_text = rewrite_turn_uris(&p.body, base, allowed_hashes);
         tc_lines.push(format!(
             "[#{}{reply_tag} @{}]: {}",
             p.seq,
@@ -239,6 +244,61 @@ pub fn rewrite_blobs_to_http(
             format!("{base}/fed/v1/blobs/{sha}{suffix}")
         })
         .into_owned()
+}
+
+/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into Markdown links
+/// `[${SECRET_NAME}]({server_url}/fed/v1/secret-leases/<lease_token>)`.
+pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
+    if !text.contains("chobits-secret://") {
+        return text.to_owned();
+    }
+    let base = server_url.trim_end_matches('/');
+    CHOBITS_SECRET_URI_RE
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let extra = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            if !extra.is_empty() {
+                return full.to_owned();
+            }
+            let token = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let name = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            format!("[${name}]({base}/fed/v1/secret-leases/{token})")
+        })
+        .into_owned()
+}
+
+fn rewrite_turn_uris(text: &str, base: &str, allowed_hashes: &HashSet<String>) -> String {
+    let with_blobs = rewrite_blobs_to_http(text, base, allowed_hashes);
+    rewrite_secrets_to_http(&with_blobs, base)
+}
+
+fn has_valid_secret_uri(text: &str) -> bool {
+    text.contains("chobits-secret://")
+        && CHOBITS_SECRET_URI_RE
+            .captures_iter(text)
+            .any(|caps| caps.get(3).map(|m| m.as_str()).unwrap_or("").is_empty())
+}
+
+fn snapshot_contains_secret_leases(snap: &InputSnapshot, extra_texts: &[&str]) -> bool {
+    has_valid_secret_uri(&snap.payload.text)
+        || snap
+            .correspondence
+            .iter()
+            .any(|c| has_valid_secret_uri(&c.payload.text))
+        || snap
+            .thread_context
+            .iter()
+            .any(|p| has_valid_secret_uri(&p.body))
+        || extra_texts.iter().any(|t| has_valid_secret_uri(t))
+}
+
+fn append_secret_lease_auth_hint(mut wake_ctx: String, agent_token: &str, has_secrets: bool) -> String {
+    if has_secrets && !agent_token.is_empty() {
+        wake_ctx.push_str(&format!(
+            "\nSecret leases: curl -fsSL -H \"Authorization: Bearer {agent_token}\" <secret_lease_url> returns the raw text/plain secret value (time- and access-count bounded)"
+        ));
+    }
+    wake_ctx
 }
 
 /// Format `[Wake-up Context]` header for Thread wakes.
@@ -388,12 +448,21 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
     }
 
     // 2. [Wake-up Context] header
+    let has_secrets = snapshot_contains_secret_leases(snap, &[]);
     let thread_id = meta_str(meta, "studio_thread_id").unwrap_or("").trim();
     let origin_msg_id = snap.origin_message_id.trim();
     if !thread_id.is_empty() {
-        sections.push(format_thread_wake_context(base, snap, agent_token));
+        sections.push(append_secret_lease_auth_hint(
+            format_thread_wake_context(base, snap, agent_token),
+            agent_token,
+            has_secrets,
+        ));
     } else if !origin_msg_id.is_empty() || !agent_token.is_empty() {
-        sections.push(format_mail_wake_context(base, snap, agent_token));
+        sections.push(append_secret_lease_auth_hint(
+            format_mail_wake_context(base, snap, agent_token),
+            agent_token,
+            has_secrets,
+        ));
     }
 
     // 3. Chronological unseen thread_context + omitted count
@@ -409,7 +478,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
     }
 
     // 4. Primary turn message body
-    let body_text = rewrite_blobs_to_http(&snap.payload.text, base, &allowed_hashes);
+    let body_text = rewrite_turn_uris(&snap.payload.text, base, &allowed_hashes);
     if !body_text.is_empty() {
         sections.push(body_text);
     }
@@ -603,12 +672,22 @@ pub fn build_btw_prompt(
     }
 
     // 3. [Wake-up Context] header
+    let has_secrets =
+        snapshot_contains_secret_leases(snap, &[req.quote.as_str(), req.question.as_str()]);
     let thread_id = meta_str(meta, "studio_thread_id").unwrap_or("").trim();
     let origin_msg_id = snap.origin_message_id.trim();
     if !thread_id.is_empty() {
-        sections.push(format_thread_wake_context(base, snap, agent_token));
+        sections.push(append_secret_lease_auth_hint(
+            format_thread_wake_context(base, snap, agent_token),
+            agent_token,
+            has_secrets,
+        ));
     } else if !origin_msg_id.is_empty() || !agent_token.is_empty() {
-        sections.push(format_mail_wake_context(base, snap, agent_token));
+        sections.push(append_secret_lease_auth_hint(
+            format_mail_wake_context(base, snap, agent_token),
+            agent_token,
+            has_secrets,
+        ));
     }
 
     // 4. Chronological unseen thread_context + omitted count
@@ -625,7 +704,7 @@ pub fn build_btw_prompt(
 
     // 5. Quoted excerpt (if provided)
     if !req.quote.is_empty() {
-        let quote_text = rewrite_blobs_to_http(&req.quote, base, &allowed_hashes);
+        let quote_text = rewrite_turn_uris(&req.quote, base, &allowed_hashes);
         let quoted_lines = quote_text
             .lines()
             .map(|ln| format!("> {ln}"))
@@ -635,7 +714,7 @@ pub fn build_btw_prompt(
     }
 
     // 6. Side question
-    let question_text = rewrite_blobs_to_http(&req.question, base, &allowed_hashes);
+    let question_text = rewrite_turn_uris(&req.question, base, &allowed_hashes);
     if !question_text.is_empty() {
         sections.push(format!("Side question:\n{question_text}"));
     }
@@ -1061,5 +1140,37 @@ mod tests {
             build_btw_prompt("http://127.0.0.1:8787", &claimed, None),
             build_turn_prompt("http://127.0.0.1:8787", &claimed)
         );
+    }
+
+    #[test]
+    fn rewrite_secrets_to_http_rewrites_valid_tokens_and_adds_wake_hint() {
+        let tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd";
+        let input = format!(
+            "Clone with chobits-secret://{tok}/GITEA_TOKEN. Leave chobits-secret://short/BAD and chobits-secret://{tok}/BAD/extra untouched."
+        );
+        let out = rewrite_secrets_to_http(&input, "http://127.0.0.1:8787/");
+        assert_eq!(
+            out,
+            format!(
+                "Clone with [$GITEA_TOKEN](http://127.0.0.1:8787/fed/v1/secret-leases/{tok}). Leave chobits-secret://short/BAD and chobits-secret://{tok}/BAD/extra untouched."
+            )
+        );
+
+        let claimed = sample_claimed_turn(
+            &format!("Use chobits-secret://{tok}/GITEA_TOKEN to clone"),
+            json!({
+                "studio_thread_id": "th-sec-1",
+                "studio_thread_iid": 7,
+                "studio_thread_title": "Private clone"
+            }),
+            "agent-bearer-xyz",
+        );
+        let prompt = build_turn_prompt("http://127.0.0.1:8787/", &claimed);
+        assert!(prompt.contains(&format!(
+            "[$GITEA_TOKEN](http://127.0.0.1:8787/fed/v1/secret-leases/{tok})"
+        )));
+        assert!(prompt.contains(
+            "Secret leases: curl -fsSL -H \"Authorization: Bearer agent-bearer-xyz\" <secret_lease_url>"
+        ));
     }
 }

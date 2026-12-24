@@ -48,6 +48,8 @@ pub struct AttemptTokenContext {
     pub attempt_id: Uuid,
     pub turn_id: Uuid,
     pub conversation_address: Address,
+    pub worker_id: String,
+    pub harness: String,
     pub lease_expires_at: DateTime<Utc>,
 }
 
@@ -349,6 +351,15 @@ fn parse_agent_record_row(r: sqlx::sqlite::SqliteRow) -> FedResult<AgentRecord> 
 impl FederationEngine {
     /// Authenticate an attempt-scoped `agent_token` in `federation` mode (§2.1).
     pub async fn authenticate_agent_token(&self, token: &str) -> FedResult<Actor> {
+        Ok(self.authenticate_agent_token_context(token).await?.0)
+    }
+
+    /// Authenticate an attempt-scoped `agent_token`, returning both the conversation `Actor`
+    /// and the verified `(attempt_id, turn_id, worker_id, harness)` execution context.
+    pub async fn authenticate_agent_token_context(
+        &self,
+        token: &str,
+    ) -> FedResult<(Actor, AttemptTokenContext)> {
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return Err(FedError::Unauthorized("Empty bearer token".into()));
@@ -359,11 +370,12 @@ impl FederationEngine {
             .ok_or_else(|| {
                 FedError::Unauthorized("Invalid or expired agent attempt token".into())
             })?;
-        Ok(Actor {
-            address: ctx.conversation_address,
+        let actor = Actor {
+            address: ctx.conversation_address.clone(),
             is_human: false,
             user_id: None,
-        })
+        };
+        Ok((actor, ctx))
     }
 
     pub async fn resolve_agent_token_attempt(
@@ -375,7 +387,8 @@ impl FederationEngine {
         let now_ms = dt_to_ms(now);
         let row = sqlx::query(
             "SELECT a.id, a.turn_id, a.status, a.lease_expires_at,
-                    t.current_attempt_id, t.status, t.conversation_address
+                    t.current_attempt_id, t.status, t.conversation_address,
+                    a.worker_id, a.harness
              FROM fed_turn_attempts a
              JOIN fed_turns t ON t.id = a.turn_id
              WHERE a.site_id = $1 AND a.agent_token_hash = $2",
@@ -399,6 +412,8 @@ impl FederationEngine {
             .transpose()?;
         let turn_status: String = r.get(5);
         let conv_addr = Address::from_str(r.get::<&str, _>(6))?;
+        let worker_id: String = r.get(7);
+        let harness: String = r.get(8);
 
         if cur_att != Some(attempt_id)
             || !matches!(turn_status.as_str(), "claimed" | "running")
@@ -412,6 +427,8 @@ impl FederationEngine {
             attempt_id,
             turn_id,
             conversation_address: conv_addr,
+            worker_id,
+            harness,
             lease_expires_at: ms_to_dt(lease_expires_ms),
         }))
     }

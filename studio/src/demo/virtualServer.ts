@@ -30,6 +30,7 @@ import {
   type ResourceShare,
   type ResourceSharePolicy,
   type RunToolEvent,
+  type SecretLease,
   type SpawnAgentInput,
   type StudioTeam,
   type SlotLocalPolicy,
@@ -40,6 +41,7 @@ import {
   type ThreadRunItem,
   type UpdateAgentInput,
   type UserPreferences,
+  type UserSecret,
   type WorkerAccountSlot,
   type WorkerLoginAuthMethod,
   type WorkerLoginChallenge,
@@ -1008,6 +1010,10 @@ export class DemoVirtualServer {
         this.persist();
         return { status: 204 };
       }
+    }
+
+    if (segments[0] === 'me' && (segments[1] === 'secrets' || segments[1] === 'secret-leases')) {
+      return this.handleDemoSecretsRoute(upper, segments.slice(1), body);
     }
 
     // 4. Inbox Read & Mention Triage
@@ -2863,4 +2869,218 @@ export class DemoVirtualServer {
 
     return { status: 404, body: { error: 'Unknown cronjobs route' } };
   }
+
+  private handleDemoSecretsRoute(
+    method: string,
+    sub: string[],
+    body: Record<string, unknown>,
+  ): VirtualHttpResponse {
+    const viewer = this.state.viewer;
+    const secrets = this.state.secrets ?? (this.state.secrets = []);
+    const leasesBySecret =
+      this.state.secretLeasesBySecret ?? (this.state.secretLeasesBySecret = {});
+    const accessesBySecret =
+      this.state.secretAccessesBySecret ?? (this.state.secretAccessesBySecret = {});
+
+    if (sub[0] === 'secret-leases' && sub[1] && sub[2] === 'revoke' && method === 'POST') {
+      const leaseId = sub[1];
+      for (const sec of secrets) {
+        if (!sameDemoIdentity(sec.ownerAddress, viewer)) continue;
+        const list = leasesBySecret[sec.id] ?? [];
+        const lease = list.find((l) => l.id === leaseId);
+        if (lease) {
+          lease.revoked = true;
+          lease.status = 'revoked';
+          sec.activeLeaseCount = list.filter((l) => l.status === 'active').length;
+          this.persist();
+          this.emitSse('secret_updated', sec);
+          return { status: 200, body: lease };
+        }
+      }
+      return { status: 404, body: { error: 'Secret lease not found' } };
+    }
+
+    if (sub[0] !== 'secrets') {
+      return { status: 404, body: { error: 'Not found' } };
+    }
+
+    if (method === 'GET' && sub.length === 1) {
+      return {
+        status: 200,
+        body: {
+          secrets: secrets
+            .filter((s) => sameDemoIdentity(s.ownerAddress, viewer))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        },
+      };
+    }
+
+    if (method === 'POST' && sub.length === 1) {
+      const name = String(body.name ?? '').trim();
+      const value = String(body.value ?? '');
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name)) {
+        return { status: 400, body: { error: 'Invalid secret name' } };
+      }
+      if (!value.trim()) {
+        return { status: 400, body: { error: 'Secret value must not be empty' } };
+      }
+      if (secrets.some((s) => sameDemoIdentity(s.ownerAddress, viewer) && s.name === name)) {
+        return { status: 409, body: { error: `A secret named '${name}' already exists` } };
+      }
+      const now = nowIso();
+      const created: UserSecret = {
+        id: `sec-${randomHex(8)}`,
+        ownerAddress: viewer,
+        name,
+        description: String(body.description ?? '').trim(),
+        needsUpdate: false,
+        activeLeaseCount: 0,
+        totalLeaseCount: 0,
+        totalAccessCount: 0,
+        lastAccessedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      secrets.push(created);
+      leasesBySecret[created.id] = [];
+      accessesBySecret[created.id] = [];
+      this.persist();
+      this.emitSse('secret_updated', created);
+      return { status: 201, body: created };
+    }
+
+    if (method === 'POST' && sub[1] === 'leases' && sub.length === 2) {
+      const secretIds = Array.isArray(body.secretIds) ? body.secretIds.map(String) : [];
+      const ttl = String(body.ttl ?? '1h').trim();
+      const maxUses = Number(body.maxUses ?? 1);
+      if (secretIds.length === 0 || !ttl || !Number.isInteger(maxUses) || maxUses < 1) {
+        return { status: 400, body: { error: 'Invalid lease parameters' } };
+      }
+      const ttlMs = parseDemoFriendlyTtlMs(ttl);
+      if (ttlMs === null) {
+        return { status: 400, body: { error: `Invalid lease duration '${ttl}'` } };
+      }
+      const now = nowIso();
+      const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+      const minted = [];
+      for (const sid of secretIds) {
+        const sec = secrets.find(
+          (s) => s.id === sid && sameDemoIdentity(s.ownerAddress, viewer),
+        );
+        if (!sec) {
+          return { status: 404, body: { error: `Secret '${sid}' not found` } };
+        }
+        const leaseId = `lease-${randomHex(8)}`;
+        const token = `${randomHex(16)}${randomHex(16)}`;
+        const lease: SecretLease = {
+          id: leaseId,
+          secretId: sec.id,
+          secretName: sec.name,
+          ttlSpec: ttl,
+          maxUses,
+          usedCount: 0,
+          expiresAt,
+          revoked: false,
+          status: 'active',
+          createdAt: now,
+        };
+        const list = leasesBySecret[sec.id] ?? (leasesBySecret[sec.id] = []);
+        list.unshift(lease);
+        sec.totalLeaseCount = list.length;
+        sec.activeLeaseCount = list.filter((l) => l.status === 'active').length;
+        this.emitSse('secret_updated', sec);
+        minted.push({
+          leaseId,
+          secretId: sec.id,
+          secretName: sec.name,
+          uri: `chobits-secret://${token}/${sec.name}`,
+          ttlSpec: ttl,
+          maxUses,
+          expiresAt,
+        });
+      }
+      this.persist();
+      return { status: 201, body: { leases: minted } };
+    }
+
+    const secretId = sub[1];
+    const sec = secretId
+      ? secrets.find((s) => s.id === secretId && sameDemoIdentity(s.ownerAddress, viewer))
+      : undefined;
+    if (!sec) {
+      return { status: 404, body: { error: 'Secret not found' } };
+    }
+
+    if (method === 'GET' && sub[2] === 'accesses') {
+      return {
+        status: 200,
+        body: {
+          secretId: sec.id,
+          leases: leasesBySecret[sec.id] ?? [],
+          accesses: accessesBySecret[sec.id] ?? [],
+        },
+      };
+    }
+
+    if (method === 'PATCH' && sub.length === 2) {
+      if (typeof body.name === 'string') {
+        const nextName = body.name.trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(nextName)) {
+          return { status: 400, body: { error: 'Invalid secret name' } };
+        }
+        sec.name = nextName;
+      }
+      if (typeof body.description === 'string') {
+        sec.description = body.description.trim();
+      }
+      if (typeof body.value === 'string' && body.value.trim()) {
+        sec.needsUpdate = false;
+      }
+      sec.updatedAt = nowIso();
+      this.persist();
+      this.emitSse('secret_updated', sec);
+      return { status: 200, body: sec };
+    }
+
+    if (method === 'DELETE' && sub.length === 2) {
+      this.state.secrets = secrets.filter((s) => s.id !== sec.id);
+      delete leasesBySecret[sec.id];
+      delete accessesBySecret[sec.id];
+      this.persist();
+      this.emitSse('secret_deleted', { id: sec.id, ownerAddress: sec.ownerAddress });
+      return { status: 200, body: { id: sec.id, deleted: true } };
+    }
+
+    return { status: 404, body: { error: 'Unknown secrets route' } };
+  }
+}
+
+function parseDemoFriendlyTtlMs(raw: string): number | null {
+  const re = /(\d+)\s*(mo|y|w|d|h|m|s)/g;
+  let total = 0;
+  let consumed = 0;
+  const compact = raw.replace(/\s+/g, '');
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(compact)) !== null) {
+    if (match.index !== consumed) return null;
+    consumed += match[0].length;
+    const n = Number.parseInt(match[1] ?? '0', 10);
+    const unit = match[2];
+    const mult =
+      unit === 's'
+        ? 1000
+        : unit === 'm'
+          ? 60_000
+          : unit === 'h'
+            ? 3_600_000
+            : unit === 'd'
+              ? 86_400_000
+              : unit === 'w'
+                ? 7 * 86_400_000
+                : unit === 'mo'
+                  ? 30 * 86_400_000
+                  : 365 * 86_400_000;
+    total += n * mult;
+  }
+  return consumed === compact.length && total > 0 ? total : null;
 }

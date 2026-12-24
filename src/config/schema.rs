@@ -14,7 +14,6 @@ pub struct Settings {
     pub(super) federation: FederationOptions,
     pub(super) directory: DirectoryOptions,
     pub(super) worker: WorkerOptions,
-    pub(super) openbao: OpenBaoOptions,
     pub(super) sandbox: SandboxOptions,
     pub(crate) spiffe: SpiffeOptions,
     pub(super) logging: LoggingOptions,
@@ -78,6 +77,8 @@ pub(super) struct SiteOptions {
     pub(super) workspaces_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) studio_dist: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) secrets_key_file: Option<PathBuf>,
     pub(super) studio: SiteStudioOptions,
     pub(super) federation: FederationOptions,
     pub(super) compaction: SiteCompactionOptions,
@@ -373,75 +374,6 @@ pub(super) struct WorkerMcpOptions {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct OpenBaoOptions {
-    pub(super) mcp: OpenBaoMcpOptions,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) cert_role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) ca_cert: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) spiffe_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) approval_timeout_secs: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "string_list"
-    )]
-    pub(super) allowed_prefixes: Option<Vec<String>>,
-    pub(super) gate: OpenBaoGateOptions,
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct OpenBaoMcpOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) listen_addr: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) allow_non_loopback: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) command_timeout_secs: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) caller_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) token: Option<String>,
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct OpenBaoGateOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) spiffe_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) client_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) listen_addr: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) plaintext: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) public_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) audit_listen_addr: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) approver_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) decision_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) audit_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) im_webhook_url: Option<String>,
-}
-
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub(super) struct SandboxOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) bwrap_bin: Option<String>,
@@ -546,6 +478,18 @@ impl Settings {
         env.path("CHOBITS_STATE_DIR", &mut self.site.state_dir);
         env.path("CHOBITS_RUNTIME_DIR", &mut self.site.runtime_dir);
         env.path("CHOBITS_STUDIO_DIST", &mut self.site.studio_dist);
+        env.path("CHOBITS_SECRETS_KEY_FILE", &mut self.site.secrets_key_file);
+        if self.site.secrets_key_file.is_none()
+            && let Some(cred_dir) = env.text("CREDENTIALS_DIRECTORY")
+        {
+            let trimmed = cred_dir.trim();
+            if !trimmed.is_empty() {
+                let candidate = std::path::Path::new(trimmed).join("secrets-key");
+                if candidate.is_file() {
+                    self.site.secrets_key_file = Some(candidate);
+                }
+            }
+        }
         env.string("CHOBITS_STORAGE_BACKEND", &mut self.site.storage.backend);
         env.path("CHOBITS_STORAGE_ROOT", &mut self.site.storage.root);
         env.string("CHOBITS_S3_BUCKET", &mut self.site.storage.bucket);
@@ -709,7 +653,6 @@ impl Settings {
             "CHOBITS_MCP_TOOL_TIMEOUT_SECS",
             &mut self.worker.mcp.tool_timeout_secs,
         );
-        env.string("CHOBITS_BAO_MCP_URL", &mut self.openbao.mcp.url);
         env.string("CHOBITS_BWRAP_BIN", &mut self.sandbox.bwrap_bin);
         env.paths("CHOBITS_SANDBOX_MASK_PATHS", &mut self.sandbox.mask_paths);
         env.paths(
@@ -734,74 +677,6 @@ impl Settings {
         env.string("CHOBITS_TLS_CERT", &mut self.spiffe.tls.cert);
         env.string("CHOBITS_TLS_KEY", &mut self.spiffe.tls.key);
         env.string("CHOBITS_TLS_BUNDLE", &mut self.spiffe.tls.bundle);
-        env.string("CHOBITS_BAO_URL", &mut self.openbao.url);
-        env.string("CHOBITS_BAO_CERT_ROLE", &mut self.openbao.cert_role);
-        env.string("CHOBITS_BAO_TOKEN", &mut self.openbao.token);
-        env.string("CHOBITS_BAO_CA_CERT", &mut self.openbao.ca_cert);
-        env.string("CHOBITS_BAO_SPIFFE_PATH", &mut self.openbao.spiffe_path);
-        env.number(
-            "CHOBITS_BAO_APPROVAL_TIMEOUT_SECS",
-            &mut self.openbao.approval_timeout_secs,
-        );
-        env.list(
-            "CHOBITS_BAO_ALLOWED_PREFIXES",
-            &mut self.openbao.allowed_prefixes,
-        );
-        env.string(
-            "CHOBITS_BAO_MCP_LISTEN_ADDR",
-            &mut self.openbao.mcp.listen_addr,
-        );
-        env.flag(
-            "CHOBITS_BAO_MCP_ALLOW_NON_LOOPBACK",
-            &mut self.openbao.mcp.allow_non_loopback,
-        );
-        env.number(
-            "CHOBITS_BAO_MCP_COMMAND_TIMEOUT_SECS",
-            &mut self.openbao.mcp.command_timeout_secs,
-        );
-        env.string("CHOBITS_BAO_MCP_CALLER_ID", &mut self.openbao.mcp.caller_id);
-        env.string("CHOBITS_BAO_MCP_TOKEN", &mut self.openbao.mcp.token);
-        env.string("CHOBITS_BAO_GATE_URL", &mut self.openbao.gate.url);
-        env.string(
-            "CHOBITS_BAO_GATE_SPIFFE_PATH",
-            &mut self.openbao.gate.spiffe_path,
-        );
-        env.string(
-            "CHOBITS_BAO_GATE_TOKEN",
-            &mut self.openbao.gate.client_token,
-        );
-        env.string(
-            "CHOBITS_BAO_GATE_LISTEN_ADDR",
-            &mut self.openbao.gate.listen_addr,
-        );
-        env.flag(
-            "CHOBITS_BAO_GATE_PLAINTEXT",
-            &mut self.openbao.gate.plaintext,
-        );
-        env.string(
-            "CHOBITS_BAO_GATE_PUBLIC_URL",
-            &mut self.openbao.gate.public_url,
-        );
-        env.string(
-            "CHOBITS_BAO_GATE_AUDIT_LISTEN_ADDR",
-            &mut self.openbao.gate.audit_listen_addr,
-        );
-        env.string(
-            "CHOBITS_BAO_APPROVER_TOKEN",
-            &mut self.openbao.gate.approver_token,
-        );
-        env.string(
-            "CHOBITS_GATE_DECISION_TOKEN",
-            &mut self.openbao.gate.decision_token,
-        );
-        env.string(
-            "CHOBITS_GATE_AUDIT_TOKEN",
-            &mut self.openbao.gate.audit_token,
-        );
-        env.string(
-            "CHOBITS_IM_WEBHOOK_URL",
-            &mut self.openbao.gate.im_webhook_url,
-        );
         env.string("RUST_LOG", &mut self.logging.filter);
         Ok(())
     }

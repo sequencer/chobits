@@ -1,0 +1,630 @@
+# Multi-VM NixOS Zero-Trust SPIFFE integration test for Chobits:
+#   - SPIRE 1.16.0 `sshpop` node attestation + `systemd:id:` kernel workload attestation
+#   - SPIFFE mTLS across `chobits-directory` and `chobits` peering (spoof & forged header rejection)
+#   - `bubblewrap` sandbox isolation (`/run/spire` masked; sensitive env vars scrubbed)
+#   - Cross-site Mail Gate `hold_inbound` human release
+{
+  pkgs,
+  chobitsPkg,
+  workersPkg,
+  chobitsModule,
+  workerModule,
+}:
+
+let
+  trustDomain = "chobits.internal";
+
+  testCerts = pkgs.runCommand "chobits-spiffe-test-certs" {
+    nativeBuildInputs = [ pkgs.openssh ];
+  } ''
+    mkdir -p "$out"
+
+    ssh-keygen -t ed25519 -N "" -C "chobits-ssh-ca" -f "$out/ssh-ca"
+    chmod 0644 "$out/ssh-ca.pub"
+
+    for host in control siteA siteB; do
+      ssh-keygen -t ed25519 -N "" -C "$host" -f "$out/$host-ssh-key"
+      ssh-keygen -s "$out/ssh-ca" -I "$host" -h -n "$host" -V +3650d "$out/$host-ssh-key.pub"
+    done
+  '';
+
+  mockCodex = pkgs.writers.writePython3Bin "mock-codex" { flakeIgnore = [ "E501" "E302" "E305" ]; } ''
+    import json
+    import os
+    import pathlib
+    import subprocess
+    import sys
+    import threading
+    import uuid
+
+    codex_home = os.environ.get("CODEX_HOME") or "/tmp"
+    state_path = pathlib.Path(codex_home) / "mock-codex-state.json"
+    harness_name = os.environ.get("CHOBITS_HARNESS_NAME", "codex")
+
+    def load_state():
+        if state_path.exists():
+            try:
+                return json.loads(state_path.read_text())
+            except Exception:
+                pass
+        return {"threads": {}}
+
+    def save_state(st):
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st))
+        os.replace(tmp, state_path)
+
+    state = load_state()
+    threads = state.setdefault("threads", {})
+
+    def send(obj):
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+    def handle_prompt(prompt_text):
+        if "[PROBE_SANDBOX]" in prompt_text:
+            spire_entries = os.listdir("/run/spire") if os.path.exists("/run/spire") else []
+            leaked = [
+                k for k in sorted(os.environ.keys())
+                if any(tok in k for tok in ("SPIFFE", "BAO_TOKEN", "CHOBITS_BAO", "CHOBITS_MCP", "CHOBITS_WORKER_TOKEN"))
+            ]
+            spiffe_rc = -1
+            try:
+                proc = subprocess.run(
+                    ["spire-agent", "api", "fetch", "x509", "-output", "json", "-socketPath", "/run/spire/agent/public/api.sock"],
+                    capture_output=True,
+                    timeout=5,
+                )
+                spiffe_rc = proc.returncode
+            except Exception:
+                spiffe_rc = -2
+            return json.dumps({
+                "spire_entries": spire_entries,
+                "leaked_envs": leaked,
+                "spiffe_fetch_rc": spiffe_rc,
+            })
+
+        return f"[{harness_name}] ok: {prompt_text}"
+
+    def run_turn(thread_id, turn_id, prompt_text):
+        send({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": turn_id}}})
+        reply = handle_prompt(prompt_text)
+        item_id = f"item-{uuid.uuid4().hex[:8]}"
+        send({
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": thread_id, "turnId": turn_id, "itemId": item_id, "delta": reply},
+        })
+        send({
+            "method": "item/completed",
+            "params": {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": {"id": item_id, "type": "agentMessage", "text": reply},
+            },
+        })
+        send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed"}}})
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params", {})
+
+        if method == "initialize":
+            send({"id": req_id, "result": {"serverInfo": {"name": "mock-codex", "version": "0.1"}}})
+        elif method == "initialized":
+            pass
+        elif method == "thread/start":
+            tid = f"codex-thread-{uuid.uuid4().hex[:8]}"
+            threads[tid] = {"codex_home": codex_home}
+            save_state(state)
+            send({"id": req_id, "result": {"thread": {"id": tid}, "model": "codex-demo"}})
+        elif method == "thread/resume":
+            tid = params.get("threadId")
+            if not tid or tid not in threads:
+                send({"id": req_id, "error": {"code": -32002, "message": f"Unknown thread {tid}"}})
+            else:
+                send({"id": req_id, "result": {"thread": {"id": tid}, "model": "codex-demo"}})
+        elif method == "turn/start":
+            tid = params["threadId"]
+            turn_id = f"turn-{uuid.uuid4().hex[:8]}"
+            parts = [p.get("text", "") for p in params.get("input", []) if p.get("type") == "text"]
+            send({"id": req_id, "result": {"turn": {"id": turn_id}}})
+            threading.Thread(target=run_turn, args=(tid, turn_id, "\n".join(parts)), daemon=True).start()
+        elif req_id is not None:
+            send({"id": req_id, "result": {}})
+  '';
+
+  sshAgentModule = hostName: {
+    systemd.services.spire-agent = {
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      serviceConfig.LoadCredential = [
+        "ssh-host-key:${testCerts}/${hostName}-ssh-key"
+        "ssh-host-cert:${testCerts}/${hostName}-ssh-key-cert.pub"
+      ];
+    };
+  };
+
+  mkChobitsSite =
+    {
+      siteId,
+      hostName,
+      harnessName,
+    }:
+    { ... }:
+    {
+      imports = [
+        chobitsModule
+        workerModule
+        (sshAgentModule hostName)
+      ];
+
+      environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 pkgs.spire.agent ];
+
+      services.spire.agent = {
+        enable = true;
+        settings = {
+          agent = {
+            trust_domain = trustDomain;
+            server_address = "control";
+            trust_bundle_format = "pem";
+            trust_bundle_path = "/var/lib/spire/trust_bundle.pem";
+          };
+          plugins = {
+            KeyManager.memory.plugin_data = { };
+            NodeAttestor.sshpop.plugin_data = {
+              host_key_path = "$CREDENTIALS_DIRECTORY/ssh-host-key";
+              host_cert_path = "$CREDENTIALS_DIRECTORY/ssh-host-cert";
+            };
+            WorkloadAttestor.systemd.plugin_data = { };
+            WorkloadAttestor.unix.plugin_data = { };
+          };
+        };
+      };
+
+      users.users.roguesite = {
+        isNormalUser = true;
+        group = "users";
+      };
+      users.users.unregistered = {
+        isNormalUser = true;
+        group = "users";
+      };
+
+      environment.etc."chobits/worker-token" = {
+        text = "spiffe-vm-worker-secret-${siteId}\n";
+        mode = "0400";
+      };
+
+      systemd.tmpfiles.rules = [
+        "d /var/tmp/mock-codex 0700 chobits chobits -"
+      ];
+
+      systemd.services.spire-agent.unitConfig.ConditionPathExists = "/var/lib/spire/trust_bundle.pem";
+
+      services.chobits = {
+        enable = true;
+        package = chobitsPkg;
+        listenAddress = "127.0.0.1";
+        port = 8787;
+        peerListenAddress = "0.0.0.0";
+        peerPort = 8788;
+        openPeerFirewall = true;
+        inherit siteId;
+        siteEndpoint = "https://${hostName}:8788";
+        directoryUrl = "https://control:8700";
+        workerTokenFile = "/etc/chobits/worker-token";
+
+        spiffe = {
+          enable = true;
+          trustDomains = [ trustDomain ];
+          autoAcceptPeers = [ "spiffe://${trustDomain}/site/site-a" ];
+        };
+
+        worker = {
+          enable = true;
+          workersPackage = workersPkg;
+          instances = [ ];
+          harnessPackages = [ mockCodex ];
+          extraEnvironment = {
+            CHOBITS_CODEX_BIN = "${mockCodex}/bin/mock-codex";
+            CODEX_HOME = "/var/tmp/mock-codex";
+          };
+        };
+
+        settings = {
+          worker = {
+            harness_name = harnessName;
+            poll_interval_ms = 150;
+          };
+          sandbox = {
+            bwrap_bin = "${pkgs.bubblewrap}/bin/bwrap";
+            mask_paths = [
+              "/run/spire"
+              "/run/openbao"
+            ];
+            harness_state_dirs = [ "/var/tmp/mock-codex" ];
+          };
+        };
+      };
+    };
+in
+pkgs.testers.runNixOSTest {
+  name = "chobits-spiffe-zero-trust";
+
+  nodes = {
+    control = { ... }: {
+      imports = [ chobitsModule (sshAgentModule "control") ];
+
+      environment.systemPackages = [ pkgs.curl pkgs.jq pkgs.python3 pkgs.spire.server pkgs.spire.agent ];
+
+      services.spire.server = {
+        enable = true;
+        openFirewall = true;
+        settings = {
+          server = {
+            trust_domain = trustDomain;
+            bind_address = "0.0.0.0";
+            bind_port = 8081;
+            ca_ttl = "24h";
+            default_x509_svid_ttl = "1h";
+          };
+          plugins = {
+            KeyManager.memory.plugin_data = { };
+            DataStore.sql.plugin_data = {
+              database_type = "sqlite3";
+              connection_string = "$STATE_DIRECTORY/datastore.sqlite3";
+            };
+            NodeAttestor.sshpop.plugin_data = {
+              cert_authorities_path = "${testCerts}/ssh-ca.pub";
+            };
+          };
+        };
+      };
+
+      systemd.services.spire-agent = {
+        after = [ "spire-server.service" ];
+        requires = [ "spire-server.service" ];
+      };
+
+      services.spire.agent = {
+        enable = true;
+        settings = {
+          agent = {
+            trust_domain = trustDomain;
+            server_address = "127.0.0.1";
+            insecure_bootstrap = true;
+          };
+          plugins = {
+            KeyManager.memory.plugin_data = { };
+            NodeAttestor.sshpop.plugin_data = {
+              host_key_path = "$CREDENTIALS_DIRECTORY/ssh-host-key";
+              host_cert_path = "$CREDENTIALS_DIRECTORY/ssh-host-cert";
+            };
+            WorkloadAttestor.systemd.plugin_data = { };
+            WorkloadAttestor.unix.plugin_data = { };
+          };
+        };
+      };
+
+      services.chobits-directory = {
+        enable = true;
+        package = chobitsPkg;
+        listenAddress = "0.0.0.0";
+        port = 8700;
+        openFirewall = true;
+        spiffe = {
+          enable = true;
+          trustDomains = [ trustDomain ];
+        };
+      };
+    };
+
+    siteA = mkChobitsSite {
+      siteId = "site-a";
+      hostName = "siteA";
+      harnessName = "codex-planner";
+    };
+
+    siteB = mkChobitsSite {
+      siteId = "site-b";
+      hostName = "siteB";
+      harnessName = "codex-deploy";
+    };
+  };
+
+  testScript =
+    { nodes, ... }:
+    let
+      adminSocket = nodes.control.services.spire.server.settings.server.socket_path;
+      agentSocket = nodes.siteA.services.spire.agent.settings.agent.socket_path;
+    in
+    ''
+      import json
+      import shlex
+      import time
+
+      def wait_for(desc, fn, timeout=45):
+          deadline = time.time() + timeout
+          while time.time() < deadline:
+              res = fn()
+              if res:
+                  return res
+              time.sleep(0.25)
+          raise AssertionError(f"Timed out waiting for: {desc}")
+
+      def local_api(node, method, path, body=None, headers=None, expect_ok=True):
+          default_sub = "sec-admin" if node is siteB else "ops-a"
+          merged = {
+              "x-auth-issuer": "https://keycloak.demo/realms/ops",
+              "x-auth-subject": default_sub,
+          }
+          if headers:
+              merged.update(headers)
+          hdrs = ["-H", "Content-Type: application/json"]
+          for k, v in merged.items():
+              hdrs += ["-H", f"{k}: {v}"]
+          cmd = [
+              "curl", "-sS", "--unix-socket", "/run/chobits/proxy/http.sock",
+              "-w", "\n%{http_code}", "-X", method
+          ]
+          if body is not None:
+              cmd += ["-d", json.dumps(body)]
+          cmd += hdrs + [f"http://localhost{path}"]
+          py = f"import subprocess, sys; sys.stdout.write(subprocess.check_output({cmd!r}).decode())"
+          out = node.succeed(f"python3 -c {shlex.quote(py)}")
+          body_text, status_str = out.rsplit("\n", 1)
+          status = int(status_str.strip())
+          if expect_ok:
+              assert 200 <= status < 300, f"{method} {path} failed ({status}): {body_text}"
+          parsed = json.loads(body_text) if body_text.strip() else None
+          return status, parsed
+
+      def https_api(node, method, url, body=None, headers=None, cacert="/tmp/spire-bundle.pem", cert=None, key=None, expect_ok=True):
+          hdrs = ["-H", "Content-Type: application/json"]
+          for k, v in (headers or {}).items():
+              hdrs += ["-H", f"{k}: {v}"]
+          cmd = ["curl", "-sS", "-w", "\n%{http_code}", "-X", method, "--cacert", cacert]
+          if cert and key:
+              cmd += ["--cert", cert, "--key", key]
+          if body is not None:
+              cmd += ["-d", json.dumps(body)]
+          cmd += hdrs + [url]
+          py = f"import subprocess, sys; sys.stdout.write(subprocess.check_output({cmd!r}).decode())"
+          out = node.succeed(f"python3 -c {shlex.quote(py)}")
+          body_text, status_str = out.rsplit("\n", 1)
+          status = int(status_str.strip())
+          if expect_ok:
+              assert 200 <= status < 300, f"{method} {url} failed ({status}): {body_text}"
+          parsed = json.loads(body_text) if body_text.strip() else None
+          return status, parsed
+
+      print("=== Scene 1: Boot control (SPIRE 1.16.0 sshpop) & verify enrollment gate ===")
+      control.start()
+      control.wait_for_unit("spire-server.service")
+      control.wait_until_succeeds("spire-server healthcheck -socketPath ${adminSocket}", timeout=30)
+      control.wait_for_unit("spire-agent.service")
+      control.wait_until_succeeds("spire-agent healthcheck -socketPath ${agentSocket}", timeout=30)
+
+      bundle_pem = control.succeed("spire-server bundle show -socketPath ${adminSocket}")
+      bundle_write_py = f"open('/tmp/spire-bundle.pem', 'w').write({bundle_pem!r})"
+      control.succeed(f"python3 -c {shlex.quote(bundle_write_py)}")
+      site_bundle_write_py = (
+          "import os; os.makedirs('/var/lib/spire', exist_ok=True); "
+          f"open('/var/lib/spire/trust_bundle.pem', 'w').write({bundle_pem!r}); "
+          f"open('/tmp/spire-bundle.pem', 'w').write({bundle_pem!r})"
+      )
+      for vm in (siteA, siteB):
+          vm.start()
+
+      for vm in (siteA, siteB):
+          vm.wait_for_unit("multi-user.target")
+          vm.succeed(f"python3 -c {shlex.quote(site_bundle_write_py)}")
+          vm.succeed("systemctl start spire-agent.service")
+          vm.wait_for_unit("spire-agent.service")
+          vm.wait_until_succeeds("spire-agent healthcheck -socketPath ${agentSocket}", timeout=45)
+
+      # Unapproved workload on an attested node gets ZERO SVIDs before entry creation.
+      siteA.fail("su -s /bin/sh unregistered -c 'spire-agent api fetch x509 -socketPath ${agentSocket}'")
+
+      agents_out = wait_for("3 attested sshpop agents in spire-server", lambda: (
+          lambda lst: lst if len(lst) == 3 else None
+      )(json.loads(control.succeed("spire-server agent list -socketPath ${adminSocket} -output json")).get("agents", [])))
+
+      def ssh_cert_spiffe_id(host):
+          py = (
+              "import base64, hashlib; "
+              + f"raw = open('${testCerts}/{host}-ssh-key-cert.pub', 'r').read().strip(); "
+              + "blob = base64.b64decode(raw.split()[1]); "
+              + "fp = base64.urlsafe_b64encode(hashlib.sha256(blob).digest()).decode().rstrip('='); "
+              + "print('spiffe://${trustDomain}/spire/agent/sshpop/' + fp)"
+          )
+          return control.succeed(f"python3 -c {shlex.quote(py)}").strip()
+
+      def fmt_spiffe_id(id_obj):
+          if isinstance(id_obj, dict):
+              return f"spiffe://{id_obj['trust_domain']}{id_obj['path']}"
+          return id_obj
+
+      control_agent_id = ssh_cert_spiffe_id("control")
+      sitea_agent_id = ssh_cert_spiffe_id("siteA")
+      siteb_agent_id = ssh_cert_spiffe_id("siteB")
+      known_ids = {fmt_spiffe_id(a["id"]): a for a in agents_out}
+      assert all(
+          aid in known_ids and known_ids[aid].get("can_reattest") is True
+          for aid in (control_agent_id, sitea_agent_id, siteb_agent_id)
+      ), (known_ids, control_agent_id, sitea_agent_id, siteb_agent_id)
+
+      def register_entry(parent_id, selectors, spiffe_id, dns_names=()):
+          sel_args = " ".join(f"-selector '{s}'" for s in selectors)
+          dns_args = " ".join(f"-dns '{d}'" for d in dns_names)
+          control.succeed(
+              f"spire-server entry create -socketPath ${adminSocket} -parentID '{parent_id}' {sel_args} {dns_args} -spiffeID '{spiffe_id}'"
+          )
+
+      register_entry(control_agent_id, ["systemd:id:chobits-directory.service"], "spiffe://${trustDomain}/directory", ["directory.control", "control", "localhost"])
+      register_entry(sitea_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-a", ["site-a.internal", "siteA", "localhost"])
+      register_entry(sitea_agent_id, ["unix:user:roguesite"], "spiffe://${trustDomain}/site/site-a", ["roguesite.site-a"])
+      register_entry(siteb_agent_id, ["systemd:id:chobits.service"], "spiffe://${trustDomain}/site/site-b", ["site-b.internal", "siteB", "localhost"])
+
+      control.succeed("systemctl reset-failed chobits-directory.service || true")
+      control.succeed("systemctl restart chobits-directory.service")
+      control.wait_for_unit("chobits-directory.service")
+      control.wait_for_open_port(8700)
+
+      for vm, units in [
+          (siteA, ["chobits.service", "chobits-worker@codex.service"]),
+          (siteB, ["chobits.service", "chobits-worker@codex.service"]),
+      ]:
+          vm.succeed(f"systemctl reset-failed {' '.join(units)} || true")
+          vm.succeed(f"systemctl restart {' '.join(units)}")
+          for u in units:
+              vm.wait_for_unit(u)
+          vm.wait_for_open_port(8787)
+          vm.wait_for_open_port(8788)
+          vm.wait_for_file("/run/chobits/proxy/http.sock")
+          vm.wait_for_file("/run/chobits/admin.sock")
+      print("  [ok] All SPIFFE-authenticated services came up")
+
+      print("=== Scene 2: Verify SPIFFE mTLS rejects spoofed directory publish, peer inbox, & exposed worker/local routes ===")
+      siteA.succeed("mkdir -p /tmp/roguesite && chmod 0755 /tmp/roguesite && chown roguesite /tmp/roguesite")
+      siteA.succeed("su -s /bin/sh roguesite -c 'spire-agent api fetch x509 -socketPath ${agentSocket} -write /tmp/roguesite'")
+
+      siteA.fail("curl -sS --cacert /tmp/spire-bundle.pem https://control:8700/fed/v1/directory/resources")
+
+      st_dir, _ = https_api(
+          siteA,
+          "POST",
+          "https://control:8700/fed/v1/directory/resources",
+          {
+              "address": "deploy@site-b",
+              "site_id": "site-b",
+              "kind": "service",
+              "description": "Spoofed",
+              "capabilities": {},
+              "site_endpoint": "https://siteA:8788",
+              "site_public_key": "fake",
+              "refreshed_at": "2026-01-01T00:00:00Z",
+          },
+          cert="/tmp/roguesite/svid.0.pem",
+          key="/tmp/roguesite/svid.0.key",
+          expect_ok=False,
+      )
+      assert st_dir == 403, f"Expected 403 for spoofed directory publish, got {st_dir}"
+
+      st_unauth, _ = https_api(siteA, "POST", "https://siteB:8788/fed/v1/inbox", {}, expect_ok=False)
+      assert st_unauth == 403, f"Expected 403 for unauthenticated peer inbox, got {st_unauth}"
+
+      st_hdr, _ = https_api(
+          siteA,
+          "POST",
+          "https://siteB:8788/fed/v1/inbox",
+          {},
+          headers={"x-chobits-peer-site": "site-c"},
+          cert="/tmp/roguesite/svid.0.pem",
+          key="/tmp/roguesite/svid.0.key",
+          expect_ok=False,
+      )
+      assert st_hdr == 403, f"Expected 403 for mismatched peer header, got {st_hdr}"
+
+      st_wk, _ = https_api(
+          siteA,
+          "POST",
+          "https://siteB:8788/fed/v1/worker/claim",
+          {"worker_id": "rogue", "harness": "codex-deploy"},
+          cert="/tmp/roguesite/svid.0.pem",
+          key="/tmp/roguesite/svid.0.key",
+          expect_ok=False,
+      )
+      assert st_wk == 404, f"Expected 404 for worker claim on peer listener, got {st_wk}"
+      siteB.fail("curl -sS --max-time 2 http://siteA:8787/fed/v1/site")
+      print("  [ok] Split-listener SPIFFE rejections passed")
+
+      print("=== Scene 3: Publish resources, cross-site Mail Gate release, & bwrap sandbox SPIRE isolation ===")
+      _, ops = local_api(siteA, "POST", "/fed/v1/users/map", {
+          "issuer": "https://keycloak.demo/realms/ops",
+          "subject": "ops-a",
+          "local_name": "ops",
+          "display_name": "Ops Admin",
+      })
+      siteA.succeed("chobits configure --domain site-a --state-dir /var/lib/chobits --admin ops --non-interactive")
+      local_api(siteA, "POST", "/fed/v1/directory/publish", {
+          "address": "planner@site-a",
+          "kind": "conversation",
+          "description": "Planner on Site A",
+          "capabilities": {"harness": "codex-planner"},
+      })
+      local_api(siteB, "POST", "/fed/v1/users/map", {
+          "issuer": "https://keycloak.demo/realms/ops",
+          "subject": "sec-admin",
+          "local_name": "secadmin",
+          "display_name": "Security Admin",
+      })
+      siteB.succeed("chobits configure --domain site-b --state-dir /var/lib/chobits --admin secadmin --non-interactive")
+      local_api(siteB, "POST", "/fed/v1/directory/publish", {
+          "address": "deploy@site-b",
+          "kind": "service",
+          "description": "Privileged deploy service on Site B",
+          "capabilities": {"harness": "codex-deploy"},
+          "hold_inbound": True,
+      })
+
+      pairing = json.loads(siteA.succeed("chobits peer pair https://siteB:8788 --admin-socket /run/chobits/admin.sock"))
+      assert pairing["status"] == "approved", pairing
+      _, deploy = local_api(siteB, "POST", "/fed/v1/studio/agents", {
+          "name": "deployer", "workerAddress": "deploy@site-b", "sandboxMode": "workspace-write",
+          "initialPolicy": {
+              "agent_address": "deployer", "access_mode": "mesh",
+              "allow": [ops["address"]], "unmatched_action": "reject",
+          },
+      })
+      local_api(siteB, "POST", "/fed/v1/gate/inbound-policy", {
+          "target": deploy["address"], "hold_inbound": True,
+      })
+      admin_b_hdrs = {"x-auth-issuer": "https://keycloak.demo/realms/ops", "x-auth-subject": "sec-admin"}
+      _, m_probe = local_api(
+          siteA,
+          "POST",
+          "/fed/v1/messages",
+          {
+              "idempotency_key": "probe-sandbox-1",
+              "to": [deploy["address"]],
+              "kind": "job_request",
+              "payload": {"text": "[PROBE_SANDBOX]", "harness": "codex-deploy"},
+          },
+      )
+      hold_p = wait_for("hold for sandbox probe", lambda: local_api(siteB, "GET", "/fed/v1/gate/holds?status=pending")[1] or None)[0]
+      local_api(siteB, "POST", f"/fed/v1/gate/holds/{hold_p['id']}/decision", {
+          "action": "release",
+          "revision": hold_p["revision"],
+          "content_hash": hold_p["content_hash"],
+          "recipients_hash": hold_p["recipients_hash"],
+          "attachments_hash": hold_p["attachments_hash"],
+      }, headers=admin_b_hdrs)
+
+      def result_text(message):
+          mid = message["message_id"]
+          def verified():
+              deliveries = local_api(siteA, "GET", f"/fed/v1/messages/{mid}")[1]["deliveries"]
+              delivery = next(d for d in deliveries if d["recipient"] == deploy["address"])
+              assert delivery["state"] not in ("failed", "rejected"), delivery
+              return delivery["result_verified"] and delivery["state"] == "finished"
+
+          wait_for(f"verified deployer result for {mid}", verified)
+          _, mailbox = local_api(siteA, "GET", f"/fed/v1/conversations/{ops['address']}/mailbox")
+          return next(m["payload"]["text"] for m in mailbox["entries"]
+                      if m["kind"] == "result" and m["from"] == deploy["address"] and m["in_reply_to"] == mid)
+
+      probe_json = json.loads(result_text(m_probe))
+      assert probe_json["spire_entries"] == [], f"SPIRE sockets leaked inside bwrap sandbox: {probe_json}"
+      assert probe_json["leaked_envs"] == [], f"Secret env vars leaked inside bwrap sandbox: {probe_json}"
+      assert probe_json["spiffe_fetch_rc"] != 0, f"Sandbox should not reach spire-agent socket: {probe_json}"
+      print(f"  [ok] bwrap sandbox isolated `/run/spire` and secret envs: {probe_json}")
+      print("=== SPIFFE NixOS multi-VM zero-trust suite passed! ===")
+    '';
+}

@@ -270,7 +270,11 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
                 proxy_tcp_fut,
                 proxy_unix_fut,
                 admin_unix_fut,
-                serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
+                serve_axum_connect_info_until(
+                    local_listener,
+                    worker_agent_app,
+                    srv_shutdown_rx.clone()
+                ),
                 async move {
                     tokio::select! {
                         res = chobits::spiffe::serve_axum_with_spiffe_mtls(
@@ -298,7 +302,11 @@ async fn run_serve(serve_args: chobits::cli::ServeArgs) -> Result<()> {
                 proxy_tcp_fut,
                 proxy_unix_fut,
                 admin_unix_fut,
-                serve_axum_until(local_listener, worker_agent_app, srv_shutdown_rx.clone()),
+                serve_axum_connect_info_until(
+                    local_listener,
+                    worker_agent_app,
+                    srv_shutdown_rx.clone()
+                ),
             )?;
         }
     }
@@ -432,28 +440,6 @@ async fn serve_axum_connect_info_until(
     let svc = app.into_make_service_with_connect_info::<SocketAddr>();
     let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(
         axum::serve(listener, svc)
-            .with_graceful_shutdown(async move { wait_watch(&mut rx1).await })
-    ));
-    tokio::select! {
-        res = &mut serve => res.map_err(anyhow::Error::from),
-        _ = wait_watch(&mut rx2) => {
-            match tokio::time::timeout(std::time::Duration::from_secs(2), serve).await {
-                Ok(res) => res.map_err(anyhow::Error::from),
-                Err(_) => Ok(()),
-            }
-        }
-    }
-}
-
-async fn serve_axum_until(
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    let mut rx1 = shutdown_rx.clone();
-    let mut rx2 = shutdown_rx;
-    let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(
-        axum::serve(listener, app)
             .with_graceful_shutdown(async move { wait_watch(&mut rx1).await })
     ));
     tokio::select! {

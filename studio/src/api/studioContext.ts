@@ -13,6 +13,7 @@ import type {
   Attachment,
   CenterViewMode,
   ComposerQuoteItem,
+  CreateUserSecretInput,
   Cronjob,
   CronjobInput,
   CronjobModalState,
@@ -23,6 +24,8 @@ import type {
   IdentityPopoverState,
   MailGateHold,
   MailGatePolicy,
+  MintSecretLeasesInput,
+  MintedSecretLease,
   MultiQuoteMode,
   NewThreadDraft,
   Project,
@@ -34,6 +37,8 @@ import type {
   ResourceShare,
   ResourceSharePolicy,
   RightPanelMode,
+  SecretAccessDetail,
+  SecretLease,
   SettingsSection,
   SidebarThreadFilter,
   SiteInfo,
@@ -45,6 +50,8 @@ import type {
   ThreadPostItem,
   TimelineFilter,
   UpdateAgentInput,
+  UpdateUserSecretInput,
+  UserSecret,
   WakePlan,
   WorkerAccountSlot,
   WorkerLoginSession,
@@ -84,6 +91,19 @@ export interface StudioApi {
     forcePrompt?: boolean,
   ): Promise<{ job?: Cronjob; run?: CronjobRun; error?: string }>;
   fetchCronjobRuns(jobId: string): Promise<{ runs?: CronjobRun[]; error?: string }>;
+  createUserSecret(input: CreateUserSecretInput): Promise<{ secret?: UserSecret; error?: string }>;
+  updateUserSecret(
+    secretId: string,
+    patch: UpdateUserSecretInput,
+  ): Promise<{ secret?: UserSecret; error?: string }>;
+  deleteUserSecret(secretId: string): Promise<{ deleted?: boolean; error?: string }>;
+  fetchUserSecretAccesses(
+    secretId: string,
+  ): Promise<{ detail?: SecretAccessDetail; error?: string }>;
+  mintSecretLeases(
+    input: MintSecretLeasesInput,
+  ): Promise<{ leases?: MintedSecretLease[]; error?: string }>;
+  revokeSecretLease(leaseId: string): Promise<{ lease?: SecretLease; error?: string }>;
   openUserSettings(section?: SettingsSection): void;
   openProjectDashboard(projectId: string): void;
   openProjectWiki(projectId: string, slug?: string): void;
@@ -338,6 +358,7 @@ export interface StudioContextValue extends StudioApi {
   teams: StudioTeam[];
   cronjobs: Cronjob[];
   cronjobModalState: CronjobModalState;
+  secrets: UserSecret[];
   theme: ThemeMode;
   viewer: string;
   sites: SiteInfo[];

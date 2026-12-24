@@ -81,7 +81,6 @@ export const PROMO_NIXOS_SNIPPET = `# flake.nix — Declarative NixOS Site + Poo
 nixpkgs.overlays = [ inputs.chobits.overlays.default ];
 imports = [
   inputs.chobits.nixosModules.default
-  inputs.chobits.nixosModules.bao # OpenBao MCP & approval gate
 ];
 
 services.chobits-directory.enable = true;
@@ -194,10 +193,10 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
         body: '租约围栏保障断线重连不丢帧；支持向运行中的 Turn 实时注入 Steer 指令、逐步回放历史活动，以及零上下文污染的 /btw 摘要刷新。',
       },
       {
-        tag: 'SPIFFE + OpenBao',
+        tag: 'SPIFFE + 租约凭据',
         tagType: 'green',
-        title: '抗量子联邦互信与机密审批网桥',
-        body: '站点间通过 SPIFFE X.509-SVID mTLS 交换 ML-DSA-44 签名 Envelope v2，并配备独立 OpenBao control_group 机密执行门禁。',
+        title: '抗量子联邦互信与限时计次机密租约',
+        body: '站点间通过 SPIFFE X.509-SVID mTLS 交换 ML-DSA-44 签名 Envelope v2，并内置 AES-256-GCM 个人凭据库与限时计次能力 URL 审计追踪。',
       },
     ],
 
@@ -317,10 +316,10 @@ export const PROMO_CATALOG: Record<DemoLocale, PromoCatalog> = {
         body: 'Stream live run_frames with automatic cursor recovery, steer or cancel active runs mid-flight, step through Activity Replay, and refresh summaries ephemerally via /btw.',
       },
       {
-        tag: 'SPIFFE + OpenBao',
+        tag: 'SPIFFE + Secret Leases',
         tagType: 'green',
-        title: 'Post-Quantum Mesh & Secret Execution Gate',
-        body: 'Sites exchange ML-DSA-44-signed Envelope v2 messages over SPIFFE X.509-SVID mTLS, paired with standalone OpenBao control_group MCP secret approval bridges.',
+        title: 'Post-Quantum Mesh & Leased Secret Capabilities',
+        body: 'Sites exchange ML-DSA-44-signed Envelope v2 messages over SPIFFE X.509-SVID mTLS, paired with AES-256-GCM encrypted user secrets and time-/count-bounded capability URLs.',
       },
     ],
 

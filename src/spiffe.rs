@@ -187,18 +187,6 @@ impl SpiffeId {
         }
         Some(worker_name)
     }
-
-    /// Returns true if this SPIFFE ID belongs to `allowed_trust_domains` and has an allowed
-    /// caller identity for `chobits-bao-gate` (`/gate/v1/context`) — either a standalone
-    /// `/bao-mcp[/<id>]` daemon or a `/worker/<site>/<name>` workload.
-    pub fn is_bao_context_caller_in(&self, allowed_trust_domains: &[String]) -> bool {
-        if !trust_domain_allowed(&self.trust_domain, allowed_trust_domains) {
-            return false;
-        }
-        self.path == "/bao-mcp"
-            || self.path.starts_with("/bao-mcp/")
-            || self.path.starts_with("/worker/")
-    }
 }
 
 impl fmt::Display for SpiffeId {
@@ -784,7 +772,7 @@ pub fn build_reqwest_client(
 }
 
 /// Build a `reqwest::Client` presenting our SPIFFE X.509-SVID while validating a standard HTTPS
-/// server certificate (such as OpenBao's TLS listener) against an explicit PEM CA bundle.
+/// server certificate against an explicit PEM CA bundle.
 pub fn build_reqwest_client_with_ca_pem(
     source: &Arc<SpiffeSvidSource>,
     ca_pem: &[u8],
@@ -1140,25 +1128,6 @@ mod tests {
                 .unwrap()
                 .site_id_in(&["chobits.internal".into()]),
             None
-        );
-
-        let tds = vec!["chobits.internal".into()];
-        assert!(
-            SpiffeId::parse("spiffe://chobits.internal/bao-mcp")
-                .unwrap()
-                .is_bao_context_caller_in(&tds)
-        );
-        assert!(
-            SpiffeId::parse("spiffe://chobits.internal/bao-mcp/site-b")
-                .unwrap()
-                .is_bao_context_caller_in(&tds)
-        );
-        assert!(worker.is_bao_context_caller_in(&tds));
-        assert!(!site.is_bao_context_caller_in(&tds));
-        assert!(
-            !SpiffeId::parse("spiffe://other.internal/bao-mcp/site-b")
-                .unwrap()
-                .is_bao_context_caller_in(&tds)
         );
     }
 

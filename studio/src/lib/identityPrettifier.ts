@@ -266,7 +266,7 @@ function isValidAfterMentionToken(rest: string, len: number): boolean {
  * Computes `[start, end)` ranges for Markdown fenced code blocks (```` ``` ```` / `~~~`)
  * and inline code spans (`` `...` ``) outside fenced blocks.
  */
-function findMarkdownCodeRanges(text: string): Array<[number, number]> {
+export function findMarkdownCodeRanges(text: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
   let pos = 0;
   let fenceChar: '`' | '~' | null = null;

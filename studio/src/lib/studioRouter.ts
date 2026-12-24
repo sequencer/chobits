@@ -169,7 +169,9 @@ export function parseStudioLocation(
         ? 'resources-history'
         : sub === 'resources'
           ? 'resources'
-          : 'general';
+          : sub === 'secrets' || sub === 'credentials'
+            ? 'secrets'
+            : 'general';
     return {
       centerView: 'settings',
       threadRef: null,
@@ -285,6 +287,9 @@ export function buildStudioUrl(
     case 'cronjobs':
       return withBasePath('/cronjobs', basePrefix);
     case 'settings':
+      if (input.settingsSection === 'secrets') {
+        return withBasePath('/settings/secrets', basePrefix);
+      }
       if (input.settingsSection === 'resources-history') {
         return withBasePath('/settings/resources/history', basePrefix);
       }

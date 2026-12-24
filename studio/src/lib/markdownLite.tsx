@@ -9,6 +9,7 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from 'react';
+import { Locked } from '@carbon/icons-react';
 import { durationModerate01 } from '@carbon/motion';
 import {
   Streamdown,
@@ -53,6 +54,8 @@ const MENTION_SITE_PART = '[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*';
 const HEX_UUID_PART = '[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]{4,}){0,4}';
 
 const INLINE_ENRICH_SOURCE = [
+  'chobits-secret:\\/\\/(?<secretToken>[A-Za-z0-9_-]{16,128})\\/(?<secretName>[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_/-])',
+  '🔒\\$(?<magicSecretName>[A-Za-z_][A-Za-z0-9_]*)',
   'chobits-blob:\\/\\/sha256\\/(?<blobBareSha>[0-9a-f]{64})\\/(?<blobBareName>[^\\s)]+)',
   'chobits-file:\\/\\/(?<fileRaw>[A-Za-z0-9._/\\-]+)',
   `(?<![A-Za-z0-9._~@-])@(?<mention>${MENTION_LOCAL_PART}(?:~[A-Za-z0-9._-]+)?@${MENTION_SITE_PART}(?:~[A-Za-z0-9._-]+)?)`,
@@ -129,7 +132,20 @@ function enrichTextSegment(
     const tokenKey = `${keyPrefix}-t-${tokenIdx++}`;
     const groups = match.groups ?? {};
 
-    if (groups.blobBareSha !== undefined && groups.blobBareName !== undefined) {
+    if (groups.secretName !== undefined || groups.magicSecretName !== undefined) {
+      const secName = groups.secretName ?? groups.magicSecretName!;
+      nodes.push(
+        <span
+          key={tokenKey}
+          className="cb-secret-lease-pill"
+          data-secret-name={secName}
+          title={`Leased secret $${secName}`}
+        >
+          <Locked size={12} aria-hidden="true" />
+          <span className="cb-secret-lease-pill__name">${secName}</span>
+        </span>,
+      );
+    } else if (groups.blobBareSha !== undefined && groups.blobBareName !== undefined) {
       const blobName = groups.blobBareName.replace(/[.,:;。，]+$/, '');
       const trailing = groups.blobBareName.slice(blobName.length);
       const rawUri = `chobits-blob://sha256/${groups.blobBareSha}/${blobName}`;
@@ -232,6 +248,7 @@ function enrichChildren(children: ReactNode, ctx: MarkdownRenderContextValue): R
         !cls.includes('katex') &&
         !cls.includes('gl-id') &&
         !cls.includes('gl-att-chip') &&
+        !cls.includes('cb-secret-lease-pill') &&
         child.props.children !== undefined
       ) {
         return cloneElement(child, undefined, enrichChildren(child.props.children, ctx));

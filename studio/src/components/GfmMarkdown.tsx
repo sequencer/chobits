@@ -7,6 +7,7 @@ import {
   useMemo,
   type ReactNode,
 } from 'react';
+import { Locked } from '@carbon/icons-react';
 import { Streamdown, defaultComponents, type Components } from 'streamdown/core';
 import { StudioContext } from '../api/studioContext';
 import { isDeletedSentinelAddress } from '../api/wakePlan';
@@ -46,6 +47,8 @@ function prettifyStringSegment(
 ): ReactNode[] {
   const pattern = new RegExp(
     [
+      'chobits-secret:\\/\\/(?<secretToken>[A-Za-z0-9_-]{16,128})\\/(?<secretName>[A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_/-])',
+      '🔒\\$(?<magicSecretName>[A-Za-z_][A-Za-z0-9_]*)',
       `(?<![A-Za-z0-9._~@-])@(?<mention>${GFM_MENTION_LOCAL}(?:~[A-Za-z0-9._-]+)?@${GFM_MENTION_SITE}(?:~[A-Za-z0-9._-]+)?)`,
       `(?<![A-Za-z0-9._~@-])@(?<uuidMention>${GFM_MENTION_LOCAL}~${GFM_HEX_UUID})(?![A-Za-z0-9_~@-])`,
       `(?<![A-Za-z0-9._~@-])@(?<bareMention>${GFM_MENTION_LOCAL})(?![A-Za-z0-9_~@-])`,
@@ -82,7 +85,20 @@ function prettifyStringSegment(
     }
     const tokenKey = `${keyPrefix}-${tokenIdx++}`;
     const groups = match.groups ?? {};
-    if (groups.mention !== undefined) {
+    if (groups.secretName !== undefined || groups.magicSecretName !== undefined) {
+      const secName = groups.secretName ?? groups.magicSecretName!;
+      nodes.push(
+        <span
+          key={tokenKey}
+          className="cb-secret-lease-pill"
+          data-secret-name={secName}
+          title={`Leased secret $${secName}`}
+        >
+          <Locked size={12} aria-hidden="true" />
+          <span className="cb-secret-lease-pill__name">${secName}</span>
+        </span>,
+      );
+    } else if (groups.mention !== undefined) {
       pushChip(groups.mention, tokenKey);
     } else if (groups.uuidMention !== undefined) {
       pushChip(groups.uuidMention, tokenKey);
@@ -119,6 +135,7 @@ function prettifyGfmChildren(
         child.type === 'span' &&
         !cls.includes('katex') &&
         !cls.includes('gl-id') &&
+        !cls.includes('cb-secret-lease-pill') &&
         child.props.children !== undefined
       ) {
         return cloneElement(

@@ -1,6 +1,6 @@
 # Deployment and CI
 
-Chobits is delivered as NixOS host modules (`nixosModules.chobits`, `nixosModules.worker`, `nixosModules.bao`) backed by two self-contained binary packages published to `niks3` on every push to `master`.
+Chobits is delivered as NixOS host modules (`nixosModules.chobits`, `nixosModules.worker`) backed by two self-contained binary packages published to `niks3` on every push to `master`.
 Human access requires an OIDC frontend reverse proxy (see [auth-kanidm.md](auth-kanidm.md) for an example workload).
 
 ## Deliverable packages
@@ -13,7 +13,7 @@ nix build .#chobits-site-package .#chobits-worker-package
 
 | Role | Package | `niks3` release pin | Contents |
 | --- | --- | --- | --- |
-| Site | `chobits-site-package` (`chobits`) | `chobits-site-package` | `chobits`, `chobits-directory`, `chobits-bao-mcp`, `chobits-bao-gate`, and `$out/share/chobits/studio` SPA (`bin/chobits` is wrapped with `--set-default CHOBITS_STUDIO_DIST "$out/share/chobits/studio"`) |
+| Site | `chobits-site-package` (`chobits`) | `chobits-site-package` | `chobits`, `chobits-directory`, and `$out/share/chobits/studio` SPA (`bin/chobits` is wrapped with `--set-default CHOBITS_STUDIO_DIST "$out/share/chobits/studio"`) |
 | Worker | `chobits-worker-package` | `chobits-worker-package` | `codex-chan`, `agy-chan`, `omp-chan` (`chobits-workers`) bundled with default `codex`, `agy` (`antigravity-cli`), and `omp` harness CLIs |
 
 Both `nixosModules.chobits` and `nixosModules.worker` assign matching UID/GID `974` by default (`chobits` on site hosts, `chobits` when co-located, or `chobits-worker` on standalone worker hosts) so `/var/lib/chobits` and `/var/lib/chobits/workspaces` share consistent ownership.

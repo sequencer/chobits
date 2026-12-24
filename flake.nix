@@ -40,7 +40,6 @@
         nixosModules = {
           chobits = ./nix/modules/chobits.nix;
           worker = ./nix/modules/worker.nix;
-          bao = ./nix/modules/bao.nix;
           default = self.nixosModules.chobits;
         };
       };

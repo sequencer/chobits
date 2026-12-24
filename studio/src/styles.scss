@@ -1299,6 +1299,20 @@ samp,
   font-style: italic;
 }
 
+.cb-secret-lease-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: $spacing-02;
+  padding: 1px $spacing-03;
+  border-radius: 999px;
+  vertical-align: baseline;
+  @include type.type-style('code-01');
+  font-weight: 600;
+  background: var(--cds-tag-background-teal, var(--cds-layer-accent-01));
+  color: var(--cds-tag-color-teal, var(--cds-text-primary));
+  border: 1px solid var(--cds-tag-border-teal, var(--cds-border-subtle-01));
+}
+
 .gl-att-chip,
 .gl-reply-pill {
   display: inline-flex;

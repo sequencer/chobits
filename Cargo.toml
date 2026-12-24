@@ -16,15 +16,8 @@ path = "src/main.rs"
 name = "chobits-directory"
 path = "src/bin/chobits-directory.rs"
 
-[[bin]]
-name = "chobits-bao-mcp"
-path = "src/bin/chobits-bao-mcp.rs"
-
-[[bin]]
-name = "chobits-bao-gate"
-path = "src/bin/chobits-bao-gate.rs"
-
 [dependencies]
+aes-gcm = "0.11"
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22.1"
@@ -33,6 +26,7 @@ hex = "0.4"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 ipnet = "2.12.2"
+jiff = "1.1"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 opendal = { version = "0.60", default-features = false, features = [
     "auto-register-services",

@@ -2176,7 +2176,7 @@ Chobits enforces a **`1 Thread = 1 Issue = 1 isolated shared workbench`** bounda
    - Record resolved `repo_url`, `repo_ref`, `repo_base_commit`, and `repo_branch` on the Thread metadata once initialized.
 4. **Clean exit boundary (Commits, Branches & CI/CD):**
    - Iterative edits stay confined to `<workspaces_dir>/<slug>` during Thread collaboration and leave cleanly as Git commits, pushed branches, or patches/PRs that trigger CI/CD.
-   - Push credentials MUST NOT be embedded in `repo_url` or persisted in `<ws_root>/.git/config`; outbound pushes use either explicit human-triggered Studio actions or zero-trust secret mediation (such as OpenBao `chobits-bao-mcp` / `chobits-bao-gate`).
+   - Push credentials MUST NOT be embedded in `repo_url` or persisted in `<ws_root>/.git/config`; outbound pushes use either explicit human-triggered Studio actions or time/count-bounded leased secret capability URLs.
 5. **Multi-actor concurrency inside a Thread workspace:**
    - Multiple humans (Studio editor) and multiple Conversations share `<workspaces_dir>/<slug>`.
    - Reviewer/observer agents SHOULD run with `permission = "read-only"` (enforced at kernel level via `bwrap --ro-bind` in `worker-spec.md` §5.2) while an active implementer runs with `"workspace-write"`.

@@ -4,7 +4,6 @@ pub mod admin_tui;
 pub mod cli;
 pub mod config;
 pub mod federation;
-pub mod openbao;
 pub mod predict;
 pub mod sandbox;
 pub mod spiffe;

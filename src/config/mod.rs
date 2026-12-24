@@ -1,9 +1,7 @@
 //! Process startup configuration. File and environment inputs are merged once, then
 //! resolved into the settings for the selected service.
-mod bao;
 mod site;
 
-pub use bao::{GateSettings, McpSettings};
 pub use site::{
     SiteSettings, TrustedProxyNet, canonical_ip, is_trusted_proxy_peer, parse_trusted_proxy_net,
 };
@@ -13,7 +11,6 @@ use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
-use zeroize::Zeroizing;
 
 mod schema;
 pub use schema::{
@@ -25,7 +22,6 @@ use std::path::PathBuf;
 pub(crate) trait TextSetting {
     fn trimmed(&self) -> Option<&str>;
     fn trimmed_string(&self) -> Option<String>;
-    fn secret(&self) -> Option<Zeroizing<String>>;
     fn addr(&self, default: &str, name: &str) -> Result<SocketAddr>;
 }
 
@@ -35,9 +31,6 @@ impl TextSetting for Option<String> {
     }
     fn trimmed_string(&self) -> Option<String> {
         self.trimmed().map(str::to_owned)
-    }
-    fn secret(&self) -> Option<Zeroizing<String>> {
-        self.trimmed_string().map(Zeroizing::new)
     }
     fn addr(&self, default: &str, name: &str) -> Result<SocketAddr> {
         self.as_deref()
@@ -471,8 +464,7 @@ mod tests {
                 "spiffe": {
                     "tls": {"cert": cert, "key": key, "bundle": bundle},
                     "trust_domains": ["example.org"]
-                },
-                "openbao": {"url": "https://bao.example.org", "ca_cert": bundle}
+                }
             })
             .to_string(),
         )
@@ -493,8 +485,6 @@ mod tests {
             spiffe.source,
             Some(SvidSourceSettings::PemFiles { cert, key, bundle })
         );
-        settings.bao_mcp().unwrap();
-        settings.bao_gate().unwrap();
         assert_eq!(
             SpiffeSettings::from(&load(true)).source,
             Some(SvidSourceSettings::WorkloadApi(
@@ -508,14 +498,9 @@ mod tests {
         let settings: Settings = serde_json::from_value(json!({
             "site": {"domain": "worker-node.example.org"},
             "worker": {"mcp": {"servers": [{"name":"one", "url":"http://localhost/mcp"}]}},
-            "sandbox": {"mask_paths": ["/run/one", "/run/with:colon"]},
-            "openbao": {"allowed_prefixes": [" ", " secret/data/one/ "]}
+            "sandbox": {"mask_paths": ["/run/one", "/run/with:colon"]}
         }))
         .unwrap();
-        assert_eq!(
-            settings.openbao.allowed_prefixes.as_ref().unwrap(),
-            &["secret/data/one/"]
-        );
         let mcp_servers = settings.worker.mcp.servers.as_ref().unwrap();
         assert_eq!(mcp_servers.len(), 1);
         assert_eq!(mcp_servers[0].name, "one");
