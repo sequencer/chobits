@@ -910,6 +910,151 @@ pub fn parse_agy_usage_json(val: &Value) -> Option<ParsedRateLimit> {
     })
 }
 
+/// Parse Anthropic's `/api/oauth/usage` JSON payload into a normalized [`ParsedRateLimit`].
+pub fn parse_anthropic_oauth_usage_json(val: &Value) -> Option<ParsedRateLimit> {
+    let obj = val.as_object()?;
+    let windows_spec = [
+        ("five_hour", "5h"),
+        ("seven_day", "7d"),
+        ("seven_day_sonnet", "7d sonnet"),
+        ("seven_day_opus", "7d opus"),
+        ("seven_day_oauth_apps", "7d oauth"),
+    ];
+
+    let mut windows: Vec<ParsedWindow> = Vec::new();
+    for (key, label) in windows_spec {
+        let Some(win_obj) = obj.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        let remaining_pct = if let Some(rem) = win_obj
+            .get("remaining_percent")
+            .or_else(|| win_obj.get("remainingPercent"))
+            .and_then(Value::as_f64)
+        {
+            rem.clamp(0.0, 100.0)
+        } else if let Some(used) = win_obj
+            .get("used_percent")
+            .or_else(|| win_obj.get("usedPercent"))
+            .and_then(Value::as_f64)
+        {
+            (100.0 - used).clamp(0.0, 100.0)
+        } else if let Some(util) = win_obj.get("utilization").and_then(Value::as_f64) {
+            if !util.is_finite() {
+                continue;
+            }
+            (100.0 - util).clamp(0.0, 100.0)
+        } else {
+            continue;
+        };
+        let reset_at = parse_reset_timestamp(
+            win_obj
+                .get("resets_at")
+                .or_else(|| win_obj.get("resetsAt"))
+                .or_else(|| win_obj.get("reset_at"))
+                .or_else(|| win_obj.get("resetAt")),
+        );
+        windows.push(ParsedWindow {
+            label: label.to_owned(),
+            remaining_pct,
+            reset_at,
+        });
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+
+    let mut min_idx = 0usize;
+    for (idx, w) in windows.iter().enumerate().skip(1) {
+        if w.remaining_pct < windows[min_idx].remaining_pct {
+            min_idx = idx;
+        }
+    }
+    let remaining_pct = (windows[min_idx].remaining_pct * 10.0).round() / 10.0;
+    let reset_at = windows[min_idx]
+        .reset_at
+        .clone()
+        .or_else(|| windows.iter().find_map(|w| w.reset_at.clone()));
+
+    let hint_parts: Vec<String> = windows
+        .iter()
+        .map(|w| {
+            let pct = (w.remaining_pct * 10.0).round() / 10.0;
+            if (pct - pct.trunc()).abs() < 0.05 {
+                format!("{}: {:.0}% left", w.label, pct)
+            } else {
+                format!("{}: {:.1}% left", w.label, pct)
+            }
+        })
+        .collect();
+
+    Some(ParsedRateLimit {
+        remaining_pct,
+        reset_at,
+        health: if remaining_pct <= 0.0 {
+            SlotHealth::Exhausted
+        } else {
+            SlotHealth::Ready
+        },
+        quota_hint: Some(hint_parts.join(" · ")),
+    })
+}
+
+/// Probe Anthropic's OAuth usage endpoint for a Claude OAuth access token.
+///
+/// Honors `CHOBITS_ANTHROPIC_USAGE_URL` (set to `"disabled"`/`"off"` to skip, or to a custom URL
+/// for tests). When the env var is unset, only probes tokens starting with `"sk-ant-oat"` so
+/// unit tests with fake stub tokens never make outbound network calls. Non-2xx or network errors
+/// degrade gracefully to `None` so already-verified logins are never falsely marked expired.
+pub fn probe_anthropic_oauth_usage(access_token: &str, slot_id: &str) -> Option<SlotBalanceReport> {
+    let trimmed = access_token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let env_url = std::env::var("CHOBITS_ANTHROPIC_USAGE_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let url = match env_url.as_deref() {
+        Some(raw) if raw.eq_ignore_ascii_case("disabled") || raw.eq_ignore_ascii_case("off") => {
+            return None;
+        }
+        Some(custom) => custom.to_owned(),
+        None => {
+            if !trimmed.starts_with("sk-ant-oat") {
+                return None;
+            }
+            "https://api.anthropic.com/api/oauth/usage".to_owned()
+        }
+    };
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {trimmed}"))
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", "claude-code/2.1")
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().ok()?;
+    let val: Value = serde_json::from_str(&body).ok()?;
+    let parsed = parse_anthropic_oauth_usage_json(&val)?;
+    Some(SlotBalanceReport {
+        slot_id: slot_id.to_owned(),
+        remaining_pct: parsed.remaining_pct,
+        reset_at: parsed.reset_at,
+        health: parsed.health,
+        quota_hint: parsed.quota_hint,
+        measured: true,
+    })
+}
+
 const RATE_LIMIT_MARKERS: &[&str] = &[
     "429",
     "usage_limit_reached",
@@ -1881,7 +2026,7 @@ where
             if ack.discard_slot_dir && !is_relogin {
                 let _ = fs::remove_dir_all(&target_slot_dir);
             } else {
-                self.sync_harness_models(Some(&target_home));
+                self.sync_harness_models_force(Some(&target_home));
             }
         }
     }
@@ -2049,6 +2194,17 @@ where
         None
     }
 
+    /// Force rediscovery and re-report of models even when unchanged from the last cached report.
+    pub fn sync_harness_models_force(&self, preferred_slot_home: Option<&Path>) {
+        *lock_unpoisoned(&self.last_reported_models) = None;
+        self.sync_harness_models(preferred_slot_home);
+    }
+
+    /// Return `true` if this manager has successfully pushed a non-empty model list to the server.
+    pub fn has_reported_models(&self) -> bool {
+        lock_unpoisoned(&self.last_reported_models).is_some()
+    }
+
     /// Discover real model IDs and reasoning efforts from the harness and push them to the Site Server
     /// whenever non-empty and changed.
     pub fn sync_harness_models(&self, preferred_slot_home: Option<&Path>) {
@@ -2154,6 +2310,8 @@ where
                 })
                 .ok();
             let mut last_cooldown_probe = Instant::now();
+            let mut initial_sync_done = false;
+            let mut last_model_retry = Instant::now();
             while !stop_flag.load(Ordering::Acquire) {
                 let req = AccountControlPollRequest {
                     worker_id: config.worker_id.clone(),
@@ -2193,7 +2351,25 @@ where
 
                 match outcome {
                     Ok(Some(resp)) => {
+                        if !initial_sync_done {
+                            initial_sync_done = true;
+                            if !mgr.has_reported_models() {
+                                let mgr_sync = Arc::clone(&mgr);
+                                let _ = thread::Builder::new()
+                                    .name("chobits-acct-sync".to_owned())
+                                    .spawn(move || {
+                                        mgr_sync.probe_all_slots();
+                                        mgr_sync.sync_harness_models(None);
+                                    });
+                            }
+                        }
                         if resp.commands.is_empty() {
+                            if !mgr.has_reported_models()
+                                && last_model_retry.elapsed() >= Duration::from_secs(15)
+                            {
+                                last_model_retry = Instant::now();
+                                mgr.sync_harness_models(None);
+                            }
                             if !opts.cooldown_check_interval.is_zero()
                                 && last_cooldown_probe.elapsed() >= opts.cooldown_check_interval
                             {
@@ -2726,5 +2902,126 @@ exit 1
         assert!(api.logout_acks.lock().unwrap()[0].1.wiped);
 
         mgr.shutdown_all();
+    }
+
+    #[test]
+    fn parse_anthropic_oauth_usage_json_handles_windows_nulls_and_exhausted() {
+        let normal = json!({
+            "five_hour": { "utilization": 18.0, "resets_at": "2026-12-25T10:00:00Z" },
+            "seven_day": { "utilization": 6.5, "resets_at": "2026-12-30T00:00:00Z" },
+            "seven_day_sonnet": null,
+            "seven_day_opus": { "utilization": 25.0, "resets_at": "2026-12-30T00:00:00Z" }
+        });
+        let parsed = parse_anthropic_oauth_usage_json(&normal).unwrap();
+        assert_eq!(parsed.health, SlotHealth::Ready);
+        assert!((parsed.remaining_pct - 75.0).abs() < 0.05);
+        assert_eq!(parsed.reset_at.as_deref(), Some("2026-12-30T00:00:00Z"));
+        let hint = parsed.quota_hint.unwrap();
+        assert!(hint.contains("5h: 82% left"), "{hint}");
+        assert!(hint.contains("7d: 93.5% left"), "{hint}");
+        assert!(hint.contains("7d opus: 75% left"), "{hint}");
+
+        let exhausted = json!({
+            "five_hour": { "utilization": 100.0, "resets_at": "2026-12-25T10:00:00Z" },
+            "seven_day": { "utilization": 10.0, "resets_at": "2026-12-30T00:00:00Z" }
+        });
+        let parsed_ex = parse_anthropic_oauth_usage_json(&exhausted).unwrap();
+        assert_eq!(parsed_ex.health, SlotHealth::Exhausted);
+        assert_eq!(parsed_ex.remaining_pct, 0.0);
+        assert_eq!(parsed_ex.reset_at.as_deref(), Some("2026-12-25T10:00:00Z"));
+
+        assert!(parse_anthropic_oauth_usage_json(&json!({ "five_hour": null })).is_none());
+    }
+
+    #[test]
+    fn finalize_verified_slot_forces_model_sync_even_when_cached() {
+        struct ModelSyncAdapter {
+            models: Vec<HarnessModelSpec>,
+        }
+        impl HarnessAdapter for ModelSyncAdapter {
+            fn harness_name(&self) -> &str {
+                "codex"
+            }
+            fn execute_turn(&self, _ctx: &crate::runtime::TurnContext) -> TurnResult {
+                unimplemented!()
+            }
+            fn abort_execution(&self) {}
+            fn discover_models(&self, _slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
+                self.models.clone()
+            }
+        }
+        struct ModelSyncApi {
+            model_reports: Mutex<Vec<HarnessModelsReportRequest>>,
+        }
+        impl WorkerApi for ModelSyncApi {
+            fn claim(&self, _req: &ClaimTurnRequest) -> Result<Option<ClaimedTurn>, WorkerError> {
+                Ok(None)
+            }
+            fn checkpoint(
+                &self,
+                _attempt_id: &str,
+                _raw_body: &[u8],
+            ) -> Result<CheckpointResponse, WorkerError> {
+                unimplemented!()
+            }
+            fn post_login_complete(
+                &self,
+                _login_id: &str,
+                payload: &LoginCompletePayload,
+            ) -> Result<LoginCompleteAck, WorkerError> {
+                Ok(LoginCompleteAck {
+                    ok: true,
+                    committed_slot_id: Some(payload.target_slot_id.clone()),
+                    discard_slot_dir: false,
+                })
+            }
+            fn report_harness_models(
+                &self,
+                req: &HarnessModelsReportRequest,
+            ) -> Result<crate::types::HarnessModelsReportResponse, WorkerError> {
+                self.model_reports.lock().unwrap().push(req.clone());
+                Ok(crate::types::HarnessModelsReportResponse::default())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = WorkerConfig::test_default("codex", "http://127.0.0.1:8787");
+        cfg.state_dir = Some(tmp.path().to_string_lossy().into_owned());
+        let adapter = Arc::new(ModelSyncAdapter {
+            models: vec![HarnessModelSpec {
+                id: "gpt-test".to_owned(),
+                display_name: Some("GPT Test".to_owned()),
+                is_default: true,
+                reasoning_efforts: vec!["low".to_owned(), "high".to_owned()],
+                default_reasoning_effort: Some("high".to_owned()),
+            }],
+        });
+        let api = Arc::new(ModelSyncApi {
+            model_reports: Mutex::new(Vec::new()),
+        });
+        let mgr = AccountControlManager::new(
+            cfg,
+            Arc::clone(&api),
+            adapter,
+            Arc::new(AtomicBool::new(false)),
+            AccountControlOptions::default(),
+        );
+
+        // Initial sync caches the model list.
+        mgr.sync_harness_models(None);
+        assert_eq!(api.model_reports.lock().unwrap().len(), 1);
+        assert!(mgr.has_reported_models());
+
+        // Subsequent non-forced sync is deduplicated.
+        mgr.sync_harness_models(None);
+        assert_eq!(api.model_reports.lock().unwrap().len(), 1);
+
+        // finalize_verified_slot must force a fresh report even when models match cache.
+        let staging = tmp.path().join("staging");
+        let staging_home = staging.join("home");
+        fs::create_dir_all(&staging_home).unwrap();
+        fs::write(staging_home.join("cred.json"), "{}").unwrap();
+        mgr.finalize_verified_slot("login-force", "slot-force-1", false, &staging, &staging_home);
+        assert_eq!(api.model_reports.lock().unwrap().len(), 2);
     }
 }

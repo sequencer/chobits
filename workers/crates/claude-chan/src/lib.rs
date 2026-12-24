@@ -87,11 +87,21 @@ const PTY_SCROLLBACK: usize = 500;
 const PTY_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const PTY_SETTLE_AFTER_START: Duration = Duration::from_millis(300);
 const PTY_PROMPT_ENTER_SETTLE: Duration = Duration::from_millis(250);
+const DEFAULT_PTY_PROMPT_START_TIMEOUT: Duration = Duration::from_secs(20);
 const PTY_SUBMIT_RETRY_DELAY: Duration = Duration::from_millis(2500);
 const PTY_TRANSCRIPT_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 const PTY_CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const PTY_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const PTY_MODAL_ENTER_DELAY: Duration = Duration::from_millis(150);
+
+fn claude_pty_prompt_start_timeout() -> Duration {
+    if let Ok(raw) = std::env::var("CHOBITS_CLAUDE_PROMPT_START_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms.max(100));
+    }
+    DEFAULT_PTY_PROMPT_START_TIMEOUT
+}
 
 fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
     mu.lock().unwrap_or_else(|e| e.into_inner())
@@ -636,6 +646,81 @@ fn discover_models_from_claude_dir(claude_dir: &Path) -> Vec<HarnessModelSpec> {
         }
     }
     Vec::new()
+}
+
+fn probe_claude_slot_balance(
+    status_json: Option<&Value>,
+    slot_home: &Path,
+    slot_id: &str,
+) -> SlotBalanceReport {
+    let claude_dir = slot_home.join(".claude");
+    let creds_oauth = fs::read_to_string(claude_dir.join(".credentials.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("claudeAiOauth").cloned());
+
+    if let Some(access_token) = creds_oauth
+        .as_ref()
+        .and_then(|o| o.get("accessToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(report) = chobits_core::probe_anthropic_oauth_usage(access_token, slot_id)
+    {
+        return report;
+    }
+
+    let auth_method = status_json
+        .and_then(|v| v.get("authMethod"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let has_settings_api_key = fs::read_to_string(claude_dir.join("settings.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("env")
+                .and_then(|e| e.get("ANTHROPIC_API_KEY"))
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(false);
+    if auth_method == "api_key" || has_settings_api_key {
+        return SlotBalanceReport {
+            slot_id: slot_id.to_owned(),
+            remaining_pct: 100.0,
+            reset_at: None,
+            health: SlotHealth::Ready,
+            quota_hint: Some("API key (pay-as-you-go)".to_owned()),
+            measured: false,
+        };
+    }
+
+    let tier = status_json
+        .and_then(|v| v.get("planTier").or_else(|| v.get("subscriptionType")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            creds_oauth
+                .as_ref()
+                .and_then(|o| o.get("rateLimitTier").or_else(|| o.get("subscriptionType")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(tier_label) = tier {
+        return SlotBalanceReport {
+            slot_id: slot_id.to_owned(),
+            remaining_pct: 100.0,
+            reset_at: None,
+            health: SlotHealth::Ready,
+            quota_hint: Some(format!("Claude ({tier_label})")),
+            measured: false,
+        };
+    }
+
+    SlotBalanceReport::unmeasured_ready(slot_id)
 }
 
 /// Inspect `claude auth status --json` output and isolated `slot_home` files to compute
@@ -1309,7 +1394,10 @@ pub fn handle_claude_startup_modals(
     let candidates: [(&str, bool); 3] = [
         (
             "workspace_trust",
-            lower.contains("quick safety check") || lower.contains("yes, i trust this folder"),
+            lower.contains("quick safety check")
+                || lower.contains("yes, i trust this folder")
+                || lower.contains("do you trust the contents of this project")
+                || lower.contains("trust this project"),
         ),
         (
             "bypass_permissions",
@@ -1326,6 +1414,17 @@ pub fn handle_claude_startup_modals(
             .into_iter()
             .find_map(|(tag, matched)| (matched && seen.insert(tag.to_owned())).then_some(tag))
     }?;
+    if modal == "workspace_trust" {
+        let yes_already_selected = lower.lines().any(|line| {
+            let trimmed = line.trim();
+            (trimmed.starts_with('>') || trimmed.starts_with('❯'))
+                && trimmed.contains("yes, i trust this folder")
+        });
+        if yes_already_selected {
+            let _ = pty.send_key(TerminalKey::Enter);
+            return Some(modal);
+        }
+    }
     let _ = pty.send_key(TerminalKey::Down);
     thread::sleep(PTY_MODAL_ENTER_DELAY);
     let _ = pty.send_key(TerminalKey::Enter);
@@ -1470,6 +1569,8 @@ pub struct ClaudeWorkerAdapter {
     login_auto_prompts: Mutex<HashSet<String>>,
     #[cfg(test)]
     env_override: Mutex<Option<HashMap<String, String>>>,
+    #[cfg(test)]
+    prompt_start_timeout_override: Mutex<Option<Duration>>,
 }
 
 impl ClaudeWorkerAdapter {
@@ -1491,7 +1592,22 @@ impl ClaudeWorkerAdapter {
             login_auto_prompts: Mutex::new(HashSet::new()),
             #[cfg(test)]
             env_override: Mutex::new(None),
+            #[cfg(test)]
+            prompt_start_timeout_override: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn set_prompt_start_timeout_for_test(&self, timeout: Option<Duration>) {
+        *lock_unpoisoned(&self.prompt_start_timeout_override) = timeout;
+    }
+
+    fn effective_prompt_start_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ov) = *lock_unpoisoned(&self.prompt_start_timeout_override) {
+            return ov;
+        }
+        claude_pty_prompt_start_timeout()
     }
 
     pub fn resolve_binary(&self) -> Option<String> {
@@ -3102,6 +3218,7 @@ impl ClaudeWorkerAdapter {
         }
 
         let prompt_sent_at = Instant::now();
+        let prompt_start_timeout = self.effective_prompt_start_timeout();
         let mut enter_retried = false;
         let mut user_prompt_submitted = false;
         let mut saw_session_end = false;
@@ -3170,6 +3287,41 @@ impl ClaudeWorkerAdapter {
             {
                 enter_retried = true;
                 let _ = warm.pty.send_key(TerminalKey::Enter);
+            }
+
+            if !user_prompt_submitted
+                && warm.pty.is_alive()
+                && prompt_sent_at.elapsed() >= prompt_start_timeout
+            {
+                let snap = warm.pty.snapshot();
+                warm.hook_session.set_responder(None);
+                self.warm_pool
+                    .release(initial_pool_key, warm, TurnState::Failed, true);
+                if is_resume && !st.resume_confirmed && is_session_lost_message(&snap.visible_text)
+                {
+                    return TurnResult::session_lost(
+                        snap.visible_text.trim().to_owned(),
+                        ctx.make_binding(bound_sid),
+                    );
+                }
+                let tail = snap
+                    .visible_lines
+                    .iter()
+                    .rev()
+                    .map(|s| s.trim())
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default();
+                let summary = if st.saw_auth_error && !st.auth_error_summary.is_empty() {
+                    st.auth_error_summary
+                } else if tail.is_empty() {
+                    "Timed out waiting for Claude to accept submitted prompt".to_owned()
+                } else {
+                    format!(
+                        "Timed out waiting for Claude to accept submitted prompt (screen: {tail})"
+                    )
+                };
+                Self::report_slot_error_if_needed(ctx, &summary, None);
+                return TurnResult::failed(summary, ctx.make_binding(&st.observed_sid));
             }
 
             if let Some(ev) = ctx.poll_control(Some(CONTROL_POLL_TIMEOUT)) {
@@ -3512,7 +3664,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
             return Ok(InspectedSlotAuth {
                 account_fingerprint: fp,
                 suggested_label,
-                balance: SlotBalanceReport::unmeasured_ready(slot_id),
+                balance: probe_claude_slot_balance(Some(&val), slot_home, slot_id),
             });
         }
 
@@ -3543,7 +3695,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         Ok(InspectedSlotAuth {
             account_fingerprint: fp,
             suggested_label: None,
-            balance: SlotBalanceReport::unmeasured_ready(slot_id),
+            balance: probe_claude_slot_balance(None, slot_home, slot_id),
         })
     }
 
@@ -5151,5 +5303,204 @@ finally:
         assert_eq!(term["state"], "cancelled", "{cps:?}");
         assert!(adapter.warm_pool.is_empty());
         adapter.shutdown();
+    }
+
+    #[test]
+    fn handle_claude_trust_modal_respects_existing_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude-trust-yes");
+        let keys_log = dir.path().join("keys.log");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import os, sys, termios, tty, time
+if sys.stdin.isatty():
+    tty.setraw(sys.stdin.fileno())
+sys.stdout.write("Do you trust the contents of this project?\r\n> Yes, I trust this folder\r\n  No, exit\r\n")
+sys.stdout.flush()
+data = os.read(sys.stdin.fileno(), 64)
+with open({keys_log:?}, "wb") as f:
+    f.write(data)
+time.sleep(0.3)
+"#,
+                keys_log = keys_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pty = PtySession::spawn(
+            script.to_str().unwrap(),
+            &[],
+            PtyConfig {
+                cols: 120,
+                rows: 32,
+                ..PtyConfig::default()
+            },
+        )
+        .unwrap();
+        let handled = Mutex::new(HashSet::new());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut dismissed = None;
+        while Instant::now() < deadline {
+            let snap = pty.snapshot();
+            if let Some(tag) = handle_claude_startup_modals(&snap, &pty, &handled) {
+                dismissed = Some(tag);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(dismissed, Some("workspace_trust"));
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while !keys_log.exists() && Instant::now() < dl2 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let sent = fs::read(&keys_log).unwrap();
+        assert!(sent.contains(&b'\r'), "expected Enter, got {sent:?}");
+        assert!(
+            !sent.windows(3).any(|w| w == b"\x1b[B"),
+            "must NOT press Down when Yes is already selected: {sent:?}"
+        );
+        pty.terminate(Duration::from_millis(200));
+    }
+
+    #[test]
+    fn pty_prompt_start_timeout_fails_with_screen_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude-hang");
+        let hook_helper = dir.path().join("hook-relay");
+        fs::write(
+            &fake_claude,
+            r#"#!/usr/bin/env python3
+import json, os, sys, termios, tty, time, urllib.request
+if sys.stdin.isatty():
+    tty.setraw(sys.stdin.fileno())
+url = os.environ["CHOBITS_HOOK_BRIDGE_URL"]
+body = json.dumps({"hook_event_name": "SessionStart", "session_id": "sid-hang", "transcript_path": "/tmp/x.jsonl"}).encode()
+req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+urllib.request.urlopen(req, timeout=5).read()
+sys.stdout.write("❯ \r\nCLAUDE_STUCK_LINE\r\n")
+sys.stdout.flush()
+_ = os.read(sys.stdin.fileno(), 4096)
+time.sleep(10)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = hook_helper;
+
+        let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
+        adapter.set_prompt_start_timeout_for_test(Some(Duration::from_millis(300)));
+        let api = RecordingApi::new();
+
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            make_claimed_turn("", "HANG_PROMPT", "full-access"),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+
+        let cps = api.checkpoints.lock().unwrap().clone();
+        let term = cps.last().unwrap();
+        assert_eq!(term["state"], "failed", "{cps:?}");
+        let summary = term["summary"].as_str().unwrap_or("");
+        assert!(
+            summary.contains("Timed out waiting for Claude to accept submitted prompt"),
+            "unexpected summary: {summary}"
+        );
+        assert!(summary.contains("CLAUDE_STUCK_LINE"), "unexpected summary: {summary}");
+        assert!(adapter.warm_pool.is_empty());
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn probe_claude_slot_balance_reports_api_key_and_tier_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let api_home = dir.path().join("api");
+        fs::create_dir_all(api_home.join(".claude")).unwrap();
+        fs::write(
+            api_home.join(".claude/settings.json"),
+            r#"{"env":{"ANTHROPIC_API_KEY":"sk-ant-test"}}"#,
+        )
+        .unwrap();
+        let api_rep = probe_claude_slot_balance(
+            Some(&json!({"authMethod": "api_key"})),
+            &api_home,
+            "slot-api",
+        );
+        assert_eq!(api_rep.health, SlotHealth::Ready);
+        assert!(!api_rep.measured);
+        assert_eq!(
+            api_rep.quota_hint.as_deref(),
+            Some("API key (pay-as-you-go)")
+        );
+
+        let oauth_home = dir.path().join("oauth");
+        fs::create_dir_all(oauth_home.join(".claude")).unwrap();
+        fs::write(
+            oauth_home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"stub-non-oat","subscriptionType":"max"}}"#,
+        )
+        .unwrap();
+        let tier_rep = probe_claude_slot_balance(
+            Some(&json!({"loggedIn": true, "planTier": "max_5x"})),
+            &oauth_home,
+            "slot-oauth",
+        );
+        assert_eq!(tier_rep.health, SlotHealth::Ready);
+        assert_eq!(tier_rep.quota_hint.as_deref(), Some("Claude (max_5x)"));
+    }
+
+    #[test]
+    fn probe_claude_slot_balance_reads_live_usage_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"five_hour":{"utilization":30.0,"resets_at":"2026-12-25T10:00:00Z"},"seven_day":{"utilization":12.0,"resets_at":"2026-12-30T00:00:00Z"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("oauth-live");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-mock-token"}}"#,
+        )
+        .unwrap();
+
+        let prev = std::env::var("CHOBITS_ANTHROPIC_USAGE_URL").ok();
+        unsafe {
+            std::env::set_var("CHOBITS_ANTHROPIC_USAGE_URL", format!("http://{addr}/usage"));
+        }
+        let rep = probe_claude_slot_balance(None, &home, "slot-live");
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("CHOBITS_ANTHROPIC_USAGE_URL", v),
+                None => std::env::remove_var("CHOBITS_ANTHROPIC_USAGE_URL"),
+            }
+        }
+        let _ = server.join();
+
+        assert!(rep.measured);
+        assert_eq!(rep.health, SlotHealth::Ready);
+        assert!((rep.remaining_pct - 70.0).abs() < 0.1);
+        assert!(rep.quota_hint.as_deref().unwrap_or("").contains("5h: 70% left"));
     }
 }

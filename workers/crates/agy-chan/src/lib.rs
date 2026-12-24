@@ -33,21 +33,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Valid reasoning effort hints accepted by `agy --effort`.
 pub const VALID_AGY_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
-fn default_agy_effort_for_model(model_id: &str) -> String {
+fn split_agy_model_effort_suffix(model_id: &str) -> Option<(String, String)> {
     let lower = model_id.trim().to_ascii_lowercase();
     for suffix in ["xhigh", "medium", "high", "low", "max", "none"] {
-        if lower.ends_with(&format!("-{suffix}")) {
-            return suffix.to_owned();
+        let needle = format!("-{suffix}");
+        if let Some(base) = lower.strip_suffix(&needle)
+            && !base.is_empty()
+        {
+            return Some((base.to_owned(), suffix.to_owned()));
         }
     }
-    "high".to_owned()
+    None
 }
 
 /// Parse `agy --output-format json models` (or TSV `agy models`) stdout into [`HarnessModelSpec`] items.
 pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let efforts: Vec<String> = VALID_AGY_EFFORTS.iter().map(|s| (*s).to_owned()).collect();
+    let mut raw_models: Vec<(String, Option<String>)> = Vec::new();
+    let mut seen = HashSet::new();
 
     if let Some(val) = raw
         .lines()
@@ -84,18 +86,11 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let default_eff = default_agy_effort_for_model(id);
-            out.push(HarnessModelSpec {
-                id: id.to_owned(),
-                display_name,
-                is_default: false,
-                reasoning_efforts: efforts.clone(),
-                default_reasoning_effort: Some(default_eff),
-            });
+            raw_models.push((id.to_owned(), display_name));
         }
     }
 
-    if out.is_empty() {
+    if raw_models.is_empty() {
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with("Fetching ") {
@@ -109,15 +104,42 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
                 continue;
             }
             let label = label_raw.trim();
-            let default_eff = default_agy_effort_for_model(id);
-            out.push(HarnessModelSpec {
-                id: id.to_owned(),
-                display_name: (!label.is_empty()).then(|| label.to_owned()),
-                is_default: false,
-                reasoning_efforts: efforts.clone(),
-                default_reasoning_effort: Some(default_eff),
-            });
+            raw_models.push((id.to_owned(), (!label.is_empty()).then(|| label.to_owned())));
         }
+    }
+
+    let mut family_efforts: HashMap<String, HashSet<String>> = HashMap::new();
+    for (id, _) in &raw_models {
+        if let Some((base, suffix)) = split_agy_model_effort_suffix(id) {
+            family_efforts.entry(base).or_default().insert(suffix);
+        }
+    }
+
+    let all_efforts: Vec<String> = VALID_AGY_EFFORTS.iter().map(|s| (*s).to_owned()).collect();
+    let mut out = Vec::with_capacity(raw_models.len());
+    for (id, display_name) in raw_models {
+        let (reasoning_efforts, default_reasoning_effort) =
+            if let Some((base, suffix)) = split_agy_model_effort_suffix(&id) {
+                let family = family_efforts.get(&base);
+                let efforts = match family {
+                    Some(set) if set.len() > 1 => VALID_AGY_EFFORTS
+                        .iter()
+                        .filter(|e| set.contains(**e))
+                        .map(|e| (*e).to_owned())
+                        .collect(),
+                    _ => all_efforts.clone(),
+                };
+                (efforts, Some(suffix))
+            } else {
+                (Vec::new(), None)
+            };
+        out.push(HarnessModelSpec {
+            id,
+            display_name,
+            is_default: false,
+            reasoning_efforts,
+            default_reasoning_effort,
+        });
     }
 
     if !out.is_empty() && !out.iter().any(|m| m.is_default) {
@@ -146,6 +168,7 @@ const AUTH_REQUIRED_MARKERS: &[&str] = &[
     "authentication required. please visit the url to log in",
     "paste the authorization code here and press enter",
     "please sign in to view",
+    "select login method",
 ];
 
 const MAX_STDERR_TAIL_LINES: usize = 32;
@@ -161,9 +184,22 @@ const AGY_PTY_COLS: u16 = 120;
 const AGY_PTY_ROWS: u16 = 32;
 const AGY_PTY_SCROLLBACK: usize = 500;
 const COLD_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const AGY_MODAL_KEY_DELAY: Duration = Duration::from_millis(150);
+const DEFAULT_PROMPT_START_TIMEOUT: Duration = Duration::from_secs(20);
+const AGY_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const AGY_MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROMPT_ENTER_SETTLE: Duration = Duration::from_millis(250);
 const PROMPT_ENTER_RETRY_AFTER: Duration = Duration::from_millis(2500);
 const CANCEL_ESCAPE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn agy_prompt_start_timeout() -> Duration {
+    if let Ok(raw) = std::env::var("CHOBITS_AGY_PROMPT_START_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms.max(100));
+    }
+    DEFAULT_PROMPT_START_TIMEOUT
+}
 
 static PLUGIN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -987,32 +1023,124 @@ pub fn agy_pre_tool_use_decision(effective_permission: &str, payload: &Value) ->
     json!({"decision": "allow"})
 }
 
+fn is_agy_color_scheme_modal(visible_lower: &str) -> bool {
+    visible_lower.contains("choose your color scheme")
+}
+
+fn is_agy_tos_modal(visible_lower: &str) -> bool {
+    visible_lower.contains("terms of service & data use")
+        || (visible_lower.contains("terms of service") && visible_lower.contains("[done]"))
+        || visible_lower.contains("agree to help improve antigravity")
+}
+
 fn is_agy_trust_modal(visible_lower: &str) -> bool {
     visible_lower.contains("do you trust the contents of this project")
         || visible_lower.contains("yes, i trust this folder")
+        || visible_lower.contains("trust this project")
+}
+
+fn is_agy_blocking_modal(visible_lower: &str) -> bool {
+    is_agy_color_scheme_modal(visible_lower)
+        || is_agy_tos_modal(visible_lower)
+        || is_agy_trust_modal(visible_lower)
+        || visible_lower.contains("select login method")
+        || visible_lower.contains("↑/↓ navigate")
+}
+
+/// Dismiss Antigravity CLI onboarding and workspace-trust modals safely.
+///
+/// On the "Terms of Service & Data Use" screen, focus starts on the agreement checkbox where
+/// `Enter` toggles it. We NEVER press `Enter` on that checkbox — instead we navigate
+/// `Down` -> `Right` -> `Enter` on `[Done]`.
+fn handle_agy_startup_modals(
+    visible_text: &str,
+    pty: &PtySession,
+    handled_modals: &Mutex<HashSet<String>>,
+) -> bool {
+    let vis_low = visible_text.to_lowercase();
+    if vis_low.trim().is_empty() {
+        return false;
+    }
+
+    if is_agy_color_scheme_modal(&vis_low) {
+        if lock_unpoisoned(handled_modals).insert("color_scheme".to_owned()) {
+            let _ = pty.send_key(TerminalKey::Enter);
+            thread::sleep(AGY_MODAL_KEY_DELAY);
+            return true;
+        }
+        return false;
+    }
+
+    if is_agy_tos_modal(&vis_low) {
+        if vis_low.contains("> done") {
+            if lock_unpoisoned(handled_modals).insert("tos_confirm".to_owned()) {
+                let _ = pty.send_key(TerminalKey::Enter);
+                thread::sleep(AGY_MODAL_KEY_DELAY);
+                return true;
+            }
+        } else if vis_low.contains("> previous") {
+            if lock_unpoisoned(handled_modals).insert("tos_right".to_owned()) {
+                let _ = pty.send_key(TerminalKey::Right);
+                thread::sleep(AGY_MODAL_KEY_DELAY);
+                return true;
+            }
+        } else if lock_unpoisoned(handled_modals).insert("tos_down".to_owned()) {
+            // Focus is on the agreement checkbox: ONLY press Down, never Enter.
+            let _ = pty.send_key(TerminalKey::Down);
+            thread::sleep(AGY_MODAL_KEY_DELAY);
+            return true;
+        }
+        return false;
+    }
+
+    if is_agy_trust_modal(&vis_low) {
+        if lock_unpoisoned(handled_modals).insert("trust".to_owned()) {
+            let mut no_selected_idx: Option<usize> = None;
+            let mut yes_idx: Option<usize> = None;
+            for (idx, line) in visible_text.lines().enumerate() {
+                let trimmed = line.trim().to_lowercase();
+                if trimmed.contains("yes, i trust") || (trimmed.contains("yes") && trimmed.contains("trust")) {
+                    yes_idx = Some(idx);
+                }
+                if trimmed.starts_with('>')
+                    && (trimmed.contains("no, exit") || (trimmed.contains("no,") && !trimmed.contains("yes")))
+                {
+                    no_selected_idx = Some(idx);
+                }
+            }
+            if let Some(no_idx) = no_selected_idx {
+                let move_key = match yes_idx {
+                    Some(y) if y < no_idx => TerminalKey::Up,
+                    _ => TerminalKey::Down,
+                };
+                let _ = pty.send_key(move_key);
+                thread::sleep(AGY_MODAL_KEY_DELAY);
+            }
+            let _ = pty.send_key(TerminalKey::Enter);
+            thread::sleep(AGY_MODAL_KEY_DELAY);
+            return true;
+        }
+        return false;
+    }
+
+    false
 }
 
 fn is_agy_prompt_ready(visible_text: &str, trust_handled: bool) -> bool {
     let low = visible_text.to_lowercase();
-    if !trust_handled && is_agy_trust_modal(&low) {
+    if is_agy_color_scheme_modal(&low)
+        || is_agy_tos_modal(&low)
+        || low.contains("select login method")
+    {
         return false;
     }
-    if low.contains("? for shortcuts")
-        || low.contains("shift+tab to cycle")
-        || low.contains("auto ·")
-        || low.contains("accept-edits")
-        || low.contains("plan ·")
-    {
-        return true;
+    if low.contains("? for shortcuts") || low.contains("shift+tab to cycle") {
+        return trust_handled || !is_agy_trust_modal(&low);
     }
-    visible_text.lines().any(|line| {
-        let trimmed = line.trim();
-        let lower = trimmed.to_lowercase();
-        if lower.contains("yes, i trust this folder") {
-            return false;
-        }
-        trimmed == ">" || trimmed.starts_with("> ")
-    })
+    if is_agy_blocking_modal(&low) {
+        return false;
+    }
+    visible_text.lines().any(|line| line.trim() == ">")
 }
 
 fn extract_hook_session_id(payload: &Value) -> String {
@@ -1252,6 +1380,8 @@ pub struct AgyWorkerAdapter {
     staged_host_plugin_dirs: Mutex<HashSet<PathBuf>>,
     #[cfg(test)]
     env_override: Mutex<Option<HashMap<String, String>>>,
+    #[cfg(test)]
+    prompt_start_timeout_override: Mutex<Option<Duration>>,
 }
 
 impl AgyWorkerAdapter {
@@ -1273,6 +1403,8 @@ impl AgyWorkerAdapter {
             staged_host_plugin_dirs: Mutex::new(HashSet::new()),
             #[cfg(test)]
             env_override: Mutex::new(None),
+            #[cfg(test)]
+            prompt_start_timeout_override: Mutex::new(None),
         }
     }
 
@@ -1343,6 +1475,19 @@ impl AgyWorkerAdapter {
     #[cfg(test)]
     fn set_env_override_for_test(&self, env: Option<HashMap<String, String>>) {
         *lock_unpoisoned(&self.env_override) = env;
+    }
+
+    #[cfg(test)]
+    fn set_prompt_start_timeout_for_test(&self, timeout: Option<Duration>) {
+        *lock_unpoisoned(&self.prompt_start_timeout_override) = timeout;
+    }
+
+    fn effective_prompt_start_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ov) = *lock_unpoisoned(&self.prompt_start_timeout_override) {
+            return ov;
+        }
+        agy_prompt_start_timeout()
     }
 
     fn check_launch_preflight_with_env(&self, env: &HashMap<String, String>) -> Result<(), WorkerError> {
@@ -1506,7 +1651,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             "usage".to_owned(),
             "--json".to_owned(),
         ];
-        let balance = run_with_timeout(&usage_cmd, &env, Duration::from_secs(4), true)
+        let balance = run_with_timeout(&usage_cmd, &env, AGY_USAGE_PROBE_TIMEOUT, true)
             .ok()
             .flatten()
             .and_then(|(st, out, _)| {
@@ -1553,7 +1698,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
             "models".to_owned(),
         ];
         let Ok(Some((status, stdout, _))) =
-            run_with_timeout(&cmd, &env, Duration::from_secs(8), true)
+            run_with_timeout(&cmd, &env, AGY_MODELS_PROBE_TIMEOUT, true)
         else {
             return Vec::new();
         };
@@ -2306,7 +2451,6 @@ impl AgyWorkerAdapter {
                 }
 
                 let vis = warm.pty.visible_text();
-                let vis_low = vis.to_lowercase();
 
                 if is_resume && is_session_lost_message(&vis) {
                     let summary = last_non_empty_screen_line(&vis);
@@ -2331,14 +2475,8 @@ impl AgyWorkerAdapter {
                     return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
                 }
 
-                if is_agy_trust_modal(&vis_low) {
-                    let should_send = lock_unpoisoned(&warm.handled_modals)
-                        .insert("trust".to_owned());
-                    if should_send {
-                        let _ = warm.pty.send_key(TerminalKey::Enter);
-                        thread::sleep(Duration::from_millis(100));
-                        continue;
-                    }
+                if handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals) {
+                    continue;
                 }
 
                 let trust_handled = lock_unpoisoned(&warm.handled_modals).contains("trust");
@@ -2396,7 +2534,12 @@ impl AgyWorkerAdapter {
                 }
 
                 if Instant::now() >= boot_deadline {
-                    let summary = "Timed out waiting for agy interactive prompt".to_owned();
+                    let tail = last_non_empty_screen_line(&vis);
+                    let summary = if tail.is_empty() {
+                        "Timed out waiting for agy interactive prompt".to_owned()
+                    } else {
+                        format!("Timed out waiting for agy interactive prompt (screen: {tail})")
+                    };
                     cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
                     return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
                 }
@@ -2487,6 +2630,7 @@ impl AgyWorkerAdapter {
         }
 
         let prompt_sent_at = Instant::now();
+        let prompt_start_timeout = self.effective_prompt_start_timeout();
         let mut retried_enter = false;
         let mut saw_turn_hook = false;
         let mut pending_tools = PendingTools::new();
@@ -2760,13 +2904,11 @@ impl AgyWorkerAdapter {
                 );
             }
 
-            // Retry Enter once if neither SessionStart nor PreInvocation arrived within 2.5s
-            if !saw_turn_hook
-                && !retried_enter
-                && prompt_sent_at.elapsed() >= PROMPT_ENTER_RETRY_AFTER
-                && warm.pty.is_alive()
-            {
+            // Handle late onboarding/trust modals, retry Enter once safely, and fail on prompt-start timeout.
+            if !saw_turn_hook && warm.pty.is_alive() {
                 let vis = warm.pty.visible_text();
+                let _ = handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals);
+                let vis_low = vis.to_lowercase();
                 if is_resume && !parse_state.resume_confirmed && is_session_lost_message(&vis) {
                     let summary = last_non_empty_screen_line(&vis);
                     let msg = if summary.is_empty() {
@@ -2792,8 +2934,31 @@ impl AgyWorkerAdapter {
                     );
                     return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
                 }
-                let _ = warm.pty.send_key(TerminalKey::Enter);
-                retried_enter = true;
+                if !retried_enter
+                    && !is_agy_blocking_modal(&vis_low)
+                    && prompt_sent_at.elapsed() >= PROMPT_ENTER_RETRY_AFTER
+                {
+                    let _ = warm.pty.send_key(TerminalKey::Enter);
+                    retried_enter = true;
+                }
+                if prompt_sent_at.elapsed() >= prompt_start_timeout {
+                    let tail = last_non_empty_screen_line(&vis);
+                    let summary = if tail.is_empty() {
+                        "Timed out waiting for agy to start turn after submitting prompt"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Timed out waiting for agy to start turn after submitting prompt (screen: {tail})"
+                        )
+                    };
+                    Self::report_slot_error_if_needed(ctx, &summary);
+                    cleanup.finish(
+                        make_release_key(&parse_state.observed_sid),
+                        TurnState::Failed,
+                        true,
+                    );
+                    return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
+                }
             }
 
             if !warm.pty.is_alive() {
@@ -5654,5 +5819,270 @@ while True:
             lock_unpoisoned(&adapter2.staged_host_plugin_dirs).insert(plugin_dir2.clone());
         }
         assert!(!plugin_dir2.exists(), "Drop must remove staged host plugin dir");
+    }
+
+    #[test]
+    fn parse_agy_models_groups_family_efforts_and_omits_effort_for_orchestrators() {
+        let raw = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"gemini-4-neon-high","label":"Gemini Neon (High)"},{"id":"gemini-4-neon-xhigh","label":"Gemini Neon (XHigh)"},{"id":"gemini-4-neon-medium","label":"Gemini Neon (Medium)"},{"id":"gemini-4-neon-low","label":"Gemini Neon (Low)"},{"id":"claude-opus-5-5-low","label":"Claude Opus 5.5 (Low)"},{"id":"claude-opus-5-5-medium","label":"Claude Opus 5.5 (Medium)"},{"id":"claude-opus-5-5-high","label":"Claude Opus 5.5 (High)"},{"id":"gemini-pro-orchestrator-neon","label":"Orchestrator (Neon)"},{"id":"gemini-pro-orchestrator","label":"Orchestrator (Carbon)"}]}}}"#;
+        let models = parse_agy_models_output(raw);
+        let find = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+
+        assert_eq!(
+            find("gemini-4-neon-high").reasoning_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            find("gemini-4-neon-xhigh").default_reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            find("claude-opus-5-5-high").reasoning_efforts,
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(
+            find("claude-opus-5-5-medium").default_reasoning_effort.as_deref(),
+            Some("medium")
+        );
+        assert!(find("gemini-pro-orchestrator-neon").reasoning_efforts.is_empty());
+        assert_eq!(find("gemini-pro-orchestrator-neon").default_reasoning_effort, None);
+        assert!(find("gemini-pro-orchestrator").reasoning_efforts.is_empty());
+        assert_eq!(find("gemini-pro-orchestrator").default_reasoning_effort, None);
+    }
+
+    #[test]
+    fn agy_prompt_ready_rejects_onboarding_and_status_bar_false_positives() {
+        assert!(!is_agy_prompt_ready(
+            "Welcome to Antigravity CLI!\nChoose your color scheme:\n> terminal\n[Next]\n↑/↓ Navigate · enter Confirm\nauto · Gemini Neon · high",
+            false
+        ));
+        assert!(!is_agy_prompt_ready(
+            "Terms of Service & Data Use\n> [x] Yes, I agree to help improve Antigravity CLI\n[Previous] [Done]\n↑/↓ Navigate · enter Toggle\nauto · Gemini Neon · high",
+            false
+        ));
+        assert!(!is_agy_prompt_ready(
+            "Select login method:\n> 1. Continue with Google\n2. Use enterprise SSO\n↑/↓ Navigate · enter Select",
+            false
+        ));
+        assert!(!is_agy_prompt_ready(
+            "Do you trust the contents of this project?\n> Yes, I trust this folder\nNo, exit\n↑/↓ Navigate · enter Confirm",
+            true
+        ));
+        assert!(is_agy_prompt_ready(
+            "────────────────────────────────\n> \n────────────────────────────────\n? for shortcuts\nauto · Gemini Neon · high",
+            false
+        ));
+        assert!(is_agy_prompt_ready("> \n? for shortcuts", true));
+    }
+
+    #[test]
+    fn pty_onboarding_color_scheme_tos_and_trust_modals_never_toggle_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let transcript = root.join("transcript_full.jsonl");
+        let events_log = root.join("modal_keys.log");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-onboarding"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+def clear():
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.flush()
+
+def log_key(label, data):
+    with open({events_log:?}, "a", encoding="utf-8") as lf:
+        lf.write(f"{{label}}:{{data!r}}\n")
+
+set_noncanon()
+clear()
+print("Welcome to Antigravity CLI!\r\nChoose your color scheme:\r\n> terminal\r\n[Next]\r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
+k1 = os.read(sys.stdin.fileno(), 64)
+log_key("color", k1)
+assert b"\x1b[200~" not in k1, f"prompt pasted on color scheme modal: {{k1!r}}"
+assert b"\r" in k1 or b"\n" in k1, f"expected Enter on color scheme modal, got {{k1!r}}"
+
+clear()
+print("Terms of Service & Data Use\r\n> [x] Yes, I agree to help improve Antigravity CLI\r\n[Previous] [Done]\r\n↑/↓ Navigate · enter Toggle\r\nauto · Gemini Neon · high", flush=True)
+k2 = os.read(sys.stdin.fileno(), 64)
+log_key("tos_checkbox", k2)
+assert b"\r" not in k2 and b"\n" not in k2, f"MUST NEVER press Enter on TOS checkbox! got {{k2!r}}"
+assert b"\x1b[B" in k2, f"expected Down arrow on TOS checkbox, got {{k2!r}}"
+
+clear()
+print("Terms of Service & Data Use\r\n[x] Yes, I agree to help improve Antigravity CLI\r\n> Previous [Done]\r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
+k3 = os.read(sys.stdin.fileno(), 64)
+log_key("tos_prev", k3)
+assert b"\x1b[C" in k3, f"expected Right arrow on Previous button, got {{k3!r}}"
+
+clear()
+print("Terms of Service & Data Use\r\n[x] Yes, I agree to help improve Antigravity CLI\r\n[Previous] > Done\r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
+k4 = os.read(sys.stdin.fileno(), 64)
+log_key("tos_done", k4)
+assert b"\r" in k4 or b"\n" in k4, f"expected Enter on Done button, got {{k4!r}}"
+
+clear()
+print("Do you trust the contents of this project?\r\n> Yes, I trust this folder\r\n  No, exit\r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
+k5 = os.read(sys.stdin.fileno(), 64)
+log_key("trust", k5)
+assert b"\r" in k5 or b"\n" in k5, f"expected Enter on trust modal, got {{k5!r}}"
+
+clear()
+print("> \r\n? for shortcuts\r\nauto · Gemini Neon · high", flush=True)
+buf = bytearray()
+prompt = read_prompt(buf)
+assert prompt is not None
+tp = {tp:?}
+with open(tp, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
+    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "onboarded-ok"}}) + "\n")
+common = {{"conversationId": "sid-onboard-1", "transcriptPath": tp}}
+post_hook("SessionStart", common)
+post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+"#,
+                events_log = events_log.to_string_lossy(),
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-onboard", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed", "key_log={:?}", fs::read_to_string(&events_log));
+        let st = lock_unpoisoned(&api.state);
+        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "onboarded-ok");
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_trust_modal_with_no_exit_selected_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let transcript = root.join("transcript_full.jsonl");
+        let fake = write_fake_agy(
+            &root.join("fake-agy-trust-no-first"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+def clear():
+    sys.stdout.write("\x1b[2J\x1b[H")
+    sys.stdout.flush()
+
+set_noncanon()
+clear()
+print("Do you trust the contents of this project?\r\n> No, exit\r\n  Yes, I trust this folder\r\n↑/↓ Navigate · enter Confirm", flush=True)
+keys = b""
+while b"\r" not in keys and b"\n" not in keys:
+    keys += os.read(sys.stdin.fileno(), 64)
+assert b"\x1b[B" in keys, f"expected Down before Enter when No is selected first, got {{keys!r}}"
+clear()
+print("> \r\n? for shortcuts", flush=True)
+buf = bytearray()
+prompt = read_prompt(buf)
+assert prompt is not None
+tp = {tp:?}
+with open(tp, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
+    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "trust-moved-ok"}}) + "\n")
+common = {{"conversationId": "sid-trust-no-1", "transcriptPath": tp}}
+post_hook("SessionStart", common)
+post_hook("PreInvocation", {{**common, "invocationNum": 0}})
+post_hook("PostInvocation", {{**common, "invocationNum": 0}})
+post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
+"#,
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-trust-no", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+        let st = lock_unpoisoned(&api.state);
+        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "trust-moved-ok");
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_prompt_start_timeout_fails_with_screen_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let fake = write_fake_agy(
+            &root.join("fake-agy-hang"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+import time
+set_noncanon()
+print("> \r\n? for shortcuts\r\nSTUCK_BANNER_LINE", flush=True)
+buf = bytearray()
+_ = read_prompt(buf)
+time.sleep(10)
+"#
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+        adapter.set_prompt_start_timeout_for_test(Some(Duration::from_millis(300)));
+
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-hang", "", json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "failed");
+        let st = lock_unpoisoned(&api.state);
+        let summary = st.checkpoints.last().unwrap()["summary"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            summary.contains("Timed out waiting for agy to start turn"),
+            "unexpected summary: {summary}"
+        );
+        assert!(
+            summary.contains("STUCK_BANNER_LINE"),
+            "expected screen context in summary: {summary}"
+        );
+        assert_eq!(adapter.warm_pool.len(), 0);
+        adapter.shutdown();
     }
 }

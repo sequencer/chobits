@@ -2629,10 +2629,11 @@ impl HarnessAdapter for OmpWorkerAdapter {
         }
         let fp = hash_slot_home_contents(slot_home, "omp")
             .unwrap_or_else(|| sha256_hex(&format!("omp:slot:{slot_id}")));
+        let (suggested_label, balance) = inspect_omp_auth_metadata(slot_home, slot_id);
         Ok(InspectedSlotAuth {
             account_fingerprint: fp,
-            suggested_label: None,
-            balance: SlotBalanceReport::unmeasured_ready(slot_id),
+            suggested_label,
+            balance,
         })
     }
 
@@ -2689,6 +2690,22 @@ impl HarnessAdapter for OmpWorkerAdapter {
             }
             (cmd, Some(home))
         } else {
+            let readable_home = env
+                .get("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir() && fs::read_dir(p).is_ok())
+                .or_else(|| {
+                    self.cfg
+                        .state_dir
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_dir() && fs::read_dir(p).is_ok())
+                })
+                .unwrap_or_else(std::env::temp_dir);
+            env.insert(
+                "HOME".to_owned(),
+                readable_home.to_string_lossy().into_owned(),
+            );
             (raw_cmd, None)
         };
         let Ok(mut child) = get_default_spawner().spawn(
@@ -2708,7 +2725,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 buf
             })
         });
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(12);
         let ok = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st.success(),
@@ -2751,6 +2768,109 @@ impl HarnessAdapter for OmpWorkerAdapter {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
         }
     }
+}
+
+fn inspect_omp_auth_metadata(
+    slot_home: &Path,
+    slot_id: &str,
+) -> (Option<String>, SlotBalanceReport) {
+    let auth_file = slot_home.join(".omp").join("agent").join("auth.json");
+    let Ok(raw) = fs::read_to_string(&auth_file) else {
+        return (None, SlotBalanceReport::unmeasured_ready(slot_id));
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+        return (None, SlotBalanceReport::unmeasured_ready(slot_id));
+    };
+
+    let mut providers: Vec<String> = Vec::new();
+    let mut api_key_providers: Vec<String> = Vec::new();
+    let mut first_email: Option<String> = None;
+    let mut anthropic_oauth_token: Option<String> = None;
+
+    for (prov, val) in &map {
+        let prov_clean = prov.trim();
+        if prov_clean.is_empty() {
+            continue;
+        }
+        providers.push(prov_clean.to_owned());
+        let Some(entry) = val.as_object() else {
+            continue;
+        };
+        if first_email.is_none()
+            && let Some(em) = entry
+                .get("email")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            first_email = Some(em.to_owned());
+        }
+        let kind = entry
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let has_key = entry
+            .get("key")
+            .or_else(|| entry.get("apiKey"))
+            .or_else(|| entry.get("api_key"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if kind == "api_key" || has_key {
+            api_key_providers.push(prov_clean.to_owned());
+        }
+        if prov_clean.eq_ignore_ascii_case("anthropic")
+            && let Some(tok) = entry
+                .get("access")
+                .or_else(|| entry.get("access_token"))
+                .or_else(|| entry.get("accessToken"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            anthropic_oauth_token = Some(tok.to_owned());
+        }
+    }
+    providers.sort();
+    api_key_providers.sort();
+
+    let suggested_label = if let Some(email) = first_email {
+        Some(chobits_core::mask_email_or_label(&email))
+    } else if api_key_providers.len() == 1 && providers.len() == 1 {
+        let p = api_key_providers[0].to_ascii_lowercase();
+        Some(match p.as_str() {
+            "anthropic" | "claude" => "Anthropic API Key".to_owned(),
+            "openai" => "OpenAI API Key".to_owned(),
+            "google" | "gemini" => "Google API Key".to_owned(),
+            _ => format!("{} API Key", api_key_providers[0]),
+        })
+    } else if !providers.is_empty() {
+        Some(providers.join(", "))
+    } else {
+        None
+    };
+
+    let balance = if let Some(tok) = anthropic_oauth_token.as_deref()
+        && let Some(rep) = chobits_core::probe_anthropic_oauth_usage(tok, slot_id)
+    {
+        rep
+    } else if !api_key_providers.is_empty() {
+        SlotBalanceReport {
+            slot_id: slot_id.to_owned(),
+            remaining_pct: 100.0,
+            reset_at: None,
+            health: chobits_core::SlotHealth::Ready,
+            quota_hint: Some(format!(
+                "{} API key (pay-as-you-go)",
+                api_key_providers.join(", ")
+            )),
+            measured: false,
+        }
+    } else {
+        SlotBalanceReport::unmeasured_ready(slot_id)
+    };
+
+    (suggested_label, balance)
 }
 
 // ---------------------------------------------------------------------------
@@ -3829,5 +3949,29 @@ for raw in sys.stdin:
         assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
         assert_eq!(models[1].id, "gemini-4-neon");
         assert_eq!(models[1].reasoning_efforts, vec!["low", "medium", "high", "xhigh"]);
+    }
+
+    #[test]
+    fn test_verify_and_inspect_slot_extracts_label_and_api_key_limit_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let agent_dir = home.join(".omp").join("agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(
+            agent_dir.join("auth.json"),
+            r#"{"anthropic":{"type":"api_key","key":"sk-ant-test-key"}}"#,
+        )
+        .unwrap();
+
+        let cfg = WorkerConfig::test_default("omp", "http://127.0.0.1:8787");
+        let adapter = OmpWorkerAdapter::new(cfg, "omp", None);
+        let inspected = adapter.verify_and_inspect_slot(&home, "slot-omp-1").unwrap();
+        assert_eq!(inspected.suggested_label.as_deref(), Some("Anthropic API Key"));
+        assert_eq!(inspected.balance.health, chobits_core::SlotHealth::Ready);
+        assert!(!inspected.balance.measured);
+        assert_eq!(
+            inspected.balance.quota_hint.as_deref(),
+            Some("anthropic API key (pay-as-you-go)")
+        );
     }
 }

@@ -1277,7 +1277,7 @@ impl CodexWorkerAdapter {
             },
         })
         .map_err(|e| WorkerError::Transient(e.to_string()))?;
-        if let Err(err) = proc.rpc("initialize", &init_params, Duration::from_millis(2500)) {
+        if let Err(err) = proc.rpc("initialize", &init_params, Duration::from_millis(5000)) {
             proc.close();
             return Err(WorkerError::Transient(err.to_string()));
         }
@@ -1306,13 +1306,20 @@ impl CodexWorkerAdapter {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty())
         {
-            return None;
+            return Some(SlotBalanceReport {
+                slot_id: slot_id.to_owned(),
+                remaining_pct: 100.0,
+                reset_at: None,
+                health: chobits_core::SlotHealth::Ready,
+                quota_hint: Some("API key (pay-as-you-go)".to_owned()),
+                measured: false,
+            });
         }
         let proc = self.spawn_probe_app_server(Some(slot_home)).ok()?;
         let res = proc.rpc(
             "account/rateLimits/read",
             &json!({ "excludeResetCreditDetails": true }),
-            Duration::from_millis(2500),
+            Duration::from_millis(5000),
         );
         proc.close();
         let val = res.ok()?;
@@ -2785,7 +2792,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             let Ok(res) = proc.rpc(
                 "model/list",
                 &Value::Object(params),
-                Duration::from_secs(4),
+                Duration::from_secs(8),
             ) else {
                 break;
             };
