@@ -2550,7 +2550,15 @@ mod tests {
     };
 
     fn write_executable(path: &Path, body: &str) {
-        fs::write(path, body).unwrap();
+        let content = if let Some(rest) = body.strip_prefix("#!/usr/bin/env python3\n") {
+            let py_shebang = chobits_core::which("python3")
+                .map(|p| format!("#!{}", p.display()))
+                .unwrap_or_else(|| "#!/usr/bin/env python3".to_owned());
+            format!("{py_shebang}\n{rest}")
+        } else {
+            body.to_owned()
+        };
+        fs::write(path, content).unwrap();
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).unwrap();
