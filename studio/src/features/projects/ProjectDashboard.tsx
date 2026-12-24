@@ -16,7 +16,9 @@ import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { isUncategorizedProjectId, type Project, type ThreadPostItem } from '../../types/models';
+import '../../styles/carbon-page-header.scss';
 import '../dashboard/dashboard.scss';
+
 
 type FeedSortMode = 'hot' | 'new' | 'open' | 'closed';
 const SORT_MODES: FeedSortMode[] = ['hot', 'new', 'open', 'closed'];

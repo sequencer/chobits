@@ -15,6 +15,8 @@ import { useI18n } from '../../i18n';
 import type { Locale } from '../../i18n/common';
 import { treeMeasures } from './fileTreeMeasures';
 import { useTextZoom } from './textZoom';
+import '../../styles/carbon-overflow-menu.scss';
+
 
 export interface ContextMenuAction {
   id: string; label: string; icon?: ReactNode;

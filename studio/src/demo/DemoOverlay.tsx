@@ -7,7 +7,6 @@ import { FastIconButton as IconButton, FastTag as Tag } from '../components/Fast
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, Compass, Launch, Play, Renew, ViewOff } from '@carbon/icons-react';
 import { buildStudioUrl, parseStudioLocation, type StudioUrlState } from '../lib/studioRouter';
 import { DEMO_CATALOG, type DemoLocale, type DemoScenarioCopy } from './demoMessages';
-import { PROMO_CATALOG } from './promoMessages';
 import type { DemoEmbedCommand } from './PromoLandingPage';
 import type { DemoInspectorSnapshot, DemoVirtualServer } from './virtualServer';
 import './demo.scss';
@@ -127,7 +126,7 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
   }, []);
 
   const copy = DEMO_CATALOG[locale];
-  const promoCopy = PROMO_CATALOG[locale];
+  const backToPromoLabel = locale === 'zh-CN' ? '产品主页' : 'Overview';
   const { scenarios } = copy;
   const activeScenario = scenarios[activeScenarioIdx] ?? scenarios[0]!;
   const toggleLocale = useCallback(() => setLocale((prev) => (prev === 'zh-CN' ? 'en' : 'zh-CN')), []);
@@ -238,7 +237,8 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
           <div className="cb-demo-bar">
             <div className="cb-demo-bar-left">
               {onBackToPromo && (
-                <Button kind="ghost" size="sm" renderIcon={ArrowLeft} onClick={onBackToPromo}>{promoCopy.pillBackToPromoBtn}</Button>
+                <Button kind="ghost" size="sm" renderIcon={ArrowLeft} onClick={onBackToPromo}>{backToPromoLabel}</Button>
+
               )}
               <Button kind="ghost" size="sm" renderIcon={Compass} onClick={() => setTourOpen(true)}>{copy.pillGuideBtn}</Button>
             </div>
@@ -278,9 +278,10 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
         </aside>
       </Theme>
 
-      <Theme theme={hostTheme}>
-        <ComposedModal open={tourOpen} size="lg" onClose={closeTour}>
-          <ModalHeader label={copy.modalLabel} title={copy.modalTitle} closeModal={closeTour} />
+      {tourOpen && (
+        <Theme theme={hostTheme}>
+          <ComposedModal open size="lg" onClose={closeTour}>
+            <ModalHeader label={copy.modalLabel} title={copy.modalTitle} closeModal={closeTour} />
           <ModalBody>
             <div className="cb-demo-tour-body">
               <div className="cb-demo-tour-lead">
@@ -340,14 +341,16 @@ export function DemoOverlay({ server, initialScenarioId, onBackToPromo }: DemoOv
               <InlineNotification kind="info" lowContrast hideCloseButton title={copy.designerNoteTitle} subtitle={copy.designerNoteBody} />
             </div>
           </ModalBody>
-          <ModalFooter>
-            <Button kind="secondary" onClick={closeTour}>{copy.modalCloseBtn}</Button>
-            <Button kind="primary" data-modal-primary-focus renderIcon={Play} onClick={() => activateScenario(scenarios[0]!.id)}>
-              {copy.modalStartTourBtn}
-            </Button>
-          </ModalFooter>
-        </ComposedModal>
-      </Theme>
+            <ModalFooter>
+              <Button kind="secondary" onClick={closeTour}>{copy.modalCloseBtn}</Button>
+              <Button kind="primary" data-modal-primary-focus renderIcon={Play} onClick={() => activateScenario(scenarios[0]!.id)}>
+                {copy.modalStartTourBtn}
+              </Button>
+            </ModalFooter>
+          </ComposedModal>
+        </Theme>
+      )}
     </>
   );
 }
+

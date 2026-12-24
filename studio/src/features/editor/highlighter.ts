@@ -19,11 +19,14 @@ const aliases: Record<string, string> = {
   cu: 'cuda-cpp',
 };
 
-const highlighter = createHighlighterCore({
-  themes: [light, dark],
-  langs: [],
-  engine: createJavaScriptRegexEngine(),
-});
+let highlighterPromise: Promise<HighlighterCore> | null = null;
+function getHighlighter(): Promise<HighlighterCore> {
+  return (highlighterPromise ??= createHighlighterCore({
+    themes: [light, dark],
+    langs: [],
+    engine: createJavaScriptRegexEngine(),
+  }));
+}
 
 function languageName(language: string) {
   const normalized = language.toLowerCase();
@@ -49,7 +52,7 @@ export async function loadGrammar(language: string): Promise<LoadedGrammar | und
   const id =
     bundledLanguagesInfo.find((info) => info.id === name || info.aliases?.includes(name))?.id ??
     name;
-  const engine = await highlighter;
+  const engine = await getHighlighter();
   await engine.loadLanguage((await bundledLanguages[name]()).default);
   return { engine, id };
 }
@@ -61,5 +64,6 @@ export function grammars(): { id: string; name: string }[] {
 
 /** Shiki highlighter instance preloaded with light & dark GitHub themes. */
 export function loadThemes() {
-  return highlighter;
+  return getHighlighter();
 }
+

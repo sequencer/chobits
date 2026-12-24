@@ -127,7 +127,12 @@ export function useGhostWordCompletion({
     return false;
   }, [acceptGhost, clampedCursor, composing, disabled, ghostSuffix, hasRangeSelection, text]);
 
-  const handleFocus = useCallback(() => { setFocused(true); syncSelectionFromDom(); }, [syncSelectionFromDom]);
+  const handleFocus = useCallback(() => {
+    setFocused(true);
+    syncSelectionFromDom();
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event('chobits:composer-focus'));
+  }, [syncSelectionFromDom]);
+
   const handleBlur = useCallback(() => { setFocused(false); provisionalRef.current = null; }, []);
   const handleCompositionStart = useCallback(() => setComposing(true), []);
   const handleCompositionEnd = useCallback(() => { setComposing(false); syncSelectionFromDom(); }, [syncSelectionFromDom]);

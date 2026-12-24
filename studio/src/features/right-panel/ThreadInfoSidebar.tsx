@@ -20,8 +20,10 @@ import {
   type AgentTriggerPolicy, type Thread, type ThreadRunItem,
 } from '../../types/models';
 import type { IconIndicatorKind } from './ActivityReplay';
+import '../../styles/carbon-accordion.scss';
 import './workbench.scss';
 import '../cronjobs/cronjobs.scss';
+
 
 export interface ThreadInfoSidebarProps { thread: Thread }
 

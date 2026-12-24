@@ -7,8 +7,11 @@ import { CRONJOB_MESSAGES } from '../../i18n/cronjobMessages';
 import type {
   Cronjob, CronjobModalState, CronjobPollCondition, CronjobTargetMode, CronjobTriggerKind, Identity, Thread,
 } from '../../types/models';
+import '../../styles/carbon-number-input.scss';
+import '../../styles/carbon-tearsheet.scss';
 import '../cronjobs/cronjobs.scss';
 import './modals.scss';
+
 
 type CronMsgKey = keyof (typeof CRONJOB_MESSAGES)['en'];
 

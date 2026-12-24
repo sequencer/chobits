@@ -375,34 +375,39 @@ export const StudioEditorPane = memo(function StudioEditorPane({
 
       <FloatingContextMenu position={tabContextMenu?.position ?? null} actions={tabContextMenu ? buildTabMenuActions(tabContextMenu.tabPath) : []} ariaLabel={t('openWorkspaceFilesAria')} onClose={closeTabMenu} />
 
-      <Modal
-        open={newFileModalOpen} size="sm" modalHeading={t('newFileDialogTitle')} primaryButtonText={t('createBtn')} secondaryButtonText={tc('cancel')}
-        primaryButtonDisabled={!newFileInput.trim().replace(/^\/+|\/+$/g, '')} shouldSubmitOnEnter onRequestClose={() => setNewFileModalOpen(false)}
-        onRequestSubmit={() => {
-          const clean = s.canTalk ? newFileInput.trim().replace(/^\/+|\/+$/g, '') : '';
-          if (!clean) return;
-          actions.createWorkspaceFile(thread.id, clean, '');
-          setNewFileModalOpen(false); setNewFileInput('');
-        }}
-      >
-        <p className="cb-modal-desc">{t('newFileDialogDesc')}</p>
-        <TextInput data-modal-primary-focus id={newFileInputId} labelText={t('newFilePathLabel')} placeholder={t('newFilePlaceholder')} value={newFileInput} onChange={(e) => setNewFileInput(e.target.value)} />
-      </Modal>
+      {newFileModalOpen && (
+        <Modal
+          open size="sm" modalHeading={t('newFileDialogTitle')} primaryButtonText={t('createBtn')} secondaryButtonText={tc('cancel')}
+          primaryButtonDisabled={!newFileInput.trim().replace(/^\/+|\/+$/g, '')} shouldSubmitOnEnter onRequestClose={() => setNewFileModalOpen(false)}
+          onRequestSubmit={() => {
+            const clean = s.canTalk ? newFileInput.trim().replace(/^\/+|\/+$/g, '') : '';
+            if (!clean) return;
+            actions.createWorkspaceFile(thread.id, clean, '');
+            setNewFileModalOpen(false); setNewFileInput('');
+          }}
+        >
+          <p className="cb-modal-desc">{t('newFileDialogDesc')}</p>
+          <TextInput data-modal-primary-focus id={newFileInputId} labelText={t('newFilePathLabel')} placeholder={t('newFilePlaceholder')} value={newFileInput} onChange={(e) => setNewFileInput(e.target.value)} />
+        </Modal>
+      )}
 
-      <Modal
-        open={Boolean(closingQueue)} size="sm" modalHeading={t('closeUnsavedTitle')} primaryButtonText={t('saveAndCloseBtn')}
-        secondaryButtons={[
-          { buttonText: tc('cancel'), onClick: () => setClosingQueue(null) },
-          { buttonText: t('dontSaveBtn'), onClick: () => { if (closingQueue) actions.closeEditorTabs(thread.id, closingQueue); setClosingQueue(null); } },
-        ]}
-        onRequestClose={() => setClosingQueue(null)}
-        onRequestSubmit={() => {
-          if (closingQueue) { for (const p of dirtyClosingPaths) actions.saveWorkspaceFile(thread.id, p); actions.closeEditorTabs(thread.id, closingQueue); }
-          setClosingQueue(null);
-        }}
-      >
-        <p className="cb-modal-desc">{closingMessage}</p>
-      </Modal>
+      {closingQueue && (
+        <Modal
+          open size="sm" modalHeading={t('closeUnsavedTitle')} primaryButtonText={t('saveAndCloseBtn')}
+          secondaryButtons={[
+            { buttonText: tc('cancel'), onClick: () => setClosingQueue(null) },
+            { buttonText: t('dontSaveBtn'), onClick: () => { actions.closeEditorTabs(thread.id, closingQueue); setClosingQueue(null); } },
+          ]}
+          onRequestClose={() => setClosingQueue(null)}
+          onRequestSubmit={() => {
+            for (const p of dirtyClosingPaths) actions.saveWorkspaceFile(thread.id, p);
+            actions.closeEditorTabs(thread.id, closingQueue);
+            setClosingQueue(null);
+          }}
+        >
+          <p className="cb-modal-desc">{closingMessage}</p>
+        </Modal>
+      )}
     </section>
   );
 });

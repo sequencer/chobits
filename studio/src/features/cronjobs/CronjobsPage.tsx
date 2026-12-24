@@ -13,8 +13,11 @@ import { CRONJOB_MESSAGES } from '../../i18n/cronjobMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatLocalDateTime } from '../../lib/localTime';
 import type { Cronjob, CronjobRun } from '../../types/models';
+import '../../styles/carbon-page-header.scss';
+import '../../styles/carbon-structured-list.scss';
 import '../dashboard/dashboard.scss';
 import './cronjobs.scss';
+
 
 type IconIndicatorKind = ComponentProps<typeof IconIndicator>['kind'];
 type CronMsgKey = keyof (typeof CRONJOB_MESSAGES)['en'];

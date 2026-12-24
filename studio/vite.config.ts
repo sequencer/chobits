@@ -57,6 +57,26 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir,
       sourcemap: false,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'react-vendor',
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 40,
+              },
+              {
+                name: 'carbon-shared',
+                test: /[\\/]node_modules[\\/]@carbon[\\/](react|motion|icons-react)[\\/]/,
+                minShareCount: 2,
+                priority: 30,
+              },
+            ],
+          },
+
+        },
+      },
     },
     css: {
       preprocessorOptions: {

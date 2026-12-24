@@ -14,7 +14,9 @@ import { useI18n, useSliceT } from '../i18n/index';
 import type {
   SlotExternalPolicy, SlotLocalPolicy, WorkerAccountSlot, WorkerLoginAuthMethod, WorkerLoginSession,
 } from '../types/models';
+import '../styles/carbon-progress-indicator.scss';
 import '../features/modals/modals.scss';
+
 
 export interface WebCliLoginModalProps {
   workerAddress: string; harness?: string; initialLabel?: string; reloginSlotId?: string;

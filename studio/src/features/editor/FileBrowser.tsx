@@ -18,6 +18,7 @@ import { treeMeasures } from './fileTreeMeasures';
 import './editor.scss';
 
 export interface FileBrowserProps {
+
   thread: Thread; files: WorkspaceFile[]; activeFile: string | null;
   canTalk: boolean; fontSize: number; onZoom: (step: -1 | 0 | 1) => void;
   gitStatus?: GitStatus; marks?: GitMarks;

@@ -18,7 +18,9 @@ import { IdentityBadge } from './IdentityBadge';
 import { TeamsSection } from './TeamsSection';
 import { WebCliLoginModal } from './WebCliLoginModal';
 import { WorkerAccountsSection, type OpenWorkerLoginRequest } from './WorkerAccountsSection';
+import '../styles/carbon-tearsheet.scss';
 import '../features/modals/modals.scss';
+
 
 const SITE_KIND: Record<SiteInfo['status'], 'succeeded' | 'caution-minor' | 'failed'> = {
   online: 'succeeded', degraded: 'caution-minor', offline: 'failed',

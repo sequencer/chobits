@@ -280,6 +280,79 @@
 }
 
 .dl-stream { contain: layout style; }
+.dl-collapsed-break-loading {
+  @include irow($spacing-02);
+  min-height: 2rem;
+  padding: 0 $spacing-03;
+}
+.dl-turn-slot {
+  & + & > .dl-turn:not(.is-adj-reply):not(.is-same-speaker) {
+    border-top: 1px solid var(--cds-border-subtle-00);
+  }
+  &.is-hydrated.was-lazy > .dl-turn {
+    animation: cb-turn-reveal $duration-fast-02 motion(entrance, productive);
+  }
+}
+.dl-turn-lazy-placeholder {
+  contain: layout style;
+  .cb-turn-skel-avatar {
+    display: block;
+    inline-size: 1.5rem;
+    block-size: 1.5rem;
+    border-radius: 50%;
+    background: var(--cds-skeleton-element);
+  }
+  .cb-turn-skel-head {
+    @include row($spacing-03);
+    min-block-size: 1.25rem;
+  }
+  .cb-turn-skel-seq { @include mono-xs; }
+  .cb-turn-skel-body { @include col($spacing-02); padding-block: $spacing-01; }
+  .cb-turn-skel-bar {
+    position: relative;
+    display: block;
+    block-size: 0.75rem;
+    border-radius: 2px;
+    background: var(--cds-skeleton-background);
+    overflow: hidden;
+
+    &.is-author { inline-size: 7.5rem; block-size: 0.875rem; }
+    &.is-line-long { inline-size: 88%; }
+    &.is-line-med { inline-size: 64%; }
+    &.is-line-short { inline-size: 42%; }
+  }
+
+  &.is-loading {
+    .cb-turn-skel-avatar,
+    .cb-turn-skel-bar::after {
+      animation: cb-turn-shimmer $duration-slow-02 motion(standard, productive) infinite;
+    }
+    .cb-turn-skel-bar::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        90deg,
+        transparent 0%,
+        var(--cds-skeleton-element) 50%,
+        transparent 100%
+      );
+      transform: translateX(-100%);
+    }
+  }
+}
+
+@keyframes cb-turn-shimmer {
+  0% { transform: translateX(-100%); opacity: 0.65; }
+  50% { opacity: 1; }
+  100% { transform: translateX(100%); opacity: 0.65; }
+}
+
+@keyframes cb-turn-reveal {
+  from { opacity: 0.35; }
+  to { opacity: 1; }
+}
+
 .dl-turn {
   position: relative;
   padding: $spacing-06 0;
@@ -801,5 +874,7 @@
   .dl-composer-wrap .cb-whisper-bar, .dl-composer-wrap .cb-composer-readonly,
   .dl-composer-wrap .cb-composer-tools, .cb-chain-exit-dock,
   .dl-composer-wrap.sc-dock-outer, .dl-actions, .dl-gutter-seq, .sc-capsule { transition: none; }
-  .cb-timeline-root.is-returning-page, .gl-center:not(.is-chain-page) .cb-main-thread-chromes, .dl-stream { animation: none; }
+  .cb-timeline-root.is-returning-page, .gl-center:not(.is-chain-page) .cb-main-thread-chromes, .dl-stream,
+  .dl-turn-slot.is-hydrated > .dl-turn, .dl-turn-lazy-placeholder.is-loading .cb-turn-skel-avatar,
+  .dl-turn-lazy-placeholder.is-loading .cb-turn-skel-bar::after { animation: none; }
 }

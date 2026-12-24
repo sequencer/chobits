@@ -1,6 +1,6 @@
 import {
-  memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type MouseEvent as ReactMouseEvent,
+  memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type MouseEvent as ReactMouseEvent, type ReactNode,
 } from 'react';
 import {
   Button, InlineLoading, Layer, Tile,
@@ -49,9 +49,123 @@ interface TimelineTurnHandlers {
 
 const EMPTY_QUOTES: ComposerQuoteItem[] = [];
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+const INITIAL_EAGER_TAIL = 6;
+const VIRTUALIZE_TURN_THRESHOLD = 14;
+const HYDRATE_BATCH_PER_FRAME = 4;
+const VIEWPORT_LOAD_MARGIN = '420px 0px 420px 0px';
+const VIEWPORT_EVICT_MARGIN = '1800px 0px 1800px 0px';
+const CAN_OBSERVE_VIEWPORT = typeof window !== 'undefined' && typeof IntersectionObserver !== 'undefined';
+
 const RUN_INDICATOR_KIND: Record<ThreadRunItem['status'], 'succeeded' | 'in-progress' | 'caution-minor' | 'failed'> = {
   completed: 'succeeded', running: 'in-progress', uncertain: 'caution-minor', failed: 'failed', cancelled: 'failed', session_lost: 'failed', expired: 'failed',
 };
+
+function estimateTurnHeight(entry: StreamPostEntry, hasRefRows: boolean, isSameSpeaker: boolean): number {
+  const body = entry.extracted.displayBody;
+  let lineBreaks = 0;
+  for (let i = 0; i < body.length; i += 1) {
+    if (body.charCodeAt(i) === 10) lineBreaks += 1;
+  }
+  const approxLines = Math.max(1, Math.min(28, Math.ceil(body.length / 72) + Math.floor(lineBreaks * 0.65)));
+  const fenceCount = body.includes('```') ? (body.match(/```/g)?.length ?? 0) >>> 1 : 0;
+  const base = (isSameSpeaker ? 44 : 84) + (hasRefRows ? 30 : 0);
+  const sub = entry.post.attachments.length * 40 + entry.holds.length * 108 + entry.runs.length * 52;
+  return Math.max(64, Math.min(960, base + approxLines * 22 + fenceCount * 68 + sub));
+}
+
+interface ViewportTurnSlotProps {
+  postKey: string;
+  seq: number;
+  turnClass: string;
+  isSameSpeaker: boolean;
+  hydrated: boolean;
+  loading: boolean;
+  estimatedHeight: number;
+  registerSlot: (postKey: string, el: HTMLElement | null) => void;
+  onMeasureHeight: (postKey: string, height: number) => void;
+  children: ReactNode;
+}
+
+const ViewportTurnSlot = memo(function ViewportTurnSlot({
+  postKey, seq, turnClass, isSameSpeaker, hydrated, loading, estimatedHeight,
+  registerSlot, onMeasureHeight, children,
+}: ViewportTurnSlotProps) {
+  const slotRef = useRef<HTMLDivElement | null>(null);
+  const hadPlaceholderRef = useRef(!hydrated);
+  if (!hydrated) hadPlaceholderRef.current = true;
+
+  const setRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      slotRef.current = el;
+      registerSlot(postKey, el);
+    },
+    [postKey, registerSlot],
+  );
+
+  useEffect(() => {
+    if (!hydrated || !slotRef.current) return;
+    const node = slotRef.current;
+    const h = node.offsetHeight;
+    if (h > 0) onMeasureHeight(postKey, h);
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver((entries) => {
+      const nextH = entries[0]?.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight;
+      if (nextH > 0) onMeasureHeight(postKey, Math.round(nextH));
+    });
+    ro.observe(node);
+    return () => ro.disconnect();
+  }, [hydrated, onMeasureHeight, postKey]);
+
+  if (hydrated) {
+    return (
+      <div
+        ref={setRef}
+        className={`dl-turn-slot is-hydrated${hadPlaceholderRef.current ? ' was-lazy' : ''}`}
+        data-lazy-turn-key={postKey}
+        data-lazy-state="hydrated"
+      >
+        {children}
+      </div>
+    );
+  }
+
+
+  const lineCount = estimatedHeight > 220 ? 3 : estimatedHeight > 120 ? 2 : 1;
+  return (
+    <div ref={setRef} className="dl-turn-slot is-lazy" data-lazy-turn-key={postKey} data-lazy-state={loading ? 'loading' : 'pending'}>
+      <article
+        className={`${turnClass} dl-turn-lazy-placeholder${loading ? ' is-loading' : ''}`}
+        data-post-seq={seq}
+        data-devtools-post-seq={seq}
+        aria-busy={loading || undefined}
+        style={{ minHeight: `${estimatedHeight}px` }}
+      >
+        <div className="dl-row">
+          <div className="dl-avatar-col">
+            {isSameSpeaker ? (
+              <span className="dl-gutter-seq">#{seq}</span>
+            ) : (
+              <span className="cb-turn-skel-avatar" aria-hidden="true" />
+            )}
+          </div>
+          <div className="dl-main-col">
+            {!isSameSpeaker && (
+              <div className="cb-turn-skel-head" aria-hidden="true">
+                <span className="cb-turn-skel-bar is-author" />
+                <span className="cb-turn-skel-seq mono">#{seq}</span>
+              </div>
+            )}
+            <div className="cb-turn-skel-body" aria-hidden="true">
+              <span className="cb-turn-skel-bar is-line-long" />
+              {lineCount >= 2 && <span className="cb-turn-skel-bar is-line-med" />}
+              {lineCount >= 3 && <span className="cb-turn-skel-bar is-line-short" />}
+            </div>
+          </div>
+        </div>
+      </article>
+    </div>
+  );
+});
 
 function arrayShallowEqual<T>(a: readonly T[], b: readonly T[]): boolean {
   if (a === b) return true;
@@ -416,6 +530,18 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const flashTimerRef = useRef<number | null>(null);
   const handledScrollNonceRef = useRef<number | null>(null);
 
+  // Viewport slice-window state for lazy reply hydration and bounded DOM usage
+  const slotElementsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const loadObserverRef = useRef<IntersectionObserver | null>(null);
+  const evictObserverRef = useRef<IntersectionObserver | null>(null);
+  const hydrationQueueRef = useRef<Set<string>>(new Set());
+  const hydrationRafRef = useRef<number | null>(null);
+  const foldSentinelRef = useRef<HTMLDivElement | null>(null);
+  const userScrolledUpRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
+  const preRevealScrollHeightRef = useRef<number | null>(null);
+
   const [tailKeepCount, setTailKeepCount] = useState(DEFAULT_VISIBLE_TAIL_TURNS);
   const [expandAll, setExpandAll] = useState(false);
   const [pinnedSeqs, setPinnedSeqs] = useState<number[]>([]);
@@ -423,6 +549,9 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const [pendingScrollSeq, setPendingScrollSeq] = useState<number | null>(null);
   const [selectionQuote, setSelectionQuote] = useState<PendingSelectionQuote | null>(null);
   const [returningFromChain, setReturningFromChain] = useState(false);
+  const [hydratedKeys, setHydratedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [loadingKeys, setLoadingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [autoRevealingFold, setAutoRevealingFold] = useState(false);
 
   const threadHolds = useMemo(() => mailHolds.filter((h) => h.threadId === thread.id), [mailHolds, thread.id]);
   const pendingHolds = useMemo(() => threadHolds.filter((h) => h.status === 'pending'), [threadHolds]);
@@ -449,10 +578,249 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     setPinnedSeqs([]);
     setSelectionQuote(null);
     setReturningFromChain(false);
+    setHydratedKeys(new Set());
+    setLoadingKeys(new Set());
+    setAutoRevealingFold(false);
     savedMainScrollRef.current = null;
+    measuredHeightsRef.current.clear();
+    hydrationQueueRef.current.clear();
+    userScrolledUpRef.current = false;
+    preRevealScrollHeightRef.current = null;
   }, [thread.id]);
 
-  useEffect(() => () => { if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current); }, []);
+  useEffect(() => () => {
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    if (hydrationRafRef.current !== null) window.cancelAnimationFrame(hydrationRafRef.current);
+  }, []);
+
+  const visibleTurnUnits = useMemo(() => units.filter((u) => u.kind === 'post'), [units]);
+  const visibleTurnCount = visibleTurnUnits.length;
+  const shouldVirtualize = CAN_OBSERVE_VIEWPORT && visibleTurnCount > INITIAL_EAGER_TAIL;
+
+  const alwaysHydratedKeys = useMemo(() => {
+    const keep = new Set<string>();
+    if (!shouldVirtualize) {
+      for (const u of visibleTurnUnits) keep.add(u.entry.post.id);
+      return keep;
+    }
+    const tailStart = Math.max(0, visibleTurnUnits.length - INITIAL_EAGER_TAIL);
+    for (let i = tailStart; i < visibleTurnUnits.length; i += 1) {
+      keep.add(visibleTurnUnits[i]!.entry.post.id);
+    }
+    if (visibleTurnUnits.length > 0 && visibleTurnUnits.length <= VIRTUALIZE_TURN_THRESHOLD) {
+      keep.add(visibleTurnUnits[0]!.entry.post.id);
+    }
+    for (const u of visibleTurnUnits) {
+      const { post, runs, holds } = u.entry;
+      if (
+        post.seq === pendingScrollSeq ||
+        post.seq === flashingSeq ||
+        post.seq === activeReplySeq ||
+        pinnedSeqSet.has(post.seq) ||
+        holds.some((h) => h.status === 'pending') ||
+        runs.some((r) => r.status === 'running')
+      ) {
+        keep.add(post.id);
+      }
+    }
+    return keep;
+  }, [activeReplySeq, flashingSeq, pendingScrollSeq, pinnedSeqSet, shouldVirtualize, visibleTurnUnits]);
+
+  const alwaysHydratedKeysRef = useRef(alwaysHydratedKeys);
+  alwaysHydratedKeysRef.current = alwaysHydratedKeys;
+  const visibleTurnCountRef = useRef(visibleTurnCount);
+  visibleTurnCountRef.current = visibleTurnCount;
+
+  const scheduleHydrationDrain = useCallback(() => {
+    if (hydrationRafRef.current !== null || typeof window === 'undefined') return;
+    const drain = () => {
+      hydrationRafRef.current = null;
+      const batch: string[] = [];
+      for (const key of hydrationQueueRef.current) {
+        batch.push(key);
+        hydrationQueueRef.current.delete(key);
+        if (batch.length >= HYDRATE_BATCH_PER_FRAME) break;
+      }
+      if (batch.length > 0) {
+        startTransition(() => {
+          setHydratedKeys((prev) => {
+            let changed = false;
+            for (const key of batch) if (!prev.has(key)) { changed = true; break; }
+            if (!changed) return prev;
+            const next = new Set(prev);
+            for (const key of batch) next.add(key);
+            return next;
+          });
+          setLoadingKeys((prev) => {
+            if (prev.size === 0) return prev;
+            let changed = false;
+            for (const key of batch) if (prev.has(key)) { changed = true; break; }
+            if (!changed) return prev;
+            const next = new Set(prev);
+            for (const key of batch) next.delete(key);
+            return next;
+          });
+        });
+      }
+      if (hydrationQueueRef.current.size > 0) {
+        hydrationRafRef.current = window.requestAnimationFrame(drain);
+      }
+    };
+    hydrationRafRef.current = window.requestAnimationFrame(drain);
+  }, []);
+
+  const handleMeasureHeight = useCallback((postKey: string, height: number) => {
+    measuredHeightsRef.current.set(postKey, height);
+  }, []);
+
+  const registerSlot = useCallback((postKey: string, el: HTMLElement | null) => {
+    const prev = slotElementsRef.current.get(postKey);
+    if (prev && prev !== el) {
+      loadObserverRef.current?.unobserve(prev);
+      evictObserverRef.current?.unobserve(prev);
+    }
+    if (el) {
+      slotElementsRef.current.set(postKey, el);
+      loadObserverRef.current?.observe(el);
+      evictObserverRef.current?.observe(el);
+    } else {
+      slotElementsRef.current.delete(postKey);
+    }
+  }, []);
+
+  // Single shared IntersectionObserver pair for the viewport slice window
+  useEffect(() => {
+    if (!CAN_OBSERVE_VIEWPORT || !shouldVirtualize) return undefined;
+    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+
+    const loadObs = new IntersectionObserver(
+      (entries) => {
+        const entering: string[] = [];
+        const leavingPending: string[] = [];
+        for (const entry of entries) {
+          const key = (entry.target as HTMLElement).dataset.lazyTurnKey;
+          if (!key) continue;
+          if (entry.isIntersecting) {
+            if (!alwaysHydratedKeysRef.current.has(key)) {
+              hydrationQueueRef.current.add(key);
+              entering.push(key);
+            }
+          } else if (hydrationQueueRef.current.delete(key)) {
+            leavingPending.push(key);
+          }
+        }
+        if (entering.length > 0 || leavingPending.length > 0) {
+          setLoadingKeys((prev) => {
+            const next = new Set(prev);
+            for (const k of entering) next.add(k);
+            for (const k of leavingPending) next.delete(k);
+            return next;
+          });
+        }
+        if (hydrationQueueRef.current.size > 0) scheduleHydrationDrain();
+      },
+      { root: scroller, rootMargin: VIEWPORT_LOAD_MARGIN, threshold: 0 },
+    );
+
+    const evictObs = new IntersectionObserver(
+      (entries) => {
+        if (visibleTurnCountRef.current <= VIRTUALIZE_TURN_THRESHOLD) return;
+        const toEvict: string[] = [];
+        for (const entry of entries) {
+          if (entry.isIntersecting) continue;
+          const el = entry.target as HTMLElement;
+          const key = el.dataset.lazyTurnKey;
+          if (!key || alwaysHydratedKeysRef.current.has(key)) continue;
+          const h = el.offsetHeight;
+          if (h > 0) measuredHeightsRef.current.set(key, h);
+          toEvict.push(key);
+        }
+        if (toEvict.length > 0) {
+          startTransition(() => {
+            setHydratedKeys((prev) => {
+              let changed = false;
+              for (const k of toEvict) if (prev.has(k)) { changed = true; break; }
+              if (!changed) return prev;
+              const next = new Set(prev);
+              for (const k of toEvict) next.delete(k);
+              return next;
+            });
+          });
+        }
+      },
+      { root: scroller, rootMargin: VIEWPORT_EVICT_MARGIN, threshold: 0 },
+    );
+
+    loadObserverRef.current = loadObs;
+    evictObserverRef.current = evictObs;
+    for (const el of slotElementsRef.current.values()) {
+      loadObs.observe(el);
+      evictObs.observe(el);
+    }
+
+    return () => {
+      loadObs.disconnect();
+      evictObs.disconnect();
+      if (loadObserverRef.current === loadObs) loadObserverRef.current = null;
+      if (evictObserverRef.current === evictObs) evictObserverRef.current = null;
+    };
+  }, [scheduleHydrationDrain, shouldVirtualize, thread.id]);
+
+  // Preserve reading position when earlier folded turns are prepended
+  useIsomorphicLayoutEffect(() => {
+    if (preRevealScrollHeightRef.current === null) return;
+    const prevHeight = preRevealScrollHeightRef.current;
+    preRevealScrollHeightRef.current = null;
+    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+    if (scroller) {
+      const delta = scroller.scrollHeight - prevHeight;
+      if (delta > 0) scroller.scrollTop += delta;
+    }
+    setAutoRevealingFold(false);
+  }, [tailKeepCount, expandAll]);
+
+  const revealMoreEarlier = useCallback((mode: 'step' | 'all') => {
+    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+    if (scroller) preRevealScrollHeightRef.current = scroller.scrollHeight;
+    if (mode === 'all') setExpandAll(true);
+    else setTailKeepCount((cur) => cur + REVEAL_MORE_STEP);
+  }, []);
+
+  // Auto-reveal earlier folded replies when the user actively scrolls upward into the fold sentinel
+  useEffect(() => {
+    if (!CAN_OBSERVE_VIEWPORT || !hasFoldedUnits) return undefined;
+    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+    const sentinel = foldSentinelRef.current;
+    if (!scroller || !sentinel) return undefined;
+
+    lastScrollTopRef.current = scroller.scrollTop;
+    const onScroll = () => {
+      const cur = scroller.scrollTop;
+      if (cur < lastScrollTopRef.current - 8) userScrolledUpRef.current = true;
+      lastScrollTopRef.current = cur;
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+
+    let revealTimer: number | null = null;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (!userScrolledUpRef.current || !entries.some((e) => e.isIntersecting)) return;
+        setAutoRevealingFold(true);
+        if (revealTimer !== null) window.clearTimeout(revealTimer);
+        revealTimer = window.setTimeout(() => {
+          revealTimer = null;
+          revealMoreEarlier('step');
+        }, 90);
+      },
+      { root: scroller, rootMargin: '160px 0px 0px 0px', threshold: 0 },
+    );
+    obs.observe(sentinel);
+    return () => {
+      scroller.removeEventListener('scroll', onScroll);
+      obs.disconnect();
+      if (revealTimer !== null) window.clearTimeout(revealTimer);
+    };
+  }, [hasFoldedUnits, revealMoreEarlier, tailKeepCount, thread.id]);
 
   const jumpToPostInMain = useCallback((seq: number) => {
     if (!seq) return;
@@ -677,12 +1045,23 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
             {units.map((unit) => {
               if (unit.kind === 'fold') {
                 return (
-                  <div key={unit.key} className="dl-collapsed-break">
+                  <div key={unit.key} ref={foldSentinelRef} className={`dl-collapsed-break${autoRevealingFold ? ' is-loading' : ''}`}>
                     <div className="dl-collapsed-break-actions">
-                      <Button kind="ghost" size="sm" onClick={() => setTailKeepCount((cur) => cur + REVEAL_MORE_STEP)}>
-                        {t('earlierTurnsRange', { count: unit.entries.length, start: unit.startSeq, end: unit.endSeq })} &middot; {t('showMoreTurns', { count: REVEAL_MORE_STEP })}
-                      </Button>
-                      <Button kind="ghost" size="sm" onClick={() => setExpandAll(true)}>{t('expandAllTurns')}</Button>
+                      {autoRevealingFold ? (
+                        <div className="dl-collapsed-break-loading">
+                          <InlineLoading
+                            status="active"
+                            description={t('earlierTurnsRange', { count: unit.entries.length, start: unit.startSeq, end: unit.endSeq })}
+                          />
+                        </div>
+                      ) : (
+                        <>
+                          <Button kind="ghost" size="sm" onClick={() => revealMoreEarlier('step')}>
+                            {t('earlierTurnsRange', { count: unit.entries.length, start: unit.startSeq, end: unit.endSeq })} &middot; {t('showMoreTurns', { count: REVEAL_MORE_STEP })}
+                          </Button>
+                          <Button kind="ghost" size="sm" onClick={() => revealMoreEarlier('all')}>{t('expandAllTurns')}</Button>
+                        </>
+                      )}
                     </div>
                   </div>
                 );
@@ -699,7 +1078,8 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
                 activeReplySeq === post.seq || pendingQuoteSeqs.has(post.seq) ? 'is-replying-target' : '',
                 post.mentions.includes(viewer) ? 'is-mention' : '', flashingSeq === post.seq ? 'is-target-flash' : '',
               ].filter(Boolean).join(' ');
-              return (
+
+              const turnNode = (
                 <TimelineTurn
                   key={unit.key} mode="main" threadId={thread.id} entry={entry} referenceRows={referenceRows}
                   timelineFilter={timelineFilter} canTalk={canTalk} turnClass={turnClass} isSameSpeaker={isSameSpeakerContinuation}
@@ -707,7 +1087,33 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
                   chainCount={chainCount} omittedCount={0} handlers={sharedTurnHandlers.main}
                 />
               );
+
+              if (!shouldVirtualize) return turnNode;
+
+              const isHydrated = alwaysHydratedKeys.has(post.id) || hydratedKeys.has(post.id);
+              const isLoading = !isHydrated && loadingKeys.has(post.id);
+              const estimatedHeight =
+                measuredHeightsRef.current.get(post.id) ??
+                estimateTurnHeight(entry, isRef, isSameSpeakerContinuation);
+
+              return (
+                <ViewportTurnSlot
+                  key={unit.key}
+                  postKey={post.id}
+                  seq={post.seq}
+                  turnClass={turnClass}
+                  isSameSpeaker={isSameSpeakerContinuation}
+                  hydrated={isHydrated}
+                  loading={isLoading}
+                  estimatedHeight={estimatedHeight}
+                  registerSlot={registerSlot}
+                  onMeasureHeight={handleMeasureHeight}
+                >
+                  {turnNode}
+                </ViewportTurnSlot>
+              );
             })}
+
 
             {streamData.orphanHolds.length > 0 && (
               <div className="cb-activity-stack">{streamData.orphanHolds.map((hold) => <MailGateHoldCard key={hold.id} hold={hold} canDecide variant="thread" />)}</div>

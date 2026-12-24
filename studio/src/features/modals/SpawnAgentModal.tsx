@@ -7,7 +7,9 @@ import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import type { SpawnAgentInput, WorkerAccountSlot, WorkerResource } from '../../types/models';
 import { getSupportedModelsForHarness, getThinkingEffortsForModel } from './newThreadIsland';
+import '../../styles/carbon-tearsheet.scss';
 import './modals.scss';
+
 
 const SANDBOX_MODES: readonly [string, keyof (typeof SHELL_MESSAGES)['en']][] = [
   ['read-only', 'spawnAgentPermissionReadOnly'],

@@ -1,29 +1,22 @@
 import '../lib/carbonSetup';
-import { StrictMode, useCallback, useEffect, useState, type JSX } from 'react';
+import { lazy, StrictMode, Suspense, useCallback, useState, type JSX } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles.scss';
-import 'streamdown/styles.css';
-import App from '../App';
 import { buildStudioUrl, parseStudioLocation } from '../lib/studioRouter';
 import type { DemoScenarioCopy } from './demoMessages';
-import { DemoOverlay } from './DemoOverlay';
-import { preloadDemoWebPrior } from './demoWordPredictor';
-import { installDemoTransport } from './installDemoTransport';
-import { PromoLandingPage } from './PromoLandingPage';
-import { DemoVirtualServer } from './virtualServer';
+
+// Code-split Promo Landing from the full Studio workbench so each entry loads only its own bundle.
+const PromoLandingPage = lazy(() =>
+  import('./PromoLandingPage').then((m) => ({ default: m.PromoLandingPage })),
+);
+const DemoStudioRuntime = lazy(() =>
+  import('./DemoStudioRuntime').then((m) => ({ default: m.DemoStudioRuntime })),
+);
 
 const VIEW_MODE_KEY = 'chobits.studio.demo.view_mode.v1';
-const demoServer = new DemoVirtualServer();
-installDemoTransport(demoServer);
 
 function setStoredViewMode(mode: 'promo' | 'studio'): void {
   try { sessionStorage.setItem(VIEW_MODE_KEY, mode); } catch { /* ignore */ }
-}
-
-if (typeof window !== 'undefined') {
-  const personaParam = new URLSearchParams(window.location.search).get('demo_persona');
-  if (personaParam === 'onboarding') demoServer.enterOnboardingMode();
-  else if (personaParam) demoServer.setPersona(personaParam);
 }
 
 function resolveInitialDemoMode(): 'promo' | 'studio' {
@@ -51,24 +44,14 @@ function resolveInitialDemoMode(): 'promo' | 'studio' {
 function DemoAppRoot(): JSX.Element {
   const [mode, setMode] = useState<'promo' | 'studio'>(resolveInitialDemoMode);
   const [pendingScenario, setPendingScenario] = useState<DemoScenarioCopy['id'] | null>(null);
+  const [pendingPersona, setPendingPersona] = useState<string | null>(null);
   const isEmbedded =
     typeof window !== 'undefined' &&
     (new URLSearchParams(window.location.search).get('embed') === '1' || window.self !== window.top);
 
-  useEffect(() => {
-    if (mode !== 'studio' || typeof window === 'undefined') return undefined;
-    const ric = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void });
-    if (typeof ric.requestIdleCallback === 'function') {
-      const id = ric.requestIdleCallback(() => preloadDemoWebPrior(), { timeout: 2500 });
-      return () => ric.cancelIdleCallback?.(id);
-    }
-    const id = window.setTimeout(() => preloadDemoWebPrior(), 1500);
-    return () => window.clearTimeout(id);
-  }, [mode]);
-
   const handleLaunchStudio = useCallback(
     (options?: { scenarioId?: DemoScenarioCopy['id']; persona?: string }) => {
-      if (options?.persona) demoServer.setPersona(options.persona);
+      setPendingPersona(options?.persona ?? null);
       setPendingScenario(options?.scenarioId ?? null);
       setStoredViewMode('studio');
       setMode('studio');
@@ -94,24 +77,30 @@ function DemoAppRoot(): JSX.Element {
       );
     }
     setPendingScenario(null);
+    setPendingPersona(null);
     setMode('promo');
   }, []);
 
   if (mode === 'promo') {
-    return <PromoLandingPage onLaunchFullscreenStudio={handleLaunchStudio} />;
+    return (
+      <Suspense fallback={<div className="cb-route-loading" aria-busy="true" />}>
+        <PromoLandingPage onLaunchFullscreenStudio={handleLaunchStudio} />
+      </Suspense>
+    );
   }
 
   return (
-    <>
-      <App />
-      <DemoOverlay
-        server={demoServer}
-        initialScenarioId={pendingScenario}
-        onBackToPromo={isEmbedded ? undefined : handleBackToPromo}
+    <Suspense fallback={<div className="cb-route-loading" aria-busy="true" />}>
+      <DemoStudioRuntime
+        pendingScenario={pendingScenario}
+        pendingPersona={pendingPersona}
+        isEmbedded={isEmbedded}
+        onBackToPromo={handleBackToPromo}
       />
-    </>
+    </Suspense>
   );
 }
+
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

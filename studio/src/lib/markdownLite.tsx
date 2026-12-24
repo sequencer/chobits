@@ -12,6 +12,7 @@ import {
 } from 'react';
 import { Locked } from '@carbon/icons-react';
 import { durationModerate01 } from '@carbon/motion';
+import 'streamdown/styles.css';
 import { Streamdown, defaultComponents, type Components } from 'streamdown/core';
 import { StudioStoreContext, useOptionalStudioSelector } from '../api/studioContext';
 import { isDeletedSentinelAddress } from '../api/wakePlan';
@@ -30,10 +31,9 @@ import {
   STUDIO_DISABLED_AUTOLINKS,
   STUDIO_REHYPE_PLUGINS,
   buildChobitsRemarkPlugins,
-  ensureKatexStyles,
   isAllowedRenderedImageSrc,
   isAllowedRenderedLinkHref,
-  studioStreamdownPlugins,
+  useStudioStreamdownPlugins,
 } from './streamdownPlugins';
 import { toHeadingSlug } from './wikiToc';
 
@@ -560,10 +560,7 @@ export const MarkdownBody = memo(function MarkdownBody({
   );
 
   const normalized = (text || '').replace(/\r\n/g, '\n');
-  if (!normalized.trim()) return null;
-  ensureKatexStyles(normalized);
-
-  const effectiveMode = mode ?? (isStreaming ? 'streaming' : 'static');
+  const plugins = useStudioStreamdownPlugins(normalized);
   const animatedConfig = useMemo(
     () =>
       isStreaming
@@ -571,6 +568,9 @@ export const MarkdownBody = memo(function MarkdownBody({
         : false,
     [isStreaming],
   );
+  if (!normalized.trim()) return null;
+
+  const effectiveMode = mode ?? (isStreaming ? 'streaming' : 'static');
 
   return (
     <MarkdownRenderContext.Provider value={renderCtxValue}>
@@ -581,7 +581,8 @@ export const MarkdownBody = memo(function MarkdownBody({
           parseIncompleteMarkdown={effectiveMode === 'streaming'}
           animated={animatedConfig}
           caret={isStreaming ? 'block' : undefined}
-          plugins={studioStreamdownPlugins}
+          plugins={plugins}
+
           remarkPlugins={remarkPlugins}
           rehypePlugins={STUDIO_REHYPE_PLUGINS}
           disableAutolinkProtocols={STUDIO_DISABLED_AUTOLINKS}

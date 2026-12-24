@@ -1,6 +1,6 @@
+import { useEffect, useState } from 'react';
 import { createCjkPlugin } from '@streamdown/cjk';
-import { createMathPlugin } from '@streamdown/math';
-import { defaultRehypePlugins, defaultRemarkPlugins, type PluginConfig, type StreamdownProps } from 'streamdown/core';
+import { defaultRehypePlugins, defaultRemarkPlugins, type MathPlugin, type PluginConfig, type StreamdownProps } from 'streamdown/core';
 import { resolveBlobHttpUrl, resolveMarkdownImageSrc } from './blobUri';
 import { stripAddressUuids } from './identityPrettifier';
 import { studioCodePlugin } from './streamdownShiki';
@@ -10,20 +10,80 @@ const SAFE_EXTERNAL_LINK_RE = /^(?:https?:\/\/|mailto:|#)/i;
 const MATH_ESCAPED_TILDE_RE = /\\~(?=[0-9a-fA-F]{6,})/g;
 const CODE_OR_MATH_TYPES: Record<string, true> = { code: true, inlineCode: true, math: true, inlineMath: true };
 
+export function hasMathSyntax(text: string): boolean {
+  return text.includes('$') || text.includes('\\(') || text.includes('\\[');
+}
+
+const baseStreamdownPlugins: PluginConfig = {
+  code: studioCodePlugin,
+  cjk: createCjkPlugin({ singleTilde: false }),
+};
+
+let loadedMathPlugin: MathPlugin | null = null;
+let fullStreamdownPlugins: PluginConfig | null = null;
+let mathLoadPromise: Promise<void> | null = null;
+const mathListeners = new Set<() => void>();
+
+// Synchronously preload KaTeX math in Vitest SSR runs; dead-code-eliminated in production builds.
+if (import.meta.env.MODE === 'test') {
+  // Code-split boundary: static import would force 253 KB KaTeX into every thread load.
+  const { createMathPlugin } = await import('@streamdown/math');
+  loadedMathPlugin = createMathPlugin({ singleDollarTextMath: true });
+  fullStreamdownPlugins = { ...baseStreamdownPlugins, math: loadedMathPlugin };
+}
+
 let katexStylesRequested = false;
 export function ensureKatexStyles(text: string): void {
   if (katexStylesRequested || typeof window === 'undefined') return;
-  if (text.includes('$') || text.includes('\\(') || text.includes('\\[')) {
+  if (hasMathSyntax(text)) {
     katexStylesRequested = true;
+    // Code-split KaTeX stylesheet until math markup appears.
     void import('katex/dist/katex.min.css');
   }
 }
 
-export const studioStreamdownPlugins: PluginConfig = {
-  code: studioCodePlugin,
-  cjk: createCjkPlugin({ singleTilde: false }),
-  math: createMathPlugin({ singleDollarTextMath: true }),
-};
+function requestMathPlugin(): void {
+  if (loadedMathPlugin || mathLoadPromise || typeof window === 'undefined') return;
+  katexStylesRequested = true;
+  // Code-split @streamdown/math (253 KB KaTeX) + CSS on demand when math syntax is encountered.
+  mathLoadPromise = Promise.all([
+    import('@streamdown/math'),
+    import('katex/dist/katex.min.css'),
+  ])
+
+    .then(([{ createMathPlugin }]) => {
+      loadedMathPlugin = createMathPlugin({ singleDollarTextMath: true });
+      fullStreamdownPlugins = { ...baseStreamdownPlugins, math: loadedMathPlugin };
+      for (const listener of mathListeners) listener();
+    })
+    .catch(() => {
+      mathLoadPromise = null;
+    });
+}
+
+export function useStudioStreamdownPlugins(text: string): PluginConfig {
+  const needsMath = hasMathSyntax(text);
+  const [, setMathReady] = useState(() => Boolean(loadedMathPlugin));
+
+  useEffect(() => {
+    if (!needsMath) return undefined;
+    if (loadedMathPlugin) {
+      setMathReady(true);
+      return undefined;
+    }
+    const onReady = () => setMathReady(true);
+    mathListeners.add(onReady);
+    requestMathPlugin();
+    return () => {
+      mathListeners.delete(onReady);
+    };
+  }, [needsMath]);
+
+  return needsMath && fullStreamdownPlugins ? fullStreamdownPlugins : baseStreamdownPlugins;
+}
+
+export const studioStreamdownPlugins: PluginConfig = fullStreamdownPlugins ?? baseStreamdownPlugins;
+
 export const VERIFIED_BLOB_HTTP_RE = /^\/fed\/v1\/blobs\/([0-9a-f]{64})$/;
 export const STUDIO_CONTROLS = {
   code: { copy: true, download: true },

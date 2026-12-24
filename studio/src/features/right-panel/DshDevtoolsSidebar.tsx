@@ -13,6 +13,9 @@ import {
   Filter, Pause, Play, Renew, TrashCan,
 } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
+import '../../styles/carbon-code-snippet.scss';
+import '../../styles/carbon-data-table.scss';
+
 import {
   clearDevtoolsCapture, setDevtoolsCapturePaused, useDevtoolsCapture, type DevtoolsNetworkEntry,
 } from '../../api/devtoolsRecorder';

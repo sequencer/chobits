@@ -23,7 +23,9 @@ import { formatEventDuration, resolveEventStatus } from '../../lib/runStatus';
 import { formatMentionHandle, formatVisibleAddress, formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime, formatLocalTime } from '../../lib/localTime';
 import type { RunToolEvent, Thread, ThreadRunItem } from '../../types/models';
+import '../../styles/carbon-accordion.scss';
 import './workbench.scss';
+
 
 export interface AgentRunsSidebarProps { thread: Thread }
 

@@ -9,7 +9,9 @@ import { translateRunStatus } from '../../i18n/common';
 import { useI18n, useSliceT } from '../../i18n/index';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { formatLocalTime } from '../../lib/localTime';
+import '../../styles/carbon-accordion.scss';
 import './workbench.scss';
+
 
 export type IconIndicatorKind = ComponentProps<typeof IconIndicator>['kind'];
 

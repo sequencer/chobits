@@ -438,7 +438,7 @@ function StudioShell(): JSX.Element {
             <div className="gl-mobile-backdrop" aria-hidden="true" onClick={closeMobilePanels} />
           )}
           {isProjectWikiView && activeProject ? (
-            <Suspense fallback={null}>
+            <Suspense fallback={<aside className="gl-left cb-route-loading" aria-busy="true" />}>
               <WikiLeftSidebar project={activeProject} resizeHandle={leftResizeHandle} />
             </Suspense>
           ) : (
@@ -456,7 +456,8 @@ function StudioShell(): JSX.Element {
 
           {centerView === 'dashboard' && <InboxDashboard />}
           {centerView !== 'dashboard' && (
-            <Suspense fallback={null}>
+            <Suspense fallback={<div className="gl-center cb-route-loading" aria-busy="true" />}>
+
               {centerView === 'wiki' && <GlobalWikiDashboard />}
               {centerView === 'cronjobs' && <CronjobsPage />}
               {centerView === 'project' && <ProjectDashboard />}

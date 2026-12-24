@@ -1,13 +1,14 @@
-import { useCallback, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
 import {
   Button, CodeSnippet, Column, Content, GlobalTheme, Grid, Header, HeaderGlobalAction,
-  HeaderGlobalBar, HeaderMenuItem, HeaderName, HeaderNavigation, Layer, Select, SelectItem,
-  Tag, Theme, Tile, preview__IconIndicator as IconIndicator,
+  HeaderGlobalBar, HeaderMenuItem, HeaderName, HeaderNavigation, InlineLoading, Layer, Select,
+  SelectItem, Tag, Theme, Tile, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { ArrowRight, Asleep, Light, Maximize, Play, Renew, Rocket } from '@carbon/icons-react';
 import { normalizeStudioBasePath } from '../lib/studioRouter';
 import { DEMO_CATALOG, type DemoLocale, type DemoScenarioCopy } from './demoMessages';
 import { PROMO_CATALOG, PROMO_CLI_SNIPPET, PROMO_NIXOS_SNIPPET } from './promoMessages';
+import '../styles/carbon-code-snippet.scss';
 import './promo.scss';
 
 export type DemoEmbedCommand =
@@ -58,6 +59,9 @@ export function PromoLandingPage({ onLaunchFullscreenStudio }: PromoLandingPageP
   const [locale, setLocale] = useState<DemoLocale>('zh-CN');
   const [activeScenarioId, setActiveScenarioId] = useState<DemoScenarioCopy['id']>('mail-gate');
   const [persona, setPersona] = useState('alice@laptop');
+  const [iframeMounted, setIframeMounted] = useState(false);
+  const [iframeLoaded, setIframeLoaded] = useState(false);
+  const frameWrapRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   const promo = PROMO_CATALOG[locale];
@@ -65,7 +69,27 @@ export function PromoLandingPage({ onLaunchFullscreenStudio }: PromoLandingPageP
   const activeScenario = useMemo(() => scenarios.find((s) => s.id === activeScenarioId) ?? scenarios[0]!, [activeScenarioId, scenarios]);
   const embedSrc = useMemo(buildEmbedIframeSrc, []);
 
+  // Defer mounting the embedded Studio iframe until the playground approaches the viewport or user interacts.
+  useEffect(() => {
+    if (iframeMounted || typeof window === 'undefined' || typeof IntersectionObserver === 'undefined') return undefined;
+    const node = frameWrapRef.current;
+    if (!node) return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIframeMounted(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '0px', threshold: 0.05 },
+
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [iframeMounted]);
+
   const postToEmbed = useCallback((cmd: DemoEmbedCommand) => {
+    setIframeMounted(true);
     if (typeof window !== 'undefined') iframeRef.current?.contentWindow?.postMessage(cmd, window.location.origin);
   }, []);
 
@@ -88,7 +112,10 @@ export function PromoLandingPage({ onLaunchFullscreenStudio }: PromoLandingPageP
     return next;
   }), [postToEmbed]);
 
-  const scrollTo = (id: string) => { if (typeof document !== 'undefined') document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' }); };
+  const scrollTo = (id: string) => {
+    if (id === 'playground') setIframeMounted(true);
+    if (typeof document !== 'undefined') document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' });
+  };
   const navItems: [string, string][] = [['playground', promo.navPlayground], ['capabilities', promo.navCapabilities], ['quickstart', promo.navQuickstart]];
   const codeCards: [string, string, string][] = [
     [promo.quickstartCliTitle, promo.quickstartCliDesc, PROMO_CLI_SNIPPET],
@@ -197,14 +224,29 @@ export function PromoLandingPage({ onLaunchFullscreenStudio }: PromoLandingPageP
                     <Button kind="primary" size="sm" renderIcon={Maximize} onClick={launchStudio}>{promo.playgroundFullscreenBtn}</Button>
                   </div>
                 </div>
-                <div className="cb-promo-frame-wrap">
-                  <iframe ref={iframeRef} className="cb-promo-iframe" src={embedSrc} title={promo.playgroundFrameTitle}
-                    onLoad={() => {
-                      postToEmbed({ type: 'chobits-demo:theme', theme: themeMode });
-                      postToEmbed({ type: 'chobits-demo:locale', locale });
-                      postToEmbed({ type: 'chobits-demo:scenario', scenarioId: activeScenarioId });
-                    }} />
+                <div ref={frameWrapRef} className="cb-promo-frame-wrap">
+                  {!iframeLoaded && (
+                    <div className="cb-promo-frame-skeleton" aria-busy="true">
+                      <InlineLoading description={promo.playgroundFrameTitle} status="active" />
+                    </div>
+                  )}
+                  {iframeMounted && (
+                    <iframe
+                      ref={iframeRef}
+                      className={`cb-promo-iframe${iframeLoaded ? ' is-ready' : ''}`}
+                      src={embedSrc}
+                      loading="lazy"
+                      title={promo.playgroundFrameTitle}
+                      onLoad={() => {
+                        setIframeLoaded(true);
+                        postToEmbed({ type: 'chobits-demo:theme', theme: themeMode });
+                        postToEmbed({ type: 'chobits-demo:locale', locale });
+                        postToEmbed({ type: 'chobits-demo:scenario', scenarioId: activeScenarioId });
+                      }}
+                    />
+                  )}
                 </div>
+
               </div>
             </Column></Grid>
           </PromoSection>

@@ -13,7 +13,10 @@ import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { groupWikiPages } from '../../lib/wikiToc';
 import type { Project } from '../../types/models';
+import '../../styles/carbon-page-header.scss';
+import '../../styles/carbon-productive-card.scss';
 import '../dashboard/dashboard.scss';
+
 
 type CarbonTagType = 'blue' | 'purple' | 'teal' | 'warm-gray';
 

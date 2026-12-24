@@ -20,6 +20,9 @@ import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import type { ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretLease, UserSecret } from '../../types/models';
+import '../../styles/carbon-data-table.scss';
+import '../../styles/carbon-page-header.scss';
+import '../../styles/carbon-structured-list.scss';
 import '../dashboard/dashboard.scss';
 
 type ShellKey = keyof (typeof SHELL_MESSAGES)['en'];
@@ -607,40 +610,45 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
         </TabPanels>
       </Tabs>
 
-      <Modal
-        open={secretModalOpen}
-        modalHeading={editingSecret ? t('settingsSecretsModalEditTitle') : t('settingsSecretsModalAddTitle')}
-        primaryButtonText={t('settingsSecretsModalSaveBtn')}
-        secondaryButtonText={t('spawnAgentCancelBtn')}
-        primaryButtonDisabled={formSubmitting}
-        onRequestClose={() => !formSubmitting && setSecretModalOpen(false)}
-        onRequestSubmit={() => void handleSaveSecret()}
-      >
-        <div className="cb-secret-modal-stack">
-          {formError && <InlineNotification kind="error" lowContrast title={t('settingsTabSecrets')} subtitle={formError} onCloseButtonClick={() => setFormError(null)} />}
-          <TextInput id="secret-form-name" labelText={t('settingsSecretsNameLabel')} placeholder={t('settingsSecretsNamePlaceholder')} helperText={t('settingsSecretsNameHint')} value={formName} onChange={(e) => setFormName(e.target.value)} data-modal-primary-focus />
-          <TextInput id="secret-form-desc" labelText={t('settingsSecretsDescLabel')} placeholder={t('settingsSecretsDescPlaceholder')} value={formDesc} onChange={(e) => setFormDesc(e.target.value)} />
-          {formValue.includes('\n') ? (
-            <TextArea id="secret-form-value-multiline" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} rows={4} value={formValue} onChange={(e) => setFormValue(e.target.value)} />
-          ) : (
-            <PasswordInput id="secret-form-value" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} value={formValue} onChange={(e) => setFormValue(e.target.value)} />
-          )}
-        </div>
-      </Modal>
+      {secretModalOpen && (
+        <Modal
+          open
+          modalHeading={editingSecret ? t('settingsSecretsModalEditTitle') : t('settingsSecretsModalAddTitle')}
+          primaryButtonText={t('settingsSecretsModalSaveBtn')}
+          secondaryButtonText={t('spawnAgentCancelBtn')}
+          primaryButtonDisabled={formSubmitting}
+          onRequestClose={() => !formSubmitting && setSecretModalOpen(false)}
+          onRequestSubmit={() => void handleSaveSecret()}
+        >
+          <div className="cb-secret-modal-stack">
+            {formError && <InlineNotification kind="error" lowContrast title={t('settingsTabSecrets')} subtitle={formError} onCloseButtonClick={() => setFormError(null)} />}
+            <TextInput id="secret-form-name" labelText={t('settingsSecretsNameLabel')} placeholder={t('settingsSecretsNamePlaceholder')} helperText={t('settingsSecretsNameHint')} value={formName} onChange={(e) => setFormName(e.target.value)} data-modal-primary-focus />
+            <TextInput id="secret-form-desc" labelText={t('settingsSecretsDescLabel')} placeholder={t('settingsSecretsDescPlaceholder')} value={formDesc} onChange={(e) => setFormDesc(e.target.value)} />
+            {formValue.includes('\n') ? (
+              <TextArea id="secret-form-value-multiline" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} rows={4} value={formValue} onChange={(e) => setFormValue(e.target.value)} />
+            ) : (
+              <PasswordInput id="secret-form-value" labelText={editingSecret ? t('settingsSecretsValueEditLabel') : t('settingsSecretsValueLabel')} placeholder={t('settingsSecretsValuePlaceholder')} value={formValue} onChange={(e) => setFormValue(e.target.value)} />
+            )}
+          </div>
+        </Modal>
+      )}
 
-      <Modal
-        open={Boolean(deletingSecret)}
-        danger
-        size="sm"
-        modalHeading={t('settingsSecretsDeleteConfirmTitle')}
-        primaryButtonText={t('settingsSecretsDeleteBtn')}
-        secondaryButtonText={t('spawnAgentCancelBtn')}
-        primaryButtonDisabled={deleteSubmitting}
-        onRequestClose={() => !deleteSubmitting && setDeletingSecret(null)}
-        onRequestSubmit={() => void handleConfirmDeleteSecret()}
-      >
-        <p className="cb-text-secondary">{deletingSecret ? t('settingsSecretsDeleteConfirmBody', { name: deletingSecret.name }) : ''}</p>
-      </Modal>
+      {deletingSecret && (
+        <Modal
+          open
+          danger
+          size="sm"
+          modalHeading={t('settingsSecretsDeleteConfirmTitle')}
+          primaryButtonText={t('settingsSecretsDeleteBtn')}
+          secondaryButtonText={t('spawnAgentCancelBtn')}
+          primaryButtonDisabled={deleteSubmitting}
+          onRequestClose={() => !deleteSubmitting && setDeletingSecret(null)}
+          onRequestSubmit={() => void handleConfirmDeleteSecret()}
+        >
+          <p className="cb-text-secondary">{t('settingsSecretsDeleteConfirmBody', { name: deletingSecret.name })}</p>
+        </Modal>
+      )}
+
     </div>
   );
 });

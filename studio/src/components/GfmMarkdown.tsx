@@ -11,8 +11,7 @@ import {
   STUDIO_DISABLED_AUTOLINKS,
   STUDIO_REHYPE_PLUGINS,
   buildChobitsRemarkPlugins,
-  ensureKatexStyles,
-  studioStreamdownPlugins,
+  useStudioStreamdownPlugins,
 } from '../lib/streamdownPlugins';
 import { extractWikiToc } from '../lib/wikiToc';
 import type { Identity } from '../types/models';
@@ -34,7 +33,7 @@ export const GfmMarkdown = memo(function GfmMarkdown({ text, mode = 'static' }: 
   const identities = useOptionalStudioSelector((s) => s.identities, EMPTY_IDENTITIES);
   const callbacksRef = useRef({});
 
-  ensureKatexStyles(text);
+  const plugins = useStudioStreamdownPlugins(text);
 
   const tocByLine = useMemo<ReadonlyMap<number, string>>(
     () => new Map(extractWikiToc(text).map((item) => [item.line, item.id])),
@@ -61,7 +60,8 @@ export const GfmMarkdown = memo(function GfmMarkdown({ text, mode = 'static' }: 
         <Streamdown
           mode={mode}
           parseIncompleteMarkdown={mode === 'streaming'}
-          plugins={studioStreamdownPlugins}
+          plugins={plugins}
+
           remarkPlugins={WIKI_REMARK_PLUGINS}
           rehypePlugins={STUDIO_REHYPE_PLUGINS}
           disableAutolinkProtocols={STUDIO_DISABLED_AUTOLINKS}

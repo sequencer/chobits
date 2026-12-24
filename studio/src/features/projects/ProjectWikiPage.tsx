@@ -20,6 +20,7 @@ import { groupWikiPages } from '../../lib/wikiToc';
 import '../dashboard/dashboard.scss';
 
 export interface ProjectWikiPageProps {
+
   splitPct?: number;
   onSplitPctChange?: (next: number) => void;
 }
