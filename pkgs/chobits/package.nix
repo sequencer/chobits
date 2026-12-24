@@ -23,6 +23,7 @@ let
           ../../Cargo.toml
           ../../Cargo.lock
           ../../src
+          ../../studio/src/lib/harnessFields.json
           ../../sql
           ../../tests
         ];

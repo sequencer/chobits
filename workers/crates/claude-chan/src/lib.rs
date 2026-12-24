@@ -23,7 +23,7 @@ use chobits_core::{
     ScreenSnapshot, SlotBalanceReport, SlotHealth, TerminalKey, TranscriptTailer, TurnContext,
     TurnResult, TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError,
     WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_login_sandboxed_command,
+    build_logged_out_balance_report, build_login_sandboxed_command, build_native_settings,
     build_sandboxed_command_for_slot, build_unavailable_balance_report,
     claude_flags_for_permission, claude_pty_flags_for_permission, decode_base64url,
     ensure_slot_home_dir, expand_user, extract_sanitized_login_challenge, hash_slot_home_contents,
@@ -49,6 +49,122 @@ use std::time::{Duration, Instant};
 
 /// Valid reasoning effort hints accepted by `claude --effort`.
 pub const VALID_CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+const CLAUDE_SETTINGS: &[&str] = &[
+    "agent",
+    "maxEffortLevel",
+    "promptCacheTtl",
+    "subagentPromptCacheTtl",
+    "idleCompaction",
+    "precomputeCompactionEnabled",
+    "bashOutputMaxChars",
+    "autoContinueAtUsageLimit",
+    "workflowKeywordTriggerEnabled",
+    "permissions.blockReadsOutsideWorkingDirectories",
+    "permissions.blockWritesOutsideWorkingDirectories",
+    "permissions.denyInsteadOfPrompting",
+    "sandbox.enabled",
+    "sandbox.failIfUnavailable",
+    "sandbox.allowUnsandboxedCommands",
+    "sandbox.filesystem.denyRead",
+    "sandbox.filesystem.denyWrite",
+    "sandbox.network.deniedDomains",
+    "timeZone",
+    "timeFormat",
+    "maxProseWidth",
+    "promptSuggestionEnabled",
+    "bashEditDiffEnabled",
+    "language",
+    "outputStyle",
+    "fallbackModel",
+    "teammateDefaultModel",
+    "alwaysThinkingEnabled",
+    "showThinkingSummaries",
+    "fastMode",
+    "autoCompactEnabled",
+    "autoMemoryEnabled",
+    "fileCheckpointingEnabled",
+    "respectGitignore",
+    "claudeMdExcludes",
+    "permissions.deny",
+    "disableBundledSkills",
+    "disableSkillShellExecution",
+    "disableWorkflows",
+    "skillListingMaxDescChars",
+    "includeGitInstructions",
+    "attribution.commit",
+    "attribution.pr",
+    "attribution.sessionUrl",
+    "verbose",
+    "prefersReducedMotion",
+    "showTurnDuration",
+    "showClearContextOnPlanAccept",
+    "syntaxHighlightingDisabled",
+    "terminalProgressBarEnabled",
+    "autoScrollEnabled",
+    "awaySummaryEnabled",
+    "spinnerTipsEnabled",
+];
+
+const CLAUDE_LIST_SETTINGS: &[&str] = &[
+    "fallbackModel",
+    "permissions.deny",
+    "claudeMdExcludes",
+    "sandbox.filesystem.denyRead",
+    "sandbox.filesystem.denyWrite",
+    "sandbox.network.deniedDomains",
+];
+
+/// CLI flags and `--settings` entries taken from the per-agent harness config.
+fn claude_harness_args(ctx: &TurnContext) -> (Vec<String>, Map<String, Value>) {
+    let mut args = Vec::new();
+    let mut settings = Map::new();
+    let Some(options) = ctx.harness_config() else {
+        return (args, settings);
+    };
+    let disabled_tools: Vec<&str> = options
+        .get("disabledTools")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !disabled_tools.is_empty() {
+        args.push(format!("--disallowedTools={}", disabled_tools.join(",")));
+    }
+    if options.get("disableSkills").and_then(Value::as_bool) == Some(true) {
+        args.push("--disable-slash-commands".to_owned());
+    }
+    let advanced = ctx.harness_advanced();
+    if let Some(adv) = advanced {
+        for (key, flag) in [
+            ("systemPrompt", "--system-prompt"),
+            ("appendSystemPrompt", "--append-system-prompt"),
+        ] {
+            if let Some(text) = adv.get(key).and_then(Value::as_str) {
+                args.push(format!("{flag}={text}"));
+            }
+        }
+        if adv
+            .get("excludeDynamicSystemPromptSections")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            args.push("--exclude-dynamic-system-prompt-sections".to_owned());
+        }
+        if let Some(ac) = adv.get("autocompact").and_then(Value::as_u64) {
+            args.push(format!("--autocompact={ac}"));
+        }
+        settings = build_native_settings(adv, CLAUDE_SETTINGS, CLAUDE_LIST_SETTINGS);
+        if let Some(pct) = adv.get("skillBudgetPercent").and_then(Value::as_f64) {
+            settings.insert("skillListingBudgetFraction".to_owned(), json!(pct / 100.0));
+        }
+    }
+    let snap = advanced
+        .and_then(|a| a.get("systemPromptSnapshot"))
+        .and_then(Value::as_str)
+        .unwrap_or("off");
+    args.push(format!("--system-prompt-snapshot={snap}"));
+    (args, settings)
+}
 
 const SESSION_LOST_MARKERS: &[&str] = &[
     "no conversation found with session id",
@@ -2508,8 +2624,15 @@ impl ClaudeWorkerAdapter {
         let hook_session = self.hook_bridge.register_session();
         let hook_url = hook_session.url();
         let relay_cmd = resolve_hook_relay_command("claude-chan");
-        let settings_json = build_claude_hooks_settings_json(&hook_url, &relay_cmd);
-        let raw_cmd = build_claude_pty_raw_cmd(
+        let mut settings_json = build_claude_hooks_settings_json(&hook_url, &relay_cmd);
+        let (harness_args, harness_settings) = claude_harness_args(ctx);
+        if !harness_settings.is_empty()
+            && let Ok(Value::Object(mut merged)) = serde_json::from_str(&settings_json)
+        {
+            merged.extend(harness_settings);
+            settings_json = Value::Object(merged).to_string();
+        }
+        let mut raw_cmd = build_claude_pty_raw_cmd(
             resolved_bin,
             perm_flags,
             &settings_json,
@@ -2518,6 +2641,7 @@ impl ClaudeWorkerAdapter {
             model_hint,
             effort_hint,
         );
+        raw_cmd.extend(harness_args);
         let sandboxed_cmd =
             ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home)?;
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
@@ -2938,6 +3062,7 @@ impl ClaudeWorkerAdapter {
         active_slot_home: Option<&Path>,
     ) -> TurnResult {
         let prompt = ctx.build_prompt();
+        let pool_effort_key = ctx.pool_effort_key();
         let active_pty: Arc<Mutex<Option<WarmClaudePtyHandle>>> = Arc::new(Mutex::new(None));
         let aborted = Arc::new(AtomicBool::new(false));
         let abort_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -2972,7 +3097,7 @@ impl ClaudeWorkerAdapter {
             &ctx.effective_permission,
             &ctx.working_dir,
             model_hint.as_deref(),
-            effort_val.as_deref(),
+            pool_effort_key.as_deref(),
             ctx.account_slot_id.as_deref(),
             |_sid, _perm, _canon_dir, _model, _effort| {
                 is_cold_spawn = true;
@@ -3000,7 +3125,7 @@ impl ClaudeWorkerAdapter {
             &ctx.effective_permission,
             &ctx.working_dir,
             model_hint.as_deref(),
-            effort_val.as_deref(),
+            pool_effort_key.as_deref(),
             ctx.account_slot_id.as_deref(),
         );
         *lock_unpoisoned(&active_pty) = Some(warm.clone());
@@ -3508,7 +3633,7 @@ impl ClaudeWorkerAdapter {
             &ctx.effective_permission,
             &ctx.working_dir,
             model_hint.as_deref(),
-            effort_val.as_deref(),
+            pool_effort_key.as_deref(),
             ctx.account_slot_id.as_deref(),
         );
         let final_text = stop_last_message
@@ -3516,7 +3641,7 @@ impl ClaudeWorkerAdapter {
             .unwrap_or_else(|| st.last_assistant_text.clone());
 
         self.warm_pool
-            .release(final_pool_key, warm, TurnState::Completed, false);
+            .release(final_pool_key, warm, TurnState::Completed, ctx.harness_cold_start());
 
         TurnResult::completed(final_text, "", ctx.make_binding(&final_sid))
     }
@@ -3843,6 +3968,11 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         if let Some(effort) = effort_val {
             raw_cmd.push("--effort".to_owned());
             raw_cmd.push(effort);
+        }
+        let (harness_args, harness_settings) = claude_harness_args(ctx);
+        raw_cmd.extend(harness_args);
+        if !harness_settings.is_empty() {
+            raw_cmd.push(format!("--settings={}", Value::Object(harness_settings)));
         }
 
         let sandboxed_cmd =
@@ -4205,6 +4335,7 @@ mod tests {
 
     fn make_claimed_turn(session_id: &str, text: &str, permission: &str) -> ClaimedTurn {
         ClaimedTurn {
+            harness_config: None,
             turn_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
             attempt_id: "660e8400-e29b-41d4-a716-446655440001".to_owned(),
             conversation_address: "clauder@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7".to_owned(),
@@ -5148,6 +5279,71 @@ finally:
             1,
             "expected warm pool reuse (1 spawn), got:\n{spawns}"
         );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn pty_harness_config_merges_settings_and_cold_start_skips_warm_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_claude = dir.path().join("fake-claude");
+        let spawn_log = dir.path().join("spawns.log");
+        write_fake_pty_claude(&fake_claude, &spawn_log);
+        let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
+
+        for sid in ["", "claude-pty-sid-1"] {
+            let api = RecordingApi::new();
+            let mut turn = make_claimed_turn(sid, "configured turn", "full-access");
+            turn.harness_config = Some(json!({
+                "kind": "claude",
+                "disabledTools": ["Edit", "Write"],
+                "disableSkills": true,
+                "coldStart": true,
+                "advanced": {
+                    "systemPrompt": "Custom sys prompt",
+                    "appendSystemPrompt": "Extra rule",
+                    "autocompact": 150000,
+                    "language": "Chinese",
+                    "permissions.deny": "Bash(rm -rf *)\nBash(git push *)",
+                    "skillBudgetPercent": 25
+                }
+            }));
+            execute_claimed_attempt(
+                &cfg,
+                Arc::clone(&api),
+                turn,
+                Arc::clone(&adapter),
+                None,
+                None,
+                Duration::from_millis(20),
+                CheckpointerOptions::default(),
+            )
+            .unwrap();
+            let term = api.checkpoints.lock().unwrap().last().unwrap().clone();
+            assert_eq!(term["state"], "completed", "{term}");
+        }
+
+        let spawns = fs::read_to_string(&spawn_log).unwrap();
+        assert_eq!(spawns.lines().count(), 2, "coldStart must not reuse the PTY");
+        let argv: Vec<String> = serde_json::from_str(spawns.lines().next().unwrap()).unwrap();
+        for want in [
+            "--disallowedTools=Edit,Write",
+            "--disable-slash-commands",
+            "--system-prompt=Custom sys prompt",
+            "--append-system-prompt=Extra rule",
+            "--autocompact=150000",
+            "--system-prompt-snapshot=off",
+        ] {
+            assert!(argv.iter().any(|a| a == want), "missing {want}: {argv:?}");
+        }
+        let at = argv.iter().position(|a| a == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&argv[at + 1]).unwrap();
+        assert!(settings["hooks"]["Stop"].is_array());
+        assert_eq!(settings["language"], "Chinese");
+        assert_eq!(
+            settings["permissions"]["deny"],
+            json!(["Bash(rm -rf *)", "Bash(git push *)"])
+        );
+        assert_eq!(settings["skillListingBudgetFraction"], 0.25);
         adapter.shutdown();
     }
 

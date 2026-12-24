@@ -5,6 +5,7 @@
 //! worker leases, and event-driven deadline materialization.
 
 pub mod account_pool;
+pub mod agent_config;
 pub mod blobs;
 pub mod cronjob;
 pub mod crypto;

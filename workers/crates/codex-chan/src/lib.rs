@@ -31,6 +31,53 @@ use url::Url;
 
 pub const HANDSHAKE_TIMEOUT_SECS: f64 = 30.0;
 pub const CANCEL_GRACE_SECS: f64 = 2.0;
+
+const CODEX_SETTINGS: &[&str] = &[
+    "compact_prompt",
+    "plan_mode_reasoning_effort",
+    "review_model",
+    "model_context_window",
+    "model_auto_compact_token_limit",
+    "model_auto_compact_token_limit_scope",
+    "model_post_turn_compact_threshold_percent",
+    "tool_output_token_limit",
+    "project_doc_max_bytes",
+    "project_doc_fallback_filenames",
+    "include_environment_context",
+    "include_environment_context_time",
+    "include_apps_instructions",
+    "include_collaboration_mode_instructions",
+    "memories.use_memories",
+    "memories.generate_memories",
+    "memories.disable_on_external_context",
+    "tools.web_search.context_size",
+    "tools.web_search.allowed_domains",
+    "tools.web_search.location.country",
+    "tools.web_search.location.region",
+    "tools.web_search.location.city",
+    "tools.web_search.location.timezone",
+    "background_terminal_max_timeout",
+    "allow_login_shell",
+    "tools.update_plan.enabled",
+    "features.shell_tool",
+    "features.view_image",
+    "features.image_generation",
+    "features.apps",
+    "features.plugins",
+    "features.apply_patch_preserve_line_endings",
+    "features.image_detail_original",
+    "agents.enabled",
+    "agents.default_subagent_model",
+    "agents.default_subagent_reasoning_effort",
+    "agents.max_depth",
+    "agents.max_concurrent_threads_per_session",
+    "agents.interrupt_message",
+];
+
+const CODEX_LIST_SETTINGS: &[&str] = &[
+    "project_doc_fallback_filenames",
+    "tools.web_search.allowed_domains",
+];
 const LOGIN_STATUS_TIMEOUT_SECS: f64 = 15.0;
 const MAX_STDERR_TAIL_LINES: usize = 32;
 const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -1660,6 +1707,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             format!("attempt-{:?}", thread::current().id())
         };
 
+        let pool_effort_key = ctx.pool_effort_key();
         let pool_key: Option<WarmPoolKey> = self.warm_pool.as_ref().map(|_| {
             WarmSessionPool::<CodexAppServerProcess>::make_key_for_slot(
                 &ctx.parsed_address,
@@ -1667,7 +1715,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 &effective_perm,
                 &working_dir,
                 model_hint.as_deref(),
-                effort_hint.as_deref(),
+                pool_effort_key.as_deref(),
                 ctx.account_slot_id.as_deref(),
             )
         });
@@ -1685,7 +1733,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 &effective_perm,
                 &working_dir,
                 model_hint.as_deref(),
-                effort_hint.as_deref(),
+                pool_effort_key.as_deref(),
                 ctx.account_slot_id.as_deref(),
                 |_sid, _perm, wdir, _model, _effort| {
                     self.spawn_app_server(ctx, wdir, sandbox_perm, active_slot_home.as_deref())
@@ -1771,7 +1819,7 @@ impl HarnessAdapter for CodexWorkerAdapter {
             effective_perm: &effective_perm,
             working_dir: &working_dir,
             model_hint: model_hint.as_deref(),
-            effort_hint: effort_hint.as_deref(),
+            effort_hint: pool_effort_key.as_deref(),
         };
 
         let aborted = Arc::new(AtomicBool::new(false));
@@ -1808,6 +1856,9 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 );
             }
 
+            let options = ctx.harness_config();
+            let advanced = ctx.harness_advanced();
+
             let mut thread_opts = Map::new();
             thread_opts.insert(
                 "cwd".to_owned(),
@@ -1818,7 +1869,49 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 "approvalPolicy".to_owned(),
                 Value::String(self.approval_policy.clone()),
             );
+            if let Some(sys_prompt) = advanced
+                .and_then(|a| a.get("systemPrompt"))
+                .and_then(Value::as_str)
+            {
+                thread_opts.insert(
+                    "baseInstructions".to_owned(),
+                    Value::String(sys_prompt.to_owned()),
+                );
+            }
+            if let Some(dev_inst) = advanced
+                .and_then(|a| a.get("developerInstructions"))
+                .and_then(Value::as_str)
+            {
+                thread_opts.insert(
+                    "developerInstructions".to_owned(),
+                    Value::String(dev_inst.to_owned()),
+                );
+            }
+            let mut config_map = advanced
+                .map(|adv| {
+                    chobits_core::build_native_settings(adv, CODEX_SETTINGS, CODEX_LIST_SETTINGS)
+                })
+                .unwrap_or_default();
+            if let Some(ws) = options
+                .and_then(|o| o.get("webSearch"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                config_map.insert("web_search".to_owned(), Value::String(ws.to_owned()));
+            }
+            if let Some(verb) = options
+                .and_then(|o| o.get("verbosity"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                config_map.insert("model_verbosity".to_owned(), Value::String(verb.to_owned()));
+            }
+            if !config_map.is_empty() {
+                thread_opts.insert("config".to_owned(), Value::Object(config_map));
+            }
 
+            let resuming =
+                !bound_sid.is_empty() && child.active_thread_id().as_deref() != Some(bound_sid.as_str());
             let handshake_timeout = Duration::from_secs_f64(HANDSHAKE_TIMEOUT_SECS);
             if !bound_sid.is_empty() {
                 if child.active_thread_id().as_deref() == Some(bound_sid.as_str()) {
@@ -1935,6 +2028,40 @@ impl HarnessAdapter for CodexWorkerAdapter {
                 }
             }
 
+            // On cold resume the initial developer message is already in history.
+            // Append the current developerInstructions once after enter_running().
+            if resuming
+                && let Some(dev_inst) = advanced
+                    .and_then(|a| a.get("developerInstructions"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            {
+                match child.rpc(
+                    "thread/inject_items",
+                    &json!({
+                        "threadId": thread_id,
+                        "items": [{
+                            "type": "message",
+                            "role": "developer",
+                            "content": [{ "type": "input_text", "text": dev_inst }],
+                        }],
+                    }),
+                    handshake_timeout,
+                ) {
+                    Ok(_) => {}
+                    Err(CodexRpcCallError::Rpc(ref err)) if err.code == Some(-32601) => {
+                        // Older Codex app-server without thread/inject_items: ignore cleanly.
+                    }
+                    Err(err) => {
+                        cancelled_or_aborted = true;
+                        return TurnResult::failed(
+                            format!("Codex thread/inject_items failed: {err}"),
+                            ctx.make_binding(&thread_id),
+                        );
+                    }
+                }
+            }
+
             let prompt = ctx.build_prompt();
             let mut turn_params = Map::new();
             turn_params.insert("threadId".to_owned(), Value::String(thread_id.clone()));
@@ -1947,6 +2074,45 @@ impl HarnessAdapter for CodexWorkerAdapter {
             }
             if let Some(effort) = &effort_hint {
                 turn_params.insert("effort".to_owned(), Value::String(effort.clone()));
+            }
+            if let Some(summary_opt) = options
+                .and_then(|o| o.get("summary"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                turn_params.insert("summary".to_owned(), Value::String(summary_opt.to_owned()));
+            }
+            if let Some(adv) = advanced {
+                if let Some(tier) = adv
+                    .get("serviceTier")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    turn_params.insert(
+                        "serviceTierForTurn".to_owned(),
+                        Value::String(tier.to_owned()),
+                    );
+                }
+                if let Some(raw_schema) = adv.get("outputSchema").and_then(Value::as_str) {
+                    match serde_json::from_str::<Value>(raw_schema) {
+                        Ok(parsed) if parsed.is_object() => {
+                            turn_params.insert("outputSchema".to_owned(), parsed);
+                        }
+                        _ => {
+                            cancelled_or_aborted = true;
+                            return TurnResult::failed(
+                                "Invalid Codex outputSchema configuration",
+                                ctx.make_binding(&thread_id),
+                            );
+                        }
+                    }
+                }
+                if let Some(raw_plugins) = adv.get("disabledPluginIds").and_then(Value::as_str) {
+                    let ids = chobits_core::setting_lines(raw_plugins);
+                    if !ids.is_empty() {
+                        turn_params.insert("disabledPluginIds".to_owned(), json!(ids));
+                    }
+                }
             }
 
             let rate_limit_rpc_id_json = if ctx.account_slot_id.is_some() {
@@ -2238,7 +2404,8 @@ impl HarnessAdapter for CodexWorkerAdapter {
 
         let clean_completed = result.state == TurnState::Completed
             && !cancelled_or_aborted
-            && !aborted.load(Ordering::Acquire);
+            && !aborted.load(Ordering::Acquire)
+            && !ctx.harness_cold_start();
         guard.release_state = Some((result.state, clean_completed, thread_id));
         drop(guard);
 
@@ -3013,6 +3180,7 @@ mod tests {
             agent_token: String::new(),
             lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
             account_slot_id: None,
+            harness_config: None,
         }
     }
 
@@ -5067,5 +5235,125 @@ for line in sys.stdin:
         assert_eq!(fb_lines.len(), 2);
         assert_eq!(fb_lines[0].get("excludeTurns"), Some(&json!(true)));
         assert!(fb_lines[1].get("excludeTurns").is_none());
+    }
+
+    #[test]
+    fn test_codex_harness_config_instructions_native_settings_and_cold_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = make_cfg(dir.path(), "w-cfg");
+        let seen_log = dir.path().join("codex-cfg-seen.jsonl");
+        let fake = dir.path().join("fake-codex-cfg");
+        let py_shebang = chobits_core::which("python3")
+            .map(|p| format!("#!{}", p.display()))
+            .unwrap_or_else(|| "#!/usr/bin/env python3".to_owned());
+        let script = format!(
+            r#"{py_shebang}
+import json, sys
+log_path = {log:?}
+def rec(obj):
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(obj) + "\n")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    rec(msg)
+    if m == "initialize":
+        print(json.dumps({{"id": rid, "result": {{"serverInfo": {{"name": "fake"}}}}}}), flush=True)
+    elif m == "thread/resume":
+        print(json.dumps({{"id": rid, "result": {{"thread": {{"id": msg["params"]["threadId"]}}}}}}), flush=True)
+    elif m == "thread/inject_items":
+        print(json.dumps({{"id": rid, "result": {{}}}}), flush=True)
+    elif m == "turn/start":
+        tid = msg["params"]["threadId"]
+        print(json.dumps({{"id": rid, "result": {{"turn": {{"id": "turn-cfg-1"}}}}}}), flush=True)
+        print(json.dumps({{"method": "item/agentMessage/delta", "params": {{"delta": "cfg-ok"}}}}), flush=True)
+        print(json.dumps({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": "turn-cfg-1", "status": "completed"}}}}}}), flush=True)
+"#,
+            log = seen_log.to_string_lossy()
+        );
+        fs::write(&fake, script).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let api = RecordingApi::new();
+        let adapter = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake.to_string_lossy().into_owned(),
+                "never",
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut turn = sample_claimed_turn(
+            "t-cfg",
+            "att-cfg",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "thr-cfg-1",
+            "codex",
+            "workspace-write",
+            json!({}),
+            None,
+            "run check",
+        );
+        turn.harness_config = Some(json!({
+            "kind": "codex",
+            "webSearch": "live",
+            "verbosity": "high",
+            "summary": "detailed",
+            "coldStart": true,
+            "advanced": {
+                "systemPrompt": "SYS_BASE",
+                "developerInstructions": "DEV_INST",
+                "promptPrefix": "PRE_LINE",
+                "promptSuffix": "SUF_LINE",
+                "serviceTier": "priority",
+                "outputSchema": "{\"type\":\"object\"}",
+                "disabledPluginIds": "plug-a\nplug-b",
+                "tools.web_search.allowed_domains": "docs.rs\nrust-lang.org",
+                "features.shell_tool": false
+            }
+        }));
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        let term = api.cps().last().unwrap().clone();
+        assert_eq!(term["state"], "completed");
+        assert_eq!(term["final_text"], "cfg-ok");
+        assert!(adapter.warm_pool().unwrap().is_empty(), "coldStart should not pool");
+
+        let seen: Vec<Value> = fs::read_to_string(&seen_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let resume = seen.iter().find(|m| m["method"] == "thread/resume").unwrap();
+        assert_eq!(resume["params"]["baseInstructions"], "SYS_BASE");
+        assert_eq!(resume["params"]["developerInstructions"], "DEV_INST");
+        assert_eq!(resume["params"]["config"]["web_search"], "live");
+        assert_eq!(resume["params"]["config"]["model_verbosity"], "high");
+        assert_eq!(resume["params"]["config"]["features"]["shell_tool"], false);
+        assert_eq!(
+            resume["params"]["config"]["tools"]["web_search"]["allowed_domains"],
+            json!(["docs.rs", "rust-lang.org"])
+        );
+        assert!(seen.iter().any(|m| m["method"] == "thread/inject_items"));
+        let start = seen.iter().find(|m| m["method"] == "turn/start").unwrap();
+        assert_eq!(start["params"]["summary"], "detailed");
+        assert_eq!(start["params"]["serviceTierForTurn"], "priority");
+        assert_eq!(start["params"]["outputSchema"], json!({"type": "object"}));
+        assert_eq!(start["params"]["disabledPluginIds"], json!(["plug-a", "plug-b"]));
+        let prompt_txt = start["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(prompt_txt.starts_with("PRE_LINE\n\n"));
+        assert!(prompt_txt.ends_with("\n\nSUF_LINE"));
     }
 }

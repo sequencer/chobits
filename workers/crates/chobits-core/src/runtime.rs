@@ -220,12 +220,74 @@ impl TurnContext {
         self.btw.is_some() || self.is_btw_fallback
     }
 
+    pub fn harness_config(&self) -> Option<&serde_json::Map<String, Value>> {
+        self.claimed.harness_config.as_ref()?.as_object()
+    }
+
+    pub fn harness_advanced(&self) -> Option<&serde_json::Map<String, Value>> {
+        self.harness_config()?
+            .get("advanced")?
+            .as_object()
+    }
+
+    pub fn harness_cold_start(&self) -> bool {
+        self.harness_config()
+            .and_then(|c| c.get("coldStart"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Deterministic fingerprint of `claimed.harness_config` for warm-pool invalidation.
+    pub fn harness_config_fingerprint(&self) -> String {
+        let Some(cfg) = self.claimed.harness_config.as_ref() else {
+            return String::new();
+        };
+        if cfg.is_null() || cfg.as_object().is_some_and(|m| m.is_empty()) {
+            return String::new();
+        }
+        let serialized = serde_json::to_string(cfg).unwrap_or_default();
+        sha256_hex(&serialized)
+    }
+
+    /// Warm-pool effort key combining `reasoning_effort_hint` with any `harness_config` fingerprint
+    /// so editing per-agent settings cleanly recycles stale warm child processes.
+    pub fn pool_effort_key(&self) -> Option<String> {
+        let effort = self.reasoning_effort_hint().unwrap_or_default();
+        let fp = self.harness_config_fingerprint();
+        if fp.is_empty() {
+            (!effort.is_empty()).then_some(effort)
+        } else {
+            Some(format!("{effort}|cfg:{fp}"))
+        }
+    }
+
     pub fn build_prompt(&self) -> String {
         if self.is_btw_fallback {
-            self.build_btw_prompt()
-        } else {
-            build_turn_prompt(&self.server_url, &self.claimed)
+            return self.build_btw_prompt();
         }
+        let body = build_turn_prompt(&self.server_url, &self.claimed);
+        let adv = self.harness_advanced();
+        let prefix = adv
+            .and_then(|m| m.get("promptPrefix"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let suffix = adv
+            .and_then(|m| m.get("promptSuffix"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut parts: Vec<&str> = Vec::with_capacity(3);
+        if let Some(p) = prefix {
+            parts.push(p);
+        }
+        if !body.is_empty() {
+            parts.push(&body);
+        }
+        if let Some(s) = suffix {
+            parts.push(s);
+        }
+        parts.join("\n\n")
     }
 
     pub fn build_btw_prompt(&self) -> String {

@@ -310,6 +310,7 @@ impl FedDb {
                 "account_slot_id",
                 "TEXT NOT NULL DEFAULT ''",
             ),
+            ("studio_agents", "harness_config", "TEXT"),
             ("fed_peer_requests", "peer_trust_domain", "TEXT"),
             ("fed_peer_requests", "pair_nonce", "TEXT NOT NULL DEFAULT ''"),
             (

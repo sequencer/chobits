@@ -609,6 +609,8 @@ pub struct StudioIdentityDto {
     pub sandbox_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<super::agent_config::AgentHarnessConfig>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_address: Option<String>,
@@ -1402,6 +1404,8 @@ pub struct SpawnAgentReq {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<super::agent_config::AgentHarnessConfig>,
     #[serde(default, alias = "permission", alias = "sandbox_mode")]
     pub sandbox_mode: Option<String>,
     #[serde(default)]
@@ -1431,6 +1435,12 @@ pub struct UpdateAgentReq {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub harness_config: Option<Option<super::agent_config::AgentHarnessConfig>>,
     #[serde(default, alias = "permission", alias = "sandbox_mode")]
     pub sandbox_mode: Option<String>,
 }
@@ -2686,6 +2696,7 @@ impl FederationEngine {
         let mut identities = self
             .list_studio_identities_with_sites(workers, Some(&sites))
             .await?;
+        self.redact_agent_settings(viewer, &mut identities).await?;
         let worker_resources = self.list_studio_worker_resources(workers).await?;
         let worker_accounts = self.list_worker_account_slots(viewer).await?;
         let teams = self.list_studio_teams(viewer).await?;
@@ -2747,6 +2758,53 @@ impl FederationEngine {
         })
     }
 
+    // Agent instructions can contain project details. Apply the edit ACL to
+    // harness_config on bootstrap, directory refresh, and live identity events.
+    async fn redact_agent_settings(
+        &self,
+        viewer: &Actor,
+        identities: &mut [StudioIdentityDto],
+    ) -> FedResult<()> {
+        if !identities.iter().any(|id| id.harness_config.is_some()) {
+            return Ok(());
+        }
+        let mut conn = self.db.pool().acquire().await?;
+        if viewer.is_human && self.is_site_admin_tx(&mut conn, viewer).await? {
+            return Ok(());
+        }
+        let mut ownership = HashMap::new();
+        for id in identities.iter_mut().filter(|id| id.harness_config.is_some()) {
+            if viewer.is_human
+                && id
+                    .creator
+                    .as_deref()
+                    .and_then(|s| Address::from_str(s).ok())
+                    .is_some_and(|creator| same_account_id(&viewer.address, &creator))
+            {
+                continue;
+            }
+            let addr = id.worker_address.as_deref().unwrap_or_default();
+            let owns = match ownership.get(addr) {
+                Some(&found) => found,
+                None => {
+                    let found = match Address::from_str(addr) {
+                        Ok(worker) if viewer.is_human => {
+                            self.is_worker_owner_or_admin_tx(&mut conn, &viewer.address, &worker)
+                                .await?
+                        }
+                        _ => false,
+                    };
+                    ownership.insert(addr.to_owned(), found);
+                    found
+                }
+            };
+            if !owns {
+                id.harness_config = None;
+            }
+        }
+        Ok(())
+    }
+
     fn redact_identities_for_threads(
         &self,
         identities: &mut [StudioIdentityDto],
@@ -2771,6 +2829,7 @@ impl FederationEngine {
         workers: Option<&WorkerSupervisorSnapshot>,
     ) -> FedResult<Vec<StudioIdentityDto>> {
         let mut identities = self.list_studio_identities(workers).await?;
+        self.redact_agent_settings(viewer, &mut identities).await?;
         let threads = self.list_visible_threads(viewer).await?;
         let visible_ids: HashSet<String> = threads.iter().map(|t| t.id.clone()).collect();
         self.redact_identities_for_threads(&mut identities, &visible_ids);
@@ -2782,6 +2841,8 @@ impl FederationEngine {
         viewer: &Actor,
         mut identity: StudioIdentityDto,
     ) -> FedResult<StudioIdentityDto> {
+        self.redact_agent_settings(viewer, std::slice::from_mut(&mut identity))
+            .await?;
         let mut candidate_tids: HashSet<String> = identity
             .working_threads
             .iter()
@@ -3128,6 +3189,7 @@ impl FederationEngine {
                         context_window: None,
                         sandbox_mode: None,
                         reasoning_effort: None,
+                        harness_config: None,
                         status: status.into(),
                         worker_address: None,
                         account_slot_id: None,
@@ -3210,6 +3272,7 @@ impl FederationEngine {
                 context_window: None,
                 sandbox_mode: None,
                 reasoning_effort: None,
+                harness_config: None,
                 status: corr_status.into(),
                 worker_address: None,
                 account_slot_id: None,
@@ -3354,7 +3417,8 @@ impl FederationEngine {
             "SELECT a.address, a.name, a.display_name, a.worker_address, a.harness,
                     a.workspace_id, a.model, a.reasoning_effort, a.sandbox_mode,
                     a.permission_policy_version, a.creator_address, a.origin_thread_id,
-                    a.archived, a.archived_at, t.iid, t.title, a.account_slot_id
+                    a.archived, a.archived_at, t.iid, t.title, a.account_slot_id,
+                    a.harness_config
              FROM studio_agents a
              LEFT JOIN studio_threads t ON t.id = a.origin_thread_id
              WHERE a.site_id = $1
@@ -3382,6 +3446,8 @@ impl FederationEngine {
             let origin_thread_iid: Option<i64> = row.get(14);
             let origin_thread_title: Option<String> = row.get(15);
             let account_slot_id: String = row.get::<String, _>(16).trim().to_owned();
+            let harness_config =
+                super::agent_config::parse_stored_harness_config(row.get::<Option<&str>, _>(17));
 
             let Ok(addr) = Address::from_str(&addr_str) else {
                 continue;
@@ -3601,6 +3667,7 @@ impl FederationEngine {
                     context_window: None,
                     sandbox_mode: (!sandbox_mode.is_empty()).then_some(sandbox_mode),
                     reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort),
+                    harness_config,
                     status: status.into(),
                     worker_address: (!worker_address.is_empty()).then_some(worker_address),
                     account_slot_id: (!account_slot_id.is_empty()).then_some(account_slot_id),
@@ -3704,6 +3771,7 @@ impl FederationEngine {
                     } else {
                         "online".into()
                     },
+                    harness_config: None,
                     worker_address: caps
                         .get("workerAddress")
                         .and_then(Value::as_str)
@@ -4429,6 +4497,17 @@ impl FederationEngine {
                 )));
             }
         }
+        super::agent_config::validate(
+            &harness,
+            (!model.is_empty()).then_some(model.as_str()),
+            (!reasoning_effort.is_empty()).then_some(reasoning_effort.as_str()),
+            req.harness_config.as_ref(),
+        )?;
+        let harness_config_json = req
+            .harness_config
+            .as_ref()
+            .map(to_json)
+            .transpose()?;
         let origin_thread_id = req
             .origin_thread_id
             .as_deref()
@@ -4517,8 +4596,8 @@ impl FederationEngine {
                  workspace_id, model, reasoning_effort, sandbox_mode,
                  permission_policy_version, permission_updated_at,
                  creator_address, account_slot_id, origin_thread_id, archived, archived_at, archived_by,
-                 created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, $15, 0, NULL, NULL, $16, $16)",
+                 created_at, updated_at, harness_config)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, $15, 0, NULL, NULL, $16, $16, $17)",
         )
         .bind(&canonical)
         .bind(self.site_id())
@@ -4536,6 +4615,7 @@ impl FederationEngine {
         .bind(&bound_slot_id)
         .bind(&origin_thread_id)
         .bind(&now_str)
+        .bind(&harness_config_json)
         .execute(&mut *tx)
         .await?;
 
@@ -4713,6 +4793,7 @@ impl FederationEngine {
             context_window: None,
             sandbox_mode: (!sandbox_mode.is_empty()).then_some(sandbox_mode.clone()),
             reasoning_effort: (!reasoning_effort.is_empty()).then_some(reasoning_effort.clone()),
+            harness_config: req.harness_config.clone(),
             status: "online".into(),
             worker_address: Some(worker_address.clone()),
             account_slot_id: (!bound_slot_id.is_empty()).then_some(bound_slot_id.clone()),
@@ -5278,6 +5359,35 @@ impl FederationEngine {
                 }
             }
         }
+        let (update_harness_config, next_harness_config_json) = match &req.harness_config {
+            Some(Some(cfg)) => {
+                super::agent_config::validate(
+                    &old_harness,
+                    (!next_model.is_empty()).then_some(next_model.as_str()),
+                    (!next_effort.is_empty()).then_some(next_effort.as_str()),
+                    Some(cfg),
+                )?;
+                (true, Some(to_json(cfg)?))
+            }
+            Some(None) => {
+                super::agent_config::validate(
+                    &old_harness,
+                    (!next_model.is_empty()).then_some(next_model.as_str()),
+                    (!next_effort.is_empty()).then_some(next_effort.as_str()),
+                    None,
+                )?;
+                (true, None)
+            }
+            None => {
+                super::agent_config::validate(
+                    &old_harness,
+                    (!next_model.is_empty()).then_some(next_model.as_str()),
+                    (!next_effort.is_empty()).then_some(next_effort.as_str()),
+                    None,
+                )?;
+                (false, None)
+            }
+        };
 
         let (next_policy_ver, next_policy_updated_at) = if sandbox_supplied {
             (old_policy_ver + 1, Some(now_ms))
@@ -5295,8 +5405,9 @@ impl FederationEngine {
                  sandbox_mode = $6,
                  permission_policy_version = $7,
                  permission_updated_at = COALESCE($8, permission_updated_at),
-                 updated_at = $9
-             WHERE site_id = $10 AND address = $11",
+                 harness_config = CASE WHEN $9 != 0 THEN $10 ELSE harness_config END,
+                 updated_at = $11
+             WHERE site_id = $12 AND address = $13",
         )
         .bind(&new_canonical)
         .bind(&next_short)
@@ -5306,6 +5417,8 @@ impl FederationEngine {
         .bind(&next_sandbox_mode)
         .bind(next_policy_ver)
         .bind(next_policy_updated_at)
+        .bind(if update_harness_config { 1i64 } else { 0i64 })
+        .bind(&next_harness_config_json)
         .bind(&now_str)
         .bind(self.site_id())
         .bind(&old_canonical)
@@ -9830,6 +9943,7 @@ impl FederationEngine {
                         context_window: None,
                         sandbox_mode: None,
                         reasoning_effort: None,
+                        harness_config: None,
                         status: "online".into(),
                         worker_address: None,
                         account_slot_id: None,
@@ -13017,6 +13131,7 @@ mod tests {
             context_window: None,
             sandbox_mode: None,
             reasoning_effort: None,
+            harness_config: None,
             status: "active".to_owned(),
             worker_address: None,
             account_slot_id: None,
@@ -13477,12 +13592,26 @@ mod tests {
             .await
             .unwrap();
 
+        let initial_cfg: crate::federation::agent_config::AgentHarnessConfig =
+            serde_json::from_value(json!({
+            "kind": "codex",
+            "webSearch": "live",
+            "verbosity": "medium",
+            "summary": "concise",
+            "coldStart": false,
+            "advanced": {
+                "systemPrompt": "Be concise.",
+                "promptSuffix": "Always cite files."
+            }
+        }))
+        .unwrap();
         let spawn_req = SpawnAgentReq {
             name: Some("coder".into()),
             display_name: Some("Coder".into()),
             worker_address: "codex@alpha".into(),
             model: Some("gpt-5".into()),
             reasoning_effort: Some("high".into()),
+            harness_config: Some(initial_cfg.clone()),
             sandbox_mode: Some("read-only".into()),
             origin_thread_id: None,
             initial_policy: None,
@@ -13498,6 +13627,37 @@ mod tests {
         assert!(spawned_addr.is_account());
         assert_eq!(spawned.harness.as_deref(), Some("codex"));
         assert_eq!(spawned.sandbox_mode.as_deref(), Some("read-only"));
+        assert_eq!(spawned.harness_config.as_ref(), Some(&initial_cfg));
+
+        // Non-manager viewer has harness_config redacted while creator sees it.
+        let bystander = Actor {
+            address: Address::from_str("bob@alpha~22222222-2222-4222-8222-222222222222").unwrap(),
+            is_human: true,
+            user_id: None,
+        };
+        let owner_view = engine
+            .list_studio_identities_for_viewer(&owner, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            owner_view
+                .iter()
+                .find(|i| i.address == spawned.address)
+                .and_then(|i| i.harness_config.as_ref()),
+            Some(&initial_cfg)
+        );
+        let bystander_view = engine
+            .list_studio_identities_for_viewer(&bystander, None)
+            .await
+            .unwrap();
+        assert!(
+            bystander_view
+                .iter()
+                .find(|i| i.address == spawned.address)
+                .and_then(|i| i.harness_config.as_ref())
+                .is_none(),
+            "non-manager viewer must not see agent harness_config"
+        );
 
         // Replay with identical Idempotency-Key returns same agent; different payload returns 409.
         let replayed = engine

@@ -790,6 +790,7 @@ struct OmpRpcInner {
     tx: mpsc::Sender<Option<Value>>,
     rx: Mutex<mpsc::Receiver<Option<Value>>>,
     _reader_threads: Mutex<(Option<JoinHandle<()>>, Option<JoinHandle<()>>)>,
+    _temp_dir: Option<tempfile::TempDir>,
 }
 
 impl OmpRpcInner {
@@ -947,7 +948,11 @@ pub struct OmpRpcProcess {
 }
 
 impl OmpRpcProcess {
-    pub fn new(mut proc: Child) -> Self {
+    pub fn new(proc: Child) -> Self {
+        Self::new_with_temp_dir(proc, None)
+    }
+
+    pub fn new_with_temp_dir(mut proc: Child, temp_dir: Option<tempfile::TempDir>) -> Self {
         let pid = proc.id();
         let stdin = proc.stdin.take();
         let stdout = proc.stdout.take();
@@ -974,6 +979,7 @@ impl OmpRpcProcess {
             tx: tx.clone(),
             rx: Mutex::new(rx),
             _reader_threads: Mutex::new((None, None)),
+            _temp_dir: temp_dir,
         });
 
         let weak_out = Arc::downgrade(&inner);
@@ -1296,7 +1302,97 @@ impl OmpWorkerAdapter {
             .resolve_binary()
             .unwrap_or_else(|| self.omp_bin.clone());
         let mut raw_cmd = vec![resolved_bin];
-        raw_cmd.extend(omp_flags_for_permission(Some(effective_perm))?);
+        let mut base_flags = omp_flags_for_permission(Some(effective_perm))?;
+        let options = ctx.harness_config();
+        let advanced = ctx.harness_advanced();
+        let disabled_tools: Vec<String> = options
+            .and_then(|o| o.get("disabledTools"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !disabled_tools.is_empty() {
+            // Replace any default `--tools` entry with the filtered tool list.
+            if let Some(pos) = base_flags.iter().position(|f| f == "--tools")
+                && pos + 1 < base_flags.len()
+            {
+                base_flags.drain(pos..=pos + 1);
+            }
+            let base_tools: &[&str] = if effective_perm == "read-only" {
+                &["read", "grep", "find", "ls"]
+            } else {
+                &["read", "bash", "edit", "write", "grep", "find", "ls"]
+            };
+            let allowed: Vec<&str> = base_tools
+                .iter()
+                .copied()
+                .filter(|t| !disabled_tools.iter().any(|d| d == t))
+                .collect();
+            if allowed.is_empty() {
+                base_flags.push("--no-tools".to_owned());
+            } else {
+                base_flags.push("--tools".to_owned());
+                base_flags.push(allowed.join(","));
+            }
+        }
+        raw_cmd.extend(base_flags);
+
+        let mut prompt_temp_dir: Option<tempfile::TempDir> = None;
+        if !no_session
+            && let Some(adv) = advanced
+        {
+            for (key, flag) in [
+                ("systemPrompt", "--system-prompt"),
+                ("appendSystemPrompt", "--append-system-prompt"),
+            ] {
+                if let Some(text) = adv.get(key).and_then(Value::as_str) {
+                    let td = match prompt_temp_dir.as_ref() {
+                        Some(existing) => existing,
+                        None => {
+                            let created = tempfile::Builder::new()
+                                .prefix("chobits-omp-")
+                                .tempdir_in("/tmp")
+                                .or_else(|_| tempfile::Builder::new().prefix("chobits-omp-").tempdir())?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = fs::set_permissions(
+                                    created.path(),
+                                    fs::Permissions::from_mode(0o700),
+                                );
+                            }
+                            prompt_temp_dir = Some(created);
+                            prompt_temp_dir.as_ref().unwrap()
+                        }
+                    };
+                    let path = td.path().join(format!("{key}.txt"));
+                    fs::write(&path, text)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                    }
+                    raw_cmd.push(flag.to_owned());
+                    raw_cmd.push(path.to_string_lossy().into_owned());
+                }
+            }
+            if adv.get("disableSkills").and_then(Value::as_bool) == Some(true) {
+                raw_cmd.push("--no-skills".to_owned());
+            }
+            if adv.get("disableRules").and_then(Value::as_bool) == Some(true) {
+                raw_cmd.push("--no-rules".to_owned());
+            }
+            if adv.get("disableExtensions").and_then(Value::as_bool) == Some(true) {
+                raw_cmd.push("--no-extensions".to_owned());
+            }
+            if adv.get("noLsp").and_then(Value::as_bool) == Some(true) {
+                raw_cmd.push("--no-lsp".to_owned());
+            }
+        }
         if no_session {
             raw_cmd.push("--no-session".to_owned());
         } else if let Some(slot_home) = active_slot_home {
@@ -1323,7 +1419,7 @@ impl OmpWorkerAdapter {
         let ws_root = resolve_workspaces_root(&self.cfg);
         let accounts_root = resolve_accounts_root(&self.cfg);
         let state_dir = self.cfg.state_dir.as_deref().map(Path::new);
-        let cmd = build_sandboxed_command_for_slot(
+        let mut cmd = build_sandboxed_command_for_slot(
             &raw_cmd,
             effective_perm,
             working_dir,
@@ -1336,6 +1432,15 @@ impl OmpWorkerAdapter {
             &self.cfg.harness_state_dirs,
             Some(&self.cfg.working_dir),
         )?;
+        if let Some(ref td) = prompt_temp_dir
+            && let Some(chdir_pos) = cmd.iter().position(|arg| arg == "--chdir")
+        {
+            let td_str = td.path().to_string_lossy().into_owned();
+            cmd.splice(
+                chdir_pos..chdir_pos,
+                ["--ro-bind".to_owned(), td_str.clone(), td_str],
+            );
+        }
 
         #[cfg(test)]
         let mut env = match self.test_source_env.as_ref() {
@@ -1383,7 +1488,7 @@ impl OmpWorkerAdapter {
             Stdio::piped(),
             Stdio::piped(),
         )?;
-        Ok(OmpRpcProcess::new(proc))
+        Ok(OmpRpcProcess::new_with_temp_dir(proc, prompt_temp_dir))
     }
 
     fn switch_to_session(
@@ -1849,7 +1954,8 @@ impl Drop for ExecuteTurnGuard<'_> {
             child.set_frame_callback(None);
             let clean_completed = self.outcome == TurnState::Completed
                 && !self.cancelled_or_aborted
-                && !self.aborted_event.load(Ordering::Acquire);
+                && !self.aborted_event.load(Ordering::Acquire)
+                && !self.ctx.harness_cold_start();
             if let Some(ref p) = self.pool {
                 let final_key = WarmSessionPool::<OmpRpcProcess>::make_key_for_slot(
                     &self.ctx.parsed_address,
@@ -2040,6 +2146,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
         let working_dir = ctx.working_dir.clone();
         let model_hint = ctx.model_hint();
         let effort_hint = ctx.reasoning_effort_hint();
+        let pool_effort_key = ctx.pool_effort_key();
         let pool = self.warm_pool.clone();
 
         let aborted_event = Arc::new(AtomicBool::new(false));
@@ -2052,7 +2159,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
             effective_perm: effective_perm.clone(),
             working_dir: working_dir.clone(),
             model_hint: model_hint.clone(),
-            effort_hint: effort_hint.clone(),
+            effort_hint: pool_effort_key.clone(),
             child_opt: None,
             session_id: bound_sid.clone(),
             outcome: TurnState::Failed,
@@ -2067,7 +2174,7 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 &effective_perm,
                 &working_dir,
                 model_hint.as_deref(),
-                effort_hint.as_deref(),
+                pool_effort_key.as_deref(),
                 ctx.account_slot_id.as_deref(),
             ));
             match p.acquire_for_slot(
@@ -2076,15 +2183,15 @@ impl HarnessAdapter for OmpWorkerAdapter {
                 &effective_perm,
                 &working_dir,
                 model_hint.as_deref(),
-                effort_hint.as_deref(),
+                pool_effort_key.as_deref(),
                 ctx.account_slot_id.as_deref(),
-                |_sid, perm, wdir, model, effort| {
+                |_sid, perm, wdir, model, _effort| {
                     self.spawn_rpc(
                         ctx,
                         wdir,
                         perm,
                         model,
-                        effort,
+                        effort_hint.as_deref(),
                         false,
                         active_slot_home.as_deref(),
                     )
@@ -2939,6 +3046,7 @@ mod tests {
             agent_token: String::new(),
             lease_expires_at: "2026-12-17T12:00:00Z".to_owned(),
             account_slot_id: None,
+            harness_config: None,
         }
     }
 
@@ -3977,5 +4085,72 @@ for raw in sys.stdin:
             inspected.balance.quota_hint.as_deref(),
             Some("anthropic API key (pay-as-you-go)")
         );
+    }
+
+    #[test]
+    fn harness_config_applies_tools_prompts_flags_and_cold_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = WorkerConfig::test_default("omp", "http://127.0.0.1:0");
+        cfg.workspaces_dir = Some(dir.path().join("ws").to_string_lossy().into_owned());
+        cfg.state_dir = Some(dir.path().join("st").to_string_lossy().into_owned());
+        let log_path = dir.path().join("omp-cfg-log.jsonl");
+        let fake = write_fake_omp(dir.path(), "fake-omp-cfg", "normal", Some(&log_path), None);
+
+        let api = RecordingApi::new();
+        let adapter = Arc::new(OmpWorkerAdapter::new(
+            cfg.clone(),
+            fake.to_string_lossy().into_owned(),
+            Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        ));
+        let mut turn = sample_claimed_turn(
+            "att-omp-cfg",
+            "",
+            "workspace-write",
+            json!({}),
+            "hello omp",
+        );
+        turn.harness_config = Some(json!({
+            "kind": "omp",
+            "disabledTools": ["bash", "write"],
+            "coldStart": true,
+            "advanced": {
+                "systemPrompt": "OMP_SYS",
+                "appendSystemPrompt": "OMP_APPEND",
+                "disableSkills": true,
+                "disableRules": true,
+                "disableExtensions": true,
+                "noLsp": true
+            }
+        }));
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap();
+        let term = api.checkpoints().last().unwrap().clone();
+        assert_eq!(term["state"], "completed");
+        assert!(adapter.warm_pool().unwrap().is_empty(), "coldStart should close child");
+        let evs = read_log(&log_path);
+        let args: Vec<&str> = evs[0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(args.contains(&"--tools"));
+        let tools_idx = args.iter().position(|&a| a == "--tools").unwrap();
+        assert_eq!(args[tools_idx + 1], "read,edit,grep,find,ls");
+        assert!(args.contains(&"--system-prompt"));
+        assert!(args.contains(&"--append-system-prompt"));
+        assert!(args.contains(&"--no-skills"));
+        assert!(args.contains(&"--no-rules"));
+        assert!(args.contains(&"--no-extensions"));
+        assert!(args.contains(&"--no-lsp"));
     }
 }

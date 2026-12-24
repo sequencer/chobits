@@ -1,0 +1,1081 @@
+{
+  "codex": {
+    "systemPrompt": {
+      "section": "instructions",
+      "zh": "系统提示词 · 替换",
+      "en": "System prompt · replace",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "替换模型的基础指令。保留默认行为时请使用开发者指令。",
+      "hintEn": "Replaces the model’s base instructions. Use developer instructions to retain defaults.",
+      "native": "baseInstructions"
+    },
+    "developerInstructions": {
+      "section": "instructions",
+      "zh": "开发者指令",
+      "en": "Developer instructions",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "设置此会话的开发者消息，保留模型基础指令。",
+      "hintEn": "Sets the thread developer message and retains model base instructions."
+    },
+    "compact_prompt": {
+      "section": "instructions",
+      "zh": "上下文压缩提示词",
+      "en": "Compaction prompt",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "仅用于生成历史摘要。",
+      "hintEn": "Used when summarizing history."
+    },
+    "promptPrefix": {
+      "section": "instructions",
+      "zh": "每轮前置指令",
+      "en": "Turn prefix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在每轮用户消息前，无法覆盖服务端系统提示词。",
+      "hintEn": "Prepended to the user message each turn. Cannot override the provider’s system prompt.",
+      "native": "Chobits · prefix"
+    },
+    "promptSuffix": {
+      "section": "instructions",
+      "zh": "每轮补充指令",
+      "en": "Turn suffix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在本轮用户消息末尾，适合约定回复格式。",
+      "hintEn": "Appended to each user message, for example to specify a reply format.",
+      "native": "Chobits · suffix"
+    },
+    "serviceTier": {
+      "section": "model",
+      "zh": "服务等级",
+      "en": "Service tier",
+      "type": "enum",
+      "choices": [
+        "default",
+        "flex",
+        "priority"
+      ],
+      "hintZh": "可用等级和费用取决于账号与模型。",
+      "hintEn": "Availability and cost depend on model and account."
+    },
+    "plan_mode_reasoning_effort": {
+      "section": "model",
+      "zh": "规划模式推理强度",
+      "en": "Plan mode effort",
+      "type": "enum",
+      "choices": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
+    },
+    "review_model": {
+      "section": "model",
+      "zh": "代码审查模型",
+      "en": "Code review model",
+      "type": "text",
+      "limit": 256
+    },
+    "model_context_window": {
+      "section": "context",
+      "zh": "模型上下文窗口（Token）",
+      "en": "Model context window (tokens)",
+      "type": "int",
+      "min": 1,
+      "max": 100000000
+    },
+    "model_auto_compact_token_limit": {
+      "section": "context",
+      "zh": "自动压缩阈值（Token）",
+      "en": "Auto-compaction threshold (tokens)",
+      "type": "int",
+      "min": 1,
+      "max": 100000000
+    },
+    "model_auto_compact_token_limit_scope": {
+      "section": "context",
+      "zh": "压缩计数范围",
+      "en": "Compaction scope",
+      "type": "enum",
+      "choices": [
+        "total",
+        "body_after_prefix"
+      ]
+    },
+    "model_post_turn_compact_threshold_percent": {
+      "section": "context",
+      "zh": "回合结束压缩阈值（%）",
+      "en": "Post-turn compaction (%)",
+      "type": "int",
+      "min": 0,
+      "max": 100,
+      "hintZh": "设为 0 可禁用回合结束压缩。",
+      "hintEn": "Zero disables post-turn compaction."
+    },
+    "tool_output_token_limit": {
+      "section": "context",
+      "zh": "工具输出上限（Token）",
+      "en": "Tool output limit (tokens)",
+      "type": "int",
+      "min": 1,
+      "max": 10000000
+    },
+    "project_doc_max_bytes": {
+      "section": "context",
+      "zh": "项目指令上限（字节）",
+      "en": "Project instruction limit (bytes)",
+      "type": "int",
+      "min": 0,
+      "max": 16777216
+    },
+    "project_doc_fallback_filenames": {
+      "section": "context",
+      "zh": "备用项目指令文件",
+      "en": "Fallback instruction filenames",
+      "type": "filenames",
+      "limit": 16,
+      "hintZh": "找不到 AGENTS.md 时按顺序尝试。仅接受文件名。",
+      "hintEn": "Tried in order if AGENTS.md is missing. Filenames only."
+    },
+    "include_environment_context": {
+      "section": "context",
+      "zh": "注入运行环境",
+      "en": "Include environment context",
+      "type": "bool"
+    },
+    "include_environment_context_time": {
+      "section": "context",
+      "zh": "注入日期与时区",
+      "en": "Include date and timezone",
+      "type": "bool"
+    },
+    "include_apps_instructions": {
+      "section": "context",
+      "zh": "注入应用说明",
+      "en": "Include app instructions",
+      "type": "bool"
+    },
+    "include_collaboration_mode_instructions": {
+      "section": "context",
+      "zh": "注入协作模式说明",
+      "en": "Include collaboration instructions",
+      "type": "bool"
+    },
+    "memories.use_memories": {
+      "section": "context",
+      "zh": "读取记忆",
+      "en": "Read memories",
+      "type": "disable"
+    },
+    "memories.generate_memories": {
+      "section": "context",
+      "zh": "为新会话生成记忆",
+      "en": "Generate memories for new threads",
+      "type": "disable"
+    },
+    "memories.disable_on_external_context": {
+      "section": "context",
+      "zh": "外部上下文阻止记忆提取",
+      "en": "Block memory extraction on external context",
+      "type": "enable"
+    },
+    "tools.web_search.context_size": {
+      "section": "search",
+      "zh": "搜索上下文大小",
+      "en": "Search context size",
+      "type": "enum",
+      "choices": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "tools.web_search.allowed_domains": {
+      "section": "search",
+      "zh": "允许搜索的域名",
+      "en": "Search domain allowlist",
+      "type": "domains",
+      "limit": 100,
+      "hintZh": "每行一个域名，例如 docs.example.com。仅限制搜索工具。",
+      "hintEn": "One hostname per line. Only restricts the search tool."
+    },
+    "tools.web_search.location.country": {
+      "section": "search",
+      "zh": "国家代码",
+      "en": "Country code",
+      "type": "text",
+      "limit": 2
+    },
+    "tools.web_search.location.region": {
+      "section": "search",
+      "zh": "地区",
+      "en": "Region",
+      "type": "text",
+      "limit": 100
+    },
+    "tools.web_search.location.city": {
+      "section": "search",
+      "zh": "城市",
+      "en": "City",
+      "type": "text",
+      "limit": 100
+    },
+    "tools.web_search.location.timezone": {
+      "section": "search",
+      "zh": "IANA 时区",
+      "en": "IANA timezone",
+      "type": "text",
+      "limit": 100
+    },
+    "background_terminal_max_timeout": {
+      "section": "tools",
+      "zh": "后台终端轮询上限（毫秒）",
+      "en": "Terminal polling limit (ms)",
+      "type": "int",
+      "min": 0,
+      "max": 86400000
+    },
+    "allow_login_shell": {
+      "section": "tools",
+      "zh": "登录 Shell",
+      "en": "Login shell",
+      "type": "disable"
+    },
+    "tools.update_plan.enabled": {
+      "section": "tools",
+      "zh": "计划更新工具",
+      "en": "Update plan tool",
+      "type": "bool"
+    },
+    "features.shell_tool": {
+      "section": "tools",
+      "zh": "Shell 工具",
+      "en": "Shell tool",
+      "type": "disable"
+    },
+    "features.view_image": {
+      "section": "tools",
+      "zh": "图片查看工具",
+      "en": "View image tool",
+      "type": "disable"
+    },
+    "features.image_generation": {
+      "section": "tools",
+      "zh": "图像生成",
+      "en": "Image generation",
+      "type": "disable"
+    },
+    "features.apps": {
+      "section": "tools",
+      "zh": "应用连接器",
+      "en": "App connectors",
+      "type": "disable"
+    },
+    "features.plugins": {
+      "section": "tools",
+      "zh": "插件",
+      "en": "Plugins",
+      "type": "disable"
+    },
+    "features.apply_patch_preserve_line_endings": {
+      "section": "tools",
+      "zh": "保留补丁换行格式",
+      "en": "Preserve patch line endings",
+      "type": "bool"
+    },
+    "features.image_detail_original": {
+      "section": "tools",
+      "zh": "使用原始图片细节",
+      "en": "Use original image detail",
+      "type": "bool"
+    },
+    "disabledPluginIds": {
+      "section": "tools",
+      "zh": "本轮禁用的插件 ID",
+      "en": "Disabled plugin IDs",
+      "type": "list",
+      "limit": 64
+    },
+    "agents.enabled": {
+      "section": "agents",
+      "zh": "子智能体工具",
+      "en": "Subagent tools",
+      "type": "disable",
+      "hintZh": "仅对支持此开关的运行模式生效。",
+      "hintEn": "Only applies to agent backends that honor this switch."
+    },
+    "agents.default_subagent_model": {
+      "section": "agents",
+      "zh": "默认子智能体模型",
+      "en": "Default subagent model",
+      "type": "text",
+      "limit": 256
+    },
+    "agents.default_subagent_reasoning_effort": {
+      "section": "agents",
+      "zh": "子智能体推理强度",
+      "en": "Subagent effort",
+      "type": "enum",
+      "choices": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
+    },
+    "agents.max_depth": {
+      "section": "agents",
+      "zh": "最大嵌套深度（V1）",
+      "en": "Maximum depth (V1)",
+      "type": "int",
+      "min": 0,
+      "max": 32
+    },
+    "agents.max_concurrent_threads_per_session": {
+      "section": "agents",
+      "zh": "会话子线程上限",
+      "en": "Concurrent subagent threads",
+      "type": "int",
+      "min": 1,
+      "max": 64
+    },
+    "agents.interrupt_message": {
+      "section": "agents",
+      "zh": "记录中断消息",
+      "en": "Record interrupt messages",
+      "type": "bool"
+    },
+    "outputSchema": {
+      "section": "output",
+      "zh": "结构化回答 · JSON Schema",
+      "en": "Structured answer · JSON Schema",
+      "type": "schema",
+      "limit": 16384,
+      "hintZh": "填写 JSON 对象。模型必须支持结构化输出。",
+      "hintEn": "Enter a JSON object. Requires a model with structured output support."
+    }
+  },
+  "claude": {
+    "appendSystemPrompt": {
+      "section": "instructions",
+      "zh": "追加系统提示词",
+      "en": "Append system prompt",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "追加到 Claude Code 的系统提示词末尾。",
+      "hintEn": "Appends to the Claude Code system prompt.",
+      "native": "--append-system-prompt"
+    },
+    "systemPrompt": {
+      "section": "instructions",
+      "zh": "系统提示词 · 替换",
+      "en": "System prompt · replace",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "替换默认系统提示词，会移除默认的编程指导。",
+      "hintEn": "Replaces the default prompt including its built-in coding guidance.",
+      "native": "--system-prompt"
+    },
+    "systemPromptSnapshot": {
+      "section": "instructions",
+      "zh": "系统提示词快照",
+      "en": "System prompt snapshot",
+      "type": "enum",
+      "choices": [
+        "off",
+        "on"
+      ],
+      "hintZh": "配置后默认每次启动重建。开启会复用首次快照，修改可能不会立即生效。",
+      "hintEn": "By default rebuild on launch when configured. On can reuse the original prompt after edits.",
+      "native": "--system-prompt-snapshot"
+    },
+    "excludeDynamicSystemPromptSections": {
+      "section": "instructions",
+      "zh": "将动态环境移出系统提示词",
+      "en": "Move dynamic context out of the system prompt",
+      "type": "enable",
+      "native": "--exclude-dynamic-system-prompt-sections"
+    },
+    "promptPrefix": {
+      "section": "instructions",
+      "zh": "每轮前置指令",
+      "en": "Turn prefix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在每轮用户消息前，无法覆盖服务端系统提示词。",
+      "hintEn": "Prepended to the user message each turn. Cannot override the provider’s system prompt.",
+      "native": "Chobits · prefix"
+    },
+    "promptSuffix": {
+      "section": "instructions",
+      "zh": "每轮补充指令",
+      "en": "Turn suffix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在本轮用户消息末尾，适合约定回复格式。",
+      "hintEn": "Appended to each user message, for example to specify a reply format.",
+      "native": "Chobits · suffix"
+    },
+    "language": {
+      "section": "model",
+      "zh": "回答语言",
+      "en": "Response language",
+      "type": "text",
+      "limit": 100
+    },
+    "outputStyle": {
+      "section": "model",
+      "zh": "输出风格",
+      "en": "Output style",
+      "type": "enum",
+      "choices": [
+        "default",
+        "Proactive",
+        "Explanatory",
+        "Learning"
+      ]
+    },
+    "fallbackModel": {
+      "section": "model",
+      "zh": "备用模型（按顺序）",
+      "en": "Fallback models in order",
+      "type": "list",
+      "limit": 3
+    },
+    "teammateDefaultModel": {
+      "section": "model",
+      "zh": "队友默认模型",
+      "en": "Default teammate model",
+      "type": "text",
+      "limit": 256
+    },
+    "alwaysThinkingEnabled": {
+      "section": "model",
+      "zh": "扩展思考",
+      "en": "Extended thinking",
+      "type": "bool"
+    },
+    "showThinkingSummaries": {
+      "section": "model",
+      "zh": "显示思考摘要",
+      "en": "Show thinking summaries",
+      "type": "bool"
+    },
+    "fastMode": {
+      "section": "model",
+      "zh": "快速模式",
+      "en": "Fast mode",
+      "type": "disable",
+      "hintZh": "允许关闭运行器已启用的额外计费模式。",
+      "hintEn": "Turn off a worker’s extra-cost mode."
+    },
+    "autoCompactEnabled": {
+      "section": "context",
+      "zh": "自动压缩",
+      "en": "Automatic compaction",
+      "type": "bool"
+    },
+    "autocompact": {
+      "section": "context",
+      "zh": "压缩窗口（Token）",
+      "en": "Compaction window (tokens)",
+      "type": "int",
+      "min": 100000,
+      "max": 100000000,
+      "hintZh": "留空使用默认窗口。",
+      "hintEn": "Leave blank for the default window.",
+      "native": "--autocompact"
+    },
+    "autoMemoryEnabled": {
+      "section": "context",
+      "zh": "自动记忆",
+      "en": "Automatic memory",
+      "type": "disable"
+    },
+    "fileCheckpointingEnabled": {
+      "section": "context",
+      "zh": "文件检查点",
+      "en": "File checkpoints",
+      "type": "bool"
+    },
+    "respectGitignore": {
+      "section": "context",
+      "zh": "尊重 .gitignore",
+      "en": "Respect .gitignore",
+      "type": "bool"
+    },
+    "claudeMdExcludes": {
+      "section": "context",
+      "zh": "排除 CLAUDE.md 的路径模式",
+      "en": "CLAUDE.md exclusion patterns",
+      "type": "list",
+      "limit": 32,
+      "hintZh": "使用绝对路径匹配规则。组织策略仍然生效。",
+      "hintEn": "Use absolute path globs. Managed policy still applies."
+    },
+    "permissions.deny": {
+      "section": "tools",
+      "zh": "拒绝工具规则",
+      "en": "Deny tool rules",
+      "type": "list",
+      "limit": 64,
+      "hintZh": "例如 Bash(git push *)。仅可收紧权限。",
+      "hintEn": "For example Bash(git push *). Only narrows permissions."
+    },
+    "disableBundledSkills": {
+      "section": "tools",
+      "zh": "禁用内置技能",
+      "en": "Disable bundled skills",
+      "type": "enable"
+    },
+    "disableSkillShellExecution": {
+      "section": "tools",
+      "zh": "阻止技能内联 Shell",
+      "en": "Block inline skill shell commands",
+      "type": "enable"
+    },
+    "disableWorkflows": {
+      "section": "tools",
+      "zh": "禁用工作流",
+      "en": "Disable workflows",
+      "type": "enable"
+    },
+    "skillListingMaxDescChars": {
+      "section": "tools",
+      "zh": "单条技能描述字符上限",
+      "en": "Skill description characters",
+      "type": "int",
+      "min": 1,
+      "max": 100000
+    },
+    "skillBudgetPercent": {
+      "section": "tools",
+      "zh": "技能目录占上下文（%）",
+      "en": "Skill listing context (%)",
+      "type": "int",
+      "min": 1,
+      "max": 100,
+      "native": "skillListingBudgetFraction"
+    },
+    "includeGitInstructions": {
+      "section": "git",
+      "zh": "注入 Git 与 PR 指导",
+      "en": "Include Git and PR instructions",
+      "type": "bool"
+    },
+    "attribution.commit": {
+      "section": "git",
+      "zh": "提交署名",
+      "en": "Commit attribution",
+      "type": "text",
+      "limit": 1000
+    },
+    "attribution.pr": {
+      "section": "git",
+      "zh": "PR 署名",
+      "en": "PR attribution",
+      "type": "text",
+      "limit": 1000
+    },
+    "attribution.sessionUrl": {
+      "section": "git",
+      "zh": "署名包含会话链接",
+      "en": "Include session link in attribution",
+      "type": "disable"
+    },
+    "verbose": {
+      "section": "peripheral",
+      "zh": "详细终端输出",
+      "en": "Verbose terminal output",
+      "type": "bool"
+    },
+    "prefersReducedMotion": {
+      "section": "peripheral",
+      "zh": "减少动画",
+      "en": "Reduce motion",
+      "type": "bool"
+    },
+    "showTurnDuration": {
+      "section": "peripheral",
+      "zh": "显示耗时",
+      "en": "Show turn duration",
+      "type": "bool"
+    },
+    "showClearContextOnPlanAccept": {
+      "section": "peripheral",
+      "zh": "接受计划时显示清理上下文",
+      "en": "Offer context clearing on plan acceptance",
+      "type": "bool"
+    },
+    "syntaxHighlightingDisabled": {
+      "section": "peripheral",
+      "zh": "关闭语法高亮",
+      "en": "Disable syntax highlighting",
+      "type": "bool"
+    },
+    "terminalProgressBarEnabled": {
+      "section": "peripheral",
+      "zh": "终端进度条",
+      "en": "Terminal progress bar",
+      "type": "bool"
+    },
+    "autoScrollEnabled": {
+      "section": "peripheral",
+      "zh": "自动滚动",
+      "en": "Automatic scrolling",
+      "type": "bool"
+    },
+    "awaySummaryEnabled": {
+      "section": "peripheral",
+      "zh": "离开摘要",
+      "en": "Away summary",
+      "type": "bool"
+    },
+    "spinnerTipsEnabled": {
+      "section": "peripheral",
+      "zh": "加载提示",
+      "en": "Spinner tips",
+      "type": "bool"
+    },
+    "agent": {
+      "section": "model",
+      "zh": "主智能体名称",
+      "en": "Main agent name",
+      "type": "text",
+      "limit": 128,
+      "hintZh": "使用运行器已安装的智能体。其提示词、模型和工具选择会影响当前会话。",
+      "hintEn": "A worker-installed agent may supply its own instructions, model and tools."
+    },
+    "maxEffortLevel": {
+      "section": "model",
+      "zh": "客户端推理强度上限",
+      "en": "Client effort ceiling",
+      "type": "enum",
+      "choices": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "promptCacheTtl": {
+      "section": "model",
+      "zh": "对话缓存时间",
+      "en": "Conversation cache lifetime",
+      "type": "enum",
+      "choices": [
+        "5m",
+        "1h"
+      ],
+      "hintZh": "长缓存可能增加写入费用。",
+      "hintEn": "Long-lived cache writes may cost more."
+    },
+    "subagentPromptCacheTtl": {
+      "section": "model",
+      "zh": "子任务缓存时间",
+      "en": "Subagent cache lifetime",
+      "type": "enum",
+      "choices": [
+        "5m",
+        "1h"
+      ],
+      "hintZh": "长缓存可能增加写入费用。",
+      "hintEn": "Long-lived cache writes may cost more."
+    },
+    "idleCompaction": {
+      "section": "context",
+      "zh": "空闲时压缩",
+      "en": "Compact when idle",
+      "type": "bool"
+    },
+    "precomputeCompactionEnabled": {
+      "section": "context",
+      "zh": "后台预压缩",
+      "en": "Precompute compaction",
+      "type": "bool"
+    },
+    "bashOutputMaxChars": {
+      "section": "context",
+      "zh": "终端内联输出字符上限",
+      "en": "Inline shell output characters",
+      "type": "int",
+      "min": 4000,
+      "max": 128000
+    },
+    "autoContinueAtUsageLimit": {
+      "section": "context",
+      "zh": "额度恢复后自动继续",
+      "en": "Continue after a usage limit",
+      "type": "disable"
+    },
+    "workflowKeywordTriggerEnabled": {
+      "section": "tools",
+      "zh": "关键词触发工作流",
+      "en": "Workflow keyword trigger",
+      "type": "disable"
+    },
+    "permissions.blockReadsOutsideWorkingDirectories": {
+      "section": "tools",
+      "zh": "阻止文件工具读取工作区外文件",
+      "en": "Block file-tool reads outside working directories",
+      "type": "enable"
+    },
+    "permissions.blockWritesOutsideWorkingDirectories": {
+      "section": "tools",
+      "zh": "阻止文件工具写入工作区外文件",
+      "en": "Block file-tool writes outside working directories",
+      "type": "enable"
+    },
+    "permissions.denyInsteadOfPrompting": {
+      "section": "tools",
+      "zh": "拒绝需审批的工具操作",
+      "en": "Deny tools requiring approval",
+      "type": "enable"
+    },
+    "sandbox.enabled": {
+      "section": "sandbox",
+      "zh": "启用 Claude Shell 沙箱",
+      "en": "Enable Claude shell sandbox",
+      "type": "enable",
+      "hintZh": "需要运行器支持。与 Chobits 的外层沙箱同时生效。",
+      "hintEn": "Requires host support and runs inside the Chobits sandbox."
+    },
+    "sandbox.failIfUnavailable": {
+      "section": "sandbox",
+      "zh": "沙箱不可用时停止",
+      "en": "Fail if sandbox unavailable",
+      "type": "enable"
+    },
+    "sandbox.allowUnsandboxedCommands": {
+      "section": "sandbox",
+      "zh": "在沙箱外运行命令",
+      "en": "Unsandboxed commands",
+      "type": "disable"
+    },
+    "sandbox.filesystem.denyRead": {
+      "section": "sandbox",
+      "zh": "禁止读取路径",
+      "en": "Deny reads",
+      "type": "list",
+      "limit": 64,
+      "hintZh": "仅在 Claude Shell 沙箱中生效。",
+      "hintEn": "Applies inside Claude’s shell sandbox."
+    },
+    "sandbox.filesystem.denyWrite": {
+      "section": "sandbox",
+      "zh": "禁止写入路径",
+      "en": "Deny writes",
+      "type": "list",
+      "limit": 64,
+      "hintZh": "仅在 Claude Shell 沙箱中生效。",
+      "hintEn": "Applies inside Claude’s shell sandbox."
+    },
+    "sandbox.network.deniedDomains": {
+      "section": "sandbox",
+      "zh": "阻止访问域名",
+      "en": "Blocked domains",
+      "type": "list",
+      "limit": 64,
+      "hintZh": "仅在 Claude Shell 沙箱中生效。",
+      "hintEn": "Applies inside Claude’s shell sandbox."
+    },
+    "timeZone": {
+      "section": "peripheral",
+      "zh": "界面时区",
+      "en": "Display timezone",
+      "type": "text",
+      "limit": 80
+    },
+    "timeFormat": {
+      "section": "peripheral",
+      "zh": "时间表示",
+      "en": "Clock format",
+      "type": "enum",
+      "choices": [
+        "auto",
+        "12-hour",
+        "24-hour",
+        "24-hour-utc"
+      ]
+    },
+    "maxProseWidth": {
+      "section": "peripheral",
+      "zh": "正文最大列数",
+      "en": "Maximum prose columns",
+      "type": "int",
+      "min": 40,
+      "max": 500
+    },
+    "promptSuggestionEnabled": {
+      "section": "peripheral",
+      "zh": "下一轮建议",
+      "en": "Prompt suggestions",
+      "type": "bool"
+    },
+    "bashEditDiffEnabled": {
+      "section": "peripheral",
+      "zh": "显示 Shell 编辑差异",
+      "en": "Show shell edit diffs",
+      "type": "bool"
+    }
+  },
+  "agy": {
+    "promptPrefix": {
+      "section": "instructions",
+      "zh": "每轮前置指令",
+      "en": "Turn prefix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在每轮用户消息前，无法覆盖服务端系统提示词。",
+      "hintEn": "Prepended to the user message each turn. Cannot override the provider’s system prompt.",
+      "native": "Chobits · prefix"
+    },
+    "promptSuffix": {
+      "section": "instructions",
+      "zh": "每轮补充指令",
+      "en": "Turn suffix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在本轮用户消息末尾，适合约定回复格式。",
+      "hintEn": "Appended to each user message, for example to specify a reply format.",
+      "native": "Chobits · suffix"
+    },
+    "requireApproval": {
+      "section": "execution",
+      "zh": "取消自动跳过审批",
+      "en": "Remove approval bypass",
+      "type": "enable",
+      "hintZh": "移除自动批准参数。无交互模式下需审批的操作可能被拒绝。",
+      "hintEn": "Removes the automatic approval flag. Headless actions may be denied."
+    },
+    "serverMode": {
+      "section": "execution",
+      "zh": "语言服务器",
+      "en": "Language server",
+      "type": "enum",
+      "choices": [
+        "embedded",
+        "shared"
+      ],
+      "hintZh": "embedded 使用独立进程，shared 要求已有共享服务。",
+      "hintEn": "Embedded runs locally. Shared requires a running server."
+    },
+    "artifactReviewPolicy": {
+      "section": "execution",
+      "zh": "产物审核策略",
+      "en": "Artifact review",
+      "type": "enum",
+      "choices": [
+        "asks-for-review",
+        "agent-decides"
+      ],
+      "hintZh": "无交互运行时可能等待到超时。",
+      "hintEn": "Review can wait until timeout in headless mode."
+    },
+    "allowNonWorkspaceAccess": {
+      "section": "execution",
+      "zh": "工作区外访问",
+      "en": "Access outside workspace",
+      "type": "disable"
+    },
+    "useG1Credits": {
+      "section": "execution",
+      "zh": "用额外积分续用",
+      "en": "Use extra credits",
+      "type": "disable"
+    },
+    "orchestrator.planner": {
+      "section": "agents",
+      "zh": "规划模型",
+      "en": "Orchestrator planner",
+      "type": "text",
+      "limit": 256
+    },
+    "orchestrator.executor": {
+      "section": "agents",
+      "zh": "执行模型",
+      "en": "Orchestrator executor",
+      "type": "text",
+      "limit": 256
+    },
+    "jsonSchema": {
+      "section": "output",
+      "zh": "最终结果 · JSON Schema",
+      "en": "Final result · JSON Schema",
+      "type": "schema",
+      "limit": 16384,
+      "hintZh": "仅影响最终结果，保留事件流。",
+      "hintEn": "Applies to the final result only, preserving streamed events.",
+      "native": "--json-schema"
+    },
+    "verbosity": {
+      "section": "output",
+      "zh": "CLI 显示详略",
+      "en": "CLI display detail",
+      "type": "enum",
+      "choices": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "hintZh": "仅影响 CLI 呈现，流式输出可能忽略。",
+      "hintEn": "A display setting that the streaming CLI may ignore."
+    }
+  },
+  "meka": {
+    "promptPrefix": {
+      "section": "instructions",
+      "zh": "每轮前置指令",
+      "en": "Turn prefix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在每轮用户消息前，无法覆盖服务端系统提示词。",
+      "hintEn": "Prepended to the user message each turn. Cannot override the provider’s system prompt.",
+      "native": "Chobits · prefix"
+    },
+    "promptSuffix": {
+      "section": "instructions",
+      "zh": "每轮补充指令",
+      "en": "Turn suffix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在本轮用户消息末尾，适合约定回复格式。",
+      "hintEn": "Appended to each user message, for example to specify a reply format.",
+      "native": "Chobits · suffix"
+    },
+    "title": {
+      "section": "session",
+      "zh": "会话标题",
+      "en": "Session title",
+      "type": "text",
+      "limit": 200,
+      "hintZh": "新建和恢复时同步。留空时不修改现有标题。",
+      "hintEn": "Synced on create and resume. Blank leaves an existing title unchanged."
+    },
+    "pinned": {
+      "section": "session",
+      "zh": "置顶并保留会话",
+      "en": "Pin and retain session",
+      "type": "bool",
+      "hintZh": "置顶后可免于自动清理，直到取消置顶。",
+      "hintEn": "Pinned sessions are exempt from retention cleanup until unpinned."
+    },
+    "clearProject": {
+      "section": "session",
+      "zh": "解除项目绑定",
+      "en": "Detach project",
+      "type": "enable",
+      "hintZh": "发送空项目名，从下一轮起解除已有记忆项目绑定。",
+      "hintEn": "Send an empty project name to detach the current memory scope."
+    },
+    "preflightTimeoutSeconds": {
+      "section": "session",
+      "zh": "会话请求超时（秒）",
+      "en": "Session request timeout (seconds)",
+      "type": "int",
+      "min": 1,
+      "max": 300
+    },
+    "cancelTimeoutSeconds": {
+      "section": "session",
+      "zh": "取消请求超时（秒）",
+      "en": "Cancel request timeout (seconds)",
+      "type": "int",
+      "min": 1,
+      "max": 60
+    }
+  },
+  "omp": {
+    "systemPrompt": {
+      "section": "instructions",
+      "zh": "系统提示词 · 替换",
+      "en": "System prompt · replace",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "替换 Oh My Pi 默认系统提示词（通过私有临时文件传入 --system-prompt）。",
+      "hintEn": "Replaces the default Oh My Pi system prompt via a private --system-prompt file.",
+      "native": "--system-prompt"
+    },
+    "appendSystemPrompt": {
+      "section": "instructions",
+      "zh": "追加系统提示词",
+      "en": "Append system prompt",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "追加到 Oh My Pi 系统提示词末尾（通过私有临时文件传入 --append-system-prompt）。",
+      "hintEn": "Appends to the Oh My Pi system prompt via a private --append-system-prompt file.",
+      "native": "--append-system-prompt"
+    },
+    "promptPrefix": {
+      "section": "instructions",
+      "zh": "每轮前置指令",
+      "en": "Turn prefix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在每轮用户消息前，无法覆盖服务端系统提示词。",
+      "hintEn": "Prepended to the user message each turn. Cannot override the provider’s system prompt.",
+      "native": "Chobits · prefix"
+    },
+    "promptSuffix": {
+      "section": "instructions",
+      "zh": "每轮补充指令",
+      "en": "Turn suffix",
+      "type": "prompt",
+      "limit": 32768,
+      "hintZh": "放在本轮用户消息末尾，适合约定回复格式。",
+      "hintEn": "Appended to each user message, for example to specify a reply format.",
+      "native": "Chobits · suffix"
+    },
+    "disableSkills": {
+      "section": "tools",
+      "zh": "禁用技能（--no-skills）",
+      "en": "Disable skills (--no-skills)",
+      "type": "enable",
+      "native": "--no-skills"
+    },
+    "disableRules": {
+      "section": "tools",
+      "zh": "禁用规则加载（--no-rules）",
+      "en": "Disable rules (--no-rules)",
+      "type": "enable",
+      "native": "--no-rules"
+    },
+    "disableExtensions": {
+      "section": "tools",
+      "zh": "禁用扩展（--no-extensions）",
+      "en": "Disable extensions (--no-extensions)",
+      "type": "enable",
+      "native": "--no-extensions"
+    },
+    "noLsp": {
+      "section": "tools",
+      "zh": "禁用 LSP 集成（--no-lsp）",
+      "en": "Disable LSP (--no-lsp)",
+      "type": "enable",
+      "native": "--no-lsp"
+    },
+    "timeoutSeconds": {
+      "section": "session",
+      "zh": "单次任务超时（秒）",
+      "en": "Turn timeout (seconds)",
+      "type": "int",
+      "min": 1,
+      "max": 86400,
+      "hintZh": "1 至 86400，留空不设额外超时。",
+      "hintEn": "1 to 86400, leave empty for no extra turn timeout."
+    }
+  }
+}

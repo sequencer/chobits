@@ -840,6 +840,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 }),
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -1243,6 +1244,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 }),
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -1271,6 +1273,7 @@ async fn e2e_studio_thread_context_cap_lazy_holds_participant_eviction_and_hop_d
                 }),
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -1495,6 +1498,7 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
                 }),
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -1899,6 +1903,7 @@ async fn e2e_studio_name_at_site_mention_wakes_agent_and_ignores_emails() {
                 initial_policy: None,
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -2007,6 +2012,7 @@ async fn e2e_studio_worker_status_events_stream_and_settle() {
                 initial_policy: None,
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -2426,6 +2432,7 @@ async fn e2e_zero_config_auto_summary_reuses_active_session_agent_via_btw() {
                 initial_policy: None,
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -2758,6 +2765,7 @@ async fn e2e_cronjobs_and_url_polling_cover_cron_conditional_etag_json_match_and
                 initial_policy: None,
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -3260,6 +3268,7 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .spawn_studio_agent(
             &alice,
             chobits::federation::studio_store::SpawnAgentReq {
+                harness_config: None,
                 name: Some("coder".into()),
                 display_name: Some("Coder".into()),
                 worker_address: worker_addr.as_canonical(),
@@ -3665,6 +3674,7 @@ async fn e2e_split_post_secret_join_at_start_and_agent_pull_uri_rewrite() {
                 worker_address: worker_addr.as_canonical(),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
                 initial_policy: Some(AgentPolicyRule {
@@ -3865,6 +3875,7 @@ async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
                 worker_address: worker_addr.as_canonical(),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
                 initial_policy: Some(AgentPolicyRule {
@@ -4096,6 +4107,7 @@ async fn e2e_thread_fuse_btw_review_revise_commit_and_folded_isolation() {
             worker_address: w,
             model: None,
             reasoning_effort: None,
+            harness_config: None,
             sandbox_mode: Some("workspace-write".into()),
             origin_thread_id: None,
             initial_policy: Some(AgentPolicyRule {
@@ -4501,6 +4513,7 @@ async fn e2e_fuse_hardening_delayed_admission_discard_race_overlap_and_uri_redac
                 worker_address: worker_addr.as_canonical(),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
                 initial_policy: Some(AgentPolicyRule {
@@ -4963,6 +4976,7 @@ async fn e2e_session_lost_resets_thread_cursor_and_redelivers_history() {
                 worker_address: worker_addr.as_canonical(),
                 model: None,
                 reasoning_effort: None,
+                harness_config: None,
                 sandbox_mode: Some("workspace-write".into()),
                 origin_thread_id: None,
                 initial_policy: Some(AgentPolicyRule {

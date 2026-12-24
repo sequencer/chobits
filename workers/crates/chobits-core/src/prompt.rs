@@ -970,6 +970,7 @@ mod tests {
             },
             lease_expires_at: String::new(),
             account_slot_id: None,
+            harness_config: None,
         }
     }
 

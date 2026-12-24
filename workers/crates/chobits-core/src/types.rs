@@ -83,6 +83,53 @@ pub fn serialized_utf8_json_bytes<T: Serialize>(obj: &T) -> usize {
     encode_checkpoint_json(obj).len()
 }
 
+/// Split a newline-delimited setting value into trimmed non-empty entries.
+pub fn setting_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Build nested CLI settings JSON strictly from fixed allowlisted dotted paths.
+pub fn build_native_settings(
+    advanced: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    list_keys: &[&str],
+) -> serde_json::Map<String, Value> {
+    let mut root = serde_json::Map::new();
+    for &key in allowed {
+        let Some(raw_val) = advanced.get(key) else {
+            continue;
+        };
+        let converted = if list_keys.contains(&key) {
+            if let Some(s) = raw_val.as_str() {
+                Value::Array(setting_lines(s).into_iter().map(Value::String).collect())
+            } else {
+                raw_val.clone()
+            }
+        } else {
+            raw_val.clone()
+        };
+        let parts: Vec<&str> = key.split('.').collect();
+        let mut cursor = &mut root;
+        for part in &parts[..parts.len() - 1] {
+            let entry = cursor
+                .entry((*part).to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !entry.is_object() {
+                *entry = Value::Object(serde_json::Map::new());
+            }
+            cursor = entry.as_object_mut().expect("object inserted above");
+        }
+        if let Some(leaf) = parts.last() {
+            cursor.insert((*leaf).to_owned(), converted);
+        }
+    }
+    root
+}
+
 pub fn utc_now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
@@ -421,6 +468,8 @@ pub struct ClaimedTurn {
     pub origin_message_id: String,
     #[serde(default)]
     pub input_snapshot: InputSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_config: Option<Value>,
     #[serde(default)]
     pub harness_binding: HarnessBinding,
     #[serde(default)]

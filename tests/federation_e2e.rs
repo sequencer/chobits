@@ -356,6 +356,7 @@ async fn spawn_agent_via_engine(
                 initial_policy: None,
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -1786,6 +1787,7 @@ async fn e2e_execution_metadata_authority_revalidation_and_policy_versions() {
                 }),
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
@@ -2423,6 +2425,7 @@ async fn e2e_inbound_acls_one_hop_shares_causal_holds_and_checkpoint_artifacts()
                 }),
                 account_slot_id: None,
                 sponsored_by: None,
+                harness_config: None,
             },
             None,
         )
