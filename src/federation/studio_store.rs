@@ -12807,6 +12807,8 @@ impl FederationEngine {
         };
 
         let is_admin = self.is_site_admin_async(viewer).await?;
+        // Holds cluster on few threads: check access once per thread, without hydrating timelines.
+        let mut readable: HashMap<String, bool> = HashMap::new();
         let mut out = Vec::new();
         for r in rows {
             let thread_id_opt: Option<String> = r.get(13);
@@ -12820,13 +12822,19 @@ impl FederationEngine {
                     .is_ok_and(|a| same_account_id(&a, &viewer.address) || viewer.address.matches_acl_pattern(app))
             });
             if let Some(ref tid) = thread_id_opt {
-                if let Ok(thread) = self.hydrate_thread(tid).await {
-                    let (can_read, _, _) = self.check_thread_access(&thread, viewer).await?;
-                    if !can_read && !is_approver && !is_admin {
+                if !is_approver && !is_admin {
+                    let can_read = match readable.get(tid) {
+                        Some(&known) => known,
+                        None => {
+                            let access = self.studio_read_access(viewer, Some(tid), None).await?;
+                            let can_read = access.thread_exists && access.can_read;
+                            readable.insert(tid.clone(), can_read);
+                            can_read
+                        }
+                    };
+                    if !can_read {
                         continue;
                     }
-                } else if !is_approver && !is_admin {
-                    continue;
                 }
             } else if !is_approver && !is_admin {
                 continue;
