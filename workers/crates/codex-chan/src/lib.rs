@@ -33,7 +33,8 @@ pub const HANDSHAKE_TIMEOUT_SECS: f64 = 30.0;
 pub const CANCEL_GRACE_SECS: f64 = 2.0;
 const LOGIN_STATUS_TIMEOUT_SECS: f64 = 15.0;
 const MAX_STDERR_TAIL_LINES: usize = 32;
-const MAX_PIPE_LINE_BYTES: usize = chobits_core::MAX_FRAME_LINE_BYTES;
+const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDERR_LINE_BYTES: usize = chobits_core::MAX_FRAME_LINE_BYTES;
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(100);
 
 const MISSING_SESSION_PHRASES: &[&str] = &[
@@ -570,8 +571,8 @@ impl CodexAppServerProcess {
                     inner.on_stderr_line(line);
                 }
             })),
-            MAX_PIPE_LINE_BYTES,
-            MAX_PIPE_LINE_BYTES,
+            MAX_RPC_LINE_BYTES,
+            MAX_STDERR_LINE_BYTES,
         );
 
         Self { inner }
@@ -834,8 +835,18 @@ impl ProcessInner {
         if line.trim().is_empty() {
             return;
         }
-        if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
-            let _ = self.msg_tx.send(Some(parsed));
+        match serde_json::from_str::<Value>(&line) {
+            Ok(parsed @ Value::Object(_)) => {
+                let _ = self.msg_tx.send(Some(parsed));
+            }
+            Err(_) if line.len() >= MAX_RPC_LINE_BYTES => {
+                self.on_stderr_line(format!(
+                    "Codex app-server JSON-RPC line exceeded {} bytes and was truncated",
+                    MAX_RPC_LINE_BYTES
+                ));
+                let _ = self.msg_tx.send(None);
+            }
+            _ => {}
         }
     }
 
@@ -1382,8 +1393,8 @@ impl CodexWorkerAdapter {
             Some(Box::new(move |line| {
                 lock_unpoisoned(&err_acc).push(line);
             })),
-            MAX_PIPE_LINE_BYTES,
-            MAX_PIPE_LINE_BYTES,
+            MAX_RPC_LINE_BYTES,
+            MAX_STDERR_LINE_BYTES,
         );
 
         let deadline = Instant::now() + Duration::from_secs_f64(LOGIN_STATUS_TIMEOUT_SECS);
@@ -1816,11 +1827,29 @@ impl HarnessAdapter for CodexWorkerAdapter {
                     let mut resume_params = thread_opts;
                     resume_params
                         .insert("threadId".to_owned(), Value::String(bound_sid.clone()));
-                    let res = match child.rpc(
+                    let mut resume_with_exclude = resume_params.clone();
+                    resume_with_exclude.insert("excludeTurns".to_owned(), Value::Bool(true));
+                    let rpc_res = match child.rpc(
                         "thread/resume",
-                        &Value::Object(resume_params),
+                        &Value::Object(resume_with_exclude),
                         handshake_timeout,
                     ) {
+                        Err(CodexRpcCallError::Rpc(ref err))
+                            if err.code == Some(-32602)
+                                || err
+                                    .to_string()
+                                    .to_ascii_lowercase()
+                                    .contains("excludeturns") =>
+                        {
+                            child.rpc(
+                                "thread/resume",
+                                &Value::Object(resume_params),
+                                handshake_timeout,
+                            )
+                        }
+                        other => other,
+                    };
+                    let res = match rpc_res {
                         Ok(val) => val,
                         Err(CodexRpcCallError::Rpc(err)) => {
                             cancelled_or_aborted = true;
@@ -4854,5 +4883,189 @@ for line in sys.stdin:
             last_rep.quota_hint.as_deref(),
             Some("5h: 70% left · 7d: 14% left")
         );
+    }
+
+    #[test]
+    fn test_codex_resume_exclude_turns_large_rpc_and_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = make_cfg(tmp.path(), "w-large");
+        let api = RecordingApi::new();
+        let seen_file = tmp.path().join("seen_resumes.jsonl");
+
+        let py_shebang = chobits_core::which("python3")
+            .map(|p| format!("#!{}", p.display()))
+            .unwrap_or_else(|| "#!/usr/bin/env python3".to_owned());
+        // 1. Verify excludeTurns=true is sent AND a >300 KiB single-line RPC response parses cleanly
+        //    while persisted raw_frames stay capped at MAX_FRAME_LINE_BYTES (256 KiB).
+        let fake_large = tmp.path().join("fake-codex-large");
+        fs::write(
+            &fake_large,
+            format!(
+                r#"{py_shebang}
+import json, sys
+seen_path = {seen:?}
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    m = json.loads(line)
+    meth = m.get("method")
+    rid = m.get("id")
+    if meth == "initialize":
+        send({{"id": rid, "result": {{}}}})
+    elif meth == "thread/resume":
+        with open(seen_path, "a") as f:
+            f.write(json.dumps(m.get("params", {{}})) + "\n")
+        # Return a >320 KiB single-line JSON-RPC result
+        send({{"id": rid, "result": {{"thread": {{"id": m["params"]["threadId"], "blob": "x" * 330000}}}}}})
+    elif meth == "turn/start":
+        tid = m["params"]["threadId"]
+        send({{"id": rid, "result": {{"turn": {{"id": "t-big"}}}}}})
+        send({{"method": "turn/started", "params": {{"threadId": tid, "turn": {{"id": "t-big"}}}}}})
+        send({{"method": "item/agentMessage/delta", "params": {{"threadId": tid, "turnId": "t-big", "delta": "large-ok"}}}})
+        send({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": "t-big", "status": "completed"}}}}}})
+"#,
+                seen = seen_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_large, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter_large = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_large.to_string_lossy().into_owned(),
+                "never",
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let turn_large = sample_claimed_turn(
+            "t-large",
+            "att-large",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "thr-large-1",
+            "codex",
+            "workspace-write",
+            json!({}),
+            None,
+            "resume big",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn_large,
+            adapter_large,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        let term = api.cps().last().unwrap().clone();
+        assert_eq!(term["state"], "completed");
+        assert_eq!(term["final_text"], "large-ok");
+        for cp in api.cps() {
+            if let Some(frames) = cp.get("raw_frames").and_then(Value::as_array) {
+                for f in frames {
+                    assert!(
+                        f.as_str().unwrap_or("").len() <= chobits_core::MAX_FRAME_LINE_BYTES,
+                        "raw frame must remain capped at 256 KiB"
+                    );
+                }
+            }
+        }
+        let seen_raw = fs::read_to_string(&seen_file).unwrap();
+        let first_params: Value = serde_json::from_str(seen_raw.lines().next().unwrap()).unwrap();
+        assert_eq!(first_params.get("excludeTurns"), Some(&json!(true)));
+
+        // 2. Verify -32602 on excludeTurns falls back cleanly to retrying without excludeTurns.
+        let seen_fb = tmp.path().join("seen_fallback.jsonl");
+        let fake_fb = tmp.path().join("fake-codex-fb");
+        fs::write(
+            &fake_fb,
+            format!(
+                r#"{py_shebang}
+import json, sys
+seen_path = {seen:?}
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    m = json.loads(line)
+    meth = m.get("method")
+    rid = m.get("id")
+    if meth == "initialize":
+        send({{"id": rid, "result": {{}}}})
+    elif meth == "thread/resume":
+        params = m.get("params", {{}})
+        with open(seen_path, "a") as f:
+            f.write(json.dumps(params) + "\n")
+        if "excludeTurns" in params:
+            send({{"id": rid, "error": {{"code": -32602, "message": "unknown field excludeTurns"}}}})
+        else:
+            send({{"id": rid, "result": {{"thread": {{"id": params["threadId"]}}}}}})
+    elif meth == "turn/start":
+        tid = m["params"]["threadId"]
+        send({{"id": rid, "result": {{"turn": {{"id": "t-fb"}}}}}})
+        send({{"method": "turn/started", "params": {{"threadId": tid, "turn": {{"id": "t-fb"}}}}}})
+        send({{"method": "item/agentMessage/delta", "params": {{"threadId": tid, "turnId": "t-fb", "delta": "fallback-ok"}}}})
+        send({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": "t-fb", "status": "completed"}}}}}})
+"#,
+                seen = seen_fb.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_fb, fs::Permissions::from_mode(0o755)).unwrap();
+
+        api.clear();
+        let adapter_fb = Arc::new(
+            CodexWorkerAdapter::new_with_mcp_env(
+                cfg.clone(),
+                fake_fb.to_string_lossy().into_owned(),
+                "never",
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let turn_fb = sample_claimed_turn(
+            "t-fb",
+            "att-fb",
+            "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "thr-fb-1",
+            "codex",
+            "workspace-write",
+            json!({}),
+            None,
+            "resume old",
+        );
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn_fb,
+            adapter_fb,
+            None,
+            None,
+            Duration::from_millis(20),
+            default_cp_opts(),
+        )
+        .unwrap();
+        let term_fb = api.cps().last().unwrap().clone();
+        assert_eq!(term_fb["state"], "completed");
+        assert_eq!(term_fb["final_text"], "fallback-ok");
+        let fb_lines: Vec<Value> = fs::read_to_string(&seen_fb)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(fb_lines.len(), 2);
+        assert_eq!(fb_lines[0].get("excludeTurns"), Some(&json!(true)));
+        assert!(fb_lines[1].get("excludeTurns").is_none());
     }
 }

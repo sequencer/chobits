@@ -995,12 +995,13 @@ impl OmpRpcProcess {
             }
         });
 
+        const MAX_OMP_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
         let threads = stream_process_pipes(
             stdout,
             stderr,
             Some(on_stdout),
             Some(on_stderr),
-            MAX_FRAME_LINE_BYTES,
+            MAX_OMP_RPC_LINE_BYTES,
             MAX_FRAME_LINE_BYTES,
         );
         *lock_unpoisoned(&inner._reader_threads) = threads;
