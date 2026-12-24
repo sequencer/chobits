@@ -229,6 +229,8 @@ class LiveSite:
     ) -> subprocess.Popen[str]:
         cmd, base_env = resolve_worker_command(worker_bin_name)
         worker_state = self.state_dir / f"{worker_id}-state"
+        worker_home = self.state_dir / f"{worker_id}-home"
+        worker_home.mkdir(parents=True, exist_ok=True)
         worker_log = self.state_dir / f"{worker_id}.log"
 
         env = os.environ.copy()
@@ -244,6 +246,7 @@ class LiveSite:
         env.update(base_env)
         env.update(
             {
+                "HOME": str(worker_home),
                 "CHOBITS_SERVER_URL": self.worker_url,
                 "CHOBITS_WORKER_TOKEN": self.worker_token,
                 "CHOBITS_WORKER_ID": worker_id,
@@ -252,6 +255,9 @@ class LiveSite:
                 "CHOBITS_WORKSPACES_DIR": str(self.workspaces_dir),
                 "CHOBITS_SYSTEM_CONFIG_DIR": str(worker_state / "etc-chobits"),
                 "XDG_CONFIG_HOME": str(worker_state / "xdg-config"),
+                "XDG_DATA_HOME": str(worker_state / "xdg-data"),
+                "XDG_STATE_HOME": str(worker_state / "xdg-state"),
+                "XDG_CACHE_HOME": str(worker_state / "xdg-cache"),
                 "CHOBITS_POLL_INTERVAL_MS": "50",
                 "CHOBITS_HEARTBEAT_INTERVAL_MS": "500",
             }
