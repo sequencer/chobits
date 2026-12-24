@@ -2567,7 +2567,7 @@ mod tests {
     struct RecordingApi {
         checkpoints: Mutex<Vec<Value>>,
         balances: Mutex<Vec<BatchBalanceReportRequest>>,
-        snapshots: Mutex<Vec<LoginSnapshotPayload>>,
+        snapshots: Mutex<Vec<(String, LoginSnapshotPayload)>>,
         completions: Mutex<Vec<(String, LoginCompletePayload)>>,
         models: Mutex<Vec<HarnessModelsReportRequest>>,
         cancel_on_seq: Mutex<Option<u64>>,
@@ -2619,10 +2619,13 @@ mod tests {
 
         fn post_login_snapshot(
             &self,
-            _login_id: &str,
+            login_id: &str,
             payload: &LoginSnapshotPayload,
         ) -> Result<LoginSnapshotAck, WorkerError> {
-            self.snapshots.lock().unwrap().push(payload.clone());
+            self.snapshots
+                .lock()
+                .unwrap()
+                .push((login_id.to_owned(), payload.clone()));
             Ok(LoginSnapshotAck {
                 cancel_requested: false,
             })
@@ -2855,9 +2858,12 @@ sys.exit(1)
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let snaps = api.snapshots.lock().unwrap().clone();
-            if snaps.iter().any(|s| {
-                s.auth_url.as_deref()
-                    == Some("https://claude.ai/oauth/authorize?z-TestAlacrittyPtyChallengeToken12345")
+            if snaps.iter().any(|(id, s)| {
+                id == "22222222-3333-4444-8555-666666666666"
+                    && s.auth_url.as_deref()
+                        == Some(
+                            "https://claude.ai/oauth/authorize?z-TestAlacrittyPtyChallengeToken12345",
+                        )
                     && s.awaiting_code
             }) {
                 break;
@@ -2901,11 +2907,20 @@ sys.exit(1)
             provider: None,
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        while api.snapshots.lock().unwrap().len() < 2 && Instant::now() < deadline {
+        loop {
+            let snaps = api.snapshots.lock().unwrap().clone();
+            if snaps
+                .iter()
+                .any(|(id, s)| id == "33333333-4444-4555-8666-777777777777" && s.awaiting_code)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for second OAuth snapshot: {snaps:?}"
+            );
             thread::sleep(Duration::from_millis(20));
         }
-        // Wait until the second session is actively awaiting code
-        thread::sleep(Duration::from_millis(120));
         mgr.handle_command(WorkerAccountCommand::SubmitLoginCode {
             login_id: "33333333-4444-4555-8666-777777777777".to_owned(),
             code: Some("missingHashToken".to_owned()),
