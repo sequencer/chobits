@@ -46,6 +46,7 @@ export interface StudioApi {
   openProjectWiki(projectId: string, slug?: string): void; openThread(threadId: string, scrollToSeq?: number): void;
   setThreadFocusSeq(seq: number | null, options?: { replace?: boolean }): void;
   openSpawnAgentModal(originThreadId?: string | null): void; closeSpawnAgentModal(): void;
+  openAgentConfigModal(address: string): void; closeAgentConfigModal(): void;
   spawnAgent(input: SpawnAgentInput): Promise<{ identity?: Identity; error?: string }>;
   spawnAndOpenAgentProfile(anchorEl?: HTMLElement | null, options?: { originThreadId?: string | null; onSpawned?: (identity: Identity) => void }): Promise<{ identity?: Identity; error?: string }>;
   updateAgent(address: string, input: UpdateAgentInput): Promise<{ identity?: Identity; error?: string }>;
@@ -166,6 +167,7 @@ export interface StudioContextValue extends StudioApi {
   userThreadDraftsByViewer: Record<string, NewThreadDraft[]>;
   mailHolds: MailGateHold[]; mailGatePolicy: MailGatePolicy; identityPopover: IdentityPopoverState;
   directoryOpen: boolean; spawnAgentModalOpen: boolean; spawnAgentOriginThreadId: string | null;
+  agentConfigModalAddr: string | null;
   lastAgentRename: { fromAddress: string; toAddress: string; seq: number } | null;
   newThreadModalOpen: boolean; newThreadDefaultProjectId: string | null; newProjectModalOpen: boolean;
 

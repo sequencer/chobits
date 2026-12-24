@@ -2,10 +2,12 @@ import { memo, useId, useMemo } from 'react';
 import { InlineLoading, InlineNotification, Select, SelectItem, TextInput } from '@carbon/react';
 import { shallowEqual, useStudioSelector } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
+import { AgentHarnessFields } from '../../components/AgentHarnessFields';
 import { useSliceT } from '../../i18n';
 import { IDENTITY_MESSAGES } from '../../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
-import type { WorkerAccountSlot, WorkerResource } from '../../types/models';
+import { configFor } from '../../lib/agentHarness';
+import type { AgentHarnessConfig, WorkerAccountSlot, WorkerResource } from '../../types/models';
 import { getSupportedModelsForHarness, getThinkingEffortsForModel } from './newThreadIsland';
 import '../../styles/carbon-form-controls.scss';
 
@@ -47,6 +49,9 @@ export interface SpawnAgentFieldsProps {
   onReasoningEffortChange: (effort: string) => void;
   sandboxMode?: string;
   onSandboxModeChange?: (mode: string) => void;
+  /** Pass `onHarnessConfigChange` to render the full per-agent harness form. */
+  harnessConfig?: AgentHarnessConfig;
+  onHarnessConfigChange?: (value: AgentHarnessConfig | undefined) => void;
   error?: string | null;
 }
 
@@ -64,6 +69,8 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
   onReasoningEffortChange,
   sandboxMode = '',
   onSandboxModeChange,
+  harnessConfig,
+  onHarnessConfigChange,
   error,
 }: SpawnAgentFieldsProps) {
   const uid = useId();
@@ -113,6 +120,7 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
           onAccountSlotIdChange?.('');
           const nextW = workerResources.find((w) => w.address === e.target.value);
           if (nextW?.defaultModel) onModelChange(nextW.defaultModel);
+          onHarnessConfigChange?.(configFor(nextW));
         }}
       >
         {workerResources.map((w) => (
@@ -173,42 +181,70 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
         helperText={t('spawnAgentNameHint')}
       />
 
-      <div className="cb-spawn-two-col">
-        <div>
-          <TextInput
-            id={`${uid}-model`}
-            list={`${uid}-model-list`}
-            size="sm"
-            labelText={t('spawnAgentModelLabel')}
-            value={model}
-            disabled={supportedModels.length === 0}
-            onChange={(e) => onModelChange(e.target.value)}
-            placeholder={supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
-          />
-          <datalist id={`${uid}-model-list`}>
-            {supportedModels.map((opt) => (
-              <option key={opt.id} value={opt.id} label={opt.displayName ?? opt.id} />
-            ))}
-          </datalist>
-        </div>
-        {effortOptions.length > 0 && (
+      {onHarnessConfigChange ? (
+        <AgentHarnessFields
+          worker={selectedWorker} model={model} onModelChange={onModelChange}
+          reasoningEffort={reasoningEffort} onReasoningEffortChange={onReasoningEffortChange}
+          sandboxMode={sandboxMode} onSandboxModeChange={onSandboxModeChange}
+          harnessConfig={harnessConfig} onHarnessConfigChange={onHarnessConfigChange}
+        />
+      ) : (
+        <>
+          <div className="cb-spawn-two-col">
+            <div>
+              <TextInput
+                id={`${uid}-model`}
+                list={`${uid}-model-list`}
+                size="sm"
+                labelText={t('spawnAgentModelLabel')}
+                value={model}
+                disabled={supportedModels.length === 0}
+                onChange={(e) => onModelChange(e.target.value)}
+                placeholder={supportedModels[0]?.id ?? t('spawnAgentModelPlaceholder')}
+              />
+              <datalist id={`${uid}-model-list`}>
+                {supportedModels.map((opt) => (
+                  <option key={opt.id} value={opt.id} label={opt.displayName ?? opt.id} />
+                ))}
+              </datalist>
+            </div>
+            {effortOptions.length > 0 && (
+              <Select
+                id={`${uid}-effort`}
+                size="sm"
+                labelText={t('spawnAgentEffortLabel')}
+                value={reasoningEffort}
+                onChange={(e) => onReasoningEffortChange(e.target.value)}
+              >
+                <SelectItem value="" text={t('spawnAgentEffortDefault')} />
+                {effortOptions.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value} text={opt.value} />
+                ))}
+                {reasoningEffort && !effortOptions.some((o) => o.value === reasoningEffort) && (
+                  <SelectItem value={reasoningEffort} text={reasoningEffort} />
+                )}
+              </Select>
+            )}
+          </div>
+
           <Select
-            id={`${uid}-effort`}
+            id={`${uid}-permission`}
             size="sm"
-            labelText={t('spawnAgentEffortLabel')}
-            value={reasoningEffort}
-            onChange={(e) => onReasoningEffortChange(e.target.value)}
+            labelText={t('spawnAgentPermissionLabel')}
+            data-testid="agent-permission-select"
+            value={sandboxMode}
+            onChange={(e) => onSandboxModeChange?.(e.target.value)}
           >
-            <SelectItem value="" text={t('spawnAgentEffortDefault')} />
-            {effortOptions.map((opt) => (
-              <SelectItem key={opt.value} value={opt.value} text={opt.value} />
+            <SelectItem value="" text={t('spawnAgentPermissionDefault')} />
+            {SANDBOX_MODES.map(([val, key]) => (
+              <SelectItem key={val} value={val} text={t(key)} />
             ))}
-            {reasoningEffort && !effortOptions.some((o) => o.value === reasoningEffort) && (
-              <SelectItem value={reasoningEffort} text={reasoningEffort} />
+            {sandboxMode && !SANDBOX_MODES.some(([val]) => val === sandboxMode) && (
+              <SelectItem value={sandboxMode} text={sandboxMode} />
             )}
           </Select>
-        )}
-      </div>
+        </>
+      )}
       {supportedModels.length === 0 && (
         selectedWorker?.modelsLoading || matchingSlots.some((s) => s.health === 'loading') ? (
           <InlineLoading description={ti('workerModelsLoadingHint')} />
@@ -221,23 +257,6 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
           />
         )
       )}
-
-      <Select
-        id={`${uid}-permission`}
-        size="sm"
-        labelText={t('spawnAgentPermissionLabel')}
-        data-testid="agent-permission-select"
-        value={sandboxMode}
-        onChange={(e) => onSandboxModeChange?.(e.target.value)}
-      >
-        <SelectItem value="" text={t('spawnAgentPermissionDefault')} />
-        {SANDBOX_MODES.map(([val, key]) => (
-          <SelectItem key={val} value={val} text={t(key)} />
-        ))}
-        {sandboxMode && !SANDBOX_MODES.some(([val]) => val === sandboxMode) && (
-          <SelectItem value={sandboxMode} text={sandboxMode} />
-        )}
-      </Select>
 
       {error && <InlineNotification kind="error" lowContrast hideCloseButton title={error} />}
     </div>

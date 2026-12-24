@@ -41,9 +41,50 @@ export interface SiteInfo {
   status: 'online' | 'degraded' | 'offline';
 }
 
+export type AgentOption = string | number | boolean;
+
+export type AgentHarnessConfig =
+  | {
+      kind: 'codex';
+      advanced?: Record<string, AgentOption>;
+      webSearch?: string | null;
+      verbosity?: string | null;
+      summary?: string | null;
+      coldStart?: boolean;
+    }
+  | {
+      kind: 'claude';
+      advanced?: Record<string, AgentOption>;
+      disabledTools?: string[];
+      disableSkills?: boolean;
+      coldStart?: boolean;
+    }
+  | {
+      kind: 'agy';
+      advanced?: Record<string, AgentOption>;
+      agent?: string | null;
+      mode?: string | null;
+      timeoutSeconds?: number | null;
+      sandbox?: boolean;
+    }
+  | {
+      kind: 'omp';
+      advanced?: Record<string, AgentOption>;
+      disabledTools?: string[];
+      coldStart?: boolean;
+    }
+  | {
+      kind: 'meka';
+      advanced?: Record<string, AgentOption>;
+      profile?: string | null;
+      project?: string | null;
+      timeoutSeconds?: number | null;
+    };
+
 export interface Identity {
   address: string; name: string; site: string; kind: 'human' | 'agent'; displayName: string; role: string;
   harness?: string; model?: string; contextWindow?: number; sandboxMode?: string; reasoningEffort?: string;
+  harnessConfig?: AgentHarnessConfig;
   status: 'online' | 'idle' | 'busy' | 'offline' | 'archived';
   workerAddress?: string; accountSlotId?: string; workspaceId?: string; permissionPolicyVersion?: number;
   creator?: string; archived?: boolean; archivedAt?: string;
@@ -71,11 +112,13 @@ export interface ApprovalHistoryItem {
 export interface SpawnAgentInput {
   name?: string; displayName?: string; workerAddress: string; accountSlotId?: string;
   model?: string; reasoningEffort?: string; sandboxMode?: string; originThreadId?: string;
+  harnessConfig?: AgentHarnessConfig;
 }
 
 export interface UpdateAgentInput {
   name?: string; displayName?: string; workerAddress?: string;
   model?: string; reasoningEffort?: string; sandboxMode?: string;
+  harnessConfig?: AgentHarnessConfig | null;
 }
 
 export interface ProjectMember { address: string; permission: ProjectPermission; addedAt: string; }

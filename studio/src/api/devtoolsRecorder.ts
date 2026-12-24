@@ -113,11 +113,36 @@ export function clearDevtoolsCapture(): void {
 }
 registerSessionCleanup(clearDevtoolsCapture);
 
+function sanitizeRecordedPayload(value: unknown, depth = 0): unknown {
+  if (depth > 6 || value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeRecordedPayload(item, depth + 1));
+  }
+  const src = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (k === 'harnessConfig' && v && typeof v === 'object') {
+      const hc = v as Record<string, unknown>;
+      out[k] = {
+        ...hc,
+        ...(hc.advanced && typeof hc.advanced === 'object'
+          ? { advanced: '[redacted]' }
+          : {}),
+      };
+    } else {
+      out[k] = sanitizeRecordedPayload(v, depth + 1);
+    }
+  }
+  return out;
+}
+
 export function recordHttpStart(input: RecordHttpStartInput): number {
   const id = appendEntry((seqId, startedAtIso, timeShort) => ({
     id: seqId, kind: 'fetch', methodOrEvent: input.method.toUpperCase(), urlOrChannel: input.url,
     status: null, statusLabel: 'pending', ok: true, durationMs: null, sizeBytes: estimateBytes(input.requestBody),
-    startedAtIso, timeShort, requestHeaders: input.requestHeaders, requestBody: input.requestBody,
+    startedAtIso, timeShort, requestHeaders: input.requestHeaders, requestBody: sanitizeRecordedPayload(input.requestBody),
   }));
   if (id >= 0) pendingHttpTimers.set(id, nowPerf());
   return id;
@@ -126,7 +151,7 @@ export function recordHttpStart(input: RecordHttpStartInput): number {
 export function recordHttpSuccess(id: number, status: number, responseBody: unknown): void {
   finishHttp(id, (durationMs) => ({
     status, statusLabel: String(status), ok: status >= 200 && status < 400,
-    durationMs, sizeBytes: estimateBytes(responseBody), responseBody,
+    durationMs, sizeBytes: estimateBytes(responseBody), responseBody: sanitizeRecordedPayload(responseBody),
   }));
 }
 
@@ -141,7 +166,7 @@ export function recordSseFrame(eventType: string, rawData: string, parsedPayload
   appendEntry((id, startedAtIso, timeShort) => ({
     id, kind: 'sse', methodOrEvent: eventType || 'message', urlOrChannel: '/fed/v1/studio/events',
     status: 200, statusLabel: 'SSE', ok: true, durationMs: null, sizeBytes: rawData.length,
-    startedAtIso, timeShort, responseBody: parsedPayload ?? rawData,
+    startedAtIso, timeShort, responseBody: sanitizeRecordedPayload(parsedPayload ?? rawData),
   }));
 }
 

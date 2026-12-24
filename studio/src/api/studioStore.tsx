@@ -279,6 +279,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
   const [newThreadDefaultProjectId, setNewThreadDefaultProjectId] = useState<string | null>(null);
   const [spawnAgentModalOpen, setSpawnAgentModalOpen] = useState(false);
   const [spawnAgentOriginThreadId, setSpawnAgentOriginThreadId] = useState<string | null>(null);
+  const [agentConfigModalAddr, setAgentConfigModalAddr] = useState<string | null>(null);
   const [lastAgentRename, setLastAgentRename] = useState<{ fromAddress: string; toAddress: string; seq: number } | null>(null);
   const [newProjectModalOpen, setNewProjectModalOpenState] = useState(false);
 
@@ -627,6 +628,8 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       revokeSecretLease: (leaseId) => runCatch(async () => { const lease = await api.apiRevokeSecretLease(leaseId); refreshSecretsBg(); return { lease }; }),
 
       openUserSettings(section = 'general') { userNavigatedRef.current = true; setSettingsSection(section); setCenterView('settings'); setActiveProjectId(null); },
+      openAgentConfigModal(address) { setAgentConfigModalAddr(address); },
+      closeAgentConfigModal() { setAgentConfigModalAddr(null); },
       closeSpawnAgentModal() { setSpawnAgentModalOpen(false); setSpawnAgentOriginThreadId(null); },
       async spawnAgent(input) {
         const cur = latestRef.current;
@@ -1945,7 +1948,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     wikiDraftGroup, wikiDraftTitle, wikiDraftBody, userPinnedByViewer, userArchivedByViewer,
     archivedThreadsOpen, collapsedProjectsByViewer, userThreadDraftsByViewer, mailHolds,
     mailGatePolicy, identityPopover, directoryOpen, newThreadModalOpen, newThreadDefaultProjectId,
-    spawnAgentModalOpen, spawnAgentOriginThreadId, lastAgentRename, newProjectModalOpen,
+    spawnAgentModalOpen, spawnAgentOriginThreadId, agentConfigModalAddr, lastAgentRename, newProjectModalOpen,
     getIdentity, getProject, getThreadAccess, canViewProject, canTalkInProject, canManageProject, getProjectRole, canDeleteProject,
     canMoveThreadToProject, canPinThread, isThreadUserPinned, isThreadUserArchived,
     getVisibleProjects, getVisibleThreads, getPendingMailHoldsForThread, getVisiblePendingMailHolds,

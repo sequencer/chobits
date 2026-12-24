@@ -1,9 +1,10 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import { Button, InlineLoading, Layer, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
-import { Archive, Chat, Checkmark, ChevronDown, ChevronRight, Close, Copy, Save } from '@carbon/icons-react';
+import { Archive, Chat, Checkmark, ChevronDown, ChevronRight, Close, Copy, Save, SettingsAdjust } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
+import { countHarnessOverrides, hasCustomInstructions } from '../lib/agentHarness';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus, translateRoleLabel, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
@@ -56,7 +57,8 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
     }),
     shallowEqual,
   );
-  const { tc } = useI18n();
+  const { locale, tc } = useI18n();
+  const zh = locale === 'zh-CN';
   const t = useSliceT(IDENTITY_MESSAGES);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -202,6 +204,12 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                       {info.reasoningEffort && <>{' · '}{t('effortPrefix')} <code className="cb-modal-mono">{info.reasoningEffort}</code></>}
                       {info.slotRemainingPct !== undefined && <>{' · '}{t('workerAccountsRemainingPct', { pct: Math.max(0, Math.min(100, Math.round(info.slotRemainingPct))) })}</>}
                       {info.sandboxMode && <>{' · '}{t('permissionPrefix')} <code className="cb-modal-mono">{info.sandboxMode}</code></>}
+                      {countHarnessOverrides(info.harnessConfig) > 0 && (
+                        <div className="cb-dir-tag-row">
+                          <Tag size="sm" type="blue">{countHarnessOverrides(info.harnessConfig)} {zh ? '项自定义参数' : 'custom overrides'}</Tag>
+                          {hasCustomInstructions(info.harnessConfig) && <Tag size="sm" type="teal">{zh ? '自定义提示词' : 'Custom prompt'}</Tag>}
+                        </div>
+                      )}
                       {info.readinessState === 'unavailable' && (
                         <div className="cb-modal-helper">
                           <IconIndicator kind="failed" label={t('agentUnavailableLabel')} />{' '}
@@ -267,6 +275,12 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
                   onClick={() => setEdit((cur) => cur || !info ? null : { worker: info.workerAddress ?? workerResources[0]?.address ?? '', name: info.name || parsed.name, model: info.model ?? '', effort: info.reasoningEffort ?? '', sandboxMode: info.sandboxMode ?? '', error: null, saving: false })}
                 >
                   {t('editAgentToggle')}
+                </Button>
+                <Button
+                  kind="tertiary" size="sm" data-testid="agent-detailed-config-btn" renderIcon={SettingsAdjust}
+                  onClick={() => { actions.openAgentConfigModal(info.address); actions.setIdentityPopover(null); }}
+                >
+                  {zh ? '详细参数配置' : 'Detailed settings'}
                 </Button>
                 {edit && (
                   <Layer withBackground className="cb-identity-edit-panel">

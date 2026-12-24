@@ -63,6 +63,9 @@ const NewThreadModal = lazy(() =>
 const SpawnAgentModal = lazy(() =>
   import('./features/modals/SpawnAgentModal').then((m) => ({ default: m.SpawnAgentModal })),
 );
+const AgentConfigModal = lazy(() =>
+  import('./features/modals/AgentConfigModal').then((m) => ({ default: m.AgentConfigModal })),
+);
 const GlobalWikiDashboard = lazy(() =>
   import('./features/projects/GlobalWikiDashboard').then((m) => ({ default: m.GlobalWikiDashboard })),
 );
@@ -130,6 +133,7 @@ function StudioWorkspaceShell(): JSX.Element {
     newThreadModalOpen,
     newProjectModalOpen,
     spawnAgentModalOpen,
+    agentConfigModalOpen,
     cronjobModalOpen,
   } = useStudioSelector((s) => {
     const isUncat = s.centerView === 'project' && isUncategorizedProjectId(s.activeProjectId);
@@ -159,6 +163,7 @@ function StudioWorkspaceShell(): JSX.Element {
       newThreadModalOpen: s.newThreadModalOpen,
       newProjectModalOpen: s.newProjectModalOpen,
       spawnAgentModalOpen: s.spawnAgentModalOpen,
+      agentConfigModalOpen: s.agentConfigModalAddr !== null,
       cronjobModalOpen: s.cronjobModalState.open,
     };
   }, shallowEqual);
@@ -230,11 +235,13 @@ function StudioWorkspaceShell(): JSX.Element {
         newThreadModalOpen ||
         newProjectModalOpen ||
         spawnAgentModalOpen ||
+        agentConfigModalOpen ||
         cronjobModalOpen)
     ) {
       setMobileNavOpen(false);
     }
   }, [
+    agentConfigModalOpen,
     archivedThreadsOpen,
     cronjobModalOpen,
     directoryOpen,
@@ -528,6 +535,7 @@ function StudioWorkspaceShell(): JSX.Element {
         {newThreadModalOpen && <NewThreadModal />}
         {newProjectModalOpen && <NewProjectModal />}
         {spawnAgentModalOpen && <SpawnAgentModal />}
+        {agentConfigModalOpen && <AgentConfigModal />}
         {cronjobModalOpen && <CronjobModal />}
       </Suspense>
       </div>

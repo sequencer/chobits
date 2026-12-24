@@ -1,11 +1,13 @@
 import { memo, useEffect, useState } from 'react';
 import '../../lib/carbonSetup';
-import { TearsheetNarrow } from '@carbon/ibm-products';
+import { Tearsheet } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { useI18n, useSliceT } from '../../i18n';
 import { IDENTITY_MESSAGES } from '../../i18n/identityMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { hasAdvancedValidationError } from '../../lib/advancedHarness';
+import { configFor } from '../../lib/agentHarness';
 import { getSupportedModelsForHarness } from './newThreadIsland';
 import type { SpawnAgentInput } from '../../types/models';
 import {
@@ -25,7 +27,7 @@ export {
 };
 
 const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
-  const { tc } = useI18n();
+  const { locale, tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const ti = useSliceT(IDENTITY_MESSAGES);
   const actions = useStudioActions();
@@ -37,13 +39,14 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
   const [form, setForm] = useState(() => ({
     workerAddress: workerResources[0]?.address ?? '', accountSlotId: '', name: '',
     model: workerResources[0]?.defaultModel ?? '', reasoningEffort: '', sandboxMode: '',
+    harnessConfig: configFor(workerResources[0]),
   }));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!form.workerAddress && workerResources[0]) {
-      setForm((f) => ({ ...f, workerAddress: workerResources[0]!.address, model: f.model || workerResources[0]!.defaultModel || '' }));
+      setForm((f) => ({ ...f, workerAddress: workerResources[0]!.address, model: f.model || workerResources[0]!.defaultModel || '', harnessConfig: configFor(workerResources[0]) }));
     }
   }, [form.workerAddress, workerResources]);
 
@@ -59,10 +62,13 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
     if (cleanName && identities.some((id) => id.site === worker.site && parseIdentityAddress(id.address).name.toLowerCase() === cleanName.toLowerCase())) {
       return setError(t('spawnAgentNameHint'));
     }
+    const validationError = hasAdvancedValidationError(form.harnessConfig, locale === 'zh-CN');
+    if (validationError) return setError(validationError);
     const payload: SpawnAgentInput = {
       workerAddress: form.workerAddress, accountSlotId: form.accountSlotId || undefined, name: cleanName || undefined,
       model: form.model.trim() || undefined, reasoningEffort: form.reasoningEffort || undefined,
       sandboxMode: form.sandboxMode || undefined, originThreadId: originThreadId ?? undefined,
+      harnessConfig: form.harnessConfig,
     };
     setSubmitting(true); setError(null);
     const res = await actions.spawnAgent(payload);
@@ -72,7 +78,7 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
   };
 
   return (
-    <TearsheetNarrow
+    <Tearsheet
       open onClose={actions.closeSpawnAgentModal} hasCloseIcon closeIconDescription={tc('close')}
       title={t('spawnAgentModalTitle')} label={t('spawnAgentWorkerLabel')}
       actions={[
@@ -80,7 +86,7 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
         { kind: 'primary', label: t('spawnAgentSubmitBtn'), disabled: submitting || workerResources.length === 0 || !workerHasModels, loading: submitting, onClick: () => void handleSubmit() },
       ]}
     >
-      <div className="cb-spawn-tearsheet-body">
+      <div className="cb-dir-body">
         <SpawnAgentFields
           workerAddress={form.workerAddress} onWorkerAddressChange={(workerAddress) => setForm((f) => ({ ...f, workerAddress }))}
           accountSlotId={form.accountSlotId} onAccountSlotIdChange={(accountSlotId) => setForm((f) => ({ ...f, accountSlotId }))}
@@ -88,10 +94,11 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
           model={form.model} onModelChange={(model) => setForm((f) => ({ ...f, model }))}
           reasoningEffort={form.reasoningEffort} onReasoningEffortChange={(reasoningEffort) => setForm((f) => ({ ...f, reasoningEffort }))}
           sandboxMode={form.sandboxMode} onSandboxModeChange={(sandboxMode) => setForm((f) => ({ ...f, sandboxMode }))}
+          harnessConfig={form.harnessConfig} onHarnessConfigChange={(harnessConfig) => setForm((f) => ({ ...f, harnessConfig }))}
           error={error}
         />
       </div>
-    </TearsheetNarrow>
+    </Tearsheet>
   );
 });
 

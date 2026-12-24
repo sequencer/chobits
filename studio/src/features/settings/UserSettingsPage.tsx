@@ -9,7 +9,7 @@ import {
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTabs, FastTag as Tag } from '../../components/FastCarbon';
-import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
+import { Add, Archive, ArrowLeft, Edit, Locked, Moon, RecentlyViewed, SettingsAdjust, StopOutline, Sun, Translate, TrashCan } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import '../../lib/carbonSetup';
 import { StudioPageHeader } from '../../components/StudioPageHeader';
@@ -20,6 +20,7 @@ import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
+import { countHarnessOverrides, hasCustomInstructions } from '../../lib/agentHarness';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import type { ResourceShare, ResourceSharePolicy, SecretAccessDetail, SecretLease, UserSecret } from '../../types/models';
@@ -93,7 +94,7 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   );
   const {
     setTheme, openDashboard, openUserSettings, openThread, openSpawnAgentModal,
-    archiveAgent, setResourceSharePolicy, createUserSecret, updateUserSecret, deleteUserSecret,
+    openAgentConfigModal, archiveAgent, setResourceSharePolicy, createUserSecret, updateUserSecret, deleteUserSecret,
     fetchUserSecretAccesses, revokeSecretLease,
   } = useStudioActions();
 
@@ -356,7 +357,13 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                   <StructuredListCell>
                                     <span className="cb-inline-flex"><Avatar address={agent.address} size="sm" /><IdentityBadge address={agent.address} alwaysFull /></span>
                                   </StructuredListCell>
-                                  <StructuredListCell><span className="cb-mono-meta">{agent.harness ?? 'agent'} · {agent.model ?? '-'}</span></StructuredListCell>
+                                  <StructuredListCell>
+                                    <div className="cb-dir-tag-row">
+                                      <span className="cb-mono-meta">{agent.harness ?? 'agent'} · {agent.model ?? '-'}</span>
+                                      {countHarnessOverrides(agent.harnessConfig) > 0 && <Tag size="sm" type="blue">{countHarnessOverrides(agent.harnessConfig)} {locale === 'zh-CN' ? '项参数' : 'overrides'}</Tag>}
+                                      {hasCustomInstructions(agent.harnessConfig) && <Tag size="sm" type="teal">{locale === 'zh-CN' ? '提示词' : 'Prompt'}</Tag>}
+                                    </div>
+                                  </StructuredListCell>
                                   <StructuredListCell>
                                     {agent.originThreadId ? (
                                       <Button kind="ghost" size="sm" onClick={() => openThread(agent.originThreadId!)}>
@@ -369,7 +376,10 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
                                   </StructuredListCell>
                                   <StructuredListCell>
                                     {!isArchived ? (
-                                      <Button kind="danger--ghost" size="sm" renderIcon={Archive} onClick={() => archiveAgent(agent.address)}>{tp('archiveAgentBtn')}</Button>
+                                      <div className="cb-dir-tag-row">
+                                        <Button kind="ghost" size="sm" renderIcon={SettingsAdjust} onClick={() => openAgentConfigModal(agent.address)}>{locale === 'zh-CN' ? '配置' : 'Configure'}</Button>
+                                        <Button kind="danger--ghost" size="sm" renderIcon={Archive} onClick={() => archiveAgent(agent.address)}>{tp('archiveAgentBtn')}</Button>
+                                      </div>
                                     ) : <span className="cb-text-helper">{tp('archivedBadge')}</span>}
                                   </StructuredListCell>
                                 </StructuredListRow>
