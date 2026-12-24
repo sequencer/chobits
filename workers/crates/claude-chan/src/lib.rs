@@ -653,6 +653,15 @@ fn probe_claude_slot_balance(
     slot_home: &Path,
     slot_id: &str,
 ) -> SlotBalanceReport {
+    probe_claude_slot_balance_with_usage_url(status_json, slot_home, slot_id, None)
+}
+
+fn probe_claude_slot_balance_with_usage_url(
+    status_json: Option<&Value>,
+    slot_home: &Path,
+    slot_id: &str,
+    usage_url_override: Option<&str>,
+) -> SlotBalanceReport {
     let claude_dir = slot_home.join(".claude");
     let creds_oauth = fs::read_to_string(claude_dir.join(".credentials.json"))
         .ok()
@@ -665,7 +674,11 @@ fn probe_claude_slot_balance(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && let Some(report) = chobits_core::probe_anthropic_oauth_usage(access_token, slot_id)
+        && let Some(report) = chobits_core::probe_anthropic_oauth_usage_at(
+            access_token,
+            slot_id,
+            usage_url_override,
+        )
     {
         return report;
     }
@@ -5310,9 +5323,9 @@ finally:
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-claude-trust-yes");
         let keys_log = dir.path().join("keys.log");
-        fs::write(
+        write_executable(
             &script,
-            format!(
+            &format!(
                 r#"#!/usr/bin/env python3
 import os, sys, termios, tty, time
 if sys.stdin.isatty():
@@ -5326,9 +5339,7 @@ time.sleep(0.3)
 "#,
                 keys_log = keys_log.to_string_lossy()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let pty = PtySession::spawn(
             script.to_str().unwrap(),
@@ -5370,7 +5381,7 @@ time.sleep(0.3)
         let dir = tempfile::tempdir().unwrap();
         let fake_claude = dir.path().join("fake-claude-hang");
         let hook_helper = dir.path().join("hook-relay");
-        fs::write(
+        write_executable(
             &fake_claude,
             r#"#!/usr/bin/env python3
 import json, os, sys, termios, tty, time, urllib.request
@@ -5385,9 +5396,7 @@ sys.stdout.flush()
 _ = os.read(sys.stdin.fileno(), 4096)
 time.sleep(10)
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let _ = hook_helper;
 
         let (cfg, adapter) = make_pty_test_env(dir.path(), &fake_claude, &[]);
@@ -5429,10 +5438,11 @@ time.sleep(10)
             r#"{"env":{"ANTHROPIC_API_KEY":"sk-ant-test"}}"#,
         )
         .unwrap();
-        let api_rep = probe_claude_slot_balance(
+        let api_rep = probe_claude_slot_balance_with_usage_url(
             Some(&json!({"authMethod": "api_key"})),
             &api_home,
             "slot-api",
+            Some("disabled"),
         );
         assert_eq!(api_rep.health, SlotHealth::Ready);
         assert!(!api_rep.measured);
@@ -5448,10 +5458,11 @@ time.sleep(10)
             r#"{"claudeAiOauth":{"accessToken":"stub-non-oat","subscriptionType":"max"}}"#,
         )
         .unwrap();
-        let tier_rep = probe_claude_slot_balance(
+        let tier_rep = probe_claude_slot_balance_with_usage_url(
             Some(&json!({"loggedIn": true, "planTier": "max_5x"})),
             &oauth_home,
             "slot-oauth",
+            Some("disabled"),
         );
         assert_eq!(tier_rep.health, SlotHealth::Ready);
         assert_eq!(tier_rep.quota_hint.as_deref(), Some("Claude (max_5x)"));
@@ -5485,17 +5496,12 @@ time.sleep(10)
         )
         .unwrap();
 
-        let prev = std::env::var("CHOBITS_ANTHROPIC_USAGE_URL").ok();
-        unsafe {
-            std::env::set_var("CHOBITS_ANTHROPIC_USAGE_URL", format!("http://{addr}/usage"));
-        }
-        let rep = probe_claude_slot_balance(None, &home, "slot-live");
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("CHOBITS_ANTHROPIC_USAGE_URL", v),
-                None => std::env::remove_var("CHOBITS_ANTHROPIC_USAGE_URL"),
-            }
-        }
+        let rep = probe_claude_slot_balance_with_usage_url(
+            None,
+            &home,
+            "slot-live",
+            Some(&format!("http://{addr}/usage")),
+        );
         let _ = server.join();
 
         assert!(rep.measured);

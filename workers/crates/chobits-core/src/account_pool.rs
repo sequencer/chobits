@@ -1007,15 +1007,31 @@ pub fn parse_anthropic_oauth_usage_json(val: &Value) -> Option<ParsedRateLimit> 
 /// unit tests with fake stub tokens never make outbound network calls. Non-2xx or network errors
 /// degrade gracefully to `None` so already-verified logins are never falsely marked expired.
 pub fn probe_anthropic_oauth_usage(access_token: &str, slot_id: &str) -> Option<SlotBalanceReport> {
+    probe_anthropic_oauth_usage_at(access_token, slot_id, None)
+}
+
+/// Same as [`probe_anthropic_oauth_usage`], allowing callers/tests to pass an explicit URL
+/// override (or `"disabled"`/`"off"`) without mutating process-wide environment variables.
+pub fn probe_anthropic_oauth_usage_at(
+    access_token: &str,
+    slot_id: &str,
+    url_override: Option<&str>,
+) -> Option<SlotBalanceReport> {
     let trimmed = access_token.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let env_url = std::env::var("CHOBITS_ANTHROPIC_USAGE_URL")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let url = match env_url.as_deref() {
+    let resolved_override = url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("CHOBITS_ANTHROPIC_USAGE_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let url = match resolved_override.as_deref() {
         Some(raw) if raw.eq_ignore_ascii_case("disabled") || raw.eq_ignore_ascii_case("off") => {
             return None;
         }
@@ -1028,10 +1044,11 @@ pub fn probe_anthropic_oauth_usage(access_token: &str, slot_id: &str) -> Option<
         }
     };
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .ok()?;
+    let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5));
+    if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
     let resp = client
         .get(&url)
         .header("Authorization", format!("Bearer {trimmed}"))
