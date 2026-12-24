@@ -74,7 +74,7 @@ in
     };
 
     workersPackage = lib.mkPackageOption pkgs "chobits-worker-package" {
-      extraDescription = "Must provide `codex-chan`, `agy-chan`, and `omp-chan` (plus default harness CLIs unless overridden via `harnessPackages`) when `site.workers.entries` is used.";
+      extraDescription = "Must provide `codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan` (plus default harness CLIs unless overridden via `harnessPackages`) when `site.workers.entries` is used.";
     };
 
     harnessPackages = lib.mkOption {

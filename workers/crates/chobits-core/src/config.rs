@@ -115,6 +115,56 @@ pub fn agy_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>,
     Ok(base)
 }
 
+pub fn claude_flags_for_permission(permission: Option<&str>) -> Result<Vec<String>, WorkerError> {
+    let norm = normalize_permission(permission)?.unwrap_or_else(|| "full-access".to_owned());
+    let mut base = vec![
+        "-p".to_owned(),
+        "--input-format".to_owned(),
+        "text".to_owned(),
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+        "--verbose".to_owned(),
+        "--disable-slash-commands".to_owned(),
+    ];
+    match norm.as_str() {
+        "full-access" => {
+            base.extend(
+                [
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--dangerously-skip-permissions",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+        }
+        "workspace-write" => {
+            base.extend(
+                [
+                    "--permission-mode",
+                    "acceptEdits",
+                    "--dangerously-skip-permissions",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+        }
+        _ => {
+            base.extend(
+                [
+                    "--permission-mode",
+                    "plan",
+                    "--permission-prompts",
+                    "none",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+        }
+    }
+    Ok(base)
+}
+
 fn trimmed_env(env: &HashMap<String, String>, name: &str) -> Option<String> {
     env.get(name)
         .map(|s| s.trim().to_owned())
@@ -610,6 +660,7 @@ pub fn load_worker_config_from_env_with(
             "codex" => vec!["~/.codex".to_owned()],
             "agy" => vec!["~/.gemini/antigravity-cli".to_owned()],
             "omp" | "oh-my-pi" => vec!["~/.omp".to_owned()],
+            "claude" | "claude-code" => vec!["~/.claude".to_owned()],
             _ => Vec::new(),
         }
     };

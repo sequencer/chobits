@@ -2422,10 +2422,13 @@ export class DemoVirtualServer {
       }
 
       const challenge: WorkerLoginChallenge =
-        worker.harness === 'agy'
+        worker.harness === 'agy' || worker.harness === 'claude'
           ? {
               phase: 'oauth_code',
-              authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=antigravity-demo',
+              authUrl:
+                worker.harness === 'agy'
+                  ? 'https://accounts.google.com/o/oauth2/v2/auth?client_id=antigravity-demo'
+                  : 'https://claude.ai/oauth/authorize?client_id=claude-code-demo',
               deviceCode: null,
               awaitingCode: true,
               codeSubmitted: false,

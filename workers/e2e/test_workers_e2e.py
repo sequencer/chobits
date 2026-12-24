@@ -563,3 +563,201 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
         ),
     )
 
+
+def test_worker_claude_alacritty_pty_login_and_live_server(
+    tmp_path: Path,
+    start_live_site: Callable[[str, str], LiveSite],
+) -> None:
+    site = start_live_site("claude-chan-site", "claude-worker-secret")
+    worker_address = f"claude@{site.site_id}"
+    site.api(
+        "POST",
+        "/fed/v1/directory/publish",
+        {
+            "address": worker_address,
+            "kind": "service",
+            "description": "Claude Code worker",
+            "capabilities": {"harness": "claude", "permission": "workspace-write"},
+        },
+    )
+
+    fake_claude = make_fake_cli(tmp_path, "fake_claude")
+    site.spawn_worker(
+        "claude-chan",
+        worker_id="w-claude-e2e",
+        harness_name="claude",
+        extra_env={
+            "CHOBITS_CLAUDE_BIN": str(fake_claude),
+            "CHOBITS_BWRAP_BIN": "auto",
+        },
+    )
+
+    # 1. Start guided OAuth login session -> claude-chan drives `claude auth login` in alacritty_terminal PTY
+    #    and extracts the sanitized OAuth URL from the OSC 8 hyperlink without exposing raw terminal output.
+    session = site.api(
+        "POST",
+        "/fed/v1/studio/worker-accounts/login-sessions",
+        {"workerAddress": worker_address, "label": "carol-claude-max"},
+    )
+    login_id = session["id"]
+    assert "screen" not in session
+
+    snap_session = site.wait_for(
+        "sanitized Claude OAuth URL from alacritty_terminal PTY",
+        lambda: (
+            s
+            if (
+                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}"))
+                and s.get("challenge")
+                and s["challenge"].get("phase") == "oauth_code"
+                and s["challenge"].get("awaitingCode") is True
+                and (s["challenge"].get("authUrl") or "").startswith(
+                    "https://claude.ai/oauth/authorize?"
+                )
+            )
+            else None
+        ),
+    )
+    assert "screen" not in snap_session
+
+    # 2. Submit real Claude `code#state` authorization token -> PTY receives code -> slot commits!
+    site.api(
+        "POST",
+        f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}/submit",
+        {"code": "claudeOAuthCodeE2E#claudeStatePartE2E"},
+    )
+    completed = site.wait_for(
+        "Claude OAuth login completion and slot commit",
+        lambda: (
+            s
+            if (
+                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{login_id}"))
+                and s.get("status") == "completed"
+            )
+            else None
+        ),
+    )
+    slot_id = completed["committedSlot"]["id"]
+    assert completed["committedSlot"]["remainingPct"] == 100.0
+
+    # 2b. Verify direct non-PTY API key login writes isolated settings.json and never leaks apiKey.
+    api_login = site.api(
+        "POST",
+        "/fed/v1/studio/worker-accounts/login-sessions",
+        {
+            "workerAddress": worker_address,
+            "authMethod": "api_key",
+            "apiKey": "sk-ant-e2e-direct-secret-7777",
+            "label": "carol-anthropic-key",
+            "localPolicy": "owner_only",
+        },
+    )
+    assert "sk-ant-e2e-direct-secret-7777" not in json.dumps(api_login)
+    api_login_id = api_login["id"]
+    api_completed = site.wait_for(
+        "Claude direct non-PTY API key login completion",
+        lambda: (
+            s
+            if (
+                (s := site.api("GET", f"/fed/v1/studio/worker-accounts/login-sessions/{api_login_id}"))
+                and s.get("status") == "completed"
+            )
+            else None
+        ),
+    )
+    assert "sk-ant-e2e-direct-secret-7777" not in json.dumps(api_completed)
+    api_slot_id = api_completed["committedSlot"]["id"]
+    site.api("POST", f"/fed/v1/studio/worker-accounts/{api_slot_id}/logout")
+
+    # 3. Spawn agent on the logged-in Claude OAuth slot and run initial turn + attachment + quota telemetry.
+    agent = site.api(
+        "POST",
+        "/fed/v1/studio/agents",
+        {
+            "name": "clauder",
+            "displayName": "Clauder",
+            "workerAddress": worker_address,
+            "model": "claude-opus-4-6",
+            "reasoningEffort": "high",
+            "sandboxMode": "workspace-write",
+            "initialPolicy": {
+                "agent_address": f"clauder@{site.site_id}",
+                "access_mode": "local",
+                "allow": [site.owner_address],
+                "hold": [],
+                "approvers": [site.owner_address],
+                "sharable": False,
+                "unmatched_action": "allow",
+            },
+        },
+    )
+    assert agent["accountSlotId"] == slot_id
+    agent_addr = str(agent["address"])
+
+    created = site.api(
+        "POST",
+        "/fed/v1/threads",
+        {
+            "title": "claude-chan worker E2E",
+            "prompt": f"@{agent_addr} REPORT_QUOTA_75 please run fake claude",
+        },
+    )
+    thread_id = created["thread"]["id"]
+
+    th_after_1 = _wait_thread(
+        site,
+        thread_id,
+        "initial fake-claude reply with slot tag and promoted claude-report.txt",
+        lambda th: any(
+            it.get("type") == "post"
+            and f"Fake claude reply on claude-sid-001 slot={slot_id}" in it.get("body", "")
+            and len(it.get("attachments") or []) > 0
+            for it in th["items"]
+        ),
+    )
+
+    assert any(
+        it.get("type") == "run"
+        and any(
+            ev.get("kind") == "tool"
+            and ev.get("status") == "done"
+            and ev.get("label") == "Bash"
+            and ev.get("detail") == "git status --short"
+            for ev in it.get("events", [])
+        )
+        for it in th_after_1["items"]
+    )
+    site.wait_for(
+        "Claude rate_limit_event remainingPct updated to 75%",
+        lambda: any(
+            acc["id"] == slot_id and abs(acc["remainingPct"] - 75.0) < 0.01
+            for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+        ),
+    )
+
+    # 4. Zero-config /btw summary refresh forks claude-sid-001 ephemerally without mutating bound session.
+    site.api("POST", f"/fed/v1/threads/{thread_id}/summary/refresh")
+    site.wait_for(
+        "claude zero-config /btw ephemeral fork summary",
+        lambda: "CLAUDE BTW SUMMARY on fork-claude-sid-001"
+        in site.api("GET", f"/fed/v1/threads/{thread_id}").get("summary", ""),
+    )
+
+    # 5. Trigger session_lost -> claude-chan commits session_lost and recovers on claude-sid-002.
+    site.api(
+        "POST",
+        f"/fed/v1/threads/{thread_id}/posts",
+        {"body": f"@{agent_addr} TRIGGER_SESSION_LOST"},
+    )
+    _wait_thread(
+        site,
+        thread_id,
+        "claude session_lost recovery on claude-sid-002",
+        lambda th: any(
+            it.get("type") == "post"
+            and "Fake claude reply on claude-sid-002" in it.get("body", "")
+            for it in th["items"]
+        ),
+    )
+
+

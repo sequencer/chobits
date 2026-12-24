@@ -19,8 +19,8 @@ in
 
     workersPackage = lib.mkPackageOption pkgs "chobits-worker-package" {
       extraDescription = ''
-        By default (`chobits-worker-package`), bundles `codex-chan`, `agy-chan`, and `omp-chan`
-        together with default `codex`, `antigravity-cli` (`agy`), and `omp` harness CLIs.
+        By default (`chobits-worker-package`), bundles `codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan`
+        together with default `codex`, `antigravity-cli` (`agy`), `omp`, and `claude-code` (`claude`) harness CLIs.
       '';
     };
 
@@ -70,6 +70,7 @@ in
         "codex"
         "agy"
         "omp"
+        "claude"
       ];
       description = "Optional list of `chobits-worker@<adapter>` units automatically enabled under `multi-user.target`.";
     };

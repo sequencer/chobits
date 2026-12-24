@@ -5,10 +5,12 @@
   codex,
   antigravity-cli,
   omp,
+  claude-code,
   harnessPackages ? [
     codex
     antigravity-cli
     omp
+    claude-code
   ],
 }:
 

@@ -5,6 +5,7 @@ members = [
     "crates/codex-chan",
     "crates/agy-chan",
     "crates/omp-chan",
+    "crates/claude-chan",
 ]
 
 [workspace.package]

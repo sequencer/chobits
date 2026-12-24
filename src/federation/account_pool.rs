@@ -150,7 +150,7 @@ fn validate_oauth_submission_input(raw: &str) -> FedResult<String> {
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
-                    b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b':' | b'@' | b'%'
+                    b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b':' | b'@' | b'%' | b'#'
                 )
         })
     {

@@ -752,6 +752,8 @@ fn build_worker_env(
             || lower_h.starts_with("oh-my-pi-")
         {
             env.insert("CHOBITS_OMP_BIN".into(), bin.to_owned());
+        } else if lower_h == "claude" || lower_h.starts_with("claude-") {
+            env.insert("CHOBITS_CLAUDE_BIN".into(), bin.to_owned());
         } else {
             env.insert("CHOBITS_CODEX_BIN".into(), bin.to_owned());
         }
@@ -767,6 +769,9 @@ fn build_worker_env(
     }
     if let Some(operm) = site.default_omp_permission.as_deref() {
         env.insert("CHOBITS_OMP_PERMISSION".into(), operm.to_owned());
+    }
+    if let Some(cperm) = site.default_claude_permission.as_deref() {
+        env.insert("CHOBITS_CLAUDE_PERMISSION".into(), cperm.to_owned());
     }
     if let Some(bwrap_bin) = site
         .sandbox
@@ -872,6 +877,11 @@ pub fn discover_workers_with_env(
                 } else if harness_lower == "agy" || harness_lower.starts_with("agy-") {
                     find_executable_with_path("agy", path_var, &[])
                         .map(|p| p.to_string_lossy().into_owned())
+                } else if harness_lower == "claude" || harness_lower.starts_with("claude-") {
+                    let q = site.default_claude_bin.as_deref().unwrap_or("claude");
+                    find_executable_with_path(q, path_var, &[])
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .or_else(|| site.default_claude_bin.clone())
                 } else {
                     None
                 }
@@ -1240,6 +1250,59 @@ mod tests {
         );
         assert_eq!(
             found[0].env.get("CHOBITS_OMP_PERMISSION").map(String::as_str),
+            Some("workspace-write")
+        );
+    }
+
+    #[test]
+    fn supervisor_discovers_claude_and_exports_bin_and_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let workers_dir = dir.path().join("workers");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&workers_dir).unwrap();
+
+        let wrapper_claude = workers_dir.join("claude-chan");
+        make_exec(&wrapper_claude, "#!/bin/sh\nexit 0\n");
+        let claude_bin = bin_dir.join("claude");
+        make_exec(&claude_bin, "#!/bin/sh\nexit 0\n");
+
+        let settings: Settings = serde_json::from_value(json!({
+            "site": {
+                "id": "test.example.org",
+                "state_dir": dir.path().join("state"),
+                "workers": {
+                    "entries": [
+                        { "name": "claude", "harness": "claude" }
+                    ]
+                }
+            },
+            "worker": {
+                "claude": {
+                    "permission": "workspace-write"
+                }
+            }
+        }))
+        .unwrap();
+        let site = settings.site().unwrap();
+        let found = discover_workers_with_env(
+            &site,
+            "http://127.0.0.1:8787",
+            std::slice::from_ref(&workers_dir),
+            Some(bin_dir.as_os_str()),
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "claude");
+        assert_eq!(found[0].harness, "claude");
+        assert_eq!(
+            found[0].env.get("CHOBITS_CLAUDE_BIN").map(String::as_str),
+            Some(claude_bin.to_str().unwrap())
+        );
+        assert_eq!(
+            found[0]
+                .env
+                .get("CHOBITS_CLAUDE_PERMISSION")
+                .map(String::as_str),
             Some("workspace-write")
         );
     }

@@ -12,6 +12,6 @@ in
   chobits-site-package = final.chobits;
   chobits-workers = final.callPackage ../pkgs/workers/package.nix { };
   chobits-worker-package = final.callPackage ../pkgs/workers/bundle.nix {
-    inherit (llmAgents) codex antigravity-cli omp;
+    inherit (llmAgents) codex antigravity-cli omp claude-code;
   };
 }

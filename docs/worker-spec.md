@@ -832,11 +832,11 @@ function resolve_effective_permission(config: WorkerConfig, claimed: ClaimedTurn
         ?? "full-access"
 ```
 
-| Canonical Tier | Codex (`app-server`) | Oh My Pi (`omp --mode rpc`) | Antigravity CLI (`agy`) |
-|---|---|---|---|
-| `full-access` *(default)* | `sandbox="danger-full-access"`, `approvalPolicy="never"` | `--mode rpc` | `--input-format text --output-format stream-json --disable-slash-commands --mode auto --dangerously-skip-permissions` |
-| `workspace-write` | `sandbox="workspace-write"`, `approvalPolicy="never"` | `--mode rpc` | `--input-format text --output-format stream-json --disable-slash-commands --mode accept-edits --dangerously-skip-permissions` |
-| `read-only` | `sandbox="read-only"`, `approvalPolicy="never"` | `--mode rpc --tools read,grep,find,ls` | `--input-format text --output-format stream-json --disable-slash-commands --mode plan` |
+| Canonical Tier | Codex (`app-server`) | Oh My Pi (`omp --mode rpc`) | Antigravity CLI (`agy`) | Claude Code (`claude`) |
+|---|---|---|---|---|
+| `full-access` *(default)* | `sandbox="danger-full-access"`, `approvalPolicy="never"` | `--mode rpc` | `--input-format text --output-format stream-json --disable-slash-commands --mode auto --dangerously-skip-permissions` | `-p --input-format text --output-format stream-json --verbose --disable-slash-commands --permission-mode bypassPermissions --dangerously-skip-permissions` |
+| `workspace-write` | `sandbox="workspace-write"`, `approvalPolicy="never"` | `--mode rpc` | `--input-format text --output-format stream-json --disable-slash-commands --mode accept-edits --dangerously-skip-permissions` | `-p --input-format text --output-format stream-json --verbose --disable-slash-commands --permission-mode acceptEdits --dangerously-skip-permissions` |
+| `read-only` | `sandbox="read-only"`, `approvalPolicy="never"` | `--mode rpc --tools read,grep,find,ls` | `--input-format text --output-format stream-json --disable-slash-commands --mode plan` | `-p --input-format text --output-format stream-json --verbose --disable-slash-commands --permission-mode plan --permission-prompts none` |
 
 ### 5.4 `/btw` Ephemeral Side-Query Wrapper
 
@@ -848,6 +848,7 @@ All workers wrap execution with `BtwWorkerWrapper` (`workers/crates/chobits-core
   - **`codex`:** Calls `thread/fork` with `ephemeral: true` and `sandbox: "read-only"` on a dedicated short-lived child (falling back to ephemeral `thread/start` if `thread/fork` is unavailable or the thread is missing).
   - **`omp`:** Loads `bound_session_id` via `switch_session` with `--tools read,grep,find,ls` and sends native `{"type": "btw", "question": ...}` (falling back to `fork` + temp `.jsonl` cleanup, or `--no-session` `prompt` if unsupported or missing).
   - **`agy`:** Runs `--mode plan` without `--conversation <bound_sid>` and best-effort cleans up the ephemeral conversation via `agy conversations clean --yes <ephemeral_sid>`.
+  - **`claude`:** Runs `--permission-mode plan --permission-prompts none --no-session-persistence` with `--resume <bound_sid> --fork-session` when bound (falling back to stateless `--no-session-persistence` if the transcript is unavailable).
 
 *(For `agy`, resume turns append `--conversation <session_id>`, and the rendered prompt is always written to `stdin` followed by EOF. Bare `--print` is omitted because `agy` 1.5.29 parses `--print` as `--print="<prompt>"`, which consumes `--output-format` and rejects stdin when empty; `--input-format text --output-format stream-json` enters headless print mode cleanly. Harnesses MUST NOT pass internal network-blocking flags such as `agy --sandbox` by default, because agent `bash` tools require HTTP access to the local Site Server and external tooling inside the outer worker `bwrap` sandbox.)*
 

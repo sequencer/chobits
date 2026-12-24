@@ -12,7 +12,7 @@ let
   chobits-workers = pkgs.callPackage ./workers/package.nix { };
   chobits-worker-package = pkgs.callPackage ./workers/bundle.nix {
     inherit chobits-workers;
-    inherit (llmAgents) codex antigravity-cli omp;
+    inherit (llmAgents) codex antigravity-cli omp claude-code;
   };
 in
 {

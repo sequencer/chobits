@@ -362,6 +362,10 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
       ok: true,
       value: 'http://localhost:1455/auth/callback?code=abc123&state=xyz',
     });
+    expect(validateOAuthCodeOrCallbackInput('claudeCodePart123#claudeStatePart456')).toEqual({
+      ok: true,
+      value: 'claudeCodePart123#claudeStatePart456',
+    });
     expect(validateOAuthCodeOrCallbackInput('   ')).toEqual({ ok: false, reason: 'empty' });
     expect(validateOAuthCodeOrCallbackInput('code\nrm -rf /')).toEqual({
       ok: false,
@@ -388,8 +392,10 @@ describe('WebCliLoginModal (IBM Security Connect 3-step guided connection)', () 
     expect(formatHarnessDisplayName('codex')).toBe('Codex');
     expect(formatHarnessDisplayName('agy')).toBe('Antigravity');
     expect(formatHarnessDisplayName('omp')).toBe('Oh My Pi');
+    expect(formatHarnessDisplayName('claude')).toBe('Claude Code');
     expect(harnessSupportsApiKey('codex')).toBe(true);
     expect(harnessSupportsApiKey('omp')).toBe(true);
+    expect(harnessSupportsApiKey('claude')).toBe(true);
     expect(harnessSupportsApiKey('agy')).toBe(false);
   });
 

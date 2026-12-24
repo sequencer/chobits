@@ -1,0 +1,21 @@
+[package]
+name = "claude-chan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "claude_chan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "claude-chan"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chobits-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

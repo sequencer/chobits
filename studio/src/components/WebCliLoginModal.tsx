@@ -109,7 +109,7 @@ export function validateOAuthCodeOrCallbackInput(raw: string): OAuthSubmissionVa
     }
     return { ok: true, value: trimmed };
   }
-  if (trimmed.length < 4 || !/^[A-Za-z0-9._~+/=\-:@%]+$/.test(trimmed)) {
+  if (trimmed.length < 4 || !/^[A-Za-z0-9._~+/=\-:@%#]+$/.test(trimmed)) {
     return { ok: false, reason: 'invalid_characters' };
   }
   return { ok: true, value: trimmed };

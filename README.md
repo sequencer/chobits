@@ -31,11 +31,12 @@ Rust binaries ([Cargo.toml](Cargo.toml)):
   assets, runs outbox/recovery loops, and optionally supervises local workers.
 - [`chobits-directory`](src/bin/chobits-directory.rs) — shared federation directory server (`SharedDirectoryService`).
 
-Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.toml`](workers/Cargo.toml), packaged standalone as `packages.<system>.chobits-workers` and bundled with default `codex`/`agy`/`omp` CLIs as `packages.<system>.chobits-worker-package`, sharing [`chobits-core`](workers/crates/chobits-core) with an `alacritty_terminal`-backed PTY emulator):
+Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.toml`](workers/Cargo.toml), packaged standalone as `packages.<system>.chobits-workers` and bundled with default `codex`/`agy`/`omp`/`claude` CLIs as `packages.<system>.chobits-worker-package`, sharing [`chobits-core`](workers/crates/chobits-core) with an `alacritty_terminal`-backed PTY emulator):
 
 - [`codex-chan`](workers/crates/codex-chan) — drives `codex app-server --listen stdio://`.
 - [`omp-chan`](workers/crates/omp-chan) — drives Oh My Pi (`omp --mode rpc`).
 - [`agy-chan`](workers/crates/agy-chan) — drives Antigravity CLI (`agy`).
+- [`claude-chan`](workers/crates/claude-chan) — drives Anthropic Claude Code CLI (`claude -p --output-format stream-json --verbose`, with `alacritty_terminal`-backed interactive OAuth login via `claude auth login` and isolated `settings.json` API-key slots).
 
 All workers wrap execution with the shared `/btw` side-query wrapper ([`chobits-core`](workers/crates/chobits-core/src/runtime.rs)) for ephemeral read-only Studio summary refreshes, next-prompt suggestions, and quote-and-ask turns without mutating the bound session.
 

@@ -1133,7 +1133,7 @@ pub fn validate_oauth_login_submission(raw: &str) -> Result<String, WorkerError>
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
-                    b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b':' | b'@' | b'%'
+                    b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-' | b':' | b'@' | b'%' | b'#'
                 )
         })
     {
@@ -1535,9 +1535,11 @@ where
         };
 
         let cancelled = Arc::new(AtomicBool::new(false));
+        let code_submitted = Arc::new(AtomicBool::new(false));
         let mgr = Arc::clone(self);
         let pty_bg = Arc::clone(&pty);
         let cancelled_bg = Arc::clone(&cancelled);
+        let code_submitted_bg = Arc::clone(&code_submitted);
         let login_id_bg = valid_login_id.clone();
         let slot_id_bg = valid_slot_id.clone();
 
@@ -1555,6 +1557,7 @@ where
                     staging_home,
                     pty_bg,
                     cancelled_bg,
+                    code_submitted_bg,
                 );
             })
             .ok();
@@ -1564,7 +1567,7 @@ where
             ActiveLoginSession {
                 pty: Some(pty),
                 cancelled,
-                code_submitted: Arc::new(AtomicBool::new(false)),
+                code_submitted,
                 confirm_submitted: Arc::new(AtomicBool::new(false)),
                 monitor_thread,
             },
@@ -1647,12 +1650,14 @@ where
         staging_home: PathBuf,
         pty: Arc<PtySession>,
         cancelled: Arc<AtomicBool>,
+        code_submitted: Arc<AtomicBool>,
     ) {
         let deadline = Instant::now() + self.opts.login_timeout;
         let mut last_sent_gen: Option<u64> = None;
         let mut last_sent_payload: Option<LoginSnapshotPayload> = None;
         let mut timed_out = false;
         let mut exit_code: Option<i32> = None;
+        let mut adapter_error: Option<String> = None;
 
         loop {
             if self.stop_flag.load(Ordering::Acquire) {
@@ -1675,6 +1680,15 @@ where
             if last_sent_gen != Some(cur_gen) {
                 let snap = pty.snapshot();
                 last_sent_gen = Some(cur_gen);
+                if let Err(err_msg) = self.adapter.on_login_screen_snapshot(
+                    &snap,
+                    &pty,
+                    code_submitted.load(Ordering::Acquire),
+                ) {
+                    adapter_error = Some(err_msg);
+                    pty.terminate(Duration::from_millis(300));
+                    break;
+                }
                 let payload = snapshot_to_payload(&snap);
                 if last_sent_payload.as_ref() != Some(&payload) {
                     last_sent_payload = Some(payload.clone());
@@ -1743,6 +1757,22 @@ where
                     suggested_label: None,
                     balance: None,
                     error: Some("Login cancelled".to_owned()),
+                },
+            );
+            return;
+        }
+
+        if let Some(err_msg) = adapter_error {
+            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = self.client.post_login_complete(
+                &login_id,
+                &LoginCompletePayload {
+                    outcome: "failed".to_owned(),
+                    target_slot_id,
+                    account_fingerprint: None,
+                    suggested_label: None,
+                    balance: None,
+                    error: Some(err_msg),
                 },
             );
             return;
@@ -2344,6 +2374,10 @@ mod tests {
         assert_eq!(
             validate_oauth_login_submission("  4/0AeanS0b_example-code  ").unwrap(),
             "4/0AeanS0b_example-code"
+        );
+        assert_eq!(
+            validate_oauth_login_submission("claudeCodePart123#statePart456").unwrap(),
+            "claudeCodePart123#statePart456"
         );
         assert_eq!(
             validate_oauth_login_submission("http://localhost:1455/auth/callback?code=abc").unwrap(),

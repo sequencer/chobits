@@ -85,10 +85,12 @@ pub struct SiteSettings {
     pub worker_entries: Vec<ManagedWorkerSpec>,
     pub default_codex_bin: Option<String>,
     pub default_omp_bin: Option<String>,
+    pub default_claude_bin: Option<String>,
     pub default_worker_permission: Option<String>,
     pub default_codex_sandbox: Option<String>,
     pub default_codex_approval_policy: Option<String>,
     pub default_omp_permission: Option<String>,
+    pub default_claude_permission: Option<String>,
     pub worker_token: Option<String>,
     pub site_id: String,
     pub outbound_approvers: Vec<String>,
@@ -409,10 +411,17 @@ impl Settings {
             worker_entries,
             default_codex_bin: self.worker.codex.binary.trimmed_string(),
             default_omp_bin: self.worker.omp.binary.trimmed_string(),
+            default_claude_bin: self
+                .worker
+                .claude
+                .binary
+                .trimmed_string()
+                .or_else(|| self.worker.claude_bin.trimmed_string()),
             default_worker_permission,
             default_codex_sandbox: self.worker.codex.sandbox.trimmed_string(),
             default_codex_approval_policy: self.worker.codex.approval_policy.trimmed_string(),
             default_omp_permission: self.worker.omp.permission.trimmed_string(),
+            default_claude_permission: self.worker.claude.permission.trimmed_string(),
             worker_token,
             site_id,
             outbound_approvers,

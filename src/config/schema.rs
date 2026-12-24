@@ -237,6 +237,8 @@ pub(super) struct WorkerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) agy_bin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) claude_bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) conversation_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) server_spiffe_path: Option<String>,
@@ -257,6 +259,7 @@ pub(super) struct WorkerOptions {
     pub(super) codex: WorkerCodexOptions,
     pub(super) agy: WorkerAgyOptions,
     pub(super) omp: WorkerOmpOptions,
+    pub(super) claude: WorkerClaudeOptions,
     pub(super) mcp: WorkerMcpOptions,
 }
 
@@ -283,6 +286,15 @@ pub(super) struct WorkerCodexOptions {
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct WorkerOmpOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) binary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) permission: Option<String>,
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct WorkerClaudeOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) binary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -578,6 +590,8 @@ impl Settings {
             env.string("CHOBITS_OH_MY_PI_BIN", &mut self.worker.omp.binary);
         }
         env.string("CHOBITS_OMP_PERMISSION", &mut self.worker.omp.permission);
+        env.string("CHOBITS_CLAUDE_BIN", &mut self.worker.claude.binary);
+        env.string("CHOBITS_CLAUDE_PERMISSION", &mut self.worker.claude.permission);
         self.worker.mcp.env_servers = env.text("CHOBITS_MCP_SERVERS");
         env.string("CHOBITS_MCP_URL", &mut self.worker.mcp.url);
         env.string("CHOBITS_MCP_NAME", &mut self.worker.mcp.name);

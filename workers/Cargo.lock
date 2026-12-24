@@ -178,6 +178,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "claude-chan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chobits-core",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codex-chan"
 version = "0.1.0"
 dependencies = [

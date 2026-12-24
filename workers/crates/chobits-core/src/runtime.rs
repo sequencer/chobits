@@ -11,6 +11,7 @@ use crate::config::{
     resolve_workspaces_root,
 };
 use crate::prompt::{BtwRequest, build_btw_prompt, build_turn_prompt, parse_btw_request};
+use crate::pty::{PtySession, ScreenSnapshot};
 use crate::sandbox::{
     ProcessSpawner, build_sandboxed_command_for_slot, get_default_spawner, scrub_child_environment,
 };
@@ -109,6 +110,17 @@ pub trait HarnessAdapter: Send + Sync {
 
     /// Evict pooled warm processes and abort active attempts bound to `slot_id`.
     fn on_slot_logged_out(&self, _slot_id: &str) {}
+
+    /// Inspect an `alacritty_terminal` [`ScreenSnapshot`] during interactive PTY login to
+    /// auto-advance TUI prompts via `pty` or abort early with a sanitized error message.
+    fn on_login_screen_snapshot(
+        &self,
+        _snap: &ScreenSnapshot,
+        _pty: &PtySession,
+        _code_submitted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Execution context passed to `HarnessAdapter::execute_turn` and `execute_btw`.
@@ -450,6 +462,15 @@ impl<A: HarnessAdapter> HarnessAdapter for BtwWorkerWrapper<A> {
 
     fn on_slot_logged_out(&self, slot_id: &str) {
         self.0.on_slot_logged_out(slot_id);
+    }
+
+    fn on_login_screen_snapshot(
+        &self,
+        snap: &ScreenSnapshot,
+        pty: &PtySession,
+        code_submitted: bool,
+    ) -> Result<(), String> {
+        self.0.on_login_screen_snapshot(snap, pty, code_submitted)
     }
 }
 

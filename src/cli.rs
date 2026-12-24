@@ -50,6 +50,8 @@ pub struct ConfigureArgs {
     pub omp_bin: Option<String>,
     pub agy_wrapper: Option<String>,
     pub agy_bin: Option<String>,
+    pub claude_wrapper: Option<String>,
+    pub claude_bin: Option<String>,
     pub non_interactive: bool,
     pub print: bool,
 }
@@ -139,6 +141,8 @@ Configure Options:
   --omp-bin <PATH>           Oh My Pi CLI (`omp`) binary path or name
   --agy-wrapper <PATH>       Antigravity worker wrapper executable or name
   --agy-bin <PATH>           Antigravity CLI (`agy`) binary path or name
+  --claude-wrapper <PATH>    Claude Code worker wrapper executable or name
+  --claude-bin <PATH>        Claude Code CLI (`claude`) binary path or name
   --non-interactive          Run without interactive prompts
   --print                    Print generated config to stdout
 
@@ -323,7 +327,9 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
                 || arg.starts_with("--omp-wrapper")
                 || arg.starts_with("--omp-bin")
                 || arg.starts_with("--agy-wrapper")
-                || arg.starts_with("--agy-bin") =>
+                || arg.starts_with("--agy-bin")
+                || arg.starts_with("--claude-wrapper")
+                || arg.starts_with("--claude-bin") =>
             {
                 let Some((flag, val)) = take_flag_value(arg, items, &mut idx)? else {
                     unreachable!();
@@ -343,6 +349,8 @@ fn parse_configure(items: &[String]) -> Result<CliCommand> {
                     "--omp-bin" => parsed.omp_bin = Some(val),
                     "--agy-wrapper" => parsed.agy_wrapper = Some(val),
                     "--agy-bin" => parsed.agy_bin = Some(val),
+                    "--claude-wrapper" => parsed.claude_wrapper = Some(val),
+                    "--claude-bin" => parsed.claude_bin = Some(val),
                     _ => bail!("Unknown option '{flag}'. Run `chobits --help` for usage."),
                 }
             }
@@ -514,6 +522,8 @@ pub fn run_configure(
     let detected_omp_bin = find_executable("omp", &[]);
     let detected_agy_wrapper = find_executable("agy-chan", &extra_dirs);
     let detected_agy_bin = find_executable("agy", &[]);
+    let detected_claude_wrapper = find_executable("claude-chan", &extra_dirs);
+    let detected_claude_bin = find_executable("claude", &[]);
     let detected_bwrap = find_executable("bwrap", &[]);
 
     let mut preview_harnesses = Vec::new();
@@ -541,13 +551,21 @@ pub fn run_configure(
     {
         preview_harnesses.push("agy".to_owned());
     }
+    if detected_claude_bin.is_some()
+        || args.claude_bin.is_some()
+        || existing_site
+            .as_ref()
+            .is_some_and(|s| s.worker_entries.iter().any(|e| e.name == "claude"))
+    {
+        preview_harnesses.push("claude".to_owned());
+    }
     let preview_features = detect_site_features(preview_harnesses);
 
     writeln!(writer, "Chobits configuration wizard")?;
     writeln!(writer, "Target config: {}", target_path.display())?;
     writeln!(
         writer,
-        "Detected executables: codex-chan={}, codex={}, omp-chan={}, omp={}, agy-chan={}, agy={}, bwrap={}",
+        "Detected executables: codex-chan={}, codex={}, omp-chan={}, omp={}, agy-chan={}, agy={}, claude-chan={}, claude={}, bwrap={}",
         detected_codex_wrapper
             .as_ref()
             .map(|p| p.display().to_string())
@@ -569,6 +587,14 @@ pub fn run_configure(
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "not found".into()),
         detected_agy_bin
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".into()),
+        detected_claude_wrapper
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".into()),
+        detected_claude_bin
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "not found".into()),
@@ -638,6 +664,9 @@ pub fn run_configure(
     let existing_agy = existing_site
         .as_ref()
         .and_then(|s| s.worker_entries.iter().find(|e| e.name == "agy"));
+    let existing_claude = existing_site
+        .as_ref()
+        .and_then(|s| s.worker_entries.iter().find(|e| e.name == "claude"));
 
     let mut workspaces_dir = args
         .workspaces_dir
@@ -673,6 +702,16 @@ pub fn run_configure(
         .agy_bin
         .clone()
         .or_else(|| existing_agy.and_then(|e| e.harness_bin.clone()))
+        .unwrap_or_default();
+    let mut claude_wrapper = args
+        .claude_wrapper
+        .clone()
+        .or_else(|| existing_claude.and_then(|e| e.wrapper.clone()))
+        .unwrap_or_else(|| "claude-chan".into());
+    let mut claude_bin = args
+        .claude_bin
+        .clone()
+        .or_else(|| existing_claude.and_then(|e| e.harness_bin.clone()))
         .unwrap_or_default();
     let mut directory_url = args
         .directory_url
@@ -782,6 +821,18 @@ pub fn run_configure(
             "Antigravity CLI (`agy`) binary (leave empty to auto-find `agy` in PATH)",
             &agy_bin,
         )?;
+        claude_wrapper = prompt_value(
+            reader,
+            writer,
+            "Claude Code wrapper path or command",
+            &claude_wrapper,
+        )?;
+        claude_bin = prompt_value(
+            reader,
+            writer,
+            "Claude Code CLI (`claude`) binary (leave empty to auto-find `claude` in PATH)",
+            &claude_bin,
+        )?;
     }
 
     let parsed_addr: SocketAddr = listen_addr
@@ -793,6 +844,7 @@ pub fn run_configure(
     let codex_bin_opt = non_empty(Some(codex_bin));
     let omp_bin_opt = non_empty(Some(omp_bin));
     let agy_bin_opt = non_empty(Some(agy_bin));
+    let claude_bin_opt = non_empty(Some(claude_bin));
     let directory_url_opt = non_empty(Some(directory_url));
 
     let any_explicit_worker_flag = args.codex_bin.is_some()
@@ -800,7 +852,9 @@ pub fn run_configure(
         || args.omp_bin.is_some()
         || args.omp_wrapper.is_some()
         || args.agy_bin.is_some()
-        || args.agy_wrapper.is_some();
+        || args.agy_wrapper.is_some()
+        || args.claude_bin.is_some()
+        || args.claude_wrapper.is_some();
 
     let is_disabled_token = |s: &str| matches!(s.trim(), "" | "-" | "none" | "false" | "off");
 
@@ -876,6 +930,30 @@ pub fn run_configure(
         configured_harnesses.push("agy".to_owned());
     } else if detected_agy_bin.is_some() {
         configured_harnesses.push("agy".to_owned());
+    }
+
+    let include_claude = !is_disabled_token(&claude_wrapper)
+        && (claude_bin_opt.is_some()
+            || claude_wrapper != "claude-chan"
+            || existing_claude.is_some()
+            || (!any_explicit_worker_flag
+                && args.non_interactive
+                && detected_claude_wrapper.is_some()
+                && detected_claude_bin.is_some()));
+    if include_claude {
+        entries.push(ManagedWorkerSpec {
+            name: "claude".into(),
+            wrapper: Some(claude_wrapper),
+            harness: Some("claude".into()),
+            harness_bin: claude_bin_opt,
+            permission: existing_claude.and_then(|e| e.permission.clone()),
+            default_agent_policy: existing_claude.and_then(|e| e.default_agent_policy.clone()),
+            enabled: Some(true),
+            env: existing_claude.map(|e| e.env.clone()).unwrap_or_default(),
+        });
+        configured_harnesses.push("claude".to_owned());
+    } else if detected_claude_bin.is_some() {
+        configured_harnesses.push("claude".to_owned());
     }
 
     let final_features = {
@@ -1906,6 +1984,58 @@ mod tests {
         assert_eq!(
             site.worker_entries[0].harness_bin.as_deref(),
             Some("/opt/omp")
+        );
+    }
+
+    #[test]
+    fn configure_wizard_supports_claude_flags_and_entries() {
+        assert_eq!(
+            parse_args([
+                OsString::from("chobits"),
+                OsString::from("configure"),
+                OsString::from("--non-interactive"),
+                OsString::from("--claude-wrapper=/opt/claude-chan"),
+                OsString::from("--claude-bin=/opt/claude"),
+            ])
+            .unwrap(),
+            CliCommand::Configure(ConfigureArgs {
+                non_interactive: true,
+                claude_wrapper: Some("/opt/claude-chan".into()),
+                claude_bin: Some("/opt/claude".into()),
+                ..ConfigureArgs::default()
+            })
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("claude.json");
+        let mut out = Vec::new();
+        run_configure(
+            ConfigureArgs {
+                config: Some(cfg.clone()),
+                site_id: Some("claude-box".into()),
+                listen: Some("127.0.0.1:18791".into()),
+                state_dir: Some(dir.path().join("claude-state")),
+                claude_wrapper: Some("/opt/claude-chan".into()),
+                claude_bin: Some("/opt/claude".into()),
+                non_interactive: true,
+                ..ConfigureArgs::default()
+            },
+            &mut Cursor::new(Vec::<u8>::new()),
+            &mut out,
+        )
+        .unwrap();
+        let loaded = Settings::load_from_path(Some(&cfg)).unwrap();
+        let site = loaded.site().unwrap();
+        assert_eq!(site.worker_entries.len(), 1);
+        assert_eq!(site.worker_entries[0].name, "claude");
+        assert_eq!(
+            site.worker_entries[0].wrapper.as_deref(),
+            Some("/opt/claude-chan")
+        );
+        assert_eq!(site.worker_entries[0].harness.as_deref(), Some("claude"));
+        assert_eq!(
+            site.worker_entries[0].harness_bin.as_deref(),
+            Some("/opt/claude")
         );
     }
 

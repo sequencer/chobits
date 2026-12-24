@@ -90,7 +90,7 @@
           in
           pkgs.runCommand "chobits-worker-package-bundle-check" { } ''
             set -euo pipefail
-            for bin in codex-chan agy-chan omp-chan codex agy omp; do
+            for bin in codex-chan agy-chan omp-chan claude-chan codex agy omp claude; do
               test -x "${workerPkg}/bin/$bin"
             done
 
