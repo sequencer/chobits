@@ -13,6 +13,8 @@ import {
 } from '@carbon/icons-react';
 import { apiUploadBlob } from '../../api/httpClient';
 import { shallowEqual, useStudioActions, useStudioChannelSelector, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
+import { useSafeTimeout } from '../../lib/useTimers';
 import { computeWakePlan } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { focusNoScroll, useIsomorphicLayoutEffect } from '../../components/completionPopup';
@@ -136,13 +138,22 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   });
   ghostRef.current = ghostCompletion;
 
+  const { scrollContainerRef, registerComposerTextarea } = useStudioDom();
+  const capsuleTimer = useSafeTimeout();
+  const hasReplyTarget = Boolean(replyTarget);
+  const replySeq = replyTarget?.seq;
+  const replyQuoteText = replyTarget?.quoteText;
+  const mentionOpen = mentionWizard.isOpen;
+  const closeMention = mentionWizard.closeReset;
+  const slashOpen = slashWizard.isOpen;
+  const closeSlash = slashWizard.closeReset;
+
   useEffect(() => {
     setActiveBlockIndex(0); setIsEditorFocused(false); setComposingRawOverride(null);
     isComposingRef.current = false; pendingLocalCaretRef.current = null;
     sizeStateRef.current = { height: -1, val: '', blockIdx: -1 };
-    mentionWizard.closeReset(); slashWizard.closeReset(); setAttachOpen(false); setSilentMode(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [thread.id]);
+    closeMention(); closeSlash(); setAttachOpen(false); setSilentMode(false);
+  }, [closeMention, closeSlash, thread.id]);
 
   // Layout-thrash-free textarea auto-resize + focus/caret restoration.
   useIsomorphicLayoutEffect(() => {
@@ -178,33 +189,33 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   }, [activeTextareaValue, clampedActiveIndex, isEditorFocused, showActiveBlockAsTextarea]);
 
   useEffect(() => {
-    if ((replyTarget || pendingQuotes.length > 0) && canTalk) {
+    if ((hasReplyTarget || pendingQuotes.length > 0) && canTalk) {
       setIsEditorFocused(true);
       setActiveBlockIndex(Math.max(0, blocks.length - 1));
       focusNoScroll(textareaRef.current);
     }
-  }, [replyTarget?.seq, replyTarget?.quoteText, pendingQuotes.length, canTalk, blocks.length]);
+  }, [hasReplyTarget, replySeq, replyQuoteText, pendingQuotes.length, canTalk, blocks.length]);
 
   useEffect(() => {
-    if (!attachOpen && !mentionWizard.isOpen && !slashWizard.isOpen) return undefined;
+    if (!attachOpen && !mentionOpen && !slashOpen) return undefined;
     const onDocMouseDown = (e: MouseEvent) => {
       if (capsuleRef.current && !capsuleRef.current.contains(e.target as Node)) {
-        setAttachOpen(false); mentionWizard.closeReset(); slashWizard.closeReset();
+        setAttachOpen(false); closeMention(); closeSlash();
       }
     };
     document.addEventListener('mousedown', onDocMouseDown);
     return () => document.removeEventListener('mousedown', onDocMouseDown);
-  }, [attachOpen, mentionWizard.isOpen, mentionWizard.closeReset, slashWizard.isOpen, slashWizard.closeReset]);
+  }, [attachOpen, mentionOpen, closeMention, slashOpen, closeSlash]);
 
   useEffect(() => {
     if (!isChainMode) return undefined;
-    mentionWizard.closeReset(); slashWizard.closeReset(); setAttachOpen(false);
+    closeMention(); closeSlash(); setAttachOpen(false);
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (!event.defaultPrevented && event.key === 'Escape') { event.preventDefault(); actions.setThreadFocusSeq(null); }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [actions, isChainMode, mentionWizard.closeReset, slashWizard.closeReset]);
+  }, [actions, isChainMode, closeMention, closeSlash]);
 
   const { maxPostSeq, postBySeq } = useMemo(() => {
     let max = 0;
@@ -245,6 +256,14 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
       .map((addr) => byAddr.get(addr))
       .filter((id): id is NonNullable<typeof id> => Boolean(id && !isAgentReadyToMention(id) && !skippedMap?.[id.address]));
   }, [canTalk, draft, identities, silentMode, skippedMap]);
+
+  const attachTextareaRef = useCallback(
+    (el: HTMLTextAreaElement | null) => {
+      textareaRef.current = el;
+      registerComposerTextarea(el);
+    },
+    [registerComposerTextarea],
+  );
 
   const chainExitDock = (
     <div className="cb-chain-exit-dock" data-carbon-surface-state={isChainMode ? 'enter' : 'exit'} aria-hidden={!isChainMode}>
@@ -349,9 +368,9 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     if (!actions.submitPost(thread.id, { silent: forceSilent || silentMode })) return;
     ghostCompletion.clearGhost(); mentionWizard.closeReset(); slashWizard.closeReset();
     setComposingRawOverride(null); setActiveBlockIndex(0); setAttachOpen(false);
-    if (typeof document !== 'undefined') {
+    if (typeof window !== 'undefined') {
       window.requestAnimationFrame(() => {
-        const scroller = document.querySelector<HTMLElement>('.gl-center > .gl-scroll');
+        const scroller = scrollContainerRef.current;
         if (!scroller) return;
         if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
         else scroller.scrollTop = scroller.scrollHeight;
@@ -434,7 +453,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
           : t('composerPlaceholderDirect', { iid: thread.iid });
   const handleFocus = () => { if (!isEditorFocused) setIsEditorFocused(true); ghostCompletion.handleFocus(); };
   const baseTextareaProps = {
-    ref: textareaRef, 'data-composer-input': 'true', rows: 1, 'aria-label': placeholderText,
+    ref: attachTextareaRef, 'data-composer-input': 'true', rows: 1, 'aria-label': placeholderText,
     value: activeTextareaValue, onChange: handleDraftChange, onKeyDown: handleKeyDown, onFocus: handleFocus, onBlur: handleTextareaBlur,
   };
 
@@ -509,8 +528,7 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                 ref={capsuleRef} className="sc-capsule"
                 onMouseDownCapture={() => {
                   pointerDownInCapsuleRef.current = true;
-                  if (typeof window !== 'undefined') window.setTimeout(() => { pointerDownInCapsuleRef.current = false; }, 0);
-                  else pointerDownInCapsuleRef.current = false;
+                  capsuleTimer.schedule(() => { pointerDownInCapsuleRef.current = false; }, 0);
                 }}
               >
                 <MentionCompletionMenu {...mentionWizard.menuProps} testIdPrefix="reply-completion" />

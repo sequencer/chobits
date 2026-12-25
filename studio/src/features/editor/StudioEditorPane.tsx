@@ -16,6 +16,7 @@ import { deriveWorkspaceGitRepos, utf8ByteLength } from '../../files/workspaceGi
 import { useI18n, useSliceT } from '../../i18n';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { computeEffectiveFileBrowserWidth, PANEL_SIZE_BOUNDS } from '../../lib/panelSizing';
+import { useSafeTimeout } from '../../lib/useTimers';
 import type { Thread, WorkspaceFile } from '../../types/models';
 import { copyToClipboard, downloadTextFile } from './editorUtils';
 import { FileBrowser } from './FileBrowser';
@@ -148,6 +149,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
   const tabStripRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ key: string; pointer: number; x: number; moved: boolean } | undefined>(undefined);
   const justDraggedRef = useRef(false);
+  const dragTimer = useSafeTimeout();
 
   const zoomBy = useCallback((step: -1 | 0 | 1) => {
     setFontSize((prev) => {
@@ -178,7 +180,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
     const cur = dragRef.current;
     if (cur?.pointer !== pointerId) return;
     dragRef.current = undefined;
-    if (cur.moved) { justDraggedRef.current = true; setTimeout(() => { justDraggedRef.current = false; }); }
+    if (cur.moved) { justDraggedRef.current = true; dragTimer.schedule(() => { justDraggedRef.current = false; }, 0); }
   };
 
   const revertLabel = locale === 'zh-CN' ? '撤销未保存更改' : 'Revert changes';

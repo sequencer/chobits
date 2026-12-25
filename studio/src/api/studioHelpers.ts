@@ -1,0 +1,325 @@
+import type {
+  Attachment, CenterViewMode, Identity, MailGateHold, MailGatePolicy, NewThreadDraft,
+  Project, ProjectColorKey, ProjectIconKey, ResourceSharePolicy, SpawnAgentInput,
+  Thread, ThreadEventItem, ThreadRunItem, ThreadTimelineItem,
+} from '../types/models';
+import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId, normalizeTriggerPolicy } from '../types/models';
+import type { AncestorHoldWarningDetails } from './httpClient';
+import { isStaleRunUpdate } from './runStream';
+import { canonicalizeMentionsForWire } from '../lib/identityPrettifier';
+import { expandSecretMagicTokensForWire } from '../lib/secretLeaseTokens';
+import { isMobileViewport } from '../lib/panelSizing';
+import { resolveThreadFromRef, type parseStudioLocation } from '../lib/studioRouter';
+import { parseIdentityAddress } from './wakePlan';
+import { canViewProjectHelper, getThreadAccessHelper } from './studioPermissions';
+import type { Locale } from '../i18n/common';
+import { tStore } from '../i18n/storeMessages';
+
+export const EMPTY_MAIL_GATE_POLICY: MailGatePolicy = { pausedSenders: {}, inboundHoldTargets: {} };
+export const EMPTY_HOLDS: MailGateHold[] = [];
+export const DELIVERY_STAGE_RANK: Record<NonNullable<ThreadRunItem['deliveryStage']>, number> = {
+  queued: 1,
+  claimed: 2,
+  running: 3,
+  reconciling: 4,
+};
+export const EXPIRY_DAYS: Partial<Record<ResourceSharePolicy, number>> = {
+  '1d': 1,
+  '1w': 7,
+  '1m': 30,
+  '3m': 90,
+  '1y': 365,
+};
+
+export const nowTime = () => new Date().toISOString();
+export const errMessage = (err: unknown, fallback?: string) => (err instanceof Error ? err.message : fallback ?? String(err));
+export const defaultRightPanelOpen = () => !(typeof window !== 'undefined' && isMobileViewport(window.innerWidth));
+
+export function upsertById<T extends { id: string }>(list: readonly T[], item: T, prepend = false): T[] {
+  const idx = list.findIndex((x) => x.id === item.id);
+  if (idx === -1) return prepend ? [item, ...list] : [...list, item];
+  const next = list.slice();
+  next[idx] = item;
+  return next;
+}
+
+export function isAncestorHoldWarningDetails(details: unknown): details is AncestorHoldWarningDetails {
+  if (!details || typeof details !== 'object') return false;
+  const d = details as Partial<AncestorHoldWarningDetails>;
+  return (d.code === 'unapproved_ancestor_holds' || d.code === 'rejected_ancestor_holds') && Array.isArray(d.ancestor_holds);
+}
+
+export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, nextThread: Thread): Thread {
+  if (!prevThread) return nextThread;
+  const prevRunsById = new Map<string, ThreadRunItem>();
+  for (const item of prevThread.items) if (item.type === 'run') prevRunsById.set(item.runId, item);
+  if (prevRunsById.size === 0) return nextThread;
+
+  let changed = false;
+  const mergedItems = nextThread.items.map((item) => {
+    if (item.type !== 'run') return item;
+    const prevRun = prevRunsById.get(item.runId);
+    if (!prevRun) return item;
+    if (isStaleRunUpdate(prevRun, item)) { changed = true; return prevRun; }
+    if (item.attemptId && prevRun.attemptId && item.attemptId !== prevRun.attemptId) return item;
+
+    const mergedRawFrames = item.rawFrames?.length ? item.rawFrames : prevRun.rawFrames;
+    const mergedLastFrameSeq = Math.max(item.lastFrameSeq ?? 0, prevRun.lastFrameSeq ?? 0);
+    const preserveLiveEvents = item.status === 'running' && prevRun.status === 'running' && item.events.length === 0 && prevRun.events.length > 0;
+    const mergedEvents = preserveLiveEvents ? prevRun.events : item.events;
+    const mergedStreamPreview = item.streamPreview !== undefined ? item.streamPreview : preserveLiveEvents ? prevRun.streamPreview : undefined;
+    const mergedUsage = item.usage ?? prevRun.usage;
+
+    let mergedStage = item.deliveryStage;
+    let preservedStaleMetadata = false;
+    if (item.status === 'running' && prevRun.status === 'running') {
+      const nextRank = item.deliveryStage ? DELIVERY_STAGE_RANK[item.deliveryStage] : 0;
+      const prevRank = prevRun.deliveryStage ? DELIVERY_STAGE_RANK[prevRun.deliveryStage] : 0;
+      if (prevRun.deliveryStage && prevRank > nextRank && !(prevRun.deliveryStage === 'reconciling' && item.deliveryStage === 'running')) {
+        mergedStage = prevRun.deliveryStage;
+        preservedStaleMetadata = true;
+      }
+      if (mergedRawFrames?.length && (mergedStage === 'queued' || mergedStage === 'claimed' || !mergedStage)) {
+        mergedStage = 'running';
+      }
+    }
+
+    if (
+      mergedRawFrames === item.rawFrames && mergedLastFrameSeq === (item.lastFrameSeq ?? 0) &&
+      mergedEvents === item.events && mergedStreamPreview === item.streamPreview &&
+      mergedUsage === item.usage &&
+      mergedStage === item.deliveryStage && !preservedStaleMetadata
+    ) return item;
+
+    changed = true;
+    const mergedCheckpoint = Math.max(item.lastCheckpointSeq ?? 0, prevRun.lastCheckpointSeq ?? 0);
+    return {
+      ...item, deliveryStage: mergedStage, attemptId: item.attemptId ?? prevRun.attemptId,
+      turnStatus: preservedStaleMetadata && prevRun.turnStatus ? prevRun.turnStatus : item.turnStatus,
+      attemptStatus: preservedStaleMetadata && prevRun.attemptStatus ? prevRun.attemptStatus : item.attemptStatus,
+      workerId: item.workerId ?? prevRun.workerId, harness: item.harness ?? prevRun.harness, sessionId: item.sessionId ?? prevRun.sessionId,
+      lastCheckpointSeq: mergedCheckpoint > 0 ? mergedCheckpoint : item.lastCheckpointSeq, claimedAt: item.claimedAt ?? prevRun.claimedAt,
+      leaseExpiresAt: preservedStaleMetadata && prevRun.leaseExpiresAt ? prevRun.leaseExpiresAt : item.leaseExpiresAt,
+      streamPreview: mergedStreamPreview, events: mergedEvents, rawFrames: mergedRawFrames,
+      lastFrameSeq: mergedLastFrameSeq > 0 ? mergedLastFrameSeq : item.lastFrameSeq,
+      usage: mergedUsage,
+    };
+  });
+  return changed ? { ...nextThread, items: mergedItems } : nextThread;
+}
+
+export function computeExpiryIso(policy: ResourceSharePolicy): string | undefined {
+  const days = EXPIRY_DAYS[policy] ?? 0;
+  return days > 0 ? new Date(Date.now() + days * 86_400_000).toISOString() : undefined;
+}
+
+export function shortHex(len = 6): string {
+  const chars = '0123456789abcdef';
+  let out = '';
+  for (let i = 0; i < len; i++) out += chars[Math.floor(Math.random() * 16)] ?? '0';
+  return out;
+}
+
+export function deriveThreadTitle(prompt: string, locale: Locale = 'zh-CN'): string {
+  const firstLine = prompt.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? '';
+  if (!firstLine) return tStore(locale, 'defaultThreadTitle');
+  const stripped = firstLine.replace(/^(?:@[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)?(?:@[A-Za-z0-9._-]+(?:~[A-Za-z0-9._-]+)?)?[\s,:;-]*)+/, '').trim() || firstLine;
+  const capped = stripped.slice(0, 68).trim();
+  return capped ? capped.charAt(0).toUpperCase() + capped.slice(1) : tStore(locale, 'defaultThreadTitle');
+}
+
+export function getMaxSeq(items: ThreadTimelineItem[]): number {
+  let max = 0;
+  for (const item of items) if (item.type === 'post' && item.seq > max) max = item.seq;
+  return max;
+}
+
+export const makeEventItem = (actor: string, action: string, detail?: string): ThreadEventItem => ({
+  type: 'event',
+  id: `ev-${shortHex(6)}`,
+  createdAt: nowTime(),
+  actor,
+  action,
+  detail,
+});
+
+export function markPostsReadForViewer(items: ThreadTimelineItem[], viewerAddr: string): ThreadTimelineItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.type !== 'post' || !item.unreadFor?.includes(viewerAddr)) return item;
+    changed = true;
+    return { ...item, unreadFor: item.unreadFor.filter((addr) => addr !== viewerAddr) };
+  });
+  return changed ? next : items;
+}
+
+export function isThreadUserPinnedHelper(
+  userPinnedByViewer: Record<string, readonly string[]>,
+  viewerAddr: string,
+  threadId: string,
+): boolean {
+  return Boolean(userPinnedByViewer[viewerAddr]?.includes(threadId));
+}
+
+export function toggleUserPinnedListHelper(currentIds: readonly string[], threadId: string): string[] {
+  return currentIds.includes(threadId) ? currentIds.filter((id) => id !== threadId) : [threadId, ...currentIds];
+}
+
+export function toggleProjectFolderCollapsedHelper(current: Record<string, boolean>, projectId: string): Record<string, boolean> {
+  return { ...current, [projectId]: !current[projectId] };
+}
+
+export function updateProjectStyleHelper(
+  projects: readonly Project[],
+  projectId: string,
+  patch: { icon?: ProjectIconKey; color?: ProjectColorKey | null },
+): Project[] {
+  return projects.map((p) => (p.id !== projectId ? p : {
+    ...p,
+    icon: patch.icon !== undefined ? patch.icon : p.icon,
+    color: patch.color === undefined ? p.color : patch.color === null ? undefined : patch.color,
+  }));
+}
+
+export function deleteProjectFromStateHelper(
+  projects: readonly Project[],
+  threads: readonly Thread[],
+  drafts: readonly NewThreadDraft[],
+  projectId: string,
+): { projects: Project[]; threads: Thread[]; drafts: NewThreadDraft[] } {
+  return {
+    projects: projects.filter((p) => p.id !== projectId),
+    threads: threads.map((t) => (t.projectId === projectId ? { ...t, projectId: null, pinned: false, pinnedAt: undefined, pinnedBy: undefined } : t)),
+    drafts: drafts.map((d) => (d.projectId === projectId ? { ...d, projectId: null } : d)),
+  };
+}
+
+export function upsertThreadDraftHelper(_current: readonly NewThreadDraft[], draft: NewThreadDraft): NewThreadDraft[] {
+  return [draft];
+}
+
+export function deleteThreadDraftHelper(_current: readonly NewThreadDraft[], _draftId?: string): NewThreadDraft[] {
+  return [];
+}
+
+export function getThreadWorkspaceSlugHelper(thread: Thread): string {
+  return thread.id.replace(/@/g, '_at_').replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
+export function buildCreateThreadWirePayloadHelper(
+  input: { title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput },
+  identities: readonly Identity[],
+) {
+  return { ...input, prompt: expandSecretMagicTokensForWire(canonicalizeMentionsForWire(input.prompt, identities)) };
+}
+
+export function buildCreatePostWirePayloadHelper(
+  input: { body: string; inReplyTo: number | null; attachments: Attachment[]; skippedTargets: string[] },
+  identities: readonly Identity[],
+) {
+  return { ...input, body: expandSecretMagicTokensForWire(canonicalizeMentionsForWire(input.body, identities)) };
+}
+
+export function resolveSelectedRunHelper(thread: Thread, selectedRunId?: string | null): ThreadRunItem | null {
+  const runs = thread.items.filter((item): item is ThreadRunItem => item.type === 'run');
+  if (runs.length === 0) return null;
+  if (selectedRunId) {
+    const matched = runs.find((run) => run.runId === selectedRunId || run.id === selectedRunId);
+    if (matched) return matched;
+  }
+  for (let i = runs.length - 1; i >= 0; i -= 1) if (runs[i]?.status === 'running') return runs[i]!;
+  return runs[runs.length - 1] ?? null;
+}
+
+export function validateAgentName(
+  rawName: string,
+  site: string,
+  identities: readonly Identity[],
+  locale: Locale,
+  excludeAddress?: string,
+): string | null {
+  if (!rawName) return null;
+  if (!/^[A-Za-z0-9._-]+$/.test(rawName)) return tStore(locale, 'agentNameInvalidChars');
+  const lower = rawName.toLowerCase();
+  const duplicate = identities.some(
+    (id) => id.address !== excludeAddress && id.site === site && parseIdentityAddress(id.address).name.toLowerCase() === lower,
+  );
+  return duplicate ? tStore(locale, 'agentNameDuplicate', { site, name: rawName }) : null;
+}
+
+export function normalizeThreadParticipants(threads: readonly Thread[]): Thread[] {
+  return threads.map((t) => ({
+    ...t,
+    participants: t.participants.map((p) => ({
+      ...p,
+      triggerPolicy: normalizeTriggerPolicy(p.triggerPolicy),
+    })),
+  }));
+}
+
+export function reconcileInitialRouteState(
+  initialRoute: ReturnType<typeof parseStudioLocation>,
+  authThreads: readonly Thread[],
+  authProjects: readonly Project[],
+  authViewer: string,
+  authAdmin: boolean,
+  isLiveSession: boolean,
+): {
+  centerView: CenterViewMode;
+  projectId: string | null;
+  threadId: string;
+  initialEditorFileForThread: { threadId: string; file: string } | null;
+  shouldLoadInitialWorkspace: boolean;
+} {
+  let nextCenterView = initialRoute.centerView;
+  let nextProjectId = initialRoute.projectId;
+  let nextThreadId =
+    resolveThreadFromRef(authThreads, initialRoute.threadRef)?.id ??
+    authThreads.find((t) =>
+      getThreadAccessHelper(
+        t,
+        t.projectId ? (authProjects.find((pr) => pr.id === t.projectId) ?? null) : null,
+        authViewer,
+        authAdmin,
+      ).canRead,
+    )?.id ??
+    authThreads[0]?.id ??
+    '';
+  let initialEditorFileForThread: { threadId: string; file: string } | null = null;
+  let shouldLoadInitialWorkspace = false;
+
+  if (initialRoute.centerView === 'thread') {
+    const matched = resolveThreadFromRef(authThreads, initialRoute.threadRef);
+    const proj = matched?.projectId ? (authProjects.find((pr) => pr.id === matched.projectId) ?? null) : null;
+    if (matched && getThreadAccessHelper(matched, proj, authViewer, authAdmin).canRead) {
+      nextThreadId = matched.id;
+      if (initialRoute.editorFile) {
+        initialEditorFileForThread = { threadId: matched.id, file: initialRoute.editorFile };
+      }
+      if (isLiveSession && initialRoute.rightPanelMode === 'editor' && (initialRoute.rightPanelOpen ?? true)) {
+        shouldLoadInitialWorkspace = true;
+      }
+    } else {
+      nextCenterView = 'dashboard';
+    }
+  } else if (initialRoute.centerView === 'project' || initialRoute.centerView === 'project-wiki') {
+    if (isUncategorizedProjectId(initialRoute.projectId)) {
+      nextProjectId = UNCATEGORIZED_PROJECT_ID;
+      nextCenterView = 'project';
+    } else {
+      const proj = initialRoute.projectId ? authProjects.find((p) => p.id === initialRoute.projectId) : undefined;
+      if (!proj || !canViewProjectHelper(proj, authViewer, authAdmin)) {
+        nextCenterView = 'dashboard';
+        nextProjectId = null;
+      }
+    }
+  }
+
+  return {
+    centerView: nextCenterView,
+    projectId: nextProjectId,
+    threadId: nextThreadId,
+    initialEditorFileForThread,
+    shouldLoadInitialWorkspace,
+  };
+}

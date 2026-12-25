@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { formatLocalTime } from '../lib/localTime';
+import { registerSessionCleanup } from './sessionCleanup';
 
 export type DevtoolsNetworkKind = 'fetch' | 'sse';
 
@@ -110,6 +111,7 @@ export function clearDevtoolsCapture(): void {
   pendingHttpTimers.clear();
   publishSnapshot();
 }
+registerSessionCleanup(clearDevtoolsCapture);
 
 export function recordHttpStart(input: RecordHttpStartInput): number {
   const id = appendEntry((seqId, startedAtIso, timeShort) => ({

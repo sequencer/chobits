@@ -127,11 +127,12 @@ export interface StudioApi {
   deleteTeam(teamId: string): Promise<{ deleted?: boolean; error?: string }>;
   addTeamMember(teamId: string, address: string, role?: 'member' | 'admin'): Promise<{ team?: StudioTeam; error?: string }>;
   removeTeamMember(teamId: string, address: string): Promise<{ team?: StudioTeam; error?: string }>;
+  dismissActionError(): void;
 }
 
 export interface StudioContextValue extends StudioApi {
   bootstrapSettled: boolean; backendConnected: boolean; streamReconnecting: boolean; isOfflineBlocked: boolean; peeringEnabled: boolean;
-  isSiteAdmin: boolean;
+  isSiteAdmin: boolean; actionError: { id: number; message: string } | null;
   resourceShares: ResourceShare[]; approvalHistory: ApprovalHistoryItem[]; workerResources: WorkerResource[];
   workerAccounts: WorkerAccountSlot[]; teams: StudioTeam[]; cronjobs: Cronjob[];
   cronjobModalState: CronjobModalState; secrets: UserSecret[]; theme: ThemeMode; viewer: string;

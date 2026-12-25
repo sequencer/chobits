@@ -7,6 +7,7 @@ import { FastTag as Tag } from '../../components/FastCarbon';
 import { Add, ArrowLeft, ArrowRight, Edit, FolderOpen, TrashCan } from '@carbon/icons-react';
 import { NoDataEmptyState } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
 import { Avatar } from '../../components/Avatar';
 import { GfmMarkdown } from '../../components/GfmMarkdown';
 import { IdentityBadge } from '../../components/IdentityBadge';
@@ -60,6 +61,7 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
   } = useStudioActions();
 
   const [editorTab, setEditorTab] = useState<EditorTab>('split');
+  const { registerScrollContainer } = useStudioDom();
   const splitStageRef = useRef<HTMLDivElement | null>(null);
   const splitBounds = PANEL_SIZE_BOUNDS.wikiSplitPct;
   const effectiveSplitPct = splitPct ?? splitBounds.defaultValue;
@@ -69,7 +71,7 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
   if (!project) {
     return (
       <div className="gl-center">
-        <div className="gl-scroll">
+        <div ref={registerScrollContainer} className="gl-scroll">
           <div className="gl-container cb-wiki-doc-wrap">
             <Tile className="cb-empty-tile">
               <NoDataEmptyState illustrationTheme={illustrationTheme} title={t('wikiHeadingSuffix')} subtitle={t('wikiEmptyBody')} />
@@ -112,7 +114,7 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
 
   return (
     <div className="gl-center">
-      <div className="gl-scroll">
+      <div ref={registerScrollContainer} className="gl-scroll">
         <div className="gl-container cb-wiki-doc-wrap">
           <Grid className="cb-grid-default">
             <Column sm={4} md={8} lg={16}>

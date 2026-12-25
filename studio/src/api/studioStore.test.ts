@@ -17,9 +17,11 @@ import {
   canManageProjectHelper,
   canMoveThreadToProjectHelper,
   canPinProjectThreadHelper,
+  canTalkInProjectHelper,
   canViewProjectHelper,
   deleteProjectFromStateHelper,
   deleteThreadDraftHelper,
+  deriveThreadTitle,
   getSameSiteShareTargetsHelper,
   getThreadAccessHelper,
   getThreadWorkspaceSlugHelper,
@@ -30,6 +32,7 @@ import {
   toggleUserPinnedListHelper,
   updateProjectStyleHelper,
   upsertThreadDraftHelper,
+  validateAgentName,
 } from './studioStore';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId } from '../types/models';
 import { prettifyComposerText } from '../lib/identityPrettifier';
@@ -255,26 +258,26 @@ describe('project & thread access helpers', () => {
   );
 
   it('enforces project view and creator management permissions', () => {
-    expect(canViewProjectHelper(projAxi, 'alice@laptop')).toBe(true);
-    expect(canManageProjectHelper(projAxi, 'alice@laptop')).toBe(true);
+    expect(canViewProjectHelper(projAxi, 'alice@laptop', false)).toBe(true);
+    expect(canManageProjectHelper(projAxi, 'alice@laptop', false)).toBe(true);
 
-    expect(canViewProjectHelper(projAxi, 'bob@laptop')).toBe(true);
-    expect(canManageProjectHelper(projAxi, 'bob@laptop')).toBe(false);
+    expect(canViewProjectHelper(projAxi, 'bob@laptop', false)).toBe(true);
+    expect(canManageProjectHelper(projAxi, 'bob@laptop', false)).toBe(false);
 
-    expect(canViewProjectHelper(projAxi, 'carol@idc')).toBe(true);
-    expect(canManageProjectHelper(projAxi, 'carol@idc')).toBe(false);
+    expect(canViewProjectHelper(projAxi, 'carol@idc', false)).toBe(true);
+    expect(canManageProjectHelper(projAxi, 'carol@idc', false)).toBe(false);
 
-    expect(canViewProjectHelper(projAxi, 'dave@eu-gpu')).toBe(false);
+    expect(canViewProjectHelper(projAxi, 'dave@eu-gpu', false)).toBe(false);
   });
 
   it('hides private security project proj-sec and thread th-39 from alice@laptop while granting carol@idc creator access', () => {
-    expect(canViewProjectHelper(projSec, 'alice@laptop')).toBe(false);
-    expect(canManageProjectHelper(projSec, 'alice@laptop')).toBe(false);
+    expect(canViewProjectHelper(projSec, 'alice@laptop', false)).toBe(false);
+    expect(canManageProjectHelper(projSec, 'alice@laptop', false)).toBe(false);
 
-    expect(canViewProjectHelper(projSec, 'carol@idc')).toBe(true);
-    expect(canManageProjectHelper(projSec, 'carol@idc')).toBe(true);
+    expect(canViewProjectHelper(projSec, 'carol@idc', false)).toBe(true);
+    expect(canManageProjectHelper(projSec, 'carol@idc', false)).toBe(true);
 
-    expect(getThreadAccessHelper(th39, projSec, 'alice@laptop')).toEqual({
+    expect(getThreadAccessHelper(th39, projSec, 'alice@laptop', false)).toEqual({
       canRead: false,
       canTalk: false,
       roleLabel: 'No access',
@@ -282,7 +285,7 @@ describe('project & thread access helpers', () => {
       project: projSec,
     });
 
-    expect(getThreadAccessHelper(th39, projSec, 'carol@idc')).toEqual({
+    expect(getThreadAccessHelper(th39, projSec, 'carol@idc', false)).toEqual({
       canRead: true,
       canTalk: true,
       roleLabel: 'Creator',
@@ -290,7 +293,7 @@ describe('project & thread access helpers', () => {
       project: projSec,
     });
 
-    expect(getThreadAccessHelper(th39, projSec, 'dave@eu-gpu')).toEqual({
+    expect(getThreadAccessHelper(th39, projSec, 'dave@eu-gpu', false)).toEqual({
       canRead: true,
       canTalk: true,
       roleLabel: 'Member · Talk',
@@ -298,7 +301,7 @@ describe('project & thread access helpers', () => {
       project: projSec,
     });
 
-    expect(getThreadAccessHelper(th39, projSec, 'bob@laptop')).toEqual({
+    expect(getThreadAccessHelper(th39, projSec, 'bob@laptop', false)).toEqual({
       canRead: true,
       canTalk: false,
       roleLabel: 'Member · Read-only',
@@ -308,25 +311,25 @@ describe('project & thread access helpers', () => {
   });
 
   it('computes read, talk, creator, and direct-thread access via getThreadAccessHelper', () => {
-    expect(getThreadAccessHelper(th42, projAxi, 'alice@laptop')).toMatchObject({
+    expect(getThreadAccessHelper(th42, projAxi, 'alice@laptop', false)).toMatchObject({
       canRead: true,
       canTalk: true,
       roleLabel: 'Creator',
       isCreator: true,
     });
-    expect(getThreadAccessHelper(th42, projAxi, 'bob@laptop')).toMatchObject({
+    expect(getThreadAccessHelper(th42, projAxi, 'bob@laptop', false)).toMatchObject({
       canRead: true,
       canTalk: true,
       roleLabel: 'Member · Talk',
       isCreator: false,
     });
-    expect(getThreadAccessHelper(th42, projAxi, 'carol@idc')).toMatchObject({
+    expect(getThreadAccessHelper(th42, projAxi, 'carol@idc', false)).toMatchObject({
       canRead: true,
       canTalk: false,
       roleLabel: 'Member · Read-only',
       isCreator: false,
     });
-    expect(getThreadAccessHelper(th42, projAxi, 'dave@eu-gpu')).toMatchObject({
+    expect(getThreadAccessHelper(th42, projAxi, 'dave@eu-gpu', false)).toMatchObject({
       canRead: false,
       canTalk: false,
       roleLabel: 'No access',
@@ -334,21 +337,21 @@ describe('project & thread access helpers', () => {
     });
 
     // Direct thread (projectId: null) — strictly private to starter, explicit participants, or site admin
-    expect(getThreadAccessHelper(th44, null, 'alice@laptop')).toMatchObject({
+    expect(getThreadAccessHelper(th44, null, 'alice@laptop', false)).toMatchObject({
       canRead: true,
       canTalk: true,
       roleLabel: 'Creator',
       isCreator: true,
       project: null,
     });
-    expect(getThreadAccessHelper(th44, null, 'bob@laptop')).toMatchObject({
+    expect(getThreadAccessHelper(th44, null, 'bob@laptop', false)).toMatchObject({
       canRead: true,
       canTalk: true,
       roleLabel: 'Member · Talk',
       isCreator: false,
       project: null,
     });
-    expect(getThreadAccessHelper(th44, null, 'dave@eu-gpu')).toMatchObject({
+    expect(getThreadAccessHelper(th44, null, 'dave@eu-gpu', false)).toMatchObject({
       canRead: false,
       canTalk: false,
       roleLabel: 'No access',
@@ -366,7 +369,7 @@ describe('project & thread access helpers', () => {
           : item,
       ),
     };
-    expect(getThreadAccessHelper(mentionedNonParticipantThread, null, 'dave@eu-gpu')).toMatchObject({
+    expect(getThreadAccessHelper(mentionedNonParticipantThread, null, 'dave@eu-gpu', false)).toMatchObject({
       canRead: false,
       canTalk: false,
       roleLabel: 'No access',
@@ -377,6 +380,8 @@ describe('project & thread access helpers', () => {
     // isSiteAdmin override grants admin access across private projects and unassigned threads
     expect(canViewProjectHelper(projSec, 'dave@eu-gpu', true)).toBe(true);
     expect(canManageProjectHelper(projSec, 'dave@eu-gpu', true)).toBe(true);
+    expect(canTalkInProjectHelper(projSec, 'alice@laptop', false)).toBe(false);
+    expect(canTalkInProjectHelper(projSec, 'alice@laptop', true)).toBe(true);
     expect(getThreadAccessHelper(th39, projSec, 'alice@laptop', true)).toMatchObject({
       canRead: true,
       canTalk: true,
@@ -409,9 +414,9 @@ describe('project & thread access helpers', () => {
       'th-41',
     );
 
-    expect(canManageProjectHelper(projFed, 'alice@laptop')).toBe(true);
-    expect(canViewProjectHelper(projFed, 'alice@laptop')).toBe(true);
-    expect(getThreadAccessHelper(th41, projFed, 'alice@laptop')).toMatchObject({
+    expect(canManageProjectHelper(projFed, 'alice@laptop', false)).toBe(true);
+    expect(canViewProjectHelper(projFed, 'alice@laptop', false)).toBe(true);
+    expect(getThreadAccessHelper(th41, projFed, 'alice@laptop', false)).toMatchObject({
       canRead: true,
       canTalk: true,
       roleLabel: 'Admin',
@@ -454,11 +459,11 @@ describe('project & thread access helpers', () => {
     );
 
     // Project pinning only applies inside projects and only for Creator / Admin
-    expect(canPinProjectThreadHelper(th42, projAxi, 'alice@laptop')).toBe(true);
-    expect(canPinProjectThreadHelper(th42, projAxi, 'bob@laptop')).toBe(false);
-    expect(canPinProjectThreadHelper(th42, projAxi, 'carol@idc')).toBe(false);
-    expect(canPinProjectThreadHelper(th41, projFed, 'alice@laptop')).toBe(true);
-    expect(canPinProjectThreadHelper(th44, null, 'alice@laptop')).toBe(false);
+    expect(canPinProjectThreadHelper(th42, projAxi, 'alice@laptop', false)).toBe(true);
+    expect(canPinProjectThreadHelper(th42, projAxi, 'bob@laptop', false)).toBe(false);
+    expect(canPinProjectThreadHelper(th42, projAxi, 'carol@idc', false)).toBe(false);
+    expect(canPinProjectThreadHelper(th41, projFed, 'alice@laptop', false)).toBe(true);
+    expect(canPinProjectThreadHelper(th44, null, 'alice@laptop', false)).toBe(false);
 
     // Personal left-sidebar pins are per-user and independent of project-level thread.pinned
     expect(isThreadUserPinnedHelper(INITIAL_USER_PINNED_THREADS, 'alice@laptop', 'th-44')).toBe(
@@ -543,20 +548,20 @@ describe('project & thread access helpers', () => {
 
     // Moving threads between projects and Uncategorized
     expect(
-      canMoveThreadToProjectHelper(th42, projAxi, projAxi, 'proj-axi', 'alice@laptop'),
+      canMoveThreadToProjectHelper(th42, projAxi, projAxi, 'proj-axi', 'alice@laptop', false),
     ).toBe(false);
     expect(
-      canMoveThreadToProjectHelper(th42, projAxi, projFed, 'proj-fed', 'alice@laptop'),
+      canMoveThreadToProjectHelper(th42, projAxi, projFed, 'proj-fed', 'alice@laptop', false),
     ).toBe(true);
     expect(
-      canMoveThreadToProjectHelper(th42, projAxi, null, null, 'alice@laptop'),
+      canMoveThreadToProjectHelper(th42, projAxi, null, null, 'alice@laptop', false),
     ).toBe(true);
     expect(
-      canMoveThreadToProjectHelper(th37, null, projAxi, 'proj-axi', 'alice@laptop'),
+      canMoveThreadToProjectHelper(th37, null, projAxi, 'proj-axi', 'alice@laptop', false),
     ).toBe(true);
     // Read-only / unauthorized users cannot move threads
     expect(
-      canMoveThreadToProjectHelper(th37, null, projAxi, 'proj-axi', 'dave@eu-gpu'),
+      canMoveThreadToProjectHelper(th37, null, projAxi, 'proj-axi', 'dave@eu-gpu', false),
     ).toBe(false);
 
     // Deleting a project moves all its threads and buffered draft into Uncategorized (projectId = null) and clears project pins
@@ -988,5 +993,19 @@ describe('targeted SSE snapshot reconciliation', () => {
       { ...thread, items: [updatedPost, stale] },
     );
     expect(next.items).toEqual([updatedPost, current]);
+  });
+});
+
+describe('store i18n localization helpers', () => {
+  it('localizes deriveThreadTitle and validateAgentName across zh-CN and en', () => {
+    expect(deriveThreadTitle('   ', 'zh-CN')).toBe('新建话题');
+    expect(deriveThreadTitle('   ', 'en')).toBe('New thread');
+
+    expect(validateAgentName('bad name!', 'laptop', INITIAL_IDENTITIES, 'zh-CN')).toContain('名称只能包含');
+    expect(validateAgentName('bad name!', 'laptop', INITIAL_IDENTITIES, 'en')).toContain(
+      'letters, numbers, dots',
+    );
+    expect(validateAgentName('alice', 'laptop', INITIAL_IDENTITIES, 'en')).toContain('already exists');
+    expect(validateAgentName('unique-agent', 'laptop', INITIAL_IDENTITIES, 'en')).toBeNull();
   });
 });

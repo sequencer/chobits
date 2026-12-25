@@ -53,7 +53,7 @@ export const ThreadSummaryBox = memo(function ThreadSummaryBox({ thread }: Threa
   }, [identities, thread.hostSite]);
   const isRefreshing = useMemo(() => isThreadSummaryRefreshing(thread), [thread]);
 
-  useEffect(() => { setIsEditing(false); setDraftSummary(prettifyComposerText(thread.summary)); setPickerOpen(false); }, [thread.id]);
+  useEffect(() => { setIsEditing(false); setPickerOpen(false); }, [thread.id]);
 
   useEffect(() => {
     if (!canTalk || isEditing || isRefreshing || refreshAnchorSeq === null) return;

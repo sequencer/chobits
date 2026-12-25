@@ -35,14 +35,13 @@ function getProjectViewerBadge(project: Project, viewer: string, tc: (k: CommonK
 export const GlobalWikiDashboard = memo(function GlobalWikiDashboard() {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
-  const { theme, viewer, threads, wikiByProject, centerView, projects, getVisibleProjects } = useStudioSelector(
+  const { theme, viewer, threads, wikiByProject, centerView, getVisibleProjects } = useStudioSelector(
     (s) => ({
       theme: s.theme,
       viewer: s.viewer,
       threads: s.threads,
       wikiByProject: s.wikiByProject,
       centerView: s.centerView,
-      projects: s.projects,
       getVisibleProjects: s.getVisibleProjects,
     }),
     shallowEqual,
@@ -50,7 +49,7 @@ export const GlobalWikiDashboard = memo(function GlobalWikiDashboard() {
   const { openProjectWiki, openProjectDashboard } = useStudioActions();
   const [query, setQuery] = useState('');
 
-  const visibleProjects = useMemo(() => getVisibleProjects(), [getVisibleProjects, projects, viewer]);
+  const visibleProjects = useMemo(() => getVisibleProjects(), [getVisibleProjects]);
   const totalWikiPages = useMemo(
     () => visibleProjects.reduce((sum, proj) => sum + (wikiByProject[proj.id]?.length ?? 0), 0),
     [visibleProjects, wikiByProject],

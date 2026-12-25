@@ -1,0 +1,349 @@
+import { useCallback, useMemo } from 'react';
+import type {
+  Identity, MailGateHold, Project, Thread, ThreadAccessInfo, ThreadPostItem, WakePlan,
+} from '../types/models';
+import {
+  EMPTY_HOLDS, getThreadWorkspaceSlugHelper, isThreadUserPinnedHelper,
+} from './studioHelpers';
+import {
+  canDeleteProjectHelper, canManageProjectHelper, canMoveThreadToProjectHelper,
+  canPinProjectThreadHelper, canViewProjectHelper, getThreadAccessHelper,
+} from './studioPermissions';
+import { computeWakePlan, parseIdentityAddress } from './wakePlan';
+
+export interface UseStudioDerivedInput {
+  identities: Identity[];
+  projects: readonly Project[];
+  threads: readonly Thread[];
+  mailHolds: readonly MailGateHold[];
+  viewer: string;
+  isSiteAdmin: boolean;
+  userPinnedByViewer: Record<string, string[]>;
+  userArchivedByViewer: Record<string, string[]>;
+  skippedWakeByThread: Record<string, Record<string, boolean>>;
+}
+
+export function useStudioDerived({
+  identities,
+  projects,
+  threads,
+  mailHolds,
+  viewer,
+  isSiteAdmin,
+  userPinnedByViewer,
+  userArchivedByViewer,
+  skippedWakeByThread,
+}: UseStudioDerivedInput) {
+  const identityIndex = useMemo(() => {
+    const exact = new Map<string, Identity>();
+    const siteUuid = new Map<string, Identity>();
+    const shortAtSite = new Map<string, Identity>();
+    for (const id of identities) {
+      exact.set(id.address, id);
+      const p = parseIdentityAddress(id.address);
+      if (p.uuid && p.site) {
+        const k = `${p.site.toLowerCase()}::${p.uuid.toLowerCase()}`;
+        if (!siteUuid.has(k)) siteUuid.set(k, id);
+      }
+      if (p.site) {
+        const k = p.shortAtSite.toLowerCase();
+        if (!shortAtSite.has(k)) shortAtSite.set(k, id);
+      }
+    }
+    return { exact, siteUuid, shortAtSite };
+  }, [identities]);
+
+  const projectsById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
+  const threadsById = useMemo(() => new Map(threads.map((t) => [t.id, t])), [threads]);
+
+  const pendingHoldsIndex = useMemo(() => {
+    const byThread = new Map<string, MailGateHold[]>();
+    const pending: MailGateHold[] = [];
+    for (const h of mailHolds) {
+      if (h.status !== 'pending') continue;
+      pending.push(h);
+      if (h.threadId) {
+        const list = byThread.get(h.threadId);
+        if (list) list.push(h);
+        else byThread.set(h.threadId, [h]);
+      }
+    }
+    return { byThread, pending };
+  }, [mailHolds]);
+
+  const getIdentity = useCallback(
+    (address: string): Identity | undefined => {
+      const exactRaw = identityIndex.exact.get(address);
+      if (exactRaw) return exactRaw;
+      const clean = address.charCodeAt(0) === 64 ? address.replace(/^@+/, '') : address;
+      const exact = identityIndex.exact.get(clean);
+      if (exact) return exact;
+      const parsed = parseIdentityAddress(clean);
+      if (parsed.uuid && parsed.site) {
+        const byUid = identityIndex.siteUuid.get(`${parsed.site.toLowerCase()}::${parsed.uuid.toLowerCase()}`);
+        if (byUid) return byUid;
+      }
+      return parsed.site ? identityIndex.shortAtSite.get(parsed.shortAtSite.toLowerCase()) : undefined;
+    },
+    [identityIndex],
+  );
+
+  const getProject = useCallback(
+    (projectId: string | null): Project | null => (projectId ? (projectsById.get(projectId) ?? null) : null),
+    [projectsById],
+  );
+
+  const getThreadAccess = useCallback(
+    (thread: Thread, viewerAddr?: string): ThreadAccessInfo =>
+      getThreadAccessHelper(
+        thread,
+        thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
+        viewerAddr ?? viewer,
+        isSiteAdmin,
+      ),
+    [isSiteAdmin, projectsById, viewer],
+  );
+
+  const canViewProject = useCallback(
+    (project: Project, viewerAddr?: string) => canViewProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
+    [isSiteAdmin, viewer],
+  );
+
+  const canManageProject = useCallback(
+    (project: Project, viewerAddr?: string) => canManageProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
+    [isSiteAdmin, viewer],
+  );
+
+  const canDeleteProject = useCallback(
+    (project: Project, viewerAddr?: string) => canDeleteProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
+    [isSiteAdmin, viewer],
+  );
+
+  const canMoveThreadToProject = useCallback(
+    (thread: Thread, targetProjectId: string | null, viewerAddr?: string) =>
+      canMoveThreadToProjectHelper(
+        thread,
+        getProject(thread.projectId),
+        getProject(targetProjectId),
+        targetProjectId,
+        viewerAddr ?? viewer,
+        isSiteAdmin,
+      ),
+    [getProject, isSiteAdmin, viewer],
+  );
+
+  const canPinThread = useCallback(
+    (thread: Thread, viewerAddr?: string) =>
+      canPinProjectThreadHelper(thread, getProject(thread.projectId), viewerAddr ?? viewer, isSiteAdmin),
+    [getProject, isSiteAdmin, viewer],
+  );
+
+  const isThreadUserPinned = useCallback(
+    (threadId: string, viewerAddr?: string) =>
+      isThreadUserPinnedHelper(userPinnedByViewer, viewerAddr ?? viewer, threadId),
+    [userPinnedByViewer, viewer],
+  );
+
+  const isThreadUserArchived = useCallback(
+    (threadId: string, viewerAddr?: string) => (userArchivedByViewer[viewerAddr ?? viewer] ?? []).includes(threadId),
+    [userArchivedByViewer, viewer],
+  );
+
+  const getPendingMailHoldsForThread = useCallback(
+    (threadId: string) => pendingHoldsIndex.byThread.get(threadId) ?? EMPTY_HOLDS,
+    [pendingHoldsIndex],
+  );
+
+  const computePendingHoldsFor = useCallback(
+    (target: string) => {
+      const out: { hold: MailGateHold; thread: Thread }[] = [];
+      for (const hold of pendingHoldsIndex.pending) {
+        const thread = hold.threadId ? threadsById.get(hold.threadId) : undefined;
+        if (
+          thread &&
+          getThreadAccessHelper(
+            thread,
+            thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
+            target,
+            isSiteAdmin,
+          ).canRead
+        ) {
+          out.push({ hold, thread });
+        }
+      }
+      return out;
+    },
+    [isSiteAdmin, pendingHoldsIndex, projectsById, threadsById],
+  );
+
+  const viewerPendingHolds = useMemo(() => computePendingHoldsFor(viewer), [computePendingHoldsFor, viewer]);
+  const getVisiblePendingMailHolds = useCallback(
+    (viewerAddr?: string) => (viewerAddr === undefined || viewerAddr === viewer ? viewerPendingHolds : computePendingHoldsFor(viewerAddr)),
+    [computePendingHoldsFor, viewer, viewerPendingHolds],
+  );
+
+  const visibleProjectsForViewer = useMemo(
+    () => projects.filter((p) => canViewProjectHelper(p, viewer, isSiteAdmin)),
+    [isSiteAdmin, projects, viewer],
+  );
+  const getVisibleProjects = useCallback(() => visibleProjectsForViewer, [visibleProjectsForViewer]);
+
+  const visibleThreadsForViewer = useMemo(
+    () =>
+      threads.filter((t) =>
+        getThreadAccessHelper(
+          t,
+          t.projectId ? (projectsById.get(t.projectId) ?? null) : null,
+          viewer,
+          isSiteAdmin,
+        ).canRead,
+      ),
+    [isSiteAdmin, projectsById, threads, viewer],
+  );
+  const getVisibleThreads = useCallback(() => visibleThreadsForViewer, [visibleThreadsForViewer]);
+
+  const getUnreadCountForThread = useCallback(
+    (thread: Thread, viewerAddr?: string) => {
+      const target = viewerAddr ?? viewer;
+      if (
+        !getThreadAccessHelper(
+          thread,
+          thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
+          target,
+          isSiteAdmin,
+        ).canRead
+      ) {
+        return 0;
+      }
+      let count = 0;
+      for (const item of thread.items) {
+        if (item.type === 'post' && item.author !== target && item.unreadFor?.includes(target)) count++;
+      }
+      return count;
+    },
+    [isSiteAdmin, projectsById, viewer],
+  );
+
+  const computeUnhandledMentionsFor = useCallback(
+    (target: string) => {
+      const results: { thread: Thread; post: ThreadPostItem }[] = [];
+      for (const thread of threads) {
+        if (
+          !getThreadAccessHelper(
+            thread,
+            thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
+            target,
+            isSiteAdmin,
+          ).canRead
+        ) {
+          continue;
+        }
+        for (const item of thread.items) {
+          if (item.type === 'post' && item.author !== target && item.unhandledMentionFor?.includes(target)) {
+            results.push({ thread, post: item });
+          }
+        }
+      }
+      results.sort((a, b) => Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed'));
+      return results;
+    },
+    [isSiteAdmin, projectsById, threads],
+  );
+
+  const viewerUnhandledMentions = useMemo(
+    () => computeUnhandledMentionsFor(viewer),
+    [computeUnhandledMentionsFor, viewer],
+  );
+  const getUnhandledMentionsForViewer = useCallback(
+    (viewerAddr?: string) =>
+      viewerAddr === undefined || viewerAddr === viewer ? viewerUnhandledMentions : computeUnhandledMentionsFor(viewerAddr),
+    [computeUnhandledMentionsFor, viewer, viewerUnhandledMentions],
+  );
+
+  const computeSubscribedUpdatesFor = useCallback(
+    (target: string) => {
+      const results: { thread: Thread; unreadCount: number }[] = [];
+      for (const thread of threads) {
+        if (
+          !getThreadAccessHelper(
+            thread,
+            thread.projectId ? (projectsById.get(thread.projectId) ?? null) : null,
+            target,
+            isSiteAdmin,
+          ).canRead
+        ) {
+          continue;
+        }
+        if (!thread.participants.some((p) => p.address === target && p.subscribed)) continue;
+        const unreadCount = getUnreadCountForThread(thread, target);
+        if (unreadCount > 0) results.push({ thread, unreadCount });
+      }
+      results.sort((a, b) => Number(a.thread.status === 'closed') - Number(b.thread.status === 'closed'));
+      return results;
+    },
+    [getUnreadCountForThread, isSiteAdmin, projectsById, threads],
+  );
+
+  const viewerSubscribedUpdates = useMemo(
+    () => computeSubscribedUpdatesFor(viewer),
+    [computeSubscribedUpdatesFor, viewer],
+  );
+  const getSubscribedUpdatesForViewer = useCallback(
+    (viewerAddr?: string) =>
+      viewerAddr === undefined || viewerAddr === viewer ? viewerSubscribedUpdates : computeSubscribedUpdatesFor(viewerAddr),
+    [computeSubscribedUpdatesFor, viewer, viewerSubscribedUpdates],
+  );
+
+  const viewerActionableCount =
+    viewerPendingHolds.length + viewerUnhandledMentions.length + viewerSubscribedUpdates.length;
+  const getDashboardActionableCount = useCallback(
+    (viewerAddr?: string) => {
+      if (viewerAddr === undefined || viewerAddr === viewer) return viewerActionableCount;
+      return (
+        computePendingHoldsFor(viewerAddr).length +
+        computeUnhandledMentionsFor(viewerAddr).length +
+        computeSubscribedUpdatesFor(viewerAddr).length
+      );
+    },
+    [
+      computePendingHoldsFor,
+      computeSubscribedUpdatesFor,
+      computeUnhandledMentionsFor,
+      viewer,
+      viewerActionableCount,
+    ],
+  );
+
+  const computeThreadWakePlan = useCallback(
+    (thread: Thread, draftText: string): WakePlan =>
+      computeWakePlan(thread, draftText, viewer, identities, skippedWakeByThread[thread.id]),
+    [identities, skippedWakeByThread, viewer],
+  );
+
+  const getThreadWorkspaceSlug = useCallback((thread: Thread) => getThreadWorkspaceSlugHelper(thread), []);
+
+  return {
+    projectsById,
+    threadsById,
+    getIdentity,
+    getProject,
+    getThreadAccess,
+    canViewProject,
+    canManageProject,
+    canDeleteProject,
+    canMoveThreadToProject,
+    canPinThread,
+    isThreadUserPinned,
+    isThreadUserArchived,
+    getPendingMailHoldsForThread,
+    getVisiblePendingMailHolds,
+    getVisibleProjects,
+    getVisibleThreads,
+    getUnreadCountForThread,
+    getUnhandledMentionsForViewer,
+    getSubscribedUpdatesForViewer,
+    getDashboardActionableCount,
+    computeThreadWakePlan,
+    getThreadWorkspaceSlug,
+  };
+}

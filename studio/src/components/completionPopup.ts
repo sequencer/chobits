@@ -129,12 +129,13 @@ export function useCompletionPopupCore<S extends BasePopupState>({
   const phase = state?.transitionPhase ?? null;
   useEffect(() => {
     if (phase !== 'entering' || typeof window === 'undefined') return undefined;
-    if (timersRef.current.settle !== null) window.clearTimeout(timersRef.current.settle);
-    timersRef.current.settle = window.setTimeout(() => {
-      timersRef.current.settle = null;
+    const timers = timersRef.current;
+    if (timers.settle !== null) window.clearTimeout(timers.settle);
+    timers.settle = window.setTimeout(() => {
+      timers.settle = null;
       setState((prev) => (prev && prev.transitionPhase === 'entering' ? { ...prev, transitionPhase: 'idle' } : prev));
     }, enterSettleMs);
-    return () => { if (timersRef.current.settle !== null) { window.clearTimeout(timersRef.current.settle); timersRef.current.settle = null; } };
+    return () => { if (timers.settle !== null) { window.clearTimeout(timers.settle); timers.settle = null; } };
   }, [enterSettleMs, phase, setState]);
 
   const isOpen = state !== null;

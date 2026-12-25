@@ -7,6 +7,7 @@ import {
   type HttpAuthError,
   type StudioBootstrapResponse,
 } from './httpClient';
+import { runSessionCleanups } from './sessionCleanup';
 
 export interface AuthenticatedSession {
   viewer: string;
@@ -56,6 +57,7 @@ export interface SessionProviderProps {
 export function SessionProvider({ children, initialBootstrap }: SessionProviderProps) {
   const usingInitialBootstrap = Boolean(initialBootstrap);
   const sessionEpochRef = useRef(0);
+  const lastViewerRef = useRef<string | null>(initialBootstrap?.viewer ?? null);
   const retryAttemptRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [bootNonce, setBootNonce] = useState(0);
@@ -87,6 +89,8 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
     if (usingInitialBootstrap) return undefined;
     return subscribeHttpAuthErrors((authErr) => {
       clearRetryTimer();
+      lastViewerRef.current = null;
+      runSessionCleanups();
       setState(toAuthState(authErr));
     });
   }, [clearRetryTimer, usingInitialBootstrap]);
@@ -101,9 +105,15 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
         if (cancelled) return;
         if (!bootstrap.viewer) {
           clearRetryTimer();
+          lastViewerRef.current = null;
+          runSessionCleanups();
           setState({ kind: 'unauthorized', message: 'Missing authenticated viewer identity' });
           return;
         }
+        if (lastViewerRef.current !== null && lastViewerRef.current !== bootstrap.viewer) {
+          runSessionCleanups();
+        }
+        lastViewerRef.current = bootstrap.viewer;
         retryAttemptRef.current = 0;
         clearRetryTimer();
         sessionEpochRef.current += 1;
@@ -121,6 +131,8 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
         const authErr = parseAuthErrorFromApiError(err);
         if (authErr) {
           clearRetryTimer();
+          lastViewerRef.current = null;
+          runSessionCleanups();
           setState(toAuthState(authErr));
           return;
         }
@@ -170,6 +182,8 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
   const switchSession = useCallback(
     (nextBootstrap: StudioBootstrapResponse) => {
       clearRetryTimer();
+      lastViewerRef.current = nextBootstrap.viewer;
+      runSessionCleanups();
       sessionEpochRef.current += 1;
       setState({
         kind: 'authenticated',

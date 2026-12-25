@@ -19,6 +19,7 @@ import {
   validateOAuthCodeOrCallbackInput,
   type OAuthSubmissionValidationResult,
 } from '../lib/webCliLoginHelpers';
+import { useTransientValue } from '../lib/useTimers';
 import type {
   SlotExternalPolicy, SlotLocalPolicy, WorkerAccountSlot, WorkerLoginAuthMethod, WorkerLoginSession,
 } from '../types/models';
@@ -115,7 +116,7 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
     externalPolicy: (initialSession?.committedSlot?.externalPolicy ?? existingSlot?.externalPolicy ?? 'local_only') as SlotExternalPolicy,
   }));
   const [oauthInputError, setOauthInputError] = useState<string | null>(null);
-  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [copiedCode, triggerCopiedCode] = useTransientValue<string>(2000);
   const [session, setSession] = useState<WorkerLoginSession | null>(initialSession);
   const [committedSlot, setCommittedSlot] = useState<WorkerAccountSlot | null>(initialSession?.committedSlot ?? null);
   const [error, setError] = useState<string | null>(initialSession?.error ?? null);
@@ -317,7 +318,7 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
                   <span className="cb-connect-device-code-value" data-testid="web-login-device-code">{deviceCode}</span>
                   <Button
                     kind="ghost" size="sm" renderIcon={copiedCode === deviceCode ? Checkmark : Copy} data-testid="web-login-copy-code-btn"
-                    onClick={() => { navigator.clipboard?.writeText?.(deviceCode).catch(() => {}); setCopiedCode(deviceCode); setTimeout(() => setCopiedCode((p) => (p === deviceCode ? null : p)), 2000); }}
+                    onClick={() => { void navigator.clipboard?.writeText?.(deviceCode).catch(() => {}); triggerCopiedCode(deviceCode); }}
                   >
                     {t(copiedCode === deviceCode ? 'webLoginCopiedBtn' : 'webLoginCopyCodeBtn')}
                   </Button>

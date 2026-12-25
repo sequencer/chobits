@@ -3,6 +3,7 @@ import { Layer, Tile } from '@carbon/react';
 import { FastTag as Tag } from '../../components/FastCarbon';
 import { TableOfContents } from '@carbon/icons-react';
 import { shallowEqual, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useSliceT } from '../../i18n';
@@ -32,12 +33,13 @@ export const WikiTocSidebar = memo(function WikiTocSidebar({ project }: WikiTocS
   const markdown = isDraft ? wikiDraftBody : (activePage?.body ?? '');
   const tocItems = useMemo(() => extractWikiToc(markdown), [markdown]);
   const [activeId, setActiveId] = useState<string | null>(tocItems[0]?.id ?? null);
+  const { scrollContainerRef } = useStudioDom();
 
   useEffect(() => setActiveId(tocItems[0]?.id ?? null), [resolvedSlug, wikiDraftMode, tocItems]);
 
   useEffect(() => {
     if (tocItems.length === 0) return;
-    const scrollEl = document.querySelector<HTMLElement>('.gl-center > .gl-scroll');
+    const scrollEl = scrollContainerRef.current;
     if (!scrollEl) return;
     const onScroll = () => {
       const containerTop = scrollEl.getBoundingClientRect().top;
@@ -50,7 +52,7 @@ export const WikiTocSidebar = memo(function WikiTocSidebar({ project }: WikiTocS
     };
     scrollEl.addEventListener('scroll', onScroll, { passive: true });
     return () => scrollEl.removeEventListener('scroll', onScroll);
-  }, [tocItems]);
+  }, [scrollContainerRef, tocItems]);
 
   const displayGroup = isDraft ? wikiDraftGroup : activePage?.group;
 

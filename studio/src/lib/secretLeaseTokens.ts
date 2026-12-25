@@ -1,4 +1,5 @@
 import type { MintedSecretLease } from '../types/models';
+import { registerSessionCleanup } from '../api/sessionCleanup';
 import { findMarkdownCodeRanges } from './identityPrettifier';
 
 export const SECRET_MAGIC_PREFIX = '🔒$';
@@ -35,6 +36,7 @@ export function createSecretLeaseRegistry(): SecretLeaseRegistry {
 const defaultRegistry = createSecretLeaseRegistry();
 export const recordMintedSecretLeases = (leases: readonly MintedSecretLease[]): void => defaultRegistry.record(leases);
 export const clearMintedSecretLeases = (): void => defaultRegistry.clear();
+registerSessionCleanup(clearMintedSecretLeases);
 export const formatSecretMagicPlaceholder = (secretName: string): string => `${SECRET_MAGIC_PREFIX}${secretName}`;
 
 export function expandSecretMagicTokensForWire(text: string, registry: SecretLeaseRegistry = defaultRegistry): string {

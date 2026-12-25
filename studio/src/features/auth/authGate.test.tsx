@@ -5,11 +5,22 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import App from '../../App';
+import {
+  clearDevtoolsCapture,
+  getDevtoolsCaptureSnapshot,
+  recordHttpStart,
+} from '../../api/devtoolsRecorder';
 import { fetchStudioTeams, type StudioBootstrapResponse } from '../../api/httpClient';
 import { SessionProvider, useSession } from '../../api/sessionStore';
+import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
 import { AppErrorBoundary } from '../../components/AppErrorBoundary';
 import { I18nProvider } from '../../i18n';
+import {
+  clearMintedSecretLeases,
+  expandSecretMagicTokensForWire,
+  recordMintedSecretLeases,
+} from '../../lib/secretLeaseTokens';
 import { INITIAL_IDENTITIES, INITIAL_PROJECTS, INITIAL_SITES, INITIAL_THREADS } from '../../__tests__/fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -68,6 +79,8 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       });
       root = null;
     }
+    clearMintedSecretLeases();
+    clearDevtoolsCapture();
     container.remove();
     globalThis.fetch = originalFetch;
     globalThis.EventSource = originalEventSource;
@@ -293,5 +306,188 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
     const alertEl = container.querySelector('[role="alert"]');
     expect(alertEl).not.toBeNull();
     expect(alertEl?.textContent).toContain('Synthetic render explosion');
+  });
+
+  it('clears secretLeaseTokens and devtoolsRecorder caches on account switch and mid-session 401', async () => {
+    function SwitchHarness() {
+      const { state, switchSession } = useSession();
+      if (state.kind !== 'authenticated') return null;
+      return (
+        <button
+          data-testid="switch-account"
+          onClick={() => switchSession(makeBootstrap('bob@laptop'))}
+        >
+          {state.session.viewer}
+        </button>
+      );
+    }
+
+    recordMintedSecretLeases([{
+      leaseId: 'lease-1',
+      secretId: 'sec-1',
+      secretName: 'API_KEY',
+      uri: 'chobits-secret://lease-1',
+      ttlSpec: '10m',
+      maxUses: 1,
+      expiresAt: '2099-01-01T00:00:00Z',
+    }]);
+    recordHttpStart({ method: 'GET', url: '/fed/v1/studio/bootstrap' });
+    expect(expandSecretMagicTokensForWire('use 🔒$API_KEY')).toBe('use chobits-secret://lease-1');
+    expect(getDevtoolsCaptureSnapshot().entries.length).toBeGreaterThan(0);
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <SessionProvider initialBootstrap={makeBootstrap('alice@laptop')}>
+            <SwitchHarness />
+          </SessionProvider>
+        </I18nProvider>,
+      );
+    });
+
+    await act(async () => {
+      (container.querySelector('[data-testid="switch-account"]') as HTMLButtonElement).click();
+    });
+    expect(expandSecretMagicTokensForWire('use 🔒$API_KEY')).toBe('use 🔒$API_KEY');
+    expect(getDevtoolsCaptureSnapshot().entries).toHaveLength(0);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    root = null;
+
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/fed/v1/studio/bootstrap') {
+        return new Response(JSON.stringify(makeBootstrap('alice@laptop')), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'Token revoked' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<App />);
+    });
+    await flushAsync();
+
+    recordMintedSecretLeases([{
+      leaseId: 'lease-2',
+      secretId: 'sec-2',
+      secretName: 'GIT_PAT',
+      uri: 'chobits-secret://lease-2',
+      ttlSpec: '10m',
+      maxUses: 1,
+      expiresAt: '2099-01-01T00:00:00Z',
+    }]);
+    expect(getDevtoolsCaptureSnapshot().entries.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      await expect(fetchStudioTeams()).rejects.toThrow('Token revoked');
+    });
+    await flushAsync();
+
+    expect(expandSecretMagicTokensForWire('use 🔒$GIT_PAT')).toBe('use 🔒$GIT_PAT');
+    expect(getDevtoolsCaptureSnapshot().entries).toHaveLength(0);
+  });
+
+  it('surfaces actionError and reconciles optimistic state when a backend mutation fails', async () => {
+    const serverBootstrap = makeBootstrap('alice@laptop');
+    let bootstrapCount = 0;
+
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? 'GET';
+      if (url === '/fed/v1/studio/bootstrap') {
+        bootstrapCount += 1;
+        return new Response(JSON.stringify(serverBootstrap), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/fed/v1/projects' && method === 'POST') {
+        return new Response(JSON.stringify({ error: 'Project quota exceeded' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    function MutationProbe() {
+      const { createProject, dismissActionError } = useStudioActions();
+      const { projectsCount, actionError } = useStudioSelector(
+        (s) => ({
+          projectsCount: s.projects.length,
+          actionError: s.actionError,
+        }),
+        shallowEqual,
+      );
+      return (
+        <div>
+          <span data-testid="proj-count">{projectsCount}</span>
+          {actionError && <span data-testid="action-err">{actionError.message}</span>}
+          <button
+            data-testid="create-proj"
+            onClick={() => createProject({ name: 'Ghost Project', description: '' })}
+          >
+            create
+          </button>
+          <button data-testid="dismiss-err" onClick={dismissActionError}>
+            dismiss
+          </button>
+        </div>
+      );
+    }
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <SessionProvider
+            initialBootstrap={serverBootstrap}
+          >
+            <StudioProvider
+              session={{
+                viewer: 'alice@laptop',
+                isSiteAdmin: false,
+                sessionKey: 'alice@laptop:1',
+                bootstrap: serverBootstrap,
+              }}
+            >
+              <MutationProbe />
+            </StudioProvider>
+          </SessionProvider>
+        </I18nProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="proj-count"]')?.textContent).toBe(
+      String(INITIAL_PROJECTS.length),
+    );
+
+    await act(async () => {
+      (container.querySelector('[data-testid="create-proj"]') as HTMLButtonElement).click();
+    });
+    await flushAsync();
+
+    expect(bootstrapCount).toBe(1);
+    expect(container.querySelector('[data-testid="proj-count"]')?.textContent).toBe(
+      String(INITIAL_PROJECTS.length),
+    );
+    expect(container.querySelector('[data-testid="action-err"]')?.textContent).toContain(
+      'Project quota exceeded',
+    );
+
+    await act(async () => {
+      (container.querySelector('[data-testid="dismiss-err"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="action-err"]')).toBeNull();
   });
 });

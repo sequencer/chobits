@@ -54,7 +54,7 @@ export const MonacoCompareSurface = memo(function MonacoCompareSurface(props: Mo
       if (editorRef.current === made) made.setModel(null);
       made.dispose(); editorRef.current = undefined;
     };
-  }, []);
+  }, [cbRef, hostRef, syncingRef]);
 
   useEffect(() => {
     controlsRef.current = { next: () => editorRef.current?.goToDiff('next'), previous: () => editorRef.current?.goToDiff('previous') };
@@ -77,11 +77,11 @@ export const MonacoCompareSurface = memo(function MonacoCompareSurface(props: Mo
       modelsRef.current = [];
       left.dispose(); disposableRight?.dispose();
     };
-  }, [threadId, filePath, original, fileExists, modifiedValue]);
+  }, [threadId, filePath, original, fileExists, modifiedValue, syncingRef]);
 
   useLayoutEffect(() => {
     highlightAs(modelsRef.current, basename(filePath), chosenLanguage, (n) => cbRef.current.onLanguageName(n));
-  }, [threadId, filePath, original, modifiedValue, chosenLanguage]);
+  }, [cbRef, threadId, filePath, original, modifiedValue, chosenLanguage]);
 
   useEffect(() => {
     editorRef.current?.updateOptions({ fontSize, wordWrap: wordWrap ? 'on' : 'off', renderSideBySide: sideBySide });

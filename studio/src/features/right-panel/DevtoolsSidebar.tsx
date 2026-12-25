@@ -27,7 +27,9 @@ import {
   clearDevtoolsCapture, setDevtoolsCapturePaused, useDevtoolsCapture, type DevtoolsNetworkEntry,
 } from '../../api/devtoolsRecorder';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
 import { needsRunFrames } from '../../api/runStream';
+import { useTransientValue } from '../../lib/useTimers';
 import { CarbonStackedBarChart } from '../../components/CarbonCharts';
 import { PanelResizeHandle } from '../../components/PanelResizeHandle';
 import { useSliceT } from '../../i18n';
@@ -166,8 +168,9 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
   const [picking, setPicking] = useState(false);
   const [pickNotice, setPickNotice] = useState<string | null>(null);
   const [pickRect, setPickRect] = useState<PickHighlightRect | null>(null);
-  const [revealRect, setRevealRect] = useState<PickHighlightRect | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [revealRect, triggerRevealRect] = useTransientValue<PickHighlightRect>(900);
+  const [copiedId, triggerCopiedId] = useTransientValue<string>(1400);
+  const { chatRootRef, scrollContainerRef, centerContainerRef } = useStudioDom();
 
   const [turnOpenMap, setTurnOpenMap] = useState<Record<number, boolean>>({});
   const [showContextDelta, setShowContextDelta] = useState(false);
@@ -231,7 +234,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
 
   const revealTargetInChat = useCallback((target: DevtoolsChatTarget | undefined) => {
     if (!target) return;
-    const root = document.querySelector<HTMLElement>('[data-devtools-chat-root="true"]');
+    const root = chatRootRef.current;
     if (!root) return;
     const sel = target.runId ? `[data-devtools-run-id="${CSS.escape(target.runId)}"]`
       : target.holdId ? `[data-mail-hold-id="${CSS.escape(target.holdId)}"]`
@@ -243,10 +246,9 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
     el.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' });
     const box = el.getBoundingClientRect();
     if (box.width > 0 && box.height > 0) {
-      setRevealRect({ top: box.top, left: box.left, width: box.width, height: box.height });
-      window.setTimeout(() => setRevealRect(null), 900);
+      triggerRevealRect({ top: box.top, left: box.left, width: box.width, height: box.height });
     }
-  }, [openThread, thread.id]);
+  }, [chatRootRef, openThread, thread.id, triggerRevealRect]);
 
   const selectAndExpandAncestors = useCallback((rowKey: string, alsoRevealChat: boolean) => {
     const targetRow = rawByKey.get(rowKey);
@@ -266,7 +268,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
   useEffect(() => {
     if (!picking) { setPickRect(null); return undefined; }
     const extractTargetFromPoint = (clientX: number, clientY: number): { el: HTMLElement; target: DevtoolsChatTarget } | null => {
-      const chatRoot = document.querySelector<HTMLElement>('[data-devtools-chat-root="true"]');
+      const chatRoot = chatRootRef.current;
       if (!chatRoot) return null;
       for (const node of document.elementsFromPoint(clientX, clientY)) {
         if (!(node instanceof HTMLElement) || !chatRoot.contains(node)) continue;
@@ -303,7 +305,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
       });
     };
     const handleWheel = (e: WheelEvent) => {
-      const scroller = document.querySelector<HTMLElement>('.gl-center > .gl-scroll');
+      const scroller = scrollContainerRef.current;
       if (scroller && e.target instanceof HTMLElement && e.target.closest('.cb-dt-pick-mask')) scroller.scrollTop += e.deltaY;
     };
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -319,7 +321,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
       document.removeEventListener('wheel', handleWheel);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [picking, rawRows, selectAndExpandAncestors, t]);
+  }, [chatRootRef, picking, rawRows, scrollContainerRef, selectAndExpandAncestors, t]);
 
   const profiler = useMemo(
     () => buildProfilerSnapshot(thread, identities, mailHolds),
@@ -388,9 +390,8 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
 
   const copyPayload = useCallback((id: string, payload: unknown) => {
     void navigator.clipboard?.writeText(safeJsonStringify(payload)).catch(() => {});
-    setCopiedId(id);
-    window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1400);
-  }, []);
+    triggerCopiedId(id);
+  }, [triggerCopiedId]);
 
   const handleOpenReference = (refObj: InspectorObjectRef) => {
     setBreadcrumbs((prev) => [...prev, { label: refObj.label, rowKey: refObj.targetRowKey, data: refObj.data }]);
@@ -442,9 +443,7 @@ export const DevtoolsSidebar = memo(function DevtoolsSidebar({ thread, detailHei
     summaryCards.push({ title: t('dtSummaryTokens'), rows: tokenRows });
   }
 
-  const centerRect = picking && typeof document !== 'undefined'
-    ? document.querySelector<HTMLElement>('.gl-center')?.getBoundingClientRect()
-    : undefined;
+  const centerRect = picking ? centerContainerRef.current?.getBoundingClientRect() : undefined;
 
   return (
     <section className="cb-dt-root" aria-label={t('dtTitle')} data-testid="devtools-panel">

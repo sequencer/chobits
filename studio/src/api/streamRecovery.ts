@@ -18,30 +18,32 @@ export function createStreamRecovery(options: {
 
   function schedule(delay = 150) {
     if (closed || running || timer !== undefined || disconnected) return;
-    timer = setTimeout(async () => {
-      timer = undefined;
-      if (closed || disconnected) return;
-      running = true;
-      const all = refreshAll || pending.size > 4;
-      refreshAll = false;
-      const targets = [...pending];
-      pending.clear();
-      let retry = false;
-      try {
-        if (all) {
-          await options.refreshAll();
-          if (!closed && recovering && !refreshAll) { recovering = false; options.onRestoring(disconnected); }
-        } else {
-          const results = await Promise.allSettled(targets.map((id) => options.refreshThread(id)));
-          if (results.some((r) => r.status === 'rejected')) refreshAll = true;
+    timer = setTimeout(() => {
+      void (async () => {
+        timer = undefined;
+        if (closed || disconnected) return;
+        running = true;
+        const all = refreshAll || pending.size > 4;
+        refreshAll = false;
+        const targets = [...pending];
+        pending.clear();
+        let retry = false;
+        try {
+          if (all) {
+            await options.refreshAll();
+            if (!closed && recovering && !refreshAll) { recovering = false; options.onRestoring(disconnected); }
+          } else {
+            const results = await Promise.allSettled(targets.map((id) => options.refreshThread(id)));
+            if (results.some((r) => r.status === 'rejected')) refreshAll = true;
+          }
+        } catch {
+          refreshAll = true; retry = true;
+        } finally {
+          running = false;
+          if (recovering && !all) refreshAll = true;
+          if (refreshAll || pending.size) schedule(retry ? 3000 : 150);
         }
-      } catch {
-        refreshAll = true; retry = true;
-      } finally {
-        running = false;
-        if (recovering && !all) refreshAll = true;
-        if (refreshAll || pending.size) schedule(retry ? 3000 : 150);
-      }
+      })();
     }, delay);
   }
 
@@ -80,7 +82,7 @@ export function createFrameRequests() {
         try { await load(controller.signal); } catch {
           if (!controller.signal.aborted && retries < 3) {
             retry = true;
-            const timer = setTimeout(() => { timers.delete(timer); queue.push(start); drain(); }, 1000 * 2 ** retries++);
+            const timer = setTimeout(() => { timers.delete(timer); queue.push(() => { void start(); }); drain(); }, 1000 * 2 ** retries++);
             timers.add(timer);
           }
         } finally {
@@ -89,7 +91,7 @@ export function createFrameRequests() {
           drain();
         }
       };
-      queue.push(start);
+      queue.push(() => { void start(); });
       drain();
     },
     clear() {

@@ -75,7 +75,7 @@ export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfacePro
       sized.disconnect(); shownKeyRef.current = undefined;
       made.setModel(null); made.dispose(); editorRef.current = undefined;
     };
-  }, []);
+  }, [cbRef, hostRef, syncingRef]);
 
   useLayoutEffect(() => {
     const made = editorRef.current;
@@ -104,12 +104,12 @@ export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfacePro
     const langSub = model.onDidChangeLanguage(tellLang);
     const optsSub = model.onDidChangeOptions(tellIndent);
     return () => { langSub.dispose(); optsSub.dispose(); };
-  }, [threadId, filePath, value]);
+  }, [cbRef, threadId, filePath, syncingRef, value]);
 
   useEffect(() => {
     const entry = modelCache.get(`${threadId}::${filePath}`);
     if (entry && !entry.model.isDisposed()) highlightAs([entry.model], basename(filePath), chosenLanguage, (n) => cbRef.current.onLanguageName(n));
-  }, [threadId, filePath, chosenLanguage]);
+  }, [cbRef, threadId, filePath, chosenLanguage]);
 
   useEffect(() => { editorRef.current?.updateOptions({ readOnly, fontSize, wordWrap: wordWrap ? 'on' : 'off' }); }, [readOnly, fontSize, wordWrap]);
 

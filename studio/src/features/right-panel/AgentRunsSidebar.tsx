@@ -25,6 +25,7 @@ import {
 import {
   ACTIVITY_STATUS_INDICATOR, formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR,
 } from '../../lib/runStatus';
+import { useTransientValue } from '../../lib/useTimers';
 import type { RunToolEvent, Thread, ThreadRunItem } from '../../types/models';
 import '../../styles/carbon-accordion.scss';
 import '../../styles/carbon-empty-states.scss';
@@ -112,7 +113,8 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
   const [steerInput, setSteerInput] = useState('');
   const [eventFilter, setEventFilter] = useState<EventFilter>('all');
   const [activityTab, setActivityTab] = useState<'steps' | 'replay'>('steps');
-  const [copiedSession, setCopiedSession] = useState(false);
+  const [copiedSessionFlag, triggerCopiedSession, clearCopiedSession] = useTransientValue<boolean>(1400);
+  const copiedSession = Boolean(copiedSessionFlag);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const isSelectedRunning = selectedRun?.status === 'running';
@@ -127,8 +129,8 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
     setSteerInput('');
     setEventFilter('all');
     setActivityTab('steps');
-    setCopiedSession(false);
-  }, [selectedRun?.runId, thread.id]);
+    clearCopiedSession();
+  }, [clearCopiedSession, selectedRun?.runId, thread.id]);
 
   const canReplay = Boolean(backendConnected && selectedRun?.turnId && selectedRun?.attemptId);
   const activeTab: 'steps' | 'replay' = activityTab === 'replay' && canReplay ? 'replay' : 'steps';
@@ -154,9 +156,8 @@ export const AgentRunsSidebar = memo(function AgentRunsSidebar({ thread }: Agent
 
   const handleCopySession = useCallback((sid: string) => {
     void navigator.clipboard?.writeText(sid).catch(() => {});
-    setCopiedSession(true);
-    window.setTimeout(() => setCopiedSession(false), 1400);
-  }, []);
+    triggerCopiedSession(true);
+  }, [triggerCopiedSession]);
 
   if (runs.length === 0 || !selectedRun || !timings || !eventStats) {
     return (

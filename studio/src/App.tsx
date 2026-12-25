@@ -4,14 +4,18 @@ import {
   Content,
   GlobalTheme,
   Loading,
+  ToastNotification,
 } from '@carbon/react';
 import { Close } from '@carbon/icons-react';
 import type { StudioBootstrapResponse } from './api/httpClient';
 import { SessionProvider, useSession } from './api/sessionStore';
 import { StudioProvider } from './api/studioStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from './api/studioContext';
+import { useStudioDom } from './api/studioDomContext';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { BootScreen, OnboardingScreen, UnauthorizedScreen } from './features/auth/AuthScreens';
+import { useSafeTimeout } from './lib/useTimers';
+import { STORE_MESSAGES } from './i18n/storeMessages';
 import { I18nProvider, useI18n, useSliceT } from './i18n';
 import { PANEL_MESSAGES } from './i18n/panelMessages';
 import { SHELL_MESSAGES } from './i18n/shellMessages';
@@ -110,6 +114,7 @@ function StudioWorkspaceShell(): JSX.Element {
     theme,
     bootstrapSettled,
     isOfflineBlocked,
+    actionError,
     centerView,
     activeProjectId,
     activeThreadId,
@@ -138,6 +143,7 @@ function StudioWorkspaceShell(): JSX.Element {
       theme: s.theme,
       bootstrapSettled: s.bootstrapSettled,
       isOfflineBlocked: s.isOfflineBlocked,
+      actionError: s.actionError,
       centerView: s.centerView,
       activeProjectId: s.activeProjectId,
       activeThreadId: s.activeThreadId,
@@ -156,12 +162,15 @@ function StudioWorkspaceShell(): JSX.Element {
       cronjobModalOpen: s.cronjobModalState.open,
     };
   }, shallowEqual);
-  const { toggleRightPanelMode } = useStudioActions();
+  const { dismissActionError, toggleRightPanelMode } = useStudioActions();
+  const { registerCenterContainer, registerScrollContainer } = useStudioDom();
 
   const carbonTheme = theme === 'dark' ? 'g100' : 'white';
   const { tc } = useI18n();
   const tp = useSliceT(PANEL_MESSAGES);
   const ts = useSliceT(SHELL_MESSAGES);
+  const tStoreSlice = useSliceT(STORE_MESSAGES);
+  const actionToastTimer = useSafeTimeout();
   const { sizes, viewportWidth, setPanelSize } = usePanelSizes();
   const isMobile = isMobileViewport(viewportWidth);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -355,6 +364,12 @@ function StudioWorkspaceShell(): JSX.Element {
     else el.removeAttribute('inert');
   }, [isOfflineBlocked]);
 
+  useEffect(() => {
+    actionToastTimer.clear();
+    if (!actionError) return;
+    actionToastTimer.schedule(() => dismissActionError(), 6000);
+  }, [actionError, actionToastTimer, dismissActionError]);
+
   return (
     <GlobalTheme theme={carbonTheme}>
       <div ref={shellWrapperRef} className={isOfflineBlocked ? 'cb-shell-blurred' : undefined}>
@@ -403,8 +418,14 @@ function StudioWorkspaceShell(): JSX.Element {
               )}
               {centerView === 'settings' && <UserSettingsPage />}
               {centerView === 'thread' && (
-                <div className={`gl-center${activeThread && threadFocusSeq !== null ? ' is-chain-page' : ''}`}>
-                  <div className={`gl-scroll${activeThread ? ' has-docked-composer' : ''}`}>
+                <div
+                  ref={registerCenterContainer}
+                  className={`gl-center${activeThread && threadFocusSeq !== null ? ' is-chain-page' : ''}`}
+                >
+                  <div
+                    ref={registerScrollContainer}
+                    className={`gl-scroll${activeThread ? ' has-docked-composer' : ''}`}
+                  >
                     <div className="gl-container">
                       {activeThread ? (
                         <>
@@ -506,6 +527,20 @@ function StudioWorkspaceShell(): JSX.Element {
         {cronjobModalOpen && <CronjobModal />}
       </Suspense>
       </div>
+      {actionError && !isOfflineBlocked && (
+        <div className="cb-action-toast" role="status" aria-live="polite" data-testid="action-error-toast">
+          <ToastNotification
+            kind="error"
+            lowContrast
+            title={tStoreSlice('actionErrorTitle')}
+            subtitle={actionError.message}
+            onCloseButtonClick={() => {
+              actionToastTimer.clear();
+              dismissActionError();
+            }}
+          />
+        </div>
+      )}
       {isOfflineBlocked && (
         <div
           className="cb-offline-overlay"

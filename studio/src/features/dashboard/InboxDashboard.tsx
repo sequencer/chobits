@@ -150,16 +150,15 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const {
-    theme, viewer, sites, identities, workerResources, threads, projects,
-    wikiByProject, centerView, mailHolds, userArchivedByViewer,
+    theme, viewer, sites, identities, workerResources, threads,
+    wikiByProject, centerView,
     getIdentity, getProject, isThreadUserArchived,
     getVisibleProjects, getVisiblePendingMailHolds, getUnreadCountForThread, getUnhandledMentionsForViewer,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, sites: s.sites, identities: s.identities,
-      workerResources: s.workerResources, threads: s.threads, projects: s.projects,
-      wikiByProject: s.wikiByProject, centerView: s.centerView, mailHolds: s.mailHolds,
-      userArchivedByViewer: s.userArchivedByViewer,
+      workerResources: s.workerResources, threads: s.threads,
+      wikiByProject: s.wikiByProject, centerView: s.centerView,
       getIdentity: s.getIdentity, getProject: s.getProject,
       isThreadUserArchived: s.isThreadUserArchived, getVisibleProjects: s.getVisibleProjects,
       getVisiblePendingMailHolds: s.getVisiblePendingMailHolds,
@@ -249,7 +248,7 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
       attentionCount: pendingMailHolds.length + unhandledMentions.length,
     };
   }, [
-    isDash, threads, identities, projects, mailHolds, userArchivedByViewer,
+    isDash, threads, identities,
     getVisiblePendingMailHolds, canDecideMailHold, getUnhandledMentionsForViewer, getVisibleProjects, isThreadUserArchived,
   ]);
 

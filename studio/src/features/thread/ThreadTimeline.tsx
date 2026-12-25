@@ -12,6 +12,8 @@ import {
   Image as ImageIcon, Launch, Quotes, Reply, StopFilled,
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { useStudioDom } from '../../api/studioDomContext';
+import { useSafeTimeout } from '../../lib/useTimers';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { translateRunStatus } from '../../i18n/common';
@@ -511,6 +513,15 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const prevChainOpenRef = useRef(false);
   const flashTimerRef = useRef<number | null>(null);
   const handledScrollNonceRef = useRef<number | null>(null);
+  const { scrollContainerRef, registerChatRoot } = useStudioDom();
+  const selectionTimers = useSafeTimeout();
+
+  useEffect(
+    () => () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    },
+    [],
+  );
 
   // Viewport slice-window state for lazy reply hydration and bounded DOM usage
   const slotElementsRef = useRef<Map<string, HTMLElement>>(new Map());
@@ -855,18 +866,18 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     if (isChainOpen || pendingScrollSeq === null) return;
     const el = turnRefs.current.get(pendingScrollSeq);
     if (!el) return;
-    const scroller = typeof document !== 'undefined' ? document.querySelector<HTMLElement>('.gl-center > .gl-scroll') : null;
+    const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
     if (scroller) {
       scroller.scrollTo({ top: Math.max(0, Math.round(getOffsetTopWithinScroller(el, scroller) - Math.max(24, (scroller.clientHeight - el.offsetHeight) * 0.3))), behavior: 'auto' });
     } else if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'auto', block: 'center' });
     savedMainScrollRef.current = null;
     setPendingScrollSeq(null);
-  }, [isChainOpen, pendingScrollSeq, units, timelineFilter]);
+  }, [isChainOpen, pendingScrollSeq, scrollContainerRef, units, timelineFilter]);
 
   useIsomorphicLayoutEffect(() => {
     const wasOpen = prevChainOpenRef.current;
     prevChainOpenRef.current = isChainOpen;
-    const scroller = typeof document !== 'undefined' ? document.querySelector<HTMLElement>('.gl-center > .gl-scroll') : null;
+    const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
     if (!scroller) return;
     if (isChainOpen && threadFocusSeq !== null) {
       setReturningFromChain(false);
@@ -884,7 +895,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
         savedMainScrollRef.current = null;
       }
     }
-  }, [isChainOpen, pendingScrollSeq, popupChainEntries.length, threadFocusSeq]);
+  }, [isChainOpen, pendingScrollSeq, popupChainEntries.length, scrollContainerRef, threadFocusSeq]);
 
   useEffect(() => {
     if (!canTalk) { setSelectionQuote(null); return; }
@@ -904,12 +915,12 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
         left: Math.min(Math.max(12, rect.left + rect.width / 2 - 72), (window.innerWidth || 900) - 200),
       });
     };
-    const onMouseUp = (e: MouseEvent) => { if (!(e.target as HTMLElement | null)?.closest('[data-selection-quote-btn="true"]')) window.setTimeout(updateSel, 0); };
-    const onKeyUp = () => window.setTimeout(updateSel, 0);
+    const onMouseUp = (e: MouseEvent) => { if (!(e.target as HTMLElement | null)?.closest('[data-selection-quote-btn="true"]')) selectionTimers.schedule(updateSel, 0); };
+    const onKeyUp = () => selectionTimers.schedule(updateSel, 0);
     document.addEventListener('mouseup', onMouseUp);
     document.addEventListener('keyup', onKeyUp);
     return () => { document.removeEventListener('mouseup', onMouseUp); document.removeEventListener('keyup', onKeyUp); };
-  }, [canTalk]);
+  }, [canTalk, selectionTimers]);
 
   useEffect(() => {
     if (!selectionQuote) return undefined;
@@ -944,8 +955,8 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     const common = {
       openChain: (seq: number) => {
         if (!seq || !streamDataRef.current.entryBySeq.has(seq)) return;
-        if (threadFocusSeqRef.current === null && typeof document !== 'undefined') {
-          const scroller = document.querySelector<HTMLElement>('.gl-center > .gl-scroll');
+        if (threadFocusSeqRef.current === null) {
+          const scroller = scrollContainerRef.current ?? timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
           if (scroller) savedMainScrollRef.current = scroller.scrollTop;
         }
         actions.setThreadFocusSeq(seq);
@@ -963,7 +974,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
       main: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) turnRefs.current.set(seq, el); else turnRefs.current.delete(seq); } },
       chain: { ...common, registerRef: (seq: number, el: HTMLElement | null) => { if (el) popupTurnRefs.current.set(seq, el); else popupTurnRefs.current.delete(seq); } },
     };
-  }, [actions, canTalk, commitQuote, jumpToPostInMain, thread.id]);
+  }, [actions, canTalk, commitQuote, jumpToPostInMain, scrollContainerRef, thread.id]);
 
   const chainFirstSeq = isChainOpen ? popupChainEntries[0]!.post.seq : 0;
   const chainTipSeq = isChainOpen ? popupChainEntries[popupChainEntries.length - 1]!.post.seq : 0;
@@ -972,7 +983,14 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const firstEntrySeq = streamData.entries[0]?.post.seq ?? 1;
 
   return (
-    <div ref={timelineWrapRef} className={`cb-timeline-root${isChainOpen ? ' is-chain-view' : returningFromChain ? ' is-returning-page' : ''}`} data-devtools-chat-root="true">
+    <div
+      ref={(el) => {
+        timelineWrapRef.current = el;
+        registerChatRoot(el);
+      }}
+      className={`cb-timeline-root${isChainOpen ? ' is-chain-view' : returningFromChain ? ' is-returning-page' : ''}`}
+      data-devtools-chat-root="true"
+    >
       <div className="cb-activity-bar">
         {isChainOpen ? (
           <>

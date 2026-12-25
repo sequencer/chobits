@@ -36,6 +36,7 @@ import EditorWorker from 'monaco-editor/editor/editor.worker?worker';
 import { shikiToMonaco, textmateThemeToMonacoTheme } from '@shikijs/monaco';
 import { language as detectLanguageId } from '../../files/paths';
 import type { ThemeMode } from '../../types/models';
+import { registerSessionCleanup } from '../../api/sessionCleanup';
 import { grammars, loadGrammar, loadThemes } from './highlighter';
 import { useTextZoom } from './textZoom';
 
@@ -105,6 +106,14 @@ export function highlightAs(
 
 const MAX_CACHED_MODELS = 24;
 export const modelCache = new Map<string, { model: monaco.editor.ITextModel; viewState: monaco.editor.ICodeEditorViewState | null }>();
+
+export function clearMonacoModelCache(): void {
+  for (const entry of modelCache.values()) {
+    if (!entry.model.isDisposed()) entry.model.dispose();
+  }
+  modelCache.clear();
+}
+registerSessionCleanup(clearMonacoModelCache);
 
 function evictOldModels(): void {
   if (modelCache.size <= MAX_CACHED_MODELS) return;

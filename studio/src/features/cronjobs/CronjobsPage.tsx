@@ -1,6 +1,6 @@
 import { memo, useCallback, useState, type ComponentProps } from 'react';
 import {
-  Button, Column, Grid, InlineNotification, Layer,
+  Button, Column, Grid, InlineNotification, Layer, Modal,
   StructuredListBody, StructuredListCell, StructuredListHead, StructuredListRow, StructuredListWrapper,
   Tile, Toggle, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
@@ -18,6 +18,7 @@ import { formatLocalDateTime } from '../../lib/localTime';
 import type { Cronjob, CronjobRun } from '../../types/models';
 import '../../styles/carbon-empty-states.scss';
 import '../../styles/carbon-form-controls.scss';
+import '../../styles/carbon-modal.scss';
 import '../../styles/carbon-structured-list.scss';
 import '../../styles/carbon-tabs.scss';
 import '../dashboard/dashboard.scss';
@@ -56,6 +57,7 @@ export const CronjobsPage = memo(function CronjobsPage() {
   const [filterTab, setFilterTab] = useState(0);
   const [busyByJob, setBusyByJob] = useState<Record<string, boolean>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Cronjob | null>(null);
   const [expandedRunsByJob, setExpandedRunsByJob] = useState<Record<string, CronjobRun[] | null>>({});
 
   const filteredJobs = cronjobs.filter((job) => (filterTab === 1 ? job.triggerKind === 'cron' : filterTab === 2 ? job.triggerKind === 'url_poll' : true));
@@ -96,10 +98,12 @@ export const CronjobsPage = memo(function CronjobsPage() {
     if (res) setExpandedRunsByJob((prev) => ({ ...prev, [job.id]: res.runs ?? [] }));
   }, [expandedRunsByJob, fetchCronjobRuns, withJobBusy]);
 
-  const handleDelete = useCallback(async (job: Cronjob) => {
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(t('confirmDeleteMsg', { name: job.name }))) return;
+  const handleConfirmDelete = useCallback(async () => {
+    if (!deleteTarget) return;
+    const job = deleteTarget;
+    setDeleteTarget(null);
     await withJobBusy(job.id, () => deleteCronjob(job.id));
-  }, [deleteCronjob, t, withJobBusy]);
+  }, [deleteCronjob, deleteTarget, withJobBusy]);
 
   const renderJobCard = (job: Cronjob) => {
     const indicator = getJobIndicator(job, t);
@@ -205,7 +209,7 @@ export const CronjobsPage = memo(function CronjobsPage() {
             <IconButton kind="ghost" size="sm" label={t('editBtn')} disabled={isBusy} onClick={() => openCronjobModal({ editJob: job })}>
               <Edit size={16} />
             </IconButton>
-            <IconButton kind="ghost" size="sm" label={t('deleteBtn')} disabled={isBusy} onClick={() => void handleDelete(job)}>
+            <IconButton kind="ghost" size="sm" label={t('deleteBtn')} disabled={isBusy} onClick={() => setDeleteTarget(job)}>
               <TrashCan size={16} />
             </IconButton>
           </div>
@@ -327,6 +331,19 @@ export const CronjobsPage = memo(function CronjobsPage() {
           </Column>
         </Grid>
       </div>
+
+      <Modal
+        open={deleteTarget !== null}
+        danger
+        size="sm"
+        modalHeading={t('deleteBtn')}
+        primaryButtonText={t('deleteBtn')}
+        secondaryButtonText={tc('cancel')}
+        onRequestClose={() => setDeleteTarget(null)}
+        onRequestSubmit={() => void handleConfirmDelete()}
+      >
+        <p>{deleteTarget ? t('confirmDeleteMsg', { name: deleteTarget.name }) : ''}</p>
+      </Modal>
     </div>
   );
 });

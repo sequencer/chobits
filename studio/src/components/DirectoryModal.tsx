@@ -8,6 +8,7 @@ import { Tearsheet } from '@carbon/ibm-products';
 import '../lib/carbonSetup';
 import { Chat, Share } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
+import { useStudioDom } from '../api/studioDomContext';
 import { getSameSiteShareTargetsHelper } from '../api/studioStore';
 import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
 import { formatMentionHandle, formatVisibleAddress } from '../lib/identityPrettifier';
@@ -89,6 +90,7 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
   }, [identities, normQ]);
 
   const sameSiteTargets = useMemo(() => getSameSiteShareTargetsHelper(identities, viewer), [identities, viewer]);
+  const { composerTextareaRef } = useStudioDom();
   const canTalkInThread = activeThread !== null && Boolean(getThreadAccess(activeThread).canTalk);
   const isViewingThread = centerView === 'thread' && activeThread !== null;
 
@@ -99,7 +101,7 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
     actions.setDirectoryOpen(false);
     if (typeof window !== 'undefined') {
       window.requestAnimationFrame(() => {
-        const el = document.querySelector<HTMLTextAreaElement>('.gl-editor-body textarea, textarea[data-composer-input]');
+        const el = composerTextareaRef.current;
         el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
         el?.focus();
       });

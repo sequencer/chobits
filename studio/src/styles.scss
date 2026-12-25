@@ -928,7 +928,7 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(22, 22, 22, 0.48);
+  background: var(--cds-overlay);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
 }
@@ -944,7 +944,15 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
   background: var(--cds-layer-01);
   color: var(--cds-text-primary);
   border: 1px solid var(--cds-border-subtle-01);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 12px 32px var(--cds-shadow);
+}
+
+.cb-action-toast {
+  position: fixed;
+  right: $spacing-05;
+  bottom: $spacing-05;
+  z-index: 9500;
+  max-width: min(26rem, calc(100vw - 2rem));
 }
 
 .cb-offline-title {
