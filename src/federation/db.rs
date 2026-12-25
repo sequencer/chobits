@@ -333,6 +333,60 @@ impl FedDb {
                     .with_context(|| format!("Applying migration: {alter_sql}"))?;
             }
         }
+
+        // Rebuild `fed_worker_accounts` when upgrading from the legacy 4-value health CHECK constraint.
+        let acct_sql: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'fed_worker_accounts'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .context("Inspecting fed_worker_accounts schema")?;
+        if let Some(sql_def) = acct_sql
+            && (!sql_def.contains("'loading'") || !sql_def.contains("'unavailable'"))
+        {
+            let mut tx = self.begin_write().await?;
+            sqlx::raw_sql(
+                "CREATE TABLE fed_worker_accounts_v2 (
+                    id TEXT NOT NULL,
+                    site_id TEXT NOT NULL,
+                    origin_site TEXT NOT NULL,
+                    worker_address TEXT NOT NULL,
+                    harness TEXT NOT NULL,
+                    owner_address TEXT NOT NULL,
+                    custodian_address TEXT,
+                    label TEXT NOT NULL,
+                    account_fingerprint TEXT NOT NULL DEFAULT '',
+                    health TEXT NOT NULL DEFAULT 'ready' CHECK (health IN ('loading', 'ready', 'unavailable', 'exhausted', 'auth_expired', 'logged_out')),
+                    remaining_pct REAL NOT NULL DEFAULT 100.0,
+                    reset_at TEXT,
+                    quota_hint TEXT,
+                    local_policy TEXT NOT NULL DEFAULT 'allow_borrow' CHECK (local_policy IN ('owner_only', 'allow_borrow', 'allow_team', 'allow_global')),
+                    team_ids_json TEXT NOT NULL DEFAULT '[]',
+                    external_policy TEXT NOT NULL DEFAULT 'local_only' CHECK (external_policy IN ('local_only', 'share_control')),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (site_id, id)
+                );
+                INSERT INTO fed_worker_accounts_v2
+                    (id, site_id, origin_site, worker_address, harness, owner_address,
+                     custodian_address, label, account_fingerprint, health, remaining_pct,
+                     reset_at, quota_hint, local_policy, team_ids_json, external_policy,
+                     created_at, updated_at)
+                SELECT id, site_id, origin_site, worker_address, harness, owner_address,
+                       custodian_address, label, account_fingerprint, health, remaining_pct,
+                       reset_at, quota_hint, local_policy, team_ids_json, external_policy,
+                       created_at, updated_at
+                FROM fed_worker_accounts;
+                DROP TABLE fed_worker_accounts;
+                ALTER TABLE fed_worker_accounts_v2 RENAME TO fed_worker_accounts;
+                CREATE INDEX IF NOT EXISTS idx_fed_worker_accounts_worker
+                    ON fed_worker_accounts (site_id, worker_address, harness);",
+            )
+            .execute(&mut *tx)
+            .await
+            .context("Migrating fed_worker_accounts health CHECK constraint")?;
+            tx.commit().await?;
+        }
         Ok(())
     }
 }
@@ -410,5 +464,60 @@ mod tests {
         .await
         .unwrap();
         tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_fed_worker_accounts_health_check_constraint() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_accounts.db");
+        let pool = open_sqlite_pool(db_path.to_str().unwrap()).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE fed_worker_accounts (
+                id TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                origin_site TEXT NOT NULL,
+                worker_address TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                owner_address TEXT NOT NULL,
+                custodian_address TEXT,
+                label TEXT NOT NULL,
+                account_fingerprint TEXT NOT NULL DEFAULT '',
+                health TEXT NOT NULL DEFAULT 'ready' CHECK (health IN ('ready', 'exhausted', 'auth_expired', 'logged_out')),
+                remaining_pct REAL NOT NULL DEFAULT 100.0,
+                reset_at TEXT,
+                quota_hint TEXT,
+                local_policy TEXT NOT NULL DEFAULT 'allow_borrow' CHECK (local_policy IN ('owner_only', 'allow_borrow', 'allow_team', 'allow_global')),
+                team_ids_json TEXT NOT NULL DEFAULT '[]',
+                external_policy TEXT NOT NULL DEFAULT 'local_only' CHECK (external_policy IN ('local_only', 'share_control')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (site_id, id)
+            );
+            INSERT INTO fed_worker_accounts
+                (id, site_id, origin_site, worker_address, harness, owner_address, label, health, remaining_pct, created_at, updated_at)
+            VALUES
+                ('slot-1', 'site-a', 'site-a', 'agy@site-a', 'agy', 'alice@site-a', 'Alice', 'ready', 77.0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        drop(pool);
+
+        let db = FedDb::open(db_path.to_str().unwrap()).await.unwrap();
+        sqlx::query("UPDATE fed_worker_accounts SET health = 'loading' WHERE id = 'slot-1'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE fed_worker_accounts SET health = 'unavailable' WHERE id = 'slot-1'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let (health, pct): (String, f64) =
+            sqlx::query_as("SELECT health, remaining_pct FROM fed_worker_accounts WHERE id = 'slot-1'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(health, "unavailable");
+        assert_eq!(pct, 77.0);
     }
 }

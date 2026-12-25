@@ -25,6 +25,7 @@ import {
   formatMentionHandle, formatVisibleAddress, formatVisibleName,
   prettifyComposerChange, prettifyComposerText, prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
+import { isAgentReadyToMention, extractMentions } from '../../api/wakePlan';
 import { findBlockIndexAtOffset, replaceBlockInDraft, splitMarkdownBlocks } from '../../lib/liveMarkdownBlocks';
 import { MarkdownBody } from '../../lib/markdownRenderer';
 import { extractPlainSnippet, extractPostQuotes, formatStructuredQuoteBlock } from '../../lib/threadStream';
@@ -333,7 +334,15 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
     }
   };
 
-  const canSubmit = Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0;
+  const blockedMentionAgents = useMemo(() => {
+    if (!canTalk || silentMode || !draft.trim()) return [];
+    const byAddr = new Map(identities.map((id) => [id.address, id]));
+    return extractMentions(draft, identities)
+      .map((addr) => byAddr.get(addr))
+      .filter((id): id is NonNullable<typeof id> => Boolean(id && !isAgentReadyToMention(id) && !skippedMap?.[id.address]));
+  }, [canTalk, draft, identities, silentMode, skippedMap]);
+
+  const canSubmit = (Boolean(draft.trim()) || pendingQuotes.length > 0 || attachments.length > 0) && blockedMentionAgents.length === 0;
 
   const handleSubmit = (forceSilent = false) => {
     if (!canSubmit || mentionWizard.spawningAgent || slashWizard.mintingLease) return;
@@ -628,6 +637,15 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
                     <Button kind="primary" size="sm" renderIcon={SendAlt} disabled={!canSubmit || uploadingFiles} onClick={() => handleSubmit(false)}>{t('sendMessage')}</Button>
                   </div>
                 </div>
+                {blockedMentionAgents.length > 0 && (
+                  <InlineNotification
+                    kind="warning"
+                    lowContrast
+                    hideCloseButton
+                    title={t('agentNotReadyMentionBlocked', { agents: blockedMentionAgents.map((a) => `@${a.displayName}`).join(', ') })}
+                    subtitle={blockedMentionAgents.map((a) => a.readinessReason).filter(Boolean).join(' · ') || undefined}
+                  />
+                )}
                 {uploadError && (
                   <InlineNotification
                     kind="error"

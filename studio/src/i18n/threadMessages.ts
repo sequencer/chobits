@@ -126,4 +126,5 @@ export const THREAD_MESSAGES = definePairs({
   eventKindThought: ["思考", "thought"], eventKindResponse: ["回复", "response"], eventKindMail: ["邮件", "mail"],
   drawerContextLabel: ["上下文窗口", "Context Window"], drawerInputCachedLabel: ["新输入 / 缓存命中", "Input / Cached Hit"],
   drawerThinkOutLabel: ["推理 / 输出 Tokens", "Reasoning / Output"], drawerCostSpeedLabel: ["费用 / 生成速率", "Cost / Throughput"],
+  agentNotReadyMentionBlocked: ["以下智能体尚未就绪或不可用，暂无法 @提及：{agents}", "These agents are still loading or unavailable and cannot be @mentioned yet: {agents}"],
 });

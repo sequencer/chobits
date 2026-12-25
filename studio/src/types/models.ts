@@ -13,11 +13,11 @@ export type RunToolEventStatus = 'running' | 'done' | 'error';
 export type MailGateScope = 'resource-owner' | 'cross-harness' | 'cross-site' | 'both' | 'local';
 export type MailGateStatus = 'pending' | 'released' | 'rejected' | 'invalidated';
 export type MultiQuoteMode = 'stacked' | 'inline';
-export type SlotHealth = 'ready' | 'exhausted' | 'auth_expired' | 'logged_out';
+export type SlotHealth = 'loading' | 'ready' | 'unavailable' | 'exhausted' | 'auth_expired' | 'logged_out';
 export type SlotLocalPolicy = 'owner_only' | 'allow_borrow' | 'allow_team' | 'allow_global';
 export type SlotExternalPolicy = 'local_only' | 'share_control';
 export type WorkerLoginAuthMethod = 'oauth' | 'api_key';
-export type WorkerLoginPhase = 'initializing' | 'device_code' | 'oauth_code' | 'verifying';
+export type WorkerLoginPhase = 'initializing' | 'device_code' | 'oauth_code' | 'verifying' | 'prefetching';
 export type CronjobTriggerKind = 'cron' | 'url_poll';
 export type CronjobTargetMode = 'existing_thread' | 'new_thread';
 export type CronjobPollCondition = 'on_change' | 'non_empty_2xx' | 'contains' | 'json_match';
@@ -48,6 +48,8 @@ export interface Identity {
   workerAddress?: string; accountSlotId?: string; workspaceId?: string; permissionPolicyVersion?: number;
   creator?: string; archived?: boolean; archivedAt?: string;
   originThreadId?: string; originThreadIid?: number; originThreadTitle?: string; workingThreads?: AgentThreadRef[];
+  readyToMention?: boolean; readinessState?: 'ready' | 'loading' | 'unavailable'; readinessReason?: string;
+  slotHealth?: SlotHealth; slotRemainingPct?: number;
 }
 
 export interface WorkerModelOption {
@@ -56,7 +58,7 @@ export interface WorkerModelOption {
 
 export interface WorkerResource {
   id: string; address: string; name: string; site: string; harness: string;
-  defaultModel?: string; models?: WorkerModelOption[]; permission?: string;
+  defaultModel?: string; models?: WorkerModelOption[]; modelsLoading?: boolean; permission?: string;
   status: 'online' | 'idle'; description: string; owners: string[]; sharable: boolean;
 }
 

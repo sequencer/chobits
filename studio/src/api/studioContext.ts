@@ -115,6 +115,7 @@ export interface StudioApi {
   revokeResourceShare(shareId: string): void; completeOnboarding(localName: string, displayName: string): Promise<string | null>;
   updateWorkerAccountSlot(slotId: string, patch: UpdateWorkerAccountSlotPatch): Promise<{ slot?: WorkerAccountSlot; error?: string }>;
   logoutWorkerAccountSlot(slotId: string): Promise<{ slot?: WorkerAccountSlot; error?: string }>;
+  probeWorkerAccountSlot(slotId: string): Promise<{ ok?: boolean; error?: string }>;
   requestBorrowWorkerAccountSlot(slotId: string, reason?: string): Promise<{ result?: BorrowWorkerAccountResponse; error?: string }>;
   startWorkerLoginSession(input: StartWorkerLoginSessionInput): Promise<{ session?: WorkerLoginSession; error?: string }>;
   getWorkerLoginSession(loginId: string): Promise<{ session?: WorkerLoginSession; error?: string }>;

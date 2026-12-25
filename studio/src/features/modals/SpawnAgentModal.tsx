@@ -54,7 +54,7 @@ const SpawnAgentModalBody = memo(function SpawnAgentModalBody() {
     if (submitting || workerResources.length === 0) return;
     const worker = workerResources.find((w) => w.address === form.workerAddress);
     if (!worker) return setError(t('spawnAgentNoWorkers'));
-    if (!workerHasModels) return setError(ti('workerNoModelsError'));
+    if (!workerHasModels) return setError(worker.modelsLoading ? ti('workerModelsLoadingHint') : ti('workerNoModelsError'));
     const cleanName = form.name.trim();
     if (cleanName && identities.some((id) => id.site === worker.site && parseIdentityAddress(id.address).name.toLowerCase() === cleanName.toLowerCase())) {
       return setError(t('spawnAgentNameHint'));

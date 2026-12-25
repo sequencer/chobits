@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useMemo, useState, type JSX, type ReactNode } from 'react';
 import {
-  Button, DismissibleTag, Layer, Search, Select, SelectItem,
+  Button, DismissibleTag, InlineLoading, Layer, Search, Select, SelectItem,
   Tile, Toggle, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastTabs, FastTag as Tag } from './FastCarbon';
@@ -9,7 +9,7 @@ import '../lib/carbonSetup';
 import { Chat, Share } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { getSameSiteShareTargetsHelper } from '../api/studioStore';
-import { parseIdentityAddress } from '../api/wakePlan';
+import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
 import { formatMentionHandle, formatVisibleAddress } from '../lib/identityPrettifier';
 import { translateIdentityStatus, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
@@ -133,7 +133,23 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
           <div className="cb-dir-card-subtitle">
             {isAgent ? (
               <div className="cb-modal-stack-sm">
-                <div>{t('cardHarnessLabel')} <code className="cb-modal-mono">{id.harness ?? t('unknownValue')}</code> · {t('cardModelLabel')} <code className="cb-modal-mono">{id.model ?? t('unknownValue')}</code></div>
+                {id.readinessState === 'loading' ? (
+                  <InlineLoading description={id.readinessReason || t('agentInfoLoading')} />
+                ) : (
+                  <>
+                    <div>
+                      {t('cardHarnessLabel')} <code className="cb-modal-mono">{id.harness ?? t('unknownValue')}</code>
+                      {' · '}{t('cardModelLabel')} <code className="cb-modal-mono">{id.model ?? t('unknownValue')}</code>
+                      {id.reasoningEffort ? <> · <code className="cb-modal-mono">{id.reasoningEffort}</code></> : null}
+                      {id.slotRemainingPct !== undefined ? <> · {t('workerAccountsRemainingPct', { pct: Math.max(0, Math.min(100, Math.round(id.slotRemainingPct))) })}</> : null}
+                    </div>
+                    {id.readinessState === 'unavailable' && (
+                      <div className="cb-modal-helper">
+                        <IconIndicator kind="failed" label={t('agentUnavailableLabel')} /> {id.readinessReason}
+                      </div>
+                    )}
+                  </>
+                )}
                 <div>{id.role}</div>
               </div>
             ) : <div><strong>{id.displayName}</strong> &mdash; {id.role}</div>}
@@ -187,7 +203,7 @@ const DirectoryModalBody = memo(function DirectoryModalBody(): JSX.Element {
               ) : <span />}
 
               {canTalkInThread && activeThread && !(isAgent && (id.archived || id.status === 'archived')) && (
-                <Button kind="primary" size="sm" renderIcon={Chat} onClick={() => openAndFocusComposer(id.address)}>
+                <Button kind="primary" size="sm" renderIcon={Chat} disabled={isAgent && !isAgentReadyToMention(id)} title={isAgent && !isAgentReadyToMention(id) ? id.readinessReason : undefined} onClick={() => openAndFocusComposer(id.address)}>
                   {isViewingThread ? t('insertMentionButton') : t('insertMentionInThreadButton', { iid: activeThread.iid })}
                 </Button>
               )}

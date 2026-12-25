@@ -330,7 +330,7 @@ CREATE TABLE IF NOT EXISTS fed_worker_accounts (
     custodian_address TEXT,
     label TEXT NOT NULL,
     account_fingerprint TEXT NOT NULL DEFAULT '',
-    health TEXT NOT NULL DEFAULT 'ready' CHECK (health IN ('ready', 'exhausted', 'auth_expired', 'logged_out')),
+    health TEXT NOT NULL DEFAULT 'ready' CHECK (health IN ('loading', 'ready', 'unavailable', 'exhausted', 'auth_expired', 'logged_out')),
     remaining_pct REAL NOT NULL DEFAULT 100.0,
     reset_at TEXT,
     quota_hint TEXT,

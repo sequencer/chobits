@@ -34,6 +34,10 @@ export function isDeletedSentinelAddress(raw: string): boolean {
   return p.name.toLowerCase() === 'deleted' && p.site.length > 0 && p.uuid !== null;
 }
 
+export function isAgentReadyToMention(id: Identity): boolean {
+  return id.kind !== 'agent' || id.readyToMention !== false;
+}
+
 interface Candidate { id: Identity; val: string; lower: string; }
 
 export function extractMentions(text: string, identities: Identity[]): string[] {

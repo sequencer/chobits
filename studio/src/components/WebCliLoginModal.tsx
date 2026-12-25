@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Button, Checkbox, ComposedModal, InlineNotification, Layer, ModalBody, ModalFooter,
+  Button, Checkbox, ComposedModal, InlineLoading, InlineNotification, Layer, ModalBody, ModalFooter,
   PasswordInput, ProgressIndicator, ProgressStep, Select, SelectItem, TextInput,
   Theme, Tooltip, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
@@ -235,14 +235,20 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
     onClose();
   };
 
+  const liveCommittedSlot = useMemo(
+    () => (committedSlot ? (workerAccounts.find((s) => s.id === committedSlot.id) ?? committedSlot) : null),
+    [committedSlot, workerAccounts],
+  );
   const challenge = session?.challenge ?? null;
   const safeAuthUrl = useMemo(() => sanitizeExternalAuthUrl(challenge?.authUrl), [challenge?.authUrl]);
   const deviceCode = challenge?.deviceCode?.trim() || null;
   const requiresOAuthCode = Boolean(challenge?.awaitingCode) || challenge?.phase === 'oauth_code';
   const statusText = t(
     sessionStatus === 'completed' ? 'webLoginStatusCompleted' : sessionStatus === 'failed' ? 'webLoginStatusFailed'
-      : sessionStatus === 'cancelled' ? 'webLoginStatusCancelled' : challenge?.phase === 'verifying' || challenge?.codeSubmitted ? 'webLoginStatusVerifying'
-        : sessionStatus === 'running' ? 'webLoginStatusRunning' : 'webLoginStatusPending',
+      : sessionStatus === 'cancelled' ? 'webLoginStatusCancelled'
+        : challenge?.phase === 'prefetching' ? 'webLoginStatusPrefetching'
+          : challenge?.phase === 'verifying' || challenge?.codeSubmitted ? 'webLoginStatusVerifying'
+            : sessionStatus === 'running' ? 'webLoginStatusRunning' : 'webLoginStatusPending',
   );
   const harnessTitle = formatHarnessDisplayName(effectiveHarness);
   const sidebarTitle = harnessTitle ? t('webLoginTitle', { harness: harnessTitle }) : t('webLoginTitleFallback');
@@ -339,10 +345,30 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
   ) : (
     <>
       {stepHeader('webLoginStep3Title', 'webLoginStep3Desc')}
-      {committedSlot && (
+      {liveCommittedSlot && (
         <div className="cb-connect-verified-card" data-testid="web-login-verified-slot">
-          <IconIndicator kind="succeeded" label={t('webLoginSlotSavedHint', { label: committedSlot.label })} />
-          <span className="cb-connect-verified-meta">{committedSlot.resourceAddress}</span>
+          {liveCommittedSlot.health === 'loading' ? (
+            <InlineLoading description={t('webLoginPrefetchLoadingHint')} />
+          ) : liveCommittedSlot.health === 'unavailable' ? (
+            <InlineNotification
+              kind="warning"
+              lowContrast
+              hideCloseButton
+              title={t('webLoginPrefetchUnavailableHint')}
+              subtitle={liveCommittedSlot.quotaHint ?? undefined}
+            />
+          ) : (
+            <IconIndicator
+              kind="succeeded"
+              label={t('webLoginSlotSavedHint', { label: liveCommittedSlot.label })}
+            />
+          )}
+          <span className="cb-connect-verified-meta">
+            {liveCommittedSlot.resourceAddress}
+            {liveCommittedSlot.health === 'ready'
+              ? ` · ${t('workerAccountsRemainingPct', { pct: Math.max(0, Math.min(100, Math.round(liveCommittedSlot.remainingPct))) })}`
+              : ''}
+          </span>
         </div>
       )}
       <Layer>

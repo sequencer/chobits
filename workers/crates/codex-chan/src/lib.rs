@@ -7,9 +7,10 @@ use chobits_core::{
     WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
     build_logged_out_balance_report, build_sandboxed_command_for_slot,
-    codex_sandbox_for_permission, ensure_slot_home_dir, get_default_spawner,
-    hash_slot_home_contents, inspect_codex_auth_json, is_auth_expired_error, is_rate_limit_error,
-    make_status_event, merge_codex_rate_limit_snapshots, parse_codex_rate_limits,
+    build_unavailable_balance_report, codex_sandbox_for_permission, ensure_slot_home_dir,
+    get_default_spawner, hash_slot_home_contents, inspect_codex_auth_json, is_auth_expired_error,
+    is_rate_limit_error, is_timeout_or_unavailable_error, make_status_event,
+    merge_codex_rate_limit_snapshots, parse_codex_rate_limits,
     resolve_accounts_root, resolve_slot_home, resolve_workspaces_root, scrub_child_environment,
     sha256_hex, slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
     validate_slot_id, which, wipe_dir_contents_safe,
@@ -1189,6 +1190,8 @@ impl CodexWorkerAdapter {
             ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
         } else if is_auth_expired_error(err_msg) {
             ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        } else if is_timeout_or_unavailable_error(err_msg) {
+            ctx.report_slot_balance(build_unavailable_balance_report(slot_id, err_msg));
         }
     }
 

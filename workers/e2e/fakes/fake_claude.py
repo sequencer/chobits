@@ -108,6 +108,43 @@ def _handle_auth_login() -> int:
         ),
         encoding="utf-8",
     )
+    catalog_dir = cdir / "cache" / "model-catalog"
+    catalog_dir.mkdir(parents=True, exist_ok=True)
+    (catalog_dir / "published-e2e.json").write_text(
+        json.dumps(
+            {
+                "surfaces": {
+                    "cc": {
+                        "model_selector_state": [{"id": "cc", "model": "claude-opus-4-6"}],
+                        "model_selector_config": [
+                            {
+                                "id": "cc",
+                                "models": [
+                                    {
+                                        "id": "claude-opus-4-6",
+                                        "name": "Claude Opus 4.6",
+                                        "runtime": {
+                                            "effort_levels": ["low", "medium", "high"],
+                                            "default_effort": "high",
+                                        },
+                                    },
+                                    {
+                                        "id": "claude-sonnet-4-6",
+                                        "name": "Claude Sonnet 4.6",
+                                        "runtime": {
+                                            "effort_levels": ["low", "medium", "high"],
+                                            "default_effort": "medium",
+                                        },
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     print("Signing in…", flush=True)
     print("Login successful.", flush=True)
     return 0

@@ -4,7 +4,7 @@ import {
 } from 'react';
 import { Add, ArrowRight, Bot, Chip, Flash } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
-import { parseIdentityAddress } from '../api/wakePlan';
+import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
 import { getSupportedModelsForHarness, getThinkingEffortsForModel } from '../features/modals/newThreadIsland';
 import { useI18n, useSliceT } from '../i18n';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
@@ -312,13 +312,17 @@ export function useMentionCompletionWizard({
   const confirmCompletionItem = (item: SelectableCompletionItem) => {
     if (!completion || completion.transitionPhase === 'exiting' || spawningAgent) return;
     const rows = stageComputation.visibleRowCount;
+    if (item.kind === 'agent' && item.identity && !isAgentReadyToMention(item.identity)) {
+      core.patchState({ error: item.identity.readinessReason || ti(item.identity.readinessState === 'loading' ? 'agentInfoLoading' : 'agentUnavailableLabel') });
+      return;
+    }
     if ((item.kind === 'human' || item.kind === 'agent') && item.identity) {
       core.replaceRangeAndClose(completion.anchorStart, completion.anchorEnd, `${formatMentionHandle(item.identity.address)} `, true);
     } else if (item.kind === 'create') transitionToNextStage('harness', {}, rows);
     else if (item.kind === 'harness' && item.worker) {
       const models = getSupportedModelsForHarness(item.worker.harness, item.worker.defaultModel, [], item.worker.models);
       if (models.length === 0) {
-        core.patchState({ error: ti('workerNoModelsError') });
+        core.patchState({ error: item.worker.modelsLoading ? ti('workerModelsLoadingHint') : ti('workerNoModelsError') });
         return;
       }
       transitionToNextStage('model', { selectedWorker: item.worker }, rows);
@@ -404,6 +408,7 @@ export const MentionCompletionMenu = memo(function MentionCompletionMenu({
 }: MentionCompletionMenuProps): JSX.Element | null {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
+  const ti = useSliceT(IDENTITY_MESSAGES);
   if (!wizardState) return null;
 
   const badge = (icon: ReactNode) => <span className="cb-nt-completion-icon-badge" aria-hidden="true">{icon}</span>;
@@ -418,14 +423,26 @@ export const MentionCompletionMenu = memo(function MentionCompletionMenu({
     } else if ((item.kind === 'human' || item.kind === 'agent') && item.identity) {
       const id = item.identity;
       const refIid = originThread && (item.isThreadAttendee || id.originThreadId === originThread.id) ? originThread.iid : (id.originThreadIid ?? id.workingThreads?.[0]?.iid);
+      const unready = item.kind === 'agent' && !isAgentReadyToMention(id);
+      const statusSuffix = unready
+        ? (id.readinessState === 'loading' ? ti('agentInfoLoading') : ti('agentUnavailableLabel'))
+        : null;
       testId = `${testIdPrefix}-${item.kind}-${id.address}`;
       main = (<><Avatar address={id.address} size="xs" disablePopover /><IdentityBadge address={id.address} alwaysFull disablePopover /></>);
-      right = <span className="cb-nt-completion-meta">{item.kind === 'human' ? id.displayName : [refIid ? `#${refIid}` : null, id.model || id.harness || tc('kindAgent')].filter(Boolean).join(' · ')}</span>;
+      right = (
+        <span className="cb-nt-completion-meta">
+          {item.kind === 'human'
+            ? id.displayName
+            : statusSuffix
+              ? statusSuffix
+              : [refIid ? `#${refIid}` : null, id.model || id.harness || tc('kindAgent'), id.slotRemainingPct !== undefined ? `${Math.round(id.slotRemainingPct)}%` : null].filter(Boolean).join(' · ')}
+        </span>
+      );
     } else if (item.kind === 'harness' && item.worker) {
       const w = item.worker;
       testId = `${testIdPrefix}-harness-${w.harness}`;
       main = (<>{badge(<Bot size={16} />)}<span className="cb-nt-completion-title">{formatHarnessDisplayName(w.harness)}</span></>);
-      right = (<><span className="cb-nt-completion-meta">{w.site === localSite ? w.harness : `${w.harness}@${w.site}`}</span>{arrow}</>);
+      right = (<><span className="cb-nt-completion-meta">{w.modelsLoading && !(w.models?.length) ? ti('workerModelsLoadingHint') : (w.site === localSite ? w.harness : `${w.harness}@${w.site}`)}</span>{arrow}</>);
     } else if (item.kind === 'model' && item.modelId) {
       const meta = [item.modelDisplayName && item.modelDisplayName.toLowerCase() !== item.modelId.toLowerCase() ? item.modelDisplayName : null, item.isDefaultModel ? t('newThreadCompletionDefaultTag') : null].filter(Boolean);
       testId = `${testIdPrefix}-model-${item.modelId}`;
@@ -438,10 +455,14 @@ export const MentionCompletionMenu = memo(function MentionCompletionMenu({
     } else return null;
 
     const isActive = resolvedActiveKey === item.key;
+    const isDisabled = item.kind === 'agent' && Boolean(item.identity) && !isAgentReadyToMention(item.identity!);
     return (
       <button
         key={item.key} type="button" role="option" aria-selected={isActive}
-        className={`cb-nt-completion-row cb-nt-completion-option${isActive ? ' is-active' : ''}`}
+        aria-disabled={isDisabled || undefined}
+        disabled={isDisabled}
+        title={isDisabled ? item.identity?.readinessReason : undefined}
+        className={`cb-nt-completion-row cb-nt-completion-option${isActive ? ' is-active' : ''}${isDisabled ? ' is-disabled' : ''}`}
         onMouseEnter={() => onHoverItem(item.key)} onClick={() => onConfirmItem(item)} data-testid={testId}
       >
         <span className="cb-nt-completion-main">{main}</span>

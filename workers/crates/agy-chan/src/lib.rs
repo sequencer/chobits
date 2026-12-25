@@ -13,8 +13,9 @@ use chobits_core::{
     TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     agy_pty_flags_for_permission, build_auth_expired_balance_report,
     build_exhausted_balance_report, build_logged_out_balance_report,
-    build_sandboxed_command_for_slot, ensure_slot_home_dir, hash_slot_home_contents,
-    is_auth_expired_error, is_rate_limit_error, make_status_event, mask_email_or_label,
+    build_sandboxed_command_for_slot, build_unavailable_balance_report, ensure_slot_home_dir,
+    hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
+    is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
     parse_agy_usage_json, resolve_accounts_root, resolve_hook_relay_command, resolve_slot_home,
     resolve_workspaces_root, sanitize_pty_prompt, sha256_hex, slot_home_has_credentials,
     validate_slot_id, which, wipe_dir_contents_safe,
@@ -115,7 +116,6 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
         }
     }
 
-    let all_efforts: Vec<String> = VALID_AGY_EFFORTS.iter().map(|s| (*s).to_owned()).collect();
     let mut out = Vec::with_capacity(raw_models.len());
     for (id, display_name) in raw_models {
         let (reasoning_efforts, default_reasoning_effort) =
@@ -127,7 +127,7 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<HarnessModelSpec> {
                         .filter(|e| set.contains(**e))
                         .map(|e| (*e).to_owned())
                         .collect(),
-                    _ => all_efforts.clone(),
+                    _ => vec![suffix.clone()],
                 };
                 (efforts, Some(suffix))
             } else {
@@ -1047,6 +1047,30 @@ fn is_agy_blocking_modal(visible_lower: &str) -> bool {
         || visible_lower.contains("↑/↓ navigate")
 }
 
+fn has_agy_focused_button(visible_lower: &str, label: &str) -> bool {
+    let bytes = visible_lower.as_bytes();
+    let label_bytes = label.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'>' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j > i + 1 && visible_lower[j..].starts_with(label) {
+                let end = j + label_bytes.len();
+                let boundary = end == bytes.len()
+                    || !matches!(bytes[end], b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-');
+                if boundary {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Dismiss Antigravity CLI onboarding and workspace-trust modals safely.
 ///
 /// On the "Terms of Service & Data Use" screen, focus starts on the agreement checkbox where
@@ -1072,13 +1096,13 @@ fn handle_agy_startup_modals(
     }
 
     if is_agy_tos_modal(&vis_low) {
-        if vis_low.contains("> done") {
+        if has_agy_focused_button(&vis_low, "done") {
             if lock_unpoisoned(handled_modals).insert("tos_confirm".to_owned()) {
                 let _ = pty.send_key(TerminalKey::Enter);
                 thread::sleep(AGY_MODAL_KEY_DELAY);
                 return true;
             }
-        } else if vis_low.contains("> previous") {
+        } else if has_agy_focused_button(&vis_low, "previous") {
             if lock_unpoisoned(handled_modals).insert("tos_right".to_owned()) {
                 let _ = pty.send_key(TerminalKey::Right);
                 thread::sleep(AGY_MODAL_KEY_DELAY);
@@ -1458,6 +1482,8 @@ impl AgyWorkerAdapter {
             ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
         } else if is_auth_expired_error(err_msg) || is_auth_required_message(err_msg) {
             ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        } else if is_timeout_or_unavailable_error(err_msg) {
+            ctx.report_slot_balance(build_unavailable_balance_report(slot_id, err_msg));
         }
     }
 
@@ -2540,6 +2566,7 @@ impl AgyWorkerAdapter {
                     } else {
                         format!("Timed out waiting for agy interactive prompt (screen: {tail})")
                     };
+                    Self::report_slot_error_if_needed(ctx, &summary);
                     cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
                     return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
                 }
@@ -5847,6 +5874,27 @@ while True:
         assert_eq!(find("gemini-pro-orchestrator-neon").default_reasoning_effort, None);
         assert!(find("gemini-pro-orchestrator").reasoning_efforts.is_empty());
         assert_eq!(find("gemini-pro-orchestrator").default_reasoning_effort, None);
+
+        // Single-variant suffixed model must NOT fabricate unsupported effort levels.
+        let single = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"claude-opus-4-6-high","label":"Claude Opus 4.6 (High)"}]}}}"#;
+        let single_models = parse_agy_models_output(single);
+        assert_eq!(single_models.len(), 1);
+        assert_eq!(single_models[0].reasoning_efforts, vec!["high"]);
+        assert_eq!(
+            single_models[0].default_reasoning_effort.as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn has_agy_focused_button_tolerates_multiple_spaces_and_checks_boundaries() {
+        assert!(has_agy_focused_button("> done", "done"));
+        assert!(has_agy_focused_button("[previous]    >  done ", "done"));
+        assert!(has_agy_focused_button(">\tprevious", "previous"));
+        assert!(has_agy_focused_button("  >  previous ", "previous"));
+        assert!(!has_agy_focused_button(">done", "done"));
+        assert!(!has_agy_focused_button("> done-more", "done"));
+        assert!(!has_agy_focused_button("[previous] [done]", "done"));
     }
 
     #[test]
@@ -5912,13 +5960,13 @@ assert b"\r" not in k2 and b"\n" not in k2, f"MUST NEVER press Enter on TOS chec
 assert b"\x1b[B" in k2, f"expected Down arrow on TOS checkbox, got {{k2!r}}"
 
 clear()
-print("Terms of Service & Data Use\r\n[x] Yes, I agree to help improve Antigravity CLI\r\n> Previous [Done]\r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
+print("Terms of Service & Data Use\r\n[x] Yes, I agree to help improve Antigravity CLI\r\n>  Previous \r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
 k3 = os.read(sys.stdin.fileno(), 64)
 log_key("tos_prev", k3)
 assert b"\x1b[C" in k3, f"expected Right arrow on Previous button, got {{k3!r}}"
 
 clear()
-print("Terms of Service & Data Use\r\n[x] Yes, I agree to help improve Antigravity CLI\r\n[Previous] > Done\r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
+print("Terms of Service & Data Use\r\n[x] Yes, I agree to help improve Antigravity CLI\r\n  [Previous]    >  Done \r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
 k4 = os.read(sys.stdin.fileno(), 64)
 log_key("tos_done", k4)
 assert b"\r" in k4 or b"\n" in k4, f"expected Enter on Done button, got {{k4!r}}"

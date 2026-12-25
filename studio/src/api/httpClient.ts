@@ -595,6 +595,8 @@ export const updateWorkerAccountSlot = (slotId: string, p: UpdateWorkerAccountSl
   patch<WorkerAccountSlot>(`/fed/v1/studio/worker-accounts/${enc(slotId)}`, p);
 export const logoutWorkerAccountSlot = (slotId: string) =>
   post<WorkerAccountSlot>(`/fed/v1/studio/worker-accounts/${enc(slotId)}/logout`);
+export const probeWorkerAccountSlot = (slotId: string) =>
+  post<{ ok: boolean; slotId: string }>(`/fed/v1/studio/worker-accounts/${enc(slotId)}/probe`);
 export const requestBorrowWorkerAccountSlot = (slotId: string, reason?: string) =>
   post<BorrowWorkerAccountResponse>(
     `/fed/v1/studio/worker-accounts/${enc(slotId)}/borrow`,

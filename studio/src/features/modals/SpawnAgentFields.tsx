@@ -1,5 +1,5 @@
 import { memo, useId, useMemo } from 'react';
-import { InlineNotification, Select, SelectItem, TextInput } from '@carbon/react';
+import { InlineLoading, InlineNotification, Select, SelectItem, TextInput } from '@carbon/react';
 import { shallowEqual, useStudioSelector } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { useSliceT } from '../../i18n';
@@ -140,15 +140,19 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
               ? null
               : slot.health === 'logged_out'
                 ? t('spawnAgentSlotReasonLoggedOut')
-                : slot.health === 'auth_expired'
-                  ? t('spawnAgentSlotReasonAuthExpired')
-                  : slot.health === 'exhausted' || slot.remainingPct <= 0
-                    ? t('spawnAgentSlotReasonExhausted')
-                    : slot.viewerAccess === 'borrowable'
-                      ? t('spawnAgentSlotReasonBorrow')
-                      : slot.viewerAccess === 'denied'
-                        ? t('spawnAgentSlotReasonOwnerOnly')
-                        : null;
+                : slot.health === 'loading'
+                  ? t('spawnAgentSlotReasonLoading')
+                  : slot.health === 'unavailable'
+                    ? t('spawnAgentSlotReasonUnavailable')
+                    : slot.health === 'auth_expired'
+                      ? t('spawnAgentSlotReasonAuthExpired')
+                      : slot.health === 'exhausted' || slot.remainingPct <= 0
+                        ? t('spawnAgentSlotReasonExhausted')
+                        : slot.viewerAccess === 'borrowable'
+                          ? t('spawnAgentSlotReasonBorrow')
+                          : slot.viewerAccess === 'denied'
+                            ? t('spawnAgentSlotReasonOwnerOnly')
+                            : null;
             const base = t('spawnAgentAccountSlotOption', {
               label: slot.label,
               pct: Math.max(0, Math.min(100, Math.round(slot.remainingPct))),
@@ -206,12 +210,16 @@ export const SpawnAgentFields = memo(function SpawnAgentFields({
         )}
       </div>
       {supportedModels.length === 0 && (
-        <InlineNotification
-          kind="error"
-          lowContrast
-          hideCloseButton
-          title={ti('workerNoModelsError')}
-        />
+        selectedWorker?.modelsLoading || matchingSlots.some((s) => s.health === 'loading') ? (
+          <InlineLoading description={ti('workerModelsLoadingHint')} />
+        ) : (
+          <InlineNotification
+            kind="error"
+            lowContrast
+            hideCloseButton
+            title={ti('workerNoModelsError')}
+          />
+        )
       )}
 
       <Select

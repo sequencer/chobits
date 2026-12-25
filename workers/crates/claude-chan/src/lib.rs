@@ -24,13 +24,15 @@ use chobits_core::{
     TurnResult, TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError,
     WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
     build_logged_out_balance_report, build_login_sandboxed_command,
-    build_sandboxed_command_for_slot, claude_flags_for_permission, claude_pty_flags_for_permission,
-    decode_base64url, ensure_slot_home_dir, expand_user, extract_sanitized_login_challenge,
-    hash_slot_home_contents, is_auth_expired_error, is_local_oauth_callback_url,
-    is_rate_limit_error, make_status_event, mask_email_or_label, resolve_accounts_root,
-    resolve_hook_relay_command, resolve_slot_home, resolve_workspaces_root, sanitize_pty_prompt,
-    sha256_hex, slot_home_has_credentials, try_deliver_local_oauth_callback,
-    validate_oauth_login_submission, validate_slot_id, which, wipe_dir_contents_safe,
+    build_sandboxed_command_for_slot, build_unavailable_balance_report,
+    claude_flags_for_permission, claude_pty_flags_for_permission, decode_base64url,
+    ensure_slot_home_dir, expand_user, extract_sanitized_login_challenge, hash_slot_home_contents,
+    is_auth_expired_error, is_local_oauth_callback_url, is_rate_limit_error,
+    is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
+    probe_anthropic_models_at, resolve_accounts_root, resolve_hook_relay_command,
+    resolve_slot_home, resolve_workspaces_root, sanitize_pty_prompt, sha256_hex,
+    slot_home_has_credentials, try_deliver_local_oauth_callback, validate_oauth_login_submission,
+    validate_slot_id, which, wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -595,25 +597,54 @@ pub fn parse_claude_model_catalog_json(val: &Value) -> Vec<HarnessModelSpec> {
     out
 }
 
-fn fallback_claude_models() -> Vec<HarnessModelSpec> {
-    let efforts: Vec<String> = VALID_CLAUDE_EFFORTS
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    [
-        ("claude-opus-4-6", "Claude Opus 4.6", true, "high"),
-        ("claude-sonnet-4-6", "Claude Sonnet 4.6", false, "medium"),
-        ("claude-haiku-4-5", "Claude Haiku 4.5", false, "medium"),
-    ]
-    .into_iter()
-    .map(|(id, label, is_def, def_eff)| HarnessModelSpec {
-        id: id.to_owned(),
-        display_name: Some(label.to_owned()),
-        is_default: is_def,
-        reasoning_efforts: efforts.clone(),
-        default_reasoning_effort: Some(def_eff.to_owned()),
-    })
-    .collect()
+fn probe_anthropic_models_api(
+    slot_home: Option<&Path>,
+    models_url_override: Option<&str>,
+) -> Vec<HarnessModelSpec> {
+    let mut candidate_dirs = Vec::new();
+    if let Some(home) = slot_home {
+        candidate_dirs.push(home.join(".claude"));
+    }
+    if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !custom.trim().is_empty()
+    {
+        candidate_dirs.push(expand_user(custom.trim()));
+    }
+    candidate_dirs.push(expand_user("~/.claude"));
+
+    for claude_dir in candidate_dirs {
+        let oauth_token = fs::read_to_string(claude_dir.join(".credentials.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("claudeAiOauth")
+                    .and_then(|o| o.get("accessToken"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+        let api_key = fs::read_to_string(claude_dir.join("settings.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("env")
+                    .and_then(|e| e.get("ANTHROPIC_API_KEY"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+        if oauth_token.is_some() || api_key.is_some() {
+            let models = probe_anthropic_models_at(
+                oauth_token.as_deref(),
+                api_key.as_deref(),
+                models_url_override,
+            );
+            if !models.is_empty() {
+                return models;
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn discover_models_from_claude_dir(claude_dir: &Path) -> Vec<HarnessModelSpec> {
@@ -1708,6 +1739,8 @@ impl ClaudeWorkerAdapter {
             || is_auth_required_message(err_msg)
         {
             ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        } else if is_timeout_or_unavailable_error(err_msg) {
+            ctx.report_slot_balance(build_unavailable_balance_report(slot_id, err_msg));
         }
     }
 
@@ -3731,7 +3764,7 @@ impl HarnessAdapter for ClaudeWorkerAdapter {
         if !from_home.is_empty() {
             return from_home;
         }
-        fallback_claude_models()
+        probe_anthropic_models_api(slot_home, None)
     }
 
     fn wipe_slot_credentials(&self, slot_home: &Path) -> Result<(), WorkerError> {
@@ -4746,6 +4779,64 @@ print(json.dumps({
         assert_eq!(parsed[0].default_reasoning_effort.as_deref(), Some("high"));
         assert_eq!(parsed[1].id, "claude-sonnet-5-6");
         assert!(parsed[1].is_default);
+    }
+
+    #[test]
+    fn discover_models_returns_empty_without_catalog_or_api_and_probes_mock_models_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_home = tmp.path().join("empty-home");
+        fs::create_dir_all(&empty_home).unwrap();
+        assert!(discover_models_from_claude_dir(&empty_home.join(".claude")).is_empty());
+        assert!(probe_anthropic_models_api(Some(&empty_home), Some("disabled")).is_empty());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let body = json!({
+                "data": [
+                    {
+                        "id": "claude-real-model-1",
+                        "display_name": "Claude Real 1",
+                        "supported_effort_levels": ["low", "high"],
+                        "default_effort": "high"
+                    }
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let api_home = tmp.path().join("api-home");
+        let claude_dir = api_home.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("settings.json"),
+            json!({ "env": { "ANTHROPIC_API_KEY": "sk-ant-test-key" } }).to_string(),
+        )
+        .unwrap();
+
+        let models = probe_anthropic_models_api(
+            Some(&api_home),
+            Some(&format!("http://{addr}/v1/models")),
+        );
+        server.join().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "claude-real-model-1");
+        assert_eq!(models[0].display_name.as_deref(), Some("Claude Real 1"));
+        assert!(models[0].is_default);
+        assert_eq!(models[0].reasoning_efforts, vec!["low", "high"]);
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
     }
 
     fn write_fake_pty_claude(script_path: &Path, spawn_log: &Path) {

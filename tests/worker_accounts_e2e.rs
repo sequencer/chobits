@@ -1473,3 +1473,339 @@ async fn e2e_external_http_worker_lease_auto_exposes_worker_resources_without_st
         .unwrap();
     assert_eq!(spawn_res.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn prefetch_loading_unavailable_recovery_and_mention_gating() {
+    let (_dir, engine, url) = spawn_test_site("site-pf", vec![]).await;
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let worker_addr = Address::new("agy", "site-pf").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Local agy worker",
+            json!({ "harness": "agy", "acl": { "sharable": true } }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+
+    // 1. Start Web CLI login session and complete it in `loading` state (pre-fetch phase).
+    let sess: Value = http
+        .post(format!("{url}/fed/v1/studio/worker-accounts/login-sessions"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "workerAddress": worker_addr.as_canonical(),
+            "label": "alice-agy",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let login_id = sess["id"].as_str().unwrap().to_owned();
+    let slot_id = sess["targetSlotId"].as_str().unwrap().to_owned();
+
+    let comp: Value = http
+        .post(format!("{url}/fed/v1/worker/accounts/login/{login_id}/complete"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "outcome": "completed",
+            "target_slot_id": slot_id,
+            "account_fingerprint": "a".repeat(64),
+            "suggested_label": "alice-agy",
+            "balance": {
+                "slot_id": slot_id,
+                "remaining_pct": 0.0,
+                "health": "loading",
+                "quota_hint": "Fetching models, efforts, and quota...",
+                "measured": false,
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp["ok"], true);
+    assert_eq!(comp["committed_slot_id"], slot_id);
+
+    // 2. Verify slot is `loading` and worker resource reports `modelsLoading: true`.
+    let slots: Value = http
+        .get(format!("{url}/fed/v1/studio/worker-accounts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(slots[0]["health"], "loading");
+
+    let workers: Value = http
+        .get(format!("{url}/fed/v1/studio/workers"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agy_w = workers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["harness"] == "agy")
+        .expect("agy worker");
+    assert_eq!(agy_w["modelsLoading"], true);
+
+    // 3. Spawning an agent on the `loading` slot returns 409 Conflict.
+    let spawn_loading = http
+        .post(format!("{url}/fed/v1/studio/agents"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "workerAddress": worker_addr.as_canonical(),
+            "accountSlotId": slot_id,
+            "name": "agy-pf",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spawn_loading.status(), StatusCode::CONFLICT);
+
+    // 4. Worker reports real models + ready balance (75.0%).
+    http.post(format!("{url}/fed/v1/worker/models"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "worker_id": "chobits-agy",
+            "harness": "agy",
+            "default_model": "gemini-4-neon-high",
+            "models": [{
+                "id": "gemini-4-neon-high",
+                "displayName": "Gemini Neon (High)",
+                "isDefault": true,
+                "reasoningEfforts": ["low", "medium", "high"],
+                "defaultReasoningEffort": "high",
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    http.post(format!("{url}/fed/v1/worker/accounts/balance"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "harness": "agy",
+            "reports": [{
+                "slot_id": slot_id,
+                "remaining_pct": 75.0,
+                "health": "ready",
+                "quota_hint": "75% remaining",
+                "measured": true,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 5. Spawn agent on ready slot and verify identity readiness metadata.
+    let agent: Value = http
+        .post(format!("{url}/fed/v1/studio/agents"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "workerAddress": worker_addr.as_canonical(),
+            "accountSlotId": slot_id,
+            "name": "agy-pf",
+            "model": "gemini-4-neon-high",
+            "reasoningEffort": "high",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_addr = agent["address"].as_str().unwrap().to_owned();
+
+    let ids = engine.list_studio_identities(None).await.unwrap();
+    let agy_id = ids.iter().find(|i| i.address == agent_addr).unwrap();
+    assert!(agy_id.ready_to_mention);
+    assert_eq!(agy_id.readiness_state.as_deref(), Some("ready"));
+    assert_eq!(agy_id.slot_health.as_deref(), Some("ready"));
+    assert_eq!(agy_id.slot_remaining_pct, Some(75.0));
+
+    // 6. Simulate timeout -> `unavailable` with `measured: false` (must NOT eject slot or clobber 75.0%).
+    http.post(format!("{url}/fed/v1/worker/accounts/balance"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "harness": "agy",
+            "reports": [{
+                "slot_id": slot_id,
+                "remaining_pct": 0.0,
+                "health": "unavailable",
+                "quota_hint": "Timed out waiting for agy interactive prompt",
+                "measured": false,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 7. Verify slot preserved with 75.0% and timeout error hint.
+    let slots_unavail: Value = http
+        .get(format!("{url}/fed/v1/studio/worker-accounts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(slots_unavail[0]["health"], "unavailable");
+    assert_eq!(slots_unavail[0]["remainingPct"], json!(75.0));
+    assert!(
+        slots_unavail[0]["quotaHint"]
+            .as_str()
+            .unwrap()
+            .contains("Timed out waiting for agy interactive prompt")
+    );
+
+    // 8. Agent is now unready & explicit @mention returns 409 Conflict.
+    let ids_unavail = engine.list_studio_identities(None).await.unwrap();
+    let agy_unavail = ids_unavail.iter().find(|i| i.address == agent_addr).unwrap();
+    assert!(!agy_unavail.ready_to_mention);
+    assert_eq!(agy_unavail.readiness_state.as_deref(), Some("unavailable"));
+
+    let th = engine
+        .create_studio_thread(
+            &alice,
+            chobits::federation::studio_store::CreateThreadReq {
+                title: "Readiness gate".into(),
+                prompt: "initial post without mention".into(),
+                project_id: None,
+                summary_agent: None,
+                spawn_agent: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let blocked_post = http
+        .post(format!("{url}/fed/v1/threads/{}/posts", th.id))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": format!("@{agent_addr} hello") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_post.status(), StatusCode::CONFLICT);
+
+    // 9. Admin triggers manual Recheck -> worker receives ProbeSlot command.
+    let probe_res = http
+        .post(format!("{url}/fed/v1/studio/worker-accounts/{slot_id}/probe"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_res.status(), StatusCode::OK);
+
+    let polled: Value = http
+        .post(format!("{url}/fed/v1/worker/accounts/poll"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "worker_id": "chobits-agy",
+            "worker_instance_id": Uuid::new_v4(),
+            "harness": "agy",
+            "wait_ms": 0,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        polled["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "probe_slot" && c["slot_id"] == slot_id),
+        "expected probe_slot command in {polled}"
+    );
+
+    // 10. Worker recovers to ready with measured 72.0% and quota_hint=None -> stale error cleared & mention succeeds.
+    http.post(format!("{url}/fed/v1/worker/accounts/balance"))
+        .bearer_auth(WORKER_TOKEN)
+        .json(&json!({
+            "harness": "agy",
+            "reports": [{
+                "slot_id": slot_id,
+                "remaining_pct": 72.0,
+                "health": "ready",
+                "quota_hint": null,
+                "measured": true,
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let slots_ready: Value = http
+        .get(format!("{url}/fed/v1/studio/worker-accounts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(slots_ready[0]["health"], "ready");
+    assert_eq!(slots_ready[0]["remainingPct"], json!(72.0));
+    assert!(slots_ready[0]["quotaHint"].is_null());
+
+    let ids_ready = engine.list_studio_identities(None).await.unwrap();
+    let agy_ready = ids_ready.iter().find(|i| i.address == agent_addr).unwrap();
+    assert!(agy_ready.ready_to_mention);
+    assert_eq!(agy_ready.readiness_state.as_deref(), Some("ready"));
+    assert_eq!(agy_ready.slot_remaining_pct, Some(72.0));
+
+    let ok_post = http
+        .post(format!("{url}/fed/v1/threads/{}/posts", th.id))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": format!("@{agent_addr} hello again") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_post.status(), StatusCode::OK);
+}

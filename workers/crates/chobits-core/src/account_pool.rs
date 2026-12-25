@@ -32,7 +32,16 @@ pub const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const DEFAULT_SNAPSHOT_DEBOUNCE: Duration = Duration::from_millis(60);
 pub const DEFAULT_ACCOUNT_POLL_WAIT_MS: u64 = 20_000;
 pub const DEFAULT_UNSUPPORTED_BACKOFF: Duration = Duration::from_secs(5);
-pub const DEFAULT_COOLDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(300);
+pub const DEFAULT_COOLDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+pub const DEFAULT_FAST_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+
+fn resolve_cooldown_check_interval() -> Duration {
+    std::env::var("CHOBITS_ACCOUNT_CHECK_INTERVAL_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.max(10)))
+        .unwrap_or(DEFAULT_COOLDOWN_CHECK_INTERVAL)
+}
 
 const INTERNAL_LOGIN_PTY_COLS: u16 = 120;
 const INTERNAL_LOGIN_PTY_ROWS: u16 = 32;
@@ -1072,6 +1081,149 @@ pub fn probe_anthropic_oauth_usage_at(
     })
 }
 
+/// Parse an Anthropic `GET /v1/models` JSON response into [`HarnessModelSpec`] items.
+pub fn parse_anthropic_models_json(val: &Value) -> Vec<HarnessModelSpec> {
+    let Some(items) = val.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_ascii_lowercase()) {
+            continue;
+        }
+        let display_name = item
+            .get("display_name")
+            .or_else(|| item.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mut reasoning_efforts = Vec::new();
+        if let Some(arr) = item
+            .get("supported_effort_levels")
+            .or_else(|| item.get("effort_levels"))
+            .or_else(|| {
+                item.get("capabilities")
+                    .and_then(|c| c.get("effort_levels").or_else(|| c.get("effort")))
+            })
+            .and_then(Value::as_array)
+        {
+            for eff in arr {
+                if let Some(s) = eff.as_str().map(|v| v.trim().to_ascii_lowercase())
+                    && !s.is_empty()
+                    && !reasoning_efforts.contains(&s)
+                {
+                    reasoning_efforts.push(s);
+                }
+            }
+        }
+        let default_reasoning_effort = item
+            .get("default_effort")
+            .or_else(|| {
+                item.get("capabilities")
+                    .and_then(|c| c.get("default_effort"))
+            })
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && reasoning_efforts.iter().any(|e| e == s));
+        out.push(HarnessModelSpec {
+            id: id.to_owned(),
+            display_name,
+            is_default: false,
+            reasoning_efforts,
+            default_reasoning_effort,
+        });
+    }
+    if let Some(first) = out.first_mut() {
+        first.is_default = true;
+    }
+    out
+}
+
+/// Probe Anthropic's `GET /v1/models` endpoint using either an OAuth `access_token` or an API key.
+/// Honors `url_override` / `CHOBITS_CLAUDE_MODELS_URL` (`"disabled"`/`"off"` skips the request).
+pub fn probe_anthropic_models_at(
+    oauth_token: Option<&str>,
+    api_key: Option<&str>,
+    url_override: Option<&str>,
+) -> Vec<HarnessModelSpec> {
+    let oauth = oauth_token.map(str::trim).filter(|s| !s.is_empty());
+    let key = api_key.map(str::trim).filter(|s| !s.is_empty());
+    if oauth.is_none() && key.is_none() {
+        return Vec::new();
+    }
+    let resolved_override = url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("CHOBITS_CLAUDE_MODELS_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let url = match resolved_override.as_deref() {
+        Some(raw) if raw.eq_ignore_ascii_case("disabled") || raw.eq_ignore_ascii_case("off") => {
+            return Vec::new();
+        }
+        Some(custom) => custom.to_owned(),
+        None => {
+            if let Some(tok) = oauth
+                && !tok.starts_with("sk-ant-oat")
+                && key.is_none()
+            {
+                return Vec::new();
+            }
+            "https://api.anthropic.com/v1/models".to_owned()
+        }
+    };
+
+    let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10));
+    if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") {
+        builder = builder.no_proxy();
+    }
+    let Ok(client) = builder.build() else {
+        return Vec::new();
+    };
+    let mut req = client
+        .get(&url)
+        .header("anthropic-version", "2023-06-01")
+        .header("User-Agent", "claude-code/2.1");
+    if let Some(tok) = oauth
+        && (resolved_override.is_some() || tok.starts_with("sk-ant-oat"))
+    {
+        req = req
+            .header("Authorization", format!("Bearer {tok}"))
+            .header("anthropic-beta", "oauth-2025-04-20");
+    } else if let Some(k) = key {
+        req = req.header("x-api-key", k);
+    } else {
+        return Vec::new();
+    }
+    let Ok(resp) = req.send() else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = resp.text() else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return Vec::new();
+    };
+    parse_anthropic_models_json(&val)
+}
+
 const RATE_LIMIT_MARKERS: &[&str] = &[
     "429",
     "usage_limit_reached",
@@ -1146,6 +1298,48 @@ pub fn extract_retry_reset_at(msg: &str) -> Option<String> {
         return Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     }
     None
+}
+
+const TIMEOUT_OR_UNAVAILABLE_MARKERS: &[&str] = &[
+    "timed out",
+    "timeout",
+    "failed to spawn",
+    "binary not found",
+    "connection refused",
+    "connection reset",
+    "temporarily unavailable",
+    "context deadline exceeded",
+];
+
+pub fn is_timeout_or_unavailable_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    TIMEOUT_OR_UNAVAILABLE_MARKERS
+        .iter()
+        .any(|m| low.contains(m))
+}
+
+pub fn build_loading_balance_report(slot_id: &str, detail: &str) -> SlotBalanceReport {
+    let trimmed = detail.trim();
+    SlotBalanceReport {
+        slot_id: slot_id.to_owned(),
+        remaining_pct: 0.0,
+        reset_at: None,
+        health: SlotHealth::Loading,
+        quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 240)),
+        measured: false,
+    }
+}
+
+pub fn build_unavailable_balance_report(slot_id: &str, err_msg: &str) -> SlotBalanceReport {
+    let trimmed = err_msg.trim();
+    SlotBalanceReport {
+        slot_id: slot_id.to_owned(),
+        remaining_pct: 0.0,
+        reset_at: None,
+        health: SlotHealth::Unavailable,
+        quota_hint: (!trimmed.is_empty()).then(|| truncate_valid_utf8(trimmed, 240)),
+        measured: false,
+    }
 }
 
 pub fn build_exhausted_balance_report(slot_id: &str, err_msg: &str) -> SlotBalanceReport {
@@ -1415,7 +1609,7 @@ impl Default for AccountControlOptions {
             unsupported_backoff: DEFAULT_UNSUPPORTED_BACKOFF,
             login_timeout: DEFAULT_LOGIN_TIMEOUT,
             snapshot_debounce: DEFAULT_SNAPSHOT_DEBOUNCE,
-            cooldown_check_interval: DEFAULT_COOLDOWN_CHECK_INTERVAL,
+            cooldown_check_interval: resolve_cooldown_check_interval(),
         }
     }
 }
@@ -1440,6 +1634,8 @@ where
     opts: AccountControlOptions,
     active_logins: Arc<Mutex<HashMap<String, ActiveLoginSession>>>,
     last_reported_models: Mutex<Option<Vec<HarnessModelSpec>>>,
+    has_unhealthy_slot: AtomicBool,
+    probe_in_flight: AtomicBool,
     stop_flag: Arc<AtomicBool>,
 }
 
@@ -1466,8 +1662,14 @@ where
             opts,
             active_logins: Arc::new(Mutex::new(HashMap::new())),
             last_reported_models: Mutex::new(None),
+            has_unhealthy_slot: AtomicBool::new(false),
+            probe_in_flight: AtomicBool::new(false),
             stop_flag,
         })
+    }
+
+    pub fn has_unhealthy_slot(&self) -> bool {
+        self.has_unhealthy_slot.load(Ordering::Acquire)
     }
 
     pub fn active_login_count(&self) -> usize {
@@ -1991,6 +2193,16 @@ where
         staging_dir: &Path,
         staging_home: &Path,
     ) {
+        let _ = self.client.post_login_snapshot(
+            login_id,
+            &LoginSnapshotPayload {
+                phase: "prefetching".to_owned(),
+                auth_url: None,
+                device_code: None,
+                awaiting_code: false,
+                exited: Some(0),
+            },
+        );
         let inspected = match self
             .adapter
             .verify_and_inspect_slot(staging_home, target_slot_id)
@@ -2031,21 +2243,65 @@ where
         }
         let _ = fs::remove_dir_all(staging_dir);
 
+        // Commit the slot immediately in `loading` state so a slow or failing pre-fetch
+        // never ejects the user's authenticated slot.
         let complete_payload = LoginCompletePayload {
             outcome: "completed".to_owned(),
             target_slot_id: target_slot_id.to_owned(),
             account_fingerprint: Some(inspected.account_fingerprint),
             suggested_label: inspected.suggested_label,
-            balance: Some(inspected.balance),
+            balance: Some(build_loading_balance_report(
+                target_slot_id,
+                "Fetching models, efforts, and quota...",
+            )),
             error: None,
         };
         if let Ok(ack) = self.client.post_login_complete(login_id, &complete_payload) {
             if ack.discard_slot_dir && !is_relogin {
                 let _ = fs::remove_dir_all(&target_slot_dir);
-            } else {
-                self.sync_harness_models_force(Some(&target_home));
+                return;
             }
+        } else {
+            return;
         }
+
+        // Pre-fetch real models + efforts and quota for the promoted slot.
+        let models_ok = self.sync_harness_models_force(Some(&target_home));
+        let final_report = if !models_ok {
+            self.has_unhealthy_slot.store(true, Ordering::Release);
+            build_unavailable_balance_report(
+                target_slot_id,
+                "Pre-fetch failed: worker could not fetch model list; periodic check will retry",
+            )
+        } else if inspected.balance.measured {
+            inspected.balance
+        } else {
+            match self
+                .adapter
+                .verify_and_inspect_slot(&target_home, target_slot_id)
+            {
+                Ok(info) => info.balance,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.has_unhealthy_slot.store(true, Ordering::Release);
+                    if is_auth_expired_error(&msg) {
+                        build_auth_expired_balance_report(target_slot_id, &msg)
+                    } else {
+                        build_unavailable_balance_report(target_slot_id, &msg)
+                    }
+                }
+            }
+        };
+        if matches!(
+            final_report.health,
+            SlotHealth::Loading | SlotHealth::Unavailable | SlotHealth::AuthExpired
+        ) {
+            self.has_unhealthy_slot.store(true, Ordering::Release);
+        }
+        let _ = self.client.report_slot_balances(&BatchBalanceReportRequest {
+            harness: self.config.harness_name.clone(),
+            reports: vec![final_report],
+        });
     }
 
     fn handle_submit_login_code(&self, login_id: &str, code: Option<&str>, confirm: bool) {
@@ -2125,11 +2381,34 @@ where
                 build_logged_out_balance_report(valid_slot, "Slot credentials missing")
             }
             Ok(home) => match self.adapter.verify_and_inspect_slot(&home, valid_slot) {
-                Ok(info) => info.balance,
-                Err(err) => build_auth_expired_balance_report(valid_slot, &err.to_string()),
+                Ok(info) => {
+                    let models_ok = self.sync_harness_models_force(Some(&home));
+                    if !models_ok {
+                        build_unavailable_balance_report(
+                            valid_slot,
+                            "Model catalog unavailable; retrying periodically",
+                        )
+                    } else {
+                        info.balance
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if is_auth_expired_error(&msg) {
+                        build_auth_expired_balance_report(valid_slot, &msg)
+                    } else {
+                        build_unavailable_balance_report(valid_slot, &msg)
+                    }
+                }
             },
             Err(err) => build_logged_out_balance_report(valid_slot, &err.to_string()),
         };
+        if matches!(
+            report.health,
+            SlotHealth::Loading | SlotHealth::Unavailable | SlotHealth::AuthExpired
+        ) {
+            self.has_unhealthy_slot.store(true, Ordering::Release);
+        }
         let _ = self.client.report_slot_balances(&BatchBalanceReportRequest {
             harness: self.config.harness_name.clone(),
             reports: vec![report],
@@ -2146,6 +2425,7 @@ where
             return;
         };
         let mut reports = Vec::new();
+        let mut any_unhealthy = false;
         for entry in entries.flatten() {
             if self.stop_flag.load(Ordering::Acquire) {
                 break;
@@ -2174,13 +2454,41 @@ where
                 continue;
             }
             match self.adapter.verify_and_inspect_slot(&home, valid_slot) {
-                Ok(info) => reports.push(info.balance),
-                Err(err) => reports.push(build_auth_expired_balance_report(
-                    valid_slot,
-                    &err.to_string(),
-                )),
+                Ok(info) => {
+                    let models_ok = if !self.has_reported_models() {
+                        self.sync_harness_models(Some(&home))
+                    } else {
+                        true
+                    };
+                    if !models_ok {
+                        any_unhealthy = true;
+                        reports.push(build_unavailable_balance_report(
+                            valid_slot,
+                            "Model catalog unavailable; retrying periodically",
+                        ));
+                    } else {
+                        if matches!(
+                            info.balance.health,
+                            SlotHealth::Loading | SlotHealth::Unavailable | SlotHealth::AuthExpired
+                        ) {
+                            any_unhealthy = true;
+                        }
+                        reports.push(info.balance);
+                    }
+                }
+                Err(err) => {
+                    any_unhealthy = true;
+                    let msg = err.to_string();
+                    if is_auth_expired_error(&msg) {
+                        reports.push(build_auth_expired_balance_report(valid_slot, &msg));
+                    } else {
+                        reports.push(build_unavailable_balance_report(valid_slot, &msg));
+                    }
+                }
             }
         }
+        self.has_unhealthy_slot
+            .store(any_unhealthy, Ordering::Release);
         if !reports.is_empty() {
             let _ = self.client.report_slot_balances(&BatchBalanceReportRequest {
                 harness: self.config.harness_name.clone(),
@@ -2212,9 +2520,10 @@ where
     }
 
     /// Force rediscovery and re-report of models even when unchanged from the last cached report.
-    pub fn sync_harness_models_force(&self, preferred_slot_home: Option<&Path>) {
+    /// Returns `true` if a non-empty model catalog is now reported to the server.
+    pub fn sync_harness_models_force(&self, preferred_slot_home: Option<&Path>) -> bool {
         *lock_unpoisoned(&self.last_reported_models) = None;
-        self.sync_harness_models(preferred_slot_home);
+        self.sync_harness_models(preferred_slot_home)
     }
 
     /// Return `true` if this manager has successfully pushed a non-empty model list to the server.
@@ -2223,10 +2532,10 @@ where
     }
 
     /// Discover real model IDs and reasoning efforts from the harness and push them to the Site Server
-    /// whenever non-empty and changed.
-    pub fn sync_harness_models(&self, preferred_slot_home: Option<&Path>) {
+    /// whenever non-empty and changed. Returns `true` if a non-empty catalog is reported.
+    pub fn sync_harness_models(&self, preferred_slot_home: Option<&Path>) -> bool {
         if self.stop_flag.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let slot_home = preferred_slot_home
             .map(Path::to_path_buf)
@@ -2236,12 +2545,12 @@ where
             models = self.adapter.discover_models(None);
         }
         if models.is_empty() || self.stop_flag.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         {
             let last = lock_unpoisoned(&self.last_reported_models);
             if last.as_ref() == Some(&models) {
-                return;
+                return true;
             }
         }
         let default_model = models
@@ -2257,6 +2566,9 @@ where
         };
         if self.client.report_harness_models(&req).is_ok() {
             *lock_unpoisoned(&self.last_reported_models) = Some(models);
+            true
+        } else {
+            false
         }
     }
 
@@ -2319,17 +2631,56 @@ where
         .name("chobits-acct-ctl".to_owned())
         .spawn(move || {
             let mgr_boot = Arc::clone(&mgr);
+            mgr_boot.probe_in_flight.store(true, Ordering::Release);
             let boot_handle = thread::Builder::new()
                 .name("chobits-acct-boot".to_owned())
                 .spawn(move || {
                     mgr_boot.probe_all_slots();
                     mgr_boot.sync_harness_models(None);
+                    mgr_boot.probe_in_flight.store(false, Ordering::Release);
                 })
                 .ok();
+            if boot_handle.is_none() {
+                mgr.probe_in_flight.store(false, Ordering::Release);
+            }
+            let spawn_periodic_probe = |mgr: &Arc<AccountControlManager<A, C>>| {
+                if mgr
+                    .probe_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let mgr_bg = Arc::clone(mgr);
+                    let spawned = thread::Builder::new()
+                        .name("chobits-acct-probe".to_owned())
+                        .spawn(move || {
+                            mgr_bg.probe_all_slots();
+                            mgr_bg.sync_harness_models(None);
+                            mgr_bg.probe_in_flight.store(false, Ordering::Release);
+                        });
+                    if spawned.is_err() {
+                        mgr.probe_in_flight.store(false, Ordering::Release);
+                    }
+                }
+            };
             let mut last_cooldown_probe = Instant::now();
             let mut initial_sync_done = false;
-            let mut last_model_retry = Instant::now();
             while !stop_flag.load(Ordering::Acquire) {
+                let effective_interval = if !mgr.has_reported_models() || mgr.has_unhealthy_slot() {
+                    if opts.cooldown_check_interval.is_zero() {
+                        Duration::ZERO
+                    } else {
+                        opts.cooldown_check_interval.min(DEFAULT_FAST_RETRY_INTERVAL)
+                    }
+                } else {
+                    opts.cooldown_check_interval
+                };
+                if !effective_interval.is_zero()
+                    && last_cooldown_probe.elapsed() >= effective_interval
+                {
+                    last_cooldown_probe = Instant::now();
+                    spawn_periodic_probe(&mgr);
+                }
+
                 let req = AccountControlPollRequest {
                     worker_id: config.worker_id.clone(),
                     worker_instance_id,
@@ -2371,36 +2722,26 @@ where
                         if !initial_sync_done {
                             initial_sync_done = true;
                             if !mgr.has_reported_models() {
-                                let mgr_sync = Arc::clone(&mgr);
-                                let _ = thread::Builder::new()
-                                    .name("chobits-acct-sync".to_owned())
-                                    .spawn(move || {
-                                        mgr_sync.probe_all_slots();
-                                        mgr_sync.sync_harness_models(None);
-                                    });
+                                spawn_periodic_probe(&mgr);
                             }
                         }
                         if resp.commands.is_empty() {
-                            if !mgr.has_reported_models()
-                                && last_model_retry.elapsed() >= Duration::from_secs(15)
-                            {
-                                last_model_retry = Instant::now();
-                                mgr.sync_harness_models(None);
-                            }
-                            if !opts.cooldown_check_interval.is_zero()
-                                && last_cooldown_probe.elapsed() >= opts.cooldown_check_interval
-                            {
-                                last_cooldown_probe = Instant::now();
-                                mgr.probe_all_slots();
-                                mgr.sync_harness_models(None);
-                            }
                             sleep_interruptible_flag(&stop_flag, Duration::from_millis(100));
                         } else {
                             for cmd in resp.commands {
                                 if stop_flag.load(Ordering::Acquire) {
                                     break;
                                 }
-                                mgr.handle_command(cmd);
+                                if matches!(cmd, WorkerAccountCommand::ProbeSlot { .. }) {
+                                    let mgr_cmd = Arc::clone(&mgr);
+                                    let _ = thread::Builder::new()
+                                        .name("chobits-acct-cmd-probe".to_owned())
+                                        .spawn(move || {
+                                            mgr_cmd.handle_command(cmd);
+                                        });
+                                } else {
+                                    mgr.handle_command(cmd);
+                                }
                             }
                         }
                     }
@@ -2737,6 +3078,15 @@ mod tests {
                     },
                 })
             }
+            fn discover_models(&self, _slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
+                vec![HarnessModelSpec {
+                    id: "gpt-fake".to_owned(),
+                    display_name: Some("GPT Fake".to_owned()),
+                    is_default: true,
+                    reasoning_efforts: vec!["high".to_owned()],
+                    default_reasoning_effort: Some("high".to_owned()),
+                }]
+            }
             fn on_slot_logged_out(&self, slot_id: &str) {
                 self.logged_out.lock().unwrap().push(slot_id.to_owned());
             }
@@ -2897,12 +3247,13 @@ exit 1
         );
 
         // Test probe_slot reports ready balance
+        let before_probe = api.balances.lock().unwrap().len();
         mgr.handle_command(WorkerAccountCommand::ProbeSlot {
             slot_id: slot_id.to_owned(),
         });
-        assert_eq!(api.balances.lock().unwrap().len(), 1);
+        assert_eq!(api.balances.lock().unwrap().len(), before_probe + 1);
         assert_eq!(
-            api.balances.lock().unwrap()[0].reports[0].health,
+            api.balances.lock().unwrap().last().unwrap().reports[0].health,
             SlotHealth::Ready
         );
 
@@ -3040,5 +3391,172 @@ exit 1
         fs::write(staging_home.join("cred.json"), "{}").unwrap();
         mgr.finalize_verified_slot("login-force", "slot-force-1", false, &staging, &staging_home);
         assert_eq!(api.model_reports.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn finalize_verified_slot_commits_loading_and_marks_unavailable_without_ejecting() {
+        struct EmptyModelAdapter {
+            fail_probe: AtomicBool,
+            return_models: AtomicBool,
+        }
+        impl HarnessAdapter for EmptyModelAdapter {
+            fn harness_name(&self) -> &str {
+                "agy"
+            }
+            fn execute_turn(&self, _ctx: &crate::runtime::TurnContext) -> TurnResult {
+                unimplemented!()
+            }
+            fn abort_execution(&self) {}
+            fn verify_and_inspect_slot(
+                &self,
+                _slot_home: &Path,
+                slot_id: &str,
+            ) -> Result<InspectedSlotAuth, WorkerError> {
+                if self.fail_probe.load(Ordering::Acquire) {
+                    return Err(WorkerError::Preflight(
+                        "agy login --status timed out after 15s".to_owned(),
+                    ));
+                }
+                Ok(InspectedSlotAuth {
+                    account_fingerprint: "fp-1".to_owned(),
+                    suggested_label: Some("alice".to_owned()),
+                    balance: SlotBalanceReport {
+                        slot_id: slot_id.to_owned(),
+                        remaining_pct: 82.0,
+                        reset_at: None,
+                        health: SlotHealth::Ready,
+                        quota_hint: Some("82% left".to_owned()),
+                        measured: true,
+                    },
+                })
+            }
+            fn discover_models(&self, _slot_home: Option<&Path>) -> Vec<HarnessModelSpec> {
+                if self.return_models.load(Ordering::Acquire) {
+                    vec![HarnessModelSpec {
+                        id: "gemini-4-neon-high".to_owned(),
+                        display_name: Some("Gemini Neon (High)".to_owned()),
+                        is_default: true,
+                        reasoning_efforts: vec!["high".to_owned()],
+                        default_reasoning_effort: Some("high".to_owned()),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        struct RecordingApi {
+            completes: Mutex<Vec<LoginCompletePayload>>,
+            balances: Mutex<Vec<BatchBalanceReportRequest>>,
+            models: Mutex<Vec<HarnessModelsReportRequest>>,
+        }
+        impl WorkerApi for RecordingApi {
+            fn claim(&self, _req: &ClaimTurnRequest) -> Result<Option<ClaimedTurn>, WorkerError> {
+                Ok(None)
+            }
+            fn checkpoint(
+                &self,
+                _attempt_id: &str,
+                _raw_body: &[u8],
+            ) -> Result<CheckpointResponse, WorkerError> {
+                unimplemented!()
+            }
+            fn post_login_complete(
+                &self,
+                _login_id: &str,
+                payload: &LoginCompletePayload,
+            ) -> Result<LoginCompleteAck, WorkerError> {
+                self.completes.lock().unwrap().push(payload.clone());
+                Ok(LoginCompleteAck {
+                    ok: true,
+                    committed_slot_id: Some(payload.target_slot_id.clone()),
+                    discard_slot_dir: false,
+                })
+            }
+            fn report_slot_balances(
+                &self,
+                req: &BatchBalanceReportRequest,
+            ) -> Result<crate::types::BatchBalanceReportResponse, WorkerError> {
+                self.balances.lock().unwrap().push(req.clone());
+                Ok(crate::types::BatchBalanceReportResponse {
+                    updated: req.reports.len(),
+                })
+            }
+            fn report_harness_models(
+                &self,
+                req: &HarnessModelsReportRequest,
+            ) -> Result<crate::types::HarnessModelsReportResponse, WorkerError> {
+                self.models.lock().unwrap().push(req.clone());
+                Ok(crate::types::HarnessModelsReportResponse {
+                    updated: req.models.len(),
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
+        cfg.state_dir = Some(tmp.path().to_string_lossy().into_owned());
+        let adapter = Arc::new(EmptyModelAdapter {
+            fail_probe: AtomicBool::new(false),
+            return_models: AtomicBool::new(false),
+        });
+        let api = Arc::new(RecordingApi {
+            completes: Mutex::new(Vec::new()),
+            balances: Mutex::new(Vec::new()),
+            models: Mutex::new(Vec::new()),
+        });
+        let mgr = AccountControlManager::new(
+            cfg.clone(),
+            Arc::clone(&api),
+            Arc::clone(&adapter),
+            Arc::new(AtomicBool::new(false)),
+            AccountControlOptions::default(),
+        );
+
+        let slot_id = "slot-prefetch-1";
+        let staging = tmp.path().join("staging");
+        let staging_home = staging.join("home");
+        fs::create_dir_all(&staging_home).unwrap();
+        fs::write(staging_home.join("cred.json"), "{}").unwrap();
+
+        mgr.finalize_verified_slot("login-pf", slot_id, false, &staging, &staging_home);
+
+        // Slot must be committed as Loading first, and promoted slot dir kept intact.
+        let slot_home = resolve_slot_home(&cfg, "agy", slot_id).unwrap();
+        assert!(slot_home.join("cred.json").is_file());
+        {
+            let completes = api.completes.lock().unwrap();
+            assert_eq!(completes.len(), 1);
+            assert_eq!(completes[0].outcome, "completed");
+            assert_eq!(
+                completes[0].balance.as_ref().unwrap().health,
+                SlotHealth::Loading
+            );
+        }
+        // Empty model list transitions slot to Unavailable (never ejected).
+        assert_eq!(
+            api.balances.lock().unwrap().last().unwrap().reports[0].health,
+            SlotHealth::Unavailable
+        );
+        assert!(mgr.has_unhealthy_slot());
+
+        // Timeout during periodic probe reports Unavailable (not AuthExpired).
+        adapter.fail_probe.store(true, Ordering::Release);
+        mgr.probe_all_slots();
+        assert_eq!(
+            api.balances.lock().unwrap().last().unwrap().reports[0].health,
+            SlotHealth::Unavailable
+        );
+        assert!(slot_home.join("cred.json").is_file());
+
+        // Recovery: probe + real models transitions slot to Ready with measured quota.
+        adapter.fail_probe.store(false, Ordering::Release);
+        adapter.return_models.store(true, Ordering::Release);
+        mgr.probe_all_slots();
+        assert_eq!(api.models.lock().unwrap().len(), 1);
+        let bals = api.balances.lock().unwrap();
+        let last_bal = &bals.last().unwrap().reports[0];
+        assert_eq!(last_bal.health, SlotHealth::Ready);
+        assert_eq!(last_bal.remaining_pct, 82.0);
+        assert!(!mgr.has_unhealthy_slot());
     }
 }

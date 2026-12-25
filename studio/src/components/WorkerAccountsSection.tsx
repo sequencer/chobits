@@ -1,7 +1,7 @@
 import { memo, useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
 import {
-  Button, Checkbox, DismissibleTag, InlineNotification, Layer, Select, SelectItem,
+  Button, Checkbox, DismissibleTag, InlineLoading, InlineNotification, Layer, Select, SelectItem,
   TextInput, Tile, preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastTag as Tag } from './FastCarbon';
@@ -34,7 +34,9 @@ export interface WorkerAccountsSectionProps {
 type IdMsgKey = keyof (typeof IDENTITY_MESSAGES)['en'];
 
 const HEALTH_KEY: Record<SlotHealth, IdMsgKey> = {
+  loading: 'workerAccountsHealthLoading',
   ready: 'workerAccountsHealthReady',
+  unavailable: 'workerAccountsHealthUnavailable',
   exhausted: 'workerAccountsHealthExhausted',
   auth_expired: 'workerAccountsHealthAuthExpired',
   logged_out: 'workerAccountsHealthLoggedOut',
@@ -47,11 +49,11 @@ const POLICY_KEY: Record<SlotLocalPolicy, IdMsgKey> = {
   allow_global: 'workerAccountsPolicyAllowGlobal',
 };
 
-const healthToIndicatorKind = (health: SlotHealth): 'succeeded' | 'failed' | 'caution-minor' =>
-  health === 'ready' ? 'succeeded' : health === 'auth_expired' ? 'caution-minor' : 'failed';
+const healthToIndicatorKind = (health: SlotHealth): 'succeeded' | 'failed' | 'caution-minor' | 'in-progress' =>
+  health === 'ready' ? 'succeeded' : health === 'loading' ? 'in-progress' : health === 'auth_expired' ? 'caution-minor' : 'failed';
 
 const quotaMeterStatus = (pct: number, health: SlotHealth): 'success' | 'warning' | 'danger' =>
-  health === 'logged_out' || health === 'exhausted' || pct < 15 ? 'danger' : health === 'auth_expired' || pct < 40 ? 'warning' : 'success';
+  health === 'logged_out' || health === 'exhausted' || health === 'unavailable' || pct < 15 ? 'danger' : health === 'auth_expired' || health === 'loading' || pct < 40 ? 'warning' : 'success';
 
 const clampPct = (pct: number): number => (Number.isFinite(pct) ? Math.max(0, Math.min(100, Math.round(pct))) : 0);
 
@@ -63,7 +65,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
     }),
     shallowEqual,
   );
-  const { updateWorkerAccountSlot, logoutWorkerAccountSlot, requestBorrowWorkerAccountSlot } = useStudioActions();
+  const { updateWorkerAccountSlot, logoutWorkerAccountSlot, probeWorkerAccountSlot, requestBorrowWorkerAccountSlot } = useStudioActions();
   const { tc } = useI18n();
   const t = useSliceT(IDENTITY_MESSAGES);
 
@@ -80,6 +82,7 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
   const [confirmLogoutSlotId, setConfirmLogoutSlotId] = useState<string | null>(null);
   const [delegationDraftBySlot, setDelegationDraftBySlot] = useState<Record<string, { peerSiteId: string; custodianAddress: string }>>({});
   const [slotErrorById, setSlotErrorById] = useState<Record<string, string>>({});
+  const [probeNoticeById, setProbeNoticeById] = useState<Record<string, string>>({});
 
   const effectiveWorkerAddr = localWorkers.some((w) => w.address === selectedWorkerAddr) ? selectedWorkerAddr : (localWorkers[0]?.address ?? '');
   const localTeams = useMemo(() => (localSite ? teams.filter((tm) => tm.siteId === localSite) : teams), [localSite, teams]);
@@ -203,14 +206,30 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                     <div className="cb-wa-reset-note">{t('workerAccountsResetAt', { time: formatLocalDateTime(slot.resetAt) })}</div>
                   )}
 
-                  <div className="cb-wa-quota-block">
-                    <div className="cb-wa-quota-head">
-                      <span className="cb-wa-quota-pct">{t('workerAccountsRemainingPct', { pct })}</span>
-                      <span className="cb-wa-quota-usage">{t('workerAccountsUsageMeta', { turns: slot.activeTurnCount ?? 0, agents: slot.boundAgentCount ?? 0 })}</span>
+                  {slot.health === 'loading' ? (
+                    <div className="cb-wa-quota-block" data-testid={`worker-account-loading-${slot.id}`}>
+                      <InlineLoading description={slot.quotaHint || t('workerAccountsLoadingQuota')} />
                     </div>
-                    <CarbonQuotaMeter label={slot.label} percent={pct} status={quotaMeterStatus(pct, slot.health)} height="28px" />
-                    {slot.quotaHint && <div className="cb-modal-mono cb-modal-helper">{slot.quotaHint}</div>}
-                  </div>
+                  ) : (
+                    <div className="cb-wa-quota-block">
+                      <div className="cb-wa-quota-head">
+                        <span className="cb-wa-quota-pct">{t('workerAccountsRemainingPct', { pct })}</span>
+                        <span className="cb-wa-quota-usage">{t('workerAccountsUsageMeta', { turns: slot.activeTurnCount ?? 0, agents: slot.boundAgentCount ?? 0 })}</span>
+                      </div>
+                      <CarbonQuotaMeter label={slot.label} percent={pct} status={quotaMeterStatus(pct, slot.health)} height="28px" />
+                      {slot.health === 'unavailable' ? (
+                        <InlineNotification
+                          kind="error"
+                          lowContrast
+                          hideCloseButton
+                          title={slot.quotaHint || t('workerAccountsHealthUnavailable')}
+                          subtitle={t('workerAccountsUnavailableAdminHint')}
+                        />
+                      ) : (
+                        slot.quotaHint && <div className="cb-modal-mono cb-modal-helper">{slot.quotaHint}</div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="cb-modal-stack-sm">
                     <div className="cb-wa-meta-row">
@@ -392,10 +411,29 @@ export const WorkerAccountsSection = memo(function WorkerAccountsSection({ query
                     </Layer>
                   )}
 
+                  {probeNoticeById[slot.id] && <InlineNotification kind="info" lowContrast hideCloseButton title={probeNoticeById[slot.id]} />}
                   {slotErrorById[slot.id] && <InlineNotification kind="error" lowContrast hideCloseButton title={slotErrorById[slot.id]} />}
 
                   {slot.canLogout && isHomeSite && (
                     <div className="cb-dir-card-footer-end">
+                      {slot.health !== 'logged_out' && (
+                        <Button
+                          kind="tertiary"
+                          size="sm"
+                          renderIcon={Renew}
+                          data-testid={`recheck-slot-btn-${slot.id}`}
+                          onClick={() => {
+                            setProbeNoticeById((prev) => ({ ...prev, [slot.id]: '' }));
+                            void runSlotAction(slot.id, async () => {
+                              const res = await probeWorkerAccountSlot(slot.id);
+                              if (!res.error) setProbeNoticeById((prev) => ({ ...prev, [slot.id]: t('workerAccountsRecheckSent') }));
+                              return res;
+                            });
+                          }}
+                        >
+                          {t('workerAccountsRecheckBtn')}
+                        </Button>
+                      )}
                       <Button kind="secondary" size="sm" renderIcon={Renew} onClick={() => onOpenLogin({ workerAddress: slot.workerAddress, harness: slot.harness, label: slot.label, reloginSlotId: slot.id })}>
                         {t('workerAccountsReloginBtn')}
                       </Button>

@@ -586,7 +586,11 @@ pub struct AgentThreadRefDto {
     pub title: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true_studio() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioIdentityDto {
     pub address: String,
@@ -628,6 +632,16 @@ pub struct StudioIdentityDto {
     pub origin_thread_title: Option<String>,
     #[serde(default)]
     pub working_threads: Vec<AgentThreadRefDto>,
+    #[serde(default = "default_true_studio")]
+    pub ready_to_mention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_health: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_remaining_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,6 +656,8 @@ pub struct WorkerResourceDto {
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<crate::federation::types::HarnessModelSpec>,
+    #[serde(default)]
+    pub models_loading: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
     pub status: String,
@@ -2509,14 +2525,38 @@ impl FederationEngine {
             let redacted = self.redact_identity_for_viewer(viewer, identity).await?;
             ev.payload = serde_json::to_value(redacted).unwrap_or(Value::Null);
         } else if ev.kind == "worker_accounts_updated" {
+            let mut obj = serde_json::Map::new();
             if let Ok(accounts) = self.list_worker_account_slots(viewer).await {
-                ev.payload = json!({ "accounts": accounts, "workerAccounts": accounts });
+                if let Ok(val) = serde_json::to_value(&accounts) {
+                    obj.insert("accounts".to_owned(), val.clone());
+                    obj.insert("workerAccounts".to_owned(), val);
+                }
             }
+            let workers = self.worker_supervisor_snapshot().await;
+            if let Ok(identities) = self
+                .list_studio_identities_for_viewer(viewer, workers.as_ref())
+                .await
+                && let Ok(val) = serde_json::to_value(&identities)
+            {
+                obj.insert("identities".to_owned(), val);
+            }
+            ev.payload = Value::Object(obj);
         } else if ev.kind == "worker_resources_updated" {
             let workers = self.worker_supervisor_snapshot().await;
-            if let Ok(resources) = self.list_studio_worker_resources(workers.as_ref()).await {
-                ev.payload = json!({ "workerResources": resources });
+            let mut obj = serde_json::Map::new();
+            if let Ok(resources) = self.list_studio_worker_resources(workers.as_ref()).await
+                && let Ok(val) = serde_json::to_value(&resources)
+            {
+                obj.insert("workerResources".to_owned(), val);
             }
+            if let Ok(identities) = self
+                .list_studio_identities_for_viewer(viewer, workers.as_ref())
+                .await
+                && let Ok(val) = serde_json::to_value(&identities)
+            {
+                obj.insert("identities".to_owned(), val);
+            }
+            ev.payload = Value::Object(obj);
         } else if ev.kind == "teams_updated" {
             if let Ok(teams) = self.list_studio_teams(viewer).await {
                 ev.payload = json!({ "teams": teams });
@@ -2812,12 +2852,35 @@ impl FederationEngine {
                         origin_thread_iid: None,
                         origin_thread_title: None,
                         working_threads: Vec::new(),
+                        ready_to_mention: true,
+                        readiness_state: None,
+                        readiness_reason: None,
+                        slot_health: None,
+                        slot_remaining_pct: None,
                     },
                 );
             }
         }
 
         // 2. Local human correspondents (`fed_correspondents`).
+        // Track active/loading account slots per harness to drive `models_loading`.
+        let acct_state_rows = sqlx::query(
+            "SELECT harness, health
+             FROM fed_worker_accounts
+             WHERE site_id = $1 AND origin_site = $1 AND health <> 'logged_out'",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut loading_slot_harnesses: HashSet<String> = HashSet::new();
+        for ar in acct_state_rows {
+            let h: String = ar.get::<String, _>(0).to_ascii_lowercase();
+            let health: String = ar.get(1);
+            if health == "loading" {
+                loading_slot_harnesses.insert(h);
+            }
+        }
+
         let corr_rows = sqlx::query(
             "SELECT address, description, archived, archived_at
              FROM fed_correspondents
@@ -2871,6 +2934,11 @@ impl FederationEngine {
                 origin_thread_iid: None,
                 origin_thread_title: None,
                 working_threads: Vec::new(),
+                ready_to_mention: true,
+                readiness_state: None,
+                readiness_reason: None,
+                slot_health: None,
+                slot_remaining_pct: None,
             });
         }
 
@@ -2928,6 +2996,70 @@ impl FederationEngine {
                     .collect()
             })
             .unwrap_or_default();
+
+        // Load local account slots and reported worker model catalogs for agent readiness gating.
+        let now_ready_dt = Utc::now();
+        let slot_rows = sqlx::query(
+            "SELECT id, origin_site, worker_address, harness, owner_address, custodian_address,
+                    label, account_fingerprint, health, remaining_pct, reset_at, quota_hint,
+                    local_policy, team_ids_json, external_policy, created_at, updated_at
+             FROM fed_worker_accounts
+             WHERE site_id = $1 AND origin_site = $1",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut slots_by_id: HashMap<String, crate::federation::account_pool::WorkerAccountRow> =
+            HashMap::new();
+        let mut slots_by_harness: HashMap<
+            String,
+            Vec<crate::federation::account_pool::WorkerAccountRow>,
+        > = HashMap::new();
+        for sr in &slot_rows {
+            let row = crate::federation::account_pool::WorkerAccountRow::from_row(sr);
+            if row.health != "logged_out" {
+                slots_by_harness
+                    .entry(row.harness.to_ascii_lowercase())
+                    .or_default()
+                    .push(row.clone());
+            }
+            slots_by_id.insert(row.id.clone(), row);
+        }
+
+        let mut models_by_harness: HashMap<String, Vec<crate::federation::types::HarnessModelSpec>> =
+            HashMap::new();
+        let svc_rows = sqlx::query(
+            "SELECT capabilities, last_harness
+             FROM fed_correspondents
+             WHERE site_id = $1 AND parent_service_address IS NULL
+               AND kind = 'service' AND archived = 0",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+        for sr in svc_rows {
+            let caps = parse_json(sr.get::<&str, _>(0)).unwrap_or_else(|_| json!({}));
+            let last_h: Option<String> = sr.get(1);
+            let Some(h) = caps
+                .get("harness")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(last_h)
+            else {
+                continue;
+            };
+            if let Some(m_arr) = caps
+                .get("models")
+                .cloned()
+                .and_then(|v| {
+                    serde_json::from_value::<Vec<crate::federation::types::HarnessModelSpec>>(v)
+                        .ok()
+                })
+                .filter(|v| !v.is_empty())
+            {
+                models_by_harness.insert(h.to_ascii_lowercase(), m_arr);
+            }
+        }
 
         // 3. Explicitly spawned local agent accounts (`studio_agents`).
         let agent_rows = sqlx::query(
@@ -2988,6 +3120,172 @@ impl FederationEngine {
                 "offline"
             };
 
+            let harness_lower = harness.to_ascii_lowercase();
+            let runtime_models = self
+                .account_pool
+                .harness_models(&harness)
+                .map(|(_, m)| m)
+                .filter(|m| !m.is_empty());
+            let worker_models: &[crate::federation::types::HarnessModelSpec] = runtime_models
+                .as_deref()
+                .or_else(|| models_by_harness.get(&harness_lower).map(Vec::as_slice))
+                .unwrap_or(&[]);
+            let harness_slots = slots_by_harness
+                .get(&harness_lower)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let (ready_to_mention, readiness_state, readiness_reason, slot_health, slot_remaining_pct) =
+                if archived {
+                    (false, Some("unavailable".to_owned()), Some("Agent is archived".to_owned()), None, None)
+                } else if !account_slot_id.is_empty() {
+                    if let Some(slot) = slots_by_id.get(&account_slot_id) {
+                        let (eff_health, eff_pct) = slot.effective_health_and_pct(now_ready_dt);
+                        let hint = slot
+                            .quota_hint
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let pct_opt = (eff_health != "loading").then_some(eff_pct);
+                        if eff_health == "loading" {
+                            (
+                                false,
+                                Some("loading".to_owned()),
+                                Some(hint.unwrap_or_else(|| {
+                                    "Loading models, effort levels, and quota...".to_owned()
+                                })),
+                                Some(eff_health.to_owned()),
+                                None,
+                            )
+                        } else if matches!(eff_health, "unavailable" | "auth_expired" | "logged_out") {
+                            let default_reason = match eff_health {
+                                "auth_expired" => "Account slot authentication expired",
+                                "logged_out" => "Account slot is logged out",
+                                _ => "Account slot is unavailable",
+                            };
+                            (
+                                false,
+                                Some("unavailable".to_owned()),
+                                Some(hint.unwrap_or_else(|| default_reason.to_owned())),
+                                Some(eff_health.to_owned()),
+                                pct_opt,
+                            )
+                        } else if eff_health == "exhausted" || eff_pct <= 0.0 {
+                            (
+                                false,
+                                Some("unavailable".to_owned()),
+                                Some(hint.unwrap_or_else(|| {
+                                    "Account slot quota exhausted".to_owned()
+                                })),
+                                Some(eff_health.to_owned()),
+                                pct_opt,
+                            )
+                        } else if !worker_models.is_empty()
+                            && !model.is_empty()
+                            && !worker_models.iter().any(|m| m.id.eq_ignore_ascii_case(&model))
+                        {
+                            (
+                                false,
+                                Some("unavailable".to_owned()),
+                                Some(format!(
+                                    "Model '{model}' is not supported by {harness}; update agent configuration"
+                                )),
+                                Some(eff_health.to_owned()),
+                                pct_opt,
+                            )
+                        } else {
+                            (
+                                true,
+                                Some("ready".to_owned()),
+                                None,
+                                Some(eff_health.to_owned()),
+                                pct_opt,
+                            )
+                        }
+                    } else {
+                        (
+                            false,
+                            Some("unavailable".to_owned()),
+                            Some("Bound account slot not found".to_owned()),
+                            Some("logged_out".to_owned()),
+                            None,
+                        )
+                    }
+                } else if !harness_slots.is_empty() {
+                    let any_loading = harness_slots.iter().any(|s| s.health == "loading");
+                    let best_ready = harness_slots
+                        .iter()
+                        .filter_map(|s| {
+                            let (h, pct) = s.effective_health_and_pct(now_ready_dt);
+                            (h == "ready" && pct > 0.0).then_some((h, pct))
+                        })
+                        .max_by(|a, b| a.1.total_cmp(&b.1));
+                    if best_ready.is_none() && any_loading {
+                        (
+                            false,
+                            Some("loading".to_owned()),
+                            Some("Loading models, effort levels, and quota...".to_owned()),
+                            Some("loading".to_owned()),
+                            None,
+                        )
+                    } else if best_ready.is_none() {
+                        let first = &harness_slots[0];
+                        let (eff_h, eff_pct) = first.effective_health_and_pct(now_ready_dt);
+                        let hint = first
+                            .quota_hint
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        (
+                            false,
+                            Some("unavailable".to_owned()),
+                            Some(hint.unwrap_or_else(|| {
+                                "No ready account slot available".to_owned()
+                            })),
+                            Some(eff_h.to_owned()),
+                            Some(eff_pct),
+                        )
+                    } else if !worker_models.is_empty()
+                        && !model.is_empty()
+                        && !worker_models.iter().any(|m| m.id.eq_ignore_ascii_case(&model))
+                    {
+                        (
+                            false,
+                            Some("unavailable".to_owned()),
+                            Some(format!(
+                                "Model '{model}' is not supported by {harness}; update agent configuration"
+                            )),
+                            best_ready.map(|(h, _)| h.to_owned()),
+                            best_ready.map(|(_, p)| p),
+                        )
+                    } else {
+                        (
+                            true,
+                            Some("ready".to_owned()),
+                            None,
+                            best_ready.map(|(h, _)| h.to_owned()),
+                            best_ready.map(|(_, p)| p),
+                        )
+                    }
+                } else if !worker_models.is_empty()
+                    && !model.is_empty()
+                    && !worker_models.iter().any(|m| m.id.eq_ignore_ascii_case(&model))
+                {
+                    (
+                        false,
+                        Some("unavailable".to_owned()),
+                        Some(format!(
+                            "Model '{model}' is not supported by {harness}; update agent configuration"
+                        )),
+                        None,
+                        None,
+                    )
+                } else {
+                    (true, Some("ready".to_owned()), None, None, None)
+                };
+
             let working_threads = working_map.remove(&addr_str).unwrap_or_default();
             map.insert(
                 addr_str.clone(),
@@ -3027,6 +3325,11 @@ impl FederationEngine {
                     origin_thread_iid,
                     origin_thread_title,
                     working_threads,
+                    ready_to_mention,
+                    readiness_state,
+                    readiness_reason,
+                    slot_health,
+                    slot_remaining_pct,
                 },
             );
         }
@@ -3139,6 +3442,11 @@ impl FederationEngine {
                     origin_thread_iid: None,
                     origin_thread_title: None,
                     working_threads,
+                    ready_to_mention: true,
+                    readiness_state: None,
+                    readiness_reason: None,
+                    slot_health: None,
+                    slot_remaining_pct: None,
                 },
             );
         }
@@ -3180,6 +3488,24 @@ impl FederationEngine {
                     .map(|p| (h, p.to_owned()))
             })
             .collect();
+
+        // Track active/loading account slots per harness to drive `models_loading`.
+        let acct_state_rows = sqlx::query(
+            "SELECT harness, health
+             FROM fed_worker_accounts
+             WHERE site_id = $1 AND origin_site = $1 AND health <> 'logged_out'",
+        )
+        .bind(self.site_id())
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut loading_slot_harnesses: HashSet<String> = HashSet::new();
+        for ar in acct_state_rows {
+            let h: String = ar.get::<String, _>(0).to_ascii_lowercase();
+            let health: String = ar.get(1);
+            if health == "loading" {
+                loading_slot_harnesses.insert(h);
+            }
+        }
 
         let corr_rows = sqlx::query(
             "SELECT id, address, kind, description, capabilities, last_harness
@@ -3250,6 +3576,8 @@ impl FederationEngine {
                 .and_then(|a| a.get("sharable"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let h_low = harness.to_ascii_lowercase();
+            let models_loading = loading_slot_harnesses.contains(&h_low);
             out_map.insert(
                 addr_str.clone(),
                 WorkerResourceDto {
@@ -3260,6 +3588,7 @@ impl FederationEngine {
                     harness,
                     default_model,
                     models,
+                    models_loading,
                     permission,
                     status: "online".into(),
                     description,
@@ -3317,6 +3646,8 @@ impl FederationEngine {
                     .account_pool
                     .harness_models(&w.harness)
                     .unwrap_or((None, Vec::new()));
+                let h_low = w.harness.to_ascii_lowercase();
+                let models_loading = loading_slot_harnesses.contains(&h_low);
                 out_map.insert(
                     addr_str.clone(),
                     WorkerResourceDto {
@@ -3327,6 +3658,7 @@ impl FederationEngine {
                         harness: w.harness.clone(),
                         default_model,
                         models,
+                        models_loading,
                         permission,
                         status: status.into(),
                         description: format!("Local {} worker ({})", w.harness, w.state),
@@ -3379,6 +3711,7 @@ impl FederationEngine {
                             entry.default_model = dm;
                         }
                     }
+                    entry.models_loading = loading_slot_harnesses.contains(&harness);
                 }
                 continue;
             }
@@ -3399,6 +3732,7 @@ impl FederationEngine {
                 .account_pool
                 .harness_models(&harness)
                 .unwrap_or((None, Vec::new()));
+            let models_loading = loading_slot_harnesses.contains(&harness);
             out_map.insert(
                 addr_str.clone(),
                 WorkerResourceDto {
@@ -3409,6 +3743,7 @@ impl FederationEngine {
                     harness: harness.clone(),
                     default_model,
                     models,
+                    models_loading,
                     permission,
                     status: "online".into(),
                     description: format!("Local {harness} worker (online)"),
@@ -3492,6 +3827,7 @@ impl FederationEngine {
                     harness,
                     default_model,
                     models,
+                    models_loading: false,
                     permission,
                     status: "online".into(),
                     description,
@@ -3782,6 +4118,29 @@ impl FederationEngine {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_default();
+        if !worker_res.models.is_empty() {
+            if let Some(matched) = worker_res
+                .models
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(&model))
+            {
+                if !reasoning_effort.is_empty()
+                    && !matched
+                        .reasoning_efforts
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&reasoning_effort))
+                {
+                    return Err(FedError::BadRequest(format!(
+                        "Reasoning effort '{reasoning_effort}' is not supported for model '{}' on worker '{harness}'",
+                        matched.id
+                    )));
+                }
+            } else {
+                return Err(FedError::BadRequest(format!(
+                    "Model '{model}' is not reported by worker '{harness}'"
+                )));
+            }
+        }
         let origin_thread_id = req
             .origin_thread_id
             .as_deref()
@@ -4085,6 +4444,17 @@ impl FederationEngine {
             origin_thread_iid: None,
             origin_thread_title: None,
             working_threads: Vec::new(),
+            ready_to_mention: !worker_res.models.is_empty() || !worker_res.models_loading,
+            readiness_state: Some(
+                if !worker_res.models.is_empty() || !worker_res.models_loading {
+                    "ready".to_owned()
+                } else {
+                    "loading".to_owned()
+                },
+            ),
+            readiness_reason: None,
+            slot_health: None,
+            slot_remaining_pct: None,
         };
         if let Some(key) = idempotency_key {
             let resp_json = to_json(&identity)?;
@@ -4598,6 +4968,35 @@ impl FederationEngine {
             Some(e) => e.to_owned(),
             None => old_effort,
         };
+        if req.model.is_some() || req.reasoning_effort.is_some() {
+            let worker_models = self
+                .account_pool
+                .harness_models(&old_harness)
+                .map(|(_, m)| m)
+                .unwrap_or_default();
+            if !worker_models.is_empty() && !next_model.is_empty() {
+                if let Some(matched) = worker_models
+                    .iter()
+                    .find(|m| m.id.eq_ignore_ascii_case(&next_model))
+                {
+                    if !next_effort.is_empty()
+                        && !matched
+                            .reasoning_efforts
+                            .iter()
+                            .any(|e| e.eq_ignore_ascii_case(&next_effort))
+                    {
+                        return Err(FedError::BadRequest(format!(
+                            "Reasoning effort '{next_effort}' is not supported for model '{}' on worker '{old_harness}'",
+                            matched.id
+                        )));
+                    }
+                } else {
+                    return Err(FedError::BadRequest(format!(
+                        "Model '{next_model}' is not reported by worker '{old_harness}'"
+                    )));
+                }
+            }
+        }
 
         let (next_policy_ver, next_policy_updated_at) = if sandbox_supplied {
             (old_policy_ver + 1, Some(now_ms))
@@ -7818,6 +8217,36 @@ impl FederationEngine {
             .into_iter()
             .filter(|(addr, _)| !skipped_agents.contains(addr))
             .collect();
+        for (a_addr, is_mention) in &active_agents {
+            if *is_mention
+                && let Some(id) = id_by_addr.get(a_addr)
+                && !id.ready_to_mention
+            {
+                let detail = id
+                    .readiness_reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("models, efforts, or quota not fetched yet");
+                let label = if id.readiness_state.as_deref() == Some("loading") {
+                    format!(
+                        "Agent '{}' is still loading ({detail}) and cannot be mentioned yet",
+                        id.display_name
+                    )
+                } else {
+                    format!(
+                        "Agent '{}' is unavailable ({detail}) and cannot be mentioned yet",
+                        id.display_name
+                    )
+                };
+                return Err(FedError::conflict(label));
+            }
+        }
+        let active_agents: Vec<(String, bool)> = active_agents
+            .into_iter()
+            .filter(|(addr, is_mention)| {
+                *is_mention || id_by_addr.get(addr).is_none_or(|id| id.ready_to_mention)
+            })
+            .collect();
         let active_humans: Vec<(String, bool)> = wake_humans
             .into_iter()
             .filter(|(addr, _)| !skipped_humans.contains(addr))
@@ -8875,6 +9304,11 @@ impl FederationEngine {
                         origin_thread_iid: None,
                         origin_thread_title: None,
                         working_threads: Vec::new(),
+                        ready_to_mention: true,
+                        readiness_state: None,
+                        readiness_reason: None,
+                        slot_health: None,
+                        slot_remaining_pct: None,
                     });
                 }
                 participant_meta.push((p_addr, sub, trig, is_agent));
@@ -11217,6 +11651,11 @@ mod tests {
             origin_thread_iid: None,
             origin_thread_title: None,
             working_threads: Vec::new(),
+            ready_to_mention: true,
+            readiness_state: None,
+            readiness_reason: None,
+            slot_health: None,
+            slot_remaining_pct: None,
         }
     }
 

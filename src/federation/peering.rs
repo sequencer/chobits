@@ -1032,6 +1032,27 @@ impl FederationEngine {
                     reason: "Bound account slot has been logged out".into(),
                 });
             }
+            if slot.health == "loading" {
+                return Ok(AgentAccessDecision::Reject {
+                    reason: "Bound account slot is still loading models and quota information"
+                        .into(),
+                });
+            }
+            if slot.health == "unavailable" {
+                let detail = slot
+                    .quota_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let reason = match detail {
+                    Some(d) => format!(
+                        "Bound account slot is unavailable: {d}; please fix or wait for periodic check"
+                    ),
+                    None => "Bound account slot is unavailable; please fix or wait for periodic check"
+                        .to_owned(),
+                };
+                return Ok(AgentAccessDecision::Reject { reason });
+            }
             let effective_caller = invoked_by.unwrap_or(original_from);
             match self
                 .evaluate_slot_access_tx(tx, &slot, effective_caller, sponsored_by, _now)

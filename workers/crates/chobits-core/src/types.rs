@@ -765,8 +765,10 @@ fn default_login_auth_method() -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SlotHealth {
+    Loading,
     #[default]
     Ready,
+    Unavailable,
     Exhausted,
     AuthExpired,
     LoggedOut,
@@ -775,7 +777,9 @@ pub enum SlotHealth {
 impl SlotHealth {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Loading => "loading",
             Self::Ready => "ready",
+            Self::Unavailable => "unavailable",
             Self::Exhausted => "exhausted",
             Self::AuthExpired => "auth_expired",
             Self::LoggedOut => "logged_out",

@@ -1,9 +1,9 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type JSX, type ReactNode } from 'react';
-import { Button, Layer, preview__IconIndicator as IconIndicator } from '@carbon/react';
+import { Button, InlineLoading, Layer, preview__IconIndicator as IconIndicator } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from './FastCarbon';
 import { Archive, Chat, Checkmark, ChevronDown, ChevronRight, Close, Copy, Save } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
-import { parseIdentityAddress } from '../api/wakePlan';
+import { isAgentReadyToMention, parseIdentityAddress } from '../api/wakePlan';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { translateIdentityStatus, translateRoleLabel, translateSiteStatus } from '../i18n/common';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
@@ -113,7 +113,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const isArchivedAgent = Boolean(info?.archived || info?.status === 'archived');
   const canEditAgent = isAgent && !isArchivedAgent && workerResources.length > 0 && Boolean(info.workerAddress);
   const showThreadRow = centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canRead);
-  const canMention = !isArchivedAgent && centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canTalk);
+  const canMention = !isArchivedAgent && (!isAgent || !info || isAgentReadyToMention(info)) && centerView === 'thread' && activeThread !== null && Boolean(viewerAccess?.canTalk);
   const participant = activeThread?.participants.find((p) => p.address === addr || p.address === rawAddr);
   const hasRunning =
     activeThread?.items.some((item) => item.type === 'run' && (item.agent === addr || item.agent === rawAddr) && item.status === 'running') ?? false;
@@ -186,10 +186,23 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
               <InfoRow label={t('roleLabel')}>{info?.role || t('defaultRoleCollaborator')}</InfoRow>
               {isAgent && info && (
                 <InfoRow label={t('harnessLabel')}>
-                  <code className="cb-modal-mono">{info.harness ?? t('unknownValue')}</code>
-                  {' · '}{t('modelPrefix')} <code className="cb-modal-mono">{info.model ?? t('unknownValue')}</code>
-                  {info.reasoningEffort && <>{' · '}{t('effortPrefix')} <code className="cb-modal-mono">{info.reasoningEffort}</code></>}
-                  {info.sandboxMode && <>{' · '}{t('permissionPrefix')} <code className="cb-modal-mono">{info.sandboxMode}</code></>}
+                  {info.readinessState === 'loading' ? (
+                    <InlineLoading description={info.readinessReason || t('agentInfoLoading')} />
+                  ) : (
+                    <>
+                      <code className="cb-modal-mono">{info.harness ?? t('unknownValue')}</code>
+                      {' · '}{t('modelPrefix')} <code className="cb-modal-mono">{info.model ?? t('unknownValue')}</code>
+                      {info.reasoningEffort && <>{' · '}{t('effortPrefix')} <code className="cb-modal-mono">{info.reasoningEffort}</code></>}
+                      {info.slotRemainingPct !== undefined && <>{' · '}{t('workerAccountsRemainingPct', { pct: Math.max(0, Math.min(100, Math.round(info.slotRemainingPct))) })}</>}
+                      {info.sandboxMode && <>{' · '}{t('permissionPrefix')} <code className="cb-modal-mono">{info.sandboxMode}</code></>}
+                      {info.readinessState === 'unavailable' && (
+                        <div className="cb-modal-helper">
+                          <IconIndicator kind="failed" label={t('agentUnavailableLabel')} />{' '}
+                          {info.readinessReason}
+                        </div>
+                      )}
+                    </>
+                  )}
                 </InfoRow>
               )}
               {isAgent && info?.originThreadId && (

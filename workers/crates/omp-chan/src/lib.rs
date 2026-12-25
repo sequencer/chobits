@@ -7,9 +7,10 @@ use chobits_core::{
     MAX_FRAME_LINE_BYTES, SlotBalanceReport, TurnContext, TurnResult, TurnState, WarmChild,
     WarmPoolKey, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
     build_auth_expired_balance_report, build_exhausted_balance_report,
-    build_logged_out_balance_report, build_sandboxed_command_for_slot, decode_utf8_lossy,
-    ensure_slot_home_dir, expand_user, get_default_spawner, hash_slot_home_contents,
-    is_auth_expired_error, is_rate_limit_error, make_status_event, omp_flags_for_permission,
+    build_logged_out_balance_report, build_sandboxed_command_for_slot,
+    build_unavailable_balance_report, decode_utf8_lossy, ensure_slot_home_dir, expand_user,
+    get_default_spawner, hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
+    is_timeout_or_unavailable_error, make_status_event, omp_flags_for_permission,
     resolve_accounts_root, resolve_slot_home, resolve_workspaces_root, scrub_child_environment,
     sha256_hex, slot_home_has_credentials, stream_process_pipes, terminate_child_process_group,
     validate_slot_id, which, wipe_dir_contents_safe,
@@ -1270,6 +1271,8 @@ impl OmpWorkerAdapter {
             ctx.report_slot_balance(build_exhausted_balance_report(slot_id, err_msg));
         } else if is_auth_expired_error(err_msg) {
             ctx.report_slot_balance(build_auth_expired_balance_report(slot_id, err_msg));
+        } else if is_timeout_or_unavailable_error(err_msg) {
+            ctx.report_slot_balance(build_unavailable_balance_report(slot_id, err_msg));
         }
     }
 

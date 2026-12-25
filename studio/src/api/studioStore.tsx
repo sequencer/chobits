@@ -798,9 +798,10 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
             return;
           }
           if (evt.type === 'worker_accounts_updated') {
-            const p = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { accounts?: WorkerAccountSlot[]; workerAccounts?: WorkerAccountSlot[] }) : null;
+            const p = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { accounts?: WorkerAccountSlot[]; workerAccounts?: WorkerAccountSlot[]; identities?: Identity[] }) : null;
             const list = Array.isArray(p?.accounts) ? p.accounts : Array.isArray(p?.workerAccounts) ? p.workerAccounts : null;
             if (list) setWorkerAccounts(list); else void api.fetchWorkerAccounts().then((a) => { if (!cancelled && Array.isArray(a)) setWorkerAccounts(a); }).catch(() => {});
+            if (Array.isArray(p?.identities)) setIdentities(p.identities);
             return;
           }
           if (evt.type === 'presence_updated' && innerPayload && typeof innerPayload === 'object') {
@@ -828,8 +829,10 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
             const p = innerPayload as {
               thread?: Thread; hold?: MailGateHold; resourceShare?: ResourceShare; agent?: Identity;
               workerResources?: WorkerResource[]; workerAccounts?: WorkerAccountSlot[];
+              identities?: Identity[];
               teams?: StudioTeam[]; approvalRecord?: ApprovalHistoryItem;
             };
+            if (Array.isArray(p.identities)) setIdentities(p.identities);
             if (p.agent?.address) {
               const a = p.agent;
               setIdentities((prev) => prev.some((id) => sameIdentity(id.address, a.address))
@@ -1912,6 +1915,10 @@ export function StudioProvider({ children, initialBootstrap }: StudioProviderPro
       async logoutWorkerAccountSlot(slotId) {
         if (!backendConnectedRef.current) return { error: 'Not connected to server' };
         return runCatch(async () => { const slot = await api.logoutWorkerAccountSlot(slotId); setWorkerAccounts((p) => p.map((s) => (s.id === slot.id ? slot : s))); return { slot }; });
+      },
+      async probeWorkerAccountSlot(slotId) {
+        if (!backendConnectedRef.current) return { error: 'Not connected to server' };
+        return runCatch(async () => { const res = await api.probeWorkerAccountSlot(slotId); return { ok: res.ok }; });
       },
       requestBorrowWorkerAccountSlot: (slotId, reason) => !backendConnectedRef.current ? Promise.resolve({ error: 'Not connected to server' }) : runCatch(async () => ({ result: await api.requestBorrowWorkerAccountSlot(slotId, reason) })),
       startWorkerLoginSession: (input) => runCatch(async () => { const session = await api.startWorkerLoginSession(input); commitLoginSlot(session); return { session }; }),

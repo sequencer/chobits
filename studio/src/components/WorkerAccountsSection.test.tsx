@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { isAgentReadyToMention } from '../api/wakePlan';
 import { StudioProvider } from '../api/studioStore';
 import { I18nProvider } from '../i18n';
 import {
@@ -556,5 +557,101 @@ describe('SpawnAgentFields Account Slot Picker', () => {
     expect(html).toContain('[仅限所有者]');
     expect(html).toContain('value="slot-exhausted" disabled=""');
     expect(html).toContain('[限额耗尽]');
+  });
+});
+
+describe('Loading/Unavailable slots and unready agent mention gating', () => {
+  it('renders loading spinner for loading slots and error banner + Recheck button for unavailable slots', () => {
+    const loadingSlot: WorkerAccountSlot = {
+      ...TEST_SLOTS[0]!,
+      id: 'slot-loading',
+      resourceAddress: 'slot-slot-loading@site-a',
+      label: 'alice-loading',
+      health: 'loading',
+      remainingPct: 0,
+      quotaHint: 'Fetching models, efforts, and quota...',
+    };
+    const unavailableSlot: WorkerAccountSlot = {
+      ...TEST_SLOTS[0]!,
+      id: 'slot-unavailable',
+      resourceAddress: 'slot-slot-unavailable@site-a',
+      label: 'alice-timeout',
+      health: 'unavailable',
+      remainingPct: 75,
+      quotaHint: 'Timed out waiting for agy interactive prompt',
+    };
+    const bootstrap = {
+      ...BASE_BOOTSTRAP,
+      workerAccounts: [loadingSlot, unavailableSlot],
+    };
+
+    const acctHtml = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={bootstrap}>
+          <WorkerAccountsSection query="" onOpenLogin={vi.fn()} />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    expect(acctHtml).toContain('data-testid="worker-account-loading-slot-loading"');
+    expect(acctHtml).toContain('Fetching models, efforts, and quota...');
+    expect(acctHtml).toContain('Timed out waiting for agy interactive prompt');
+    expect(acctHtml).toContain('data-testid="recheck-slot-btn-slot-unavailable"');
+
+    const spawnHtml = renderToStaticMarkup(
+      <I18nProvider>
+        <StudioProvider initialBootstrap={bootstrap}>
+          <SpawnAgentFields
+            workerAddress="codex@site-a"
+            onWorkerAddressChange={vi.fn()}
+            accountSlotId=""
+            onAccountSlotIdChange={vi.fn()}
+            name=""
+            onNameChange={vi.fn()}
+            model="gpt-5.3-codex"
+            onModelChange={vi.fn()}
+            reasoningEffort=""
+            onReasoningEffortChange={vi.fn()}
+          />
+        </StudioProvider>
+      </I18nProvider>,
+    );
+
+    expect(spawnHtml).toContain('value="slot-loading" disabled=""');
+    expect(spawnHtml).toContain('[正在加载模型与额度]');
+    expect(spawnHtml).toContain('value="slot-unavailable" disabled=""');
+    expect(spawnHtml).toContain('[不可用]');
+  });
+
+  it('blocks unready agents from being mentioned via isAgentReadyToMention', () => {
+    const readyAgent: Identity = {
+      address: 'coder@site-a~33333333-4444-4555-8666-777777777777',
+      name: 'coder',
+      site: 'site-a',
+      kind: 'agent',
+      displayName: 'Coder',
+      role: 'codex agent',
+      harness: 'codex',
+      model: 'gpt-5.3-codex',
+      status: 'online',
+      readyToMention: true,
+      readinessState: 'ready',
+    };
+    const loadingAgent: Identity = {
+      ...readyAgent,
+      readyToMention: false,
+      readinessState: 'loading',
+      readinessReason: 'Loading models, effort levels, and quota...',
+    };
+    const unavailableAgent: Identity = {
+      ...readyAgent,
+      readyToMention: false,
+      readinessState: 'unavailable',
+      readinessReason: 'Timed out waiting for agy interactive prompt',
+    };
+    expect(isAgentReadyToMention(readyAgent)).toBe(true);
+    expect(isAgentReadyToMention(loadingAgent)).toBe(false);
+    expect(isAgentReadyToMention(unavailableAgent)).toBe(false);
+    expect(isAgentReadyToMention(TEST_IDENTITIES[0]!)).toBe(true);
   });
 });

@@ -363,6 +363,10 @@ fn human_routes_inner() -> Router<FederationEngine> {
             post(logout_studio_worker_account),
         )
         .route(
+            "/fed/v1/studio/worker-accounts/{slot_id}/probe",
+            post(probe_studio_worker_account),
+        )
+        .route(
             "/fed/v1/studio/worker-accounts/{slot_id}/borrow",
             post(borrow_studio_worker_account),
         )
@@ -1859,6 +1863,16 @@ async fn logout_studio_worker_account(
     require_human(&actor)?;
     let slot = engine.logout_worker_account_slot(&actor, &slot_id).await?;
     Ok(Json(serde_json::to_value(slot).map_err(anyhow::Error::from)?))
+}
+
+async fn probe_studio_worker_account(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(slot_id): Path<String>,
+) -> FedResult<Json<Value>> {
+    require_human(&actor)?;
+    let resp = engine.probe_worker_account_slot(&actor, &slot_id).await?;
+    Ok(Json(resp))
 }
 
 async fn borrow_studio_worker_account(

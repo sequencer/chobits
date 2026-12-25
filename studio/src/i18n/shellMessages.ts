@@ -241,6 +241,7 @@ export const SHELL_MESSAGES = definePairs({
   spawnAgentAccountSlotAuto: ["自动均衡（最优剩余配额 · {count} 个可用）", "Auto-balance (best remaining quota · {count} ready)"],
   spawnAgentAccountSlotOption: ["{label} · 剩余 {pct}% · @{owner}", "{label} · {pct}% left · @{owner}"],
   spawnAgentSlotReasonExhausted: ["[限额耗尽]", "[Rate-limited]"], spawnAgentSlotReasonAuthExpired: ["[登录过期]", "[Auth expired]"],
+  spawnAgentSlotReasonLoading: ["[正在加载模型与额度]", "[Loading models & quota]"], spawnAgentSlotReasonUnavailable: ["[不可用]", "[Unavailable]"],
   spawnAgentSlotReasonLoggedOut: ["[已登出]", "[Logged out]"], spawnAgentSlotReasonBorrow: ["[需在目录中申请借用审批]", "[Needs borrow approval in Directory]"],
   spawnAgentSlotReasonOwnerOnly: ["[仅限所有者]", "[Owner only]"], spawnAgentNameLabel: ["智能体名称", "Agent Short Name"],
   spawnAgentNamePlaceholder: ["留空则自动生成唯一名称（如 codex-a1b2）", "Optional (auto-generated if blank, e.g. codex-a1b2)"],

@@ -676,7 +676,14 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                           const focusThread = runningThread
                             ? { id: runningThread.id, iid: runningThread.iid, title: runningThread.title }
                             : agent.workingThreads?.[0];
-                          const runtimeMeta = [agent.harness, agent.model].filter(Boolean).join(' · ');
+                          const runtimeMeta = agent.readinessState === 'loading'
+                            ? agent.readinessReason || tc('runRunning')
+                            : [
+                                agent.harness,
+                                agent.model,
+                                agent.reasoningEffort,
+                                agent.slotRemainingPct !== undefined ? `${Math.round(agent.slotRemainingPct)}%` : null,
+                              ].filter(Boolean).join(' · ');
                           return (
                             <div key={agent.address} className="cb-agent-subcell">
                               <div className="cb-agent-row-top">
@@ -693,9 +700,12 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                               </div>
                               <div className="cb-agent-row-sub">
                                 <span className="cb-agent-status-wrap">
-                                  <IconIndicator kind={agentKind(agent.status, isRunning)} label={isRunning ? tc('runRunning') : translateIdentityStatus(agent.status, tc)} />
+                                  <IconIndicator
+                                    kind={agent.readinessState === 'loading' ? 'in-progress' : agent.readinessState === 'unavailable' ? 'failed' : agentKind(agent.status, isRunning)}
+                                    label={isRunning ? tc('runRunning') : translateIdentityStatus(agent.status, tc)}
+                                  />
                                 </span>
-                                {runtimeMeta && <span className="cb-agent-runtime" title={runtimeMeta}>{runtimeMeta}</span>}
+                                {runtimeMeta && <span className="cb-agent-runtime" title={agent.readinessReason || runtimeMeta}>{runtimeMeta}</span>}
                               </div>
                             </div>
                           );

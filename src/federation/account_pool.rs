@@ -56,7 +56,10 @@ pub fn parse_slot_resource_address(addr: &Address) -> Option<(&str, &str)> {
 }
 
 pub fn is_valid_slot_health(s: &str) -> bool {
-    matches!(s, "ready" | "exhausted" | "auth_expired" | "logged_out")
+    matches!(
+        s,
+        "loading" | "ready" | "unavailable" | "exhausted" | "auth_expired" | "logged_out"
+    )
 }
 
 pub fn is_valid_slot_local_policy(s: &str) -> bool {
@@ -529,7 +532,7 @@ pub(crate) struct WorkerAccountRow {
 }
 
 impl WorkerAccountRow {
-    fn from_row(r: &sqlx::sqlite::SqliteRow) -> Self {
+    pub(crate) fn from_row(r: &sqlx::sqlite::SqliteRow) -> Self {
         let team_ids_raw: String = r.get(13);
         let team_ids: Vec<String> = serde_json::from_str(&team_ids_raw).unwrap_or_default();
         Self {
@@ -1089,6 +1092,23 @@ impl FederationEngine {
                 SlotAccessDecision::Allow => {}
             }
             let (eff_health, eff_pct) = slot.effective_health_and_pct(now);
+            if eff_health == "loading" {
+                return Err(FedError::conflict(
+                    "Selected account slot is still loading models and quota",
+                ));
+            }
+            if eff_health == "unavailable" {
+                let detail = slot
+                    .quota_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let msg = match detail {
+                    Some(d) => format!("Selected account slot is unavailable: {d}"),
+                    None => "Selected account slot is unavailable".to_owned(),
+                };
+                return Err(FedError::conflict(msg));
+            }
             if eff_health != "ready" || eff_pct <= 0.0 {
                 return Err(FedError::conflict(
                     "Selected account slot is exhausted or unavailable",
@@ -1109,6 +1129,7 @@ impl FederationEngine {
         let bound_agents_map = self.count_bound_agents_by_slot_tx(conn).await?;
 
         let mut any_borrowable = false;
+        let mut any_loading_allowed = false;
         let mut any_exhausted_allowed = false;
         let mut best: Option<(f64, usize, String, String, Option<Address>)> = None;
 
@@ -1125,6 +1146,10 @@ impl FederationEngine {
                 SlotAccessDecision::Allow => {}
             }
             let (eff_health, eff_pct) = slot.effective_health_and_pct(now);
+            if eff_health == "loading" {
+                any_loading_allowed = true;
+                continue;
+            }
             if eff_health != "ready" || eff_pct <= 0.0 {
                 any_exhausted_allowed = true;
                 continue;
@@ -1162,6 +1187,11 @@ impl FederationEngine {
         if any_exhausted_allowed {
             return Err(FedError::conflict(
                 "All accessible account slots are exhausted or unavailable",
+            ));
+        }
+        if any_loading_allowed {
+            return Err(FedError::conflict(
+                "Account slots are still loading models and quota; please wait",
             ));
         }
         if any_borrowable {
@@ -2352,6 +2382,57 @@ impl FederationEngine {
         Ok(dto)
     }
 
+    pub async fn probe_worker_account_slot(
+        &self,
+        actor: &Actor,
+        slot_id: &str,
+    ) -> FedResult<Value> {
+        if !actor.is_human || actor.address.site != self.site_id() {
+            return Err(FedError::Forbidden(
+                "Only active local humans may probe worker account slots".into(),
+            ));
+        }
+
+        let mut tx = self.db.begin_write().await?;
+        let is_admin = self.is_site_admin_tx(&mut tx, actor).await?;
+        let slot = self
+            .load_worker_account_row_tx(&mut tx, slot_id)
+            .await?
+            .ok_or_else(|| FedError::NotFound(format!("Account slot '{slot_id}' not found")))?;
+        if slot.origin_site != self.site_id() {
+            return Err(FedError::Forbidden(
+                "Mirrored peer account slots cannot be probed from this site".into(),
+            ));
+        }
+        let is_owner = Address::from_str(&slot.owner_address)
+            .is_ok_and(|o| same_account_id(&o, &actor.address));
+        let is_custodian = slot
+            .custodian_address
+            .as_deref()
+            .and_then(|s| Address::from_str(s).ok())
+            .is_some_and(|c| same_account_id(&c, &actor.address));
+        if !is_owner && !is_custodian && !is_admin {
+            return Err(FedError::Forbidden(
+                "Only the slot owner, custodian, or a site admin may probe this account slot"
+                    .into(),
+            ));
+        }
+        if slot.health == "logged_out" {
+            return Err(FedError::conflict("Logged-out account slots cannot be probed"));
+        }
+        let harness = slot.harness.clone();
+        let slot_id_owned = slot.id.clone();
+        tx.commit().await?;
+
+        self.account_pool.enqueue_command(
+            &harness,
+            WorkerAccountCommand::ProbeSlot {
+                slot_id: slot_id_owned.clone(),
+            },
+        );
+        Ok(json!({ "ok": true, "slotId": slot_id_owned }))
+    }
+
     pub async fn request_borrow_worker_account_slot(
         &self,
         actor: &Actor,
@@ -3173,7 +3254,26 @@ impl FederationEngine {
         }
 
         if snapshot.is_relogin {
-            if balance_measured || health != "ready" {
+            if !balance_measured && matches!(health.as_str(), "loading" | "unavailable") {
+                sqlx::query(
+                    "UPDATE fed_worker_accounts
+                     SET label = $3,
+                         account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
+                         health = $5,
+                         quota_hint = COALESCE($6, quota_hint),
+                         updated_at = $7
+                     WHERE site_id = $1 AND id = $2",
+                )
+                .bind(self.site_id())
+                .bind(&snapshot.target_slot_id)
+                .bind(&final_label)
+                .bind(&fingerprint)
+                .bind(&health)
+                .bind(&quota_hint)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+            } else if balance_measured || health != "ready" {
                 sqlx::query(
                     "UPDATE fed_worker_accounts
                      SET label = $3,
@@ -3197,13 +3297,13 @@ impl FederationEngine {
                 .execute(&mut *tx)
                 .await?;
             } else {
-                // Unmeasured relogin: recover from auth_expired/logged_out without wiping an active measured balance.
+                // Unmeasured relogin: recover from non-ready states without wiping an active measured balance.
                 sqlx::query(
                     "UPDATE fed_worker_accounts
                      SET label = $3,
                          account_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE account_fingerprint END,
-                         health = CASE WHEN health IN ('auth_expired', 'logged_out') THEN 'ready' ELSE health END,
-                         remaining_pct = CASE WHEN health IN ('auth_expired', 'logged_out') AND remaining_pct <= 0.0 THEN 100.0 ELSE remaining_pct END,
+                         health = CASE WHEN health IN ('auth_expired', 'logged_out', 'loading', 'unavailable') THEN 'ready' ELSE health END,
+                         remaining_pct = CASE WHEN health IN ('auth_expired', 'logged_out', 'loading', 'unavailable') AND remaining_pct <= 0.0 THEN 100.0 ELSE remaining_pct END,
                          updated_at = $5
                      WHERE site_id = $1 AND id = $2",
                 )
@@ -3364,6 +3464,41 @@ impl FederationEngine {
                 continue;
             }
             let slot_id = rep.slot_id.trim();
+            if !rep.measured && matches!(health, "loading" | "unavailable") {
+                // Unmeasured loading/unavailable report: preserve existing remaining_pct/reset_at
+                // while updating health and diagnostic hint so admins can fix without losing quota history.
+                let res = sqlx::query(
+                    "UPDATE fed_worker_accounts
+                     SET health = $3,
+                         quota_hint = COALESCE($4, quota_hint),
+                         updated_at = $5
+                     WHERE site_id = $1
+                       AND origin_site = $1
+                       AND id = $2
+                       AND LOWER(harness) = LOWER($6)
+                       AND health <> 'logged_out'",
+                )
+                .bind(self.site_id())
+                .bind(slot_id)
+                .bind(health)
+                .bind(&rep.quota_hint)
+                .bind(&now_str)
+                .bind(harness)
+                .execute(&mut *tx)
+                .await?;
+                if res.rows_affected() > 0 {
+                    updated += 1;
+                    if let Some(slot) = self.load_worker_account_row_tx(&mut tx, slot_id).await?
+                        && slot.external_policy == "share_control"
+                    {
+                        let delegs = self.load_slot_delegations_tx(&mut tx, &slot.id).await?;
+                        if !delegs.is_empty() {
+                            sync_targets.push((slot, delegs));
+                        }
+                    }
+                }
+                continue;
+            }
             if !rep.measured && health == "ready" {
                 // Local credential-only probe (`measured = false`): never clobber a known
                 // measured percentage or an active `exhausted` cooldown whose `reset_at` has not passed.
@@ -3382,7 +3517,11 @@ impl FederationEngine {
                         .as_deref()
                         .and_then(|r| DateTime::parse_from_rfc3339(r).ok())
                         .is_some_and(|dt| dt.with_timezone(&Utc) <= now_dt);
-                if existing.health != "auth_expired" && !cooldown_expired {
+                let recovering_from_non_ready = matches!(
+                    existing.health.as_str(),
+                    "loading" | "unavailable" | "auth_expired"
+                );
+                if !recovering_from_non_ready && !cooldown_expired {
                     continue;
                 }
                 let restored_pct = if cooldown_expired || existing.remaining_pct <= 0.0 {
@@ -3400,6 +3539,7 @@ impl FederationEngine {
                      SET remaining_pct = $3,
                          reset_at = $4,
                          health = 'ready',
+                         quota_hint = $6,
                          updated_at = $5
                      WHERE site_id = $1 AND origin_site = $1 AND id = $2 AND health <> 'logged_out'",
                 )
@@ -3408,6 +3548,7 @@ impl FederationEngine {
                 .bind(restored_pct)
                 .bind(&restored_reset)
                 .bind(&now_str)
+                .bind(&rep.quota_hint)
                 .execute(&mut *tx)
                 .await?;
                 if res.rows_affected() > 0 {
@@ -3429,8 +3570,11 @@ impl FederationEngine {
                 "UPDATE fed_worker_accounts
                  SET remaining_pct = $3,
                      reset_at = $4,
+                     quota_hint = CASE
+                         WHEN $5 = 'ready' AND health IN ('loading', 'unavailable', 'auth_expired') THEN $6
+                         ELSE COALESCE($6, quota_hint)
+                     END,
                      health = $5,
-                     quota_hint = COALESCE($6, quota_hint),
                      updated_at = $7
                  WHERE site_id = $1
                    AND origin_site = $1
