@@ -34,6 +34,8 @@ pub struct UsageAccumulator {
     claude_anon_seq: usize,
     omp_steps: Vec<StepUsage>,
     agy_steps: Vec<StepUsage>,
+    agy_acp_completed: Vec<StepUsage>,
+    agy_acp_current: Option<StepUsage>,
     latest: WorkerRunUsage,
     saw_authoritative_result: bool,
 }
@@ -90,8 +92,24 @@ fn sum_cached(obj: &Map<String, Value>) -> Option<u64> {
             "cacheReadTokens",
         ],
     );
-    let read = first_u64(obj, &["cache_read_input_tokens", "cacheRead"]);
-    let write = first_u64(obj, &["cache_creation_input_tokens", "cacheWrite"]);
+    let read = first_u64(
+        obj,
+        &[
+            "cache_read_input_tokens",
+            "cacheRead",
+            "cachedReadTokens",
+            "cached_read_tokens",
+        ],
+    );
+    let write = first_u64(
+        obj,
+        &[
+            "cache_creation_input_tokens",
+            "cacheWrite",
+            "cachedWriteTokens",
+            "cached_write_tokens",
+        ],
+    );
     match (direct, read, write) {
         (Some(d), _, _) => Some(d),
         (None, Some(r), Some(w)) => Some(r.saturating_add(w)),
@@ -114,6 +132,8 @@ fn parse_usage_object(obj: &Map<String, Value>) -> Option<StepUsage> {
             "reasoningTokens",
             "thinking_tokens",
             "thinkingTokens",
+            "thoughtTokens",
+            "thought_tokens",
             "reasoning",
         ],
     );
@@ -491,6 +511,68 @@ impl UsageAccumulator {
         }
     }
 
+    /// Observe an Antigravity ACP `session/update` (`usage_update`) payload.
+    pub fn observe_agy_acp_update(
+        &mut self,
+        update: &Map<String, Value>,
+    ) -> Option<WorkerRunUsage> {
+        let used = first_u64(update, &["used"]).filter(|&v| v > 0);
+        let size = first_u64(update, &["size"]).filter(|&v| v > 0);
+        let turn_usage = update
+            .get("_meta")
+            .and_then(|m| m.get("antigravity"))
+            .and_then(|a| a.get("turnUsage"))
+            .and_then(Value::as_object)
+            .and_then(parse_usage_object)
+            .map(|mut s| {
+                // `turnUsage.totalTokens` is cumulative across invocations; context window usage
+                // comes from top-level `used`/`size`.
+                s.context_used = None;
+                s
+            });
+
+        if used.is_none() && size.is_none() && turn_usage.is_none() {
+            return None;
+        }
+        if let Some(u) = used {
+            self.latest.context_used_tokens = Some(u);
+        }
+        if let Some(s) = size {
+            self.latest.context_limit_tokens =
+                Some(self.latest.context_limit_tokens.map_or(s, |p| p.max(s)));
+        }
+        if let Some(step) = turn_usage {
+            self.agy_acp_current = Some(step);
+            let out = sum_steps(
+                self.agy_acp_completed
+                    .iter()
+                    .chain(self.agy_acp_current.iter())
+                    .cloned(),
+                &self.latest,
+            );
+            self.latest.merge_from(&out);
+        }
+        (!self.latest.is_empty()).then(|| self.latest.clone())
+    }
+
+    /// Observe an Antigravity ACP `session/prompt` result payload.
+    pub fn observe_agy_acp_result(
+        &mut self,
+        result: &Map<String, Value>,
+    ) -> Option<WorkerRunUsage> {
+        let usage_obj = result.get("usage").and_then(Value::as_object)?;
+        let mut step = parse_usage_object(usage_obj)?;
+        step.context_used = None;
+        self.agy_acp_completed.push(step);
+        self.agy_acp_current = None;
+        let out = sum_steps(self.agy_acp_completed.iter().cloned(), &self.latest);
+        if out.is_empty() {
+            return None;
+        }
+        self.latest.merge_from(&out);
+        Some(self.latest.clone())
+    }
+
     /// Observe an OMP (`oh-my-pi`) JSON event object.
     pub fn observe_omp_event(
         &mut self,
@@ -728,5 +810,83 @@ mod tests {
         assert_eq!(u_omp.output_tokens, Some(200));
         assert_eq!(u_omp.context_used_tokens, Some(600));
         assert_eq!(u_omp.cost_micros_usd, Some(6_000));
+    }
+
+    #[test]
+    fn agy_acp_tracks_usage_updates_and_multi_prompt_results() {
+        let mut acc = UsageAccumulator::new();
+        // Initial zero-usage update only reports context window size.
+        let init_upd = json!({ "used": 0, "size": 1048576 });
+        let u0 = acc
+            .observe_agy_acp_update(init_upd.as_object().unwrap())
+            .unwrap();
+        assert_eq!(u0.context_used_tokens, None);
+        assert_eq!(u0.context_limit_tokens, Some(1_048_576));
+
+        // Live cumulative turnUsage update during prompt 1.
+        let upd1 = json!({
+            "used": 12289,
+            "size": 1048576,
+            "_meta": {
+                "antigravity": {
+                    "turnUsage": {
+                        "inputTokens": 14506,
+                        "outputTokens": 195,
+                        "cachedReadTokens": 9719,
+                        "cachedWriteTokens": 0,
+                        "thoughtTokens": 143,
+                        "totalTokens": 24420
+                    }
+                }
+            }
+        });
+        let u1 = acc
+            .observe_agy_acp_update(upd1.as_object().unwrap())
+            .unwrap();
+        assert_eq!(u1.input_tokens, Some(14_506));
+        assert_eq!(u1.cached_input_tokens, Some(9_719));
+        assert_eq!(u1.output_tokens, Some(195));
+        assert_eq!(u1.reasoning_tokens, Some(143));
+        assert_eq!(u1.context_used_tokens, Some(12_289));
+        assert_eq!(u1.context_limit_tokens, Some(1_048_576));
+
+        // Prompt 1 final result + steered prompt 2 final result sum cleanly.
+        let res1 = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 14548,
+                "outputTokens": 222,
+                "cachedReadTokens": 9725,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 164,
+                "totalTokens": 24495
+            }
+        });
+        let r1 = acc
+            .observe_agy_acp_result(res1.as_object().unwrap())
+            .unwrap();
+        assert_eq!(r1.input_tokens, Some(14_548));
+        assert_eq!(r1.context_used_tokens, Some(12_289));
+
+        let res2 = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 4508,
+                "outputTokens": 61,
+                "cachedReadTokens": 20621,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 53,
+                "totalTokens": 25190
+            }
+        });
+        let r2 = acc
+            .observe_agy_acp_result(res2.as_object().unwrap())
+            .unwrap();
+        assert_eq!(r2.input_tokens, Some(19_056));
+        assert_eq!(r2.cached_input_tokens, Some(30_346));
+        assert_eq!(r2.output_tokens, Some(283));
+        assert_eq!(r2.reasoning_tokens, Some(217));
+        assert_eq!(r2.context_used_tokens, Some(12_289));
+        assert_eq!(r2.context_limit_tokens, Some(1_048_576));
     }
 }

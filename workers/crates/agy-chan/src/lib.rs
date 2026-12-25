@@ -1,36 +1,39 @@
 //! Rust Chobits worker adapter for Antigravity CLI (`agy`).
 //!
-//! Implements the Rust `agy-chan` Antigravity CLI worker.
+//! Implements the Rust `agy-chan` Antigravity CLI worker using the Agent Client Protocol (`agy acp`),
+//! with fallback to one-shot `--input-format text --output-format stream-json` pipe mode.
+
+mod acp;
+pub use acp::{
+    acp_mode_for_permission, choose_acp_permission_option, is_acp_quota_banner,
+    remove_stale_agy_bridge_plugin,
+};
 
 use chobits_core::checkpoint::AbortCallback;
 use chobits_core::sandbox::{
     get_default_spawner, read_stream_lines, scrub_child_environment, terminate_child_process_group,
 };
 use chobits_core::{
-    BtwRequest, HOOK_BRIDGE_URL_ENV, HarnessAdapter, HarnessModelSpec, HookBridgeServer, HookEvent,
-    HookResponder, HookSessionHandle, InspectedSlotAuth, MAX_FRAME_LINE_BYTES, PtyConfig,
-    PtySession, SlotBalanceReport, TerminalKey, TranscriptTailer, TurnContext, TurnResult,
-    TurnState, WarmChild, WarmSessionPool, WorkerConfig, WorkerError, WorkerStatusEvent,
-    agy_pty_flags_for_permission, build_auth_expired_balance_report, build_native_settings,
-    build_exhausted_balance_report, build_logged_out_balance_report,
-    build_sandboxed_command_for_slot, build_unavailable_balance_report, ensure_slot_home_dir,
-    hash_slot_home_contents, is_auth_expired_error, is_rate_limit_error,
-    is_timeout_or_unavailable_error, make_status_event, mask_email_or_label,
-    parse_agy_usage_json, resolve_accounts_root, resolve_hook_relay_command, resolve_slot_home,
-    resolve_workspaces_root, sanitize_pty_prompt, sha256_hex, slot_home_has_credentials,
+    BtwRequest, HarnessAdapter, HarnessModelSpec, InspectedSlotAuth, MAX_FRAME_LINE_BYTES,
+    SlotBalanceReport, TurnContext, TurnResult, WarmSessionPool, WorkerConfig, WorkerError,
+    WorkerStatusEvent, build_auth_expired_balance_report, build_exhausted_balance_report,
+    build_logged_out_balance_report, build_native_settings, build_sandboxed_command_for_slot,
+    build_unavailable_balance_report, ensure_slot_home_dir, hash_slot_home_contents,
+    is_auth_expired_error, is_rate_limit_error, is_timeout_or_unavailable_error,
+    make_status_event, mask_email_or_label, parse_agy_usage_json, resolve_accounts_root,
+    resolve_slot_home, resolve_workspaces_root, sha256_hex, slot_home_has_credentials,
     validate_slot_id, which, wipe_dir_contents_safe,
 };
-use serde_json::{Map, Value, json};
-use std::cell::Cell;
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Effort suffixes agy uses in model ids, weakest first.
 const AGY_EFFORT_SUFFIXES: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
@@ -151,13 +154,14 @@ const AGY_SETTINGS: &[&str] = &[
     "verbosity",
 ];
 /// Flags and prompt-independent options taken from the per-agent harness config.
-struct AgyHarnessOptions {
+pub(crate) struct AgyHarnessOptions {
     /// Permission tier after applying the agent's `mode`.
-    permission: String,
-    require_approval: bool,
-    args: Vec<String>,
-    /// `agy` honours these only in print mode, so such turns use the pipe transport.
-    print_only_args: Vec<String>,
+    pub(crate) permission: String,
+    pub(crate) require_approval: bool,
+    /// Flags supported by both `agy acp` and one-shot pipe mode.
+    pub(crate) acp_args: Vec<String>,
+    /// Flags accepted only by `agy`'s print/pipe CLI (`agy acp` rejects them).
+    pub(crate) pipe_only_args: Vec<String>,
 }
 
 fn agy_harness_options(ctx: &TurnContext) -> Result<AgyHarnessOptions, String> {
@@ -172,8 +176,8 @@ fn agy_harness_options(ctx: &TurnContext) -> Result<AgyHarnessOptions, String> {
     let mut out = AgyHarnessOptions {
         permission: ctx.effective_permission.clone(),
         require_approval: false,
-        args: Vec::new(),
-        print_only_args: Vec::new(),
+        acp_args: Vec::new(),
+        pipe_only_args: Vec::new(),
     };
     match text("mode") {
         Some("plan") => out.permission = "read-only".to_owned(),
@@ -185,8 +189,8 @@ fn agy_harness_options(ctx: &TurnContext) -> Result<AgyHarnessOptions, String> {
     if let Some(adv) = ctx.harness_advanced() {
         out.require_approval = adv.get("requireApproval").and_then(Value::as_bool) == Some(true);
         match adv.get("serverMode").and_then(Value::as_str) {
-            Some("embedded") => out.args.push("--no-server".to_owned()),
-            Some("shared") => out.args.push("--server".to_owned()),
+            Some("embedded") => out.pipe_only_args.push("--no-server".to_owned()),
+            Some("shared") => out.pipe_only_args.push("--server".to_owned()),
             _ => {}
         }
         if let Some(raw_schema) = adv.get("jsonSchema").and_then(Value::as_str) {
@@ -194,30 +198,30 @@ fn agy_harness_options(ctx: &TurnContext) -> Result<AgyHarnessOptions, String> {
                 .ok()
                 .filter(Value::is_object)
                 .ok_or("Invalid agy jsonSchema configuration")?;
-            out.print_only_args.push(format!("--json-schema={schema}"));
+            out.pipe_only_args.push(format!("--json-schema={schema}"));
         }
         let settings = build_native_settings(adv, AGY_SETTINGS, &[]);
         if !settings.is_empty() {
-            out.args
+            out.pipe_only_args
                 .push(format!("--settings={}", Value::Object(settings)));
         }
     }
     if let Some(agent_name) = text("agent") {
-        out.args.push(format!("--agent={agent_name}"));
+        out.acp_args.push(format!("--agent={agent_name}"));
     }
     if let Some(secs) = options
         .and_then(|o| o.get("timeoutSeconds"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0)
     {
-        out.print_only_args.push(format!("--print-timeout={secs}s"));
+        out.pipe_only_args.push(format!("--print-timeout={secs}s"));
     }
     if options
         .and_then(|o| o.get("sandbox"))
         .and_then(Value::as_bool)
         == Some(true)
     {
-        out.args.push("--sandbox".to_owned());
+        out.acp_args.push("--sandbox".to_owned());
     }
     Ok(out)
 }
@@ -238,47 +242,18 @@ const AUTH_REQUIRED_MARKERS: &[&str] = &[
     "select login method",
 ];
 
-const MAX_STDERR_TAIL_LINES: usize = 32;
-const CONTROL_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+pub(crate) const MAX_STDERR_TAIL_LINES: usize = 32;
+pub(crate) const CONTROL_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 const BTW_CLEAN_TIMEOUT: Duration = Duration::from_secs(5);
 const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const READER_CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-const TERMINATE_GRACE: Duration = Duration::from_secs(2);
-const AGY_BRIDGE_PLUGIN_NAME: &str = "chobits-bridge";
-const AGY_PTY_COLS: u16 = 120;
-const AGY_PTY_ROWS: u16 = 32;
-const AGY_PTY_SCROLLBACK: usize = 500;
-const COLD_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(20);
-const AGY_MODAL_KEY_DELAY: Duration = Duration::from_millis(150);
-const DEFAULT_PROMPT_START_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 const AGY_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const PROMPT_ENTER_SETTLE: Duration = Duration::from_millis(250);
-const PROMPT_ENTER_RETRY_AFTER: Duration = Duration::from_millis(2500);
-const CANCEL_ESCAPE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Hooks normally arrive within ~100ms of the TUI turning busy; past this, stream the transcript directly.
-const HOOKLESS_STREAM_AFTER: Duration = Duration::from_secs(5);
-const HOOKLESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// How long the TUI must stay idle before a turn without any hook is considered over.
-const HOOKLESS_IDLE_SETTLE: Duration = Duration::from_secs(3);
-/// `agy` wakes itself when a background task reports back. After this long without a hook, stop holding
-/// the turn open (e.g. for a dev server that never exits); the process stays pooled with its tasks.
-const BACKGROUND_SILENCE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-fn agy_prompt_start_timeout() -> Duration {
-    if let Ok(raw) = std::env::var("CHOBITS_AGY_PROMPT_START_TIMEOUT_MS")
-        && let Ok(ms) = raw.trim().parse::<u64>()
-    {
-        return Duration::from_millis(ms.max(100));
-    }
-    DEFAULT_PROMPT_START_TIMEOUT
-}
-
-static PLUGIN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_unpoisoned<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
     mu.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -289,7 +264,7 @@ fn exit_status_code(status: ExitStatus) -> i32 {
         .unwrap_or(-1)
 }
 
-const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Return `agy` CLI flags for a normalized Chobits permission tier.
 ///
@@ -930,9 +905,9 @@ impl Drop for TurnCleanup<'_> {
     }
 }
 
-/// Resolve the `agy` execution transport: `CHOBITS_AGY_TRANSPORT` -> `worker.agy.transport` -> `"pty"`.
+/// Resolve the `agy` execution transport: `CHOBITS_AGY_TRANSPORT` -> `worker.agy.transport` -> `"acp"`.
 ///
-/// Defaults to `"pty"`; supports `"pipe"` fallback.
+/// Defaults to `"acp"`; supports `"pipe"` fallback.
 pub fn resolve_agy_transport(cfg: &WorkerConfig) -> String {
     if let Ok(raw) = std::env::var("CHOBITS_AGY_TRANSPORT") {
         let norm = raw.trim().to_ascii_lowercase();
@@ -949,587 +924,26 @@ pub fn resolve_agy_transport(cfg: &WorkerConfig) -> String {
             return norm;
         }
     }
-    "pty".to_owned()
+    "acp".to_owned()
 }
 
-fn write_file_if_changed_atomic(path: &Path, content: &str) -> Result<(), WorkerError> {
-    if let Ok(existing) = std::fs::read_to_string(path)
-        && existing == content
-    {
-        return Ok(());
-    }
-    let parent = path.parent().ok_or_else(|| {
-        WorkerError::Config(format!("plugin path has no parent: {}", path.display()))
-    })?;
-    let seq = PLUGIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.tmp.{}.{nanos}.{seq}",
-        std::process::id()
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(WorkerError::Config(format!(
-            "failed to write {}: {err}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Stage the `chobits-bridge` plugin (`plugin.json` + camelCase `hooks.json`) atomically and
-/// idempotently under `<home_dir>/.gemini/config/plugins/chobits-bridge/`.
-pub fn ensure_agy_bridge_plugin(home_dir: &Path) -> Result<PathBuf, WorkerError> {
-    let plugin_dir = home_dir
-        .join(".gemini")
-        .join("config")
-        .join("plugins")
-        .join(AGY_BRIDGE_PLUGIN_NAME);
-    std::fs::create_dir_all(&plugin_dir).map_err(|err| {
-        WorkerError::Config(format!(
-            "failed to create agy bridge plugin dir {}: {err}",
-            plugin_dir.display()
-        ))
-    })?;
-
-    let relay_cmd = resolve_hook_relay_command("agy-chan");
-    let plugin_json = serde_json::to_string_pretty(&json!({
-        "name": AGY_BRIDGE_PLUGIN_NAME
-    }))
-    .map_err(|err| WorkerError::Config(err.to_string()))?
-        + "\n";
-
-    let flat_handler = json!([
-        {
-            "type": "command",
-            "command": relay_cmd,
-            "timeout": 10
-        }
-    ]);
-    let grouped_handler = json!([
-        {
-            "matcher": "*",
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": relay_cmd,
-                    "timeout": 10
-                }
-            ]
-        }
-    ]);
-    let hooks_json = serde_json::to_string_pretty(&json!({
-        AGY_BRIDGE_PLUGIN_NAME: {
-            "SessionStart": flat_handler,
-            "PreInvocation": flat_handler,
-            "PostInvocation": flat_handler,
-            "Stop": flat_handler,
-            "PreToolUse": grouped_handler,
-            "PostToolUse": grouped_handler
-        }
-    }))
-    .map_err(|err| WorkerError::Config(err.to_string()))?
-        + "\n";
-
-    write_file_if_changed_atomic(&plugin_dir.join("plugin.json"), &plugin_json)?;
-    write_file_if_changed_atomic(&plugin_dir.join("hooks.json"), &hooks_json)?;
-    Ok(plugin_dir)
-}
-
-const AGY_MUTATING_TOOLS: &[&str] = &[
-    "run_command",
-    "edit_file",
-    "write_file",
-    "write_to_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "send_command_input",
-];
-
-/// Return the explicit JSON decision required by Antigravity `PreToolUse` hooks.
-///
-/// Returning empty `{}` with exit code `0` causes `agy` to deny tool calls; always return
-/// an explicit `allow` or `deny` decision.
-pub fn agy_pre_tool_use_decision(effective_permission: &str, payload: &Value) -> Value {
-    if effective_permission.eq_ignore_ascii_case("read-only") {
-        let tool_name = payload
-            .get("toolCall")
-            .or_else(|| payload.get("tool_call"))
-            .and_then(|tc| tc.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if AGY_MUTATING_TOOLS
-            .iter()
-            .any(|m| tool_name.eq_ignore_ascii_case(m))
-        {
-            return json!({
-                "decision": "deny",
-                "reason": "Blocked by read-only permission tier"
-            });
-        }
-    }
-    json!({"decision": "allow"})
-}
-
-fn is_agy_color_scheme_modal(visible_lower: &str) -> bool {
-    visible_lower.contains("choose your color scheme")
-}
-
-fn is_agy_tos_modal(visible_lower: &str) -> bool {
-    visible_lower.contains("terms of service & data use")
-        || (visible_lower.contains("terms of service") && visible_lower.contains("[done]"))
-        || visible_lower.contains("agree to help improve antigravity")
-}
-
-fn is_agy_trust_modal(visible_lower: &str) -> bool {
-    visible_lower.contains("do you trust the contents of this project")
-        || visible_lower.contains("yes, i trust this folder")
-        || visible_lower.contains("trust this project")
-}
-
-fn is_agy_blocking_modal(visible_lower: &str) -> bool {
-    is_agy_color_scheme_modal(visible_lower)
-        || is_agy_tos_modal(visible_lower)
-        || is_agy_trust_modal(visible_lower)
-        || visible_lower.contains("select login method")
-        || visible_lower.contains("↑/↓ navigate")
-}
-
-fn has_agy_focused_button(visible_lower: &str, label: &str) -> bool {
-    let bytes = visible_lower.as_bytes();
-    let label_bytes = label.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'>' {
-            let mut j = i + 1;
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
-            if j > i + 1 && visible_lower[j..].starts_with(label) {
-                let end = j + label_bytes.len();
-                let boundary = end == bytes.len()
-                    || !matches!(bytes[end], b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-');
-                if boundary {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Dismiss Antigravity CLI onboarding and workspace-trust modals safely.
-///
-/// On the "Terms of Service & Data Use" screen, focus starts on the agreement checkbox where
-/// `Enter` toggles it. We NEVER press `Enter` on that checkbox — instead we navigate
-/// `Down` -> `Right` -> `Enter` on `[Done]`.
-fn handle_agy_startup_modals(
-    visible_text: &str,
-    pty: &PtySession,
-    handled_modals: &Mutex<HashSet<String>>,
-) -> bool {
-    let vis_low = visible_text.to_lowercase();
-    if vis_low.trim().is_empty() {
-        return false;
-    }
-
-    if is_agy_color_scheme_modal(&vis_low) {
-        if lock_unpoisoned(handled_modals).insert("color_scheme".to_owned()) {
-            let _ = pty.send_key(TerminalKey::Enter);
-            thread::sleep(AGY_MODAL_KEY_DELAY);
-            return true;
-        }
-        return false;
-    }
-
-    if is_agy_tos_modal(&vis_low) {
-        if has_agy_focused_button(&vis_low, "done") {
-            if lock_unpoisoned(handled_modals).insert("tos_confirm".to_owned()) {
-                let _ = pty.send_key(TerminalKey::Enter);
-                thread::sleep(AGY_MODAL_KEY_DELAY);
-                return true;
-            }
-        } else if has_agy_focused_button(&vis_low, "previous") {
-            if lock_unpoisoned(handled_modals).insert("tos_right".to_owned()) {
-                let _ = pty.send_key(TerminalKey::Right);
-                thread::sleep(AGY_MODAL_KEY_DELAY);
-                return true;
-            }
-        } else if lock_unpoisoned(handled_modals).insert("tos_down".to_owned()) {
-            // Focus is on the agreement checkbox: ONLY press Down, never Enter.
-            let _ = pty.send_key(TerminalKey::Down);
-            thread::sleep(AGY_MODAL_KEY_DELAY);
-            return true;
-        }
-        return false;
-    }
-
-    if is_agy_trust_modal(&vis_low) {
-        if lock_unpoisoned(handled_modals).insert("trust".to_owned()) {
-            let mut no_selected_idx: Option<usize> = None;
-            let mut yes_idx: Option<usize> = None;
-            for (idx, line) in visible_text.lines().enumerate() {
-                let trimmed = line.trim().to_lowercase();
-                if trimmed.contains("yes, i trust") || (trimmed.contains("yes") && trimmed.contains("trust")) {
-                    yes_idx = Some(idx);
-                }
-                if trimmed.starts_with('>')
-                    && (trimmed.contains("no, exit") || (trimmed.contains("no,") && !trimmed.contains("yes")))
-                {
-                    no_selected_idx = Some(idx);
-                }
-            }
-            if let Some(no_idx) = no_selected_idx {
-                let move_key = match yes_idx {
-                    Some(y) if y < no_idx => TerminalKey::Up,
-                    _ => TerminalKey::Down,
-                };
-                let _ = pty.send_key(move_key);
-                thread::sleep(AGY_MODAL_KEY_DELAY);
-            }
-            let _ = pty.send_key(TerminalKey::Enter);
-            thread::sleep(AGY_MODAL_KEY_DELAY);
-            return true;
-        }
-        return false;
-    }
-
-    false
-}
-
-/// `agy` shows `esc to cancel` in its footer for the whole turn, including tool calls.
-/// Only the footer counts: the conversation above it may quote the same words.
-fn is_agy_busy(visible_text: &str) -> bool {
-    visible_text
-        .lines()
-        .rev()
-        .filter(|line| !line.trim().is_empty())
-        .take(2)
-        .any(|line| line.to_lowercase().contains("esc to cancel"))
-}
-
-fn agy_transcript_path(home: &Path, sid: &str) -> PathBuf {
-    home.join(".gemini/antigravity-cli/brain")
-        .join(sid)
-        .join(".system_generated/logs/transcript_full.jsonl")
-}
-
-/// Find the conversation `agy` created for `prompt` when no hook reported its id.
-fn find_new_agy_conversation(home: &Path, prompt: &str, since: SystemTime) -> Option<String> {
-    let needle = prompt.trim();
-    std::fs::read_dir(home.join(".gemini/antigravity-cli/brain"))
-        .ok()?
-        .flatten()
-        .find_map(|entry| {
-            let sid = entry.file_name().into_string().ok()?;
-            let path = agy_transcript_path(home, &sid);
-            if std::fs::metadata(&path).ok()?.modified().ok()? < since {
-                return None;
-            }
-            let mut first = String::new();
-            BufReader::new(std::fs::File::open(&path).ok()?)
-                .read_line(&mut first)
-                .ok()?;
-            let val: Value = serde_json::from_str(&first).ok()?;
-            let content = val.get("content").and_then(Value::as_str)?;
-            (is_user_input_record(&val) && content.contains(needle)).then_some(sid)
-        })
-}
-
-/// Best on-screen explanation for a turn that ended without a final response.
-fn agy_screen_error(screen: &str) -> String {
-    screen
-        .lines()
-        .rev()
-        .find_map(|line| line.trim().strip_prefix('⚠'))
-        .map(|line| line.trim_start_matches('\u{fe0f}').trim().to_owned())
-        .filter(|line| !line.is_empty())
-        .unwrap_or_else(|| "agy stopped without a final response".to_owned())
-}
-
-fn is_agy_prompt_ready(visible_text: &str, trust_handled: bool) -> bool {
-    let low = visible_text.to_lowercase();
-    if is_agy_color_scheme_modal(&low)
-        || is_agy_tos_modal(&low)
-        || low.contains("select login method")
-    {
-        return false;
-    }
-    if low.contains("? for shortcuts") || low.contains("shift+tab to cycle") {
-        return trust_handled || !is_agy_trust_modal(&low);
-    }
-    if is_agy_blocking_modal(&low) {
-        return false;
-    }
-    visible_text.lines().any(|line| line.trim() == ">")
-}
-
-fn extract_hook_session_id(payload: &Value) -> String {
-    for key in ["conversationId", "conversation_id", "sessionId", "session_id"] {
-        if let Some(s) = payload.get(key).and_then(Value::as_str) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-    }
-    String::new()
-}
-
-fn extract_hook_transcript_path(payload: &Value) -> Option<String> {
-    for key in ["transcriptPath", "transcript_path"] {
-        if let Some(s) = payload.get(key).and_then(Value::as_str) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn last_non_empty_screen_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .next_back()
-        .unwrap_or("")
-        .to_owned()
-}
-
-fn is_planner_response_record(val: &Value) -> bool {
-    val.get("type")
-        .or_else(|| val.get("step_type"))
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("PLANNER_RESPONSE"))
-}
-
-fn is_user_input_record(val: &Value) -> bool {
-    val.get("type")
-        .or_else(|| val.get("step_type"))
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("USER_INPUT"))
-}
-
-fn record_has_tool_calls(val: &Value) -> bool {
-    match val.get("tool_calls").or_else(|| val.get("toolCalls")) {
-        Some(Value::Array(arr)) => !arr.is_empty(),
-        Some(Value::Object(map)) => !map.is_empty(),
-        _ => false,
-    }
-}
-
-struct PendingTools {
-    order: Vec<String>,
-    by_id: HashMap<String, (String, String, Instant)>,
-    next_synthetic_id: u64,
-}
-
-impl PendingTools {
-    fn new() -> Self {
-        Self {
-            order: Vec::new(),
-            by_id: HashMap::new(),
-            next_synthetic_id: 0,
-        }
-    }
-
-    fn start(&mut self, raw_id: Option<&str>, name: &str, detail: &str) -> String {
-        let id = match raw_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(explicit) => explicit.to_owned(),
-            None => {
-                self.next_synthetic_id += 1;
-                format!("agy-tool-{}", self.next_synthetic_id)
-            }
-        };
-        if !self.by_id.contains_key(&id) {
-            self.order.push(id.clone());
-        }
-        self.by_id
-            .insert(id.clone(), (name.to_owned(), detail.to_owned(), Instant::now()));
-        id
-    }
-
-    fn finish_one(
-        &mut self,
-        raw_id: Option<&str>,
-        name_fallback: &str,
-        detail_fallback: &str,
-        status: &str,
-    ) -> WorkerStatusEvent {
-        let key = raw_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|id| self.by_id.contains_key(*id))
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                self.order
-                    .iter()
-                    .rev()
-                    .find(|id| {
-                        self.by_id
-                            .get(*id)
-                            .is_some_and(|(n, _, _)| n == name_fallback)
-                    })
-                    .cloned()
-            });
-        if let Some(matched_id) = key
-            && let Some((name, detail, started_at)) = self.by_id.remove(&matched_id)
-        {
-            self.order.retain(|item| item != &matched_id);
-            let duration_ms = started_at.elapsed().as_millis() as u64;
-            return make_status_event(
-                Some(&matched_id),
-                "tool",
-                status,
-                &name,
-                &detail,
-                None,
-                Some(duration_ms),
-            );
-        }
-        let fallback_id = raw_id.map(str::trim).filter(|s| !s.is_empty());
-        make_status_event(
-            fallback_id,
-            "tool",
-            status,
-            name_fallback,
-            detail_fallback,
-            None,
-            None,
-        )
-    }
-
-    fn close_all_done(&mut self) -> Vec<WorkerStatusEvent> {
-        let ids = std::mem::take(&mut self.order);
-        let mut events = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some((name, detail, started_at)) = self.by_id.remove(&id) {
-                let duration_ms = started_at.elapsed().as_millis() as u64;
-                events.push(make_status_event(
-                    Some(&id),
-                    "tool",
-                    "done",
-                    &name,
-                    &detail,
-                    None,
-                    Some(duration_ms),
-                ));
-            }
-        }
-        self.by_id.clear();
-        events
-    }
-}
-
-struct WarmAgyPty {
-    pty: PtySession,
-    hook_session: HookSessionHandle,
-    transcript: Mutex<TranscriptTailer>,
-    observed_sid: Mutex<String>,
-    handled_modals: Mutex<HashSet<String>>,
-    hook_cursor: Mutex<usize>,
-    closed: AtomicBool,
-}
-
-impl WarmAgyPty {
-    fn close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            self.hook_session.set_responder(None);
-            self.pty.terminate(TERMINATE_GRACE);
-        }
-    }
-}
-
-#[derive(Clone)]
-struct WarmAgyPtyHandle(Arc<WarmAgyPty>);
-
-impl std::ops::Deref for WarmAgyPtyHandle {
-    type Target = WarmAgyPty;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl WarmChild for WarmAgyPtyHandle {
-    fn is_alive(&self) -> bool {
-        !self.0.closed.load(Ordering::Acquire) && self.0.pty.is_alive()
-    }
-
-    fn close(&self) {
-        self.0.close();
-    }
-}
-
-struct PtyTurnCleanup<'a> {
-    adapter: &'a AgyWorkerAdapter,
-    ctx: &'a TurnContext,
-    abort_tok: u64,
-    warm: Option<WarmAgyPtyHandle>,
-}
-
-impl PtyTurnCleanup<'_> {
-    fn finish(mut self, key: chobits_core::WarmPoolKey, outcome: TurnState, cancelled_or_aborted: bool) {
-        if let Some(w) = self.warm.take() {
-            w.hook_session.set_responder(None);
-            self.adapter
-                .warm_pool
-                .release(key, w, outcome, cancelled_or_aborted);
-        }
-    }
-}
-
-impl Drop for PtyTurnCleanup<'_> {
-    fn drop(&mut self) {
-        self.ctx.set_abort_handler(None);
-        self.adapter.unregister_abort(self.abort_tok);
-        if let Some(w) = self.warm.take() {
-            w.close();
-        }
-    }
-}
-
-/// Interactive PTY (+ plugin hooks + transcript tailer) Chobits adapter for Antigravity CLI (`agy`),
+/// ACP (`agy acp` stdio JSON-RPC) Chobits adapter for Antigravity CLI (`agy`),
 /// with optional fallback to one-shot `--input-format text --output-format stream-json` pipe mode.
 pub struct AgyWorkerAdapter {
     pub cfg: WorkerConfig,
     pub harness_name: String,
     pub agy_bin: String,
-    hook_bridge: Arc<HookBridgeServer>,
-    warm_pool: WarmSessionPool<WarmAgyPtyHandle>,
+    pub(crate) warm_pool: WarmSessionPool<acp::AgyAcpProcess>,
     active_aborts: Mutex<(u64, HashMap<u64, (Option<String>, AbortCallback)>)>,
-    staged_host_plugin_dirs: Mutex<HashSet<PathBuf>>,
     #[cfg(test)]
     env_override: Mutex<Option<HashMap<String, String>>>,
     #[cfg(test)]
-    prompt_start_timeout_override: Mutex<Option<Duration>>,
-    #[cfg(test)]
-    background_silence_override: Mutex<Option<Duration>>,
+    acp_cancel_grace_override: Mutex<Option<Duration>>,
 }
 
 impl AgyWorkerAdapter {
     pub fn new(cfg: WorkerConfig, agy_bin: impl Into<String>) -> Self {
         let harness_name = cfg.harness_name.clone();
-        let hook_bridge =
-            HookBridgeServer::bind().expect("failed to bind loopback hook bridge server");
         let warm_pool = WarmSessionPool::new(
             cfg.max_warm_sessions,
             Duration::from_secs(cfg.session_idle_ttl_secs),
@@ -1538,31 +952,16 @@ impl AgyWorkerAdapter {
             cfg,
             harness_name,
             agy_bin: agy_bin.into(),
-            hook_bridge,
             warm_pool,
             active_aborts: Mutex::new((0, HashMap::new())),
-            staged_host_plugin_dirs: Mutex::new(HashSet::new()),
             #[cfg(test)]
             env_override: Mutex::new(None),
             #[cfg(test)]
-            prompt_start_timeout_override: Mutex::new(None),
-            #[cfg(test)]
-            background_silence_override: Mutex::new(None),
+            acp_cancel_grace_override: Mutex::new(None),
         }
     }
 
-    fn cleanup_staged_host_plugins(&self) {
-        let dirs: Vec<PathBuf> = lock_unpoisoned(&self.staged_host_plugin_dirs)
-            .drain()
-            .collect();
-        for dir in dirs {
-            if dir.file_name().and_then(|s| s.to_str()) == Some(AGY_BRIDGE_PLUGIN_NAME) {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-    }
-
-    fn register_abort(&self, slot_id: Option<&str>, cb: AbortCallback) -> u64 {
+    pub(crate) fn register_abort(&self, slot_id: Option<&str>, cb: AbortCallback) -> u64 {
         let mut st = lock_unpoisoned(&self.active_aborts);
         st.0 += 1;
         let tok = st.0;
@@ -1570,12 +969,12 @@ impl AgyWorkerAdapter {
         tok
     }
 
-    fn unregister_abort(&self, tok: u64) {
+    pub(crate) fn unregister_abort(&self, tok: u64) {
         let mut st = lock_unpoisoned(&self.active_aborts);
         st.1.remove(&tok);
     }
 
-    fn resolve_active_slot_home(&self, ctx: &TurnContext) -> Result<Option<PathBuf>, String> {
+    pub(crate) fn resolve_active_slot_home(&self, ctx: &TurnContext) -> Result<Option<PathBuf>, String> {
         let Some(raw_slot) = ctx.account_slot_id.as_deref() else {
             return Ok(None);
         };
@@ -1593,7 +992,7 @@ impl AgyWorkerAdapter {
         Ok(Some(home))
     }
 
-    fn report_slot_error_if_needed(ctx: &TurnContext, err_msg: &str) {
+    pub(crate) fn report_slot_error_if_needed(ctx: &TurnContext, err_msg: &str) {
         let Some(slot_id) = ctx.account_slot_id.as_deref() else {
             return;
         };
@@ -1606,7 +1005,7 @@ impl AgyWorkerAdapter {
         }
     }
 
-    fn scrubbed_env_for_child(&self, ctx: Option<&TurnContext>) -> HashMap<String, String> {
+    pub(crate) fn scrubbed_env_for_child(&self, ctx: Option<&TurnContext>) -> HashMap<String, String> {
         #[cfg(test)]
         if let Some(ov) = lock_unpoisoned(&self.env_override).as_ref() {
             return scrub_child_environment(Some(ov));
@@ -1623,24 +1022,20 @@ impl AgyWorkerAdapter {
     }
 
     #[cfg(test)]
-    fn set_prompt_start_timeout_for_test(&self, timeout: Option<Duration>) {
-        *lock_unpoisoned(&self.prompt_start_timeout_override) = timeout;
+    fn set_acp_cancel_grace_for_test(&self, grace: Option<Duration>) {
+        *lock_unpoisoned(&self.acp_cancel_grace_override) = grace;
     }
 
-    fn effective_background_silence_timeout(&self) -> Duration {
+    pub(crate) fn effective_acp_handshake_timeout(&self) -> Duration {
+        acp::ACP_HANDSHAKE_TIMEOUT
+    }
+
+    pub(crate) fn effective_acp_cancel_grace(&self) -> Duration {
         #[cfg(test)]
-        if let Some(d) = *lock_unpoisoned(&self.background_silence_override) {
+        if let Some(d) = *lock_unpoisoned(&self.acp_cancel_grace_override) {
             return d;
         }
-        BACKGROUND_SILENCE_TIMEOUT
-    }
-
-    fn effective_prompt_start_timeout(&self) -> Duration {
-        #[cfg(test)]
-        if let Some(ov) = *lock_unpoisoned(&self.prompt_start_timeout_override) {
-            return ov;
-        }
-        agy_prompt_start_timeout()
+        acp::ACP_CANCEL_GRACE
     }
 
     fn check_launch_preflight_with_env(&self, env: &HashMap<String, String>) -> Result<(), WorkerError> {
@@ -1716,7 +1111,6 @@ impl HarnessAdapter for AgyWorkerAdapter {
     fn shutdown(&self) {
         self.warm_pool.close();
         self.abort_execution();
-        self.cleanup_staged_host_plugins();
     }
 
     fn build_login_command(
@@ -1886,14 +1280,10 @@ impl HarnessAdapter for AgyWorkerAdapter {
         };
         let mut ctx = ctx.clone();
         ctx.effective_permission.clone_from(&opts.permission);
-        // Nobody can answer a TUI approval prompt; print mode denies it instead.
-        if resolve_agy_transport(&self.cfg) == "pipe"
-            || opts.require_approval
-            || !opts.print_only_args.is_empty()
-        {
+        if resolve_agy_transport(&self.cfg) == "pipe" || !opts.pipe_only_args.is_empty() {
             self.execute_turn_pipe(&ctx, &opts)
         } else {
-            self.execute_turn_pty(&ctx, &opts)
+            self.execute_turn_acp(&ctx, &opts)
         }
     }
 
@@ -2334,997 +1724,7 @@ impl HarnessAdapter for AgyWorkerAdapter {
     }
 }
 
-impl Drop for AgyWorkerAdapter {
-    fn drop(&mut self) {
-        self.cleanup_staged_host_plugins();
-    }
-}
-
 impl AgyWorkerAdapter {
-    fn execute_turn_pty(&self, ctx: &TurnContext, opts: &AgyHarnessOptions) -> TurnResult {
-        // 1. Pre-flight checks strictly BEFORE ctx.enter_running()
-        let Some(resolved_bin) = which(&self.agy_bin) else {
-            return TurnResult::failed(
-                format!("agy binary not found: {}", self.agy_bin),
-                ctx.make_binding(""),
-            );
-        };
-        let effort_hint = match ctx.effort_flag_value() {
-            Ok(v) => v,
-            Err(msg) => return TurnResult::failed(msg, ctx.make_binding("")),
-        };
-        let perm_flags = match agy_pty_flags_for_permission(Some(&ctx.effective_permission)) {
-            Ok(flags) => flags,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-        };
-
-        let bound_sid = ctx.bound_session_id().trim().to_owned();
-        let active_slot_home = match self.resolve_active_slot_home(ctx) {
-            Ok(home) => home,
-            Err(msg) => return TurnResult::failed(msg, ctx.make_binding(&bound_sid)),
-        };
-        let is_resume = !bound_sid.is_empty();
-        let model_hint = ctx.model_hint();
-        let pool_effort_key = ctx.pool_effort_key();
-
-        let mut raw_cmd = Vec::with_capacity(perm_flags.len() + 7);
-        raw_cmd.push(resolved_bin.to_string_lossy().into_owned());
-        raw_cmd.extend(perm_flags);
-        raw_cmd.extend(opts.args.iter().cloned());
-        if is_resume {
-            raw_cmd.push("--conversation".to_owned());
-            raw_cmd.push(bound_sid.clone());
-        }
-        if let Some(ref model) = model_hint {
-            raw_cmd.push("--model".to_owned());
-            raw_cmd.push(model.clone());
-        }
-        if let Some(ref effort) = effort_hint {
-            raw_cmd.push("--effort".to_owned());
-            raw_cmd.push(effort.clone());
-        }
-
-        let sandboxed_cmd =
-            match ctx.build_sandboxed_command_for_slot(&raw_cmd, active_slot_home.as_deref()) {
-                Ok(cmd) => cmd,
-                Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding("")),
-            };
-
-        let mut child_env = self.scrubbed_env_for_child(Some(ctx));
-        if let Some(ref home) = active_slot_home {
-            child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
-        }
-        let effective_home = active_slot_home
-            .clone()
-            .or_else(|| {
-                child_env
-                    .get("HOME")
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-            })
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
-        let Some(plugin_home) = effective_home else {
-            return TurnResult::failed(
-                "HOME directory could not be resolved for agy bridge plugin",
-                ctx.make_binding(&bound_sid),
-            );
-        };
-        child_env.insert(
-            "HOME".to_owned(),
-            plugin_home.to_string_lossy().into_owned(),
-        );
-        let plugin_dir = match ensure_agy_bridge_plugin(&plugin_home) {
-            Ok(dir) => dir,
-            Err(err) => return TurnResult::failed(err.to_string(), ctx.make_binding(&bound_sid)),
-        };
-        if active_slot_home.is_none() {
-            lock_unpoisoned(&self.staged_host_plugin_dirs).insert(plugin_dir);
-        }
-        child_env.insert("TERM".to_owned(), "xterm-256color".to_owned());
-        child_env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
-
-        let prompt = ctx.build_prompt();
-
-        // 2. Register per-attempt abort handler before seq=0 barrier
-        let active_warm: Arc<Mutex<Option<WarmAgyPtyHandle>>> = Arc::new(Mutex::new(None));
-        let aborted = Arc::new(AtomicBool::new(false));
-        let abort_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-        let abort_cb: AbortCallback = {
-            let abort_reason = Arc::clone(&abort_reason);
-            let aborted = Arc::clone(&aborted);
-            let active_warm = Arc::clone(&active_warm);
-            Arc::new(move || {
-                let mut r = lock_unpoisoned(&abort_reason);
-                if r.is_none() {
-                    *r = Some("Aborted".to_owned());
-                }
-                drop(r);
-                aborted.store(true, Ordering::Release);
-                if let Some(w) = lock_unpoisoned(&active_warm).clone() {
-                    w.close();
-                }
-            })
-        };
-
-        let abort_tok = self.register_abort(ctx.account_slot_id.as_deref(), Arc::clone(&abort_cb));
-        let mut cleanup = PtyTurnCleanup {
-            adapter: self,
-            ctx,
-            abort_tok,
-            warm: None,
-        };
-        ctx.set_abort_handler(Some(abort_cb));
-
-        let entered = ctx.enter_running().unwrap_or(false);
-        if !entered {
-            return TurnResult::cancelled(
-                "Cancelled or lease terminated before execution",
-                ctx.make_binding(""),
-            );
-        }
-
-        // 3. Acquire warm PTY or spawn a fresh one strictly after enter_running() returns Ok(true)
-        let was_fresh = Arc::new(AtomicBool::new(false));
-        let was_fresh_spawn = Arc::clone(&was_fresh);
-        let warm = match self.warm_pool.acquire_for_slot(
-            &ctx.parsed_address,
-            &bound_sid,
-            &ctx.effective_permission,
-            &ctx.working_dir,
-            model_hint.as_deref(),
-            pool_effort_key.as_deref(),
-            ctx.account_slot_id.as_deref(),
-            |sid, _perm, canon_dir, _model, _effort| {
-                was_fresh_spawn.store(true, Ordering::Release);
-                let hook_session = self.hook_bridge.register_session();
-                let mut spawn_env = child_env.clone();
-                spawn_env.insert(HOOK_BRIDGE_URL_ENV.to_owned(), hook_session.url());
-                let pty_cfg = PtyConfig {
-                    cols: AGY_PTY_COLS,
-                    rows: AGY_PTY_ROWS,
-                    scrollback: AGY_PTY_SCROLLBACK,
-                    working_dir: Some(canon_dir.to_path_buf()),
-                    env: spawn_env,
-                    scrub_env: false,
-                    replace_env: true,
-                    term: "xterm-256color".to_owned(),
-                };
-                let pty = PtySession::spawn(&sandboxed_cmd[0], &sandboxed_cmd[1..], pty_cfg)
-                    .map_err(|err| WorkerError::Config(format!("Failed to spawn agy PTY: {err}")))?;
-                Ok(WarmAgyPtyHandle(Arc::new(WarmAgyPty {
-                    pty,
-                    hook_session,
-                    transcript: Mutex::new(TranscriptTailer::new()),
-                    observed_sid: Mutex::new(sid.to_owned()),
-                    handled_modals: Mutex::new(HashSet::new()),
-                    hook_cursor: Mutex::new(0),
-                    closed: AtomicBool::new(false),
-                })))
-            },
-        ) {
-            Ok(w) => w,
-            Err(err) => {
-                return TurnResult::failed(err.to_string(), ctx.make_binding(&bound_sid));
-            }
-        };
-
-        *lock_unpoisoned(&active_warm) = Some(warm.clone());
-        cleanup.warm = Some(warm.clone());
-
-        if aborted.load(Ordering::Acquire) {
-            let reason = lock_unpoisoned(&abort_reason)
-                .clone()
-                .unwrap_or_else(|| "Cancelled".to_owned());
-            let key = WarmSessionPool::<WarmAgyPtyHandle>::make_key_for_slot(
-                &ctx.parsed_address,
-                &bound_sid,
-                &ctx.effective_permission,
-                &ctx.working_dir,
-                model_hint.as_deref(),
-                pool_effort_key.as_deref(),
-                ctx.account_slot_id.as_deref(),
-            );
-            cleanup.finish(key, TurnState::Cancelled, true);
-            return TurnResult::cancelled(reason, ctx.make_binding(&bound_sid));
-        }
-
-        let is_fresh = was_fresh.load(Ordering::Acquire);
-        let mut hook_cursor = if is_fresh {
-            0
-        } else {
-            warm.hook_session.event_count()
-        };
-        *lock_unpoisoned(&warm.hook_cursor) = hook_cursor;
-
-        let hold_for_resume = is_resume;
-        let mut parse_state = TurnParseState::new(&bound_sid, hold_for_resume);
-        if !is_fresh && bound_sid.is_empty() {
-            let prev_sid = lock_unpoisoned(&warm.observed_sid).clone();
-            if !prev_sid.is_empty() {
-                parse_state.observed_sid = prev_sid;
-            }
-        }
-
-        let steer_queue: Arc<Mutex<VecDeque<(u64, String)>>> =
-            Arc::new(Mutex::new(VecDeque::new()));
-        let stop_continued: Arc<Mutex<VecDeque<bool>>> = Arc::new(Mutex::new(VecDeque::new()));
-
-        let make_release_key = |sid: &str| {
-            WarmSessionPool::<WarmAgyPtyHandle>::make_key_for_slot(
-                &ctx.parsed_address,
-                sid,
-                &ctx.effective_permission,
-                &ctx.working_dir,
-                model_hint.as_deref(),
-                pool_effort_key.as_deref(),
-                ctx.account_slot_id.as_deref(),
-            )
-        };
-
-        let abort_cancelled = |cleanup: PtyTurnCleanup<'_>,
-                               sid: &str,
-                               abort_reason: &Mutex<Option<String>>,
-                               make_key: &dyn Fn(&str) -> chobits_core::WarmPoolKey| {
-            let reason = lock_unpoisoned(abort_reason)
-                .clone()
-                .unwrap_or_else(|| "Cancelled".to_owned());
-            cleanup.finish(make_key(sid), TurnState::Cancelled, true);
-            TurnResult::cancelled(reason, ctx.make_binding(sid))
-        };
-
-        // 4. Cold boot readiness loop (auto-dismiss trust modal once; catch session_lost / auth error)
-        if is_fresh {
-            let boot_deadline = Instant::now() + COLD_BOOT_READY_TIMEOUT;
-            loop {
-                if aborted.load(Ordering::Acquire) {
-                    return abort_cancelled(cleanup, &bound_sid, &abort_reason, &make_release_key);
-                }
-                while let Some(ev) = ctx.poll_control(Some(Duration::ZERO)) {
-                    match ev.kind {
-                        chobits_core::ControlKind::Cancel => {
-                            let reason = if ev.instruction.is_empty() {
-                                "Cancelled by server".to_owned()
-                            } else {
-                                ev.instruction
-                            };
-                            cleanup.finish(make_release_key(&bound_sid), TurnState::Cancelled, true);
-                            return TurnResult::cancelled(reason, ctx.make_binding(&bound_sid));
-                        }
-                        chobits_core::ControlKind::Steer => {
-                            if ev.instruction.trim().is_empty() {
-                                ctx.ack_steer(ev.steer_seq);
-                            } else {
-                                lock_unpoisoned(&steer_queue)
-                                    .push_back((ev.steer_seq, ev.instruction));
-                            }
-                        }
-                    }
-                }
-
-                let early_ready = warm
-                    .hook_session
-                    .events_since(hook_cursor)
-                    .iter()
-                    .any(|ev| matches!(ev.event_name.as_str(), "SessionStart" | "PreInvocation"));
-                if early_ready {
-                    break;
-                }
-
-                let vis = warm.pty.visible_text();
-
-                if is_resume && is_session_lost_message(&vis) {
-                    let summary = last_non_empty_screen_line(&vis);
-                    let msg = if summary.is_empty() {
-                        format!("Conversation {bound_sid} not found")
-                    } else {
-                        summary
-                    };
-                    cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
-                    return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
-                }
-
-                if is_auth_required_message(&vis) {
-                    let detail = last_non_empty_screen_line(&vis);
-                    let summary = format_auth_failure_summary(&detail, &child_env);
-                    if let Some(slot_id) = ctx.account_slot_id.as_deref() {
-                        ctx.report_slot_balance(build_auth_expired_balance_report(
-                            slot_id, &summary,
-                        ));
-                    }
-                    cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
-                    return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
-                }
-
-                if handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals) {
-                    continue;
-                }
-
-                let trust_handled = lock_unpoisoned(&warm.handled_modals).contains("trust");
-                if is_agy_prompt_ready(&vis, trust_handled) {
-                    break;
-                }
-
-                if !warm.pty.is_alive() {
-                    let drain_deadline = Instant::now() + Duration::from_millis(200);
-                    let mut last_gen = warm.pty.screen_generation();
-                    while Instant::now() < drain_deadline {
-                        let remaining = drain_deadline.saturating_duration_since(Instant::now());
-                        let (next_gen, _exit, reader_done) =
-                            warm.pty.wait_screen_change(last_gen, remaining);
-                        last_gen = next_gen;
-                        if reader_done {
-                            break;
-                        }
-                    }
-                    let full = warm.pty.full_text();
-                    let screen = if !full.trim().is_empty() { full } else { vis };
-                    if is_resume && is_session_lost_message(&screen) {
-                        let summary = last_non_empty_screen_line(&screen);
-                        let msg = if summary.is_empty() {
-                            format!("Conversation {bound_sid} not found")
-                        } else {
-                            summary
-                        };
-                        cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
-                        return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
-                    }
-                    if is_auth_required_message(&screen) {
-                        let detail = last_non_empty_screen_line(&screen);
-                        let summary = format_auth_failure_summary(&detail, &child_env);
-                        if let Some(slot_id) = ctx.account_slot_id.as_deref() {
-                            ctx.report_slot_balance(build_auth_expired_balance_report(
-                                slot_id, &summary,
-                            ));
-                        }
-                        cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
-                        return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
-                    }
-                    let tail = last_non_empty_screen_line(&screen);
-                    let summary = if tail.is_empty() {
-                        format!(
-                            "agy exited before prompt became ready (exit {:?})",
-                            warm.pty.try_wait().ok().flatten()
-                        )
-                    } else {
-                        tail
-                    };
-                    Self::report_slot_error_if_needed(ctx, &summary);
-                    cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
-                    return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
-                }
-
-                if Instant::now() >= boot_deadline {
-                    let tail = last_non_empty_screen_line(&vis);
-                    let summary = if tail.is_empty() {
-                        "Timed out waiting for agy interactive prompt".to_owned()
-                    } else {
-                        format!("Timed out waiting for agy interactive prompt (screen: {tail})")
-                    };
-                    Self::report_slot_error_if_needed(ctx, &summary);
-                    cleanup.finish(make_release_key(&bound_sid), TurnState::Failed, true);
-                    return TurnResult::failed(summary, ctx.make_binding(&bound_sid));
-                }
-
-                thread::sleep(CONTROL_POLL_TIMEOUT);
-            }
-        }
-
-        // 5. Snap transcript to EOF (warm reuse or resumed history) & install HookResponder for steering
-        {
-            let mut tailer = lock_unpoisoned(&warm.transcript);
-            if is_fresh && is_resume {
-                tailer.set_path(agy_transcript_path(&plugin_home, &bound_sid));
-            }
-            if tailer.path().is_some() {
-                tailer.snap_to_eof();
-            }
-        }
-
-        let responder: HookResponder = {
-            let steer_q = Arc::clone(&steer_queue);
-            let stop_cont = Arc::clone(&stop_continued);
-            let ctx_resp = ctx.clone();
-            let perm_for_resp = ctx.effective_permission.clone();
-            Arc::new(move |ev: &HookEvent| match ev.event_name.as_str() {
-                "PreToolUse" => agy_pre_tool_use_decision(&perm_for_resp, &ev.payload),
-                "PreInvocation" | "PostInvocation" => {
-                    let next_steer = lock_unpoisoned(&steer_q).pop_front();
-                    if let Some((seq, instruction)) = next_steer {
-                        ctx_resp.ack_steer(seq);
-                        json!({"injectSteps": [{"userMessage": instruction}]})
-                    } else {
-                        json!({})
-                    }
-                }
-                "Stop" => {
-                    let next_steer = lock_unpoisoned(&steer_q).pop_front();
-                    if let Some((seq, instruction)) = next_steer {
-                        ctx_resp.ack_steer(seq);
-                        lock_unpoisoned(&stop_cont).push_back(true);
-                        json!({"decision": "continue", "reason": instruction})
-                    } else {
-                        lock_unpoisoned(&stop_cont).push_back(false);
-                        json!({})
-                    }
-                }
-                _ => json!({}),
-            })
-        };
-        warm.hook_session.set_responder(Some(responder));
-
-        // A pooled `agy` can be in a run it started itself (a background task reported back). It queues our
-        // prompt behind that run, whose `Stop` must not end this turn.
-        let mut in_earlier_run = !is_fresh
-            && warm
-                .hook_session
-                .events_since(hook_cursor.saturating_sub(1))
-                .first()
-                .is_some_and(|ev| ev.event_name != "Stop");
-
-        // 6. Send sanitized prompt via bracketed paste + Enter
-        let sanitized_prompt = sanitize_pty_prompt(&prompt);
-        let prompt_sent_wall = SystemTime::now();
-        if let Err(err) = warm
-            .pty
-            .send_prompt_enter(&sanitized_prompt, PROMPT_ENTER_SETTLE)
-        {
-            if aborted.load(Ordering::Acquire) {
-                return abort_cancelled(
-                    cleanup,
-                    &parse_state.observed_sid,
-                    &abort_reason,
-                    &make_release_key,
-                );
-            }
-            let screen = {
-                let f = warm.pty.full_text();
-                if !f.trim().is_empty() {
-                    f
-                } else {
-                    warm.pty.visible_text()
-                }
-            };
-            if is_resume && is_session_lost_message(&screen) {
-                let summary = last_non_empty_screen_line(&screen);
-                let msg = if summary.is_empty() {
-                    format!("Conversation {bound_sid} not found")
-                } else {
-                    summary
-                };
-                cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
-                return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
-            }
-            let summary = format!("Failed to send prompt to agy PTY: {err}");
-            cleanup.finish(
-                make_release_key(&parse_state.observed_sid),
-                TurnState::Failed,
-                true,
-            );
-            return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
-        }
-
-        let mut prompt_sent_at = Instant::now();
-        let prompt_start_timeout = self.effective_prompt_start_timeout();
-        let mut retried_enter = false;
-        let mut saw_turn_hook = false;
-        let mut pending_tools = PendingTools::new();
-        let mut last_planner_final_text: Option<String> = None;
-        let mut thought_seq: u64 = 0;
-        // Whether the newest model record is the final answer (not a tool call or its output).
-        let ends_with_answer = Cell::new(false);
-        let saw_user_input = Cell::new(false);
-        // Set while the model has stopped but its background tasks still run.
-        let mut background_since: Option<Instant> = None;
-        let background_silence_timeout = self.effective_background_silence_timeout();
-        let mut busy_since: Option<Instant> = None;
-        let mut idle_since: Option<Instant> = None;
-        let mut next_hookless_poll = Instant::now();
-
-        let drain_transcript = |parse_state: &mut TurnParseState,
-                                last_final: &mut Option<String>,
-                                thought_seq: &mut u64,
-                                out_frames: &mut Vec<String>,
-                                out_statuses: &mut Vec<WorkerStatusEvent>| {
-            let records = lock_unpoisoned(&warm.transcript).read_new_records();
-            for (raw_line, val) in records {
-                parse_state.emit_or_hold(raw_line, out_frames);
-                if is_user_input_record(&val) {
-                    *last_final = None;
-                    ends_with_answer.set(false);
-                    saw_user_input.set(true);
-                    continue;
-                }
-                if val.get("source").and_then(Value::as_str) == Some("MODEL") {
-                    ends_with_answer.set(false);
-                }
-                if is_planner_response_record(&val) {
-                    if let Some(thinking) = val
-                        .get("thinking")
-                        .or_else(|| val.get("thought"))
-                        .and_then(Value::as_str)
-                    {
-                        let trimmed = thinking.trim();
-                        if !trimmed.is_empty() {
-                            *thought_seq += 1;
-                            let id = format!("agy-thought-{thought_seq}");
-                            parse_state.emit_status_or_hold(
-                                Some(make_status_event(
-                                    Some(&id),
-                                    "thought",
-                                    "done",
-                                    "thinking",
-                                    trimmed,
-                                    None,
-                                    None,
-                                )),
-                                out_statuses,
-                            );
-                        }
-                    }
-                    if !record_has_tool_calls(&val)
-                        && let Some(content) = val.get("content").and_then(Value::as_str)
-                        && !content.is_empty()
-                    {
-                        *last_final = Some(content.to_owned());
-                        ends_with_answer.set(true);
-                    }
-                }
-            }
-        };
-
-        // 7. Main event loop (50ms poll)
-        loop {
-            let new_events = warm.hook_session.pop_new_events(&mut hook_cursor);
-            if !new_events.is_empty() {
-                *lock_unpoisoned(&warm.hook_cursor) = hook_cursor;
-            }
-
-            let mut stop_outcome: Option<StopOutcome> = None;
-
-            for ev in new_events {
-                background_since = None;
-                let mut to_emit: Vec<String> = Vec::new();
-                let mut status_to_emit: Vec<WorkerStatusEvent> = Vec::new();
-                let mut sid_to_bind: Option<String> = None;
-
-                let raw_frame =
-                    serde_json::to_string(&ev.payload).unwrap_or_else(|_| "{}".to_owned());
-                let ev_sid = extract_hook_session_id(&ev.payload);
-                let ev_transcript = extract_hook_transcript_path(&ev.payload);
-
-                match ev.event_name.as_str() {
-                    "SessionStart" | "PreInvocation" => {
-                        saw_turn_hook = true;
-                        let (ff, fs) = parse_state.confirm_resume();
-                        to_emit.extend(ff);
-                        status_to_emit.extend(fs);
-                        if !ev_sid.is_empty() {
-                            parse_state.observed_sid = ev_sid.clone();
-                            *lock_unpoisoned(&warm.observed_sid) = ev_sid.clone();
-                            sid_to_bind = Some(ev_sid);
-                        }
-                        if let Some(tp) = ev_transcript {
-                            lock_unpoisoned(&warm.transcript).set_path(tp);
-                        }
-                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
-                    }
-                    "PreToolUse" => {
-                        saw_turn_hook = true;
-                        let tc = ev
-                            .payload
-                            .get("toolCall")
-                            .or_else(|| ev.payload.get("tool_call"))
-                            .and_then(Value::as_object);
-                        let raw_id = tc.and_then(|t| t.get("id")).and_then(Value::as_str);
-                        let name = tc
-                            .and_then(|t| t.get("name"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("tool");
-                        let args = tc.and_then(|t| t.get("args").or_else(|| t.get("parameters")));
-                        let detail = summarize_agy_tool_params(name, args);
-                        let id = pending_tools.start(raw_id, name, &detail);
-                        parse_state.emit_status_or_hold(
-                            Some(make_status_event(
-                                Some(&id),
-                                "tool",
-                                "running",
-                                name,
-                                &detail,
-                                None,
-                                None,
-                            )),
-                            &mut status_to_emit,
-                        );
-                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
-                    }
-                    "PostToolUse" => {
-                        saw_turn_hook = true;
-                        let tc = ev
-                            .payload
-                            .get("toolCall")
-                            .or_else(|| ev.payload.get("tool_call"))
-                            .and_then(Value::as_object);
-                        let raw_id = tc.and_then(|t| t.get("id")).and_then(Value::as_str);
-                        let name = tc
-                            .and_then(|t| t.get("name"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("tool");
-                        let args = tc.and_then(|t| t.get("args").or_else(|| t.get("parameters")));
-                        let detail = summarize_agy_tool_params(name, args);
-                        let has_err = !python_str_or_empty(ev.payload.get("error"))
-                            .trim()
-                            .is_empty();
-                        let status = if has_err { "error" } else { "done" };
-                        let status_ev = pending_tools.finish_one(raw_id, name, &detail, status);
-                        parse_state.emit_status_or_hold(Some(status_ev), &mut status_to_emit);
-                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
-                    }
-                    "PostInvocation" => {
-                        saw_turn_hook = true;
-                        for status_ev in pending_tools.close_all_done() {
-                            parse_state.emit_status_or_hold(Some(status_ev), &mut status_to_emit);
-                        }
-                        if let Some(tp) = ev_transcript {
-                            lock_unpoisoned(&warm.transcript).set_path(tp);
-                        }
-                        drain_transcript(
-                            &mut parse_state,
-                            &mut last_planner_final_text,
-                            &mut thought_seq,
-                            &mut to_emit,
-                            &mut status_to_emit,
-                        );
-                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
-                    }
-                    "Stop" => {
-                        saw_turn_hook = true;
-                        let (ff, fs) = parse_state.confirm_resume();
-                        to_emit.extend(ff);
-                        status_to_emit.extend(fs);
-                        if !ev_sid.is_empty() {
-                            parse_state.observed_sid = ev_sid.clone();
-                            *lock_unpoisoned(&warm.observed_sid) = ev_sid.clone();
-                            sid_to_bind = Some(ev_sid);
-                        }
-                        for status_ev in pending_tools.close_all_done() {
-                            parse_state.emit_status_or_hold(Some(status_ev), &mut status_to_emit);
-                        }
-                        if let Some(tp) = ev_transcript {
-                            lock_unpoisoned(&warm.transcript).set_path(tp);
-                        }
-                        drain_transcript(
-                            &mut parse_state,
-                            &mut last_planner_final_text,
-                            &mut thought_seq,
-                            &mut to_emit,
-                            &mut status_to_emit,
-                        );
-                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
-
-                        let was_continued = lock_unpoisoned(&stop_continued)
-                            .pop_front()
-                            .unwrap_or(false);
-                        if in_earlier_run && !saw_user_input.get() {
-                            // The earlier run ended; `agy` now submits the queued prompt.
-                            in_earlier_run = false;
-                            saw_turn_hook = false;
-                            prompt_sent_at = Instant::now();
-                        } else if !was_continued {
-                            let reason = ev
-                                .payload
-                                .get("terminationReason")
-                                .or_else(|| ev.payload.get("termination_reason"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim()
-                                .to_ascii_uppercase();
-                            let err = python_str_or_empty(ev.payload.get("error"))
-                                .trim()
-                                .to_owned();
-                            stop_outcome = Some(if matches!(
-                                reason.as_str(),
-                                "USER_CANCELED" | "USER_CANCELLED" | "CANCELED" | "CANCELLED"
-                            ) {
-                                StopOutcome::Cancelled(if err.is_empty() {
-                                    "Cancelled by agy".to_owned()
-                                } else {
-                                    err
-                                })
-                            } else if reason == "ERROR" || !err.is_empty() {
-                                StopOutcome::Failed(if err.is_empty() {
-                                    "agy stopped with ERROR".to_owned()
-                                } else {
-                                    err
-                                })
-                            } else {
-                                StopOutcome::Completed
-                            });
-                            if matches!(stop_outcome, Some(StopOutcome::Completed))
-                                && ev.payload.get("fullyIdle").and_then(Value::as_bool) == Some(false)
-                            {
-                                stop_outcome = None;
-                                background_since = Some(Instant::now());
-                            }
-                        }
-                    }
-                    _ => {
-                        if !ev_sid.is_empty() && parse_state.resume_confirmed {
-                            parse_state.observed_sid = ev_sid.clone();
-                            *lock_unpoisoned(&warm.observed_sid) = ev_sid.clone();
-                            sid_to_bind = Some(ev_sid);
-                        }
-                        parse_state.emit_or_hold(raw_frame, &mut to_emit);
-                    }
-                }
-
-                if let Some(sid) = sid_to_bind {
-                    ctx.bind_session(&sid);
-                }
-                if !to_emit.is_empty() {
-                    ctx.emit_frames(&to_emit);
-                }
-                for status_ev in status_to_emit {
-                    ctx.emit_status_event(status_ev);
-                }
-
-                if stop_outcome.is_some() {
-                    break;
-                }
-            }
-
-            if background_since.is_some_and(|t| t.elapsed() >= background_silence_timeout) {
-                stop_outcome = Some(StopOutcome::Completed);
-            }
-
-            if let Some(outcome) = stop_outcome {
-                let final_sid = parse_state.observed_sid.clone();
-                match outcome {
-                    StopOutcome::Completed => {
-                        let final_text = last_planner_final_text.unwrap_or_default();
-                        cleanup.finish(make_release_key(&final_sid), TurnState::Completed, false);
-                        return TurnResult::completed(final_text, "", ctx.make_binding(&final_sid));
-                    }
-                    StopOutcome::Cancelled(msg) => {
-                        cleanup.finish(make_release_key(&final_sid), TurnState::Cancelled, true);
-                        return TurnResult::cancelled(msg, ctx.make_binding(&final_sid));
-                    }
-                    StopOutcome::Failed(msg) => {
-                        Self::report_slot_error_if_needed(ctx, &msg);
-                        cleanup.finish(make_release_key(&final_sid), TurnState::Failed, true);
-                        return TurnResult::failed(msg, ctx.make_binding(&final_sid));
-                    }
-                }
-            }
-
-            if aborted.load(Ordering::Acquire) {
-                return abort_cancelled(
-                    cleanup,
-                    &parse_state.observed_sid,
-                    &abort_reason,
-                    &make_release_key,
-                );
-            }
-
-            // On a cold boot `agy` can start the turn before it finishes reloading plugin hooks, and then
-            // fires none for the whole turn. Follow the TUI footer and transcript instead of waiting forever.
-            // A pooled process has working hooks, and its footer is no guide while our prompt is queued.
-            if is_fresh && !saw_turn_hook && Instant::now() >= next_hookless_poll && warm.pty.is_alive() {
-                let now = Instant::now();
-                next_hookless_poll = now + HOOKLESS_POLL_INTERVAL;
-                if is_agy_busy(&warm.pty.visible_text()) {
-                    busy_since.get_or_insert(now);
-                    idle_since = None;
-                } else if busy_since.is_some() {
-                    idle_since.get_or_insert(now);
-                }
-                let turn_over = idle_since.is_some_and(|t| now - t >= HOOKLESS_IDLE_SETTLE);
-                if turn_over || busy_since.is_some_and(|t| now - t >= HOOKLESS_STREAM_AFTER) {
-                    if parse_state.observed_sid.is_empty()
-                        && let Some(sid) =
-                            find_new_agy_conversation(&plugin_home, &sanitized_prompt, prompt_sent_wall)
-                    {
-                        lock_unpoisoned(&warm.transcript).set_path(agy_transcript_path(&plugin_home, &sid));
-                        *lock_unpoisoned(&warm.observed_sid) = sid.clone();
-                        ctx.bind_session(&sid);
-                        parse_state.observed_sid = sid;
-                    }
-                    let (mut frames, mut statuses) = parse_state.confirm_resume();
-                    drain_transcript(
-                        &mut parse_state,
-                        &mut last_planner_final_text,
-                        &mut thought_seq,
-                        &mut frames,
-                        &mut statuses,
-                    );
-                    if !frames.is_empty() {
-                        ctx.emit_frames(&frames);
-                    }
-                    for status_ev in statuses {
-                        ctx.emit_status_event(status_ev);
-                    }
-                }
-                if turn_over {
-                    // Never pool this process: its hooks may stay silent.
-                    let sid = parse_state.observed_sid.clone();
-                    let binding = ctx.make_binding(&sid);
-                    if ends_with_answer.get() {
-                        cleanup.finish(make_release_key(&sid), TurnState::Completed, true);
-                        return TurnResult::completed(
-                            last_planner_final_text.unwrap_or_default(),
-                            "",
-                            binding,
-                        );
-                    }
-                    let summary = agy_screen_error(&warm.pty.full_text());
-                    Self::report_slot_error_if_needed(ctx, &summary);
-                    cleanup.finish(make_release_key(&sid), TurnState::Failed, true);
-                    return TurnResult::failed(summary, binding);
-                }
-            }
-
-            // Handle late onboarding/trust modals, retry Enter once safely, and fail on prompt-start timeout.
-            // A busy TUI means the turn did start, only without hooks: the block above finishes it.
-            if !saw_turn_hook && !in_earlier_run && busy_since.is_none() && warm.pty.is_alive() {
-                let vis = warm.pty.visible_text();
-                let _ = handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals);
-                let vis_low = vis.to_lowercase();
-                if is_resume && !parse_state.resume_confirmed && is_session_lost_message(&vis) {
-                    let summary = last_non_empty_screen_line(&vis);
-                    let msg = if summary.is_empty() {
-                        format!("Conversation {bound_sid} not found")
-                    } else {
-                        summary
-                    };
-                    cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
-                    return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
-                }
-                if is_auth_required_message(&vis) {
-                    let detail = last_non_empty_screen_line(&vis);
-                    let summary = format_auth_failure_summary(&detail, &child_env);
-                    if let Some(slot_id) = ctx.account_slot_id.as_deref() {
-                        ctx.report_slot_balance(build_auth_expired_balance_report(
-                            slot_id, &summary,
-                        ));
-                    }
-                    cleanup.finish(
-                        make_release_key(&parse_state.observed_sid),
-                        TurnState::Failed,
-                        true,
-                    );
-                    return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
-                }
-                if !retried_enter
-                    && !is_agy_blocking_modal(&vis_low)
-                    && prompt_sent_at.elapsed() >= PROMPT_ENTER_RETRY_AFTER
-                {
-                    let _ = warm.pty.send_key(TerminalKey::Enter);
-                    retried_enter = true;
-                }
-                if prompt_sent_at.elapsed() >= prompt_start_timeout {
-                    let tail = last_non_empty_screen_line(&vis);
-                    let summary = if tail.is_empty() {
-                        "Timed out waiting for agy to start turn after submitting prompt"
-                            .to_owned()
-                    } else {
-                        format!(
-                            "Timed out waiting for agy to start turn after submitting prompt (screen: {tail})"
-                        )
-                    };
-                    Self::report_slot_error_if_needed(ctx, &summary);
-                    cleanup.finish(
-                        make_release_key(&parse_state.observed_sid),
-                        TurnState::Failed,
-                        true,
-                    );
-                    return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
-                }
-            }
-
-            if !warm.pty.is_alive() {
-                // One more check for hook events that may have raced right before child exit
-                if warm.hook_session.event_count() > hook_cursor {
-                    continue;
-                }
-                let drain_deadline = Instant::now() + Duration::from_millis(200);
-                let mut last_gen = warm.pty.screen_generation();
-                while Instant::now() < drain_deadline {
-                    let remaining = drain_deadline.saturating_duration_since(Instant::now());
-                    let (next_gen, _exit, reader_done) =
-                        warm.pty.wait_screen_change(last_gen, remaining);
-                    last_gen = next_gen;
-                    if reader_done {
-                        break;
-                    }
-                }
-                let full = warm.pty.full_text();
-                let vis = warm.pty.visible_text();
-                let screen = if !full.trim().is_empty() { full } else { vis };
-                if is_resume && !parse_state.resume_confirmed && is_session_lost_message(&screen) {
-                    let summary = last_non_empty_screen_line(&screen);
-                    let msg = if summary.is_empty() {
-                        format!("Conversation {bound_sid} not found")
-                    } else {
-                        summary
-                    };
-                    cleanup.finish(make_release_key(&bound_sid), TurnState::SessionLost, true);
-                    return TurnResult::session_lost(msg, ctx.make_binding(&bound_sid));
-                }
-                if is_auth_required_message(&screen) {
-                    let detail = last_non_empty_screen_line(&screen);
-                    let summary = format_auth_failure_summary(&detail, &child_env);
-                    if let Some(slot_id) = ctx.account_slot_id.as_deref() {
-                        ctx.report_slot_balance(build_auth_expired_balance_report(
-                            slot_id, &summary,
-                        ));
-                    }
-                    cleanup.finish(
-                        make_release_key(&parse_state.observed_sid),
-                        TurnState::Failed,
-                        true,
-                    );
-                    return TurnResult::failed(summary, ctx.make_binding(&parse_state.observed_sid));
-                }
-                let tail = last_non_empty_screen_line(&screen);
-                let rc_opt = warm.pty.try_wait().ok().flatten();
-                let summary = if !tail.is_empty() {
-                    tail
-                } else {
-                    format!("agy exited unexpectedly (code {rc_opt:?})")
-                };
-                Self::report_slot_error_if_needed(ctx, &summary);
-                let final_sid = parse_state.observed_sid.clone();
-                cleanup.finish(make_release_key(&final_sid), TurnState::Failed, true);
-                return TurnResult::failed(summary, ctx.make_binding(&final_sid));
-            }
-
-            if let Some(ev) = ctx.poll_control(Some(CONTROL_POLL_TIMEOUT)) {
-                match ev.kind {
-                    chobits_core::ControlKind::Cancel => {
-                        let reason = if ev.instruction.is_empty() {
-                            "Cancelled by server".to_owned()
-                        } else {
-                            ev.instruction
-                        };
-                        let _ = warm.pty.send_key(TerminalKey::Escape);
-                        let wait_deadline = Instant::now() + CANCEL_ESCAPE_TIMEOUT;
-                        while Instant::now() < wait_deadline {
-                            let saw_stop = warm
-                                .hook_session
-                                .events_since(hook_cursor)
-                                .iter()
-                                .any(|h| h.event_name == "Stop");
-                            if saw_stop {
-                                break;
-                            }
-                            if warm.pty.visible_text().to_lowercase().contains("interrupted") {
-                                break;
-                            }
-                            if !warm.pty.is_alive() {
-                                break;
-                            }
-                            thread::sleep(CONTROL_POLL_TIMEOUT);
-                        }
-                        let final_sid = parse_state.observed_sid.clone();
-                        cleanup.finish(make_release_key(&final_sid), TurnState::Cancelled, true);
-                        return TurnResult::cancelled(reason, ctx.make_binding(&final_sid));
-                    }
-                    chobits_core::ControlKind::Steer => {
-                        lock_unpoisoned(&steer_queue).push_back((ev.steer_seq, ev.instruction));
-                    }
-                }
-            }
-        }
-    }
-
     fn execute_turn_pipe(&self, ctx: &TurnContext, opts: &AgyHarnessOptions) -> TurnResult {
         // 1. Non-prompt pre-flight checks strictly BEFORE ctx.enter_running()
         let Some(resolved_bin) = which(&self.agy_bin) else {
@@ -3355,8 +1755,8 @@ impl AgyWorkerAdapter {
             perm_flags.retain(|f| f != "--dangerously-skip-permissions");
         }
         raw_cmd.extend(perm_flags);
-        raw_cmd.extend(opts.args.iter().cloned());
-        raw_cmd.extend(opts.print_only_args.iter().cloned());
+        raw_cmd.extend(opts.acp_args.iter().cloned());
+        raw_cmd.extend(opts.pipe_only_args.iter().cloned());
         if is_resume {
             raw_cmd.push("--conversation".to_owned());
             raw_cmd.push(bound_sid.clone());
@@ -3378,6 +1778,12 @@ impl AgyWorkerAdapter {
         let mut child_env = self.scrubbed_env_for_child(Some(ctx));
         if let Some(ref home) = active_slot_home {
             child_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        }
+        if let Some(home) = active_slot_home
+            .as_deref()
+            .or_else(|| child_env.get("HOME").map(Path::new))
+        {
+            remove_stale_agy_bridge_plugin(home);
         }
         let prompt = ctx.build_prompt();
 
@@ -3871,12 +2277,6 @@ impl AgyWorkerAdapter {
     }
 }
 
-enum StopOutcome {
-    Completed,
-    Cancelled(String),
-    Failed(String),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4073,13 +2473,6 @@ mod tests {
         .unwrap()
         .clone();
         cfg
-    }
-
-    fn pty_test_env(home_dir: &Path) -> HashMap<String, String> {
-        let mut env = HashMap::new();
-        env.insert("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
-        env.insert("HOME".to_owned(), home_dir.to_string_lossy().into_owned());
-        env
     }
 
     fn write_fake_agy(path: &Path, body: &str) -> PathBuf {
@@ -5456,860 +3849,6 @@ print(json.dumps({{
         assert!(parsed.quota_hint.unwrap().contains("Gemini Models (weekly): 5% left"));
     }
 
-    const PY_HOOK_HELPER: &str = r#"
-import json, os, sys, termios, urllib.request
-
-def set_noncanon():
-    fd = sys.stdin.fileno()
-    if os.isatty(fd):
-        attrs = termios.tcgetattr(fd)
-        attrs[3] &= ~(termios.ICANON | termios.ECHO)
-        attrs[6][termios.VMIN] = 1
-        attrs[6][termios.VTIME] = 0
-        termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
-
-def read_prompt(buf):
-    fd = sys.stdin.fileno()
-    ps, pe = b"\x1b[200~", b"\x1b[201~"
-    while True:
-        if ps in buf:
-            si = buf.index(ps)
-            ei = buf.find(pe, si + len(ps))
-            if ei != -1:
-                after = ei + len(pe)
-                for i in range(after, len(buf)):
-                    if buf[i] in (10, 13):
-                        raw = bytes(buf[si + len(ps):ei])
-                        del buf[:i + 1]
-                        return raw.decode("utf-8", "replace")
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            return None
-        buf.extend(chunk)
-
-def post_hook(event_name, payload):
-    url = os.environ["CHOBITS_HOOK_BRIDGE_URL"]
-    body = dict(payload)
-    body["hookEventName"] = event_name
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-"#;
-
-    #[test]
-    fn ensure_agy_bridge_plugin_writes_valid_atomic_schema() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let plugin_dir = ensure_agy_bridge_plugin(&home).unwrap();
-        assert_eq!(
-            plugin_dir,
-            home.join(".gemini/config/plugins/chobits-bridge")
-        );
-
-        let plugin_path = plugin_dir.join("plugin.json");
-        let hooks_path = plugin_dir.join("hooks.json");
-        let plugin: Value = serde_json::from_str(&fs::read_to_string(&plugin_path).unwrap()).unwrap();
-        assert_eq!(plugin, json!({"name": "chobits-bridge"}));
-
-        let hooks: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
-        let spec = hooks["chobits-bridge"].as_object().unwrap();
-
-        for flat_event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
-            let arr = spec[flat_event].as_array().unwrap();
-            assert_eq!(arr.len(), 1, "{flat_event}");
-            assert_eq!(arr[0]["type"], "command");
-            assert_eq!(arr[0]["timeout"], 10);
-            assert!(arr[0]["command"].as_str().is_some_and(|s| !s.is_empty()));
-            assert!(arr[0].get("matcher").is_none());
-        }
-        for grouped_event in ["PreToolUse", "PostToolUse"] {
-            let arr = spec[grouped_event].as_array().unwrap();
-            assert_eq!(arr.len(), 1, "{grouped_event}");
-            assert_eq!(arr[0]["matcher"], "*");
-            let inner = arr[0]["hooks"].as_array().unwrap();
-            assert_eq!(inner.len(), 1);
-            assert_eq!(inner[0]["type"], "command");
-            assert_eq!(inner[0]["timeout"], 10);
-        }
-
-        // Calling again is idempotent (preserves exact bytes & leaves no temp files).
-        let before_hooks = fs::read_to_string(&hooks_path).unwrap();
-        let mtime_before = fs::metadata(&hooks_path).unwrap().modified().unwrap();
-        thread::sleep(Duration::from_millis(20));
-        ensure_agy_bridge_plugin(&home).unwrap();
-        let after_hooks = fs::read_to_string(&hooks_path).unwrap();
-        let mtime_after = fs::metadata(&hooks_path).unwrap().modified().unwrap();
-        assert_eq!(before_hooks, after_hooks);
-        assert_eq!(mtime_before, mtime_after);
-        let names: Vec<String> = fs::read_dir(&plugin_dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names.len(), 2);
-
-        // Transport selector defaults to "pty" and honors config "pipe".
-        let cfg_default = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
-        if std::env::var("CHOBITS_AGY_TRANSPORT").unwrap_or_default().is_empty() {
-            assert_eq!(resolve_agy_transport(&cfg_default), "pty");
-            let cfg_pipe = make_pipe_cfg(tmp.path(), None);
-            assert_eq!(resolve_agy_transport(&cfg_pipe), "pipe");
-        }
-    }
-
-    #[test]
-    fn pty_trust_modal_auto_dismissed_with_enter() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let transcript = root.join("transcript_full.jsonl");
-        let fake = write_fake_agy(
-            &root.join("fake-agy-trust"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-set_noncanon()
-print("Do you trust the contents of this project?", flush=True)
-print("> Yes, I trust this folder", flush=True)
-ch = os.read(sys.stdin.fileno(), 16)
-assert b"\r" in ch or b"\n" in ch, f"expected Enter, got {{ch!r}}"
-print("> \n? for shortcuts", flush=True)
-buf = bytearray()
-prompt = read_prompt(buf)
-assert prompt is not None
-tp = {tp:?}
-with open(tp, "w", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
-    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "trusted-ok"}}) + "\n")
-common = {{"conversationId": "sid-trust-1", "transcriptPath": tp}}
-post_hook("SessionStart", common)
-post_hook("PreInvocation", {{**common, "invocationNum": 0}})
-post_hook("PostInvocation", {{**common, "invocationNum": 0}})
-post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
-"#,
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-
-        let res = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-trust", "", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(res.state, "completed");
-        let st = lock_unpoisoned(&api.state);
-        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "trusted-ok");
-        adapter.shutdown();
-    }
-
-    /// Fake `agy` that never posts a hook, like a cold boot losing the plugin reload race.
-    fn run_hookless_turn(sid: &str, tail: &str) -> Vec<Value> {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        let transcript = agy_transcript_path(&home, "sid-hookless");
-        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        if !sid.is_empty() {
-            fs::write(
-                &transcript,
-                "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"old-history\"}\n",
-            )
-            .unwrap();
-        }
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let fake = write_fake_agy(
-            &root.join("fake-agy-hookless"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-import time
-set_noncanon()
-def screen(body, footer):
-    print("\x1b[2J\x1b[H" + body + "\n> \n" + footer, flush=True)
-def record(**kw):
-    with open({tp:?}, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(kw) + "\n")
-screen("", "? for shortcuts")
-prompt = read_prompt(bytearray())
-record(source="USER_EXPLICIT", type="USER_INPUT", content="<USER_REQUEST>\n" + prompt)
-screen("quoting: esc to cancel", "esc to cancel")
-record(source="MODEL", type="PLANNER_RESPONSE", content="checking", tool_calls=[{{"name": "run_command"}}])
-record(source="MODEL", type="GENERIC", content="tool output")
-time.sleep(1.2)
-{tail}
-time.sleep(30)
-"#,
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-        // Shorter than the turn itself: a busy TUI must not count as "never started".
-        adapter.set_prompt_start_timeout_for_test(Some(Duration::from_millis(1500)));
-        execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-hookless", sid, json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(adapter.warm_pool.len(), 0, "a hookless process must not be reused");
-        adapter.shutdown();
-        let st = lock_unpoisoned(&api.state);
-        st.checkpoints.iter().cloned().collect()
-    }
-
-    const HOOKLESS_ANSWER: &str = r#"record(source="MODEL", type="PLANNER_RESPONSE", content="hookless-answer")
-screen("quoting: esc to cancel\nhookless-answer", "? for shortcuts")"#;
-
-    #[test]
-    fn pty_turn_without_hooks_completes_from_transcript() {
-        let cps = run_hookless_turn("sid-hookless", HOOKLESS_ANSWER);
-        let last = cps.last().unwrap();
-        assert_eq!(last["state"], "completed");
-        assert_eq!(last["final_text"], "hookless-answer");
-        let all = serde_json::to_string(&cps).unwrap();
-        assert!(all.contains("tool output"));
-        assert!(!all.contains("old-history"), "resumed history must not be replayed");
-    }
-
-    #[test]
-    fn pty_new_conversation_without_hooks_is_found_by_prompt() {
-        let cps = run_hookless_turn("", HOOKLESS_ANSWER);
-        let last = cps.last().unwrap();
-        assert_eq!(last["final_text"], "hookless-answer");
-        assert_eq!(last["harness_binding"]["session_id"], "sid-hookless");
-    }
-
-    #[test]
-    fn pty_turn_without_hooks_reports_quota_error() {
-        let cps = run_hookless_turn(
-            "sid-hookless",
-            r#"screen("⚠ You've reached your quota limit. Resets 1:32 PM.", "esc Close")"#,
-        );
-        let last = cps.last().unwrap();
-        assert_eq!(last["state"], "failed");
-        assert_eq!(last["summary"], "You've reached your quota limit. Resets 1:32 PM.");
-    }
-
-    /// Run one turn per prompt against a single fake `agy` whose body is `script`.
-    fn run_scripted_turns(script: &str, prompts: &[&str], tune: impl Fn(&AgyWorkerAdapter)) -> (Vec<Value>, usize) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let transcript = root.join("transcript_full.jsonl");
-        let fake = write_fake_agy(
-            &root.join("fake-agy-scripted"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-import time
-set_noncanon()
-common = {{"conversationId": "sid-scripted", "transcriptPath": {tp:?}}}
-buf = bytearray()
-def screen(body, footer):
-    print("\x1b[2J\x1b[H" + body + "\n> \n" + footer, flush=True)
-def record(**kw):
-    with open({tp:?}, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(kw) + "\n")
-def user(prompt):
-    record(source="USER_EXPLICIT", type="USER_INPUT", content=prompt)
-def begin():
-    post_hook("PreInvocation", {{**common, "invocationNum": 0}})
-def answer(text, idle=True):
-    record(source="MODEL", type="PLANNER_RESPONSE", content=text)
-    post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": idle, "error": ""}})
-screen("", "? for shortcuts")
-{script}
-time.sleep(30)
-"#,
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-        tune(&adapter);
-        let mut sid = "";
-        let mut last = Vec::new();
-        for prompt in prompts {
-            api.clear();
-            execute_claimed_attempt(
-                &cfg,
-                Arc::clone(&api),
-                default_turn(prompt, sid, json!({})),
-                Arc::clone(&adapter),
-                None,
-                None,
-                Duration::from_millis(20),
-                CheckpointerOptions::default(),
-            )
-            .unwrap()
-            .unwrap();
-            last.push(lock_unpoisoned(&api.state).checkpoints.last().unwrap().clone());
-            sid = "sid-scripted";
-        }
-        let pooled = adapter.warm_pool.len();
-        adapter.shutdown();
-        (last, pooled)
-    }
-
-    #[test]
-    fn pty_turn_stays_open_until_background_tasks_finish() {
-        let (last, pooled) = run_scripted_turns(
-            r#"user(read_prompt(buf))
-begin()
-answer("still simulating", idle=False)
-time.sleep(1)
-record(source="SYSTEM", type="SYSTEM_MESSAGE", content="Background command finished")
-begin()
-answer("simulation result")"#,
-            &["a-bg"],
-            |_| {},
-        );
-        assert_eq!(last[0]["state"], "completed");
-        assert_eq!(last[0]["final_text"], "simulation result");
-        assert_eq!(pooled, 1);
-    }
-
-    #[test]
-    fn pty_turn_with_endless_background_task_ends_and_keeps_the_process() {
-        let (last, pooled) = run_scripted_turns(
-            r#"user(read_prompt(buf))
-begin()
-answer("dev server is up", idle=False)"#,
-            &["a-server"],
-            |adapter| {
-                *lock_unpoisoned(&adapter.background_silence_override) = Some(Duration::from_millis(300));
-            },
-        );
-        assert_eq!(last[0]["state"], "completed");
-        assert_eq!(last[0]["final_text"], "dev server is up");
-        assert_eq!(pooled, 1);
-    }
-
-    #[test]
-    fn pty_prompt_queued_behind_a_self_started_run_is_answered() {
-        let (last, pooled) = run_scripted_turns(
-            r#"user(read_prompt(buf))
-begin()
-answer("first answer")
-begin()
-screen("", "esc to cancel")
-prompt = read_prompt(buf)
-time.sleep(1)
-screen("queued", "? for shortcuts")
-time.sleep(4)
-answer("self-started run")
-time.sleep(0.5)
-user(prompt)
-begin()
-answer("second answer")"#,
-            &["a-queue-1", "a-queue-2"],
-            |adapter| adapter.set_prompt_start_timeout_for_test(Some(Duration::from_secs(2))),
-        );
-        assert_eq!(last[0]["final_text"], "first answer");
-        assert_eq!(last[1]["state"], "completed");
-        assert_eq!(last[1]["final_text"], "second answer");
-        assert_eq!(pooled, 1, "the busy process must survive");
-    }
-
-    #[test]
-    fn pty_lazy_session_start_and_warm_pool_reuse() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let spawn_log = root.join("spawns.log");
-        let transcript = root.join("transcript_full.jsonl");
-        let fake = write_fake_agy(
-            &root.join("fake-agy-warm"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-with open({spawn_log:?}, "a", encoding="utf-8") as sf:
-    sf.write(str(os.getpid()) + "\n")
-set_noncanon()
-print("> \n? for shortcuts", flush=True)
-buf = bytearray()
-tp = {tp:?}
-turn = 0
-while True:
-    prompt = read_prompt(buf)
-    if prompt is None:
-        break
-    turn += 1
-    common = {{"conversationId": "sid-warm-1", "transcriptPath": tp}}
-    with open(tp, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
-        fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": f"warm-reply-{{turn}}"}}) + "\n")
-    if turn == 1:
-        post_hook("SessionStart", common)
-    post_hook("PreInvocation", {{**common, "invocationNum": 0}})
-    post_hook("PostInvocation", {{**common, "invocationNum": 0}})
-    post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
-    print("\n> \n? for shortcuts", flush=True)
-"#,
-                spawn_log = spawn_log.to_string_lossy(),
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-
-        // Turn 1: cold boot (no session_id yet) -> binds sid-warm-1 and returns warm PTY to pool.
-        let r1 = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-warm-1", "", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(r1.state, "completed");
-        assert_eq!(adapter.warm_pool.len(), 1);
-        {
-            let st = lock_unpoisoned(&api.state);
-            assert_eq!(st.checkpoints.last().unwrap()["final_text"], "warm-reply-1");
-            assert_eq!(
-                st.checkpoints.last().unwrap()["harness_binding"]["session_id"],
-                "sid-warm-1"
-            );
-        }
-
-        // Turn 2: same session_id -> reuses warm PTY (still 1 spawn!).
-        api.clear();
-        let r2 = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-warm-2", "sid-warm-1", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(r2.state, "completed");
-        {
-            let st = lock_unpoisoned(&api.state);
-            assert_eq!(st.checkpoints.last().unwrap()["final_text"], "warm-reply-2");
-        }
-
-        let spawns: Vec<String> = fs::read_to_string(&spawn_log)
-            .unwrap()
-            .lines()
-            .map(ToOwned::to_owned)
-            .collect();
-        assert_eq!(spawns.len(), 1, "expected 1 spawn for 2 turns, got {spawns:?}");
-        adapter.shutdown();
-    }
-
-    #[test]
-    fn pty_post_invocation_closes_pending_tool_without_post_tool_use() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let transcript = root.join("transcript_full.jsonl");
-        let fake = write_fake_agy(
-            &root.join("fake-agy-tool-close"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-import time
-set_noncanon()
-print("> \n? for shortcuts", flush=True)
-buf = bytearray()
-prompt = read_prompt(buf)
-tp = {tp:?}
-with open(tp, "w", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
-    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "tool-closed-ok"}}) + "\n")
-common = {{"conversationId": "sid-tool-1", "transcriptPath": tp}}
-post_hook("SessionStart", common)
-post_hook("PreInvocation", {{**common, "invocationNum": 0}})
-post_hook("PreToolUse", {{**common, "stepIdx": 1, "toolCall": {{"id": "tc-42", "name": "run_command", "args": {{"CommandLine": "cargo check"}}}}}})
-time.sleep(0.05)
-# Intentionally omit PostToolUse.
-post_hook("PostInvocation", {{**common, "invocationNum": 0}})
-post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
-"#,
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-
-        let res = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-tool-close", "", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(res.state, "completed");
-
-        let st = lock_unpoisoned(&api.state);
-        let all_status: Vec<&Value> = st
-            .checkpoints
-            .iter()
-            .filter_map(|cp| cp.get("status_events").and_then(Value::as_array))
-            .flatten()
-            .collect();
-        let saw_running = all_status
-            .iter()
-            .any(|ev| ev["id"] == "tc-42" && ev["status"] == "running" && ev["label"] == "run_command");
-        let done_ev = all_status
-            .iter()
-            .find(|ev| ev["id"] == "tc-42" && ev["status"] == "done" && ev["label"] == "run_command");
-        assert!(saw_running, "expected running tool event: {all_status:?}");
-        let done_ev = done_ev.expect("expected PostInvocation to close tool as done");
-        let dur = done_ev
-            .get("durationMs")
-            .or_else(|| done_ev.get("duration_ms"))
-            .and_then(Value::as_u64);
-        assert!(dur.is_some(), "expected durationMs on done tool event: {done_ev}");
-        adapter.shutdown();
-    }
-
-    #[test]
-    fn pty_transcript_extracts_final_text_and_thinking_status() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let transcript = root.join("transcript_full.jsonl");
-        let fake = write_fake_agy(
-            &root.join("fake-agy-transcript"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-set_noncanon()
-print("> \n? for shortcuts", flush=True)
-buf = bytearray()
-prompt = read_prompt(buf)
-tp = {tp:?}
-with open(tp, "w", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
-    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "thinking": "Inspecting cache lock", "content": "intermediate text", "tool_calls": [{{"id": "t1", "name": "read_file", "args": {{"Path": "lib.rs"}}}}]}}) + "\n")
-    fh.write(json.dumps({{"type": "GENERIC", "content": "file contents"}}) + "\n")
-    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "thinking": "Formulating final answer", "content": "REAL FINAL RESPONSE"}}) + "\n")
-common = {{"conversationId": "sid-tr-1", "transcriptPath": tp}}
-post_hook("SessionStart", common)
-post_hook("PreInvocation", {{**common, "invocationNum": 0}})
-post_hook("PostInvocation", {{**common, "invocationNum": 0}})
-post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
-"#,
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-
-        let res = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-tr", "", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(res.state, "completed");
-
-        let st = lock_unpoisoned(&api.state);
-        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "REAL FINAL RESPONSE");
-        let thoughts: Vec<&str> = st
-            .checkpoints
-            .iter()
-            .filter_map(|cp| cp.get("status_events").and_then(Value::as_array))
-            .flatten()
-            .filter(|ev| ev["kind"] == "thought")
-            .filter_map(|ev| ev["detail"].as_str())
-            .collect();
-        assert!(thoughts.contains(&"Inspecting cache lock"), "{thoughts:?}");
-        assert!(thoughts.contains(&"Formulating final answer"), "{thoughts:?}");
-        adapter.shutdown();
-    }
-
-    #[test]
-    fn pty_session_lost_on_resume_emits_zero_frames() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let fake = write_fake_agy(
-            &root.join("fake-agy-pty-lost"),
-            r#"import sys
-print("Error: conversation agy-sid-001 not found", flush=True)
-sys.exit(1)
-"#,
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-
-        let res = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-pty-lost", "agy-sid-001", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(res.state, "session_lost");
-        assert_eq!(adapter.warm_pool.len(), 0);
-        let st = lock_unpoisoned(&api.state);
-        let total_frames: usize = st
-            .checkpoints
-            .iter()
-            .filter_map(|cp| cp.get("raw_frames").and_then(Value::as_array))
-            .map(Vec::len)
-            .sum();
-        assert_eq!(total_frames, 0);
-        assert_eq!(st.checkpoints.last().unwrap()["lost_session_id"], "agy-sid-001");
-        adapter.shutdown();
-    }
-
-    #[test]
-    fn pty_steer_injected_via_pre_invocation_and_acked() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        {
-            let mut st = lock_unpoisoned(&api.state);
-            st.steer_on_seq = Some((
-                0,
-                TurnSteerDirective {
-                    steer_seq: 7,
-                    id: "steer-7".to_owned(),
-                    instruction: "Please also run unit tests".to_owned(),
-                    requested_by: "tester".to_owned(),
-                    created_at: "2026-12-24T00:00:00Z".to_owned(),
-                },
-            ));
-        }
-        let transcript = root.join("transcript_full.jsonl");
-        let fake = write_fake_agy(
-            &root.join("fake-agy-steer"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-import time
-set_noncanon()
-print("> \n? for shortcuts", flush=True)
-buf = bytearray()
-prompt = read_prompt(buf)
-tp = {tp:?}
-common = {{"conversationId": "sid-steer-1", "transcriptPath": tp}}
-post_hook("SessionStart", common)
-# Allow the worker loop to poll the steer queued on seq=0 before PreInvocation.
-time.sleep(0.25)
-resp = post_hook("PreInvocation", {{**common, "invocationNum": 0}})
-steps = resp.get("injectSteps", [])
-injected = steps[0]["userMessage"] if steps else "NONE"
-with open(tp, "w", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
-    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": f"steered:{{injected}}"}}) + "\n")
-post_hook("PostInvocation", {{**common, "invocationNum": 0}})
-post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
-"#,
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-
-        let res = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-steer", "", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(res.state, "completed");
-
-        let st = lock_unpoisoned(&api.state);
-        assert_eq!(
-            st.checkpoints.last().unwrap()["final_text"],
-            "steered:Please also run unit tests"
-        );
-        assert!(
-            st.acked_steer_seqs.contains(&7),
-            "expected steer_seq 7 to be acked, got {:?}",
-            st.acked_steer_seqs
-        );
-        adapter.shutdown();
-    }
-
-    #[test]
-    fn pty_escape_cancel_closes_pty_without_pooling() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        {
-            let mut st = lock_unpoisoned(&api.state);
-            st.cancel_on_seq = Some(1);
-            st.cancel_reason = "User hit Escape".to_owned();
-        }
-        let pid_file = root.join("pty-cancel.pid");
-        let esc_file = root.join("pty-saw-esc.txt");
-        let transcript = root.join("transcript_full.jsonl");
-        let fake = write_fake_agy(
-            &root.join("fake-agy-esc"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-import select
-set_noncanon()
-open({pid_file:?}, "w").write(str(os.getpid()))
-print("> \n? for shortcuts", flush=True)
-buf = bytearray()
-prompt = read_prompt(buf)
-tp = {tp:?}
-common = {{"conversationId": "sid-esc-1", "transcriptPath": tp}}
-post_hook("SessionStart", common)
-post_hook("PreInvocation", {{**common, "invocationNum": 0}})
-fd = sys.stdin.fileno()
-while True:
-    r, _, _ = select.select([fd], [], [], 0.05)
-    if r:
-        data = os.read(fd, 64)
-        if b"\x1b" in data:
-            open({esc_file:?}, "w").write("esc")
-            print("Interrupted \u00b7 What should Antigravity CLI do instead?", flush=True)
-            select.select([], [], [], 5.0)
-"#,
-                pid_file = pid_file.to_string_lossy(),
-                esc_file = esc_file.to_string_lossy(),
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-
-        let res = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-esc", "", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(res.state, "cancelled");
-        assert!(esc_file.exists(), "expected Escape byte to reach PTY child");
-        assert_eq!(adapter.warm_pool.len(), 0, "cancelled PTY must not be pooled");
-        let pid: i64 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        wait_pids_dead(&[pid], Duration::from_secs(2));
-        adapter.shutdown();
-    }
-
-    #[test]
-    fn agy_pre_tool_use_decision_respects_permission_tier() {
-        let mutating = json!({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command"}});
-        let read_only = json!({"hookEventName": "PreToolUse", "toolCall": {"name": "read_file"}});
-
-        assert_eq!(
-            agy_pre_tool_use_decision("workspace-write", &mutating),
-            json!({"decision": "allow"})
-        );
-        assert_eq!(
-            agy_pre_tool_use_decision("full-access", &mutating),
-            json!({"decision": "allow"})
-        );
-        assert_eq!(
-            agy_pre_tool_use_decision("read-only", &read_only),
-            json!({"decision": "allow"})
-        );
-        let denied = agy_pre_tool_use_decision("read-only", &mutating);
-        assert_eq!(denied["decision"], "deny");
-        assert!(denied["reason"].as_str().unwrap_or("").contains("read-only"));
-
-        let alt_mut = json!({"hookEventName": "PreToolUse", "tool_call": {"name": "edit_file"}});
-        assert_eq!(agy_pre_tool_use_decision("read-only", &alt_mut)["decision"], "deny");
-    }
-
-    #[test]
-    fn adapter_shutdown_and_drop_cleanup_staged_host_plugin_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = make_cfg(tmp.path(), None);
-
-        // Verify shutdown() cleans up tracked host plugin dir.
-        let home1 = tmp.path().join("host-home-1");
-        let plugin_dir1 = ensure_agy_bridge_plugin(&home1).unwrap();
-        assert!(plugin_dir1.exists());
-        let adapter1 = AgyWorkerAdapter::new(cfg.clone(), "agy");
-        lock_unpoisoned(&adapter1.staged_host_plugin_dirs).insert(plugin_dir1.clone());
-        adapter1.shutdown();
-        assert!(!plugin_dir1.exists(), "shutdown() must remove staged host plugin dir");
-
-        // Verify Drop cleans up tracked host plugin dir.
-        let home2 = tmp.path().join("host-home-2");
-        let plugin_dir2 = ensure_agy_bridge_plugin(&home2).unwrap();
-        assert!(plugin_dir2.exists());
-        {
-            let adapter2 = AgyWorkerAdapter::new(cfg, "agy");
-            lock_unpoisoned(&adapter2.staged_host_plugin_dirs).insert(plugin_dir2.clone());
-        }
-        assert!(!plugin_dir2.exists(), "Drop must remove staged host plugin dir");
-    }
-
     #[test]
     fn parse_agy_models_groups_family_efforts_and_omits_effort_for_orchestrators() {
         let raw = r#"{"status":"SUCCESS","command":{"name":"models","data":{"models":[{"id":"gemini-4-neon-high","label":"Gemini Neon (High)"},{"id":"gemini-4-neon-xhigh","label":"Gemini Neon (XHigh)"},{"id":"gemini-4-neon-medium","label":"Gemini Neon (Medium)"},{"id":"gemini-4-neon-low","label":"Gemini Neon (Low)"},{"id":"claude-opus-5-5-low","label":"Claude Opus 5.5 (Low)"},{"id":"claude-opus-5-5-medium","label":"Claude Opus 5.5 (Medium)"},{"id":"claude-opus-5-5-high","label":"Claude Opus 5.5 (High)"},{"id":"gemini-pro-orchestrator-neon","label":"Orchestrator (Neon)"},{"id":"gemini-pro-orchestrator","label":"Orchestrator (Carbon)"}]}}}"#;
@@ -6333,254 +3872,6 @@ while True:
         let single_models = parse_agy_models_output(single);
         assert_eq!(single_models.len(), 1);
         assert_eq!(single_models[0].reasoning_efforts, vec!["high"]);
-    }
-
-    #[test]
-    fn has_agy_focused_button_tolerates_multiple_spaces_and_checks_boundaries() {
-        assert!(has_agy_focused_button("> done", "done"));
-        assert!(has_agy_focused_button("[previous]    >  done ", "done"));
-        assert!(has_agy_focused_button(">\tprevious", "previous"));
-        assert!(has_agy_focused_button("  >  previous ", "previous"));
-        assert!(!has_agy_focused_button(">done", "done"));
-        assert!(!has_agy_focused_button("> done-more", "done"));
-        assert!(!has_agy_focused_button("[previous] [done]", "done"));
-    }
-
-    #[test]
-    fn agy_prompt_ready_rejects_onboarding_and_status_bar_false_positives() {
-        assert!(!is_agy_prompt_ready(
-            "Welcome to Antigravity CLI!\nChoose your color scheme:\n> terminal\n[Next]\n↑/↓ Navigate · enter Confirm\nauto · Gemini Neon · high",
-            false
-        ));
-        assert!(!is_agy_prompt_ready(
-            "Terms of Service & Data Use\n> [x] Yes, I agree to help improve Antigravity CLI\n[Previous] [Done]\n↑/↓ Navigate · enter Toggle\nauto · Gemini Neon · high",
-            false
-        ));
-        assert!(!is_agy_prompt_ready(
-            "Select login method:\n> 1. Continue with Google\n2. Use enterprise SSO\n↑/↓ Navigate · enter Select",
-            false
-        ));
-        assert!(!is_agy_prompt_ready(
-            "Do you trust the contents of this project?\n> Yes, I trust this folder\nNo, exit\n↑/↓ Navigate · enter Confirm",
-            true
-        ));
-        assert!(is_agy_prompt_ready(
-            "────────────────────────────────\n> \n────────────────────────────────\n? for shortcuts\nauto · Gemini Neon · high",
-            false
-        ));
-        assert!(is_agy_prompt_ready("> \n? for shortcuts", true));
-    }
-
-    #[test]
-    fn pty_onboarding_color_scheme_tos_and_trust_modals_never_toggle_agree() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let transcript = root.join("transcript_full.jsonl");
-        let events_log = root.join("modal_keys.log");
-        let fake = write_fake_agy(
-            &root.join("fake-agy-onboarding"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-def clear():
-    sys.stdout.write("\x1b[2J\x1b[H")
-    sys.stdout.flush()
-
-def log_key(label, data):
-    with open({events_log:?}, "a", encoding="utf-8") as lf:
-        lf.write(f"{{label}}:{{data!r}}\n")
-
-set_noncanon()
-clear()
-print("Welcome to Antigravity CLI!\r\nChoose your color scheme:\r\n> terminal\r\n[Next]\r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
-k1 = os.read(sys.stdin.fileno(), 64)
-log_key("color", k1)
-assert b"\x1b[200~" not in k1, f"prompt pasted on color scheme modal: {{k1!r}}"
-assert b"\r" in k1 or b"\n" in k1, f"expected Enter on color scheme modal, got {{k1!r}}"
-
-clear()
-print("Terms of Service & Data Use\r\n> [x] Yes, I agree to help improve Antigravity CLI\r\n[Previous] [Done]\r\n↑/↓ Navigate · enter Toggle\r\nauto · Gemini Neon · high", flush=True)
-k2 = os.read(sys.stdin.fileno(), 64)
-log_key("tos_checkbox", k2)
-assert b"\r" not in k2 and b"\n" not in k2, f"MUST NEVER press Enter on TOS checkbox! got {{k2!r}}"
-assert b"\x1b[B" in k2, f"expected Down arrow on TOS checkbox, got {{k2!r}}"
-
-clear()
-print("Terms of Service & Data Use\r\n[x] Yes, I agree to help improve Antigravity CLI\r\n>  Previous \r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
-k3 = os.read(sys.stdin.fileno(), 64)
-log_key("tos_prev", k3)
-assert b"\x1b[C" in k3, f"expected Right arrow on Previous button, got {{k3!r}}"
-
-clear()
-print("Terms of Service & Data Use\r\n[x] Yes, I agree to help improve Antigravity CLI\r\n  [Previous]    >  Done \r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
-k4 = os.read(sys.stdin.fileno(), 64)
-log_key("tos_done", k4)
-assert b"\r" in k4 or b"\n" in k4, f"expected Enter on Done button, got {{k4!r}}"
-
-clear()
-print("Do you trust the contents of this project?\r\n> Yes, I trust this folder\r\n  No, exit\r\n↑/↓ Navigate · enter Confirm\r\nauto · Gemini Neon · high", flush=True)
-k5 = os.read(sys.stdin.fileno(), 64)
-log_key("trust", k5)
-assert b"\r" in k5 or b"\n" in k5, f"expected Enter on trust modal, got {{k5!r}}"
-
-clear()
-print("> \r\n? for shortcuts\r\nauto · Gemini Neon · high", flush=True)
-buf = bytearray()
-prompt = read_prompt(buf)
-assert prompt is not None
-tp = {tp:?}
-with open(tp, "w", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
-    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "onboarded-ok"}}) + "\n")
-common = {{"conversationId": "sid-onboard-1", "transcriptPath": tp}}
-post_hook("SessionStart", common)
-post_hook("PreInvocation", {{**common, "invocationNum": 0}})
-post_hook("PostInvocation", {{**common, "invocationNum": 0}})
-post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
-"#,
-                events_log = events_log.to_string_lossy(),
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-
-        let res = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-onboard", "", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(res.state, "completed", "key_log={:?}", fs::read_to_string(&events_log));
-        let st = lock_unpoisoned(&api.state);
-        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "onboarded-ok");
-        adapter.shutdown();
-    }
-
-    #[test]
-    fn pty_trust_modal_with_no_exit_selected_first() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let transcript = root.join("transcript_full.jsonl");
-        let fake = write_fake_agy(
-            &root.join("fake-agy-trust-no-first"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-def clear():
-    sys.stdout.write("\x1b[2J\x1b[H")
-    sys.stdout.flush()
-
-set_noncanon()
-clear()
-print("Do you trust the contents of this project?\r\n> No, exit\r\n  Yes, I trust this folder\r\n↑/↓ Navigate · enter Confirm", flush=True)
-keys = b""
-while b"\r" not in keys and b"\n" not in keys:
-    keys += os.read(sys.stdin.fileno(), 64)
-assert b"\x1b[B" in keys, f"expected Down before Enter when No is selected first, got {{keys!r}}"
-clear()
-print("> \r\n? for shortcuts", flush=True)
-buf = bytearray()
-prompt = read_prompt(buf)
-assert prompt is not None
-tp = {tp:?}
-with open(tp, "w", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"type": "USER_INPUT", "content": prompt}}) + "\n")
-    fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "content": "trust-moved-ok"}}) + "\n")
-common = {{"conversationId": "sid-trust-no-1", "transcriptPath": tp}}
-post_hook("SessionStart", common)
-post_hook("PreInvocation", {{**common, "invocationNum": 0}})
-post_hook("PostInvocation", {{**common, "invocationNum": 0}})
-post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "error": ""}})
-"#,
-                tp = transcript.to_string_lossy(),
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-
-        let res = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-trust-no", "", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(res.state, "completed");
-        let st = lock_unpoisoned(&api.state);
-        assert_eq!(st.checkpoints.last().unwrap()["final_text"], "trust-moved-ok");
-        adapter.shutdown();
-    }
-
-    #[test]
-    fn pty_prompt_start_timeout_fails_with_screen_context() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let home = root.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let cfg = make_cfg(root, None);
-        let api = MockWorkerApi::new();
-        let fake = write_fake_agy(
-            &root.join("fake-agy-hang"),
-            &format!(
-                r#"{PY_HOOK_HELPER}
-import time
-set_noncanon()
-print("> \r\n? for shortcuts\r\nSTUCK_BANNER_LINE", flush=True)
-buf = bytearray()
-_ = read_prompt(buf)
-time.sleep(10)
-"#
-            ),
-        );
-        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
-        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
-        adapter.set_prompt_start_timeout_for_test(Some(Duration::from_millis(300)));
-
-        let res = execute_claimed_attempt(
-            &cfg,
-            Arc::clone(&api),
-            default_turn("a-hang", "", json!({})),
-            Arc::clone(&adapter),
-            None,
-            None,
-            Duration::from_millis(20),
-            CheckpointerOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(res.state, "failed");
-        let st = lock_unpoisoned(&api.state);
-        let summary = st.checkpoints.last().unwrap()["summary"]
-            .as_str()
-            .unwrap_or("");
-        assert!(
-            summary.contains("Timed out waiting for agy to start turn"),
-            "unexpected summary: {summary}"
-        );
-        assert!(
-            summary.contains("STUCK_BANNER_LINE"),
-            "expected screen context in summary: {summary}"
-        );
-        assert_eq!(adapter.warm_pool.len(), 0);
-        adapter.shutdown();
     }
 
     #[test]
@@ -6708,5 +3999,1004 @@ print(json.dumps({{
         let prompt = seen["prompt"].as_str().unwrap();
         assert!(prompt.starts_with("AGY_PRE\n\n"));
         assert!(prompt.ends_with("\n\nAGY_SUF"));
+    }
+
+    #[test]
+    fn acp_transport_helpers_and_stale_plugin_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_default = WorkerConfig::test_default("agy", "http://127.0.0.1:8787");
+        if std::env::var("CHOBITS_AGY_TRANSPORT")
+            .unwrap_or_default()
+            .is_empty()
+        {
+            assert_eq!(resolve_agy_transport(&cfg_default), "acp");
+            let cfg_pipe = make_pipe_cfg(tmp.path(), None);
+            assert_eq!(resolve_agy_transport(&cfg_pipe), "pipe");
+        }
+
+        assert_eq!(acp_mode_for_permission("full-access", false), "auto");
+        assert_eq!(acp_mode_for_permission("workspace-write", false), "accept-edits");
+        assert_eq!(acp_mode_for_permission("read-only", false), "plan");
+        assert_eq!(acp_mode_for_permission("full-access", true), "default");
+        assert_eq!(acp_mode_for_permission("workspace-write", true), "default");
+        assert_eq!(acp_mode_for_permission("read-only", true), "plan");
+
+        let opts = vec![
+            json!({"optionId": "allow", "name": "Allow", "kind": "allow_once"}),
+            json!({"optionId": "deny", "name": "Deny", "kind": "reject_once"}),
+        ];
+        assert_eq!(
+            choose_acp_permission_option(&opts, true).as_deref(),
+            Some("allow")
+        );
+        assert_eq!(
+            choose_acp_permission_option(&opts, false).as_deref(),
+            Some("deny")
+        );
+
+        assert_eq!(
+            is_acp_quota_banner(
+                "\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 1h54m25s.\n"
+            )
+            .as_deref(),
+            Some("Individual quota reached. Please upgrade your subscription. Resets in 1h54m25s.")
+        );
+        assert!(is_acp_quota_banner("Here is how to fix quota reached errors.").is_none());
+
+        // Stale chobits-bridge plugin is removed while unrelated plugins remain intact.
+        let home = tmp.path().join("home");
+        let stale = home.join(".gemini/config/plugins/chobits-bridge");
+        let other = home.join(".gemini/config/plugins/user-plugin");
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(stale.join("hooks.json"), "{}").unwrap();
+        fs::write(other.join("plugin.json"), "{}").unwrap();
+        remove_stale_agy_bridge_plugin(&home);
+        assert!(!stale.exists(), "stale chobits-bridge dir must be removed");
+        assert!(other.exists(), "unrelated plugins must be preserved");
+    }
+
+    fn acp_test_env(home: &Path) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        env.insert("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        env
+    }
+
+    #[test]
+    fn acp_session_new_tool_thought_usage_and_warm_pool_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let log_path = root.join("acp-events.jsonl");
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp"),
+            &format!(
+                r#"
+import json, os, sys
+
+log_path = {log_path:?}
+def record(entry):
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+record({{"spawn_pid": os.getpid(), "args": sys.argv[1:]}})
+turn = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    record({{"pid": os.getpid(), "method": method, "params": params}})
+
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-sid-1"}}}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        turn += 1
+        sid = params["sessionId"]
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_thought_chunk", "messageId": f"t-{{turn}}", "content": {{"type": "text", "text": "Analyzing workspace"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": f"call-{{turn}}", "name": "run_command", "args": {{"CommandLine": "ls -la"}}, "status": "in_progress"}}
+        }}}})
+        # Duplicate pending/in_progress transitions must not emit duplicate running events.
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "tool_call_update", "toolCallId": f"call-{{turn}}", "name": "run_command", "status": "pending"}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "tool_call_update", "toolCallId": f"call-{{turn}}", "name": "run_command", "status": "completed"}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{
+                "sessionUpdate": "usage_update",
+                "used": 12000,
+                "size": 1048576,
+                "_meta": {{"antigravity": {{"turnUsage": {{
+                    "inputTokens": 1000, "outputTokens": 50,
+                    "cachedReadTokens": 400, "cachedWriteTokens": 0,
+                    "thoughtTokens": 25, "totalTokens": 1450
+                }}}}}}
+            }}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_message_chunk", "messageId": "step-1", "content": {{"type": "text", "text": f"part1-{{turn}}"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid,
+            "update": {{"sessionUpdate": "agent_message_chunk", "messageId": "step-2", "content": {{"type": "text", "text": f"part2-{{turn}}"}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{
+            "stopReason": "end_turn",
+            "usage": {{"inputTokens": 1200, "outputTokens": 80, "cachedReadTokens": 500, "cachedWriteTokens": 0, "thoughtTokens": 30}}
+        }}}})
+"#,
+                log_path = log_path.to_string_lossy()
+            ),
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+
+        let turn1 = default_turn(
+            "a-acp-1",
+            "",
+            json!({
+                "permission": "full-access",
+                "model": "gemini-4-neon-low",
+                "reasoning_effort": "low"
+            }),
+        );
+        let res1 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn1,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res1.state, "completed");
+        assert_eq!(adapter.warm_pool.len(), 1);
+
+        let cps1 = lock_unpoisoned(&api.state).checkpoints.clone();
+        let last1 = cps1.last().unwrap();
+        assert_eq!(last1["final_text"], "part1-1\n\npart2-1");
+        assert_eq!(last1["harness_binding"]["session_id"], "acp-sid-1");
+        let usage = cps1
+            .iter()
+            .rev()
+            .find_map(|cp| cp.get("usage").filter(|u| u.is_object()))
+            .expect("expected usage payload in checkpoints");
+        assert_eq!(usage["inputTokens"], 1200);
+        assert_eq!(usage["cachedInputTokens"], 500);
+        assert_eq!(usage["outputTokens"], 80);
+        assert_eq!(usage["reasoningTokens"], 30);
+        assert_eq!(usage["contextUsedTokens"], 12000);
+        assert_eq!(usage["contextLimitTokens"], 1048576);
+
+        let status_events: Vec<&Value> = cps1
+            .iter()
+            .filter_map(|cp| cp.get("status_events").and_then(Value::as_array))
+            .flatten()
+            .collect();
+        assert!(
+            status_events
+                .iter()
+                .any(|e| e["kind"] == "thought" && e["detail"] == "Analyzing workspace")
+        );
+        let running_tool_count = status_events
+            .iter()
+            .filter(|e| e["kind"] == "tool" && e["status"] == "running" && e["label"] == "run_command")
+            .count();
+        assert_eq!(running_tool_count, 1);
+        assert!(status_events.iter().any(|e| {
+            e["kind"] == "tool"
+                && e["status"] == "done"
+                && e["label"] == "run_command"
+                && e["detail"] == "ls -la"
+                && e["durationMs"].is_u64()
+        }));
+
+        // Turn 2 on the same bound session reuses the warm ACP child without re-initializing.
+        api.clear();
+        let turn2 = default_turn(
+            "a-acp-2",
+            "acp-sid-1",
+            json!({
+                "permission": "full-access",
+                "model": "gemini-4-neon-low",
+                "reasoning_effort": "low"
+            }),
+        );
+        let res2 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn2,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res2.state, "completed");
+        let last2 = lock_unpoisoned(&api.state).checkpoints.last().unwrap().clone();
+        assert_eq!(last2["final_text"], "part1-2\n\npart2-2");
+        assert_eq!(adapter.warm_pool.len(), 1);
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let spawns: Vec<&Value> = entries.iter().filter(|e| e.get("spawn_pid").is_some()).collect();
+        assert_eq!(spawns.len(), 1, "warm ACP process must be reused: {entries:?}");
+        let args: Vec<&str> = spawns[0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(args, vec!["acp", "--dangerously-skip-permissions"]);
+        assert_eq!(
+            entries.iter().filter(|e| e["method"] == "initialize").count(),
+            1
+        );
+        assert_eq!(
+            entries.iter().filter(|e| e["method"] == "session/set_mode").count(),
+            1
+        );
+        assert_eq!(
+            entries.iter().filter(|e| e["method"] == "session/set_model").count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e["method"] == "session/set_config_option")
+                .count(),
+            1
+        );
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_background_task_and_mid_turn_steer_stay_open_and_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        {
+            let mut st = lock_unpoisoned(&api.state);
+            st.steer_on_seq = Some((
+                1,
+                TurnSteerDirective {
+                    id: "st-7".to_owned(),
+                    steer_seq: 7,
+                    instruction: "what is 6*7?".to_owned(),
+                    requested_by: "user@site".to_owned(),
+                    created_at: "2026-12-25T16:55:00Z".to_owned(),
+                },
+            ));
+        }
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp-steer"),
+            r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+primary_id = None
+sid = "acp-bg-1"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        if primary_id is None:
+            primary_id = req_id
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-1", "name": "run_command", "args": {"CommandLine": "sleep 1"}, "status": "in_progress"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-1", "content": {"type": "text", "text": "started"}}
+            }})
+            # Keep turn open waiting for steer prompt before finishing background task.
+        else:
+            # Steer arrived while background task is still running.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-2", "content": {"type": "text", "text": "42"}}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "bg-1", "name": "run_command", "status": "completed"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m-3", "content": {"type": "text", "text": "\n\nBG-OK"}}
+            }})
+            # Mirror empirical agy 1.6.4 behavior: both prompt results return together at the end.
+            send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 400, "outputTokens": 20, "cachedReadTokens": 100, "thoughtTokens": 5}
+            }})
+            send({"jsonrpc": "2.0", "id": primary_id, "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1000, "outputTokens": 40, "cachedReadTokens": 300, "thoughtTokens": 10}
+            }})
+            primary_id = None
+"#,
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-steer", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "completed");
+        let st = lock_unpoisoned(&api.state);
+        let last = st.checkpoints.last().unwrap();
+        assert_eq!(last["final_text"], "started\n\n42\n\nBG-OK");
+        let usage = st
+            .checkpoints
+            .iter()
+            .rev()
+            .find_map(|cp| cp.get("usage").filter(|u| u.is_object()))
+            .expect("expected usage payload in checkpoints");
+        assert_eq!(usage["inputTokens"], 1400);
+        assert_eq!(usage["outputTokens"], 60);
+        assert_eq!(usage["cachedInputTokens"], 400);
+        assert_eq!(usage["reasoningTokens"], 15);
+        assert!(
+            st.checkpoints
+                .iter()
+                .any(|cp| cp.get("acked_steer_seq").and_then(Value::as_u64) == Some(7)),
+            "steer seq 7 must be acknowledged"
+        );
+        assert_eq!(adapter.warm_pool.len(), 1);
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_cold_resume_load_fallback_suppresses_replay_and_session_lost_emits_zero_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp-resume"),
+            r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+    elif method == "session/resume":
+        sid = params["sessionId"]
+        send({"jsonrpc": "2.0", "id": req_id, "error": {
+            "code": -32603,
+            "message": f"Failed to read session {sid}; retry, or load it with session/load"
+        }})
+    elif method == "session/load":
+        sid = params["sessionId"]
+        if sid == "sid-missing":
+            send({"jsonrpc": "2.0", "id": req_id, "error": {
+                "code": -32002,
+                "message": f"Session not found: {sid}"
+            }})
+        else:
+            # Replay historical chunks during session/load; must NOT leak into new turn!
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "old", "content": {"type": "text", "text": "OLD-HISTORY"}}
+            }})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = params["prompt"][0]["text"]
+        if "WARM_LOST" in text:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {
+                "code": -32002,
+                "message": f"Session not found: {sid}"
+            }})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": "new", "content": {"type": "text", "text": "FRESH-REPLY"}}
+            }})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+
+        // 1) Cold resume falls back from session/resume (-32603) to session/load without leaking replay.
+        let res_load = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-load", "sid-exists", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_load.state, "completed");
+        let cps_load = lock_unpoisoned(&api.state).checkpoints.clone();
+        assert_eq!(cps_load.last().unwrap()["final_text"], "FRESH-REPLY");
+        let all_json = serde_json::to_string(&cps_load).unwrap();
+        assert!(!all_json.contains("OLD-HISTORY"), "load replay must not leak");
+
+        // 2) Warm process returning -32002 on session/prompt commits session_lost with zero frames.
+        api.clear();
+        let mut turn_warm_lost = default_turn(
+            "a-warm-lost",
+            "sid-exists",
+            json!({"permission": "full-access"}),
+        );
+        turn_warm_lost.input_snapshot.payload.text = "WARM_LOST".to_owned();
+        let res_warm_lost = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn_warm_lost,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_warm_lost.state, "session_lost");
+        let cps_wl = lock_unpoisoned(&api.state).checkpoints.clone();
+        assert!(cps_wl.iter().all(|cp| cp
+            .get("raw_frames")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)));
+
+        // 3) Cold resume missing session (-32002 on session/load) commits session_lost with zero frames.
+        api.clear();
+        let res_missing = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-missing", "sid-missing", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_missing.state, "session_lost");
+        let cps_m = lock_unpoisoned(&api.state).checkpoints.clone();
+        assert!(cps_m.iter().all(|cp| cp
+            .get("raw_frames")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)));
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_permission_requests_respect_tier_and_require_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let log_path = root.join("perm-seen.jsonl");
+
+        let fake_agy = write_fake_agy(
+            &root.join("fake-agy-acp-perm"),
+            &format!(
+                r#"
+import json, sys
+
+log_path = {log_path:?}
+def record(entry):
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+record({{"args": sys.argv[1:]}})
+pending_prompt_id = None
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-perm-1"}}}})
+    elif method == "session/set_mode":
+        record({{"mode": params.get("modeId")}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method in ("session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        pending_prompt_id = req_id
+        send({{
+            "jsonrpc": "2.0",
+            "id": "perm-1",
+            "method": "session/request_permission",
+            "params": {{
+                "sessionId": params["sessionId"],
+                "toolCall": {{"name": "run_command", "title": "touch x"}},
+                "options": [
+                    {{"optionId": "allow", "name": "Allow", "kind": "allow_once"}},
+                    {{"optionId": "deny", "name": "Deny", "kind": "reject_once"}}
+                ]
+            }}
+        }})
+    elif msg.get("id") == "perm-1":
+        outcome = (msg.get("result") or {{}}).get("outcome") or {{}}
+        record({{"decision": outcome.get("optionId")}})
+        if outcome.get("optionId") == "allow":
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+                "sessionId": "acp-perm-1",
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "allowed"}}}}
+            }}}})
+        send({{"jsonrpc": "2.0", "id": pending_prompt_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                log_path = log_path.to_string_lossy()
+            ),
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_agy.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+
+        // 1) Read-only -> plan mode, no --dangerously-skip-permissions, denies permission (empty reply ok).
+        let res_ro = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-ro", "", json!({"permission": "read-only"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_ro.state, "completed");
+
+        // 2) Full-access with requireApproval=true -> stays on ACP, default mode, denies permission.
+        api.clear();
+        let mut turn_req_appr = default_turn("a-req-appr", "", json!({"permission": "full-access"}));
+        turn_req_appr.harness_config = Some(json!({
+            "kind": "agy",
+            "advanced": { "requireApproval": true }
+        }));
+        let res_ra = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            turn_req_appr,
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_ra.state, "completed");
+
+        // 3) Full-access default -> auto mode, --dangerously-skip-permissions, allows permission.
+        api.clear();
+        let res_fa = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-fa", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_fa.state, "completed");
+        assert_eq!(
+            lock_unpoisoned(&api.state).checkpoints.last().unwrap()["final_text"],
+            "allowed"
+        );
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let modes: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| e.get("mode").and_then(Value::as_str))
+            .collect();
+        assert_eq!(modes, vec!["plan", "default", "auto"]);
+        let decisions: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| e.get("decision").and_then(Value::as_str))
+            .collect();
+        assert_eq!(decisions, vec!["deny", "deny", "allow"]);
+        adapter.shutdown();
+    }
+
+    #[test]
+    fn acp_cancel_sends_notification_and_terminates_unresponsive_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let cancel_log = root.join("cancel-seen.txt");
+
+        let fake_clean = write_fake_agy(
+            &root.join("fake-agy-acp-cancel-clean"),
+            &format!(
+                r#"
+import json, sys
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+active_prompt = None
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-c-1"}}}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        active_prompt = req_id
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": "acp-c-1",
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "name": "run_command", "status": "in_progress"}}
+        }}}})
+    elif method == "session/cancel":
+        with open({cancel_log:?}, "w") as fh:
+            fh.write("cancelled")
+        if active_prompt is not None:
+            send({{"jsonrpc": "2.0", "id": active_prompt, "result": {{"stopReason": "cancelled"}}}})
+"#,
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        );
+
+        let adapter = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_clean.to_string_lossy(),
+        ));
+        adapter.set_env_override_for_test(Some(acp_test_env(root)));
+        {
+            let mut st = lock_unpoisoned(&api.state);
+            st.cancel_on_seq = Some(2);
+            st.cancel_reason = "User requested stop".to_owned();
+        }
+        let res = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-cancel-1", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res.state, "cancelled");
+        assert_eq!(fs::read_to_string(&cancel_log).unwrap(), "cancelled");
+        assert_eq!(adapter.warm_pool.len(), 0);
+
+        // Unresponsive child ignoring session/cancel is killed after cancel grace.
+        let pid_file = root.join("stuck-pid.txt");
+        let fake_stuck = write_fake_agy(
+            &root.join("fake-agy-acp-cancel-stuck"),
+            &format!(
+                r#"
+import json, os, sys, time
+
+with open({pid_file:?}, "w") as fh:
+    fh.write(str(os.getpid()))
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": "acp-c-2"}}}})
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": "acp-c-2",
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": "tc-2", "name": "run_command", "status": "in_progress"}}
+        }}}})
+        time.sleep(60)
+"#,
+                pid_file = pid_file.to_string_lossy()
+            ),
+        );
+        let api2 = MockWorkerApi::new();
+        {
+            let mut st = lock_unpoisoned(&api2.state);
+            st.cancel_on_seq = Some(2);
+            st.cancel_reason = "Force stop".to_owned();
+        }
+        let adapter2 = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_stuck.to_string_lossy(),
+        ));
+        adapter2.set_env_override_for_test(Some(acp_test_env(root)));
+        adapter2.set_acp_cancel_grace_for_test(Some(Duration::from_millis(150)));
+        let res2 = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api2),
+            default_turn("a-cancel-2", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter2),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res2.state, "cancelled");
+        let stuck_pid: i64 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        wait_pids_dead(&[stuck_pid], Duration::from_secs(5));
+        assert_eq!(adapter2.warm_pool.len(), 0);
+    }
+
+    #[test]
+    fn acp_auth_required_and_quota_banner_fail_and_large_line_parses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cfg = make_cfg(root, None);
+
+        // 1) Auth required (-32000 on session/new) fails fast with SSH hint.
+        let fake_auth = write_fake_agy(
+            &root.join("fake-agy-acp-auth"),
+            r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif msg.get("method") == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "Authentication required"}}), flush=True)
+"#,
+        );
+        let api_auth = MockWorkerApi::new();
+        let adapter_auth = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_auth.to_string_lossy(),
+        ));
+        let mut ssh_env = HashMap::new();
+        ssh_env.insert("PATH".to_owned(), std::env::var("PATH").unwrap_or_default());
+        ssh_env.insert("HOME".to_owned(), root.to_string_lossy().into_owned());
+        ssh_env.insert("SSH_CONNECTION".to_owned(), "10.0.0.1 12345 10.0.0.2 22".to_owned());
+        adapter_auth.set_env_override_for_test(Some(ssh_env));
+        let res_auth = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_auth),
+            default_turn("a-auth", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter_auth),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_auth.state, "failed");
+        let summary_auth = lock_unpoisoned(&api_auth.state)
+            .checkpoints
+            .last()
+            .unwrap()["summary"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(summary_auth.contains("Authentication required"));
+        assert!(summary_auth.contains("SSH session detected"));
+
+        // 2) Quota banner without tool/usage fails turn with stripped message.
+        let fake_quota = write_fake_agy(
+            &root.join("fake-agy-acp-quota"),
+            r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "acp-q-1"}}), flush=True)
+    elif m in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "acp-q-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ Individual quota reached. Resets in 1h54m25s.\n"}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+        let api_q = MockWorkerApi::new();
+        let adapter_q = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_quota.to_string_lossy(),
+        ));
+        adapter_q.set_env_override_for_test(Some(acp_test_env(root)));
+        let res_q = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_q),
+            default_turn("a-quota", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter_q),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_q.state, "failed");
+        assert_eq!(
+            lock_unpoisoned(&api_q.state).checkpoints.last().unwrap()["summary"],
+            "Individual quota reached. Resets in 1h54m25s."
+        );
+        assert_eq!(adapter_q.warm_pool.len(), 0);
+
+        // 3) Large >300 KiB ACP JSON-RPC line parses completely while raw_frames stay capped <= 256 KiB.
+        let fake_big = write_fake_agy(
+            &root.join("fake-agy-acp-big"),
+            r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "acp-big-1"}}), flush=True)
+    elif m in ("session/set_mode", "session/set_model", "session/set_config_option"):
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "acp-big-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "B" * 330000}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+        let api_big = MockWorkerApi::new();
+        let adapter_big = Arc::new(AgyWorkerAdapter::new(
+            cfg.clone(),
+            fake_big.to_string_lossy(),
+        ));
+        adapter_big.set_env_override_for_test(Some(acp_test_env(root)));
+        let res_big = execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api_big),
+            default_turn("a-big-acp", "", json!({"permission": "full-access"})),
+            Arc::clone(&adapter_big),
+            None,
+            None,
+            Duration::from_millis(10),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_big.state, "completed");
+        let st_big = lock_unpoisoned(&api_big.state);
+        assert_eq!(
+            st_big.checkpoints.last().unwrap()["final_text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            330_000
+        );
+        for cp in &st_big.checkpoints {
+            if let Some(frames) = cp.get("raw_frames").and_then(Value::as_array) {
+                for f in frames {
+                    assert!(
+                        f.as_str().unwrap_or("").len() <= MAX_FRAME_LINE_BYTES,
+                        "ACP raw frame must stay capped at 256 KiB"
+                    );
+                }
+            }
+        }
+        adapter_big.shutdown();
     }
 }

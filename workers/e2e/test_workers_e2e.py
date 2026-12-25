@@ -132,7 +132,7 @@ def test_worker_agy_against_live_server(
     frames_resp = site.api("GET", f"/fed/v1/turns/{turn1_id}/frames")
     assert len(frames_resp["frames"]) >= 2
 
-    # Verify translated working-status tool event on the completed Studio run.
+    # Verify translated working-status tool event and real ACP usage on the completed Studio run.
     assert any(
         it.get("type") == "run"
         and any(
@@ -142,6 +142,11 @@ def test_worker_agy_against_live_server(
             and ev.get("detail") == "ls -la"
             for ev in it.get("events", [])
         )
+        and (it.get("usage") or {}).get("inputTokens") == 1200
+        and (it.get("usage") or {}).get("cachedInputTokens") == 300
+        and (it.get("usage") or {}).get("outputTokens") == 45
+        and (it.get("usage") or {}).get("reasoningTokens") == 15
+        and (it.get("usage") or {}).get("contextLimitTokens") == 1048576
         for it in th_after_1["items"]
     )
 
@@ -183,7 +188,49 @@ def test_worker_agy_against_live_server(
         lambda: "AGY BTW SUMMARY" in site.api("GET", f"/fed/v1/threads/{thread_id}").get("summary", ""),
     )
 
+    # 4. Trigger background task + mid-turn steer over ACP and verify both complete cleanly.
+    site.api(
+        "POST",
+        f"/fed/v1/threads/{thread_id}/posts",
+        {"body": f"@{recovered_addr} TRIGGER_BG_STEER"},
+    )
+    running_run = site.wait_for(
+        "agy ACP background turn running",
+        lambda: next(
+            (
+                it
+                for it in site.api("GET", f"/fed/v1/threads/{thread_id}")["items"]
+                if it.get("type") == "run"
+                and it.get("status") == "running"
+                and any(
+                    ev.get("kind") == "tool" and ev.get("status") == "running"
+                    for ev in it.get("events", [])
+                )
+            ),
+            None,
+        ),
+    )
+    site.api(
+        "POST",
+        f"/fed/v1/threads/{thread_id}/runs/{running_run['id']}/steer",
+        {"instruction": "check-status"},
+    )
+    _wait_thread(
+        site,
+        thread_id,
+        "agy ACP background task + steer reply",
+        lambda th: any(
+            it.get("type") == "post"
+            and "bg-started" in it.get("body", "")
+            and "STEER-ACK:check-status" in it.get("body", "")
+            and "BG-STEER-DONE" in it.get("body", "")
+            for it in th["items"]
+        ),
+    )
+
     entries = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines()]
+    assert any(entry.get("transport") == "acp" for entry in entries), entries
+    assert any(entry.get("is_steer") is True for entry in entries), entries
     assert any(entry.get("is_btw") is True for entry in entries), entries
     assert any("clean_args" in entry for entry in entries), entries
 
