@@ -423,6 +423,7 @@ fn collect_snapshot_secrets(
     snap: &InputSnapshot,
     extra_texts: &[&str],
     base: &str,
+    include_thread_context: bool,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -436,8 +437,10 @@ fn collect_snapshot_secrets(
     for c in &snap.correspondence {
         scan(&c.payload.text);
     }
-    for p in &snap.thread_context {
-        scan(&p.body);
+    if include_thread_context {
+        for p in &snap.thread_context {
+            scan(&p.body);
+        }
     }
     scan(&snap.payload.text);
     for t in extra_texts {
@@ -601,7 +604,7 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
 
     let all_attachments = unique_attachments(snap);
     let allowed_hashes: HashSet<String> = all_attachments.iter().map(|a| a.sha256.clone()).collect();
-    let secrets = collect_snapshot_secrets(snap, &[], base);
+    let secrets = collect_snapshot_secrets(snap, &[], base, true);
 
     // 1. <context> header
     let thread_id = meta_str(meta, "studio_thread_id").unwrap_or("").trim();
@@ -840,7 +843,14 @@ pub fn build_btw_prompt(
 
     let all_attachments = unique_attachments(snap);
     let allowed_hashes: HashSet<String> = all_attachments.iter().map(|a| a.sha256.clone()).collect();
-    let secrets = collect_snapshot_secrets(snap, &[req.quote.as_str(), req.question.as_str()], base);
+    let include_thread_history =
+        req.purpose != "fuse_draft" || !req.question.contains("<fuse_source");
+    let secrets = collect_snapshot_secrets(
+        snap,
+        &[req.quote.as_str(), req.question.as_str()],
+        base,
+        include_thread_history,
+    );
 
     // 1. <btw_request> header
     sections.push(format!(
@@ -879,7 +889,7 @@ pub fn build_btw_prompt(
     }
 
     // 4. Chronological unseen thread_context + omitted count (skipped when <fuse_source> is provided)
-    if (req.purpose != "fuse_draft" || !req.question.contains("<fuse_source"))
+    if include_thread_history
         && (!snap.thread_context.is_empty() || snap.omitted_thread_context_count > 0)
     {
         sections.push(format_thread_context_section(

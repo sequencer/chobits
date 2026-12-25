@@ -251,4 +251,44 @@ describe('threadStream helpers', () => {
       19, 20, 21,
     ]);
   });
+
+  it('hides completed historical runs on folded posts from orphanRuns while keeping live running ones', () => {
+    const p1 = makePost(1, 'alice@laptop', null, 'Root');
+    const p2 = { ...makePost(2, 'coder@laptop', 1, 'Folded reply'), fusedIntoSeq: 3 };
+    const p3 = { ...makePost(3, 'alice@laptop', 1, 'Fused agreement'), fusedSourceSeqs: [2] };
+    const thread = makeThread([p1, p2, p3]);
+    thread.items = [
+      p1,
+      p2,
+      {
+        type: 'run',
+        id: 'run-folded-done',
+        runId: 'r-done',
+        agent: 'coder@laptop',
+        triggeredBySeq: 2,
+        status: 'completed',
+        startedAt: '15:01:01',
+        duration: '2s',
+        summary: 'Historical completed run on folded post',
+        events: [],
+      },
+      {
+        type: 'run',
+        id: 'run-folded-live',
+        runId: 'r-live',
+        agent: 'coder@laptop',
+        triggeredBySeq: 2,
+        status: 'running',
+        startedAt: '15:01:05',
+        duration: '1s',
+        summary: 'Still running',
+        events: [],
+      },
+      p3,
+    ];
+
+    const stream = buildThreadStreamData(thread);
+    expect(stream.orphanRuns.map((r) => r.runId)).toEqual(['r-live']);
+    expect(stream.entryBySeq.get(3)?.foldedPosts.map((p) => p.seq)).toEqual([2]);
+  });
 });

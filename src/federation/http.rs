@@ -2570,22 +2570,60 @@ struct GetThreadQuery {
     include_folded: bool,
 }
 
+fn is_valid_http_host_header(raw: &str) -> bool {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if host.starts_with('[') {
+        let Some(end) = host.find(']') else {
+            return false;
+        };
+        let inner = &host[1..end];
+        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let rest = &host[end + 1..];
+        if rest.is_empty() {
+            return true;
+        }
+        return rest
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0));
+    }
+    let (name, port_opt) = match host.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return false;
+    }
+    match port_opt {
+        Some(p) => !p.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0),
+        None => true,
+    }
+}
+
 pub(crate) fn derive_agent_base_url(engine: &FederationEngine, headers: &HeaderMap) -> String {
+    let endpoint = engine.config.endpoint.trim().trim_end_matches('/');
+    let scheme = if endpoint.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
     if let Some(host) = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|h| !h.is_empty() && !h.contains('/') && !h.chars().any(char::is_control))
+        .filter(|h| is_valid_http_host_header(h))
     {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|p| matches!(*p, "http" | "https"))
-            .unwrap_or("http");
-        return format!("{proto}://{host}");
+        return format!("{scheme}://{host}");
     }
-    engine.config.endpoint.trim_end_matches('/').to_owned()
+    endpoint.to_owned()
 }
 
 async fn get_studio_thread(
@@ -3633,6 +3671,51 @@ mod tests {
                 .get(header::CONTENT_SECURITY_POLICY)
                 .unwrap(),
             "sandbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn derive_agent_base_url_validates_host_and_ignores_forwarded_proto() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = FederationEngine::open(
+            SiteConfig::builder()
+                .site_id("base-url-test")
+                .endpoint("http://127.0.0.1:8787/")
+                .database_url(":memory:")
+                .state_dir(tmp.path().join("state"))
+                .worker_token(Some("test-worker-token".into()))
+                .build(),
+        )
+        .await
+        .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "worker-local:9900".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert_eq!(
+            derive_agent_base_url(&engine, &headers),
+            "http://worker-local:9900"
+        );
+
+        let mut ipv6_headers = HeaderMap::new();
+        ipv6_headers.insert(header::HOST, "[::1]:9901".parse().unwrap());
+        assert_eq!(
+            derive_agent_base_url(&engine, &ipv6_headers),
+            "http://[::1]:9901"
+        );
+
+        let mut malicious = HeaderMap::new();
+        malicious.insert(header::HOST, "evil.com@127.0.0.1".parse().unwrap());
+        assert_eq!(
+            derive_agent_base_url(&engine, &malicious),
+            "http://127.0.0.1:8787"
+        );
+
+        let mut bad_space = HeaderMap::new();
+        bad_space.insert(header::HOST, "bad host:80".parse().unwrap());
+        assert_eq!(
+            derive_agent_base_url(&engine, &bad_space),
+            "http://127.0.0.1:8787"
         );
     }
 }

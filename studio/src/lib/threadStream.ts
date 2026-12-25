@@ -140,14 +140,27 @@ export function buildThreadStreamData(thread: Thread, holds: readonly MailGateHo
   }
 
   const postsBySeq = new Map<number, ThreadPostItem>();
+  const foldedSeqSet = new Set<number>();
   let maxSeq = 0;
-  for (const p of allPosts) { postsBySeq.set(p.seq, p); maxSeq = Math.max(maxSeq, p.seq); }
+  for (const p of allPosts) {
+    postsBySeq.set(p.seq, p);
+    maxSeq = Math.max(maxSeq, p.seq);
+    if (p.fusedIntoSeq != null) foldedSeqSet.add(p.seq);
+  }
   const posts = allPosts.filter((p) => p.fusedIntoSeq == null);
   const activeSeqSet = new Set(posts.map((p) => p.seq));
-  for (const [seq, runs] of runsBySeq) if (!activeSeqSet.has(seq)) orphanRuns.push(...runs);
+  for (const [seq, runs] of runsBySeq) {
+    if (activeSeqSet.has(seq)) continue;
+    if (foldedSeqSet.has(seq)) {
+      for (const r of runs) if (r.status === 'running') orphanRuns.push(r);
+    } else {
+      orphanRuns.push(...runs);
+    }
+  }
   for (const hold of holds) {
     if (hold.threadId !== thread.id) continue;
-    if (activeSeqSet.has(hold.triggeredBySeq)) pushToMap(holdsBySeq, hold.triggeredBySeq, hold); else orphanHolds.push(hold);
+    if (activeSeqSet.has(hold.triggeredBySeq)) pushToMap(holdsBySeq, hold.triggeredBySeq, hold);
+    else if (!foldedSeqSet.has(hold.triggeredBySeq) || hold.status === 'pending') orphanHolds.push(hold);
   }
 
   const entries: StreamPostEntry[] = [];

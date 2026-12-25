@@ -221,4 +221,77 @@ describe('Thread Fuse UI & Folded Disclosure', () => {
     expect(foldedBox?.textContent).toContain('First reply in chain');
     expect(foldedBox?.textContent).toContain('Follow-up agreement point');
   });
+
+  it('surfaces unanchored comments when lines are removed in raw edit mode', async () => {
+    const thread = makeFuseThread();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              identities: INITIAL_IDENTITIES,
+              projects: INITIAL_PROJECTS,
+              threads: [thread],
+              mailHolds: INITIAL_MAIL_HOLDS,
+            }}
+          >
+            <FuseHarness threadId={thread.id} />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushUi();
+
+    const startBtn = container.querySelector('[data-testid="start-fuse-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
+    });
+    await flushUi();
+
+    const lineButtons = container.querySelectorAll('[data-testid^="fuse-line-"]');
+    const lastLineBtn = lineButtons[lineButtons.length - 1] as HTMLButtonElement;
+    const lastLineNum = Number(lastLineBtn.dataset.testid?.replace('fuse-line-', ''));
+    await act(async () => {
+      lastLineBtn.click();
+    });
+    const commentInput = container.querySelector(
+      `[data-testid="fuse-comment-input-${lastLineNum}"]`,
+    ) as HTMLTextAreaElement;
+    await act(async () => {
+      setTextAreaValue(commentInput, 'Keep this constraint short');
+    });
+    const saveBtn = container.querySelector(
+      `[data-testid="fuse-comment-save-${lastLineNum}"]`,
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flushUi();
+
+    // Toggle to Raw edit -> shrink draft to 1 line -> toggle back to Line review
+    const rawToggle = container.querySelector('button[role="switch"]') as HTMLButtonElement;
+    expect(rawToggle).not.toBeNull();
+    await act(async () => {
+      rawToggle.click();
+    });
+    const rawEditor = container.querySelector('textarea[id^="fuse-raw-editor-"]') as HTMLTextAreaElement;
+    expect(rawEditor).not.toBeNull();
+    await act(async () => {
+      setTextAreaValue(rawEditor, 'Single line agreement');
+    });
+    await act(async () => {
+      rawToggle.click();
+    });
+    await flushUi();
+
+    const unanchoredBox = container.querySelector('[data-testid="fuse-unanchored-comments"]');
+    expect(unanchoredBox).not.toBeNull();
+    expect(unanchoredBox?.textContent).toContain('Keep this constraint short');
+    expect(unanchoredBox?.textContent).toContain(`L${lastLineNum}`);
+  });
 });

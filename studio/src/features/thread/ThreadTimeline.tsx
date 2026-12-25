@@ -3,7 +3,7 @@ import {
   type MouseEvent as ReactMouseEvent, type ReactNode,
 } from 'react';
 import {
-  Button, InlineLoading, Layer, Tag, Tile,
+  Button, InlineLoading, InlineNotification, Layer, Tag, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTabs } from '../../components/FastCarbon';
@@ -602,6 +602,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const [fuseModalOpen, setFuseModalOpen] = useState(false);
   const [activeFuseDraftId, setActiveFuseDraftId] = useState<string | null>(null);
   const [fuseBusy, setFuseBusy] = useState(false);
+  const [fuseError, setFuseError] = useState<string | null>(null);
 
   const threadHolds = useMemo(() => mailHolds.filter((h) => h.threadId === thread.id), [mailHolds, thread.id]);
   const pendingHolds = useMemo(() => threadHolds.filter((h) => h.status === 'pending'), [threadHolds]);
@@ -629,6 +630,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     setHydratedKeys(new Set());
     setLoadingKeys(new Set());
     setAutoRevealingFold(false);
+    setFuseError(null);
     savedMainScrollRef.current = null;
     measuredHeightsRef.current.clear();
     hydrationQueueRef.current.clear();
@@ -1061,11 +1063,14 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
       return;
     }
     setFuseBusy(true);
+    setFuseError(null);
     const res = await actions.createFuseDraft(thread.id, { sourceSeqs });
     setFuseBusy(false);
     if (res.draft) {
       setActiveFuseDraftId(res.draft.id);
       setFuseModalOpen(true);
+    } else if (res.error) {
+      setFuseError(res.error);
     }
   }, [actions, activeFuseDrafts, canTalk, fuseBusy, popupChainEntries, thread.id]);
 
@@ -1128,6 +1133,18 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
           </>
         )}
       </div>
+
+      {fuseError && (
+        <div className="cb-timeline-fuse-error" data-testid="fuse-timeline-error">
+          <InlineNotification
+            kind="error"
+            lowContrast
+            title={t('fuseErrorTitle')}
+            subtitle={fuseError}
+            onCloseButtonClick={() => setFuseError(null)}
+          />
+        </div>
+      )}
 
       {isChainOpen ? (
         <div key={`central-chain-${chainFirstSeq}-${chainTipSeq}`} className="dl-stream is-central-chain">

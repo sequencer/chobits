@@ -1058,3 +1058,20 @@
   @include row($spacing-02);
   justify-content: flex-end;
 }
+
+.cb-timeline-fuse-error {
+  padding: $spacing-02 $spacing-04 0;
+}
+
+.cb-fuse-unanchored {
+  @include col($spacing-02);
+  padding: $spacing-02 $spacing-03;
+  border: 1px dashed var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+}
+
+.cb-fuse-unanchored-title {
+  font-family: var(--sans);
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+}

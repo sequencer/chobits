@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Button,
   ComposedModal,
@@ -47,6 +47,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
   const [generalNote, setGeneralNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const lastSyncedKeyRef = useRef<string | null>(null);
 
   const draftId = draft?.id;
   const draftRound = draft?.round;
@@ -55,7 +56,13 @@ export const FuseReviewModal = memo(function FuseReviewModal({
   const draftComments = draft?.comments;
 
   useEffect(() => {
-    if (!draftId) return;
+    if (!draftId) {
+      lastSyncedKeyRef.current = null;
+      return;
+    }
+    const syncKey = `${draftId}:${draftRound}:${draftStatus}`;
+    if (lastSyncedKeyRef.current === syncKey) return;
+    lastSyncedKeyRef.current = syncKey;
     setDraftText(draftMarkdown ?? '');
     setComments(draftComments ?? []);
     setActiveLine(null);
@@ -76,6 +83,10 @@ export const FuseReviewModal = memo(function FuseReviewModal({
     }
     return map;
   }, [comments]);
+  const unanchoredComments = useMemo(
+    () => comments.filter((c) => c.lineStart < 1 || c.lineStart > lines.length),
+    [comments, lines.length],
+  );
 
   if (!open || !draft) return null;
 
@@ -84,7 +95,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
   const canRevise = !isDrafting && (comments.length > 0 || generalNote.trim().length > 0);
   const canCommit = !isDrafting && draftText.trim().length > 0;
 
-  const handleAddLineComment = (lineNum: number, lineText: string) => {
+  const handleAddLineComment = async (lineNum: number, lineText: string) => {
     const trimmed = lineCommentInput.trim();
     if (!trimmed) return;
     const nextComment: FuseReviewComment = {
@@ -99,14 +110,35 @@ export const FuseReviewModal = memo(function FuseReviewModal({
     setComments(nextComments);
     setLineCommentInput('');
     setActiveLine(null);
-    void actions.updateFuseDraft(threadId, draft.id, { comments: nextComments, draftMarkdown: draftText });
+    setLocalError(null);
+    const res = await actions.updateFuseDraft(threadId, draft.id, { comments: nextComments, draftMarkdown: draftText });
+    if (res.error) setLocalError(res.error);
   };
 
-  const handleRemoveComment = (commentId: string) => {
+  const handleRemoveComment = async (commentId: string) => {
     const nextComments = comments.filter((c) => c.id !== commentId);
     setComments(nextComments);
-    void actions.updateFuseDraft(threadId, draft.id, { comments: nextComments, draftMarkdown: draftText });
+    setLocalError(null);
+    const res = await actions.updateFuseDraft(threadId, draft.id, { comments: nextComments, draftMarkdown: draftText });
+    if (res.error) setLocalError(res.error);
   };
+
+  const renderCommentCard = (c: FuseReviewComment) => (
+    <div key={c.id} className="cb-fuse-comment-card" data-testid={`fuse-comment-${c.id}`}>
+      <div className="cb-fuse-comment-body">
+        <span className="cb-fuse-comment-line-tag mono">L{c.lineStart}</span>
+        <span>{c.comment}</span>
+      </div>
+      <button
+        type="button"
+        className="cb-fuse-comment-del"
+        aria-label={t('fuseRemoveComment')}
+        onClick={() => void handleRemoveComment(c.id)}
+      >
+        <Close size={14} />
+      </button>
+    </div>
+  );
 
   const handleRevise = async () => {
     if (!canRevise) return;
@@ -191,9 +223,10 @@ export const FuseReviewModal = memo(function FuseReviewModal({
                     labelA={t('fuseModeReview')}
                     labelB={t('fuseModeEdit')}
                     toggled={rawEditMode}
-                    onToggle={(checked) => {
+                    onToggle={async (checked) => {
                       if (!checked && draftText !== draft.draftMarkdown) {
-                        void actions.updateFuseDraft(threadId, draft.id, { draftMarkdown: draftText, comments });
+                        const res = await actions.updateFuseDraft(threadId, draft.id, { draftMarkdown: draftText, comments });
+                        if (res.error) setLocalError(res.error);
                       }
                       setRawEditMode(checked);
                     }}
@@ -239,22 +272,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
                           </span>
                         </button>
 
-                        {lineComments.map((c) => (
-                          <div key={c.id} className="cb-fuse-comment-card" data-testid={`fuse-comment-${c.id}`}>
-                            <div className="cb-fuse-comment-body">
-                              <span className="cb-fuse-comment-line-tag mono">L{c.lineStart}</span>
-                              <span>{c.comment}</span>
-                            </div>
-                            <button
-                              type="button"
-                              className="cb-fuse-comment-del"
-                              aria-label={t('fuseRemoveComment')}
-                              onClick={() => handleRemoveComment(c.id)}
-                            >
-                              <Close size={14} />
-                            </button>
-                          </div>
-                        ))}
+                        {lineComments.map(renderCommentCard)}
 
                         {isCommenting && (
                           <div className="cb-fuse-comment-editor">
@@ -283,7 +301,7 @@ export const FuseReviewModal = memo(function FuseReviewModal({
                                 size="sm"
                                 disabled={!lineCommentInput.trim()}
                                 data-testid={`fuse-comment-save-${lineNum}`}
-                                onClick={() => handleAddLineComment(lineNum, lineText)}
+                                onClick={() => void handleAddLineComment(lineNum, lineText)}
                               >
                                 {t('fuseAddCommentBtn')}
                               </Button>
@@ -293,6 +311,13 @@ export const FuseReviewModal = memo(function FuseReviewModal({
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {!rawEditMode && unanchoredComments.length > 0 && (
+                <div className="cb-fuse-unanchored" data-testid="fuse-unanchored-comments">
+                  <div className="cb-fuse-unanchored-title">{t('fuseUnanchoredCommentsLabel')}</div>
+                  {unanchoredComments.map(renderCommentCard)}
                 </div>
               )}
 

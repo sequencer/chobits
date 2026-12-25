@@ -863,6 +863,10 @@ impl FederationEngine {
             return Ok(Err(()));
         };
 
+        if ctx.wake_mode == "fuse_draft" {
+            return Ok(Ok((Vec::new(), 0, false)));
+        }
+
         let last_seen: i64 = part_row.get(0);
         let mut consumed: BTreeSet<i64> =
             serde_json::from_str::<Vec<i64>>(part_row.get::<&str, _>(1))
@@ -1450,6 +1454,15 @@ impl FederationEngine {
                     "UPDATE studio_thread_runs
                      SET turn_id = $2
                      WHERE pending_request_id = $1 AND status = 'running'",
+                )
+                .bind(&pr_id_str)
+                .bind(&turn_id_str)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE studio_thread_fuse_drafts
+                     SET turn_id = $2
+                     WHERE pending_request_id = $1 AND status = 'drafting'",
                 )
                 .bind(&pr_id_str)
                 .bind(&turn_id_str)
@@ -3976,6 +3989,14 @@ impl FederationEngine {
         .bind(&new_addr_str)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE studio_thread_fuse_drafts SET agent_address = $2
+             WHERE agent_address = $1 AND status IN ('drafting', 'reviewing')",
+        )
+        .bind(&old_addr_str)
+        .bind(&new_addr_str)
+        .execute(&mut *tx)
+        .await?;
 
         // Remove retired account rows strictly after all child rekeys complete.
         sqlx::query("DELETE FROM studio_agents WHERE site_id = $1 AND address = $2")
@@ -4001,6 +4022,36 @@ impl FederationEngine {
         };
         new_snapshot.conversation_address = new_addr.clone();
         new_snapshot.session_recovery_count = snap.session_recovery_count.saturating_add(1);
+        if let Some(pr_id) = request_id
+            && let Some(raw_ctx) = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT local_studio_ctx FROM fed_pending_requests WHERE id = $1",
+            )
+            .bind(pr_id.hyphenated().to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten()
+            && let Ok(studio_ctx) = serde_json::from_str::<StudioWakeContext>(&raw_ctx)
+        {
+            let hold_inbound = self
+                .load_agent_config_tx(&mut *tx, &new_addr)
+                .await?
+                .map(|c| c.hold_inbound)
+                .unwrap_or(false);
+            if let Ok((ctx_posts, omitted, collab_note)) = self
+                .select_and_consume_thread_context_tx(
+                    &mut *tx,
+                    &new_addr,
+                    hold_inbound,
+                    &studio_ctx,
+                    now,
+                )
+                .await?
+            {
+                new_snapshot.thread_context = ctx_posts;
+                new_snapshot.omitted_thread_context_count = omitted;
+                new_snapshot.studio_collaboration_note = collab_note;
+            }
+        }
         let new_snapshot_str = to_json(&new_snapshot)?;
         let included_seqs_str = to_json(&new_snapshot.included_delivery_seqs)?;
 
@@ -4073,6 +4124,16 @@ impl FederationEngine {
             "UPDATE studio_thread_runs
              SET turn_id = $2, agent = $3
              WHERE turn_id = $1 AND status = 'running'",
+        )
+        .bind(&turn_id_str)
+        .bind(&new_turn_id_str)
+        .bind(&new_addr_str)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE studio_thread_fuse_drafts
+             SET turn_id = $2, agent_address = $3
+             WHERE turn_id = $1 AND status = 'drafting'",
         )
         .bind(&turn_id_str)
         .bind(&new_turn_id_str)

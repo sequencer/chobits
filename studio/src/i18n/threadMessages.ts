@@ -146,6 +146,7 @@ export const THREAD_MESSAGES = definePairs({
   fuseAddCommentLabel: ["为第 {line} 行添加批注", "Comment on line {line}"],
   fuseCommentPlaceholder: ["指出需要补充、删改或澄清的细节…", "Describe what should be clarified, added, or revised…"],
   fuseAddCommentBtn: ["添加批注", "Add comment"],
+  fuseUnanchoredCommentsLabel: ["已超出当前行范围的批注", "Comments on removed lines"],
   fuseGeneralNoteLabel: ["补充整体修改意见（可选）", "Overall revision note (optional)"],
   fuseGeneralNotePlaceholder: ["例如：再精简一点，突出最终接口约束…", "e.g. Make it more concise and highlight the final API constraint…"],
   fuseDiscardBtn: ["放弃", "Discard"],

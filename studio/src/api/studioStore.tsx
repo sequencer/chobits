@@ -1313,6 +1313,7 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       },
       async discardFuseDraft(threadId, draftId) {
         if (!withCanTalk(threadId)) return { error: 'No talk permission' };
+        const prevDrafts = latestRef.current.threadsById.get(threadId)?.fuseDrafts;
         mapThread(threadId, (t) => ({
           ...t,
           fuseDrafts: (t.fuseDrafts ?? []).filter((d) => d.id !== draftId),
@@ -1321,6 +1322,11 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
           return runCatch(async () => {
             await api.apiDiscardFuseDraft(threadId, draftId);
             return {};
+          }).then((res) => {
+            if ('error' in res && res.error && prevDrafts) {
+              mapThread(threadId, (t) => ({ ...t, fuseDrafts: prevDrafts }));
+            }
+            return res;
           });
         }
         return {};

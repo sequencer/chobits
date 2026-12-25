@@ -1759,7 +1759,80 @@ fn fuse_draft_from_row(r: &sqlx::sqlite::SqliteRow) -> ThreadFuseDraftDto {
     }
 }
 
+const MAX_FUSE_SOURCE_POSTS: usize = 200;
+const MAX_FUSE_MARKDOWN_BYTES: usize = 256 * 1024;
+const MAX_FUSE_COMMENTS: usize = 200;
+const MAX_FUSE_COMMENT_BYTES: usize = 8 * 1024;
+const MAX_FUSE_INSTRUCTION_BYTES: usize = 16 * 1024;
+
+fn validate_fuse_markdown(md: &str) -> FedResult<()> {
+    if md.len() > MAX_FUSE_MARKDOWN_BYTES {
+        return Err(FedError::BadRequest(format!(
+            "Fuse draft markdown exceeds {} byte limit",
+            MAX_FUSE_MARKDOWN_BYTES
+        )));
+    }
+    Ok(())
+}
+
+fn validate_fuse_comments(comments: &[FuseReviewCommentDto]) -> FedResult<()> {
+    if comments.len() > MAX_FUSE_COMMENTS {
+        return Err(FedError::BadRequest(format!(
+            "Fuse review comments exceed {} limit",
+            MAX_FUSE_COMMENTS
+        )));
+    }
+    for c in comments {
+        if c.comment.len() > MAX_FUSE_COMMENT_BYTES || c.line_text.len() > MAX_FUSE_COMMENT_BYTES {
+            return Err(FedError::BadRequest(format!(
+                "Fuse review comment exceeds {} byte limit",
+                MAX_FUSE_COMMENT_BYTES
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_fuse_instruction(instr: Option<&str>) -> FedResult<()> {
+    if let Some(s) = instr
+        && s.len() > MAX_FUSE_INSTRUCTION_BYTES
+    {
+        return Err(FedError::BadRequest(format!(
+            "Fuse instruction exceeds {} byte limit",
+            MAX_FUSE_INSTRUCTION_BYTES
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_xml_attr(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = collapsed.chars().take(512).collect();
+    truncated
+        .replace('"', "'")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn build_fuse_source_xml(posts: &[(i64, String, Option<i64>, String)]) -> String {
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    let mut site_counts: HashMap<String, usize> = HashMap::new();
+    let mut seen_authors: HashSet<&str> = HashSet::new();
+    for (_, author, _, _) in posts {
+        let trimmed = author.trim();
+        if !trimmed.is_empty() && seen_authors.insert(trimmed) {
+            let base = trimmed.split('@').next().unwrap_or(trimmed).to_owned();
+            *base_counts.entry(base).or_insert(0) += 1;
+            let name_site = if let Some((name, rest)) = trimmed.split_once('@') {
+                let site = rest.split('~').next().unwrap_or(rest);
+                format!("{name}@{site}")
+            } else {
+                trimmed.to_owned()
+            };
+            *site_counts.entry(name_site).or_insert(0) += 1;
+        }
+    }
+
     let seqs_attr = posts
         .iter()
         .map(|(s, _, _, _)| s.to_string())
@@ -1767,13 +1840,29 @@ fn build_fuse_source_xml(posts: &[(i64, String, Option<i64>, String)]) -> String
         .join(",");
     let mut lines = vec![format!("<fuse_source seqs=\"{seqs_attr}\">")];
     for (seq, author, reply_to, body) in posts {
-        let short = author.split('@').next().unwrap_or(author.as_str());
+        let trimmed_author = author.trim();
+        let base = trimmed_author.split('@').next().unwrap_or(trimmed_author);
+        let name_site = if let Some((name, rest)) = trimmed_author.split_once('@') {
+            let site = rest.split('~').next().unwrap_or(rest);
+            format!("{name}@{site}")
+        } else {
+            trimmed_author.to_owned()
+        };
+        let short = if base_counts.get(base).copied().unwrap_or(0) <= 1 && !base.is_empty() {
+            base.to_owned()
+        } else if site_counts.get(&name_site).copied().unwrap_or(0) <= 1 {
+            name_site
+        } else {
+            trimmed_author.to_owned()
+        };
+        let safe_author = sanitize_xml_attr(&short);
         let reply_attr = reply_to
             .map(|r| format!(" reply_to=\"{r}\""))
             .unwrap_or_default();
+        let redacted_body = crate::worker::redact_secrets_to_names(body);
         lines.push(format!(
-            "<post seq=\"{seq}\" author=\"{short}\"{reply_attr}>\n{}\n</post>",
-            body.trim()
+            "<post seq=\"{seq}\" author=\"{safe_author}\"{reply_attr}>\n{}\n</post>",
+            redacted_body.trim()
         ));
     }
     lines.push("</fuse_source>".to_owned());
@@ -1804,7 +1893,7 @@ fn build_thread_summary_markdown(thread: &ThreadDto) -> String {
         .items
         .iter()
         .filter_map(|item| match item {
-            ThreadTimelineItemDto::Post(p) => Some(p),
+            ThreadTimelineItemDto::Post(p) if p.fused_into_seq.is_none() => Some(p),
             _ => None,
         })
         .collect();
@@ -9541,8 +9630,8 @@ impl FederationEngine {
 
         if wake_mode == "fuse_draft" {
             let turn_id_str = turn_id.to_string();
-            let draft_id_opt: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM studio_thread_fuse_drafts
+            let row_by_turn: Option<(String, String)> = sqlx::query_as(
+                "SELECT id, status FROM studio_thread_fuse_drafts
                  WHERE thread_id = $1 AND turn_id = $2
                  LIMIT 1",
             )
@@ -9550,12 +9639,21 @@ impl FederationEngine {
             .bind(&turn_id_str)
             .fetch_optional(&mut *tx)
             .await?;
-            let draft_id_opt = match draft_id_opt {
-                Some(id) => Some(id),
+            let draft_id_opt: Option<String> = match row_by_turn {
+                Some((id, status)) => {
+                    if status != "drafting" {
+                        return Ok(StudioPostPublishResult {
+                            post_seq: None,
+                            affected_harnesses: Vec::new(),
+                            sse_events,
+                        });
+                    }
+                    Some(id)
+                }
                 None => {
                     sqlx::query_scalar(
                         "SELECT id FROM studio_thread_fuse_drafts
-                         WHERE thread_id = $1 AND status = 'drafting'
+                         WHERE thread_id = $1 AND status = 'drafting' AND turn_id IS NULL
                          ORDER BY rowid DESC LIMIT 1",
                     )
                     .bind(thread_id)
@@ -9564,29 +9662,31 @@ impl FederationEngine {
                 }
             };
             if let Some(draft_id) = draft_id_opt {
-                if let Some(cleaned) = sanitize_fuse_draft_reply(body) {
+                let updated = if let Some(cleaned) = sanitize_fuse_draft_reply(body) {
                     sqlx::query(
                         "UPDATE studio_thread_fuse_drafts
                          SET draft_markdown = $2, status = 'reviewing', error_message = NULL, updated_at = $3
-                         WHERE id = $1",
+                         WHERE id = $1 AND status = 'drafting'",
                     )
                     .bind(&draft_id)
                     .bind(&cleaned)
                     .bind(&finished_at)
                     .execute(&mut *tx)
-                    .await?;
+                    .await?
                 } else {
                     sqlx::query(
                         "UPDATE studio_thread_fuse_drafts
                          SET status = 'reviewing', error_message = 'Agent returned an empty fuse draft', updated_at = $2
-                         WHERE id = $1",
+                         WHERE id = $1 AND status = 'drafting'",
                     )
                     .bind(&draft_id)
                     .bind(&finished_at)
                     .execute(&mut *tx)
-                    .await?;
-                }
-                if let Some(dto) = self.load_fuse_draft_by_id_tx(&mut *tx, &draft_id).await? {
+                    .await?
+                };
+                if updated.rows_affected() > 0
+                    && let Some(dto) = self.load_fuse_draft_by_id_tx(&mut *tx, &draft_id).await?
+                {
                     sse_events.push((
                         "thread_fuse_updated".into(),
                         Some(thread_id.to_owned()),
@@ -10356,6 +10456,42 @@ impl FederationEngine {
         Ok(dto)
     }
 
+    async fn collect_post_attachment_manifests_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        thread_id: &str,
+        seqs: &[i64],
+    ) -> FedResult<Vec<AttachmentManifest>> {
+        let mut out = Vec::new();
+        let mut seen_sha = HashSet::new();
+        for &seq in seqs {
+            let Some(atts_raw): Option<String> = sqlx::query_scalar(
+                "SELECT attachments_json FROM studio_thread_posts WHERE thread_id = $1 AND seq = $2",
+            )
+            .bind(thread_id)
+            .bind(seq)
+            .fetch_optional(&mut *tx)
+            .await?
+            else {
+                continue;
+            };
+            let parsed = crate::federation::worker_api::parse_studio_post_attachments_tx(
+                &mut *tx,
+                self.site_id(),
+                &atts_raw,
+                false,
+            )
+            .await;
+            for att in parsed {
+                let key = att.sha256.trim().to_ascii_lowercase();
+                if !key.is_empty() && seen_sha.insert(key) {
+                    out.push(att);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn create_thread_fuse_draft(
         &self,
         actor: &Actor,
@@ -10367,6 +10503,7 @@ impl FederationEngine {
                 "Only authenticated humans may initiate thread fuse".into(),
             ));
         }
+        validate_fuse_instruction(req.instruction.as_deref())?;
         let thread = self.hydrate_thread(thread_id).await?;
         let actor_addr = actor.address.as_canonical();
         let (_, can_talk, _) = self.check_thread_access(&thread, actor).await?;
@@ -10386,6 +10523,11 @@ impl FederationEngine {
             return Err(FedError::BadRequest(
                 "Select at least 2 active posts to fuse".into(),
             ));
+        }
+        if source_seqs.len() > MAX_FUSE_SOURCE_POSTS {
+            return Err(FedError::BadRequest(format!(
+                "Cannot fuse more than {MAX_FUSE_SOURCE_POSTS} posts at once"
+            )));
         }
 
         let mut post_by_seq: HashMap<i64, &ThreadPostItemDto> = HashMap::new();
@@ -10474,6 +10616,9 @@ impl FederationEngine {
                 request_message_id: None,
                 metadata: Value::Object(meta),
             };
+            let fuse_attachments = self
+                .collect_post_attachment_manifests_tx(&mut *tx, thread_id, &source_seqs)
+                .await?;
             if let Ok(res) = self
                 .submit_studio_wake_tx(
                     &mut *tx,
@@ -10481,7 +10626,7 @@ impl FederationEngine {
                     &actor.address,
                     &agent_addr,
                     payload,
-                    &[],
+                    &fuse_attachments,
                     &studio_ctx,
                     false,
                     None,
@@ -10576,7 +10721,9 @@ impl FederationEngine {
         }
 
         let next_md = req.draft_markdown.unwrap_or(existing.draft_markdown);
+        validate_fuse_markdown(&next_md)?;
         let next_comments = req.comments.unwrap_or(existing.comments);
+        validate_fuse_comments(&next_comments)?;
         let comments_json = to_json(&next_comments)?;
 
         sqlx::query(
@@ -10680,9 +10827,12 @@ impl FederationEngine {
         };
         let agent_addr = Address::from_str(&target_agent_str)?;
 
+        validate_fuse_comments(&req.comments)?;
+        validate_fuse_instruction(req.instruction.as_deref())?;
         let current_md = req
             .draft_markdown
             .unwrap_or_else(|| existing.draft_markdown.clone());
+        validate_fuse_markdown(&current_md)?;
         let comments_json = to_json(&req.comments)?;
         let next_round = existing.round + 1;
 
@@ -10705,7 +10855,7 @@ impl FederationEngine {
         if !req.comments.is_empty() {
             let mut comment_lines = vec!["<review_comments>".to_owned()];
             for c in &req.comments {
-                let quote = c.line_text.replace('"', "'");
+                let quote = sanitize_xml_attr(&c.line_text);
                 comment_lines.push(format!(
                     "<comment lines=\"L{}..L{}\" quote=\"{quote}\">{}</comment>",
                     c.line_start,
@@ -10746,6 +10896,9 @@ impl FederationEngine {
             request_message_id: None,
             metadata: Value::Object(meta),
         };
+        let fuse_attachments = self
+            .collect_post_attachment_manifests_tx(&mut *tx, thread_id, &existing.source_seqs)
+            .await?;
         let res = self
             .submit_studio_wake_tx(
                 &mut *tx,
@@ -10753,7 +10906,7 @@ impl FederationEngine {
                 &actor.address,
                 &agent_addr,
                 payload,
-                &[],
+                &fuse_attachments,
                 &studio_ctx,
                 false,
                 None,
@@ -10847,6 +11000,7 @@ impl FederationEngine {
                 "Fused agreement body cannot be empty".into(),
             ));
         }
+        validate_fuse_markdown(&final_body)?;
 
         for seq in &existing.source_seqs {
             let fused_into: Option<Option<i64>> = sqlx::query_scalar(
@@ -10960,7 +11114,74 @@ impl FederationEngine {
             .load_fuse_draft_by_id_tx(&mut *tx, draft_id)
             .await?
             .ok_or_else(|| FedError::Internal(anyhow::anyhow!("Missing fuse draft after commit")))?;
+
+        let committed_set: HashSet<i64> = existing.source_seqs.iter().copied().collect();
+        let active_other_rows = sqlx::query(
+            "SELECT id, source_seqs_json, status, turn_id, pending_request_id, created_by
+             FROM studio_thread_fuse_drafts
+             WHERE thread_id = $1 AND id <> $2 AND status IN ('drafting', 'reviewing')",
+        )
+        .bind(thread_id)
+        .bind(draft_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut superseded_dtos: Vec<ThreadFuseDraftDto> = Vec::new();
+        let mut superseded_turn_ids: Vec<Uuid> = Vec::new();
+        let withdraw_now = Utc::now();
+        for row in active_other_rows {
+            let other_id: String = row.get(0);
+            let other_seqs: Vec<i64> =
+                serde_json::from_str(row.get::<&str, _>(1)).unwrap_or_default();
+            if !other_seqs.iter().any(|s| committed_set.contains(s)) {
+                continue;
+            }
+            let other_status: String = row.get(2);
+            let other_turn_id: Option<String> = row.get(3);
+            let other_pr_id: Option<String> = row.get(4);
+            let other_created_by: String = row.get(5);
+            sqlx::query(
+                "UPDATE studio_thread_fuse_drafts
+                 SET status = 'discarded',
+                     error_message = 'Superseded by committed fuse agreement',
+                     updated_at = $2
+                 WHERE id = $1",
+            )
+            .bind(&other_id)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+            if other_status == "drafting" {
+                if let Some(tid_str) = other_turn_id
+                    && let Ok(tid) = parse_uuid(&tid_str)
+                {
+                    superseded_turn_ids.push(tid);
+                } else if let Some(pr_str) = other_pr_id
+                    && let Ok(pr_id) = parse_uuid(&pr_str)
+                {
+                    let requester = Address::from_str(&other_created_by)
+                        .unwrap_or_else(|_| actor.address.clone());
+                    let _ = self
+                        .withdraw_pending_request_tx(&mut *tx, &requester, pr_id, withdraw_now)
+                        .await;
+                }
+            }
+            if let Some(sup_dto) = self.load_fuse_draft_by_id_tx(&mut *tx, &other_id).await? {
+                superseded_dtos.push(sup_dto);
+            }
+        }
         tx.commit().await?;
+
+        for tid in superseded_turn_ids {
+            let _ = self
+                .cancel_turn(
+                    actor,
+                    tid,
+                    CancelTurnRequest {
+                        reason: Some("Superseded by committed fuse agreement".into()),
+                    },
+                )
+                .await;
+        }
 
         let dto = self.hydrate_thread(thread_id).await?;
         self.publish_studio_event(
@@ -10969,6 +11190,14 @@ impl FederationEngine {
             dto.project_id.as_deref(),
             &serde_json::to_value(&committed_draft).unwrap_or(Value::Null),
         );
+        for sup_dto in superseded_dtos {
+            self.publish_studio_event(
+                "thread_fuse_updated",
+                Some(thread_id),
+                dto.project_id.as_deref(),
+                &serde_json::to_value(&sup_dto).unwrap_or(Value::Null),
+            );
+        }
         self.publish_studio_event(
             "post_created",
             Some(thread_id),
@@ -10997,13 +11226,21 @@ impl FederationEngine {
             ));
         }
 
-        let now_str = now_iso();
+        let now_dt = Utc::now();
+        let now_str = dt_to_iso(now_dt);
         let mut tx = self.db.begin_write().await?;
         let existing = self
             .load_fuse_draft_by_id_tx(&mut *tx, draft_id)
             .await?
             .filter(|d| d.thread_id == thread_id)
             .ok_or_else(|| FedError::NotFound(format!("Fuse draft '{draft_id}' not found")))?;
+
+        let (turn_id_opt, pr_id_opt): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT turn_id, pending_request_id FROM studio_thread_fuse_drafts WHERE id = $1",
+        )
+        .bind(draft_id)
+        .fetch_one(&mut *tx)
+        .await?;
 
         sqlx::query(
             "UPDATE studio_thread_fuse_drafts
@@ -11015,6 +11252,18 @@ impl FederationEngine {
         .execute(&mut *tx)
         .await?;
 
+        if existing.status == "drafting"
+            && turn_id_opt.is_none()
+            && let Some(pr_str) = pr_id_opt.as_deref()
+            && let Ok(pr_id) = parse_uuid(pr_str)
+        {
+            let requester =
+                Address::from_str(&existing.created_by).unwrap_or_else(|_| actor.address.clone());
+            let _ = self
+                .withdraw_pending_request_tx(&mut *tx, &requester, pr_id, now_dt)
+                .await;
+        }
+
         let dto = self
             .load_fuse_draft_by_id_tx(&mut *tx, draft_id)
             .await?
@@ -11022,13 +11271,7 @@ impl FederationEngine {
         tx.commit().await?;
 
         if existing.status == "drafting"
-            && let Some(row) = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT turn_id FROM studio_thread_fuse_drafts WHERE id = $1",
-            )
-            .bind(draft_id)
-            .fetch_optional(self.db.pool())
-            .await?
-            && let Some(tid_str) = row
+            && let Some(tid_str) = turn_id_opt
             && let Ok(tid) = parse_uuid(&tid_str)
         {
             let _ = self

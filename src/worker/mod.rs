@@ -490,7 +490,10 @@ impl AttemptCheckpointer {
         for steer in &resp.steers {
             if steer.steer_seq > st.max_enqueued_steer_seq {
                 st.max_enqueued_steer_seq = steer.steer_seq;
-                let _ = self.ctrl_tx.try_send(ExecutionControl::Steer(steer.clone()));
+                let mut rewritten = steer.clone();
+                rewritten.instruction =
+                    rewrite_secrets_to_http(&rewritten.instruction, self.client.base_url());
+                let _ = self.ctrl_tx.try_send(ExecutionControl::Steer(rewritten));
             }
         }
     }
@@ -1356,29 +1359,18 @@ fn parse_secret_uri_at(after_prefix: &str) -> Option<(&str, &str, usize)> {
     Some((token, name, slash_pos + 1 + name_len))
 }
 
-/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into
-/// `$<SECRET_NAME> ({server_url}/fed/v1/secret-leases/<lease_token>)`.
-pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
+fn replace_secret_uris(text: &str, mut on_match: impl FnMut(&mut String, &str, &str)) -> String {
     const PREFIX: &str = "chobits-secret://";
     if !text.contains(PREFIX) {
         return text.to_owned();
     }
-    let base = server_url.trim_end_matches('/');
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(idx) = rest.find(PREFIX) {
         out.push_str(&rest[..idx]);
         let after_prefix = &rest[idx + PREFIX.len()..];
         if let Some((token, name, consumed)) = parse_secret_uri_at(after_prefix) {
-            out.push('$');
-            out.push_str(name);
-            out.push_str(" (");
-            if !base.is_empty() {
-                out.push_str(base);
-            }
-            out.push_str("/fed/v1/secret-leases/");
-            out.push_str(token);
-            out.push(')');
+            on_match(&mut out, token, name);
             rest = &after_prefix[consumed..];
         } else {
             out.push_str(PREFIX);
@@ -1387,6 +1379,32 @@ pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into
+/// `$<SECRET_NAME> ({server_url}/fed/v1/secret-leases/<lease_token>)`.
+pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
+    let base = server_url.trim_end_matches('/');
+    replace_secret_uris(text, |out, token, name| {
+        out.push('$');
+        out.push_str(name);
+        out.push_str(" (");
+        if !base.is_empty() {
+            out.push_str(base);
+        }
+        out.push_str("/fed/v1/secret-leases/");
+        out.push_str(token);
+        out.push(')');
+    })
+}
+
+/// Redact `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs down to
+/// `$<SECRET_NAME>` so fuse drafts and summaries never embed live secret lease URLs.
+pub fn redact_secrets_to_names(text: &str) -> String {
+    replace_secret_uris(text, |out, _token, name| {
+        out.push('$');
+        out.push_str(name);
+    })
 }
 
 /// Extract deduplicated `(secret_name, http_url)` pairs for valid `chobits-secret://` URIs.
@@ -2354,5 +2372,62 @@ mod tests {
         assert!(prompt.contains(
             "- Auth: Authorization: Bearer agent-secret-tok (valid for GET requests to Thread, Discover, Blobs, and Secret Leases)"
         ));
+    }
+
+    #[test]
+    fn redact_secrets_to_names_strips_lease_tokens() {
+        let tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd";
+        let input = format!(
+            "Clone using chobits-secret://{tok}/GITEA_TOKEN and leave chobits-secret://short/BAD alone."
+        );
+        let redacted = redact_secrets_to_names(&input);
+        assert_eq!(
+            redacted,
+            "Clone using $GITEA_TOKEN and leave chobits-secret://short/BAD alone."
+        );
+        assert!(!redacted.contains(tok));
+    }
+
+    #[test]
+    fn apply_ack_steers_rewrites_secret_uris() {
+        let tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd";
+        let claimed = sample_claimed_turn("sess-steer");
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+        let (abort_tx, _abort_rx) = watch::channel(false);
+        let cp = AttemptCheckpointer::new(
+            "w-1",
+            WorkerClient::new("http://127.0.0.1:8080/", None).unwrap(),
+            claimed,
+            30,
+            ctrl_tx,
+            abort_tx,
+        );
+        let resp = CheckpointResponse {
+            attempt_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            state: "running".into(),
+            last_checkpoint_seq: 1,
+            lease_expires_at: Utc::now(),
+            cancel_requested: false,
+            cancel_reason: None,
+            steers: vec![TurnSteerDirective {
+                steer_seq: 1,
+                id: Uuid::new_v4(),
+                instruction: format!("Use chobits-secret://{tok}/DEPLOY_KEY now"),
+                requested_by: "alice@site".into(),
+                created_at: Utc::now(),
+            }],
+        };
+        {
+            let mut st = cp.state_mu.lock().unwrap();
+            cp.apply_ack_steers_locked(&mut st, &resp);
+        }
+        let Some(ExecutionControl::Steer(delivered)) = ctrl_rx.try_recv().ok() else {
+            panic!("expected steer control event");
+        };
+        assert_eq!(
+            delivered.instruction,
+            format!("Use $DEPLOY_KEY (http://127.0.0.1:8080/fed/v1/secret-leases/{tok}) now")
+        );
     }
 }

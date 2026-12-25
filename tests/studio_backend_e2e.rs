@@ -4469,3 +4469,673 @@ async fn e2e_thread_fuse_btw_review_revise_commit_and_folded_isolation() {
         h.abort();
     }
 }
+
+#[tokio::test]
+async fn e2e_fuse_hardening_delayed_admission_discard_race_overlap_and_uri_redaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "fuse-hard-site", 42, |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let worker_addr = Address::new("codex", "fuse-hard-site").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let coder_addr = engine
+        .spawn_studio_agent(
+            &alice,
+            chobits::federation::studio_store::SpawnAgentReq {
+                name: Some("coder".into()),
+                display_name: Some("Coder".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: Some(AgentPolicyRule {
+                    agent_address: "coder@fuse-hard-site".into(),
+                    access_mode: "mesh".into(),
+                    allow: vec![alice.address.as_canonical()],
+                    hold: vec![],
+                    approvers: vec![alice.address.as_canonical()],
+                    sharable: false,
+                    unmatched_action: "reject".into(),
+                }),
+                account_slot_id: None,
+                sponsored_by: None,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .address;
+
+    // Upload a blob and mint a secret lease for URI redaction & attachment rewrite verification.
+    let blob = engine
+        .put_blob_from_body(
+            "text/plain",
+            "notes.txt",
+            axum::body::Body::from(Vec::from(b"spec notes".as_slice())),
+        )
+        .await
+        .unwrap();
+    let blob_uri = format!("chobits-blob://sha256/{}/notes.txt", blob.sha256);
+
+    let sec_res: Value = http
+        .post(format!("{url}/fed/v1/me/secrets"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "name": "DEPLOY_PAT", "value": "pat_hard_secret" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sec_id = sec_res["id"].as_str().unwrap().to_owned();
+    let lease_res: Value = http
+        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "secretIds": [sec_id], "ttl": "1h", "maxUses": 2 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret_uri = lease_res["leases"][0]["uri"].as_str().unwrap().to_owned();
+
+    // Post #1 wakes @coder so a turn is active (busy) when Fuse draft is initiated!
+    let th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Fuse Hardening",
+            "prompt": format!("@{coder_addr} inspect baseline")
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = th["thread"]["id"].as_str().unwrap().to_owned();
+
+    // Claim turn 1 without completing it yet, so @coder is busy.
+    let worker_client =
+        WorkerClient::new(&url, engine.config.worker_token.clone()).unwrap();
+    let inst = Uuid::new_v4();
+    let c1 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Post #2 & #3 containing chobits-blob:// and chobits-secret:// (silent, using Post#2 mentioning coder? No, plain posts with stored attachments? Include blob_uri in Post#2).
+    // Let's upload via composer/post body referencing chobits-blob doesn't auto-insert unless uploaded, so insert post #2 directly with attachment manifest or via post body + check.
+    let p2_res: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "body": format!("Compare {blob_uri} and {secret_uri}"),
+            "inReplyTo": 1,
+            "silent": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let p2_seq = p2_res["thread"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "post")
+        .last()
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(p2_seq, 2);
+    // Attach the blob manifest onto post #2 in SQLite (simulating an uploaded attachment on post #2).
+    let atts_json = serde_json::to_string(&vec![blob.clone()]).unwrap();
+    sqlx::query("UPDATE studio_thread_posts SET attachments_json = $3 WHERE thread_id = $1 AND seq = $2")
+        .bind(&thread_id)
+        .bind(p2_seq)
+        .bind(&atts_json)
+        .execute(engine.db.pool())
+        .await
+        .unwrap();
+
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": "Agreed on notes.txt", "inReplyTo": 2, "silent": true }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 1. Initiate Fuse Draft A for [2, 3] while turn 1 is still running -> queued pre-admission (turn_id IS NULL)!
+    let draft_a: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "sourceSeqs": [2, 3] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft_a_id = draft_a["id"].as_str().unwrap().to_owned();
+    let pre_tid: Option<String> = sqlx::query_scalar(
+        "SELECT turn_id FROM studio_thread_fuse_drafts WHERE id = $1",
+    )
+    .bind(&draft_a_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert!(pre_tid.is_none(), "turn_id should be NULL before admission");
+
+    // Completing turn 1 triggers delayed admission -> MUST backfill studio_thread_fuse_drafts.turn_id!
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-h1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "[NO_REPLY]".into(),
+                summary: "Done".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let backfilled_tid: Option<String> = sqlx::query_scalar(
+        "SELECT turn_id FROM studio_thread_fuse_drafts WHERE id = $1",
+    )
+    .bind(&draft_a_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert!(backfilled_tid.is_some(), "delayed admission must backfill fuse draft turn_id");
+
+    // Claim Fuse Draft A -> verify <fuse_source> rewrites blob URI to HTTP and redacts secret URI to $DEPLOY_PAT!
+    let c_fuse_a = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let fuse_prompt = build_turn_prompt(&url, &c_fuse_a);
+    assert!(
+        fuse_prompt.contains(&format!("{url}/fed/v1/blobs/{}", blob.sha256)),
+        "expected blob HTTP rewrite in fuse prompt: {fuse_prompt}"
+    );
+    assert!(
+        !fuse_prompt.contains("chobits-blob://"),
+        "raw blob URI must not leak in fuse prompt: {fuse_prompt}"
+    );
+    assert!(
+        fuse_prompt.contains("$DEPLOY_PAT"),
+        "expected redacted secret name in fuse prompt: {fuse_prompt}"
+    );
+    assert!(
+        !fuse_prompt.contains("chobits-secret://") && !fuse_prompt.contains("/fed/v1/secret-leases/"),
+        "secret lease URL must be redacted from <fuse_source>: {fuse_prompt}"
+    );
+
+    // 2. Discard Draft A while its /btw turn is still running, then complete turn -> MUST NOT resurrect Draft A!
+    worker_client
+        .checkpoint(
+            c_fuse_a.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "sid-h1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    http.delete(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts/{draft_a_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Worker completes the stale turn anyway -> Draft A MUST stay discarded!
+    let _ = worker_client
+        .checkpoint(
+            c_fuse_a.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-h1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "### Stale Draft Should Not Resurrect".into(),
+                summary: "Done".into(),
+            },
+        )
+        .await;
+
+    let status_after: String = sqlx::query_scalar(
+        "SELECT status FROM studio_thread_fuse_drafts WHERE id = $1",
+    )
+    .bind(&draft_a_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(status_after, "discarded");
+
+    // 3. Create two overlapping drafts (Draft B for [2, 3] completed into reviewing; Draft C for [2, 3] queued behind active Draft B or left reviewing).
+    let draft_b: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "sourceSeqs": [2, 3] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft_b_id = draft_b["id"].as_str().unwrap().to_owned();
+    let c_fuse_b = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c_fuse_b.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "sid-h1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    // Create Draft C while Draft B's turn is running (overlapping [2, 3], queued pre-admission!).
+    let draft_c: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "sourceSeqs": [2, 3] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft_c_id = draft_c["id"].as_str().unwrap().to_owned();
+
+    // Input size bounds: oversized markdown fails with 400 Bad Request once Draft B finishes.
+    worker_client
+        .checkpoint(
+            c_fuse_b.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-h1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "### Agreed Notes".into(),
+                summary: "Done".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let huge_md = "x".repeat(300 * 1024);
+    let oversized_resp = http
+        .patch(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts/{draft_b_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "draftMarkdown": huge_md }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Commit Draft B -> MUST auto-discard overlapping Draft C!
+    let th_after_commit: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts/{draft_b_id}/commit"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "draftMarkdown": "### Final Agreed Notes" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        th_after_commit
+            .get("fuseDrafts")
+            .and_then(|v| v.as_array())
+            .is_none_or(|arr| arr.is_empty()),
+        "overlapping active drafts should be discarded after commit: {th_after_commit:?}"
+    );
+    let c_status: String = sqlx::query_scalar(
+        "SELECT status FROM studio_thread_fuse_drafts WHERE id = $1",
+    )
+    .bind(&draft_c_id)
+    .fetch_one(engine.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(c_status, "discarded");
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_session_lost_resets_thread_cursor_and_redelivers_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "sl-cursor-site", 42, |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let worker_addr = Address::new("codex", "sl-cursor-site").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let coder_addr = engine
+        .spawn_studio_agent(
+            &alice,
+            chobits::federation::studio_store::SpawnAgentReq {
+                name: Some("coder".into()),
+                display_name: Some("Coder".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: Some(AgentPolicyRule {
+                    agent_address: "coder@sl-cursor-site".into(),
+                    access_mode: "mesh".into(),
+                    allow: vec![alice.address.as_canonical()],
+                    hold: vec![],
+                    approvers: vec![alice.address.as_canonical()],
+                    sharable: false,
+                    unmatched_action: "reject".into(),
+                }),
+                account_slot_id: None,
+                sponsored_by: None,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .address;
+
+    let th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Session Lost History Reset",
+            "prompt": format!("@{coder_addr} step one context")
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = th["thread"]["id"].as_str().unwrap().to_owned();
+
+    let worker_client =
+        WorkerClient::new(&url, engine.config.worker_token.clone()).unwrap();
+    let inst = Uuid::new_v4();
+    let c1 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-before-loss".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "Completed step one.".into(),
+                summary: "Completed".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Post #3 is a silent Alice note (so @coder hasn't seen it yet), then Post #4 wakes @coder and reports SessionLost at seq=1.
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": "Silent background context before step two", "silent": true }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": format!("@{coder_addr} step two please") }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let c2 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c2.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "sid-before-loss".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c2.attempt_id,
+            &CheckpointRequest::SessionLost {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                lost_session_id: "sid-before-loss".into(),
+                summary: "Upstream session evicted".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Server spawns replacement @coder and re-queues Turn 2 -> thread_context MUST re-deliver history from #1 & #3!
+    let c3 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected re-queued turn after session_lost");
+    let ctx_seqs: Vec<u64> = c3
+        .input_snapshot
+        .thread_context
+        .iter()
+        .map(|p| p.seq)
+        .collect();
+    assert_eq!(ctx_seqs, vec![1, 3]);
+
+    for h in handles {
+        h.abort();
+    }
+}
