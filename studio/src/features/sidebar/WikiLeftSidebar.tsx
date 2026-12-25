@@ -1,7 +1,7 @@
 import { memo, useState, type CSSProperties, type ReactNode } from 'react';
 import { Button, Layer, Search } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
-import { Add, Archive, ArrowLeft, ChevronDown, ChevronRight, Document, Earth, FolderOpen } from '@carbon/icons-react';
+import { Add, Archive, ArrowLeft, Book, ChevronDown, ChevronRight, Document, Earth, EventSchedule, FolderOpen, Home } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { useSliceT } from '../../i18n';
@@ -19,9 +19,10 @@ const EMPTY_PAGES: ProjectWikiPage[] = [];
 export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHandle }: WikiLeftSidebarProps) {
   const t = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
-  const { pages, activeSlug, wikiDraftMode, canEdit, archivedCount, directoryOpen, archivedThreadsOpen } =
+  const { pages, activeSlug, wikiDraftMode, canEdit, archivedCount, directoryOpen, archivedThreadsOpen, actionableCount, enabledCronjobsCount, totalWikiPages } =
     useStudioSelector((s) => {
       const p = s.wikiByProject[project.id] ?? EMPTY_PAGES;
+      const projects = s.getVisibleProjects();
       return {
         pages: p,
         activeSlug: s.activeWikiSlugByProject[project.id] ?? p[0]?.slug ?? '',
@@ -30,6 +31,9 @@ export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHa
         archivedCount: s.threads.reduce((n, th) => n + (s.isThreadUserArchived(th.id) && s.getThreadAccess(th).canRead ? 1 : 0), 0),
         directoryOpen: s.directoryOpen,
         archivedThreadsOpen: s.archivedThreadsOpen,
+        actionableCount: s.getDashboardActionableCount(),
+        enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
+        totalWikiPages: projects.reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
       };
     }, shallowEqual);
 
@@ -71,6 +75,24 @@ export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHa
       </div>
 
       <div className="cb-sidebar-scroll">
+        <nav className="cb-mobile-nav-section" aria-label={t('topbarNavAria')}>
+          <button type="button" className="cb-nav-item" onClick={() => actions.openDashboard()}>
+            <Home size={16} className="cb-icon-fixed" aria-hidden="true" />
+            <span className="cb-nav-item-main">{t('topbarDashboard')}</span>
+            {actionableCount > 0 && <Tag size="sm" type="blue">{actionableCount}</Tag>}
+          </button>
+          <button type="button" className="cb-nav-item is-active" onClick={() => actions.openGlobalWiki()}>
+            <Book size={16} className="cb-icon-fixed" aria-hidden="true" />
+            <span className="cb-nav-item-main">{t('topbarWiki')}</span>
+            {totalWikiPages > 0 && <Tag size="sm" type="gray">{totalWikiPages}</Tag>}
+          </button>
+          <button type="button" className="cb-nav-item" onClick={() => actions.openCronjobsPage()}>
+            <EventSchedule size={16} className="cb-icon-fixed" aria-hidden="true" />
+            <span className="cb-nav-item-main">{t('topbarCronjobs')}</span>
+            {enabledCronjobsCount > 0 && <Tag size="sm" type="gray">{enabledCronjobsCount}</Tag>}
+          </button>
+        </nav>
+
         {filteredGroups.length > 0 ? (
           filteredGroups.map((grp) => {
             const isCollapsed = !normalizedQuery && Boolean(collapsedGroups[grp.group]);

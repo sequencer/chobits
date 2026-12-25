@@ -56,8 +56,10 @@
   display: flex;
   flex-direction: column;
   max-block-size: 16rem;
+  max-block-size: min(16rem, max(6.5rem, calc(100dvh - 15.5rem)));
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding-block: $spacing-01;
 
   &--exiting {
@@ -207,4 +209,7 @@
 
 @media (max-width: 42rem) {
   .cb-nt-completion-menu { left: $spacing-03 !important; right: $spacing-03; inline-size: auto; }
+  .cb-nt-completion-main { overflow: hidden; }
+  .cb-nt-completion-main .gl-id { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cb-nt-completion-meta { max-inline-size: 7.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
