@@ -448,9 +448,21 @@ def test_worker_codex_web_pty_login_slot_isolation_and_rate_limit(
     )
     slot_id = completed["committedSlot"]["id"]
     assert completed["committedSlot"]["localPolicy"] == "allow_borrow"
-    assert abs(completed["committedSlot"]["remainingPct"] - 14.0) < 0.01
-    assert "5h: 14% left" in (completed["committedSlot"].get("quotaHint") or "")
-    assert completed["committedSlot"].get("resetAt") is not None
+    assert completed["committedSlot"]["health"] in ("loading", "ready")
+    ready_slot = site.wait_for(
+        "codex slot transitions from loading to ready with measured quota",
+        lambda: next(
+            (
+                acc
+                for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+                if acc["id"] == slot_id and acc.get("health") == "ready"
+            ),
+            None,
+        ),
+    )
+    assert abs(ready_slot["remainingPct"] - 14.0) < 0.01
+    assert "5h: 14% left" in (ready_slot.get("quotaHint") or "")
+    assert ready_slot.get("resetAt") is not None
 
     # Verify codex-chan discovered real models + reasoningEfforts from fake_codex and fed them to the server!
     site.wait_for(
@@ -589,6 +601,8 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         extra_env={
             "CHOBITS_CLAUDE_BIN": str(fake_claude),
             "CHOBITS_BWRAP_BIN": "auto",
+            "CHOBITS_ANTHROPIC_USAGE_URL": "disabled",
+            "CHOBITS_CLAUDE_MODELS_URL": "disabled",
         },
     )
 
@@ -638,7 +652,30 @@ def test_worker_claude_alacritty_pty_login_and_live_server(
         ),
     )
     slot_id = completed["committedSlot"]["id"]
-    assert completed["committedSlot"]["remainingPct"] == 100.0
+    assert completed["committedSlot"]["health"] in ("loading", "ready")
+    ready_slot = site.wait_for(
+        "claude slot transitions from loading to ready after prefetch",
+        lambda: next(
+            (
+                acc
+                for acc in site.api("GET", "/fed/v1/studio/worker-accounts")
+                if acc["id"] == slot_id and acc.get("health") == "ready"
+            ),
+            None,
+        ),
+    )
+    assert ready_slot["remainingPct"] == 100.0
+
+    # Verify claude-chan discovered real models from fake_claude's published-e2e.json catalog.
+    site.wait_for(
+        "claude-chan live model catalog pushed to server",
+        lambda: any(
+            w.get("address") == worker_address
+            and [m.get("id") for m in (w.get("models") or [])]
+            == ["claude-opus-4-6", "claude-sonnet-4-6"]
+            for w in site.api("GET", "/fed/v1/studio/workers")
+        ),
+    )
 
     # 2b. Verify direct non-PTY API key login writes isolated settings.json and never leaks apiKey.
     api_login = site.api(
