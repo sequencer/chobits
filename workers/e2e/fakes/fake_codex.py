@@ -225,7 +225,7 @@ def main() -> int:
                     }
                 )
 
-            if "[BTW Side Request]" in text:
+            if "<btw_request " in text:
                 _emit(
                     {
                         "jsonrpc": "2.0",

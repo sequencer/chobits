@@ -26,6 +26,10 @@ export const MonacoCompareSurface = memo(function MonacoCompareSurface(props: Mo
   const editorRef = useRef<monaco.editor.IStandaloneDiffEditor | undefined>(undefined);
   const modelsRef = useRef<monaco.editor.ITextModel[]>([]);
   const initRef = useRef({ fontSize, theme, wordWrap, sideBySide, readOnly, fileExists });
+  const modifiedValueRef = useRef(modifiedValue);
+  useLayoutEffect(() => {
+    modifiedValueRef.current = modifiedValue;
+  }, [modifiedValue]);
 
   useLayoutEffect(() => {
     const el = hostRef.current;
@@ -66,8 +70,8 @@ export const MonacoCompareSurface = memo(function MonacoCompareSurface(props: Mo
     if (!made) return;
     const left = monaco.editor.createModel(original, 'plaintext');
     syncingRef.current = true;
-    const disposableRight = fileExists ? undefined : monaco.editor.createModel(modifiedValue, 'plaintext');
-    const right = disposableRight ?? getOrCreateCachedModel(`${threadId}::${filePath}`, modifiedValue);
+    const disposableRight = fileExists ? undefined : monaco.editor.createModel(modifiedValueRef.current, 'plaintext');
+    const right = disposableRight ?? getOrCreateCachedModel(`${threadId}::${filePath}`, modifiedValueRef.current);
     modelsRef.current = [left, right];
     made.setModel({ original: left, modified: right });
     syncingRef.current = false;
@@ -77,11 +81,19 @@ export const MonacoCompareSurface = memo(function MonacoCompareSurface(props: Mo
       modelsRef.current = [];
       left.dispose(); disposableRight?.dispose();
     };
-  }, [threadId, filePath, original, fileExists, modifiedValue, syncingRef]);
+  }, [threadId, filePath, original, fileExists, syncingRef]);
+
+  useLayoutEffect(() => {
+    const right = modelsRef.current[1];
+    if (!right || right.isDisposed() || right.getValue() === modifiedValue) return;
+    syncingRef.current = true;
+    right.pushEditOperations([], [{ range: right.getFullModelRange(), text: modifiedValue }], () => null);
+    syncingRef.current = false;
+  }, [modifiedValue, syncingRef]);
 
   useLayoutEffect(() => {
     highlightAs(modelsRef.current, basename(filePath), chosenLanguage, (n) => cbRef.current.onLanguageName(n));
-  }, [cbRef, threadId, filePath, original, modifiedValue, chosenLanguage]);
+  }, [cbRef, threadId, filePath, original, fileExists, chosenLanguage]);
 
   useEffect(() => {
     editorRef.current?.updateOptions({ fontSize, wordWrap: wordWrap ? 'on' : 'off', renderSideBySide: sideBySide });

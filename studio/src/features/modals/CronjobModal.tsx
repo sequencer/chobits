@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useState } from 'react';
+import { memo, useId, useMemo, useState } from 'react';
 import { InlineNotification, NumberInput, Select, SelectItem, TextArea, TextInput, Toggle } from '@carbon/react';
 import { Tearsheet } from '@carbon/ibm-products';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
@@ -89,10 +89,10 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
   const { tc } = useI18n();
   const t = useSliceT(CRONJOB_MESSAGES);
   const actions = useStudioActions();
-  const { viewer, identities, getVisibleThreads, getVisibleProjects, getThreadAccess, canManageProject } = useStudioSelector(
+  const { viewer, identities, getVisibleThreads, getVisibleProjects, getThreadAccess, canTalkInProject } = useStudioSelector(
     (s) => ({
       viewer: s.viewer, identities: s.identities, getVisibleThreads: s.getVisibleThreads,
-      getVisibleProjects: s.getVisibleProjects, getThreadAccess: s.getThreadAccess, canManageProject: s.canManageProject,
+      getVisibleProjects: s.getVisibleProjects, getThreadAccess: s.getThreadAccess, canTalkInProject: s.canTalkInProject,
     }),
     shallowEqual,
   );
@@ -107,19 +107,13 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
     [getThreadAccess, getVisibleThreads],
   );
   const writableProjects = useMemo(
-    () => getVisibleProjects().filter((p) => p.creator === viewer || canManageProject(p) || p.members.some((m) => m.address === viewer && (m.permission === 'talk' || m.permission === 'admin'))),
-    [canManageProject, getVisibleProjects, viewer],
+    () => getVisibleProjects().filter((p) => canTalkInProject(p)),
+    [canTalkInProject, getVisibleProjects],
   );
 
   const [form, setForm] = useState<CronForm>(() => buildInitialForm(editJob, modalState, writableThreads, siteAgents));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setForm(buildInitialForm(editJob, modalState, writableThreads, siteAgents));
-    setError(null); setSubmitting(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editJob?.id, modalState.defaultKind, modalState.defaultThreadId]);
 
   const patch = (next: Partial<CronForm>) => setForm((p) => ({ ...p, ...next }));
   const textField = (suffix: string, field: keyof CronForm, labelKey: CronMsgKey, phKey: CronMsgKey, focus?: boolean) => (
@@ -168,7 +162,7 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
       ]}
     >
       <div className="cb-cron-modal-body">
-        {error && <InlineNotification kind="error" lowContrast hideCloseButton title="Error" subtitle={error} />}
+        {error && <InlineNotification kind="error" lowContrast hideCloseButton title={tc('errorTitle')} subtitle={error} />}
 
         <div className="cb-cron-modal-section">
           <div className="cb-cron-modal-row">
@@ -200,7 +194,7 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
                 <SelectField id={`${uid}-poll-cond`} label={t('fieldPollConditionLabel')} value={form.pollCondition} onChange={(v) => patch({ pollCondition: v as CronjobPollCondition })} options={POLL_CONDITIONS.map(([v, k]) => [v, t(k)])} />
               </div>
               {form.pollCondition === 'on_change' && (
-                <Toggle id={`${uid}-fire-initial`} size="sm" labelText={t('fieldFireOnInitialLabel')} labelA="No" labelB="Yes" toggled={form.pollFireOnInitial} onToggle={(pollFireOnInitial) => patch({ pollFireOnInitial })} />
+                <Toggle id={`${uid}-fire-initial`} size="sm" labelText={t('fieldFireOnInitialLabel')} labelA={tc('no')} labelB={tc('yes')} toggled={form.pollFireOnInitial} onToggle={(pollFireOnInitial) => patch({ pollFireOnInitial })} />
               )}
               {form.pollCondition === 'contains' && textField('match-contains', 'pollMatchPattern', 'fieldMatchPatternLabel', 'fieldMatchPatternPlaceholderContains')}
               {form.pollCondition === 'json_match' && (
@@ -247,5 +241,10 @@ const CronjobModalBody = memo(function CronjobModalBody({ modalState }: { modalS
 
 export const CronjobModal = memo(function CronjobModal() {
   const modalState = useStudioSelector((s) => s.cronjobModalState);
-  return modalState?.open ? <CronjobModalBody modalState={modalState} /> : null;
+  return modalState?.open ? (
+    <CronjobModalBody
+      key={`${modalState.editJob?.id ?? 'new'}:${modalState.defaultKind ?? ''}:${modalState.defaultThreadId ?? ''}`}
+      modalState={modalState}
+    />
+  ) : null;
 });

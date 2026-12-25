@@ -37,6 +37,7 @@ pub const SERVER_OWNED_META_KEYS: &[&str] = &[
     "studio_in_reply_to",
     "studio_thread_path",
     "studio_wake_mode",
+    "studio_participants",
     "wake_link",
     "invoked_by",
     "sponsored_by",
@@ -635,7 +636,7 @@ impl FederationEngine {
             if local_studio_ctx.is_some_and(|ctx| {
                 matches!(
                     ctx.wake_mode.as_str(),
-                    "summary_refresh" | "btw" | "next_prompt" | "quote_ask"
+                    "summary_refresh" | "fuse_draft" | "btw" | "next_prompt" | "quote_ask"
                 )
             }) {
                 (Some(PERM_READ_ONLY.to_owned()), false, PERM_READ_ONLY)
@@ -786,6 +787,10 @@ impl FederationEngine {
             }
             if let Some(obj) = snap.payload.metadata.as_object_mut() {
                 obj.insert("studio_thread_title".to_owned(), json!(title));
+                let mut sorted_parts = part_rows;
+                sorted_parts.sort();
+                sorted_parts.dedup();
+                obj.insert("studio_participants".to_owned(), json!(sorted_parts));
             }
         }
 
@@ -1270,7 +1275,7 @@ impl FederationEngine {
 
         let unseen_posts = sqlx::query(
             "SELECT seq, author FROM studio_thread_posts
-             WHERE thread_id = $1 AND seq > $2
+             WHERE thread_id = $1 AND seq > $2 AND fused_into_seq IS NULL
              ORDER BY seq ASC",
         )
         .bind(thread_id)

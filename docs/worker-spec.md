@@ -43,7 +43,7 @@ A **Chobits worker** is a supervised OS process that executes queued AI agent tu
   | Full canonical address (`<name>@<site>~<id>`) | **No** | Updates on rename while `(<site>, <id>)` stays fixed. |
   | `harness` | **Yes** | Fixed permanently when an Agent Account is spawned. |
 
-- Concealing `~<id>` is **strictly a WebUI frontend presentation rule**. Workers MUST preserve full `<name>@<site>~<id>` strings in all wire payloads, `harness_binding`, logs, `[Wake-up Context]` headers, correspondence blocks, and prompt bodies.
+- Concealing `~<id>` is **strictly a WebUI frontend presentation rule**. Workers MUST preserve full `<name>@<site>~<id>` strings in all wire payloads, `harness_binding`, logs, `<participants>` directories, and outbound mentions. In rendered prompt transcripts (`<context>`, `<correspondence>`, `<thread_history>`, `<message>`), workers map each participant to a concise short handle while listing the full `<short>: <name>@<site>~<id>` mapping inside `<participants>`.
 
 ### OS Process Model & Limits
 
@@ -638,7 +638,7 @@ function resolve_turn_workspace(config: WorkerConfig, claimed: ClaimedTurn) -> P
 
 ### 4.2 1:1 Session Binding & Lost-Session Self-Recovery
 
-Each Agent Account (`<name>@<site>~<id>`) maps **1:1** to one native harness session on an immutable `harness`. Shared memory across Conversations lives in the Thread (`[Wake-up Context]`, Thread summary, and workspace files) rather than cross-harness session migration.
+Each Agent Account (`<name>@<site>~<id>`) maps **1:1** to one native harness session on an immutable `harness`. Shared memory across Conversations lives in the Thread (`<context>`, Thread summary, and workspace files) rather than cross-harness session migration.
 
 Concrete 4-field `HarnessBinding` record (all string fields; `""` when unset):
 - `session_id`: Native harness session ID (`""` until bound)
@@ -653,71 +653,13 @@ Concrete 4-field `HarnessBinding` record (all string fields; `""` when unset):
 
 ### 4.3 Prompt Construction
 
-```pseudocode
-function build_turn_prompt(server_url: string, claimed: ClaimedTurn) -> string:
-    sections = []
-    snap = claimed.input_snapshot
-    meta = snap.payload.metadata
-    all_attachments = unique_attachments(snap)
-    allowed_hashes = { lowercase(att.sha256) for att in all_attachments }
+Workers render turn prompts using explicit XML-delimited envelopes (`<context>`, `<correspondence>`, `<thread_history>`, `<message>`, `<collaboration_note>`, `<secrets>`, `<attachments>`), and `/btw` side requests with `<btw_request purpose="..." read_only="true">`, `<quote>`, and `<question>`.
 
-    // Server guarantees snap.correspondence and snap.thread_context contain strictly
-    // approved/eligible items (never held, rejected, invalidated, withdrawn, expired, or queued job_requests).
-    if snap.correspondence is non-empty:
-        lines = ["New mailbox correspondence since last turn:"]
-        for c in snap.correspondence:
-            c_text = rewrite_blobs_to_http(c.payload.text, server_url, allowed_hashes)
-            if c.kind == "result":
-                outcome_tag = " outcome=" + (c.payload.outcome ?? "unknown")
-                req_tag = (" request_message_id=" + c.payload.request_message_id if c.payload.request_message_id is not null else "")
-                lines.append("- [result" + outcome_tag + req_tag + "] from " + c.from + ": " + c_text)
-            else:
-                lines.append("- [" + c.kind + "] from " + c.from + ": " + c_text)
-        sections.append(join(lines, "\n"))
-
-    if trim(meta["studio_thread_id"] ?? "") != "":
-        // Server-derived Thread context header [Wake-up Context]:
-        // Includes HTTP API URL {server_url}/fed/v1/threads/{thread_id}#post-{post_seq},
-        // canonical URI chobits-thread://{origin_site}/{thread_id}#post-{post_seq},
-        // #iid, title, studio_in_reply_to (when non-null), full canonical invoked_by (<name>@<site>~<id>),
-        // discover URL {server_url}/fed/v1/discover, and whenever claimed.agent_token != "" (federation mode):
-        // "Authorization: Bearer <agent_token>" for read-only Thread, discover, and blob GETs.
-        sections.append(format_thread_wake_context(server_url, snap, claimed.agent_token))
-    else if snap.origin_message_id != "" or claimed.agent_token != "":
-        // Direct-mail / result_wake header [Wake-up Context]:
-        // Includes origin_message_id, full canonical from/invoked_by, discover URL {server_url}/fed/v1/discover,
-        // and whenever claimed.agent_token != "" (federation mode): "Authorization: Bearer <agent_token>"
-        // for read-only /fed/v1/blobs/{sha256} and /fed/v1/discover GETs.
-        sections.append(format_mail_wake_context(server_url, snap, claimed.agent_token))
-
-    if snap.thread_context is non-empty or snap.omitted_thread_context_count > 0:
-        tc_lines = ["Thread #" + meta["studio_thread_iid"] + " (" + meta["studio_thread_title"] + ") — unseen thread context since your last turn (chronological):"]
-        if snap.omitted_thread_context_count > 0:
-            tc_lines.append("[" + snap.omitted_thread_context_count + " older unseen post(s) omitted due to context cap; GET {server_url}/fed/v1/threads/" + meta["studio_thread_id"] + " for full history]")
-        for p in snap.thread_context:
-            // Includes approved unseen posts both before and after studio_post_seq in ascending seq order.
-            reply_tag = (" (reply to #" + p.in_reply_to + ")" if p.in_reply_to is not null else "")
-            p_text = rewrite_blobs_to_http(p.body, server_url, allowed_hashes)
-            tc_lines.append("[#" + p.seq + reply_tag + " @" + p.author + "]: " + trim(p_text))
-        tc_lines.append("---")
-        sections.append(join(tc_lines, "\n"))
-
-    body_text = rewrite_blobs_to_http(snap.payload.text, server_url, allowed_hashes)
-    sections.append(body_text)
-
-    if snap.studio_collaboration_note:
-        sections.append("[Studio Collaboration Note: You share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]")
-
-    // Always list full attachment metadata (name, size_bytes, media_type, sha256, url) even when also referenced inline.
-    if all_attachments is non-empty:
-        att_lines = ["Attachments (download via curl from url if needed):"]
-        for att in all_attachments:
-            att_lines.append("- " + att.name + " (size=" + att.size_bytes + " bytes, type=" + att.media_type + ", sha256=" + att.sha256 + ", url=" + server_url + "/fed/v1/blobs/" + att.sha256 + ")")
-        sections.append(join(att_lines, "\n"))
-
-    return join(non_empty(sections), "\n\n")
-```
-(Every sender identity in prompts MUST preserve full `<name>@<site>~<id>`. `rewrite_blobs_to_http` rewrites strictly `chobits-blob://sha256/<64-lower-hex>/<path>` tokens whose lowercase 64-hex `sha256` appears in `allowed_hashes` to `{server_url}/fed/v1/blobs/<64-lower-hex>`, preserving trailing sentence punctuation and leaving unattached/arbitrary `chobits-blob://` tokens untouched. Both `ClaimedTurn.input_snapshot.correspondence` and `ClaimedTurn.input_snapshot.thread_context` are pre-filtered by the Site Server at Turn admission; workers MUST construct prompt correspondence exclusively from `ClaimedTurn.input_snapshot` and MUST NOT read unfiltered `/conversations/{address}/mailbox` or unfiltered Thread post entries into prompts.)
+Key prompt invariants:
+- **Zero internal scheme leakage:** `chobits-thread://` and `chobits-mail://` MUST NEVER appear in agent prompts. Valid `chobits-blob://sha256/<64-lower-hex>/<path>` tokens (whose hash appears in `unique_attachments(snap)`) are rewritten to `{server_url}/fed/v1/blobs/<sha256>`, and valid `chobits-secret://<lease_token>/<SECRET_NAME>` tokens are rewritten to `$<SECRET_NAME> ({server_url}/fed/v1/secret-leases/<lease_token>)` plus listed in `<secrets>`. (Mid-turn `steer` directives also rewrite `chobits-secret://` URIs at `AttemptCheckpointer` before delivery to the harness.)
+- **Short handles + `<participants>` map:** Transcript attributes and sender headers use concise unambiguous short names (`alice`, `coder`), while `<context>` includes `<participants>` mapping every short handle to its canonical `<name>@<site>~<id>`.
+- **Auth documentation:** Whenever `claimed.agent_token != ""`, `<context>` documents `Authorization: Bearer <agent_token>` as valid for `GET` requests to Thread, Discover, Blobs, and Secret Leases.
+- **Server-authoritative filtering:** Both `ClaimedTurn.input_snapshot.correspondence` and `ClaimedTurn.input_snapshot.thread_context` are pre-filtered by the Site Server at Turn admission (excluding held, rejected, invalidated, withdrawn, expired, and soft-folded posts); workers MUST construct prompts exclusively from `ClaimedTurn.input_snapshot`.
 
 ### 4.4 Hints & Print-and-Forget Outbound Conventions
 

@@ -7,7 +7,8 @@ import {
 } from './studioHelpers';
 import {
   canDeleteProjectHelper, canManageProjectHelper, canMoveThreadToProjectHelper,
-  canPinProjectThreadHelper, canViewProjectHelper, getThreadAccessHelper,
+  canPinProjectThreadHelper, canTalkInProjectHelper, canViewProjectHelper,
+  getProjectRoleHelper, getThreadAccessHelper,
 } from './studioPermissions';
 import { computeWakePlan, parseIdentityAddress } from './wakePlan';
 
@@ -109,8 +110,18 @@ export function useStudioDerived({
     [isSiteAdmin, viewer],
   );
 
+  const canTalkInProject = useCallback(
+    (project: Project, viewerAddr?: string) => canTalkInProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
+    [isSiteAdmin, viewer],
+  );
+
   const canManageProject = useCallback(
     (project: Project, viewerAddr?: string) => canManageProjectHelper(project, viewerAddr ?? viewer, isSiteAdmin),
+    [isSiteAdmin, viewer],
+  );
+
+  const getProjectRole = useCallback(
+    (project: Project, viewerAddr?: string) => getProjectRoleHelper(project, viewerAddr ?? viewer, isSiteAdmin),
     [isSiteAdmin, viewer],
   );
 
@@ -329,7 +340,9 @@ export function useStudioDerived({
     getProject,
     getThreadAccess,
     canViewProject,
+    canTalkInProject,
     canManageProject,
+    getProjectRole,
     canDeleteProject,
     canMoveThreadToProject,
     canPinThread,

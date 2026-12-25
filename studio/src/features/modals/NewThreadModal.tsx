@@ -15,21 +15,23 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
   const actions = useStudioActions();
-  const { theme, viewer, projects, defaultProjectId, savedDraft, lastAgentRename } = useStudioSelector(
+  const { theme, viewer, projects, defaultProjectId, savedDraft, lastAgentRename, canTalkInProject } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, projects: s.projects, defaultProjectId: s.newThreadDefaultProjectId,
       savedDraft: (s.userThreadDraftsByViewer[s.viewer] ?? [])[0] ?? null, lastAgentRename: s.lastAgentRename,
+      canTalkInProject: s.canTalkInProject,
     }),
     shallowEqual,
   );
 
   const talkableProjects = useMemo(
-    () => projects.filter((p) => p.status !== 'archived' && (p.creator === viewer || p.members.some((m) => m.address === viewer && (m.permission === 'talk' || m.permission === 'admin')))),
-    [projects, viewer],
+    () => projects.filter((p) => p.status !== 'archived' && canTalkInProject(p)),
+    [canTalkInProject, projects],
   );
   const [prompt, setPrompt] = useState(() => savedDraft?.prompt ?? '');
-  const [resolvedProjectId, setResolvedProjectId] = useState<string | null>(() =>
-    defaultProjectId && talkableProjects.some((p) => p.id === defaultProjectId) ? defaultProjectId : null,
+  const resolvedProjectId = useMemo(
+    () => (defaultProjectId && talkableProjects.some((p) => p.id === defaultProjectId) ? defaultProjectId : null),
+    [defaultProjectId, talkableProjects],
   );
   const [draftConfirmOpen, setDraftConfirmOpen] = useState(false);
 
@@ -51,23 +53,24 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
     onCaretRestored: () => ghostRef.current?.handleSelect(),
     onNavigateSettings: () => actions.closeNewThreadModal(),
   });
-  closeSlashRef.current = slashWizard.closeReset;
 
   const ghostCompletion = useGhostWordCompletion({
     text: prompt, viewerScope: viewer, textareaRef: promptRef,
     disabled: Boolean(mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || draftConfirmOpen),
     onApplyText: (nextValue, nextCursor) => { mentionWizard.scheduleCaret(nextCursor); setPrompt(nextValue); },
   });
-  ghostRef.current = ghostCompletion;
 
   useEffect(() => {
-    setResolvedProjectId(defaultProjectId && talkableProjects.some((p) => p.id === defaultProjectId) ? defaultProjectId : null);
+    closeSlashRef.current = slashWizard.closeReset;
+    ghostRef.current = ghostCompletion;
+  });
+
+  useEffect(() => {
     const rafId = window.requestAnimationFrame(() => {
       const el = promptRef.current;
       if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
     });
     return () => window.cancelAnimationFrame(rafId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [defaultProjectId]);
 
   useEffect(() => {
@@ -161,5 +164,9 @@ const NewThreadModalBody = memo(function NewThreadModalBody() {
 });
 
 export const NewThreadModal = memo(function NewThreadModal() {
-  return useStudioSelector((s) => s.newThreadModalOpen) ? <NewThreadModalBody /> : null;
+  const { open, defaultProjectId } = useStudioSelector(
+    (s) => ({ open: s.newThreadModalOpen, defaultProjectId: s.newThreadDefaultProjectId }),
+    shallowEqual,
+  );
+  return open ? <NewThreadModalBody key={defaultProjectId ?? '__none__'} /> : null;
 });

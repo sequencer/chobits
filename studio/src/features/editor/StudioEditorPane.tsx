@@ -183,9 +183,9 @@ export const StudioEditorPane = memo(function StudioEditorPane({
     if (cur.moved) { justDraggedRef.current = true; dragTimer.schedule(() => { justDraggedRef.current = false; }, 0); }
   };
 
-  const revertLabel = locale === 'zh-CN' ? '撤销未保存更改' : 'Revert changes';
-  const copyContentLabel = locale === 'zh-CN' ? '复制文件内容' : 'Copy file content';
-  const mdSplitLabel = locale === 'zh-CN' ? '分屏预览 Markdown' : 'Split Markdown view';
+  const revertLabel = t('tabRevertChanges');
+  const copyContentLabel = t('tabCopyContent');
+  const mdSplitLabel = t('tabSplitMarkdown');
 
   const buildTabMenuActions = (tabPath: string): ContextMenuAction[] => {
     const savedTabs = openTabs.filter((p) => !isPathDirty(p));

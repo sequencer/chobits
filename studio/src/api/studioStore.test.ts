@@ -22,6 +22,7 @@ import {
   deleteProjectFromStateHelper,
   deleteThreadDraftHelper,
   deriveThreadTitle,
+  getProjectRoleHelper,
   getSameSiteShareTargetsHelper,
   getThreadAccessHelper,
   getThreadWorkspaceSlugHelper,
@@ -1007,5 +1008,42 @@ describe('store i18n localization helpers', () => {
     );
     expect(validateAgentName('alice', 'laptop', INITIAL_IDENTITIES, 'en')).toContain('already exists');
     expect(validateAgentName('unique-agent', 'laptop', INITIAL_IDENTITIES, 'en')).toBeNull();
+  });
+});
+
+describe('getProjectRoleHelper', () => {
+  it('resolves creator, site admin, explicit member roles via sameIdentity, and non-members consistently', () => {
+    const projAxi = requireItem(INITIAL_PROJECTS.find((p) => p.id === 'proj-axi'), 'proj-axi');
+    const projSec = requireItem(INITIAL_PROJECTS.find((p) => p.id === 'proj-sec'), 'proj-sec');
+    const projFed = requireItem(INITIAL_PROJECTS.find((p) => p.id === 'proj-fed'), 'proj-fed');
+
+    expect(getProjectRoleHelper(projAxi, projAxi.creator, false)).toEqual({
+      roleLabel: 'Creator', tagType: 'blue', canRead: true, canTalk: true, canManage: true,
+    });
+    // Creator keeps Creator badge even when isSiteAdmin is true
+    expect(getProjectRoleHelper(projAxi, projAxi.creator, true).roleLabel).toBe('Creator');
+
+    // Site Admin inspecting private project gets Admin + canTalk/canManage
+    expect(getProjectRoleHelper(projSec, 'alice@laptop', true)).toEqual({
+      roleLabel: 'Admin', tagType: 'purple', canRead: true, canTalk: true, canManage: true,
+    });
+    // Non-admin non-member gets No access
+    expect(getProjectRoleHelper(projSec, 'alice@laptop', false)).toEqual({
+      roleLabel: 'No access', tagType: 'gray', canRead: false, canTalk: false, canManage: false,
+    });
+    // Read-only member gets Member · Read-only
+    expect(getProjectRoleHelper(projSec, 'bob@laptop', false)).toEqual({
+      roleLabel: 'Member · Read-only', tagType: 'warm-gray', canRead: true, canTalk: false, canManage: false,
+    });
+
+    // Explicit member permissions including case-insensitive ~uuid / short@site matching
+    const bobRole = getProjectRoleHelper(projAxi, 'BOB@laptop', false);
+    expect(bobRole).toEqual({
+      roleLabel: 'Member · Talk', tagType: 'teal', canRead: true, canTalk: true, canManage: false,
+    });
+    const fedAdmin = getProjectRoleHelper(projFed, 'alice@laptop', false);
+    expect(fedAdmin).toEqual({
+      roleLabel: 'Admin', tagType: 'purple', canRead: true, canTalk: true, canManage: true,
+    });
   });
 });

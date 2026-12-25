@@ -317,6 +317,12 @@ impl FedDb {
                 "summary_post_seq",
                 "INTEGER NOT NULL DEFAULT 0",
             ),
+            ("studio_thread_posts", "fused_into_seq", "INTEGER"),
+            (
+                "studio_thread_posts",
+                "fused_source_seqs_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
         ];
         for (table, column, definition) in migrations {
             let exists: i64 = sqlx::query_scalar(&format!(
@@ -445,6 +451,7 @@ mod tests {
             "studio_secrets",
             "studio_secret_leases",
             "studio_secret_access_logs",
+            "studio_thread_fuse_drafts",
         ] {
             assert!(
                 tables.iter().any(|t| t == required),

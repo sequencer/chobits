@@ -120,8 +120,11 @@ impl PostCommitEffects {
     }
 
     fn push_run_update(&mut self, upd: StudioRunUpdate) {
+        let kind = upd
+            .event_kind
+            .unwrap_or_else(|| "run_updated".to_owned());
         self.studio_events.push((
-            "run_updated".to_owned(),
+            kind,
             Some(upd.thread_id),
             upd.project_id,
             upd.payload,
@@ -203,6 +206,13 @@ fn studio_wake_mode_from_snapshot(snap: &InputSnapshot) -> String {
 
 fn is_studio_turn(snap: &InputSnapshot) -> bool {
     studio_thread_id_from_snapshot(snap).is_some()
+}
+
+fn is_ephemeral_btw_wake_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim(),
+        "summary_refresh" | "fuse_draft" | "btw" | "next_prompt" | "quote_ask"
+    )
 }
 
 fn truncate_valid_utf8(s: &str, max_bytes: usize) -> String {
@@ -761,7 +771,7 @@ impl FederationEngine {
                 .collect();
 
         let post_rows = sqlx::query(
-            "SELECT seq, author FROM studio_thread_posts
+            "SELECT seq, author, fused_into_seq FROM studio_thread_posts
              WHERE thread_id = $1 AND seq > $2
              ORDER BY seq ASC",
         )
@@ -782,7 +792,8 @@ impl FederationEngine {
 
         for row in post_rows {
             let seq: i64 = row.get(0);
-            if consumed.contains(&seq) {
+            let fused_into_seq: Option<i64> = row.get(2);
+            if fused_into_seq.is_some() || consumed.contains(&seq) {
                 cursor = seq;
                 continue;
             }
@@ -859,17 +870,31 @@ impl FederationEngine {
                 .into_iter()
                 .collect();
 
-        let post_rows = sqlx::query(
-            "SELECT seq, author, in_reply_to, body, attachments_json, created_at
-             FROM studio_thread_posts
-             WHERE thread_id = $1 AND seq > $2 AND seq <> $3
-             ORDER BY seq ASC",
-        )
-        .bind(&ctx.thread_id)
-        .bind(last_seen)
-        .bind(ctx.post_seq)
-        .fetch_all(&mut *tx)
-        .await?;
+        let is_ephemeral_btw = is_ephemeral_btw_wake_mode(&ctx.wake_mode);
+        let post_rows = if is_ephemeral_btw {
+            sqlx::query(
+                "SELECT seq, author, in_reply_to, body, attachments_json, created_at
+                 FROM studio_thread_posts
+                 WHERE thread_id = $1 AND seq > $2 AND fused_into_seq IS NULL
+                 ORDER BY seq ASC",
+            )
+            .bind(&ctx.thread_id)
+            .bind(last_seen)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT seq, author, in_reply_to, body, attachments_json, created_at
+                 FROM studio_thread_posts
+                 WHERE thread_id = $1 AND seq > $2 AND seq <> $3 AND fused_into_seq IS NULL
+                 ORDER BY seq ASC",
+            )
+            .bind(&ctx.thread_id)
+            .bind(last_seen)
+            .bind(ctx.post_seq)
+            .fetch_all(&mut *tx)
+            .await?
+        };
 
         let mut all_eligible: Vec<ThreadContextPost> = Vec::new();
         for row in post_rows {
@@ -915,27 +940,29 @@ impl FederationEngine {
             });
         }
 
-        for p in &all_eligible {
-            consumed.insert(p.seq as i64);
-        }
-        consumed.insert(ctx.post_seq);
-        let consumed_vec: Vec<i64> = consumed.into_iter().collect();
-        let consumed_json = to_json(&consumed_vec)?;
-        sqlx::query(
-            "UPDATE studio_thread_participants
-             SET consumed_post_seqs = $3, updated_at = $4
-             WHERE thread_id = $1 AND address = $2",
-        )
-        .bind(&ctx.thread_id)
-        .bind(&conv_str)
-        .bind(&consumed_json)
-        .bind(dt_to_ms(now))
-        .execute(&mut *tx)
-        .await?;
-
-        let _ = self
-            .advance_contiguous_thread_seen_cursor_tx(&mut *tx, &ctx.thread_id, conv_addr, now)
+        if !is_ephemeral_btw {
+            for p in &all_eligible {
+                consumed.insert(p.seq as i64);
+            }
+            consumed.insert(ctx.post_seq);
+            let consumed_vec: Vec<i64> = consumed.into_iter().collect();
+            let consumed_json = to_json(&consumed_vec)?;
+            sqlx::query(
+                "UPDATE studio_thread_participants
+                 SET consumed_post_seqs = $3, updated_at = $4
+                 WHERE thread_id = $1 AND address = $2",
+            )
+            .bind(&ctx.thread_id)
+            .bind(&conv_str)
+            .bind(&consumed_json)
+            .bind(dt_to_ms(now))
+            .execute(&mut *tx)
             .await?;
+
+            let _ = self
+                .advance_contiguous_thread_seen_cursor_tx(&mut *tx, &ctx.thread_id, conv_addr, now)
+                .await?;
+        }
 
         let total_eligible = all_eligible.len();
         let mut kept_rev = Vec::new();
@@ -1037,6 +1064,7 @@ impl FederationEngine {
         }
 
         if let Some(thread_id) = studio_thread_id_from_snapshot(snap)
+            && !is_ephemeral_btw_wake_mode(&studio_wake_mode_from_snapshot(snap))
             && !snap.thread_context.is_empty()
             && let Some(part_row) = sqlx::query(
                 "SELECT last_seen_post_seq, consumed_post_seqs
@@ -3833,11 +3861,15 @@ impl FederationEngine {
         .bind(&new_addr_str)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE studio_thread_participants SET address = $2 WHERE address = $1")
-            .bind(&old_addr_str)
-            .bind(&new_addr_str)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE studio_thread_participants
+             SET address = $2, last_seen_post_seq = 0, consumed_post_seqs = '[]'
+             WHERE address = $1",
+        )
+        .bind(&old_addr_str)
+        .bind(&new_addr_str)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE studio_threads SET summary_agent = $3
              WHERE site_id = $1 AND summary_agent = $2",
@@ -5484,6 +5516,7 @@ impl FederationEngine {
             payload["usage"] = serde_json::to_value(u).unwrap_or(Value::Null);
         }
         Ok(Some(StudioRunUpdate {
+            event_kind: None,
             thread_id,
             project_id,
             run_id,

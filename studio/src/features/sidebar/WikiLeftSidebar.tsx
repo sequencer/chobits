@@ -26,7 +26,7 @@ export const WikiLeftSidebar = memo(function WikiLeftSidebar({ project, resizeHa
         pages: p,
         activeSlug: s.activeWikiSlugByProject[project.id] ?? p[0]?.slug ?? '',
         wikiDraftMode: s.wikiDraftMode,
-        canEdit: s.canManageProject(project) || project.members.find((m) => m.address === s.viewer)?.permission === 'talk',
+        canEdit: s.canTalkInProject(project),
         archivedCount: s.threads.reduce((n, th) => n + (s.isThreadUserArchived(th.id) && s.getThreadAccess(th).canRead ? 1 : 0), 0),
         directoryOpen: s.directoryOpen,
         archivedThreadsOpen: s.archivedThreadsOpen,

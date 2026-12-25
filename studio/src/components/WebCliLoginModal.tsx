@@ -46,6 +46,7 @@ type IdKey = keyof (typeof IDENTITY_MESSAGES)['en'];
 const LOGIN_STATUS_KIND: Record<WorkerLoginSession['status'], 'succeeded' | 'failed' | 'in-progress' | 'pending'> = {
   completed: 'succeeded', failed: 'failed', cancelled: 'failed', running: 'in-progress', pending: 'pending',
 };
+const TERMINAL_LOGIN_STATUSES = new Set<WorkerLoginSession['status']>(['completed', 'failed', 'cancelled']);
 const LOCAL_POLICIES: readonly [SlotLocalPolicy, IdKey][] = [
   ['owner_only', 'workerAccountsPolicyOwnerOnly'], ['allow_borrow', 'workerAccountsPolicyAllowBorrow'],
   ['allow_team', 'workerAccountsPolicyAllowTeam'], ['allow_global', 'workerAccountsPolicyAllowGlobal'],
@@ -118,6 +119,7 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
   const [oauthInputError, setOauthInputError] = useState<string | null>(null);
   const [copiedCode, triggerCopiedCode] = useTransientValue<string>(2000);
   const [session, setSession] = useState<WorkerLoginSession | null>(initialSession);
+  const sessionRef = useRef<WorkerLoginSession | null>(initialSession);
   const [committedSlot, setCommittedSlot] = useState<WorkerAccountSlot | null>(initialSession?.committedSlot ?? null);
   const [error, setError] = useState<string | null>(initialSession?.error ?? null);
   const [busy, setBusy] = useState(false);
@@ -137,6 +139,11 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
   }, [onCompleted]);
 
   const applySessionUpdate = useCallback((next: WorkerLoginSession) => {
+    const cur = sessionRef.current;
+    if (cur && cur.id === next.id && TERMINAL_LOGIN_STATUSES.has(cur.status) && !TERMINAL_LOGIN_STATUSES.has(next.status)) {
+      return;
+    }
+    sessionRef.current = next;
     setSession(next);
     if (next.error) setError(next.error);
     if (next.status === 'completed' && next.committedSlot) {
@@ -152,10 +159,20 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
     const unsub = actions.subscribeWorkerLoginUpdates((u) => { if (u.id === sessionId) applySessionUpdate(u); });
     if (!isSessionActive) return unsub;
     let active = true;
-    const timer = setInterval(() => {
-      void actions.getWorkerLoginSession(sessionId).then((res) => { if (active && res.session) applySessionUpdate(res.session); });
-    }, 400);
-    return () => { active = false; clearInterval(timer); unsub(); };
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = () => {
+      void actions.getWorkerLoginSession(sessionId).then((res) => {
+        if (active && res.session) applySessionUpdate(res.session);
+      }).finally(() => {
+        if (active) timer = setTimeout(poll, 500);
+      });
+    };
+    timer = setTimeout(poll, 500);
+    return () => {
+      active = false;
+      if (timer !== null) clearTimeout(timer);
+      unsub();
+    };
   }, [actions, applySessionUpdate, isSessionActive, sessionId]);
 
   const startLogin = useCallback(
@@ -181,6 +198,7 @@ export const WebCliLoginModal = memo(function WebCliLoginModal({
   const handleStep2Back = async () => {
     setError(null); setOauthInputError(null);
     if (sessionId && isSessionActive) { setBusy(true); await actions.cancelWorkerLoginSession(sessionId); setBusy(false); }
+    sessionRef.current = null;
     setSession(null); setStepIndex(0);
   };
 

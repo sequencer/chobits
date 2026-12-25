@@ -13,7 +13,7 @@ use anyhow::Result;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -1356,8 +1356,8 @@ fn parse_secret_uri_at(after_prefix: &str) -> Option<(&str, &str, usize)> {
     Some((token, name, slash_pos + 1 + name_len))
 }
 
-/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into Markdown links
-/// `[${SECRET_NAME}]({server_url}/fed/v1/secret-leases/<lease_token>)`.
+/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into
+/// `$<SECRET_NAME> ({server_url}/fed/v1/secret-leases/<lease_token>)`.
 pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
     const PREFIX: &str = "chobits-secret://";
     if !text.contains(PREFIX) {
@@ -1370,10 +1370,12 @@ pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
         out.push_str(&rest[..idx]);
         let after_prefix = &rest[idx + PREFIX.len()..];
         if let Some((token, name, consumed)) = parse_secret_uri_at(after_prefix) {
-            out.push_str("[$");
+            out.push('$');
             out.push_str(name);
-            out.push_str("](");
-            out.push_str(base);
+            out.push_str(" (");
+            if !base.is_empty() {
+                out.push_str(base);
+            }
             out.push_str("/fed/v1/secret-leases/");
             out.push_str(token);
             out.push(')');
@@ -1387,22 +1389,164 @@ pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
     out
 }
 
-fn has_valid_secret_uri(text: &str) -> bool {
+/// Extract deduplicated `(secret_name, http_url)` pairs for valid `chobits-secret://` URIs.
+pub fn extract_secret_leases(text: &str, server_url: &str) -> Vec<(String, String)> {
     const PREFIX: &str = "chobits-secret://";
+    if !text.contains(PREFIX) {
+        return Vec::new();
+    }
+    let base = server_url.trim_end_matches('/');
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
     let mut rest = text;
     while let Some(idx) = rest.find(PREFIX) {
         let after = &rest[idx + PREFIX.len()..];
-        if parse_secret_uri_at(after).is_some() {
-            return true;
+        if let Some((token, name, consumed)) = parse_secret_uri_at(after) {
+            let url = if base.is_empty() {
+                format!("/fed/v1/secret-leases/{token}")
+            } else {
+                format!("{base}/fed/v1/secret-leases/{token}")
+            };
+            if seen.insert(url.clone()) {
+                out.push((name.to_owned(), url));
+            }
+            rest = &after[consumed..];
+        } else {
+            rest = after;
         }
-        rest = after;
     }
-    false
+    out
 }
 
-fn rewrite_turn_uris(text: &str, base: &str, allowed_hashes: &HashSet<String>) -> String {
+pub fn rewrite_turn_uris(text: &str, base: &str, allowed_hashes: &HashSet<String>) -> String {
     let with_blobs = rewrite_blobs_to_http(text, base, allowed_hashes);
     rewrite_secrets_to_http(&with_blobs, base)
+}
+
+fn collect_snapshot_secrets(snap: &InputSnapshot, base: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut scan = |t: &str| {
+        for (name, url) in extract_secret_leases(t, base) {
+            if seen.insert(url.clone()) {
+                out.push((name, url));
+            }
+        }
+    };
+    for c in &snap.correspondence {
+        scan(&c.payload.text);
+    }
+    for p in &snap.thread_context {
+        scan(&p.body);
+    }
+    scan(&snap.payload.text);
+    out
+}
+
+struct ParticipantDirectory {
+    ordered: Vec<(String, String)>,
+    short_by_canonical: HashMap<String, String>,
+}
+
+impl ParticipantDirectory {
+    fn from_snapshot(snap: &InputSnapshot) -> Self {
+        let meta = &snap.payload.metadata;
+        let mut canonicals: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push_addr = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                canonicals.push(trimmed.to_owned());
+            }
+        };
+
+        if let Some(arr) = meta.get("studio_participants").and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    push_addr(s);
+                }
+            }
+        }
+        push_addr(&snap.conversation_address.as_canonical());
+        push_addr(&snap.from.as_canonical());
+        if let Some(inv) = meta.get("invoked_by").and_then(Value::as_str) {
+            push_addr(inv);
+        }
+        if let Some(sp) = meta.get("sponsored_by").and_then(Value::as_str) {
+            push_addr(sp);
+        }
+        for p in &snap.thread_context {
+            push_addr(&p.author.as_canonical());
+        }
+        for c in &snap.correspondence {
+            push_addr(&c.from.as_canonical());
+        }
+
+        let mut base_counts: HashMap<String, usize> = HashMap::new();
+        let mut site_counts: HashMap<String, usize> = HashMap::new();
+        for addr in &canonicals {
+            let base = addr.split('@').next().unwrap_or(addr.as_str()).to_owned();
+            *base_counts.entry(base).or_insert(0) += 1;
+            let name_site = if let Some((name, rest)) = addr.split_once('@') {
+                let site = rest.split('~').next().unwrap_or(rest);
+                format!("{name}@{site}")
+            } else {
+                addr.clone()
+            };
+            *site_counts.entry(name_site).or_insert(0) += 1;
+        }
+
+        let mut ordered = Vec::with_capacity(canonicals.len());
+        let mut short_by_canonical = HashMap::with_capacity(canonicals.len());
+        for addr in canonicals {
+            let base = addr.split('@').next().unwrap_or(addr.as_str());
+            let name_site = if let Some((name, rest)) = addr.split_once('@') {
+                let site = rest.split('~').next().unwrap_or(rest);
+                format!("{name}@{site}")
+            } else {
+                addr.clone()
+            };
+            let short = if base_counts.get(base).copied().unwrap_or(0) <= 1 && !base.is_empty() {
+                base.to_owned()
+            } else if site_counts.get(&name_site).copied().unwrap_or(0) <= 1 {
+                name_site
+            } else {
+                addr.clone()
+            };
+            short_by_canonical.insert(addr.clone(), short.clone());
+            ordered.push((short, addr));
+        }
+
+        Self {
+            ordered,
+            short_by_canonical,
+        }
+    }
+
+    fn short<'a>(&'a self, addr: &'a str) -> &'a str {
+        let trimmed = addr.trim();
+        self.short_by_canonical
+            .get(trimmed)
+            .map(String::as_str)
+            .unwrap_or_else(|| {
+                if trimmed.is_empty() {
+                    "unknown"
+                } else {
+                    trimmed.split('@').next().unwrap_or(trimmed)
+                }
+            })
+    }
+
+    fn append_xml_lines(&self, lines: &mut Vec<String>) {
+        if self.ordered.is_empty() {
+            return;
+        }
+        lines.push("<participants>".to_owned());
+        for (short, canonical) in &self.ordered {
+            lines.push(format!("- {short}: {canonical}"));
+        }
+        lines.push("</participants>".to_owned());
+    }
 }
 
 /// Construct the authoritative prompt passed to a native harness (`worker-spec.md` §4.3).
@@ -1410,32 +1554,15 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
     let base = server_url.trim_end_matches('/');
     let snap = &claimed.input_snapshot;
     let meta = &snap.payload.metadata;
+    let participants = ParticipantDirectory::from_snapshot(snap);
     let all_attachments = unique_attachments(snap);
     let allowed_hashes: HashSet<String> = all_attachments
         .iter()
         .map(|a| a.sha256.trim().to_ascii_lowercase())
         .collect();
+    let secrets = collect_snapshot_secrets(snap, base);
 
     let mut sections = Vec::new();
-
-    if !snap.correspondence.is_empty() {
-        let lines: Vec<String> = std::iter::once("New mailbox correspondence since last turn:".to_owned())
-            .chain(snap.correspondence.iter().map(|c| {
-                format_correspondence_line(c, base, &allowed_hashes)
-            }))
-            .collect();
-        sections.push(lines.join("\n"));
-    }
-
-    let has_secrets = has_valid_secret_uri(&snap.payload.text)
-        || snap
-            .correspondence
-            .iter()
-            .any(|c| has_valid_secret_uri(&c.payload.text))
-        || snap
-            .thread_context
-            .iter()
-            .any(|p| has_valid_secret_uri(&p.body));
 
     let studio_thread_id = meta
         .get("studio_thread_id")
@@ -1443,84 +1570,127 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
         .map(str::trim)
         .unwrap_or("");
     if !studio_thread_id.is_empty() {
-        let mut ctx = format_thread_wake_context(base, snap, &claimed.agent_token);
-        let tok = claimed.agent_token.trim();
-        if has_secrets && !tok.is_empty() {
-            ctx.push_str(&format!(
-                "\nSecret leases: curl -fsSL -H \"Authorization: Bearer {tok}\" <secret_lease_url> returns the raw text/plain secret value (time- and access-count bounded)"
-            ));
-        }
-        sections.push(ctx);
+        sections.push(format_thread_wake_context(
+            base,
+            snap,
+            &claimed.agent_token,
+            &participants,
+        ));
     } else if !snap.origin_message_id.trim().is_empty() || !claimed.agent_token.trim().is_empty() {
-        let mut ctx = format_mail_wake_context(base, snap, &claimed.agent_token);
-        let tok = claimed.agent_token.trim();
-        if has_secrets && !tok.is_empty() {
-            ctx.push_str(&format!(
-                "\nSecret leases: curl -fsSL -H \"Authorization: Bearer {tok}\" <secret_lease_url> returns the raw text/plain secret value (time- and access-count bounded)"
+        sections.push(format_mail_wake_context(
+            base,
+            snap,
+            &claimed.agent_token,
+            &participants,
+        ));
+    }
+
+    if !snap.correspondence.is_empty() {
+        let mut lines = vec!["<correspondence>".to_owned()];
+        for c in &snap.correspondence {
+            lines.push(format_correspondence_line(
+                c,
+                base,
+                &allowed_hashes,
+                &participants,
             ));
         }
-        sections.push(ctx);
+        lines.push("</correspondence>".to_owned());
+        sections.push(lines.join("\n"));
     }
 
     if !snap.thread_context.is_empty() || snap.omitted_thread_context_count > 0 {
-        let thread_iid = meta
-            .get("studio_thread_iid")
-            .and_then(Value::as_u64)
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "?".to_owned());
-        let thread_title = meta
-            .get("studio_thread_title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Untitled thread");
-
         let mut tc_lines = vec![format!(
-            "Thread #{thread_iid} ({thread_title}) — unseen thread context since your last turn (chronological):"
+            "<thread_history omitted=\"{}\">",
+            snap.omitted_thread_context_count
         )];
         if snap.omitted_thread_context_count > 0 {
+            let thread_url = if base.is_empty() {
+                format!("/fed/v1/threads/{studio_thread_id}")
+            } else {
+                format!("{base}/fed/v1/threads/{studio_thread_id}")
+            };
             tc_lines.push(format!(
-                "[{} older unseen post(s) omitted due to context cap; GET {base}/fed/v1/threads/{studio_thread_id} for full history]",
+                "<!-- {} older posts omitted; GET {thread_url} for full history -->",
                 snap.omitted_thread_context_count
             ));
         }
         for post in &snap.thread_context {
-            let reply_tag = post
+            let reply_attr = post
                 .in_reply_to
-                .map(|r| format!(" (reply to #{r})"))
+                .map(|r| format!(" reply_to=\"{r}\""))
                 .unwrap_or_default();
             let body = rewrite_turn_uris(&post.body, base, &allowed_hashes);
+            let author_canon = post.author.as_canonical();
+            let author = participants.short(&author_canon);
             tc_lines.push(format!(
-                "[#{}{} @{}]: {}",
+                "<post seq=\"{}\" author=\"{author}\"{reply_attr}>\n{}\n</post>",
                 post.seq,
-                reply_tag,
-                post.author.as_canonical(),
                 body.trim()
             ));
         }
-        tc_lines.push("---".to_owned());
+        tc_lines.push("</thread_history>".to_owned());
         sections.push(tc_lines.join("\n"));
     }
 
     let body_text = rewrite_turn_uris(&snap.payload.text, base, &allowed_hashes);
     if !body_text.trim().is_empty() {
-        sections.push(body_text);
+        let sender_canon = meta
+            .get("invoked_by")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| snap.from.as_canonical());
+        let sender = participants.short(&sender_canon);
+        let seq_attr = meta
+            .get("studio_post_seq")
+            .and_then(Value::as_u64)
+            .map(|s| format!(" seq=\"{s}\""))
+            .unwrap_or_default();
+        let reply_attr = meta
+            .get("studio_in_reply_to")
+            .and_then(Value::as_u64)
+            .map(|r| format!(" reply_to=\"{r}\""))
+            .unwrap_or_default();
+        sections.push(format!(
+            "<message{seq_attr} author=\"{sender}\"{reply_attr}>\n{}\n</message>",
+            body_text.trim()
+        ));
     }
 
     if snap.studio_collaboration_note {
         sections.push(
-            "[Studio Collaboration Note: You share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]".to_owned(),
+            "<collaboration_note>\nYou share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.\n</collaboration_note>".to_owned(),
         );
     }
 
-    if !all_attachments.is_empty() {
-        let mut att_lines = vec!["Attachments (download via curl from url if needed):".to_owned()];
-        for att in &all_attachments {
-            att_lines.push(format!(
-                "- {} (size={} bytes, type={}, sha256={}, url={base}/fed/v1/blobs/{})",
-                att.name, att.size_bytes, att.media_type, att.sha256, att.sha256
+    if !secrets.is_empty() {
+        let mut s_lines = Vec::with_capacity(secrets.len() + 2);
+        s_lines.push("<secrets>".to_owned());
+        for (name, url) in &secrets {
+            s_lines.push(format!(
+                "- ${name}: GET {url} (returns raw text/plain; time- and access-count bounded; use Auth Bearer header above)"
             ));
         }
+        s_lines.push("</secrets>".to_owned());
+        sections.push(s_lines.join("\n"));
+    }
+
+    if !all_attachments.is_empty() {
+        let mut att_lines = vec!["<attachments>".to_owned()];
+        for att in &all_attachments {
+            let url = if base.is_empty() {
+                format!("/fed/v1/blobs/{}", att.sha256)
+            } else {
+                format!("{base}/fed/v1/blobs/{}", att.sha256)
+            };
+            att_lines.push(format!(
+                "- {} (size={} bytes, type={}, sha256={}, url={url})",
+                att.name, att.size_bytes, att.media_type, att.sha256
+            ));
+        }
+        att_lines.push("</attachments>".to_owned());
         sections.push(att_lines.join("\n"));
     }
 
@@ -1535,8 +1705,11 @@ fn format_correspondence_line(
     c: &CorrespondenceItem,
     server_url: &str,
     allowed_hashes: &HashSet<String>,
+    participants: &ParticipantDirectory,
 ) -> String {
     let text = rewrite_turn_uris(&c.payload.text, server_url, allowed_hashes);
+    let from_canon = c.from.as_canonical();
+    let from_short = participants.short(&from_canon);
     if c.kind == crate::federation::types::MessageKind::Result {
         let outcome_tag = c
             .payload
@@ -1551,16 +1724,9 @@ fn format_correspondence_line(
             .filter(|s| !s.is_empty())
             .map(|id| format!(" request_message_id={id}"))
             .unwrap_or_default();
-        format!(
-            "- [result{outcome_tag}{req_tag}] from {}: {text}",
-            c.from.as_canonical()
-        )
+        format!("- [result{outcome_tag}{req_tag}] from {from_short}: {text}")
     } else {
-        format!(
-            "- [{}] from {}: {text}",
-            c.kind.as_str(),
-            c.from.as_canonical()
-        )
+        format!("- [{}] from {from_short}: {text}", c.kind.as_str())
     }
 }
 
@@ -1568,7 +1734,9 @@ fn format_thread_wake_context(
     server_url: &str,
     snap: &InputSnapshot,
     agent_token: &str,
+    participants: &ParticipantDirectory,
 ) -> String {
+    let base = server_url.trim_end_matches('/');
     let meta = &snap.payload.metadata;
     let thread_id = meta
         .get("studio_thread_id")
@@ -1576,81 +1744,135 @@ fn format_thread_wake_context(
         .map(str::trim)
         .unwrap_or("");
     let post_seq = meta.get("studio_post_seq").and_then(Value::as_u64);
-    let anchor = post_seq.map(|s| format!("#post-{s}")).unwrap_or_default();
-    let api_link = format!("{server_url}/fed/v1/threads/{thread_id}{anchor}");
-    let canonical_uri = meta
-        .get("wake_link")
+    let wake_mode = meta
+        .get("studio_wake_mode")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("chobits-thread://{}/{thread_id}{anchor}", snap.origin_site));
+        .unwrap_or("");
+    let omit_anchor = matches!(wake_mode, "summary_refresh" | "fuse_draft");
 
-    let mut details = Vec::new();
-    if let Some(iid) = meta.get("studio_thread_iid").and_then(Value::as_u64) {
-        details.push(format!("#{iid}"));
-    }
-    if let Some(title) = meta
+    let thread_get_url = if !base.is_empty() {
+        format!("{base}/fed/v1/threads/{thread_id}")
+    } else {
+        format!("/fed/v1/threads/{thread_id}")
+    };
+    let discover_url = if !base.is_empty() {
+        format!("{base}/fed/v1/discover")
+    } else {
+        "/fed/v1/discover".to_owned()
+    };
+
+    let iid_str = meta
+        .get("studio_thread_iid")
+        .and_then(Value::as_u64)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    let title_str = meta
         .get("studio_thread_title")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        details.push(title.to_owned());
-    }
-    if let Some(reply_to) = meta.get("studio_in_reply_to").and_then(Value::as_u64) {
-        details.push(format!("reply_to=#{reply_to}"));
-    }
-    let invoked_by = meta
-        .get("invoked_by")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| snap.from.as_canonical());
-    details.push(format!("by {invoked_by}"));
+        .unwrap_or("Untitled thread");
 
-    let mut out = format!(
-        "[Wake-up Context]\nOriginal wake-up message: {api_link} ({canonical_uri}; {})\n\
-         Thread API: GET {api_link}\n\
-         Discover API: GET {server_url}/fed/v1/discover\n\
-         Workspace files: save shareable files/images in this workspace and reference them as chobits-file://<rel_path>",
-        details.join(" · ")
-    );
+    let mut lines = vec![
+        "<context>".to_owned(),
+        format!("Thread: #{iid_str} \"{title_str}\" (id={thread_id})"),
+    ];
+
+    if !omit_anchor && let Some(seq) = post_seq {
+        let sender_canon = meta
+            .get("invoked_by")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| snap.from.as_canonical());
+        let sender = participants.short(&sender_canon);
+        let reply_suffix = meta
+            .get("studio_in_reply_to")
+            .and_then(Value::as_u64)
+            .map(|r| format!(" (reply to #{r})"))
+            .unwrap_or_default();
+        let sponsor_suffix = meta
+            .get("sponsored_by")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|sp| format!(" (sponsored by {})", participants.short(sp)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Anchor: post #{seq} from {sender}{reply_suffix}{sponsor_suffix}"
+        ));
+    }
+
+    lines.push("API:".to_owned());
+    lines.push(format!("- Thread: GET {thread_get_url}"));
+    lines.push(format!("- Discover: GET {discover_url}"));
     let tok = agent_token.trim();
     if !tok.is_empty() {
-        out.push_str(&format!("\nAuthorization: Bearer {tok}"));
+        lines.push(format!(
+            "- Auth: Authorization: Bearer {tok} (valid for GET requests to Thread, Discover, Blobs, and Secret Leases)"
+        ));
     }
-    out
+    lines.push(
+        "- Workspace files: save shareable files/images in this workspace and reference them as chobits-file://<rel_path>".to_owned(),
+    );
+    participants.append_xml_lines(&mut lines);
+    lines.push("</context>".to_owned());
+    lines.join("\n")
 }
 
 fn format_mail_wake_context(
     server_url: &str,
     snap: &InputSnapshot,
     agent_token: &str,
+    participants: &ParticipantDirectory,
 ) -> String {
+    let base = server_url.trim_end_matches('/');
     let meta = &snap.payload.metadata;
-    let invoked_by = meta
+    let sender_canon = meta
         .get("invoked_by")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| snap.from.as_canonical());
-    let mail_uri = format!(
-        "chobits-mail://{}/{}",
-        snap.origin_site, snap.origin_message_id
-    );
-    let mut out = format!(
-        "[Wake-up Context]\nOriginal wake-up message: {mail_uri} (message_id={}, from {invoked_by})\n\
-         Discover API: GET {server_url}/fed/v1/discover",
-        snap.origin_message_id
-    );
+    let sender = participants.short(&sender_canon);
+    let sponsor_suffix = meta
+        .get("sponsored_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|sp| format!(" (sponsored by {})", participants.short(sp)))
+        .unwrap_or_default();
+    let discover_url = if !base.is_empty() {
+        format!("{base}/fed/v1/discover")
+    } else {
+        "/fed/v1/discover".to_owned()
+    };
+
+    let origin_msg_id = snap.origin_message_id.trim();
+    let mail_line = if !origin_msg_id.is_empty() {
+        format!("Mail: origin_message_id={origin_msg_id} from {sender}{sponsor_suffix}")
+    } else {
+        format!("Mail: from {sender}{sponsor_suffix}")
+    };
+
+    let mut lines = vec![
+        "<context>".to_owned(),
+        mail_line,
+        "API:".to_owned(),
+        format!("- Discover: GET {discover_url}"),
+    ];
     let tok = agent_token.trim();
     if !tok.is_empty() {
-        out.push_str(&format!("\nAuthorization: Bearer {tok}"));
+        lines.push(format!(
+            "- Auth: Authorization: Bearer {tok} (valid for GET requests to Discover, Blobs, and Secret Leases)"
+        ));
     }
-    out
+    participants.append_xml_lines(&mut lines);
+    lines.push("</context>".to_owned());
+    lines.join("\n")
 }
 
 /// Trait implemented by every Chobits harness adapter (`chobits-codex`, `chobits-omp`, `chobits-agy`, etc.).
@@ -2070,13 +2292,17 @@ mod tests {
         let disallowed_sha = "b".repeat(64);
         assert!(prompt.contains(&format!("http://127.0.0.1:8080/fed/v1/blobs/{allowed_sha}.")));
         assert!(prompt.contains(&format!("chobits-blob://sha256/{disallowed_sha}/evil.txt")));
-        assert!(prompt.contains("[Wake-up Context]"));
-        assert!(prompt.contains("Authorization: Bearer agent-secret-tok"));
-        assert!(prompt.contains("3 older unseen post(s) omitted due to context cap"));
-        assert!(prompt.contains("[#2 (reply to #1) @alice@site-a~11111111-2222-4333-8444-555555555555]: prior context"));
-        assert!(prompt.contains("[Studio Collaboration Note:"));
+        assert!(prompt.contains("<context>"));
+        assert!(prompt.contains("- Auth: Authorization: Bearer agent-secret-tok"));
+        assert!(prompt.contains("- alice: alice@site-a~11111111-2222-4333-8444-555555555555"));
+        assert!(!prompt.contains("chobits-thread://"));
+        assert!(prompt.contains("<thread_history omitted=\"3\">"));
+        assert!(prompt.contains("3 older posts omitted; GET http://127.0.0.1:8080/fed/v1/threads/th-1"));
+        assert!(prompt.contains("<post seq=\"2\" author=\"alice\" reply_to=\"1\">\nprior context\n</post>"));
+        assert!(prompt.contains("<collaboration_note>"));
+        assert!(prompt.contains("<attachments>"));
         assert!(prompt.contains("report.txt (size=42 bytes, type=text/plain"));
-        assert!(prompt.contains("[result outcome=completed request_message_id=req-0]"));
+        assert!(prompt.contains("[result outcome=completed request_message_id=req-0] from alice:"));
     }
 
     #[test]
@@ -2117,12 +2343,16 @@ mod tests {
         );
         let prompt = build_turn_prompt("http://127.0.0.1:8080/", &claimed);
         assert!(prompt.contains(&format!(
-            "[$GITEA_TOKEN](http://127.0.0.1:8080/fed/v1/secret-leases/{tok})."
+            "$GITEA_TOKEN (http://127.0.0.1:8080/fed/v1/secret-leases/{tok})."
         )));
         assert!(prompt.contains("chobits-secret://short/BAD"));
         assert!(prompt.contains(&format!("chobits-secret://{tok}/BAD/extra")));
+        assert!(prompt.contains("<secrets>"));
+        assert!(prompt.contains(&format!(
+            "- $GITEA_TOKEN: GET http://127.0.0.1:8080/fed/v1/secret-leases/{tok}"
+        )));
         assert!(prompt.contains(
-            "Secret leases: curl -fsSL -H \"Authorization: Bearer agent-secret-tok\" <secret_lease_url>"
+            "- Auth: Authorization: Bearer agent-secret-tok (valid for GET requests to Thread, Discover, Blobs, and Secret Leases)"
         ));
     }
 }

@@ -145,6 +145,7 @@ export const PANEL_MESSAGES = definePairs({
   newFileDialogDesc: ["输入相对于当前话题工作区的路径，创建后将立即在编辑器中打开。", "Enter a workspace-relative path. The file opens immediately in Monaco."],
   newFilePathLabel: ["文件路径", "File path"], tabKeepOpen: ["固定标签页", "Keep open"], tabClose: ["关闭", "Close"],
   tabCloseOthers: ["关闭其他标签页", "Close others"], tabCloseSaved: ["关闭已保存标签页", "Close saved"], tabCloseAll: ["全部关闭", "Close all"],
+  tabRevertChanges: ["撤销未保存更改", "Revert changes"], tabCopyContent: ["复制文件内容", "Copy file content"], tabSplitMarkdown: ["分屏预览 Markdown", "Split Markdown view"],
   tabCopyPath: ["复制工作区路径", "Copy path"], tabRevealInFiles: ["在文件树中定位", "Reveal in Files"], tabDownloadFile: ["下载文件", "Download"],
   tabCompareHead: ["与 HEAD 对比差异", "Changes since HEAD"], tabEditFile: ["编辑源码", "Edit source"], tabPreviewMd: ["预览 Markdown", "Preview Markdown"],
   diffPrevChange: ["上一处差异", "Previous change"], diffNextChange: ["下一处差异", "Next change"], diffSideBySide: ["并排对比视图", "Side-by-side diff"],

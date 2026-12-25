@@ -4276,7 +4276,7 @@ for line in sys.stdin:
             turn_ev["params"]["input"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("[BTW Side Request]")
+                .contains("<btw_request ")
         );
 
         // 2. thread/fork failure falls back to ephemeral thread/start (never session_lost)

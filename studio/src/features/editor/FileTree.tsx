@@ -228,7 +228,9 @@ export const FileTree = memo(function FileTree(p: FileTreeProps) {
   const current = p.focused && entries.some((r) => r.path === p.focused) ? p.focused : entries[0]?.path;
   const selectedArray = useMemo(() => [...p.selected], [p.selected]);
   const liveRef = useRef({ p, current });
-  liveRef.current = { p, current };
+  useLayoutEffect(() => {
+    liveRef.current = { p, current };
+  });
 
   const pendingFocus = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {

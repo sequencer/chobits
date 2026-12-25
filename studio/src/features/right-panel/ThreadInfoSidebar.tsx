@@ -6,6 +6,7 @@ import {
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { Add, ArrowRight, Edit, EventSchedule, Folder, TrashCan, UserMultiple } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { sameIdentity } from '../../api/studioPermissions';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { ProjectIcon } from '../../components/ProjectIcon';
@@ -39,8 +40,8 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
   const t = useSliceT(PANEL_MESSAGES);
   const tcron = useSliceT(CRONJOB_MESSAGES);
   const actions = useStudioActions();
-  const { viewer, projects, getIdentity, getThreadAccess } = useStudioSelector(
-    (s) => ({ viewer: s.viewer, projects: s.projects, getIdentity: s.getIdentity, getThreadAccess: s.getThreadAccess }),
+  const { viewer, projects, getIdentity, getThreadAccess, canTalkInProject } = useStudioSelector(
+    (s) => ({ viewer: s.viewer, projects: s.projects, getIdentity: s.getIdentity, getThreadAccess: s.getThreadAccess, canTalkInProject: s.canTalkInProject }),
     shallowEqual,
   );
   const threadCronjobs = useStudioSelector(
@@ -54,10 +55,10 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
 
   const access = getThreadAccess(thread);
   const talkableProjects = useMemo(
-    () => projects.filter((p) => p.id === thread.projectId || p.creator === viewer || p.members.some((m) => m.address === viewer && (m.permission === 'talk' || m.permission === 'admin'))),
-    [projects, thread.projectId, viewer],
+    () => projects.filter((p) => p.id === thread.projectId || canTalkInProject(p)),
+    [canTalkInProject, projects, thread.projectId],
   );
-  const projMemberCount = access.project ? 1 + access.project.members.filter((m) => m.address !== access.project?.creator).length : 0;
+  const projMemberCount = access.project ? 1 + access.project.members.filter((m) => !sameIdentity(m.address, access.project?.creator)).length : 0;
 
   const { viewerIsSubscribed, subscribedParticipants, agentSubs, humanSubs } = useMemo(() => {
     let viewerSub = false;
@@ -65,7 +66,7 @@ export const ThreadInfoSidebar = memo(function ThreadInfoSidebar({ thread }: Thr
     const agents: Thread['participants'] = [];
     const humans: Thread['participants'] = [];
     for (const p of thread.participants) {
-      if (p.address === viewer && p.subscribed) viewerSub = true;
+      if (sameIdentity(p.address, viewer) && p.subscribed) viewerSub = true;
       if (!p.subscribed) continue;
       subs.push(p);
       (getIdentity(p.address)?.kind === 'agent' ? agents : humans).push(p);

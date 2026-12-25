@@ -124,5 +124,8 @@ export const IDENTITY_MESSAGES = definePairs({
   teamsCreateBtn: ["+ 新建团队", "+ New Team"], teamsEmpty: ["暂无本地团队。", "No teams yet."], teamsNoMatch: ["没有匹配的团队。", "No matching teams."],
   teamsMemberCount: ["{count} 名成员", "{count} members"], teamsAddMemberAria: ["向团队 {name} 添加成员", "Add member to team {name}"],
   teamsAddMemberBtn: ["添加", "Add"], teamsAllHumansInTeam: ["同站点成员均已在团队中", "All same-site humans already in team"],
-  teamsRemoveMemberAria: ["从团队移除 {addr}", "Remove {addr} from team"], teamsDeleteBtn: ["删除团队", "Delete Team"], teamsNoMembers: ["暂无成员", "No members"],
+  teamsRemoveMemberAria: ["从团队移除 {addr}", "Remove {addr} from team"], teamsDeleteBtn: ["删除团队", "Delete Team"],
+  teamsDeleteConfirmTitle: ["删除本地团队", "Delete team"],
+  teamsDeleteConfirmBody: ["确定永久删除团队「{name}」吗？关联的账号槽位将取消绑定此团队。", "Permanently delete team \"{name}\"? Worker account slots using this team will be unbound."],
+  teamsNoMembers: ["暂无成员", "No members"],
 });

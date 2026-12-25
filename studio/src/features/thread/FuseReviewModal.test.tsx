@@ -1,0 +1,224 @@
+// @vitest-environment happy-dom
+import '../../lib/carbonSetup';
+import { act, useState } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  INITIAL_IDENTITIES,
+  INITIAL_MAIL_HOLDS,
+  INITIAL_PROJECTS,
+} from '../../__tests__/fixtures';
+import { useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { StudioProvider } from '../../api/studioStore';
+import { I18nProvider } from '../../i18n';
+import type { Thread } from '../../types/models';
+import { FuseReviewModal } from './FuseReviewModal';
+import { ThreadTimeline } from './ThreadTimeline';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function makeFuseThread(): Thread {
+  return {
+    id: 'th-fuse-ui',
+    iid: 99,
+    projectId: null,
+    hostSite: 'laptop',
+    title: 'Thread Fuse Test',
+    status: 'open',
+    starter: 'alice@laptop',
+    createdAt: '2026-12-25T10:00:00Z',
+    updatedAt: '2026-12-25T10:05:00Z',
+    summaryAgent: null,
+    summary: '',
+    summaryUpdatedAt: null,
+    participants: [
+      { address: 'alice@laptop', subscribed: true },
+      { address: 'coder@laptop', subscribed: true, triggerPolicy: 'mention' },
+    ],
+    items: [
+      {
+        type: 'post',
+        id: 'p1',
+        seq: 1,
+        author: 'alice@laptop',
+        createdAt: '2026-12-25T10:00:00Z',
+        inReplyTo: null,
+        body: 'Root discussion prompt',
+        mentions: [],
+        attachments: [],
+        triggeredRuns: [],
+      },
+      {
+        type: 'post',
+        id: 'p2',
+        seq: 2,
+        author: 'coder@laptop',
+        createdAt: '2026-12-25T10:01:00Z',
+        inReplyTo: 1,
+        body: 'First reply in chain',
+        mentions: [],
+        attachments: [],
+        triggeredRuns: [],
+      },
+      {
+        type: 'post',
+        id: 'p3',
+        seq: 3,
+        author: 'alice@laptop',
+        createdAt: '2026-12-25T10:02:00Z',
+        inReplyTo: 2,
+        body: 'Follow-up agreement point',
+        mentions: [],
+        attachments: [],
+        triggeredRuns: [],
+      },
+    ],
+  };
+}
+
+function FuseHarness({ threadId }: { threadId: string }) {
+  const actions = useStudioActions();
+  const thread = useStudioSelector((s) => s.threads.find((t) => t.id === threadId) ?? null);
+  const [open, setOpen] = useState(false);
+
+  if (!thread) return null;
+  const draft = thread.fuseDrafts?.[0] ?? null;
+
+  return (
+    <div>
+      <button
+        type="button"
+        data-testid="start-fuse-btn"
+        onClick={() => {
+          void actions.createFuseDraft(thread.id, { sourceSeqs: [2, 3] }).then((res) => {
+            if (res.draft) setOpen(true);
+          });
+        }}
+      >
+        Start Fuse
+      </button>
+      <ThreadTimeline thread={thread} />
+      <FuseReviewModal
+        open={open && Boolean(draft)}
+        threadId={thread.id}
+        draft={draft}
+        onClose={() => setOpen(false)}
+        onCommitted={() => setOpen(false)}
+      />
+    </div>
+  );
+}
+
+async function flushUi() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function setTextAreaValue(el: HTMLTextAreaElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+  setter?.call(el, value);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+describe('Thread Fuse UI & Folded Disclosure', () => {
+  let root: Root | null = null;
+  let container: HTMLElement | null = null;
+
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
+    }
+    container?.remove();
+    container = null;
+  });
+
+  it('supports line-click comments, AI revision, commit, and expanding folded source posts', async () => {
+    const thread = makeFuseThread();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <StudioProvider
+            initialBootstrap={{
+              viewer: 'alice@laptop',
+              identities: INITIAL_IDENTITIES,
+              projects: INITIAL_PROJECTS,
+              threads: [thread],
+              mailHolds: INITIAL_MAIL_HOLDS,
+            }}
+          >
+            <FuseHarness threadId={thread.id} />
+          </StudioProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushUi();
+
+    // Start fuse draft for posts #2 and #3
+    const startBtn = container.querySelector('[data-testid="start-fuse-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
+    });
+    await flushUi();
+
+    expect(container.querySelector('[data-testid="fuse-review-modal"]')).not.toBeNull();
+    const line1Btn = container.querySelector('[data-testid="fuse-line-1"]') as HTMLButtonElement;
+    expect(line1Btn).not.toBeNull();
+
+    // Click line 1 -> add inline review comment
+    await act(async () => {
+      line1Btn.click();
+    });
+    const commentInput = container.querySelector('[data-testid="fuse-comment-input-1"]') as HTMLTextAreaElement;
+    expect(commentInput).not.toBeNull();
+    await act(async () => {
+      setTextAreaValue(commentInput, 'Include explicit deadline');
+    });
+    const saveCommentBtn = container.querySelector('[data-testid="fuse-comment-save-1"]') as HTMLButtonElement;
+    await act(async () => {
+      saveCommentBtn.click();
+    });
+    await flushUi();
+
+    // Revise with AI -> advances to Round 2 and incorporates comment
+    const reviseBtn = container.querySelector('[data-testid="fuse-revise-btn"]') as HTMLButtonElement;
+    expect(reviseBtn.disabled).toBe(false);
+    await act(async () => {
+      reviseBtn.click();
+    });
+    await flushUi();
+    expect(container.textContent).toContain('Include explicit deadline');
+
+    // Commit Fuse -> soft-folds #2 & #3 into #4 and shows folded disclosure
+    const commitBtn = container.querySelector('[data-testid="fuse-commit-btn"]') as HTMLButtonElement;
+    await act(async () => {
+      commitBtn.click();
+    });
+    await flushUi();
+
+    expect(container.querySelector('[data-post-seq="2"]')).toBeNull();
+    expect(container.querySelector('[data-post-seq="3"]')).toBeNull();
+    expect(container.querySelector('[data-post-seq="4"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="folded-posts-4"]')).toBeNull();
+
+    // Expand folded posts disclosure on #4
+    const toggleFoldedBtn = container.querySelector('[data-testid="fused-toggle-4"]') as HTMLButtonElement;
+    expect(toggleFoldedBtn).not.toBeNull();
+    await act(async () => {
+      toggleFoldedBtn.click();
+    });
+    const foldedBox = container.querySelector('[data-testid="folded-posts-4"]');
+    expect(foldedBox).not.toBeNull();
+    expect(foldedBox?.textContent).toContain('First reply in chain');
+    expect(foldedBox?.textContent).toContain('Follow-up agreement point');
+  });
+});

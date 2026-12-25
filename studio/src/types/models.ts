@@ -98,7 +98,21 @@ export interface RunToolEvent {
 export interface ThreadPostItem {
   type: 'post'; id: string; seq: number; author: string; createdAt: string; inReplyTo: number | null;
   body: string; mentions: string[]; attachments: Attachment[]; triggeredRuns: string[];
+  fusedIntoSeq?: number; fusedSourceSeqs?: number[];
   unreadFor?: string[]; unhandledMentionFor?: string[];
+}
+
+export interface FuseReviewComment {
+  id: string; lineStart: number; lineEnd: number; lineText: string; comment: string; round: number;
+}
+
+export type ThreadFuseDraftStatus = 'drafting' | 'reviewing' | 'committed' | 'discarded';
+
+export interface ThreadFuseDraft {
+  id: string; threadId: string; sourceSeqs: number[]; inReplyTo?: number | null;
+  status: ThreadFuseDraftStatus; round: number; agentAddress?: string | null;
+  draftMarkdown: string; comments: FuseReviewComment[]; committedPostSeq?: number | null;
+  errorMessage?: string | null; createdBy: string; createdAt: string; updatedAt: string;
 }
 
 export interface ThreadEventItem {
@@ -133,6 +147,7 @@ export interface Thread {
   pinned?: boolean; pinnedAt?: string; pinnedBy?: string; starter: string; createdAt: string; updatedAt: string;
   summaryAgent: string | null; summary: string; summaryUpdatedAt: string | null;
   summaryPostSeq?: number; participants: ParticipantSubscription[]; items: ThreadTimelineItem[];
+  fuseDrafts?: ThreadFuseDraft[];
 }
 
 export interface ProjectWikiPage {

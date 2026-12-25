@@ -3,13 +3,13 @@ import {
   type MouseEvent as ReactMouseEvent, type ReactNode,
 } from 'react';
 import {
-  Button, InlineLoading, Layer, Tile,
+  Button, InlineLoading, Layer, Tag, Tile,
   preview__IconIndicator as IconIndicator,
 } from '@carbon/react';
 import { FastIconButton as IconButton, FastTabs } from '../../components/FastCarbon';
 import {
   Branch, Checkmark, ChevronDown, ChevronRight, Close, Code, Download,
-  Image as ImageIcon, Launch, Quotes, Reply, StopFilled,
+  Image as ImageIcon, Launch, Layers, Quotes, Reply, StopFilled,
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { useStudioDom } from '../../api/studioDomContext';
@@ -35,6 +35,7 @@ import {
 import type {
   ComposerQuoteItem, Thread, ThreadEventItem, ThreadPostItem, ThreadRunItem, TimelineFilter,
 } from '../../types/models';
+import { FuseReviewModal } from './FuseReviewModal';
 import { MailGateHoldCard } from './MailGateHoldCard';
 import '../../styles/carbon-inline-loading.scss';
 import '../../styles/carbon-tabs.scss';
@@ -90,8 +91,10 @@ const ViewportTurnSlot = memo(function ViewportTurnSlot({
   postKey, seq, turnClass, isSameSpeaker, hydrated, loading, estimatedHeight,
   registerSlot, children,
 }: ViewportTurnSlotProps) {
-  const hadPlaceholderRef = useRef(!hydrated);
-  if (!hydrated) hadPlaceholderRef.current = true;
+  const [wasEverLazy, setWasEverLazy] = useState(!hydrated);
+  useEffect(() => {
+    if (!hydrated && !wasEverLazy) setWasEverLazy(true);
+  }, [hydrated, wasEverLazy]);
 
   const setRef = useCallback(
     (el: HTMLDivElement | null) => {
@@ -104,7 +107,7 @@ const ViewportTurnSlot = memo(function ViewportTurnSlot({
     return (
       <div
         ref={setRef}
-        className={`dl-turn-slot is-hydrated${hadPlaceholderRef.current ? ' was-lazy' : ''}`}
+        className={`dl-turn-slot is-hydrated${wasEverLazy ? ' was-lazy' : ''}`}
         data-lazy-turn-key={postKey}
         data-lazy-state="hydrated"
       >
@@ -355,8 +358,9 @@ const TimelineTurn = memo(
   }: TimelineTurnProps) {
     const actions = useStudioActions();
     const t = useSliceT(THREAD_MESSAGES);
-    const { post, extracted, runs, events, holds, nonAdjacentChildSeqs } = entry;
+    const { post, extracted, runs, events, holds, nonAdjacentChildSeqs, foldedPosts } = entry;
     const isChain = mode === 'chain';
+    const [foldedOpen, setFoldedOpen] = useState(false);
 
     const handleDoubleClick = (e: ReactMouseEvent<HTMLElement>) => {
       if (!canTalk || (e.target as HTMLElement | null)?.closest('button, a, input, textarea, pre, code')) return;
@@ -439,6 +443,54 @@ const TimelineTurn = memo(
               />
             </div>
 
+            {foldedPosts.length > 0 && (
+              <div className="cb-fused-section" data-testid={`fused-section-${post.seq}`}>
+                <div className="cb-fused-bar">
+                  <Tag type="teal" size="sm">
+                    {t('fuseAgreementTag', { count: foldedPosts.length })}
+                  </Tag>
+                  <button
+                    type="button"
+                    className="cb-fused-toggle-btn"
+                    aria-expanded={foldedOpen}
+                    data-testid={`fused-toggle-${post.seq}`}
+                    onClick={() => setFoldedOpen((v) => !v)}
+                  >
+                    {foldedOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                    <span>
+                      {foldedOpen
+                        ? t('fuseHideFoldedBtn')
+                        : t('fuseShowFoldedBtn', {
+                            count: foldedPosts.length,
+                            start: foldedPosts[0]!.seq,
+                            end: foldedPosts[foldedPosts.length - 1]!.seq,
+                          })}
+                    </span>
+                  </button>
+                </div>
+                {foldedOpen && (
+                  <div className="cb-folded-posts-box" data-testid={`folded-posts-${post.seq}`}>
+                    {foldedPosts.map((fp) => (
+                      <div key={`folded-${fp.id}`} className="cb-folded-post-item" data-testid={`folded-post-${fp.seq}`}>
+                        <div className="cb-folded-post-head">
+                          <Avatar address={fp.author} size="xs" disablePopover />
+                          <IdentityBadge address={fp.author} />
+                          <span className="dl-meta-time">#{fp.seq} &middot; {formatLocalDateTime(fp.createdAt)}</span>
+                        </div>
+                        <div className="cb-folded-post-body">
+                          <MarkdownBody
+                            text={fp.body}
+                            attachments={fp.attachments}
+                            onOpenFile={(path) => actions.openAttachmentInEditor(threadId, path)}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <PostAttachments post={post} displayBody={extracted.displayBody} threadId={threadId} />
 
             {hasSubItems && (
@@ -488,6 +540,7 @@ const TimelineTurn = memo(
     prev.chainCount === next.chainCount && prev.omittedCount === next.omittedCount && prev.handlers === next.handlers &&
     arrayShallowEqual(prev.entry.runs, next.entry.runs) && arrayShallowEqual(prev.entry.events, next.entry.events) &&
     arrayShallowEqual(prev.entry.holds, next.entry.holds) && arrayShallowEqual(prev.entry.nonAdjacentChildSeqs, next.entry.nonAdjacentChildSeqs) &&
+    arrayShallowEqual(prev.entry.foldedPosts, next.entry.foldedPosts) &&
     refRowsEqual(prev.referenceRows, next.referenceRows),
 );
 
@@ -546,6 +599,9 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const [hydratedKeys, setHydratedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [loadingKeys, setLoadingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [autoRevealingFold, setAutoRevealingFold] = useState(false);
+  const [fuseModalOpen, setFuseModalOpen] = useState(false);
+  const [activeFuseDraftId, setActiveFuseDraftId] = useState<string | null>(null);
+  const [fuseBusy, setFuseBusy] = useState(false);
 
   const threadHolds = useMemo(() => mailHolds.filter((h) => h.threadId === thread.id), [mailHolds, thread.id]);
   const pendingHolds = useMemo(() => threadHolds.filter((h) => h.status === 'pending'), [threadHolds]);
@@ -553,9 +609,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const pinnedSeqSet = useMemo(() => new Set<number>(pinnedSeqs), [pinnedSeqs]);
 
   const streamDataRef = useRef(streamData);
-  streamDataRef.current = streamData;
   const threadFocusSeqRef = useRef(threadFocusSeq);
-  threadFocusSeqRef.current = threadFocusSeq;
 
   const units = useMemo(
     () => buildStreamUnits(streamData, { viewer, tailKeepCount, expandAll, pinnedSeqs: pinnedSeqSet, includeAllActivity: timelineFilter === 'all', coalesceSameSpeaker: true }),
@@ -621,9 +675,14 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   }, [activeReplySeq, flashingSeq, pendingScrollSeq, pinnedSeqSet, shouldVirtualize, visibleTurnUnits]);
 
   const alwaysHydratedKeysRef = useRef(alwaysHydratedKeys);
-  alwaysHydratedKeysRef.current = alwaysHydratedKeys;
   const visibleTurnCountRef = useRef(visibleTurnCount);
-  visibleTurnCountRef.current = visibleTurnCount;
+
+  useIsomorphicLayoutEffect(() => {
+    streamDataRef.current = streamData;
+    threadFocusSeqRef.current = threadFocusSeq;
+    alwaysHydratedKeysRef.current = alwaysHydratedKeys;
+    visibleTurnCountRef.current = visibleTurnCount;
+  });
 
   const scheduleHydrationDrain = useCallback(() => {
     if (hydrationRafRef.current !== null || typeof window === 'undefined') return;
@@ -981,6 +1040,34 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const chainParticipants = useMemo(() => (isChainOpen ? Array.from(new Set(popupChainEntries.map((e) => e.post.author))) : []), [isChainOpen, popupChainEntries]);
   const pendingQuoteSeqs = useMemo(() => new Set(pendingQuotes.map((q) => q.seq)), [pendingQuotes]);
   const firstEntrySeq = streamData.entries[0]?.post.seq ?? 1;
+  const activeFuseDrafts = useMemo(
+    () => (thread.fuseDrafts ?? []).filter((d) => d.status === 'drafting' || d.status === 'reviewing'),
+    [thread.fuseDrafts],
+  );
+  const activeFuseDraft = useMemo(
+    () => activeFuseDrafts.find((d) => d.id === activeFuseDraftId) ?? activeFuseDrafts[0] ?? null,
+    [activeFuseDraftId, activeFuseDrafts],
+  );
+
+  const handleFuseChain = useCallback(async () => {
+    if (!canTalk || fuseBusy || popupChainEntries.length < 2) return;
+    const sourceSeqs = popupChainEntries.map((e) => e.post.seq).sort((a, b) => a - b);
+    const matching = activeFuseDrafts.find(
+      (d) => d.sourceSeqs.length === sourceSeqs.length && d.sourceSeqs.every((s, idx) => s === sourceSeqs[idx]),
+    );
+    if (matching) {
+      setActiveFuseDraftId(matching.id);
+      setFuseModalOpen(true);
+      return;
+    }
+    setFuseBusy(true);
+    const res = await actions.createFuseDraft(thread.id, { sourceSeqs });
+    setFuseBusy(false);
+    if (res.draft) {
+      setActiveFuseDraftId(res.draft.id);
+      setFuseModalOpen(true);
+    }
+  }, [actions, activeFuseDrafts, canTalk, fuseBusy, popupChainEntries, thread.id]);
 
   return (
     <div
@@ -1005,6 +1092,18 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
               <span className="avatar-stack">{chainParticipants.slice(0, 5).map((addr) => <Avatar key={addr} address={addr} size="xs" disablePopover />)}</span>
             </div>
             <div className="cb-activity-controls">
+              {canTalk && popupChainEntries.length >= 2 && thread.status !== 'closed' && (
+                <Button
+                  kind="tertiary"
+                  size="sm"
+                  renderIcon={Layers}
+                  disabled={fuseBusy}
+                  data-testid="fuse-chain-btn"
+                  onClick={() => void handleFuseChain()}
+                >
+                  {t('fuseChainBtn')}
+                </Button>
+              )}
               <Button kind="ghost" size="sm" renderIcon={Launch} onClick={() => { const target = threadFocusSeq; actions.setThreadFocusSeq(null); if (target) jumpToPostInMain(target); }}>
                 {t('popupLocateInMain')}
               </Button>
@@ -1065,6 +1164,26 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
               <button type="button" className="cb-gate-jump-btn mono" onClick={() => jumpToPostInMain(pendingHolds[0]!.triggeredBySeq)}>
                 #{pendingHolds[0]!.triggeredBySeq} &rarr;
               </button>
+            </div>
+          )}
+
+          {canTalk && activeFuseDrafts.length > 0 && (
+            <div className="cb-fuse-resume-strip" role="status" data-testid="fuse-resume-strip">
+              <div className="cb-fuse-resume-info">
+                <Layers size={16} aria-hidden="true" />
+                <span>{t('fuseResumeBanner', { round: activeFuseDrafts[0]!.round })}</span>
+              </div>
+              <Button
+                kind="ghost"
+                size="sm"
+                data-testid="fuse-resume-btn"
+                onClick={() => {
+                  setActiveFuseDraftId(activeFuseDrafts[0]!.id);
+                  setFuseModalOpen(true);
+                }}
+              >
+                {t('fuseResumeBtn')}
+              </Button>
             </div>
           )}
 
@@ -1170,6 +1289,20 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
             {pendingQuotes.length > 0 ? t('addQuoteSelectionNext', { index: pendingQuotes.length + 1, seq: selectionQuote.seq }) : t('quoteSelection')}
           </Button>
         </div>
+      )}
+
+      {fuseModalOpen && activeFuseDraft && (
+        <FuseReviewModal
+          open={fuseModalOpen}
+          threadId={thread.id}
+          draft={activeFuseDraft}
+          onClose={() => setFuseModalOpen(false)}
+          onCommitted={() => {
+            setFuseModalOpen(false);
+            setActiveFuseDraftId(null);
+            actions.setThreadFocusSeq(null);
+          }}
+        />
       )}
     </div>
   );

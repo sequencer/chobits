@@ -11,6 +11,7 @@ import {
   recordHttpStart,
 } from '../../api/devtoolsRecorder';
 import { fetchStudioTeams, type StudioBootstrapResponse } from '../../api/httpClient';
+import { registerSessionCleanup } from '../../api/sessionCleanup';
 import { SessionProvider, useSession } from '../../api/sessionStore';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
 import { StudioProvider } from '../../api/studioStore';
@@ -489,5 +490,30 @@ describe('AuthGate, SessionProvider, Onboarding & ErrorBoundary', () => {
       (container.querySelector('[data-testid="dismiss-err"]') as HTMLButtonElement).click();
     });
     expect(container.querySelector('[data-testid="action-err"]')).toBeNull();
+  });
+
+  it('invokes registered session cleanups only once when bootstrap returns 401', async () => {
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ code: 'unauthorized', error: 'Invalid session' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    ) as unknown as typeof fetch;
+
+    const cleanupSpy = vi.fn();
+    const unregister = registerSessionCleanup(cleanupSpy);
+
+    try {
+      root = createRoot(container);
+      await act(async () => {
+        root!.render(<App />);
+      });
+      await flushAsync();
+
+      expect(cleanupSpy).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('.cb-auth-screen')?.textContent).toContain('Invalid session');
+    } finally {
+      unregister();
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { memo, type JSX, type KeyboardEvent, type MouseEvent } from 'react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { isDeletedSentinelAddress } from '../api/wakePlan';
+import { useOptionalI18n } from '../i18n';
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import { getAvatarSvgDataUri } from '../lib/superformulaAvatarCore';
 
@@ -55,6 +56,7 @@ export const Avatar = memo(function Avatar({
     };
   }, shallowEqual);
   const { setIdentityPopover } = useStudioActions();
+  const i18n = useOptionalI18n();
 
   const px = SIZE_PX[size];
   const src = getAvatarSvgDataUri(resolvedAddress);
@@ -119,7 +121,7 @@ export const Avatar = memo(function Avatar({
     <img
       src={src}
       alt={alt ?? visibleLabel}
-      title={title ?? (isDeleted ? '已删除账号' : visibleLabel)}
+      title={title ?? (isDeleted ? (i18n?.tc('deletedAccount') ?? 'Deleted account') : visibleLabel)}
       width={px}
       height={px}
       className={cls}

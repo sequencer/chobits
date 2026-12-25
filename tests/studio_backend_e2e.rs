@@ -1584,12 +1584,13 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
         .unwrap()
         .unwrap();
 
-    // Verify `build_turn_prompt` includes `[Wake-up Context]` & `wake_link`, legacy unauthenticated
-    // `/fed/v1/mcp/{attempt_id}` is unmounted (404), and `claimed.agent_token` reads the Thread.
+    // Verify `build_turn_prompt` includes `<context>` & HTTP Thread API (never `chobits-thread://`),
+    // legacy unauthenticated `/fed/v1/mcp/{attempt_id}` is unmounted (404), and `claimed.agent_token` reads the Thread.
     let prompt = build_turn_prompt(&url, &claimed);
     let expected_wake_link = format!("chobits-thread://sse-site/{thread_id}#post-1");
-    assert!(prompt.contains("[Wake-up Context]"), "{prompt}");
-    assert!(prompt.contains(&expected_wake_link), "{prompt}");
+    assert!(prompt.contains("<context>"), "{prompt}");
+    assert!(prompt.contains(&format!("GET {url}/fed/v1/threads/{thread_id}")), "{prompt}");
+    assert!(!prompt.contains("chobits-thread://"), "{prompt}");
     let mcp_status = http
         .post(format!("{url}/fed/v1/mcp/{}", claimed.attempt_id))
         .json(&json!({
@@ -3454,8 +3455,10 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 
     let prompt = build_turn_prompt(&agent_base, &claimed);
     let expected_url = format!("{agent_base}/fed/v1/secret-leases/{gitea_token}");
-    assert!(prompt.contains(&format!("[$GITEA_TOKEN]({expected_url})")));
-    assert!(prompt.contains("Secret leases: curl -fsSL -H \"Authorization: Bearer "));
+    assert!(prompt.contains(&format!("$GITEA_TOKEN ({expected_url})")), "{prompt}");
+    assert!(prompt.contains("<secrets>"), "{prompt}");
+    assert!(prompt.contains(&format!("- $GITEA_TOKEN: GET {expected_url}")), "{prompt}");
+    assert!(!prompt.contains("chobits-secret://"), "{prompt}");
 
     // 4. Unauthenticated curl and human x-auth-* headers MUST fail with 401 without burning usedCount!
     let unauth_resp = http.get(&expected_url).send().await.unwrap();
@@ -3617,6 +3620,851 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
         .unwrap();
 
     agent_srv.abort();
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_split_post_secret_join_at_start_and_agent_pull_uri_rewrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "split-sec-site", 41, |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_base = format!("http://{}", agent_listener.local_addr().unwrap());
+    let agent_router = chobits::federation::http::worker_agent_routes(engine.clone())
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let agent_srv = tokio::spawn(async move {
+        let _ = axum::serve(agent_listener, agent_router).await;
+    });
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let worker_addr = Address::new("codex", "split-sec-site").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let coder_dto = engine
+        .spawn_studio_agent(
+            &alice,
+            chobits::federation::studio_store::SpawnAgentReq {
+                name: Some("coder".into()),
+                display_name: Some("Coder".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: Some(AgentPolicyRule {
+                    agent_address: "coder@split-sec-site".into(),
+                    access_mode: "mesh".into(),
+                    allow: vec![alice.address.as_canonical()],
+                    hold: vec![],
+                    approvers: vec![alice.address.as_canonical()],
+                    sharable: false,
+                    unmatched_action: "reject".into(),
+                }),
+                account_slot_id: None,
+                sponsored_by: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let coder_addr = coder_dto.address;
+
+    let sec_res: Value = http
+        .post(format!("{url}/fed/v1/me/secrets"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "name": "FORGEJO_CHOBITS_PAT",
+            "description": "Forgejo PAT",
+            "value": "pat_split_post_secret_123"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sec_id = sec_res["id"].as_str().unwrap().to_owned();
+    let lease_res: Value = http
+        .post(format!("{url}/fed/v1/me/secrets/leases"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "secretIds": [sec_id], "ttl": "1h", "maxUses": 3 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pat_uri = lease_res["leases"][0]["uri"].as_str().unwrap().to_owned();
+    let pat_tok = pat_uri
+        .strip_prefix("chobits-secret://")
+        .unwrap()
+        .strip_suffix("/FORGEJO_CHOBITS_PAT")
+        .unwrap()
+        .to_owned();
+
+    // Post #1 contains ONLY the secret URI (no @coder mention!).
+    let th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Split Secret Wake",
+            "prompt": format!("Clone repo using {pat_uri}")
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = th["thread"]["id"].as_str().unwrap().to_owned();
+
+    // Post #2 wakes @coder for the first time (join-at-start must deliver Post #1!).
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": format!("@{coder_addr} please clone and inspect") }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let worker_client =
+        WorkerClient::new(&agent_base, engine.config.worker_token.clone()).unwrap();
+    let claimed = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: Uuid::new_v4(),
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected turn for @coder");
+
+    assert_eq!(claimed.input_snapshot.thread_context.len(), 1);
+    assert_eq!(claimed.input_snapshot.thread_context[0].seq, 1);
+
+    let prompt = build_turn_prompt(&agent_base, &claimed);
+    let expected_url = format!("{agent_base}/fed/v1/secret-leases/{pat_tok}");
+    assert!(prompt.contains("<context>"), "{prompt}");
+    assert!(prompt.contains("<participants>"), "{prompt}");
+    assert!(prompt.contains("<thread_history omitted=\"0\">"), "{prompt}");
+    assert!(prompt.contains("<post seq=\"1\" author=\"alice\">"), "{prompt}");
+    assert!(prompt.contains(&format!("$FORGEJO_CHOBITS_PAT ({expected_url})")), "{prompt}");
+    assert!(prompt.contains(&format!("- $FORGEJO_CHOBITS_PAT: GET {expected_url}")), "{prompt}");
+    assert!(!prompt.contains("chobits-secret://"), "{prompt}");
+    assert!(!prompt.contains("chobits-thread://"), "{prompt}");
+
+    // Agent pull API GET /fed/v1/threads/{id} also rewrites secret URI to direct HTTP URL!
+    let agent_th: Value = http
+        .get(format!("{agent_base}/fed/v1/threads/{thread_id}"))
+        .bearer_auth(&claimed.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_post1_body = agent_th["items"][0]["body"].as_str().unwrap();
+    assert!(agent_post1_body.contains(&format!("$FORGEJO_CHOBITS_PAT ({expected_url})")));
+    assert!(!agent_post1_body.contains("chobits-secret://"));
+
+    // Human pull API keeps raw chobits-secret:// for Studio lock-pill rendering.
+    let human_th: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(human_th["items"][0]["body"].as_str().unwrap().contains(&pat_uri));
+
+    // Agent redeems secret lease using its Bearer token.
+    let redeemed = http
+        .get(&expected_url)
+        .bearer_auth(&claimed.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(redeemed, "pat_split_post_secret_123");
+
+    agent_srv.abort();
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_summary_refresh_sees_latest_post_and_does_not_consume_cursor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "sum-btw-site", 42, |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let worker_addr = Address::new("codex", "sum-btw-site").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let coder_dto = engine
+        .spawn_studio_agent(
+            &alice,
+            chobits::federation::studio_store::SpawnAgentReq {
+                name: Some("coder".into()),
+                display_name: Some("Coder".into()),
+                worker_address: worker_addr.as_canonical(),
+                model: None,
+                reasoning_effort: None,
+                sandbox_mode: Some("workspace-write".into()),
+                origin_thread_id: None,
+                initial_policy: Some(AgentPolicyRule {
+                    agent_address: "coder@sum-btw-site".into(),
+                    access_mode: "mesh".into(),
+                    allow: vec![alice.address.as_canonical()],
+                    hold: vec![],
+                    approvers: vec![alice.address.as_canonical()],
+                    sharable: false,
+                    unmatched_action: "reject".into(),
+                }),
+                account_slot_id: None,
+                sponsored_by: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let coder_addr = coder_dto.address;
+
+    let th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Summary Cursor Check",
+            "prompt": format!("@{coder_addr} initial task")
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = th["thread"]["id"].as_str().unwrap().to_owned();
+
+    let worker_client =
+        WorkerClient::new(&url, engine.config.worker_token.clone()).unwrap();
+    let inst = Uuid::new_v4();
+    let c1 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-sum-1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "[NO_REPLY]".into(),
+                summary: "[NO_REPLY]".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Alice posts #2 WITHOUT waking @coder.
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": "Important unseen requirement #2" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Refresh summary -> ephemeral /btw must see #2 AND not consume it for future turns!
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/summary/refresh"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let c_sum = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected summary_refresh turn");
+    assert_eq!(
+        c_sum.input_snapshot.thread_context.iter().map(|p| p.seq).collect::<Vec<_>>(),
+        vec![2],
+        "summary_refresh must include latest unseen post #2"
+    );
+    worker_client
+        .checkpoint(
+            c_sum.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "sid-sum-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c_sum.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-sum-1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "**Goal:** Updated summary".into(),
+                summary: "Summary updated".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Now Alice posts #3 waking @coder -> #2 must STILL be delivered as unseen thread_context!
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": format!("@{coder_addr} implement #2 now") }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let c_real = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected real turn for #3");
+    assert_eq!(
+        c_real.input_snapshot.thread_context.iter().map(|p| p.seq).collect::<Vec<_>>(),
+        vec![2],
+        "summary_refresh must NOT consume post #2 from main session cursor"
+    );
+
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_thread_fuse_btw_review_revise_commit_and_folded_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, url, handles) = spawn_fed_site(tmp.path(), "fuse-site", 43, |_| {}).await;
+    let http = reqwest::Client::new();
+
+    let alice = engine
+        .ensure_human_user("idp", "sub-alice", "alice", "Alice")
+        .await
+        .unwrap();
+    let worker_addr = Address::new("codex", "fuse-site").unwrap();
+    engine
+        .register_correspondent(
+            &worker_addr,
+            CorrespondentKind::Service,
+            "Codex worker",
+            json!({ "harness": "codex", "permission": "workspace-write" }),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let spawn_agent = |name: &str, extra_allow: Vec<String>| {
+        let alice_addr = alice.address.as_canonical();
+        let w = worker_addr.as_canonical();
+        let mut allow = vec![alice_addr.clone()];
+        allow.extend(extra_allow);
+        chobits::federation::studio_store::SpawnAgentReq {
+            name: Some(name.into()),
+            display_name: Some(name.into()),
+            worker_address: w,
+            model: None,
+            reasoning_effort: None,
+            sandbox_mode: Some("workspace-write".into()),
+            origin_thread_id: None,
+            initial_policy: Some(AgentPolicyRule {
+                agent_address: format!("{name}@fuse-site"),
+                access_mode: "mesh".into(),
+                allow,
+                hold: vec![],
+                approvers: vec![alice_addr],
+                sharable: false,
+                unmatched_action: "reject".into(),
+            }),
+            account_slot_id: None,
+            sponsored_by: None,
+        }
+    };
+    let coder_addr = engine
+        .spawn_studio_agent(&alice, spawn_agent("coder", vec![]), None)
+        .await
+        .unwrap()
+        .address;
+    let reviewer_addr = engine
+        .spawn_studio_agent(&alice, spawn_agent("reviewer", vec![coder_addr.clone()]), None)
+        .await
+        .unwrap()
+        .address;
+
+    let th: Value = http
+        .post(format!("{url}/fed/v1/threads"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "title": "Thread Fuse Lifecycle",
+            "prompt": format!("@{coder_addr} start architecture discussion")
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = th["thread"]["id"].as_str().unwrap().to_owned();
+
+    let worker_client =
+        WorkerClient::new(&url, engine.config.worker_token.clone()).unwrap();
+    let inst = Uuid::new_v4();
+    let c1 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: String::new(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c1.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-fuse-1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "Proposal: use SQLite WAL mode.".into(),
+                summary: "Replied".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Post #3 replying to #2 without waking @coder.
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": "Agreed, also set busy_timeout=5000.", "inReplyTo": 2 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 1. Initiate fuse draft for posts #2 and #3 -> dispatches /btw fuse_draft Round 1!
+    let draft_res: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "sourceSeqs": [2, 3] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft_id = draft_res["id"].as_str().unwrap().to_owned();
+    assert_eq!(draft_res["status"], "drafting");
+    assert_eq!(draft_res["round"], 1);
+
+    let c_fuse1 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected fuse_draft turn round 1");
+    assert!(c_fuse1.input_snapshot.payload.text.contains("<fuse_source seqs=\"2,3\">"));
+    worker_client
+        .checkpoint(
+            c_fuse1.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "sid-fuse-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c_fuse1.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-fuse-1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "```markdown\n### Agreement v1\n- Use SQLite WAL\n```".into(),
+                summary: "Drafted v1".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let th_review: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(th_review["fuseDrafts"][0]["status"], "reviewing");
+    assert_eq!(
+        th_review["fuseDrafts"][0]["draftMarkdown"],
+        "### Agreement v1\n- Use SQLite WAL"
+    );
+
+    // 2. Revise with line comment -> Round 2!
+    let rev_res: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}/revise"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({
+            "comments": [{
+                "id": "fc-1",
+                "lineStart": 2,
+                "lineEnd": 2,
+                "lineText": "- Use SQLite WAL",
+                "comment": "Specify busy_timeout=5000",
+                "round": 1
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_res["round"], 2);
+    assert_eq!(rev_res["status"], "drafting");
+
+    let c_fuse2 = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected fuse_draft turn round 2");
+    assert!(c_fuse2.input_snapshot.payload.text.contains("<current_draft round=\"1\">"));
+    assert!(c_fuse2.input_snapshot.payload.text.contains("Specify busy_timeout=5000"));
+    worker_client
+        .checkpoint(
+            c_fuse2.attempt_id,
+            &CheckpointRequest::Running {
+                checkpoint_seq: 0,
+                lease_seconds: 30,
+                acked_steer_seq: 0,
+                session_id: "sid-fuse-1".into(),
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    worker_client
+        .checkpoint(
+            c_fuse2.attempt_id,
+            &CheckpointRequest::Completed {
+                checkpoint_seq: 1,
+                acked_steer_seq: 0,
+                harness_binding: HarnessBinding {
+                    session_id: "sid-fuse-1".into(),
+                    harness: "codex".into(),
+                    worker_id: "w-codex".into(),
+                    permission: "workspace-write".into(),
+                },
+                raw_frames: vec![],
+                status_events: vec![],
+                usage: None,
+                final_text: "### Agreement v2\n- Use SQLite WAL with busy_timeout=5000".into(),
+                summary: "Drafted v2".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Commit Fuse -> creates post #4 and soft-folds #2 & #3.
+    let committed_th: Value = http
+        .post(format!("{url}/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}/commit"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        committed_th.get("fuseDrafts").is_none()
+            || committed_th["fuseDrafts"].as_array().unwrap().is_empty()
+    );
+    let posts: Vec<&Value> = committed_th["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "post")
+        .collect();
+    assert_eq!(posts.len(), 4);
+    assert_eq!(posts[1]["fusedIntoSeq"], 4);
+    assert_eq!(posts[2]["fusedIntoSeq"], 4);
+    assert_eq!(posts[3]["seq"], 4);
+    assert_eq!(posts[3]["fusedSourceSeqs"], json!([2, 3]));
+
+    // 4. Enroll new @reviewer on Post #5 -> sees #1 and #4, skips folded #2 and #3!
+    http.post(format!("{url}/fed/v1/threads/{thread_id}/posts"))
+        .header("x-auth-issuer", "idp")
+        .header("x-auth-subject", "sub-alice")
+        .json(&json!({ "body": format!("@{reviewer_addr} review the agreement") }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let c_rev = worker_client
+        .claim(&ClaimTurnRequest {
+            worker_id: "w-codex".into(),
+            worker_instance_id: inst,
+            harness: "codex".into(),
+            supports_steer: true,
+            lease_seconds: 30,
+            wait_ms: 0,
+        })
+        .await
+        .unwrap()
+        .expect("expected turn for @reviewer");
+    assert_eq!(
+        c_rev.input_snapshot.thread_context.iter().map(|p| p.seq).collect::<Vec<_>>(),
+        vec![1, 4],
+        "folded posts #2 and #3 must be omitted from new agent thread_context"
+    );
+
+    // Agent Thread API omits folded posts by default, includes them with ?include_folded=true.
+    let agent_default: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}"))
+        .bearer_auth(&c_rev.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_default_seqs: Vec<i64> = agent_default["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "post")
+        .map(|it| it["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(agent_default_seqs, vec![1, 4, 5]);
+
+    let agent_with_folded: Value = http
+        .get(format!("{url}/fed/v1/threads/{thread_id}?include_folded=true"))
+        .bearer_auth(&c_rev.agent_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_folded_seqs: Vec<i64> = agent_with_folded["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["type"] == "post")
+        .map(|it| it["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(agent_folded_seqs, vec![1, 2, 3, 4, 5]);
+
     for h in handles {
         h.abort();
     }

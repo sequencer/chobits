@@ -3,11 +3,12 @@ import { Button, InlineNotification, Layer, Select, SelectItem, TextArea, TextIn
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import { ArrowLeft, ArrowRight, Book, Close, ColorPalette, Document, Edit, TrashCan, UserFollow } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/studioContext';
+import { sameIdentity } from '../../api/studioPermissions';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { ProjectIconBadge, ProjectIconStylePicker } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
-import type { CommonKey } from '../../i18n/common';
+import { translateRoleLabel, type CommonKey } from '../../i18n/common';
 import { PANEL_MESSAGES } from '../../i18n/panelMessages';
 import { formatMentionHandle, formatVisibleAddress, prettifyComposerText } from '../../lib/identityPrettifier';
 import { formatLocalDate } from '../../lib/localTime';
@@ -47,16 +48,16 @@ export const ProjectMembersSidebar = memo(function ProjectMembersSidebar({ proje
   const t = useSliceT(PANEL_MESSAGES);
   const actions = useStudioActions();
   const {
-    viewer, centerView, identities, wikiPages, totalThreads, openThreads, getIdentity, canManageProject, canDeleteProject,
+    centerView, identities, wikiPages, totalThreads, openThreads, getIdentity, canManageProject, getProjectRole, canDeleteProject,
   } = useStudioSelector(
     (s) => {
       let total = 0;
       let open = 0;
       for (const th of s.threads) if (th.projectId === project.id) { total += 1; if (th.status === 'open') open += 1; }
       return {
-        viewer: s.viewer, centerView: s.centerView, identities: s.identities,
+        centerView: s.centerView, identities: s.identities,
         wikiPages: s.wikiByProject[project.id] ?? EMPTY_WIKI_PAGES, totalThreads: total, openThreads: open,
-        getIdentity: s.getIdentity, canManageProject: s.canManageProject, canDeleteProject: s.canDeleteProject,
+        getIdentity: s.getIdentity, canManageProject: s.canManageProject, getProjectRole: s.getProjectRole, canDeleteProject: s.canDeleteProject,
       };
     },
     shallowEqual,
@@ -78,13 +79,9 @@ export const ProjectMembersSidebar = memo(function ProjectMembersSidebar({ proje
 
   const canManage = canManageProject(project);
   const canDelete = canDeleteProject(project);
-  const memberList = useMemo(() => project.members.filter((m) => m.address !== project.creator), [project.creator, project.members]);
-  const viewerPerm = memberList.find((m) => m.address === viewer)?.permission;
-  const roleBadge: { label: string; tagType: CarbonTagType } = project.creator === viewer
-    ? { label: tc('roleCreator'), tagType: 'blue' }
-    : viewerPerm === 'admin' ? { label: tc('roleAdmin'), tagType: 'purple' }
-      : viewerPerm ? { label: tc(PERM_META[viewerPerm].commonKey), tagType: PERM_META[viewerPerm].tagType }
-        : { label: tc('roleNoAccess'), tagType: 'gray' };
+  const memberList = useMemo(() => project.members.filter((m) => !sameIdentity(m.address, project.creator)), [project.creator, project.members]);
+  const pr = getProjectRole(project);
+  const roleBadge: { label: string; tagType: CarbonTagType } = { label: translateRoleLabel(pr.roleLabel, tc), tagType: pr.tagType };
 
   const allMemberAddrs = useMemo(() => [project.creator, ...memberList.map((m) => m.address)], [memberList, project.creator]);
   const adminCount = memberList.filter((m) => m.permission === 'admin').length;
@@ -93,7 +90,7 @@ export const ProjectMembersSidebar = memo(function ProjectMembersSidebar({ proje
   const creatorInfo = getIdentity(project.creator);
 
   const candidates = useMemo(
-    () => identities.filter((id) => id.kind === 'human' && id.address !== project.creator && !memberList.some((m) => m.address === id.address)),
+    () => identities.filter((id) => id.kind === 'human' && !sameIdentity(id.address, project.creator) && !memberList.some((m) => sameIdentity(m.address, id.address))),
     [identities, memberList, project.creator],
   );
   const effectiveCandidate = candidates.some((c) => c.address === selectedCandidate) ? selectedCandidate : (candidates[0]?.address ?? '');

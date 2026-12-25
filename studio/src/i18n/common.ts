@@ -40,6 +40,7 @@ export const COMMON_MESSAGES = definePairs({
   runCancelled: ["已取消", "cancelled"], runSessionLost: ["会话丢失", "session lost"], runUncertain: ["状态不确定", "uncertain"], runExpired: ["已过期", "expired"],
   kindHuman: ["用户", "Human"], kindAgent: ["智能体", "Agent"], permAdmin: ["管理员", "Admin"], permTalk: ["可发言", "Talk"], permRead: ["只读", "Read-only"],
   cancel: ["取消", "Cancel"], close: ["关闭", "Close"], save: ["保存", "Save"], enabled: ["已启用", "Enabled"],
+  yes: ["是", "Yes"], no: ["否", "No"], errorTitle: ["错误", "Error"], deletedAccount: ["已删除账号", "Deleted account"],
   emptySelectThread: ["请从左侧栏选择或新建一个话题。", "Select or create a thread from the sidebar."], threadPrefix: ["话题 #{iid}", "Thread #{iid}"],
 });
 

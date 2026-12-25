@@ -1,6 +1,6 @@
 //! Prompt construction, blob URI rewriting, wake-up context formatting, and `/btw` parsing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -28,6 +28,7 @@ static LEADING_MENTIONS_BTW_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 pub const BTW_WAKE_MODES: &[&str] = &[
     "summary_refresh",
+    "fuse_draft",
     "btw",
     "next_prompt",
     "suggest_next_prompt",
@@ -36,7 +37,13 @@ pub const BTW_WAKE_MODES: &[&str] = &[
     "btw_quote",
 ];
 
-pub const BTW_PURPOSES: &[&str] = &["summary", "next_prompt", "quote_ask", "question"];
+pub const BTW_PURPOSES: &[&str] = &[
+    "summary",
+    "fuse_draft",
+    "next_prompt",
+    "quote_ask",
+    "question",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BtwRequest {
@@ -79,31 +86,132 @@ fn format_scalar_value(v: &Value) -> String {
     }
 }
 
-fn effective_origin_site(snap: &InputSnapshot) -> &str {
-    let site = snap.origin_site.trim();
-    if site.is_empty() { "local" } else { site }
-}
-
 fn resolve_raw_sender<'a>(meta: Option<&'a Map<String, Value>>, snap: &'a InputSnapshot) -> Option<&'a str> {
     meta_str(meta, "invoked_by")
         .filter(|s| !s.is_empty())
         .or_else(|| (!snap.from.is_empty()).then_some(snap.from.as_str()))
 }
 
+struct ParticipantDirectory {
+    ordered: Vec<(String, String)>,
+    short_by_canonical: HashMap<String, String>,
+}
+
+impl ParticipantDirectory {
+    fn from_snapshot(snap: &InputSnapshot) -> Self {
+        let meta = snap.payload.metadata_map();
+        let mut canonicals: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push_addr = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                canonicals.push(trimmed.to_owned());
+            }
+        };
+
+        if let Some(arr) = meta.and_then(|m| m.get("studio_participants")).and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    push_addr(s);
+                }
+            }
+        }
+        push_addr(&snap.conversation_address);
+        push_addr(&snap.from);
+        if let Some(inv) = meta_str(meta, "invoked_by") {
+            push_addr(inv);
+        }
+        if let Some(sp) = meta_str(meta, "sponsored_by") {
+            push_addr(sp);
+        }
+        for p in &snap.thread_context {
+            push_addr(&p.author);
+        }
+        for c in &snap.correspondence {
+            push_addr(&c.from);
+        }
+
+        let mut base_counts: HashMap<String, usize> = HashMap::new();
+        let mut site_counts: HashMap<String, usize> = HashMap::new();
+        for addr in &canonicals {
+            let base = addr.split('@').next().unwrap_or(addr.as_str()).to_owned();
+            *base_counts.entry(base).or_insert(0) += 1;
+            let name_site = if let Some((name, rest)) = addr.split_once('@') {
+                let site = rest.split('~').next().unwrap_or(rest);
+                format!("{name}@{site}")
+            } else {
+                addr.clone()
+            };
+            *site_counts.entry(name_site).or_insert(0) += 1;
+        }
+
+        let mut ordered = Vec::with_capacity(canonicals.len());
+        let mut short_by_canonical = HashMap::with_capacity(canonicals.len());
+        for addr in canonicals {
+            let base = addr.split('@').next().unwrap_or(addr.as_str());
+            let name_site = if let Some((name, rest)) = addr.split_once('@') {
+                let site = rest.split('~').next().unwrap_or(rest);
+                format!("{name}@{site}")
+            } else {
+                addr.clone()
+            };
+            let short = if base_counts.get(base).copied().unwrap_or(0) <= 1 && !base.is_empty() {
+                base.to_owned()
+            } else if site_counts.get(&name_site).copied().unwrap_or(0) <= 1 {
+                name_site
+            } else {
+                addr.clone()
+            };
+            short_by_canonical.insert(addr.clone(), short.clone());
+            ordered.push((short, addr));
+        }
+
+        Self {
+            ordered,
+            short_by_canonical,
+        }
+    }
+
+    fn short<'a>(&'a self, addr: &'a str) -> &'a str {
+        let trimmed = addr.trim();
+        self.short_by_canonical
+            .get(trimmed)
+            .map(String::as_str)
+            .unwrap_or_else(|| {
+                if trimmed.is_empty() {
+                    "unknown"
+                } else {
+                    trimmed.split('@').next().unwrap_or(trimmed)
+                }
+            })
+    }
+
+    fn append_xml_lines(&self, lines: &mut Vec<String>) {
+        if self.ordered.is_empty() {
+            return;
+        }
+        lines.push("<participants>".to_owned());
+        for (short, canonical) in &self.ordered {
+            lines.push(format!("- {short}: {canonical}"));
+        }
+        lines.push("</participants>".to_owned());
+    }
+}
+
 fn format_correspondence_section(
-    header: &str,
     corrs: &[CorrespondenceItem],
     base: &str,
     allowed_hashes: &HashSet<String>,
+    participants: &ParticipantDirectory,
 ) -> String {
-    let mut lines = Vec::with_capacity(corrs.len() + 1);
-    lines.push(header.to_owned());
+    let mut lines = Vec::with_capacity(corrs.len() + 2);
+    lines.push("<correspondence>".to_owned());
     for c in corrs {
         let c_text = rewrite_turn_uris(&c.payload.text, base, allowed_hashes);
-        let c_from = if c.from.is_empty() {
+        let c_from = if c.from.trim().is_empty() {
             "unknown"
         } else {
-            c.from.as_str()
+            participants.short(&c.from)
         };
         let c_kind = if c.kind.is_empty() {
             "message"
@@ -125,58 +233,65 @@ fn format_correspondence_section(
             lines.push(format!("- [{c_kind}] from {c_from}: {c_text}"));
         }
     }
+    lines.push("</correspondence>".to_owned());
     lines.join("\n")
 }
 
 fn format_thread_context_section(
     snap: &InputSnapshot,
-    meta: Option<&Map<String, Value>>,
     thread_id: &str,
     base: &str,
     allowed_hashes: &HashSet<String>,
-    header_label: &str,
+    participants: &ParticipantDirectory,
 ) -> String {
-    let iid_str = meta
-        .and_then(|m| m.get("studio_thread_iid"))
-        .filter(|v| !v.is_null())
-        .map(format_scalar_value)
-        .unwrap_or_else(|| "?".to_owned());
-    let title_str = meta_str(meta, "studio_thread_title").unwrap_or("");
-
-    let mut tc_lines = Vec::with_capacity(snap.thread_context.len() + 3);
-    tc_lines.push(format!("Thread #{iid_str} ({title_str}) — {header_label}:"));
+    let mut tc_lines = Vec::with_capacity(snap.thread_context.len() + 4);
+    tc_lines.push(format!(
+        "<thread_history omitted=\"{}\">",
+        snap.omitted_thread_context_count
+    ));
     if snap.omitted_thread_context_count > 0 {
+        let thread_url = if base.is_empty() {
+            format!("/fed/v1/threads/{thread_id}")
+        } else {
+            format!("{base}/fed/v1/threads/{thread_id}")
+        };
         tc_lines.push(format!(
-            "[{} older unseen post(s) omitted due to context cap; GET {base}/fed/v1/threads/{thread_id} for full history]",
+            "<!-- {} older posts omitted; GET {thread_url} for full history -->",
             snap.omitted_thread_context_count
         ));
     }
     for p in &snap.thread_context {
-        let reply_tag = p
+        let reply_attr = p
             .in_reply_to
-            .map(|r| format!(" (reply to #{r})"))
+            .map(|r| format!(" reply_to=\"{r}\""))
             .unwrap_or_default();
         let p_text = rewrite_turn_uris(&p.body, base, allowed_hashes);
+        let author = participants.short(&p.author);
         tc_lines.push(format!(
-            "[#{}{reply_tag} @{}]: {}",
+            "<post seq=\"{}\" author=\"{author}\"{reply_attr}>\n{}\n</post>",
             p.seq,
-            p.author,
             p_text.trim()
         ));
     }
-    tc_lines.push("---".to_owned());
+    tc_lines.push("</thread_history>".to_owned());
     tc_lines.join("\n")
 }
 
 fn format_attachments_section(all_attachments: &[AttachmentManifest], base: &str) -> String {
-    let mut att_lines = Vec::with_capacity(all_attachments.len() + 1);
-    att_lines.push("Attachments (download via curl from url if needed):".to_owned());
+    let mut att_lines = Vec::with_capacity(all_attachments.len() + 2);
+    att_lines.push("<attachments>".to_owned());
     for att in all_attachments {
+        let url = if base.is_empty() {
+            format!("/fed/v1/blobs/{}", att.sha256)
+        } else {
+            format!("{base}/fed/v1/blobs/{}", att.sha256)
+        };
         att_lines.push(format!(
-            "- {} (size={} bytes, type={}, sha256={}, url={base}/fed/v1/blobs/{})",
-            att.name, att.size_bytes, att.media_type, att.sha256, att.sha256
+            "- {} (size={} bytes, type={}, sha256={}, url={url})",
+            att.name, att.size_bytes, att.media_type, att.sha256
         ));
     }
+    att_lines.push("</attachments>".to_owned());
     att_lines.join("\n")
 }
 
@@ -246,8 +361,8 @@ pub fn rewrite_blobs_to_http(
         .into_owned()
 }
 
-/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into Markdown links
-/// `[${SECRET_NAME}]({server_url}/fed/v1/secret-leases/<lease_token>)`.
+/// Rewrite `chobits-secret://<lease_token>/<SECRET_NAME>` capability URIs into
+/// `$<SECRET_NAME> ({server_url}/fed/v1/secret-leases/<lease_token>)`.
 pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
     if !text.contains("chobits-secret://") {
         return text.to_owned();
@@ -262,70 +377,104 @@ pub fn rewrite_secrets_to_http(text: &str, server_url: &str) -> String {
             }
             let token = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let name = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            format!("[${name}]({base}/fed/v1/secret-leases/{token})")
+            let url = if base.is_empty() {
+                format!("/fed/v1/secret-leases/{token}")
+            } else {
+                format!("{base}/fed/v1/secret-leases/{token}")
+            };
+            format!("${name} ({url})")
         })
         .into_owned()
 }
 
-fn rewrite_turn_uris(text: &str, base: &str, allowed_hashes: &HashSet<String>) -> String {
+/// Extract deduplicated `(secret_name, http_url)` pairs for valid `chobits-secret://` URIs.
+pub fn extract_secret_leases(text: &str, server_url: &str) -> Vec<(String, String)> {
+    if !text.contains("chobits-secret://") {
+        return Vec::new();
+    }
+    let base = server_url.trim_end_matches('/');
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for caps in CHOBITS_SECRET_URI_RE.captures_iter(text) {
+        let extra = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+        if !extra.is_empty() {
+            continue;
+        }
+        let token = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let name = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let url = if base.is_empty() {
+            format!("/fed/v1/secret-leases/{token}")
+        } else {
+            format!("{base}/fed/v1/secret-leases/{token}")
+        };
+        if seen.insert(url.clone()) {
+            out.push((name.to_owned(), url));
+        }
+    }
+    out
+}
+
+pub fn rewrite_turn_uris(text: &str, base: &str, allowed_hashes: &HashSet<String>) -> String {
     let with_blobs = rewrite_blobs_to_http(text, base, allowed_hashes);
     rewrite_secrets_to_http(&with_blobs, base)
 }
 
-fn has_valid_secret_uri(text: &str) -> bool {
-    text.contains("chobits-secret://")
-        && CHOBITS_SECRET_URI_RE
-            .captures_iter(text)
-            .any(|caps| caps.get(3).map(|m| m.as_str()).unwrap_or("").is_empty())
+fn collect_snapshot_secrets(
+    snap: &InputSnapshot,
+    extra_texts: &[&str],
+    base: &str,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut scan = |t: &str| {
+        for (name, url) in extract_secret_leases(t, base) {
+            if seen.insert(url.clone()) {
+                out.push((name, url));
+            }
+        }
+    };
+    for c in &snap.correspondence {
+        scan(&c.payload.text);
+    }
+    for p in &snap.thread_context {
+        scan(&p.body);
+    }
+    scan(&snap.payload.text);
+    for t in extra_texts {
+        scan(t);
+    }
+    out
 }
 
-fn snapshot_contains_secret_leases(snap: &InputSnapshot, extra_texts: &[&str]) -> bool {
-    has_valid_secret_uri(&snap.payload.text)
-        || snap
-            .correspondence
-            .iter()
-            .any(|c| has_valid_secret_uri(&c.payload.text))
-        || snap
-            .thread_context
-            .iter()
-            .any(|p| has_valid_secret_uri(&p.body))
-        || extra_texts.iter().any(|t| has_valid_secret_uri(t))
-}
-
-fn append_secret_lease_auth_hint(mut wake_ctx: String, agent_token: &str, has_secrets: bool) -> String {
-    if has_secrets && !agent_token.is_empty() {
-        wake_ctx.push_str(&format!(
-            "\nSecret leases: curl -fsSL -H \"Authorization: Bearer {agent_token}\" <secret_lease_url> returns the raw text/plain secret value (time- and access-count bounded)"
+fn format_secrets_section(secrets: &[(String, String)]) -> String {
+    let mut lines = Vec::with_capacity(secrets.len() + 2);
+    lines.push("<secrets>".to_owned());
+    for (name, url) in secrets {
+        lines.push(format!(
+            "- ${name}: GET {url} (returns raw text/plain; time- and access-count bounded; use Auth Bearer header above)"
         ));
     }
-    wake_ctx
+    lines.push("</secrets>".to_owned());
+    lines.join("\n")
 }
 
-/// Format `[Wake-up Context]` header for Thread wakes.
-pub fn format_thread_wake_context(
+fn format_thread_wake_context_with_dir(
     server_url: &str,
     snap: &InputSnapshot,
     agent_token: &str,
+    participants: &ParticipantDirectory,
 ) -> String {
     let base = server_url.trim_end_matches('/');
     let meta = snap.payload.metadata_map();
     let thread_id = meta_str(meta, "studio_thread_id").unwrap_or("").trim();
     let post_seq = meta_i64(meta, "studio_post_seq");
-    let frag = post_seq.map(|s| format!("#post-{s}")).unwrap_or_default();
-    let origin_site = effective_origin_site(snap);
+    let wake_mode = meta_str(meta, "studio_wake_mode").unwrap_or("").trim();
+    let omit_anchor = matches!(wake_mode, "summary_refresh" | "fuse_draft");
 
-    let canonical_uri = meta_nonempty_trimmed(meta, "wake_link")
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("chobits-thread://{origin_site}/{thread_id}{frag}"));
-    let http_api_url = if !base.is_empty() {
-        format!("{base}/fed/v1/threads/{thread_id}{frag}")
-    } else {
-        canonical_uri.clone()
-    };
     let thread_get_url = if !base.is_empty() {
         format!("{base}/fed/v1/threads/{thread_id}")
     } else {
-        canonical_uri.clone()
+        format!("/fed/v1/threads/{thread_id}")
     };
     let discover_url = if !base.is_empty() {
         format!("{base}/fed/v1/discover")
@@ -333,97 +482,112 @@ pub fn format_thread_wake_context(
         "/fed/v1/discover".to_owned()
     };
 
-    let mut details = vec![format!("URI: {canonical_uri}")];
-    if let Some(iid) = meta_i64(meta, "studio_thread_iid") {
-        let title_part = meta_nonempty_trimmed(meta, "studio_thread_title")
-            .map(|t| format!(" \"{t}\""))
-            .unwrap_or_default();
-        details.push(format!("Thread #{iid}{title_part}"));
-    }
-    if let Some(seq) = post_seq {
-        details.push(format!("post #{seq}"));
-    }
-    if let Some(in_reply_to) = meta
-        .and_then(|m| m.get("studio_in_reply_to"))
-        .filter(|v| !v.is_null())
-    {
-        details.push(format!("in reply to #{}", format_scalar_value(in_reply_to)));
-    }
-    if let Some(sender) = resolve_raw_sender(meta, snap)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        details.push(format!("from {sender}"));
-    }
-    if let Some(sponsor) = meta_nonempty_trimmed(meta, "sponsored_by") {
-        details.push(format!("sponsored by {sponsor}"));
-    }
+    let iid_str = meta_i64(meta, "studio_thread_iid")
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    let title_str = meta_nonempty_trimmed(meta, "studio_thread_title").unwrap_or("Untitled thread");
 
     let mut lines = vec![
-        "[Wake-up Context]".to_owned(),
-        format!(
-            "Original wake-up message: {http_api_url} ({})",
-            details.join(" · ")
-        ),
-        format!("Thread API: GET {thread_get_url}"),
-        format!("Discover API: GET {discover_url}"),
-        "Workspace files: save shareable files/images in this workspace and reference them as chobits-file://<rel_path>".to_owned(),
+        "<context>".to_owned(),
+        format!("Thread: #{iid_str} \"{title_str}\" (id={thread_id})"),
     ];
-    if !agent_token.is_empty() {
+
+    if !omit_anchor && let Some(seq) = post_seq {
+        let sender = resolve_raw_sender(meta, snap)
+            .map(|s| participants.short(s))
+            .unwrap_or("unknown");
+        let reply_suffix = meta
+            .and_then(|m| m.get("studio_in_reply_to"))
+            .filter(|v| !v.is_null())
+            .map(|v| format!(" (reply to #{})", format_scalar_value(v)))
+            .unwrap_or_default();
+        let sponsor_suffix = meta_nonempty_trimmed(meta, "sponsored_by")
+            .map(|sp| format!(" (sponsored by {})", participants.short(sp)))
+            .unwrap_or_default();
         lines.push(format!(
-            "Authorization: Bearer {agent_token} (use for read-only Thread, discover, and blob GET requests)"
+            "Anchor: post #{seq} from {sender}{reply_suffix}{sponsor_suffix}"
         ));
     }
+
+    lines.push("API:".to_owned());
+    lines.push(format!("- Thread: GET {thread_get_url}"));
+    lines.push(format!("- Discover: GET {discover_url}"));
+    let tok = agent_token.trim();
+    if !tok.is_empty() {
+        lines.push(format!(
+            "- Auth: Authorization: Bearer {tok} (valid for GET requests to Thread, Discover, Blobs, and Secret Leases)"
+        ));
+    }
+    lines.push(
+        "- Workspace files: save shareable files/images in this workspace and reference them as chobits-file://<rel_path>".to_owned(),
+    );
+    participants.append_xml_lines(&mut lines);
+    lines.push("</context>".to_owned());
     lines.join("\n")
 }
 
-/// Format `[Wake-up Context]` header for direct-mail and `result_wake` wakes.
+/// Format `<context>` header for Thread wakes.
+pub fn format_thread_wake_context(
+    server_url: &str,
+    snap: &InputSnapshot,
+    agent_token: &str,
+) -> String {
+    let participants = ParticipantDirectory::from_snapshot(snap);
+    format_thread_wake_context_with_dir(server_url, snap, agent_token, &participants)
+}
+
+fn format_mail_wake_context_with_dir(
+    server_url: &str,
+    snap: &InputSnapshot,
+    agent_token: &str,
+    participants: &ParticipantDirectory,
+) -> String {
+    let base = server_url.trim_end_matches('/');
+    let meta = snap.payload.metadata_map();
+    let origin_msg_id = snap.origin_message_id.trim();
+    let sender = resolve_raw_sender(meta, snap)
+        .map(|s| participants.short(s))
+        .unwrap_or("unknown");
+    let sponsor_suffix = meta_nonempty_trimmed(meta, "sponsored_by")
+        .map(|sp| format!(" (sponsored by {})", participants.short(sp)))
+        .unwrap_or_default();
+    let discover_url = if !base.is_empty() {
+        format!("{base}/fed/v1/discover")
+    } else {
+        "/fed/v1/discover".to_owned()
+    };
+
+    let mail_line = if !origin_msg_id.is_empty() {
+        format!("Mail: origin_message_id={origin_msg_id} from {sender}{sponsor_suffix}")
+    } else {
+        format!("Mail: from {sender}{sponsor_suffix}")
+    };
+
+    let mut lines = vec![
+        "<context>".to_owned(),
+        mail_line,
+        "API:".to_owned(),
+        format!("- Discover: GET {discover_url}"),
+    ];
+    let tok = agent_token.trim();
+    if !tok.is_empty() {
+        lines.push(format!(
+            "- Auth: Authorization: Bearer {tok} (valid for GET requests to Discover, Blobs, and Secret Leases)"
+        ));
+    }
+    participants.append_xml_lines(&mut lines);
+    lines.push("</context>".to_owned());
+    lines.join("\n")
+}
+
+/// Format `<context>` header for direct-mail and `result_wake` wakes.
 pub fn format_mail_wake_context(
     server_url: &str,
     snap: &InputSnapshot,
     agent_token: &str,
 ) -> String {
-    let base = server_url.trim_end_matches('/');
-    let meta = snap.payload.metadata_map();
-    let origin_site = effective_origin_site(snap);
-    let origin_msg_id = snap.origin_message_id.trim();
-    let sender = resolve_raw_sender(meta, snap)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
-    let sponsor = meta_nonempty_trimmed(meta, "sponsored_by");
-    let discover_url = if !base.is_empty() {
-        format!("{base}/fed/v1/discover")
-    } else {
-        "/fed/v1/discover".to_owned()
-    };
-
-    let mut details = Vec::new();
-    if !origin_msg_id.is_empty() {
-        details.push(format!("origin_message_id={origin_msg_id}"));
-    }
-    details.push(format!("from {sender}"));
-    if let Some(sp) = sponsor {
-        details.push(format!("sponsored by {sp}"));
-    }
-
-    let mut lines = vec!["[Wake-up Context]".to_owned()];
-    if !origin_msg_id.is_empty() {
-        let mail_uri = format!("chobits-mail://{origin_site}/{origin_msg_id}");
-        lines.push(format!(
-            "Original wake-up message: {mail_uri} ({})",
-            details.join(" · ")
-        ));
-    } else {
-        lines.push(format!("Wake-up context: {}", details.join(" · ")));
-    }
-    lines.push(format!("Discover API: GET {discover_url}"));
-    if !agent_token.is_empty() {
-        lines.push(format!(
-            "Authorization: Bearer {agent_token} (use for read-only /fed/v1/blobs/{{sha256}} and /fed/v1/discover GET requests)"
-        ));
-    }
-    lines.join("\n")
+    let participants = ParticipantDirectory::from_snapshot(snap);
+    format_mail_wake_context_with_dir(server_url, snap, agent_token, &participants)
 }
 
 /// Build prompt strictly from server-filtered `ClaimedTurn.input_snapshot` (Section 4.3).
@@ -433,35 +597,38 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
     let snap = &claimed.input_snapshot;
     let meta = snap.payload.metadata_map();
     let agent_token = claimed.agent_token.as_str();
+    let participants = ParticipantDirectory::from_snapshot(snap);
 
     let all_attachments = unique_attachments(snap);
     let allowed_hashes: HashSet<String> = all_attachments.iter().map(|a| a.sha256.clone()).collect();
+    let secrets = collect_snapshot_secrets(snap, &[], base);
 
-    // 1. Server-filtered correspondence
-    if !snap.correspondence.is_empty() {
-        sections.push(format_correspondence_section(
-            "New mailbox correspondence since last turn:",
-            &snap.correspondence,
-            base,
-            &allowed_hashes,
-        ));
-    }
-
-    // 2. [Wake-up Context] header
-    let has_secrets = snapshot_contains_secret_leases(snap, &[]);
+    // 1. <context> header
     let thread_id = meta_str(meta, "studio_thread_id").unwrap_or("").trim();
     let origin_msg_id = snap.origin_message_id.trim();
     if !thread_id.is_empty() {
-        sections.push(append_secret_lease_auth_hint(
-            format_thread_wake_context(base, snap, agent_token),
+        sections.push(format_thread_wake_context_with_dir(
+            base,
+            snap,
             agent_token,
-            has_secrets,
+            &participants,
         ));
-    } else if !origin_msg_id.is_empty() || !agent_token.is_empty() {
-        sections.push(append_secret_lease_auth_hint(
-            format_mail_wake_context(base, snap, agent_token),
+    } else if !origin_msg_id.is_empty() || !agent_token.trim().is_empty() {
+        sections.push(format_mail_wake_context_with_dir(
+            base,
+            snap,
             agent_token,
-            has_secrets,
+            &participants,
+        ));
+    }
+
+    // 2. Server-filtered correspondence
+    if !snap.correspondence.is_empty() {
+        sections.push(format_correspondence_section(
+            &snap.correspondence,
+            base,
+            &allowed_hashes,
+            &participants,
         ));
     }
 
@@ -469,28 +636,46 @@ pub fn build_turn_prompt(server_url: &str, claimed: &ClaimedTurn) -> String {
     if !snap.thread_context.is_empty() || snap.omitted_thread_context_count > 0 {
         sections.push(format_thread_context_section(
             snap,
-            meta,
             thread_id,
             base,
             &allowed_hashes,
-            "unseen thread context since your last turn (chronological)",
+            &participants,
         ));
     }
 
-    // 4. Primary turn message body
+    // 4. Primary triggering message body
     let body_text = rewrite_turn_uris(&snap.payload.text, base, &allowed_hashes);
-    if !body_text.is_empty() {
-        sections.push(body_text);
+    if !body_text.trim().is_empty() {
+        let sender = resolve_raw_sender(meta, snap)
+            .map(|s| participants.short(s))
+            .unwrap_or("unknown");
+        let seq_attr = meta_i64(meta, "studio_post_seq")
+            .map(|s| format!(" seq=\"{s}\""))
+            .unwrap_or_default();
+        let reply_attr = meta
+            .and_then(|m| m.get("studio_in_reply_to"))
+            .filter(|v| !v.is_null())
+            .map(|v| format!(" reply_to=\"{}\"", format_scalar_value(v)))
+            .unwrap_or_default();
+        sections.push(format!(
+            "<message{seq_attr} author=\"{sender}\"{reply_attr}>\n{}\n</message>",
+            body_text.trim()
+        ));
     }
 
-    // 5. Studio collaboration note
+    // 5. Collaboration note
     if snap.studio_collaboration_note {
         sections.push(
-            "[Studio Collaboration Note: You share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.]".to_owned(),
+            "<collaboration_note>\nYou share this thread workspace and context with other participants. If you have nothing substantive or new to add to this turn, respond with exact `[NO_REPLY]` and nothing else.\n</collaboration_note>".to_owned(),
         );
     }
 
-    // 6. Full attachment metadata listing (never pre-downloaded to disk)
+    // 6. Secrets table
+    if !secrets.is_empty() {
+        sections.push(format_secrets_section(&secrets));
+    }
+
+    // 7. Full attachment metadata listing (never pre-downloaded to disk)
     if !all_attachments.is_empty() {
         sections.push(format_attachments_section(&all_attachments, base));
     }
@@ -511,6 +696,7 @@ pub fn normalize_btw_purpose(raw: Option<&str>, has_quote: bool) -> String {
         .replace('-', "_");
     match norm.as_str() {
         "summary" | "summary_refresh" | "summarize" => "summary".to_owned(),
+        "fuse_draft" | "fuse" => "fuse_draft".to_owned(),
         "next_prompt" | "suggest_next_prompt" | "prompt_guess" | "auto_guess" | "suggest" => {
             "next_prompt".to_owned()
         }
@@ -579,6 +765,9 @@ pub fn parse_btw_request(claimed: &ClaimedTurn) -> Option<BtwRequest> {
     if question.is_empty() {
         match purpose.as_str() {
             "summary" => question = "Summarize this conversation concisely.".to_owned(),
+            "fuse_draft" => {
+                question = "Distill the selected discussion into a concise, structured Markdown agreement.".to_owned()
+            }
             "next_prompt" => {
                 question = "Suggest concise, likely next prompt(s) for this conversation.".to_owned()
             }
@@ -610,6 +799,9 @@ fn btw_purpose_instruction(purpose: &str) -> &'static str {
     match purpose {
         "summary" => {
             "Output ONLY a concise, factual Markdown summary of the conversation (Goal, Progress & Decisions, Open Items) with no conversational preamble or outer code fences. If there is nothing substantive to summarize yet, reply exactly NO_SUMMARY."
+        }
+        "fuse_draft" => {
+            "Output ONLY a concise, structured Markdown agreement distilling the folded discussion (Goal/Context, Agreed Decisions & Constraints, Open Items / Next Steps). Incorporate every human review comment if provided. No conversational preamble or outer code fences."
         }
         "next_prompt" => {
             "Suggest concise, practical next prompt(s) the user could send next based on the conversation context. If no confident guess exists, reply exactly NO_PREDICTION."
@@ -644,82 +836,79 @@ pub fn build_btw_prompt(
     let snap = &claimed.input_snapshot;
     let meta = snap.payload.metadata_map();
     let agent_token = claimed.agent_token.as_str();
+    let participants = ParticipantDirectory::from_snapshot(snap);
 
     let all_attachments = unique_attachments(snap);
     let allowed_hashes: HashSet<String> = all_attachments.iter().map(|a| a.sha256.clone()).collect();
+    let secrets = collect_snapshot_secrets(snap, &[req.quote.as_str(), req.question.as_str()], base);
 
-    // 1. [BTW Side Request] header
-    sections.push(
-        [
-            format!(
-                "[BTW Side Request] (purpose={}, ephemeral, read-only)",
-                req.purpose
-            ),
-            "This is an ephemeral read-only side question. Do NOT modify workspace files, run mutating commands, or derail the main task.".to_owned(),
-            btw_purpose_instruction(&req.purpose).to_owned(),
-        ]
-        .join("\n"),
-    );
+    // 1. <btw_request> header
+    sections.push(format!(
+        "<btw_request purpose=\"{}\" read_only=\"true\">\nThis is an ephemeral read-only side question. Do NOT modify workspace files, run mutating commands, or derail the main task.\n{}\n</btw_request>",
+        req.purpose,
+        btw_purpose_instruction(&req.purpose),
+    ));
 
-    // 2. Server-filtered correspondence
-    if !snap.correspondence.is_empty() {
-        sections.push(format_correspondence_section(
-            "Mailbox correspondence context:",
-            &snap.correspondence,
-            base,
-            &allowed_hashes,
-        ));
-    }
-
-    // 3. [Wake-up Context] header
-    let has_secrets =
-        snapshot_contains_secret_leases(snap, &[req.quote.as_str(), req.question.as_str()]);
+    // 2. <context> header
     let thread_id = meta_str(meta, "studio_thread_id").unwrap_or("").trim();
     let origin_msg_id = snap.origin_message_id.trim();
     if !thread_id.is_empty() {
-        sections.push(append_secret_lease_auth_hint(
-            format_thread_wake_context(base, snap, agent_token),
+        sections.push(format_thread_wake_context_with_dir(
+            base,
+            snap,
             agent_token,
-            has_secrets,
+            &participants,
         ));
-    } else if !origin_msg_id.is_empty() || !agent_token.is_empty() {
-        sections.push(append_secret_lease_auth_hint(
-            format_mail_wake_context(base, snap, agent_token),
+    } else if !origin_msg_id.is_empty() || !agent_token.trim().is_empty() {
+        sections.push(format_mail_wake_context_with_dir(
+            base,
+            snap,
             agent_token,
-            has_secrets,
+            &participants,
         ));
     }
 
-    // 4. Chronological unseen thread_context + omitted count
-    if !snap.thread_context.is_empty() || snap.omitted_thread_context_count > 0 {
+    // 3. Server-filtered correspondence
+    if !snap.correspondence.is_empty() {
+        sections.push(format_correspondence_section(
+            &snap.correspondence,
+            base,
+            &allowed_hashes,
+            &participants,
+        ));
+    }
+
+    // 4. Chronological unseen thread_context + omitted count (skipped when <fuse_source> is provided)
+    if (req.purpose != "fuse_draft" || !req.question.contains("<fuse_source"))
+        && (!snap.thread_context.is_empty() || snap.omitted_thread_context_count > 0)
+    {
         sections.push(format_thread_context_section(
             snap,
-            meta,
             thread_id,
             base,
             &allowed_hashes,
-            "thread context (chronological)",
+            &participants,
         ));
     }
 
     // 5. Quoted excerpt (if provided)
     if !req.quote.is_empty() {
         let quote_text = rewrite_turn_uris(&req.quote, base, &allowed_hashes);
-        let quoted_lines = quote_text
-            .lines()
-            .map(|ln| format!("> {ln}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        sections.push(format!("Quoted excerpt:\n{quoted_lines}"));
+        sections.push(format!("<quote>\n{}\n</quote>", quote_text.trim()));
     }
 
     // 6. Side question
     let question_text = rewrite_turn_uris(&req.question, base, &allowed_hashes);
-    if !question_text.is_empty() {
-        sections.push(format!("Side question:\n{question_text}"));
+    if !question_text.trim().is_empty() {
+        sections.push(format!("<question>\n{}\n</question>", question_text.trim()));
     }
 
-    // 7. Attachments listing (never pre-downloaded to disk)
+    // 7. Secrets table
+    if !secrets.is_empty() {
+        sections.push(format_secrets_section(&secrets));
+    }
+
+    // 8. Attachments listing (never pre-downloaded to disk)
     if !all_attachments.is_empty() {
         sections.push(format_attachments_section(&all_attachments, base));
     }
@@ -866,29 +1055,31 @@ mod tests {
         };
 
         let prompt = build_turn_prompt("http://127.0.0.1:8787/", &claimed);
-        // Full canonical <name>@<site>~<id> preserved everywhere
-        assert!(prompt.contains("alice@site-a~11111111-1111-4111-8111-111111111111"));
-        assert!(prompt.contains("helper@site-a~22222222-2222-4222-8222-222222222222"));
-        assert!(prompt.contains("bob@site-a~33333333-3333-4333-8333-333333333333"));
-        assert!(prompt.contains("sponsor@site-a~99999999-9999-4999-8999-999999999999"));
+        // Full canonical <name>@<site>~<id> mapped in <participants>, short names in transcript
+        assert!(prompt.contains("- alice: alice@site-a~11111111-1111-4111-8111-111111111111"));
+        assert!(prompt.contains("- helper: helper@site-a~22222222-2222-4222-8222-222222222222"));
+        assert!(prompt.contains("- bob: bob@site-a~33333333-3333-4333-8333-333333333333"));
+        assert!(prompt.contains("- sponsor: sponsor@site-a~99999999-9999-4999-8999-999999999999"));
         // Correspondence result formatting
+        assert!(prompt.contains("<correspondence>"));
         assert!(prompt.contains(
-            "[result outcome=completed request_message_id=req-msg-9] from helper@site-a~22222222-2222-4222-8222-222222222222"
+            "[result outcome=completed request_message_id=req-msg-9] from helper:"
         ));
-        // Thread Wake-up Context + Bearer token
-        assert!(prompt.contains("[Wake-up Context]"));
-        assert!(prompt.contains("http://127.0.0.1:8787/fed/v1/threads/th-42#post-5"));
-        assert!(prompt.contains("chobits-thread://site-a/th-42#post-5"));
-        assert!(prompt.contains("Thread #42 \"Cache bug\""));
-        assert!(prompt.contains("in reply to #3"));
-        assert!(prompt.contains("http://127.0.0.1:8787/fed/v1/discover"));
-        assert!(prompt.contains("Authorization: Bearer tok-agent-readonly"));
+        // Thread <context> + Bearer token, NO chobits-thread:// URI
+        assert!(prompt.contains("<context>"));
+        assert!(prompt.contains("Thread: #42 \"Cache bug\" (id=th-42)"));
+        assert!(prompt.contains("Anchor: post #5 from alice (reply to #3) (sponsored by sponsor)"));
+        assert!(prompt.contains("- Thread: GET http://127.0.0.1:8787/fed/v1/threads/th-42"));
+        assert!(prompt.contains("- Discover: GET http://127.0.0.1:8787/fed/v1/discover"));
+        assert!(prompt.contains("- Auth: Authorization: Bearer tok-agent-readonly"));
+        assert!(!prompt.contains("chobits-thread://"));
         // Thread context + omitted count
-        assert!(prompt.contains("4 older unseen post(s) omitted"));
-        assert!(prompt.contains(
-            "[#3 (reply to #1) @bob@site-a~33333333-3333-4333-8333-333333333333]:"
-        ));
+        assert!(prompt.contains("<thread_history omitted=\"4\">"));
+        assert!(prompt.contains("4 older posts omitted; GET http://127.0.0.1:8787/fed/v1/threads/th-42"));
+        assert!(prompt.contains("<post seq=\"3\" author=\"bob\" reply_to=\"1\">"));
+        assert!(prompt.contains("<message seq=\"5\" author=\"alice\" reply_to=\"3\">"));
         // Studio collaboration note
+        assert!(prompt.contains("<collaboration_note>"));
         assert!(prompt.contains("[NO_REPLY]"));
         // Blob rewriting preserves trailing punctuation and ignores unattached/uppercase
         assert!(prompt.contains(&format!("Check http://127.0.0.1:8787/fed/v1/blobs/{sha1}.")));
@@ -901,6 +1092,7 @@ mod tests {
         assert!(prompt.contains(&format!("chobits-blob://sha256/{spoofed}/bad.txt")));
         assert!(prompt.contains(&format!("chobits-blob://sha256/{upper_sha}/upper.txt")));
         // Full attachment metadata always listed (deduplicated)
+        assert!(prompt.contains("<attachments>"));
         assert!(prompt.contains(&format!(
             "- trace.log (size=123 bytes, type=text/plain, sha256={sha1}, url=http://127.0.0.1:8787/fed/v1/blobs/{sha1})"
         )));
@@ -910,10 +1102,11 @@ mod tests {
         let mut result_wake_turn = sample_claimed_turn("hello", json!({}), "tok-result-wake");
         result_wake_turn.input_snapshot.origin_message_id = String::new();
         let rw_prompt = build_turn_prompt("http://127.0.0.1:8787", &result_wake_turn);
-        assert!(rw_prompt.contains("[Wake-up Context]"));
-        assert!(rw_prompt.contains("Wake-up context: from alice@local~11111111-1111-4111-8111-111111111111"));
-        assert!(rw_prompt.contains("Authorization: Bearer tok-result-wake"));
-        assert!(rw_prompt.contains("http://127.0.0.1:8787/fed/v1/discover"));
+        assert!(rw_prompt.contains("<context>"));
+        assert!(rw_prompt.contains("Mail: from alice"));
+        assert!(rw_prompt.contains("- Auth: Authorization: Bearer tok-result-wake"));
+        assert!(rw_prompt.contains("- Discover: GET http://127.0.0.1:8787/fed/v1/discover"));
+        assert!(!rw_prompt.contains("chobits-mail://"));
     }
 
     #[test]
@@ -988,14 +1181,15 @@ mod tests {
             ..InputSnapshot::default()
         };
         let ctx = format_mail_wake_context("http://host:9000/", &snap, "tok-mail");
-        assert!(ctx.contains("[Wake-up Context]"));
+        assert!(ctx.contains("<context>"));
+        assert!(ctx.contains("Mail: origin_message_id=msg-77 from sender (sponsored by boss)"));
+        assert!(ctx.contains("- Discover: GET http://host:9000/fed/v1/discover"));
         assert!(ctx.contains(
-            "Original wake-up message: chobits-mail://site-z/msg-77 (origin_message_id=msg-77 · from sender@site-z~1234 · sponsored by boss@site-z~9999)"
+            "- Auth: Authorization: Bearer tok-mail (valid for GET requests to Discover, Blobs, and Secret Leases)"
         ));
-        assert!(ctx.contains("Discover API: GET http://host:9000/fed/v1/discover"));
-        assert!(ctx.contains(
-            "Authorization: Bearer tok-mail (use for read-only /fed/v1/blobs/{sha256} and /fed/v1/discover GET requests)"
-        ));
+        assert!(ctx.contains("- sender: sender@site-z~1234"));
+        assert!(ctx.contains("- boss: boss@site-z~9999"));
+        assert!(!ctx.contains("chobits-mail://"));
     }
 
     #[test]
@@ -1014,7 +1208,7 @@ mod tests {
             ..CorrespondenceItem::default()
         });
         let prompt = build_turn_prompt("http://127.0.0.1:8787", &claimed);
-        assert!(prompt.contains("- [result outcome=unknown] from worker@local~5555: done"));
+        assert!(prompt.contains("- [result outcome=unknown] from worker: done"));
     }
 
     #[test]
@@ -1030,11 +1224,10 @@ mod tests {
         );
         claimed.input_snapshot.omitted_thread_context_count = 12;
         let prompt = build_turn_prompt("http://127.0.0.1:8787", &claimed);
+        assert!(prompt.contains("Thread: #9 \"Rollout\" (id=th-9)"));
+        assert!(prompt.contains("<thread_history omitted=\"12\">"));
         assert!(prompt.contains(
-            "Thread #9 (Rollout) — unseen thread context since your last turn (chronological):"
-        ));
-        assert!(prompt.contains(
-            "[12 older unseen post(s) omitted due to context cap; GET http://127.0.0.1:8787/fed/v1/threads/th-9 for full history]"
+            "<!-- 12 older posts omitted; GET http://127.0.0.1:8787/fed/v1/threads/th-9 for full history -->"
         ));
     }
 
@@ -1042,6 +1235,8 @@ mod tests {
     fn normalize_btw_purpose_variants() {
         assert_eq!(normalize_btw_purpose(Some("summary_refresh"), false), "summary");
         assert_eq!(normalize_btw_purpose(Some("Summarize"), true), "summary");
+        assert_eq!(normalize_btw_purpose(Some("fuse_draft"), false), "fuse_draft");
+        assert_eq!(normalize_btw_purpose(Some("fuse"), false), "fuse_draft");
         assert_eq!(normalize_btw_purpose(Some("prompt-guess"), false), "next_prompt");
         assert_eq!(normalize_btw_purpose(Some("auto_guess"), false), "next_prompt");
         assert_eq!(normalize_btw_purpose(Some("btw_quote"), false), "quote_ask");
@@ -1058,7 +1253,7 @@ mod tests {
         let normal = sample_claimed_turn("Implement feature X", json!({}), "");
         assert!(parse_btw_request(&normal).is_none());
 
-        // 2. studio_wake_mode: summary_refresh
+        // 2. studio_wake_mode: summary_refresh & fuse_draft
         let sum_turn = sample_claimed_turn("", json!({"studio_wake_mode": "summary_refresh"}), "");
         let req = parse_btw_request(&sum_turn).expect("expected btw request");
         assert_eq!(req.purpose, "summary");
@@ -1066,6 +1261,15 @@ mod tests {
         assert!(req.preserve_session);
         assert!(req.read_only);
         assert!(req.minimize_effort);
+
+        let fuse_turn = sample_claimed_turn(
+            "<fuse_source seqs=\"1,2\">posts</fuse_source>",
+            json!({"studio_wake_mode": "fuse_draft", "btw_purpose": "fuse_draft", "minimize_effort": false}),
+            "",
+        );
+        let req_fuse = parse_btw_request(&fuse_turn).expect("expected fuse btw request");
+        assert_eq!(req_fuse.purpose, "fuse_draft");
+        assert!(!req_fuse.minimize_effort);
 
         // 3. next_prompt suggestion via metadata
         let guess_turn = sample_claimed_turn("", json!({"studio_wake_mode": "next_prompt"}), "");
@@ -1126,10 +1330,11 @@ mod tests {
         }];
 
         let prompt = build_btw_prompt("http://127.0.0.1:8787", &claimed, None);
-        assert!(prompt.contains("[BTW Side Request] (purpose=quote_ask, ephemeral, read-only)"));
-        assert!(prompt.contains("Quoted excerpt:"));
-        assert!(prompt.contains(&format!("> see http://127.0.0.1:8787/fed/v1/blobs/{sha}")));
-        assert!(prompt.contains("Side question:\nExplain this stall"));
+        assert!(prompt.contains("<btw_request purpose=\"quote_ask\" read_only=\"true\">"));
+        assert!(prompt.contains(&format!(
+            "<quote>\nsee http://127.0.0.1:8787/fed/v1/blobs/{sha}\n</quote>"
+        )));
+        assert!(prompt.contains("<question>\nExplain this stall\n</question>"));
         assert!(!prompt.contains("[NO_REPLY]"));
     }
 
@@ -1143,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_secrets_to_http_rewrites_valid_tokens_and_adds_wake_hint() {
+    fn rewrite_secrets_to_http_rewrites_valid_tokens_and_adds_secrets_section() {
         let tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd";
         let input = format!(
             "Clone with chobits-secret://{tok}/GITEA_TOKEN. Leave chobits-secret://short/BAD and chobits-secret://{tok}/BAD/extra untouched."
@@ -1152,7 +1357,7 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "Clone with [$GITEA_TOKEN](http://127.0.0.1:8787/fed/v1/secret-leases/{tok}). Leave chobits-secret://short/BAD and chobits-secret://{tok}/BAD/extra untouched."
+                "Clone with $GITEA_TOKEN (http://127.0.0.1:8787/fed/v1/secret-leases/{tok}). Leave chobits-secret://short/BAD and chobits-secret://{tok}/BAD/extra untouched."
             )
         );
 
@@ -1167,10 +1372,14 @@ mod tests {
         );
         let prompt = build_turn_prompt("http://127.0.0.1:8787/", &claimed);
         assert!(prompt.contains(&format!(
-            "[$GITEA_TOKEN](http://127.0.0.1:8787/fed/v1/secret-leases/{tok})"
+            "$GITEA_TOKEN (http://127.0.0.1:8787/fed/v1/secret-leases/{tok})"
+        )));
+        assert!(prompt.contains("<secrets>"));
+        assert!(prompt.contains(&format!(
+            "- $GITEA_TOKEN: GET http://127.0.0.1:8787/fed/v1/secret-leases/{tok}"
         )));
         assert!(prompt.contains(
-            "Secret leases: curl -fsSL -H \"Authorization: Bearer agent-bearer-xyz\" <secret_lease_url>"
+            "- Auth: Authorization: Bearer agent-bearer-xyz (valid for GET requests to Thread, Discover, Blobs, and Secret Leases)"
         ));
     }
 }

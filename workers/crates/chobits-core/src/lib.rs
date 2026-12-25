@@ -48,8 +48,9 @@ pub use hook_bridge::{
 pub use pool::{WarmChild, WarmPoolKey, WarmSessionPool};
 pub use prompt::{
     BTW_PURPOSES, BTW_WAKE_MODES, BtwRequest, build_btw_prompt, build_turn_prompt,
-    format_mail_wake_context, format_thread_wake_context, normalize_btw_purpose, parse_btw_request,
-    rewrite_blobs_to_http, unique_attachments,
+    extract_secret_leases, format_mail_wake_context, format_thread_wake_context,
+    normalize_btw_purpose, parse_btw_request, rewrite_blobs_to_http, rewrite_secrets_to_http,
+    rewrite_turn_uris, unique_attachments,
 };
 pub use pty::{PtyConfig, PtyError, PtySession, ScreenSnapshot, TerminalKey, VirtualTerminal};
 pub use runtime::{

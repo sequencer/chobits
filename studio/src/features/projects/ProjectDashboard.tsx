@@ -13,11 +13,11 @@ import { CarbonDonutBreakdown, CarbonSimpleBarChart } from '../../components/Car
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
-import { translateRoleLabel, type CommonKey } from '../../i18n/common';
+import { translateRoleLabel } from '../../i18n/common';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import { isUncategorizedProjectId, type Project, type ThreadPostItem } from '../../types/models';
+import { isUncategorizedProjectId, type ThreadPostItem } from '../../types/models';
 import '../dashboard/dashboard.scss';
 import '../../lib/carbonSetup';
 import '../../styles/carbon-empty-states.scss';
@@ -26,15 +26,7 @@ import '../../styles/carbon-tabs.scss';
 
 type FeedSortMode = 'hot' | 'new' | 'open' | 'closed';
 const SORT_MODES: FeedSortMode[] = ['hot', 'new', 'open', 'closed'];
-type CarbonTagType = 'blue' | 'purple' | 'teal' | 'warm-gray' | 'cool-gray';
-
-function getViewerProjectRole(project: Project, viewer: string, tc: (k: CommonKey) => string): { label: string; tagType: CarbonTagType; canTalk: boolean } {
-  if (project.creator === viewer) return { label: translateRoleLabel('Creator', tc), tagType: 'blue', canTalk: true };
-  const perm = project.members.find((m) => m.address === viewer)?.permission;
-  if (perm === 'admin') return { label: translateRoleLabel('Admin', tc), tagType: 'purple', canTalk: true };
-  if (perm === 'talk') return { label: translateRoleLabel('Member · Talk', tc), tagType: 'teal', canTalk: true };
-  return { label: translateRoleLabel('Member · Read-only', tc), tagType: 'warm-gray', canTalk: false };
-}
+type CarbonTagType = 'blue' | 'purple' | 'teal' | 'warm-gray' | 'cool-gray' | 'gray';
 
 function getExcerptFromThread(thread: { items: { type: string; body?: string }[]; summary: string }): string {
   const firstPost = thread.items.find((i): i is ThreadPostItem => i.type === 'post');
@@ -48,14 +40,14 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
   const t = useSliceT(SHELL_MESSAGES);
   const {
     theme, viewer, threads, projects, wikiByProject, centerView, activeProjectId,
-    getIdentity, getVisibleThreads, canManageProject, canPinThread,
+    getIdentity, getVisibleThreads, canManageProject, getProjectRole, canPinThread,
     getPendingMailHoldsForThread, getProject, canViewProject, getUnreadCountForThread,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, threads: s.threads, projects: s.projects,
       wikiByProject: s.wikiByProject, centerView: s.centerView, activeProjectId: s.activeProjectId,
       mailHolds: s.mailHolds, getIdentity: s.getIdentity, getVisibleThreads: s.getVisibleThreads,
-      canManageProject: s.canManageProject, canPinThread: s.canPinThread,
+      canManageProject: s.canManageProject, getProjectRole: s.getProjectRole, canPinThread: s.canPinThread,
       getPendingMailHoldsForThread: s.getPendingMailHoldsForThread,
       getProject: s.getProject, canViewProject: s.canViewProject,
       getUnreadCountForThread: s.getUnreadCountForThread,
@@ -71,9 +63,10 @@ export const ProjectDashboard = memo(function ProjectDashboard() {
   if (centerView !== 'project' || (!isUncategorized && (!activeProject || !canViewProject(activeProject)))) return null;
 
   const illustrationTheme = theme === 'dark' ? 'dark' : 'light';
+  const projRole = activeProject ? getProjectRole(activeProject) : null;
   const role: { label: string; tagType: CarbonTagType; canTalk: boolean } = isUncategorized
     ? { label: t('uncategorizedScopeTag'), tagType: 'teal', canTalk: true }
-    : getViewerProjectRole(activeProject!, viewer, tc);
+    : { label: translateRoleLabel(projRole!.roleLabel, tc), tagType: projRole!.tagType, canTalk: projRole!.canTalk };
   const canManage = activeProject ? canManageProject(activeProject) : false;
   const wikiPages = activeProject ? (wikiByProject[activeProject.id] ?? []) : [];
 

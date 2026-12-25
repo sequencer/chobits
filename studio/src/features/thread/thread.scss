@@ -878,3 +878,183 @@
   .dl-turn-slot.is-hydrated > .dl-turn, .dl-turn-lazy-placeholder.is-loading .cb-turn-skel-avatar,
   .dl-turn-lazy-placeholder.is-loading .cb-turn-skel-bar::after { animation: none; }
 }
+
+// Thread Fuse: Folded disclosure + Antigravity-style line-comment review modal
+.cb-fuse-resume-strip {
+  @include row($spacing-03);
+  justify-content: space-between;
+  padding: $spacing-02 $spacing-04;
+  margin-bottom: $spacing-04;
+  border-left: 2px solid var(--cds-support-info);
+  background: var(--cds-layer-01);
+}
+
+.cb-fuse-resume-info {
+  @include irow($spacing-02);
+  font-family: var(--sans);
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-fused-section {
+  @include col($spacing-02);
+  margin-top: $spacing-03;
+}
+
+.cb-fused-bar {
+  @include row($spacing-03, center, wrap);
+}
+
+.cb-fused-toggle-btn {
+  appearance: none;
+  @include irow($spacing-01);
+  padding: $spacing-01 $spacing-02;
+  border: none;
+  background: transparent;
+  color: var(--cds-link-primary);
+  font-family: var(--sans);
+  @include type.type-style('label-01');
+  cursor: pointer;
+  &:hover { text-decoration: underline; }
+}
+
+.cb-folded-posts-box {
+  @include col($spacing-03);
+  padding: $spacing-03 $spacing-04;
+  border-left: 2px solid var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+}
+
+.cb-folded-post-item {
+  @include col($spacing-01);
+  padding-bottom: $spacing-02;
+  border-bottom: 1px solid var(--cds-border-subtle-00);
+  &:last-child { padding-bottom: 0; border-bottom: none; }
+}
+
+.cb-folded-post-head {
+  @include row($spacing-02, center, wrap);
+}
+
+.cb-folded-post-body {
+  color: var(--cds-text-secondary);
+}
+
+.cb-fuse-modal-body {
+  @include col($spacing-04);
+}
+
+.cb-fuse-drafting-state {
+  padding: $spacing-06 0;
+  display: flex;
+  justify-content: center;
+}
+
+.cb-fuse-toolbar {
+  @include row($spacing-03, center, wrap);
+  justify-content: space-between;
+}
+
+.cb-fuse-toolbar-hint {
+  font-family: var(--sans);
+  @include type.type-style('helper-text-01');
+  color: var(--cds-text-secondary);
+}
+
+.cb-fuse-toolbar-right {
+  @include irow($spacing-03);
+}
+
+.cb-fuse-lines {
+  @include col(0);
+  border: 1px solid var(--cds-border-subtle-01);
+  background: var(--cds-layer-01);
+  max-height: 24rem;
+  overflow-y: auto;
+}
+
+.cb-fuse-line-group {
+  border-bottom: 1px solid var(--cds-border-subtle-00);
+  &:last-child { border-bottom: none; }
+}
+
+.cb-fuse-line-btn {
+  appearance: none;
+  width: 100%;
+  display: grid;
+  grid-template-columns: 2.5rem 1fr auto;
+  align-items: start;
+  gap: $spacing-03;
+  padding: $spacing-02 $spacing-03;
+  border: none;
+  background: transparent;
+  color: var(--cds-text-primary);
+  text-align: left;
+  cursor: pointer;
+  &:hover { background: var(--cds-layer-hover-01); }
+  &.is-active { background: var(--cds-layer-selected-01); }
+  &.has-comments { border-left: 3px solid var(--cds-support-info); }
+}
+
+.cb-fuse-line-num {
+  color: var(--cds-text-helper);
+  font-size: 0.75rem;
+  text-align: right;
+  user-select: none;
+}
+
+.cb-fuse-line-text {
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cb-fuse-line-action {
+  color: var(--cds-icon-secondary);
+  opacity: 0.65;
+}
+
+.cb-fuse-comment-card {
+  @include row($spacing-03);
+  justify-content: space-between;
+  margin: $spacing-01 $spacing-04 $spacing-02 2.75rem;
+  padding: $spacing-02 $spacing-03;
+  border-left: 2px solid var(--cds-support-info);
+  background: var(--cds-layer-02);
+}
+
+.cb-fuse-comment-body {
+  @include row($spacing-02, baseline, wrap);
+  font-family: var(--sans);
+  @include type.type-style('body-compact-01');
+  color: var(--cds-text-primary);
+}
+
+.cb-fuse-comment-line-tag {
+  font-size: 0.75rem;
+  color: var(--cds-link-primary);
+}
+
+.cb-fuse-comment-del {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--cds-icon-secondary);
+  cursor: pointer;
+  padding: $spacing-01;
+}
+
+.cb-fuse-comment-editor {
+  @include col($spacing-02);
+  margin: $spacing-01 $spacing-04 $spacing-03 2.75rem;
+  padding: $spacing-03;
+  background: var(--cds-layer-02);
+  border: 1px solid var(--cds-border-subtle-01);
+}
+
+.cb-fuse-comment-editor-actions {
+  @include row($spacing-02);
+  justify-content: flex-end;
+}

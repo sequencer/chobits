@@ -366,7 +366,7 @@ def main() -> int:
         return _run_pty_mode(args)
 
     prompt = sys.stdin.read()
-    is_btw = "[BTW Side Request]" in prompt
+    is_btw = "<btw_request " in prompt
     _append_log(
         {
             "args": args,

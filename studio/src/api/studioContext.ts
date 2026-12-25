@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useRef, useSyncExternalStore } from 'react';
+import type { ProjectRoleInfo } from './studioPermissions';
 import type {
   AncestorHoldWarningDetails, BorrowWorkerAccountResponse, HoldHashBinding,
   StartWorkerLoginSessionInput, SubmitWorkerLoginInput, UpdateWorkerAccountSlotPatch,
@@ -6,11 +7,11 @@ import type {
 import type {
   AgentTriggerPolicy, ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem,
   CreateUserSecretInput, Cronjob, CronjobInput, CronjobModalState, CronjobPatch, CronjobRun,
-  CronjobTriggerKind, Identity, IdentityPopoverState, MailGateHold, MailGatePolicy,
+  CronjobTriggerKind, FuseReviewComment, Identity, IdentityPopoverState, MailGateHold, MailGatePolicy,
   MintSecretLeasesInput, MintedSecretLease, MultiQuoteMode, NewThreadDraft, Project,
   ProjectColorKey, ProjectIconKey, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   ResourceSharePolicy, RightPanelMode, SecretAccessDetail, SecretLease, SettingsSection,
-  SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, Thread, ThreadAccessInfo,
+  SiteInfo, SpawnAgentInput, StudioTeam, ThemeMode, Thread, ThreadAccessInfo, ThreadFuseDraft,
   ThreadPostItem, TimelineFilter, UpdateAgentInput, UpdateUserSecretInput, UserSecret, WakePlan,
   WorkerAccountSlot, WorkerLoginSession, WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
@@ -73,6 +74,11 @@ export interface StudioApi {
   createThread(input: { title: string; prompt: string; projectId: string | null; summaryAgent: string | null; spawnAgent?: SpawnAgentInput }): string | null;
   toggleThreadStatus(threadId: string): void; setThreadSummaryAgent(threadId: string, agentAddress: string | null): void;
   refreshThreadSummary(threadId: string): void; updateThreadSummaryManual(threadId: string, summary: string): void;
+  createFuseDraft(threadId: string, input: { sourceSeqs: number[]; agentAddress?: string | null; instruction?: string }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
+  updateFuseDraft(threadId: string, draftId: string, input: { draftMarkdown?: string; comments?: FuseReviewComment[] }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
+  reviseFuseDraft(threadId: string, draftId: string, input: { draftMarkdown?: string; comments: FuseReviewComment[]; instruction?: string; agentAddress?: string | null }): Promise<{ draft?: ThreadFuseDraft; error?: string }>;
+  commitFuseDraft(threadId: string, draftId: string, draftMarkdown?: string): Promise<{ thread?: Thread; error?: string }>;
+  discardFuseDraft(threadId: string, draftId: string): Promise<{ error?: string }>;
   setViewerThreadSubscribed(threadId: string, subscribed: boolean): void;
   setAgentTriggerPolicy(threadId: string, address: string, policy: AgentTriggerPolicy | 'unsub'): void;
   unsubscribeParticipant(threadId: string, address: string): void;
@@ -168,7 +174,9 @@ export interface StudioContextValue extends StudioApi {
   getProject(projectId: string | null): Project | null;
   getThreadAccess(thread: Thread, viewerAddr?: string): ThreadAccessInfo;
   canViewProject(project: Project, viewerAddr?: string): boolean;
+  canTalkInProject(project: Project, viewerAddr?: string): boolean;
   canManageProject(project: Project, viewerAddr?: string): boolean;
+  getProjectRole(project: Project, viewerAddr?: string): ProjectRoleInfo;
   canDeleteProject(project: Project, viewerAddr?: string): boolean;
   canMoveThreadToProject(thread: Thread, targetProjectId: string | null, viewerAddr?: string): boolean;
   canPinThread(thread: Thread, viewerAddr?: string): boolean;

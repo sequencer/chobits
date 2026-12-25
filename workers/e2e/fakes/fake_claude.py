@@ -477,7 +477,7 @@ def main() -> int:
         return _run_interactive_pty(args)
 
     prompt = sys.stdin.read()
-    is_btw = "[BTW Side Request]" in prompt
+    is_btw = "<btw_request " in prompt
 
     assert "-p" in args, args
     assert "--input-format" in args and "text" in args, args

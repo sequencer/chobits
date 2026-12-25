@@ -6,10 +6,10 @@ import { computeWakePlan, extractMentions, parseIdentityAddress } from '../api/w
 import { formatMentionHandle } from '../lib/identityPrettifier';
 import {
   normalizeTriggerPolicy, type AgentTriggerPolicy, type ApprovalHistoryItem, type Attachment, type Cronjob,
-  type CronjobPollCondition, type CronjobRun, type Identity, type MailGateHold, type NewThreadDraft,
+  type CronjobPollCondition, type CronjobRun, type FuseReviewComment, type Identity, type MailGateHold, type NewThreadDraft,
   type Project, type ProjectColorKey, type ProjectIconKey, type ProjectPermission, type ProjectWikiPage,
   type ResourceShare, type ResourceSharePolicy, type SecretLease, type SlotLocalPolicy, type SpawnAgentInput,
-  type StudioTeam, type Thread, type ThreadPostItem, type ThreadRunFrame, type ThreadRunItem,
+  type StudioTeam, type Thread, type ThreadFuseDraft, type ThreadPostItem, type ThreadRunFrame, type ThreadRunItem,
   type UpdateAgentInput, type UserPreferences, type UserSecret, type WorkerAccountSlot,
   type WorkerLoginAuthMethod, type WorkerLoginChallenge, type WorkerLoginSession, type WorkspaceFile,
   type WorkspaceGitRepo,
@@ -449,6 +449,85 @@ export class DemoVirtualServer {
     if (sub[1] === 'summary' && sub.length === 2 && method === 'PUT') {
       const trimmed = String(body.summary ?? '').trim();
       thread.summary = trimmed; thread.summaryUpdatedAt = trimmed ? nowShortClock() : null; thread.summaryPostSeq = trimmed ? getMaxPostSeq(thread) : 0; return this.persistOk(thread);
+    }
+    if (sub[1] === 'fuse-drafts' && sub.length === 2 && method === 'POST') {
+      const rawSeqs = Array.isArray(body.sourceSeqs) ? body.sourceSeqs.map(Number).filter((n) => Number.isSafeInteger(n) && n >= 1) : [];
+      const sourceSeqs = Array.from(new Set(rawSeqs)).sort((a, b) => a - b);
+      if (sourceSeqs.length < 2) return err(400, 'Select at least 2 active posts to fuse');
+      const posts = thread.items.filter((i): i is ThreadPostItem => i.type === 'post' && sourceSeqs.includes(i.seq) && i.fusedIntoSeq == null);
+      if (posts.length !== sourceSeqs.length) return err(409, 'Some selected posts are missing or already fused');
+      const srcSet = new Set(sourceSeqs);
+      const inReplyTo = posts[0]?.inReplyTo && !srcSet.has(posts[0].inReplyTo) ? posts[0].inReplyTo : null;
+      const md = [
+        `### Fused Agreement (#${sourceSeqs[0]}-#${sourceSeqs[sourceSeqs.length - 1]})`,
+        '',
+        '**Discussion Points:**',
+        ...posts.map((p) => `- **#${p.seq} (${formatMentionHandle(p.author)}):** ${p.body.replace(/\s+/g, ' ').slice(0, 120)}`),
+        '',
+        '**Agreed Decisions:**',
+        '- Consensus captured in fused agreement',
+      ].join('\n');
+      const ts = nowShortClock();
+      const draft: ThreadFuseDraft = {
+        id: `fuse-${randomHex(8)}`, threadId: thread.id, sourceSeqs, inReplyTo,
+        status: 'reviewing', round: 1, agentAddress: (body.agentAddress as string | null) ?? thread.summaryAgent ?? null,
+        draftMarkdown: md, comments: [], createdBy: this.state.viewer, createdAt: ts, updatedAt: ts,
+      };
+      thread.fuseDrafts = [draft, ...(thread.fuseDrafts ?? [])];
+      this.emitSse('thread_fuse_updated', draft, thread.id);
+      return { status: 201, body: draft };
+    }
+    if (sub[1] === 'fuse-drafts' && sub[2]) {
+      const draftId = sub[2];
+      const drafts = thread.fuseDrafts ?? [];
+      const draft = drafts.find((d) => d.id === draftId);
+      if (!draft) return err(404, 'Fuse draft not found');
+      if (sub.length === 3 && method === 'PATCH') {
+        if (typeof body.draftMarkdown === 'string') draft.draftMarkdown = body.draftMarkdown;
+        if (Array.isArray(body.comments)) draft.comments = body.comments as FuseReviewComment[];
+        draft.updatedAt = nowShortClock();
+        this.emitSse('thread_fuse_updated', draft, thread.id);
+        return this.persistOk(draft);
+      }
+      if (sub.length === 3 && method === 'DELETE') {
+        draft.status = 'discarded';
+        thread.fuseDrafts = drafts.filter((d) => d.id !== draftId);
+        this.emitSse('thread_fuse_updated', draft, thread.id);
+        return this.persistOk(draft);
+      }
+      if (sub.length === 4 && sub[3] === 'revise' && method === 'POST') {
+        const comments = Array.isArray(body.comments) ? (body.comments as FuseReviewComment[]) : [];
+        const baseMd = typeof body.draftMarkdown === 'string' ? body.draftMarkdown : draft.draftMarkdown;
+        const notes = comments.map((c) => `- [Round ${draft.round + 1} · L${c.lineStart}] ${c.comment}`).join('\n');
+        draft.round += 1;
+        draft.comments = comments;
+        draft.draftMarkdown = notes ? `${baseMd}\n\n${notes}` : baseMd;
+        draft.status = 'reviewing';
+        draft.updatedAt = nowShortClock();
+        this.emitSse('thread_fuse_updated', draft, thread.id);
+        return this.persistOk(draft);
+      }
+      if (sub.length === 4 && sub[3] === 'commit' && method === 'POST') {
+        const finalBody = (typeof body.draftMarkdown === 'string' ? body.draftMarkdown : draft.draftMarkdown).trim();
+        if (!finalBody) return err(400, 'Fused agreement body cannot be empty');
+        const newSeq = getMaxPostSeq(thread) + 1;
+        const srcSet = new Set(draft.sourceSeqs);
+        for (const item of thread.items) {
+          if (item.type === 'post' && srcSet.has(item.seq)) item.fusedIntoSeq = newSeq;
+        }
+        const agreedPost: ThreadPostItem = {
+          type: 'post', id: `msg-${randomHex(6)}`, seq: newSeq, author: this.state.viewer, createdAt: nowShortClock(),
+          inReplyTo: draft.inReplyTo ?? null, body: finalBody, mentions: [], attachments: [], triggeredRuns: [],
+          fusedSourceSeqs: [...draft.sourceSeqs],
+        };
+        thread.items.push(agreedPost, { type: 'event', id: `ev-${randomHex(6)}`, createdAt: nowShortClock(), actor: this.state.viewer, action: `Fused ${draft.sourceSeqs.map((s) => `#${s}`).join(', ')} into agreement #${newSeq}` });
+        thread.fuseDrafts = drafts.filter((d) => d.id !== draftId);
+        draft.status = 'committed';
+        draft.committedPostSeq = newSeq;
+        this.emitSse('thread_fuse_updated', draft, thread.id);
+        this.emitSse('post_created', { threadId: thread.id, seq: newSeq }, thread.id);
+        return this.persistOk(thread);
+      }
     }
     if (sub[1] === 'participants' && sub[2]) {
       if (method === 'PUT') {

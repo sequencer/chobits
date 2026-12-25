@@ -11,6 +11,7 @@ export interface PostReferenceRow { seq: number; author: string; snippet: string
 export interface StreamPostEntry {
   post: ThreadPostItem; index: number; runs: ThreadRunItem[]; events: ThreadEventItem[]; holds: MailGateHold[];
   extracted: ExtractedPostQuotes; causalParentSeqs: number[]; causalChildSeqs: number[]; nonAdjacentChildSeqs: number[];
+  foldedPosts: ThreadPostItem[];
 }
 
 export interface ThreadStreamData {
@@ -121,7 +122,7 @@ export function extractPostQuotes(body: string): ExtractedPostQuotes {
 }
 
 export function buildThreadStreamData(thread: Thread, holds: readonly MailGateHold[] = []): ThreadStreamData {
-  const posts: ThreadPostItem[] = [];
+  const allPosts: ThreadPostItem[] = [];
   const runsBySeq = new Map<number, ThreadRunItem[]>();
   const eventsBySeq = new Map<number, ThreadEventItem[]>();
   const holdsBySeq = new Map<number, MailGateHold[]>();
@@ -131,7 +132,7 @@ export function buildThreadStreamData(thread: Thread, holds: readonly MailGateHo
 
   let lastPostSeq: number | null = null;
   for (const item of thread.items) {
-    if (item.type === 'post') { posts.push(item); lastPostSeq = item.seq; }
+    if (item.type === 'post') { allPosts.push(item); lastPostSeq = item.seq; }
     else if (item.type === 'run' && item.kind !== 'summary_refresh') pushToMap(runsBySeq, item.triggeredBySeq, item);
     else if (item.type === 'event') {
       if (lastPostSeq === null) leadingEvents.push(item); else pushToMap(eventsBySeq, lastPostSeq, item);
@@ -140,11 +141,13 @@ export function buildThreadStreamData(thread: Thread, holds: readonly MailGateHo
 
   const postsBySeq = new Map<number, ThreadPostItem>();
   let maxSeq = 0;
-  for (const p of posts) { postsBySeq.set(p.seq, p); maxSeq = Math.max(maxSeq, p.seq); }
-  for (const [seq, runs] of runsBySeq) if (!postsBySeq.has(seq)) orphanRuns.push(...runs);
+  for (const p of allPosts) { postsBySeq.set(p.seq, p); maxSeq = Math.max(maxSeq, p.seq); }
+  const posts = allPosts.filter((p) => p.fusedIntoSeq == null);
+  const activeSeqSet = new Set(posts.map((p) => p.seq));
+  for (const [seq, runs] of runsBySeq) if (!activeSeqSet.has(seq)) orphanRuns.push(...runs);
   for (const hold of holds) {
     if (hold.threadId !== thread.id) continue;
-    if (postsBySeq.has(hold.triggeredBySeq)) pushToMap(holdsBySeq, hold.triggeredBySeq, hold); else orphanHolds.push(hold);
+    if (activeSeqSet.has(hold.triggeredBySeq)) pushToMap(holdsBySeq, hold.triggeredBySeq, hold); else orphanHolds.push(hold);
   }
 
   const entries: StreamPostEntry[] = [];
@@ -152,12 +155,16 @@ export function buildThreadStreamData(thread: Thread, holds: readonly MailGateHo
   posts.forEach((post, index) => {
     const extracted = extractPostQuotes(post.body);
     const parentSet = new Set<number>();
-    if (typeof post.inReplyTo === 'number' && post.inReplyTo < post.seq && postsBySeq.has(post.inReplyTo)) parentSet.add(post.inReplyTo);
-    for (const qSeq of extracted.allQuotedSeqs) if (qSeq < post.seq && postsBySeq.has(qSeq)) parentSet.add(qSeq);
+    if (typeof post.inReplyTo === 'number' && post.inReplyTo < post.seq && activeSeqSet.has(post.inReplyTo)) parentSet.add(post.inReplyTo);
+    for (const qSeq of extracted.allQuotedSeqs) if (qSeq < post.seq && activeSeqSet.has(qSeq)) parentSet.add(qSeq);
+    const foldedPosts = (post.fusedSourceSeqs ?? [])
+      .map((s) => postsBySeq.get(s))
+      .filter((p): p is ThreadPostItem => Boolean(p))
+      .sort((a, b) => a.seq - b.seq);
     const entry: StreamPostEntry = {
       post, index, runs: runsBySeq.get(post.seq) ?? [], events: eventsBySeq.get(post.seq) ?? [],
       holds: holdsBySeq.get(post.seq) ?? [], extracted, causalParentSeqs: Array.from(parentSet),
-      causalChildSeqs: [], nonAdjacentChildSeqs: [],
+      causalChildSeqs: [], nonAdjacentChildSeqs: [], foldedPosts,
     };
     entries.push(entry);
     entryBySeq.set(post.seq, entry);

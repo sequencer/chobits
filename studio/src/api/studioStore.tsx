@@ -2,11 +2,11 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { ReactNode } from 'react';
 import type {
   ApprovalHistoryItem, Attachment, CenterViewMode, ComposerQuoteItem, Cronjob, CronjobModalState,
-  Identity, IdentityPopoverState, MailGateHold, MailGatePolicy, MultiQuoteMode, NewThreadDraft,
-  Project, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
+  Identity, IdentityPopoverState, MailGateHold, MailGatePolicy, MultiQuoteMode,
+  NewThreadDraft, Project, ProjectPermission, ProjectWikiPage, ReplyTarget, ResourceShare,
   RightPanelMode, SettingsSection, SiteInfo, StudioTeam, ThemeMode, Thread, ThreadEventItem,
-  ThreadPostItem, ThreadRunItem, TimelineFilter, UpdateAgentInput, UserSecret, WorkerAccountSlot,
-  WorkerLoginSession, WorkerResource, WorkspaceFile, WorkspaceGitRepo,
+  ThreadFuseDraft, ThreadPostItem, ThreadRunItem, TimelineFilter, UpdateAgentInput, UserSecret,
+  WorkerAccountSlot, WorkerLoginSession, WorkerResource, WorkspaceFile, WorkspaceGitRepo,
 } from '../types/models';
 import { UNCATEGORIZED_PROJECT_ID, isUncategorizedProjectId } from '../types/models';
 import { formatStructuredQuoteBlock } from '../lib/threadStream';
@@ -32,7 +32,8 @@ import { tStore, type StoreMessageKey } from '../i18n/storeMessages';
 import {
   canDeleteProjectHelper, canManageProjectHelper, canMoveThreadToProjectHelper,
   canPinProjectThreadHelper, canTalkInProjectHelper, canViewProjectHelper,
-  getSameSiteShareTargetsHelper, getThreadAccessHelper, sameIdentity,
+  getProjectRoleHelper, getSameSiteShareTargetsHelper, getThreadAccessHelper, sameIdentity,
+  type ProjectRoleInfo,
 } from './studioPermissions';
 import {
   EMPTY_MAIL_GATE_POLICY, buildCreatePostWirePayloadHelper, buildCreateThreadWirePayloadHelper,
@@ -59,8 +60,10 @@ export {
   deleteProjectFromStateHelper,
   deleteThreadDraftHelper,
   deriveThreadTitle,
+  getProjectRoleHelper,
   getSameSiteShareTargetsHelper,
   getThreadAccessHelper,
+  type ProjectRoleInfo,
   getThreadWorkspaceSlugHelper,
   isThreadUserPinnedHelper,
   mergeThreadPreservingLiveRuns,
@@ -161,18 +164,32 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
   );
   const [threadFocusSeq, setThreadFocusSeqState] = useState<number | null>(() => initialRoute.focusSeq ?? null);
 
-  const selectorStoreRef = useRef<MutableSelectorStore | null>(null);
+  const [selectorStore] = useState<MutableSelectorStore>(() => {
+    const listeners = new Set<() => void>();
+    const channels = { draft: new Set<() => void>(), search: new Set<() => void>() };
+    const store: MutableSelectorStore = {
+      snapshot: undefined as unknown as StudioContextValue,
+      listeners,
+      channels,
+      actions: undefined as unknown as StudioApi,
+      getSnapshot: () => store.snapshot,
+      subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+      subscribeChannel: (ch, listener) => {
+        const set = channels[ch];
+        set.add(listener);
+        return () => { set.delete(listener); };
+      },
+    };
+    return store;
+  });
   const sidebarSearchRef = useRef('');
   const sidebarSearch = sidebarSearchRef.current;
   const setSidebarSearchState = useCallback((next: string) => {
     if (sidebarSearchRef.current === next) return;
     sidebarSearchRef.current = next;
-    const store = selectorStoreRef.current;
-    if (store) {
-      store.snapshot = { ...store.snapshot, sidebarSearch: next };
-      for (const listener of store.channels.search) listener();
-    }
-  }, []);
+    if (selectorStore.snapshot) selectorStore.snapshot = { ...selectorStore.snapshot, sidebarSearch: next };
+    for (const listener of selectorStore.channels.search) listener();
+  }, [selectorStore]);
   const [timelineFilter, setTimelineFilterState] = useState<TimelineFilter>('conversation');
   const [rightPanelOpen, setRightPanelOpen] = useState(initialRoute.rightPanelOpen ?? defaultRightPanelOpen());
   const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>(initialRoute.rightPanelMode ?? 'info');
@@ -209,13 +226,10 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       if (next === prev) return;
       composerDraftByThreadRef.current = next;
       latestRef.current.composerDraftByThread = next;
-      const store = selectorStoreRef.current;
-      if (store) {
-        store.snapshot = { ...store.snapshot, composerDraftByThread: next };
-        for (const listener of store.channels.draft) listener();
-      }
+      if (selectorStore.snapshot) selectorStore.snapshot = { ...selectorStore.snapshot, composerDraftByThread: next };
+      for (const listener of selectorStore.channels.draft) listener();
     },
-    [],
+    [selectorStore],
   );
   const [composerAttachmentsByThread, setComposerAttachmentsByThread] = useState<Record<string, Attachment[]>>({});
   const [replyTargetByThread, setReplyTargetByThread] = useState<Record<string, ReplyTarget | null>>({});
@@ -300,7 +314,9 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     getProject,
     getThreadAccess,
     canViewProject,
+    canTalkInProject,
     canManageProject,
+    getProjectRole,
     canDeleteProject,
     canMoveThreadToProject,
     canPinThread,
@@ -872,12 +888,12 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       addProjectMember(projectId, address, permission) {
         const cur = latestRef.current;
         const proj = withCanManageProject(projectId);
-        if (!proj || !address || address === proj.creator || !cur.identities.some((i) => i.address === address)) return;
+        if (!proj || !address || sameIdentity(address, proj.creator) || !cur.identities.some((i) => sameIdentity(i.address, address))) return;
         const addedAt = nowTime();
         mapProject(projectId, (p) => ({
           ...p,
-          members: p.members.some((m) => m.address === address)
-            ? p.members.map((m) => (m.address === address ? { ...m, permission } : m))
+          members: p.members.some((m) => sameIdentity(m.address, address))
+            ? p.members.map((m) => (sameIdentity(m.address, address) ? { ...m, permission } : m))
             : [...p.members, { address, permission, addedAt }],
         }));
         appendProjectEvent(
@@ -897,8 +913,8 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       },
       updateProjectMemberPermission(projectId, address, permission) {
         const proj = withCanManageProject(projectId);
-        if (!proj || !proj.members.some((m) => m.address === address)) return;
-        mapProject(projectId, (p) => ({ ...p, members: p.members.map((m) => (m.address === address ? { ...m, permission } : m)) }));
+        if (!proj || !proj.members.some((m) => sameIdentity(m.address, address))) return;
+        mapProject(projectId, (p) => ({ ...p, members: p.members.map((m) => (sameIdentity(m.address, address) ? { ...m, permission } : m)) }));
         appendProjectEvent(
           projectId,
           latestRef.current.viewer,
@@ -915,8 +931,8 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
       },
       removeProjectMember(projectId, address) {
         const proj = withCanManageProject(projectId);
-        if (!proj || address === proj.creator || !proj.members.some((m) => m.address === address)) return;
-        mapProject(projectId, (p) => ({ ...p, members: p.members.filter((m) => m.address !== address) }));
+        if (!proj || sameIdentity(address, proj.creator) || !proj.members.some((m) => sameIdentity(m.address, address))) return;
+        mapProject(projectId, (p) => ({ ...p, members: p.members.filter((m) => !sameIdentity(m.address, address)) }));
         appendProjectEvent(
           projectId,
           latestRef.current.viewer,
@@ -1166,6 +1182,148 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
             .then((srv) => syncThread(threadId, srv))
             .catch((err) => handleMutationFailure(err));
         }
+      },
+      async createFuseDraft(threadId, input) {
+        if (!withCanTalk(threadId)) return { error: 'No talk permission' };
+        const upsertDraft = (draft: ThreadFuseDraft) => {
+          mapThread(threadId, (t) => {
+            const existing = t.fuseDrafts ?? [];
+            const next = existing.some((d) => d.id === draft.id)
+              ? existing.map((d) => (d.id === draft.id ? draft : d))
+              : [draft, ...existing];
+            return { ...t, fuseDrafts: next };
+          });
+        };
+        if (backendConnectedRef.current) {
+          return runCatch(async () => {
+            const draft = await api.apiCreateFuseDraft(threadId, input);
+            upsertDraft(draft);
+            return { draft };
+          });
+        }
+        const cur = latestRef.current;
+        const th = cur.threadsById.get(threadId);
+        if (!th) return { error: 'Thread not found' };
+        const sortedSeqs = Array.from(new Set(input.sourceSeqs)).sort((a, b) => a - b);
+        const posts = th.items.filter((i): i is ThreadPostItem => i.type === 'post' && sortedSeqs.includes(i.seq));
+        const md = [
+          `### Fused Agreement (#${sortedSeqs[0] ?? 1}-#${sortedSeqs[sortedSeqs.length - 1] ?? 1})`,
+          '',
+          '**Discussion Points:**',
+          ...posts.map((p) => `- **#${p.seq} (@${formatMentionHandle(p.author)}):** ${p.body.replace(/\s+/g, ' ').slice(0, 120)}`),
+          '',
+          '**Agreed Decisions:**',
+          '- Pending final confirmation',
+        ].join('\n');
+        const ts = nowTime();
+        const draft: ThreadFuseDraft = {
+          id: `fuse-${shortHex(8)}`, threadId, sourceSeqs: sortedSeqs,
+          inReplyTo: posts[0]?.inReplyTo ?? null, status: 'reviewing', round: 1,
+          agentAddress: input.agentAddress ?? th.summaryAgent ?? null,
+          draftMarkdown: md, comments: [], createdBy: cur.viewer, createdAt: ts, updatedAt: ts,
+        };
+        upsertDraft(draft);
+        return { draft };
+      },
+      async updateFuseDraft(threadId, draftId, input) {
+        if (!withCanTalk(threadId)) return { error: 'No talk permission' };
+        const applyLocal = (patch: Partial<ThreadFuseDraft>) => {
+          mapThread(threadId, (t) => ({
+            ...t,
+            fuseDrafts: (t.fuseDrafts ?? []).map((d) => (d.id === draftId ? { ...d, ...patch, updatedAt: nowTime() } : d)),
+          }));
+        };
+        applyLocal({
+          ...(input.draftMarkdown !== undefined ? { draftMarkdown: input.draftMarkdown } : {}),
+          ...(input.comments !== undefined ? { comments: input.comments } : {}),
+        });
+        if (backendConnectedRef.current) {
+          return runCatch(async () => {
+            const draft = await api.apiUpdateFuseDraft(threadId, draftId, input);
+            applyLocal(draft);
+            return { draft };
+          });
+        }
+        const local = latestRef.current.threadsById.get(threadId)?.fuseDrafts?.find((d) => d.id === draftId);
+        return local ? { draft: local } : { error: 'Draft not found' };
+      },
+      async reviseFuseDraft(threadId, draftId, input) {
+        if (!withCanTalk(threadId)) return { error: 'No talk permission' };
+        const upsertDraft = (draft: ThreadFuseDraft) => {
+          mapThread(threadId, (t) => ({
+            ...t,
+            fuseDrafts: (t.fuseDrafts ?? []).map((d) => (d.id === draft.id ? draft : d)),
+          }));
+        };
+        if (backendConnectedRef.current) {
+          return runCatch(async () => {
+            const draft = await api.apiReviseFuseDraft(threadId, draftId, input);
+            upsertDraft(draft);
+            return { draft };
+          });
+        }
+        const existing = latestRef.current.threadsById.get(threadId)?.fuseDrafts?.find((d) => d.id === draftId);
+        if (!existing) return { error: 'Draft not found' };
+        const baseMd = input.draftMarkdown ?? existing.draftMarkdown;
+        const notes = input.comments.map((c) => `- Addressed L${c.lineStart}: ${c.comment}`).join('\n');
+        const nextDraft: ThreadFuseDraft = {
+          ...existing,
+          round: existing.round + 1,
+          status: 'reviewing',
+          comments: input.comments,
+          draftMarkdown: notes ? `${baseMd}\n\n${notes}` : baseMd,
+          updatedAt: nowTime(),
+        };
+        upsertDraft(nextDraft);
+        return { draft: nextDraft };
+      },
+      async commitFuseDraft(threadId, draftId, draftMarkdown) {
+        if (!withCanTalk(threadId)) return { error: 'No talk permission' };
+        if (backendConnectedRef.current) {
+          return runCatch(async () => {
+            const srv = await api.apiCommitFuseDraft(threadId, draftId, draftMarkdown !== undefined ? { draftMarkdown } : undefined);
+            syncThread(threadId, srv);
+            return { thread: srv };
+          });
+        }
+        const cur = latestRef.current;
+        const th = cur.threadsById.get(threadId);
+        const draft = th?.fuseDrafts?.find((d) => d.id === draftId);
+        if (!th || !draft) return { error: 'Draft not found' };
+        const body = (draftMarkdown ?? draft.draftMarkdown).trim();
+        if (!body) return { error: 'Fused agreement body cannot be empty' };
+        const newSeq = getMaxSeq(th.items) + 1;
+        const srcSet = new Set(draft.sourceSeqs);
+        const agreedPost: ThreadPostItem = {
+          type: 'post', id: `msg-${shortHex(6)}`, seq: newSeq, author: cur.viewer, createdAt: nowTime(),
+          inReplyTo: draft.inReplyTo ?? null, body, mentions: [], attachments: [], triggeredRuns: [],
+          fusedSourceSeqs: draft.sourceSeqs,
+        };
+        mapThread(threadId, (t) => ({
+          ...t,
+          updatedAt: agreedPost.createdAt,
+          fuseDrafts: (t.fuseDrafts ?? []).filter((d) => d.id !== draftId),
+          items: [
+            ...t.items.map((it) => (it.type === 'post' && srcSet.has(it.seq) ? { ...it, fusedIntoSeq: newSeq } : it)),
+            agreedPost,
+            makeEventItem(cur.viewer, `Fused ${draft.sourceSeqs.map((s) => `#${s}`).join(', ')} into agreement #${newSeq}`),
+          ],
+        }));
+        return { thread: latestRef.current.threadsById.get(threadId) };
+      },
+      async discardFuseDraft(threadId, draftId) {
+        if (!withCanTalk(threadId)) return { error: 'No talk permission' };
+        mapThread(threadId, (t) => ({
+          ...t,
+          fuseDrafts: (t.fuseDrafts ?? []).filter((d) => d.id !== draftId),
+        }));
+        if (backendConnectedRef.current) {
+          return runCatch(async () => {
+            await api.apiDiscardFuseDraft(threadId, draftId);
+            return {};
+          });
+        }
+        return {};
       },
       setViewerThreadSubscribed(threadId, subscribed) {
         const cur = latestRef.current;
@@ -1782,36 +1940,21 @@ export function StudioProvider({ children, session, onSessionSwitch, initialBoot
     archivedThreadsOpen, collapsedProjectsByViewer, userThreadDraftsByViewer, mailHolds,
     mailGatePolicy, identityPopover, directoryOpen, newThreadModalOpen, newThreadDefaultProjectId,
     spawnAgentModalOpen, spawnAgentOriginThreadId, lastAgentRename, newProjectModalOpen,
-    getIdentity, getProject, getThreadAccess, canViewProject, canManageProject, canDeleteProject,
+    getIdentity, getProject, getThreadAccess, canViewProject, canTalkInProject, canManageProject, getProjectRole, canDeleteProject,
     canMoveThreadToProject, canPinThread, isThreadUserPinned, isThreadUserArchived,
     getVisibleProjects, getVisibleThreads, getPendingMailHoldsForThread, getVisiblePendingMailHolds,
     getUnreadCountForThread, getUnhandledMentionsForViewer, getSubscribedUpdatesForViewer,
     getDashboardActionableCount, computeThreadWakePlan, getThreadWorkspaceSlug,
   };
 
-  const [selectorStore] = useState<MutableSelectorStore>(() => {
-    const listeners = new Set<() => void>();
-    const channels = { draft: new Set<() => void>(), search: new Set<() => void>() };
-    const store: MutableSelectorStore = {
-      snapshot: value,
-      listeners,
-      channels,
-      actions,
-      getSnapshot: () => store.snapshot,
-      subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-      subscribeChannel: (ch, listener) => {
-        const set = channels[ch];
-        set.add(listener);
-        return () => { set.delete(listener); };
-      },
-    };
-    return store;
-  });
+  if (!selectorStore.snapshot) {
+    selectorStore.snapshot = value;
+    selectorStore.actions = actions;
+  }
 
   useIsomorphicLayoutEffect(() => {
     i18nRef.current = i18n;
     latestRef.current = latestState;
-    selectorStoreRef.current = selectorStore;
     selectorStore.snapshot = value;
     selectorStore.actions = actions;
     for (const listener of selectorStore.listeners) listener();

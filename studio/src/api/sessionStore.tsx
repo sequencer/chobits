@@ -49,6 +49,17 @@ function toAuthState(authErr: HttpAuthError): SessionState {
   return { kind: 'unauthorized', message: authErr.message };
 }
 
+function isSameAuthState(a: SessionState, b: SessionState): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'unmapped' && b.kind === 'unmapped') {
+    return a.issuer === b.issuer && a.subject === b.subject;
+  }
+  if (a.kind === 'unauthorized' && b.kind === 'unauthorized') {
+    return a.message === b.message;
+  }
+  return false;
+}
+
 export interface SessionProviderProps {
   children: ReactNode;
   initialBootstrap?: Partial<StudioBootstrapResponse>;
@@ -58,6 +69,7 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
   const usingInitialBootstrap = Boolean(initialBootstrap);
   const sessionEpochRef = useRef(0);
   const lastViewerRef = useRef<string | null>(initialBootstrap?.viewer ?? null);
+  const cleanedForUnauthRef = useRef(false);
   const retryAttemptRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [bootNonce, setBootNonce] = useState(0);
@@ -85,15 +97,24 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
     }
   }, []);
 
-  useEffect(() => {
-    if (usingInitialBootstrap) return undefined;
-    return subscribeHttpAuthErrors((authErr) => {
+  const handleAuthError = useCallback(
+    (authErr: HttpAuthError) => {
       clearRetryTimer();
       lastViewerRef.current = null;
-      runSessionCleanups();
-      setState(toAuthState(authErr));
-    });
-  }, [clearRetryTimer, usingInitialBootstrap]);
+      if (!cleanedForUnauthRef.current) {
+        cleanedForUnauthRef.current = true;
+        runSessionCleanups();
+      }
+      const next = toAuthState(authErr);
+      setState((prev) => (isSameAuthState(prev, next) ? prev : next));
+    },
+    [clearRetryTimer],
+  );
+
+  useEffect(() => {
+    if (usingInitialBootstrap) return undefined;
+    return subscribeHttpAuthErrors(handleAuthError);
+  }, [handleAuthError, usingInitialBootstrap]);
 
   useEffect(() => {
     if (usingInitialBootstrap) return undefined;
@@ -106,10 +127,14 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
         if (!bootstrap.viewer) {
           clearRetryTimer();
           lastViewerRef.current = null;
-          runSessionCleanups();
+          if (!cleanedForUnauthRef.current) {
+            cleanedForUnauthRef.current = true;
+            runSessionCleanups();
+          }
           setState({ kind: 'unauthorized', message: 'Missing authenticated viewer identity' });
           return;
         }
+        cleanedForUnauthRef.current = false;
         if (lastViewerRef.current !== null && lastViewerRef.current !== bootstrap.viewer) {
           runSessionCleanups();
         }
@@ -130,10 +155,7 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
         if (cancelled) return;
         const authErr = parseAuthErrorFromApiError(err);
         if (authErr) {
-          clearRetryTimer();
-          lastViewerRef.current = null;
-          runSessionCleanups();
-          setState(toAuthState(authErr));
+          handleAuthError(authErr);
           return;
         }
         const message = err instanceof Error ? err.message : String(err);
@@ -152,7 +174,7 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
       cancelled = true;
       clearRetryTimer();
     };
-  }, [bootNonce, clearRetryTimer, usingInitialBootstrap]);
+  }, [bootNonce, clearRetryTimer, handleAuthError, usingInitialBootstrap]);
 
   const retryBootstrap = useCallback(() => {
     clearRetryTimer();
@@ -182,6 +204,7 @@ export function SessionProvider({ children, initialBootstrap }: SessionProviderP
   const switchSession = useCallback(
     (nextBootstrap: StudioBootstrapResponse) => {
       clearRetryTimer();
+      cleanedForUnauthRef.current = false;
       lastViewerRef.current = nextBootstrap.viewer;
       runSessionCleanups();
       sessionEpochRef.current += 1;

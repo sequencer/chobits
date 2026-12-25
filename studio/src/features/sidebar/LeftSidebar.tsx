@@ -6,7 +6,6 @@ import {
   FolderOpen, InProgress, Pin, PinFilled, SidePanelClose, SidePanelOpen,
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioChannelSelector, useStudioSelector } from '../../api/studioContext';
-import { parseIdentityAddress } from '../../api/wakePlan';
 import { ProjectIcon } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
@@ -18,15 +17,6 @@ const THREAD_DRAG_MIME = 'application/x-chobits-thread-drag';
 const THREAD_DRAG_PREFIX = 'chobits-thread:';
 
 interface RankedThreadEntry { thread: Thread; proj: Project | null; score: number; }
-
-function sameViewerIdentity(a: string, b: string): boolean {
-  if (a === b) return true;
-  const pa = parseIdentityAddress(a);
-  const pb = parseIdentityAddress(b);
-  return pa.uuid && pb.uuid
-    ? pa.site.toLowerCase() === pb.site.toLowerCase() && pa.uuid.toLowerCase() === pb.uuid.toLowerCase()
-    : pa.shortAtSite.toLowerCase() === pb.shortAtSite.toLowerCase() && pa.shortAtSite.includes('@');
-}
 
 function readThreadDrag(dt: DataTransfer | null, fallback: string | null): string | null {
   try {
@@ -53,18 +43,18 @@ export const LeftSidebar = memo(function LeftSidebar({
   const actions = useStudioActions();
   const sidebarSearch = useStudioChannelSelector('search', (s) => s.sidebarSearch);
   const {
-    viewer, centerView, activeProjectId, activeThreadId,
+    centerView, activeProjectId, activeThreadId,
     directoryOpen, archivedThreadsOpen, viewerCollapsed, visibleProjects, visibleThreads,
-    getProject, getThreadAccess, getUnreadCountForThread, canManageProject,
+    getProject, getThreadAccess, getUnreadCountForThread, canTalkInProject,
     canMoveThreadToProject, isThreadUserPinned, isThreadUserArchived,
   } = useStudioSelector(
     (s) => ({
-      viewer: s.viewer, centerView: s.centerView, activeProjectId: s.activeProjectId,
+      centerView: s.centerView, activeProjectId: s.activeProjectId,
       activeThreadId: s.activeThreadId, directoryOpen: s.directoryOpen,
       archivedThreadsOpen: s.archivedThreadsOpen, viewerCollapsed: s.collapsedProjectsByViewer[s.viewer],
       visibleProjects: s.getVisibleProjects(), visibleThreads: s.getVisibleThreads(),
       getProject: s.getProject, getThreadAccess: s.getThreadAccess,
-      getUnreadCountForThread: s.getUnreadCountForThread, canManageProject: s.canManageProject,
+      getUnreadCountForThread: s.getUnreadCountForThread, canTalkInProject: s.canTalkInProject,
       canMoveThreadToProject: s.canMoveThreadToProject, isThreadUserPinned: s.isThreadUserPinned,
       isThreadUserArchived: s.isThreadUserArchived,
     }),
@@ -294,7 +284,7 @@ export const LeftSidebar = memo(function LeftSidebar({
 
           {displayedProjects.map(({ proj, projThreads }) => {
             const isExpanded = trimmedQuery ? true : !viewerCollapsed?.[proj.id];
-            const allowTalk = proj.status !== 'archived' && (canManageProject(proj) || proj.members.some((m) => sameViewerIdentity(m.address, viewer) && (m.permission === 'talk' || m.permission === 'admin')));
+            const allowTalk = proj.status !== 'archived' && canTalkInProject(proj);
             return renderFolder({
               folderId: proj.id, targetProjectId: proj.id, name: proj.name,
               title: proj.description ? prettifyPlainTextMentions(proj.description, { mode: 'name-only' }) : t('sidebarOpenProjectTitle', { name: proj.name }),

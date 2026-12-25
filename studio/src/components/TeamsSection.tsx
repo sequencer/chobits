@@ -1,13 +1,14 @@
 import { memo, useMemo, useState } from 'react';
 import type { FormEvent, JSX } from 'react';
-import { Button, DismissibleTag, InlineNotification, Layer, Select, SelectItem, TextInput, Tile } from '@carbon/react';
+import { Button, DismissibleTag, InlineNotification, Layer, Modal, Select, SelectItem, TextInput, Tile } from '@carbon/react';
 import { FastTag as Tag } from './FastCarbon';
 import { Add, TrashCan } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioSelector } from '../api/studioContext';
 import { parseIdentityAddress } from '../api/wakePlan';
 import { formatVisibleAddress } from '../lib/identityPrettifier';
 import { IDENTITY_MESSAGES } from '../i18n/identityMessages';
-import { useSliceT } from '../i18n/index';
+import { useI18n, useSliceT } from '../i18n/index';
+import type { StudioTeam } from '../types/models';
 import '../features/modals/modals.scss';
 import '../styles/carbon-form-controls.scss';
 import '../styles/carbon-tooltip.scss';
@@ -22,6 +23,7 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
     shallowEqual,
   );
   const { createTeam, deleteTeam, addTeamMember, removeTeamMember } = useStudioActions();
+  const { tc } = useI18n();
   const t = useSliceT(IDENTITY_MESSAGES);
 
   const [newName, setNewName] = useState('');
@@ -29,6 +31,8 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedMemberByTeam, setSelectedMemberByTeam] = useState<Record<string, string>>({});
+  const [deletingTeam, setDeletingTeam] = useState<StudioTeam | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const localSite = useMemo(() => {
     const parsed = parseIdentityAddress(viewer);
@@ -68,6 +72,28 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
     if (res.error) return setError(res.error);
     setNewName('');
     setNewDesc('');
+  };
+
+  const handleAddMember = async (teamId: string, address: string) => {
+    setError(null);
+    const res = await addTeamMember(teamId, address);
+    if (res.error) setError(res.error);
+  };
+
+  const handleRemoveMember = async (teamId: string, address: string) => {
+    setError(null);
+    const res = await removeTeamMember(teamId, address);
+    if (res.error) setError(res.error);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletingTeam || deleteBusy) return;
+    setDeleteBusy(true);
+    setError(null);
+    const res = await deleteTeam(deletingTeam.id);
+    setDeleteBusy(false);
+    if (res.error) setError(res.error);
+    else setDeletingTeam(null);
   };
 
   return (
@@ -140,7 +166,7 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
                             text={`@${visible}`}
                             title={aria}
                             dismissTooltipLabel={aria}
-                            onClose={() => void removeTeamMember(team.id, member.address)}
+                            onClose={() => void handleRemoveMember(team.id, member.address)}
                           />
                         ) : (
                           <Tag key={member.address} size="sm" type="cool-gray">@{visible}</Tag>
@@ -179,7 +205,7 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
                             size="sm"
                             renderIcon={Add}
                             disabled={!selectedAddr || availableHumans.length === 0}
-                            onClick={() => selectedAddr && void addTeamMember(team.id, selectedAddr)}
+                            onClick={() => selectedAddr && void handleAddMember(team.id, selectedAddr)}
                           >
                             {t('teamsAddMemberBtn')}
                           </Button>
@@ -187,7 +213,7 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
                       </Layer>
 
                       <div className="cb-dir-card-footer-end">
-                        <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} onClick={() => void deleteTeam(team.id)}>
+                        <Button kind="danger--tertiary" size="sm" renderIcon={TrashCan} onClick={() => setDeletingTeam(team)}>
                           {t('teamsDeleteBtn')}
                         </Button>
                       </div>
@@ -200,6 +226,22 @@ export const TeamsSection = memo(function TeamsSection({ query }: TeamsSectionPr
         </ul>
       ) : (
         <div className="cb-modal-helper">{normalizedQuery ? t('teamsNoMatch') : t('teamsEmpty')}</div>
+      )}
+
+      {deletingTeam && (
+        <Modal
+          open
+          danger
+          size="sm"
+          modalHeading={t('teamsDeleteConfirmTitle')}
+          primaryButtonText={t('teamsDeleteBtn')}
+          secondaryButtonText={tc('cancel')}
+          primaryButtonDisabled={deleteBusy}
+          onRequestClose={() => !deleteBusy && setDeletingTeam(null)}
+          onRequestSubmit={() => void handleConfirmDelete()}
+        >
+          <p className="cb-modal-helper">{t('teamsDeleteConfirmBody', { name: deletingTeam.name })}</p>
+        </Modal>
       )}
     </section>
   );

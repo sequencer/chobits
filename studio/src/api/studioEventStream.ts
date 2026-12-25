@@ -8,6 +8,7 @@ import type {
   ResourceShare,
   StudioTeam,
   Thread,
+  ThreadFuseDraft,
   ThreadRunFrame,
   ThreadRunItem,
   UserSecret,
@@ -349,6 +350,26 @@ export function useStudioEventStream({
       if (evt.type === 'secret_deleted') {
         const id = innerPayload && typeof innerPayload === 'object' ? (innerPayload as { id?: string }).id : undefined;
         if (id) setSecrets((p) => p.filter((s) => s.id !== id));
+        return;
+      }
+      if (evt.type === 'thread_fuse_updated' && innerPayload && typeof innerPayload === 'object' && 'id' in innerPayload) {
+        const draft = innerPayload as ThreadFuseDraft;
+        const targetThreadId = draft.threadId || eventThreadId;
+        if (targetThreadId) {
+          setThreads((prev) =>
+            prev.map((t) => {
+              if (t.id !== targetThreadId) return t;
+              const existing = t.fuseDrafts ?? [];
+              const nextDrafts =
+                draft.status === 'committed' || draft.status === 'discarded'
+                  ? existing.filter((d) => d.id !== draft.id)
+                  : existing.some((d) => d.id === draft.id)
+                    ? existing.map((d) => (d.id === draft.id ? draft : d))
+                    : [draft, ...existing];
+              return { ...t, fuseDrafts: nextDrafts };
+            }),
+          );
+        }
         return;
       }
 

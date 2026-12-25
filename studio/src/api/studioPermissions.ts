@@ -24,6 +24,38 @@ export function getSameSiteShareTargetsHelper(identities: readonly Identity[], v
   });
 }
 
+export interface ProjectRoleInfo {
+  roleLabel: 'Creator' | 'Admin' | 'Member · Talk' | 'Member · Read-only' | 'No access';
+  tagType: 'blue' | 'purple' | 'teal' | 'warm-gray' | 'gray';
+  canRead: boolean;
+  canTalk: boolean;
+  canManage: boolean;
+}
+
+export function getProjectRoleHelper(
+  project: Project,
+  viewerAddr: string,
+  isSiteAdmin: boolean,
+): ProjectRoleInfo {
+  if (sameIdentity(project.creator, viewerAddr)) {
+    return { roleLabel: 'Creator', tagType: 'blue', canRead: true, canTalk: true, canManage: true };
+  }
+  if (isSiteAdmin) {
+    return { roleLabel: 'Admin', tagType: 'purple', canRead: true, canTalk: true, canManage: true };
+  }
+  const perm = project.members.find((m) => sameIdentity(m.address, viewerAddr))?.permission;
+  if (perm === 'admin') {
+    return { roleLabel: 'Admin', tagType: 'purple', canRead: true, canTalk: true, canManage: true };
+  }
+  if (perm === 'talk') {
+    return { roleLabel: 'Member · Talk', tagType: 'teal', canRead: true, canTalk: true, canManage: false };
+  }
+  if (perm === 'read') {
+    return { roleLabel: 'Member · Read-only', tagType: 'warm-gray', canRead: true, canTalk: false, canManage: false };
+  }
+  return { roleLabel: 'No access', tagType: 'gray', canRead: false, canTalk: false, canManage: false };
+}
+
 export function canViewProjectHelper(project: Project, viewerAddr: string, isSiteAdmin: boolean): boolean {
   return (
     isSiteAdmin ||

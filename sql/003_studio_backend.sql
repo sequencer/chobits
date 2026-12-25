@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS studio_thread_posts (
     mentions_json TEXT NOT NULL DEFAULT '[]',
     attachments_json TEXT NOT NULL DEFAULT '[]',
     triggered_runs_json TEXT NOT NULL DEFAULT '[]',
+    fused_into_seq INTEGER,
+    fused_source_seqs_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     UNIQUE (thread_id, seq)
 );
@@ -482,3 +484,25 @@ CREATE TABLE IF NOT EXISTS studio_secret_access_logs (
 
 CREATE INDEX IF NOT EXISTS idx_studio_secret_access_logs_secret
     ON studio_secret_access_logs (site_id, secret_id, accessed_at DESC);
+
+CREATE TABLE IF NOT EXISTS studio_thread_fuse_drafts (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES studio_threads(id) ON DELETE CASCADE,
+    source_seqs_json TEXT NOT NULL,
+    in_reply_to INTEGER,
+    status TEXT NOT NULL DEFAULT 'drafting' CHECK (status IN ('drafting', 'reviewing', 'committed', 'discarded')),
+    round INTEGER NOT NULL DEFAULT 1,
+    agent_address TEXT,
+    turn_id TEXT,
+    pending_request_id TEXT,
+    draft_markdown TEXT NOT NULL DEFAULT '',
+    comments_json TEXT NOT NULL DEFAULT '[]',
+    committed_post_seq INTEGER,
+    error_message TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_studio_fuse_drafts_thread
+    ON studio_thread_fuse_drafts (thread_id, status, updated_at DESC);

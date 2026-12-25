@@ -1041,10 +1041,12 @@ impl AttemptCheckpointer {
         for s in steers {
             if s.steer_seq > st.max_enqueued_steer_seq {
                 st.max_enqueued_steer_seq = s.steer_seq;
+                let rewritten =
+                    crate::prompt::rewrite_secrets_to_http(&s.instruction, &self.config.server_url);
                 self.controls.push(ControlEvent {
                     kind: ControlKind::Steer,
                     steer_seq: s.steer_seq,
-                    instruction: s.instruction,
+                    instruction: rewritten,
                 });
             }
         }
@@ -1595,7 +1597,7 @@ mod tests {
                 vec![
                     TurnSteerDirective {
                         steer_seq: 2,
-                        instruction: "second".into(),
+                        instruction: "second chobits-secret://AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/PAT_TOKEN".into(),
                         ..Default::default()
                     },
                     TurnSteerDirective {
@@ -1663,7 +1665,11 @@ mod tests {
         assert_eq!(s1.steer_seq, 1);
         assert_eq!(s1.instruction, "first");
         assert_eq!(s2.steer_seq, 2);
-        assert_eq!(s2.instruction, "second");
+        assert_eq!(
+            s2.instruction,
+            "second $PAT_TOKEN (http://127.0.0.1:8787/fed/v1/secret-leases/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789)"
+        );
+        assert!(!s2.instruction.contains("chobits-secret://"));
         assert!(cp.poll_control(None).is_none());
 
         // Ack steer and finish terminal commit (drains "line-b" first or includes it).

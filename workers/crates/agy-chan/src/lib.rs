@@ -4073,7 +4073,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-{tier
             assert!(!got_argv.join(" ").contains(&format!("Secret prompt body for {tier}")));
             let stdin_str = rec["stdin"].as_str().unwrap();
             assert!(stdin_str.contains(&format!("Secret prompt body for {tier}")));
-            assert!(stdin_str.contains("[Wake-up Context]"));
+            assert!(stdin_str.contains("<context>"));
             assert_eq!(res.state, "completed");
         }
 
@@ -5096,7 +5096,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "COMPLETED", "conver
             assert!(run_args.iter().any(|a| a == "plan"));
             assert!(!run_args.iter().any(|a| a == "--dangerously-skip-permissions"));
             assert!(!run_args.iter().any(|a| a == "--conversation"));
-            assert!(run_ev["prompt"].as_str().unwrap().contains("[BTW Side Request]"));
+            assert!(run_ev["prompt"].as_str().unwrap().contains("<btw_request "));
 
             let clean_ev = inv.iter().find(|x| x.get("clean_args").is_some()).unwrap();
             let clean_args: Vec<String> =

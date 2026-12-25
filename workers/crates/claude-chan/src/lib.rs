@@ -4547,7 +4547,7 @@ if resume_sid == "missing-session-uuid":
     }), flush=True)
     sys.exit(1)
 
-if "[BTW Side Request]" in prompt:
+if "<btw_request " in prompt:
     assert "--permission-mode" in args and "plan" in args, args
     assert no_persist, args
     sid = f"fork-{resume_sid}" if (is_fork and resume_sid) else "ephem-btw"

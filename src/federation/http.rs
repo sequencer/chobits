@@ -21,11 +21,12 @@ use crate::federation::mail::{
 };
 use crate::federation::studio_replay::{Delivery, Resume, StudioSubscription};
 use crate::federation::studio_store::{
-    CreateProjectReq, CreateThreadReq, DecideHoldReq, PeerAgentProxyReq, PredictWordCompleteReq,
-    SetSummaryAgentReq, SpawnAgentReq, SubmitPostReq, UpdateAgentReq, UpdateGatePolicyReq,
+    CommitFuseDraftReq, CreateFuseDraftReq, CreateProjectReq, CreateThreadReq, DecideHoldReq,
+    PeerAgentProxyReq, PredictWordCompleteReq, ReviseFuseDraftReq, SetSummaryAgentReq,
+    SpawnAgentReq, SubmitPostReq, UpdateAgentReq, UpdateFuseDraftReq, UpdateGatePolicyReq,
     UpdateParticipantReq, UpdatePreferencesReq, UpdateProjectReq, UpdateSummaryReq,
     UpdateThreadReq, UpsertDraftReq, UpsertMemberReq, UpsertWikiPageReq,
-    validate_idempotency_key_header,
+    prepare_thread_for_agent, validate_idempotency_key_header,
 };
 use crate::federation::types::{Actor, Address, FedError, FedResult};
 use crate::federation::worker_api::{
@@ -324,6 +325,22 @@ fn human_routes_inner() -> Router<FederationEngine> {
         .route(
             "/fed/v1/threads/{thread_id}/summary",
             put(update_thread_summary),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/fuse-drafts",
+            post(create_thread_fuse_draft),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}",
+            patch(update_thread_fuse_draft).delete(discard_thread_fuse_draft),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}/revise",
+            post(revise_thread_fuse_draft),
+        )
+        .route(
+            "/fed/v1/threads/{thread_id}/fuse-drafts/{draft_id}/commit",
+            post(commit_thread_fuse_draft),
         )
         .route(
             "/fed/v1/threads/{thread_id}/participants/{addr}",
@@ -2546,12 +2563,43 @@ async fn create_studio_thread(
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetThreadQuery {
+    #[serde(default, alias = "include_folded")]
+    include_folded: bool,
+}
+
+pub(crate) fn derive_agent_base_url(engine: &FederationEngine, headers: &HeaderMap) -> String {
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !h.contains('/') && !h.chars().any(char::is_control))
+    {
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|p| matches!(*p, "http" | "https"))
+            .unwrap_or("http");
+        return format!("{proto}://{host}");
+    }
+    engine.config.endpoint.trim_end_matches('/').to_owned()
+}
+
 async fn get_studio_thread(
     State(engine): State<FederationEngine>,
     Extension(actor): Extension<Actor>,
+    headers: HeaderMap,
     Path(thread_id): Path<String>,
+    Query(query): Query<GetThreadQuery>,
 ) -> FedResult<Json<Value>> {
-    let thread = engine.get_studio_thread(&actor, &thread_id).await?;
+    let mut thread = engine.get_studio_thread(&actor, &thread_id).await?;
+    if !actor.is_human {
+        let base = derive_agent_base_url(&engine, &headers);
+        prepare_thread_for_agent(&mut thread, &base, query.include_folded);
+    }
     Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
 }
 
@@ -2643,6 +2691,68 @@ async fn update_thread_summary(
         .update_studio_summary_manual(&actor, &thread_id, req)
         .await?;
     Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn create_thread_fuse_draft(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path(thread_id): Path<String>,
+    Json(req): Json<CreateFuseDraftReq>,
+) -> FedResult<(StatusCode, Json<Value>)> {
+    let draft = engine
+        .create_thread_fuse_draft(&actor, &thread_id, req)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?),
+    ))
+}
+
+async fn update_thread_fuse_draft(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, draft_id)): Path<(String, String)>,
+    Json(req): Json<UpdateFuseDraftReq>,
+) -> FedResult<Json<Value>> {
+    let draft = engine
+        .update_thread_fuse_draft(&actor, &thread_id, &draft_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
+}
+
+async fn revise_thread_fuse_draft(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, draft_id)): Path<(String, String)>,
+    Json(req): Json<ReviseFuseDraftReq>,
+) -> FedResult<Json<Value>> {
+    let draft = engine
+        .revise_thread_fuse_draft(&actor, &thread_id, &draft_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
+}
+
+async fn commit_thread_fuse_draft(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, draft_id)): Path<(String, String)>,
+    Json(req): Json<CommitFuseDraftReq>,
+) -> FedResult<Json<Value>> {
+    let thread = engine
+        .commit_thread_fuse_draft(&actor, &thread_id, &draft_id, req)
+        .await?;
+    Ok(Json(serde_json::to_value(thread).map_err(anyhow::Error::from)?))
+}
+
+async fn discard_thread_fuse_draft(
+    State(engine): State<FederationEngine>,
+    Extension(actor): Extension<Actor>,
+    Path((thread_id, draft_id)): Path<(String, String)>,
+) -> FedResult<Json<Value>> {
+    let draft = engine
+        .discard_thread_fuse_draft(&actor, &thread_id, &draft_id)
+        .await?;
+    Ok(Json(serde_json::to_value(draft).map_err(anyhow::Error::from)?))
 }
 
 async fn upsert_thread_participant(

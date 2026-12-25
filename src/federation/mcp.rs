@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use chrono::Utc;
 use serde::Deserialize;
@@ -89,6 +89,8 @@ struct ChobitsThreadContextArgs {
     before_seq: Option<i64>,
     #[serde(default)]
     limit: Option<i64>,
+    #[serde(default)]
+    include_folded: Option<bool>,
 }
 
 /// Resolve the turn's workspace key matching `server-spec.md` §5.2 & `worker-spec.md` §4.1:
@@ -334,6 +336,10 @@ fn mcp_tools_schema() -> Value {
                         "limit": {
                             "type": "integer",
                             "description": "Maximum number of posts to return (1..=200, default 50)."
+                        },
+                        "include_folded": {
+                            "type": "boolean",
+                            "description": "Include soft-folded posts that have been fused into an agreement post (default false)."
                         }
                     },
                     "additionalProperties": false
@@ -544,6 +550,7 @@ async fn handle_tool_call(
     actor: &Actor,
     ws_key: &str,
     input_snapshot: &str,
+    base_url: &str,
     params: &Value,
 ) -> Value {
     let tool_name = params["name"].as_str().unwrap_or("");
@@ -615,6 +622,8 @@ async fn handle_tool_call(
                     req.link.as_deref(),
                     req.before_seq,
                     req.limit.unwrap_or(50),
+                    base_url,
+                    req.include_folded.unwrap_or(false),
                 )
                 .await
                 .map_err(|e| anyhow!("{e}")),
@@ -641,10 +650,12 @@ async fn handle_tool_call(
 
 pub async fn mcp_post(
     State(engine): State<FederationEngine>,
+    headers: HeaderMap,
     Path(attempt_id): Path<String>,
     Json(msg): Json<Value>,
 ) -> std::result::Result<Json<Value>, StatusCode> {
     let (actor, ws_key, input_snapshot) = authorize_attempt(&engine, &attempt_id).await?;
+    let base_url = crate::federation::http::derive_agent_base_url(&engine, &headers);
     let Some(id) = msg.get("id").cloned().filter(|v| !v.is_null()) else {
         return Err(StatusCode::ACCEPTED);
     };
@@ -684,7 +695,7 @@ pub async fn mcp_post(
             json!({ "jsonrpc": "2.0", "id": id, "result": mcp_tools_schema() })
         }
         "tools/call" => {
-            let result = handle_tool_call(&engine, &actor, &ws_key, &input_snapshot, params).await;
+            let result = handle_tool_call(&engine, &actor, &ws_key, &input_snapshot, &base_url, params).await;
             json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }
         _ => json!({

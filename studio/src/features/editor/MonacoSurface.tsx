@@ -32,6 +32,10 @@ export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfacePro
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | undefined>(undefined);
   const shownKeyRef = useRef<string | undefined>(undefined);
   const initRef = useRef({ fontSize, theme, wordWrap, readOnly });
+  const valueRef = useRef(value);
+  useLayoutEffect(() => {
+    valueRef.current = value;
+  }, [value]);
 
   useLayoutEffect(() => {
     const el = hostRef.current;
@@ -83,7 +87,7 @@ export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfacePro
     const key = `${threadId}::${filePath}`;
     if (shownKeyRef.current && shownKeyRef.current !== key) { const prev = modelCache.get(shownKeyRef.current); if (prev) prev.viewState = made.saveViewState(); }
     syncingRef.current = true;
-    const model = getOrCreateCachedModel(key, value);
+    const model = getOrCreateCachedModel(key, valueRef.current);
     if (made.getModel() !== model) {
       made.setModel(model);
       const cached = modelCache.get(key);
@@ -104,7 +108,15 @@ export const MonacoSurface = memo(function MonacoSurface(props: MonacoSurfacePro
     const langSub = model.onDidChangeLanguage(tellLang);
     const optsSub = model.onDidChangeOptions(tellIndent);
     return () => { langSub.dispose(); optsSub.dispose(); };
-  }, [cbRef, threadId, filePath, syncingRef, value]);
+  }, [cbRef, threadId, filePath, syncingRef]);
+
+  useLayoutEffect(() => {
+    const entry = modelCache.get(`${threadId}::${filePath}`);
+    if (!entry || entry.model.isDisposed() || entry.model.getValue() === value) return;
+    syncingRef.current = true;
+    entry.model.pushEditOperations([], [{ range: entry.model.getFullModelRange(), text: value }], () => null);
+    syncingRef.current = false;
+  }, [threadId, filePath, value, syncingRef]);
 
   useEffect(() => {
     const entry = modelCache.get(`${threadId}::${filePath}`);

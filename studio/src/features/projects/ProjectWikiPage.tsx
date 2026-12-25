@@ -41,16 +41,16 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
   const t = useSliceT(SHELL_MESSAGES);
   const tp = useSliceT(PANEL_MESSAGES);
   const {
-    theme, viewer, activeProjectId, projects, wikiByProject, activeWikiSlugByProject,
+    theme, activeProjectId, projects, wikiByProject, activeWikiSlugByProject,
     wikiDraftMode, wikiDraftGroup, wikiDraftTitle, wikiDraftBody,
-    getProject, canManageProject, getIdentity,
+    getProject, canManageProject, canTalkInProject, getIdentity,
   } = useStudioSelector(
     (s) => ({
-      theme: s.theme, viewer: s.viewer, activeProjectId: s.activeProjectId, projects: s.projects,
+      theme: s.theme, activeProjectId: s.activeProjectId, projects: s.projects,
       wikiByProject: s.wikiByProject, activeWikiSlugByProject: s.activeWikiSlugByProject,
       wikiDraftMode: s.wikiDraftMode, wikiDraftGroup: s.wikiDraftGroup,
       wikiDraftTitle: s.wikiDraftTitle, wikiDraftBody: s.wikiDraftBody,
-      getProject: s.getProject, canManageProject: s.canManageProject, getIdentity: s.getIdentity,
+      getProject: s.getProject, canManageProject: s.canManageProject, canTalkInProject: s.canTalkInProject, getIdentity: s.getIdentity,
     }),
     shallowEqual,
   );
@@ -95,7 +95,7 @@ export const ProjectWikiPage = memo(function ProjectWikiPage({ splitPct, onSplit
   const nextPage = resolvedIndex < orderedPages.length - 1 ? orderedPages[resolvedIndex + 1] ?? null : null;
 
   const canManage = canManageProject(project);
-  const canEdit = canManage || project.members.find((m) => m.address === viewer)?.permission === 'talk';
+  const canEdit = canTalkInProject(project);
   const authorInfo = activePage ? getIdentity(activePage.updatedBy) : undefined;
 
   const currentGroupLabel = (wikiDraftMode !== 'view' ? wikiDraftGroup : activePage?.group) || t('wikiNavGeneralGroup');

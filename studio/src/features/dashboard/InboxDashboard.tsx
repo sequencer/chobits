@@ -12,15 +12,14 @@ import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { ProjectIcon } from '../../components/ProjectIcon';
 import { useI18n, useSliceT } from '../../i18n';
-import { translateIdentityStatus, translateRoleLabel, translateSiteStatus, type CommonKey } from '../../i18n/common';
+import { translateIdentityStatus, translateRoleLabel, translateSiteStatus } from '../../i18n/common';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { formatVisibleName, prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
-import type { Identity, Project, SiteInfo, Thread } from '../../types/models';
+import type { Identity, SiteInfo, Thread } from '../../types/models';
 import './dashboard.scss';
 
 type ExpandedPane = 'none' | 'approvals' | 'mentions';
-type CarbonTagType = 'blue' | 'purple' | 'teal' | 'warm-gray' | 'cool-gray';
 
 const VERTICAL_POSTER_BARS = Array.from({ length: 24 }, (_, idx) => 10 + idx * 10.5);
 const HORIZONTAL_BANNER_BARS = Array.from({ length: 8 }, (_, idx) => 10 + idx * 10.5);
@@ -40,14 +39,6 @@ function formatMentionSnippet(body: string): string {
   const lines = body.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0 && !l.startsWith('>') && !l.startsWith('```'));
   const raw = lines.length > 0 ? lines.join(' ') : body;
   return prettifyPlainTextMentions(raw.replace(/`([^`]+)`/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1'), { mode: 'name-only' }).replace(/\s+/g, ' ').trim();
-}
-
-function getProjectViewerBadge(project: Project, viewer: string, tc: (k: CommonKey) => string): { label: string; tagType: CarbonTagType } {
-  if (project.creator === viewer) return { label: translateRoleLabel('Creator', tc), tagType: 'blue' };
-  const perm = project.members.find((m) => m.address === viewer)?.permission;
-  if (perm === 'admin') return { label: translateRoleLabel('Admin', tc), tagType: 'purple' };
-  if (perm === 'talk') return { label: translateRoleLabel('Member · Talk', tc), tagType: 'teal' };
-  return { label: translateRoleLabel('Member · Read-only', tc), tagType: 'warm-gray' };
 }
 
 function ReversedRebusPosterVertical(): JSX.Element {
@@ -152,14 +143,14 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
   const {
     theme, viewer, sites, identities, workerResources, threads,
     wikiByProject, centerView,
-    getIdentity, getProject, isThreadUserArchived,
+    getIdentity, getProject, getProjectRole, isThreadUserArchived,
     getVisibleProjects, getVisiblePendingMailHolds, getUnreadCountForThread, getUnhandledMentionsForViewer,
   } = useStudioSelector(
     (s) => ({
       theme: s.theme, viewer: s.viewer, sites: s.sites, identities: s.identities,
       workerResources: s.workerResources, threads: s.threads,
       wikiByProject: s.wikiByProject, centerView: s.centerView,
-      getIdentity: s.getIdentity, getProject: s.getProject,
+      getIdentity: s.getIdentity, getProject: s.getProject, getProjectRole: s.getProjectRole,
       isThreadUserArchived: s.isThreadUserArchived, getVisibleProjects: s.getVisibleProjects,
       getVisiblePendingMailHolds: s.getVisiblePendingMailHolds,
       getUnreadCountForThread: s.getUnreadCountForThread,
@@ -615,7 +606,7 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                     {visibleProjects.length > 0 ? (
                       <ul className="cb-2x-list">
                         {visibleProjects.map((proj) => {
-                          const badge = getProjectViewerBadge(proj, viewer, tc);
+                          const pr = getProjectRole(proj);
                           const threadCount = threadCountByProject.get(proj.id) ?? 0;
                           const wikiCount = wikiByProject[proj.id]?.length ?? 0;
                           return (
@@ -634,7 +625,7 @@ export const InboxDashboard = memo(function InboxDashboard(): JSX.Element | null
                                   <span className="cb-2x-mono">{threadCount}</span>
                                 </span>
                                 <span className="cb-proj-row-meta">
-                                  <span className="cb-proj-role-tag"><Tag size="sm" type={badge.tagType}>{badge.label}</Tag></span>
+                                  <span className="cb-proj-role-tag"><Tag size="sm" type={pr.tagType}>{translateRoleLabel(pr.roleLabel, tc)}</Tag></span>
                                 </span>
                               </button>
                               {wikiCount > 0 && (

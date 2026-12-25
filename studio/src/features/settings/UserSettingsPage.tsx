@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Button, Column, Grid, InlineNotification, Layer, Modal, PasswordInput, RadioTile,
   Select, SelectItem, StructuredListBody, StructuredListCell, StructuredListHead,
@@ -113,19 +113,44 @@ export const UserSettingsPage = memo(function UserSettingsPage() {
   const [deletingSecret, setDeletingSecret] = useState<UserSecret | null>(null);
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const requestSeqBySecretRef = useRef<Record<string, number>>({});
+  const expandedSecretIdsRef = useRef(expandedSecretIds);
+  useEffect(() => {
+    expandedSecretIdsRef.current = expandedSecretIds;
+  }, [expandedSecretIds]);
+  const prevSecretStampsRef = useRef<Map<string, string>>(new Map());
+
   const loadSecretDetail = useCallback(async (secretId: string) => {
+    const seq = (requestSeqBySecretRef.current[secretId] ?? 0) + 1;
+    requestSeqBySecretRef.current[secretId] = seq;
     setLoadingDetailById((prev) => ({ ...prev, [secretId]: true }));
     const res = await fetchUserSecretAccesses(secretId);
+    if (!mountedRef.current || requestSeqBySecretRef.current[secretId] !== seq) return;
     setLoadingDetailById((prev) => ({ ...prev, [secretId]: false }));
     if (res.detail) setSecretDetailsById((prev) => ({ ...prev, [secretId]: res.detail }));
     else if (res.error) setSecretBannerError(res.error);
   }, [fetchUserSecretAccesses]);
 
   useEffect(() => {
+    const prevStamps = prevSecretStampsRef.current;
+    const nextStamps = new Map<string, string>();
     for (const sec of secrets) {
-      if (expandedSecretIds[sec.id]) void loadSecretDetail(sec.id);
+      const stamp = `${sec.updatedAt}:${sec.totalAccessCount}:${sec.activeLeaseCount}:${sec.totalLeaseCount}`;
+      nextStamps.set(sec.id, stamp);
+      const prevStamp = prevStamps.get(sec.id);
+      if (centerView === 'settings' && prevStamp !== undefined && prevStamp !== stamp && expandedSecretIdsRef.current[sec.id]) {
+        void loadSecretDetail(sec.id);
+      }
     }
-  }, [secrets, expandedSecretIds, loadSecretDetail]);
+    prevSecretStampsRef.current = nextStamps;
+  }, [centerView, secrets, loadSecretDetail]);
 
   if (centerView !== 'settings') return null;
 

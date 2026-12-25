@@ -8,41 +8,30 @@ import { shallowEqual, useStudioActions, useStudioSelector } from '../../api/stu
 import { ProjectIconBadge } from '../../components/ProjectIcon';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
-import { translateRoleLabel, type CommonKey } from '../../i18n/common';
+import { translateRoleLabel } from '../../i18n/common';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
 import { fuzzyQueryScore } from '../../lib/fuzzy';
 import { prettifyPlainTextMentions } from '../../lib/identityPrettifier';
 import { formatLocalDateTime } from '../../lib/localTime';
 import { groupWikiPages } from '../../lib/wikiToc';
-import type { Project } from '../../types/models';
 import '../../styles/carbon-productive-card.scss';
 import '../dashboard/dashboard.scss';
 import '../../lib/carbonSetup';
 import '../../styles/carbon-empty-states.scss';
 
 
-type CarbonTagType = 'blue' | 'purple' | 'teal' | 'warm-gray';
-
-function getProjectViewerBadge(project: Project, viewer: string, tc: (k: CommonKey) => string): { label: string; tagType: CarbonTagType } {
-  if (project.creator === viewer) return { label: translateRoleLabel('Creator', tc), tagType: 'blue' };
-  const perm = project.members.find((m) => m.address === viewer)?.permission;
-  if (perm === 'admin') return { label: translateRoleLabel('Admin', tc), tagType: 'purple' };
-  if (perm === 'talk') return { label: translateRoleLabel('Member · Talk', tc), tagType: 'teal' };
-  return { label: translateRoleLabel('Member · Read-only', tc), tagType: 'warm-gray' };
-}
-
 /** Global Wiki directory listing accessible projects and their grouped Wiki pages. */
 export const GlobalWikiDashboard = memo(function GlobalWikiDashboard() {
   const { tc } = useI18n();
   const t = useSliceT(SHELL_MESSAGES);
-  const { theme, viewer, threads, wikiByProject, centerView, getVisibleProjects } = useStudioSelector(
+  const { theme, threads, wikiByProject, centerView, getVisibleProjects, getProjectRole } = useStudioSelector(
     (s) => ({
       theme: s.theme,
-      viewer: s.viewer,
       threads: s.threads,
       wikiByProject: s.wikiByProject,
       centerView: s.centerView,
       getVisibleProjects: s.getVisibleProjects,
+      getProjectRole: s.getProjectRole,
     }),
     shallowEqual,
   );
@@ -125,7 +114,7 @@ export const GlobalWikiDashboard = memo(function GlobalWikiDashboard() {
             </Column>
           ) : (
             projectEntries.map(({ proj, allPages, pagesToShow }) => {
-              const badge = getProjectViewerBadge(proj, viewer, tc);
+              const pr = getProjectRole(proj);
               const groups = groupWikiPages(pagesToShow, t('wikiNavGeneralGroup'));
               const totalGroups = groupWikiPages(allPages, t('wikiNavGeneralGroup')).length;
               const threadCount = threads.filter((th) => th.projectId === proj.id).length;
@@ -148,7 +137,7 @@ export const GlobalWikiDashboard = memo(function GlobalWikiDashboard() {
                         <ProjectIconBadge project={proj} size="lg" />
                         <div className="cb-gwiki-project-meta">
                           <div className="cb-inline-flex">
-                            <Tag type={badge.tagType} size="sm">{badge.label}</Tag>
+                            <Tag type={pr.tagType} size="sm">{translateRoleLabel(pr.roleLabel, tc)}</Tag>
                             <Tag type="cool-gray" size="sm">{proj.id}</Tag>
                           </div>
                           <p className="cb-project-card-desc">

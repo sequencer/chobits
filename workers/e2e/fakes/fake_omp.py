@@ -76,7 +76,7 @@ def main() -> int:
                     "data": {"disposition": "started"},
                 }
             )
-            if "[BTW Side Request]" in text:
+            if "<btw_request " in text:
                 assert "--tools" in args and "read,grep,find,ls" in args, args
                 reply = f"OMP BTW FALLBACK on {active_sid}"
             else:

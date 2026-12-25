@@ -7,6 +7,7 @@ import type {
   CronjobInput,
   CronjobPatch,
   CronjobRun,
+  FuseReviewComment,
   Identity,
   MailGateHold,
   MailGatePolicy,
@@ -30,6 +31,7 @@ import type {
   SpawnAgentInput,
   StudioTeam,
   Thread,
+  ThreadFuseDraft,
   ThreadPostItem,
   ThreadRunItem,
   UpdateAgentInput,
@@ -368,6 +370,32 @@ export const apiRefreshThreadSummary = (threadId: string) =>
 
 export const apiUpdateThreadSummary = (threadId: string, summary: string) =>
   put<Thread>(`/fed/v1/threads/${enc(threadId)}/summary`, { summary });
+
+export const apiCreateFuseDraft = (
+  threadId: string,
+  input: { sourceSeqs: number[]; agentAddress?: string | null; instruction?: string },
+) => post<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts`, input);
+
+export const apiUpdateFuseDraft = (
+  threadId: string,
+  draftId: string,
+  input: { draftMarkdown?: string; comments?: FuseReviewComment[] },
+) => patch<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}`, input);
+
+export const apiReviseFuseDraft = (
+  threadId: string,
+  draftId: string,
+  input: { draftMarkdown?: string; comments: FuseReviewComment[]; instruction?: string; agentAddress?: string | null },
+) => post<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/revise`, input);
+
+export const apiCommitFuseDraft = (
+  threadId: string,
+  draftId: string,
+  input?: { draftMarkdown?: string },
+) => post<Thread>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}/commit`, input ?? {});
+
+export const apiDiscardFuseDraft = (threadId: string, draftId: string) =>
+  del<ThreadFuseDraft>(`/fed/v1/threads/${enc(threadId)}/fuse-drafts/${enc(draftId)}`);
 
 export const apiUpsertThreadParticipant = (
   threadId: string,

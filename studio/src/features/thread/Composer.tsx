@@ -127,16 +127,19 @@ export const Composer = memo(function Composer({ thread }: ComposerProps) {
   const sharedWizardOpts = { text: activeTextareaValue, onChangeText: applyActiveBlockText, textareaRef, anchorContainerRef: capsuleRef, placement: 'above-container' as const, active: canTalk && !isChainMode, onCaretRestored };
 
   const mentionWizard = useMentionCompletionWizard({ ...sharedWizardOpts, originThread: thread, onBeforeOpen: () => beforeOpenWizard(slashWizardRef.current) });
-  mentionWizardRef.current = mentionWizard;
   const slashWizard = useSlashCommandWizard({ ...sharedWizardOpts, onBeforeOpen: () => beforeOpenWizard(mentionWizardRef.current) });
-  slashWizardRef.current = slashWizard;
 
   const ghostCompletion = useGhostWordCompletion({
     text: activeTextareaValue, viewerScope: viewer, textareaRef,
     disabled: mentionWizard.isOpen || mentionWizard.spawningAgent || slashWizard.isOpen || slashWizard.mintingLease || attachOpen || !showActiveBlockAsTextarea || isChainMode,
     onApplyText: (nextVal, nextCur) => { applyActiveBlockText(nextVal, nextCur); mentionWizard.scheduleCaret(nextCur); },
   });
-  ghostRef.current = ghostCompletion;
+
+  useIsomorphicLayoutEffect(() => {
+    mentionWizardRef.current = mentionWizard;
+    slashWizardRef.current = slashWizard;
+    ghostRef.current = ghostCompletion;
+  });
 
   const { scrollContainerRef, registerComposerTextarea } = useStudioDom();
   const capsuleTimer = useSafeTimeout();
