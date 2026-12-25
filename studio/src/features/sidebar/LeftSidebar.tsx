@@ -2,8 +2,8 @@ import { memo, useState, type CSSProperties, type DragEvent, type ReactNode } fr
 import { Button, Layer, Search } from '@carbon/react';
 import { FastIconButton as IconButton, FastTag as Tag } from '../../components/FastCarbon';
 import {
-  Add, Archive, Chat, ChevronDown, ChevronRight, Earth, Folder, FolderAdd,
-  FolderOpen, InProgress, Pin, PinFilled, SidePanelClose, SidePanelOpen,
+  Add, Archive, Book, Chat, ChevronDown, ChevronRight, Earth, EventSchedule, Folder, FolderAdd,
+  FolderOpen, Home, InProgress, Pin, PinFilled, SidePanelClose, SidePanelOpen,
 } from '@carbon/icons-react';
 import { shallowEqual, useStudioActions, useStudioChannelSelector, useStudioSelector } from '../../api/studioContext';
 import { ProjectIcon } from '../../components/ProjectIcon';
@@ -45,19 +45,26 @@ export const LeftSidebar = memo(function LeftSidebar({
   const {
     centerView, activeProjectId, activeThreadId,
     directoryOpen, archivedThreadsOpen, viewerCollapsed, visibleProjects, visibleThreads,
+    actionableCount, enabledCronjobsCount, totalWikiPages,
     getProject, getThreadAccess, getUnreadCountForThread, canTalkInProject,
     canMoveThreadToProject, isThreadUserPinned, isThreadUserArchived,
   } = useStudioSelector(
-    (s) => ({
-      centerView: s.centerView, activeProjectId: s.activeProjectId,
-      activeThreadId: s.activeThreadId, directoryOpen: s.directoryOpen,
-      archivedThreadsOpen: s.archivedThreadsOpen, viewerCollapsed: s.collapsedProjectsByViewer[s.viewer],
-      visibleProjects: s.getVisibleProjects(), visibleThreads: s.getVisibleThreads(),
-      getProject: s.getProject, getThreadAccess: s.getThreadAccess,
-      getUnreadCountForThread: s.getUnreadCountForThread, canTalkInProject: s.canTalkInProject,
-      canMoveThreadToProject: s.canMoveThreadToProject, isThreadUserPinned: s.isThreadUserPinned,
-      isThreadUserArchived: s.isThreadUserArchived,
-    }),
+    (s) => {
+      const projects = s.getVisibleProjects();
+      return {
+        centerView: s.centerView, activeProjectId: s.activeProjectId,
+        activeThreadId: s.activeThreadId, directoryOpen: s.directoryOpen,
+        archivedThreadsOpen: s.archivedThreadsOpen, viewerCollapsed: s.collapsedProjectsByViewer[s.viewer],
+        visibleProjects: projects, visibleThreads: s.getVisibleThreads(),
+        actionableCount: s.getDashboardActionableCount(),
+        enabledCronjobsCount: s.cronjobs.reduce((n, j) => n + (j.enabled ? 1 : 0), 0),
+        totalWikiPages: projects.reduce((sum, proj) => sum + (s.wikiByProject[proj.id]?.length ?? 0), 0),
+        getProject: s.getProject, getThreadAccess: s.getThreadAccess,
+        getUnreadCountForThread: s.getUnreadCountForThread, canTalkInProject: s.canTalkInProject,
+        canMoveThreadToProject: s.canMoveThreadToProject, isThreadUserPinned: s.isThreadUserPinned,
+        isThreadUserArchived: s.isThreadUserArchived,
+      };
+    },
     shallowEqual,
   );
 
@@ -276,6 +283,24 @@ export const LeftSidebar = memo(function LeftSidebar({
       </div>
 
       <div className="cb-sidebar-scroll">
+        <nav className="cb-mobile-nav-section" aria-label={t('topbarNavAria')}>
+          <button type="button" className={`cb-nav-item${centerView === 'dashboard' ? ' is-active' : ''}`} onClick={() => actions.openDashboard()}>
+            <Home size={16} className="cb-icon-fixed" aria-hidden="true" />
+            <span className="cb-nav-item-main">{t('topbarDashboard')}</span>
+            {actionableCount > 0 && <Tag size="sm" type="blue">{actionableCount}</Tag>}
+          </button>
+          <button type="button" className={`cb-nav-item${centerView === 'wiki' ? ' is-active' : ''}`} onClick={() => actions.openGlobalWiki()}>
+            <Book size={16} className="cb-icon-fixed" aria-hidden="true" />
+            <span className="cb-nav-item-main">{t('topbarWiki')}</span>
+            {totalWikiPages > 0 && <Tag size="sm" type="gray">{totalWikiPages}</Tag>}
+          </button>
+          <button type="button" className={`cb-nav-item${centerView === 'cronjobs' ? ' is-active' : ''}`} onClick={() => actions.openCronjobsPage()}>
+            <EventSchedule size={16} className="cb-icon-fixed" aria-hidden="true" />
+            <span className="cb-nav-item-main">{t('topbarCronjobs')}</span>
+            {enabledCronjobsCount > 0 && <Tag size="sm" type="gray">{enabledCronjobsCount}</Tag>}
+          </button>
+        </nav>
+
         <section className="cb-sidebar-section">
           <div className="cb-sidebar-section-head">
             <span className="cb-row-inline"><span>{t('sidebarThreads')}</span><Tag size="sm" type="gray">{rankedThreads.length}</Tag></span>

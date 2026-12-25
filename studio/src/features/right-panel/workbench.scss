@@ -176,7 +176,10 @@
   flex-shrink: 0;
 }
 
-.cb-dt-table-scroll { flex: 1; min-height: 0; overflow: auto; background: var(--cds-background); }
+.cb-dt-table-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--cds-background); }
+@media (max-width: 920px) {
+  .cb-dt-header { display: none; }
+}
 .cb-dt-scroll {
   @include col($spacing-04);
   flex: 1;

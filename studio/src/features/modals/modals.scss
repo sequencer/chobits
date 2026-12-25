@@ -275,6 +275,7 @@
   z-index: 9100;
   width: min(36rem, calc(100vw - 1.5rem));
   max-height: calc(100vh - 1.5rem);
+  max-height: calc(100dvh - 1.5rem);
   overflow-y: auto;
   border: 1px solid var(--cds-border-strong-01);
   background: var(--cds-layer-01);

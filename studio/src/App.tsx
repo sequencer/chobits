@@ -370,9 +370,13 @@ function StudioWorkspaceShell(): JSX.Element {
     actionToastTimer.schedule(() => dismissActionError(), 6000);
   }, [actionError, actionToastTimer, dismissActionError]);
 
+  const effectiveRightPaneWidth = isMobile
+    ? Math.min(440, Math.max(240, viewportWidth - (isThreadView ? 44 : 0)))
+    : rightWidth;
+
   return (
     <GlobalTheme theme={carbonTheme}>
-      <div ref={shellWrapperRef} className={isOfflineBlocked ? 'cb-shell-blurred' : undefined}>
+      <div ref={shellWrapperRef} className={isOfflineBlocked ? 'cb-shell-frame cb-shell-blurred' : 'cb-shell-frame'}>
       <Topbar
         mobileNavAvailable={isMobile}
         mobileNavOpen={isMobile && mobileNavOpen}
@@ -487,7 +491,7 @@ function StudioWorkspaceShell(): JSX.Element {
                   <StudioEditorPane
                     thread={activeThread}
                     fileBrowserWidth={sizes.fileBrowserWidth}
-                    rightPaneWidth={rightWidth}
+                    rightPaneWidth={effectiveRightPaneWidth}
                     onFileBrowserWidthChange={(next) => setPanelSize('fileBrowserWidth', next)}
                   />
                 ) : rightPanelMode === 'devtools' ? (

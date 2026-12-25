@@ -241,6 +241,15 @@
         enter-easing: (name: entrance, mode: expressive),
         exit-easing: (name: exit, mode: productive),
       ));
+      @container gl-center (max-width: 33.99rem) {
+        flex-wrap: wrap;
+        row-gap: $spacing-02;
+        column-gap: $spacing-03;
+        padding: $spacing-02 $spacing-04;
+        .cb-chain-bar-title { flex: 1 1 100%; overflow: hidden; }
+        .cb-activity-heading { flex: 0 1 auto; min-width: 0; @include ellipsis; }
+        .cb-activity-controls { width: 100%; justify-content: flex-end; gap: $spacing-02; }
+      }
       @container gl-center (min-width: 34rem) { padding: $spacing-03 $spacing-06; }
       @container gl-center (min-width: 48rem) { padding: $spacing-03 clamp(2rem, 5cqi, 4rem); }
     }
@@ -295,6 +304,7 @@
 }
 .dl-turn-lazy-placeholder {
   contain: layout style;
+  overflow-anchor: none;
   .cb-turn-skel-avatar {
     display: block;
     inline-size: 1.5rem;
@@ -649,6 +659,7 @@
   }
 
   &.is-chain-mode {
+    overflow: hidden;
     .cb-composer-dock-shelf { pointer-events: none; clip-path: inset(0 0 0 100%); transition: clip-path $duration-moderate-02 motion(standard, expressive) $duration-fast-01; }
     .cb-composer-inner { pointer-events: none; visibility: hidden; transition: visibility 0ms linear $duration-slow-01; }
     .dl-row > .dl-avatar-col, .dl-refs-stack {
@@ -711,7 +722,7 @@
   width: 100%;
   max-width: 50rem;
   margin: 0 auto;
-  padding: $spacing-03 $spacing-04 $spacing-04;
+  padding: $spacing-03 $spacing-04 calc(#{$spacing-04} + env(safe-area-inset-bottom, 0px));
   pointer-events: auto;
   visibility: visible;
   transition: visibility 0ms linear 0ms;
@@ -865,6 +876,14 @@
 @media (max-width: 41.99rem) {
   .dl-composer-wrap .dl-row > .dl-avatar-col { display: none; }
   @include compact-composer;
+}
+
+@media (max-height: 540px) {
+  .cb-composer-inner { padding-top: $spacing-02; padding-bottom: calc(#{$spacing-02} + env(safe-area-inset-bottom, 0px)); }
+  .cb-composer-input-row { padding: $spacing-02 $spacing-03; gap: $spacing-01; }
+  .gl-editor-body { max-height: 6.5rem; }
+  .cb-composer-textarea { max-height: 5rem; padding: $spacing-01 0; }
+  .cb-composer-ghost-mirror { padding: $spacing-01 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {

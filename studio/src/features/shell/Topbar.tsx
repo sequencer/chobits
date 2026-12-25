@@ -58,7 +58,7 @@ export const Topbar = memo(function Topbar({
           <HeaderMenuButton aria-label={mobileNavOpen ? t('topbarMobileMenuCloseAria') : t('topbarMobileMenuAria')} isActive={mobileNavOpen} onClick={onToggleMobileNav} isCollapsible />
         )}
 
-        <HeaderName href="#" prefix="Chobits" title={t('topbarBrandTooltip')} onClick={navClick(() => actions.openDashboard())}>
+        <HeaderName className="cb-header-brand" href="#" prefix="Chobits" title={t('topbarBrandTooltip')} onClick={navClick(() => actions.openDashboard())}>
           Studio
         </HeaderName>
 
@@ -94,10 +94,10 @@ export const Topbar = memo(function Topbar({
             </div>
           )}
 
-          <HeaderGlobalAction aria-label={t('topbarDirectory')} isActive={directoryOpen} onClick={() => actions.setDirectoryOpen(!directoryOpen)} tooltipAlignment="end">
+          <HeaderGlobalAction className="cb-hide-phone" aria-label={t('topbarDirectory')} isActive={directoryOpen} onClick={() => actions.setDirectoryOpen(!directoryOpen)} tooltipAlignment="end">
             <Earth size={20} />
           </HeaderGlobalAction>
-          <HeaderGlobalAction aria-label={t('archivedThreadsModalTitle')} isActive={archivedThreadsOpen} onClick={() => actions.setArchivedThreadsOpen(!archivedThreadsOpen)} tooltipAlignment="end">
+          <HeaderGlobalAction className="cb-hide-phone" aria-label={t('archivedThreadsModalTitle')} isActive={archivedThreadsOpen} onClick={() => actions.setArchivedThreadsOpen(!archivedThreadsOpen)} tooltipAlignment="end">
             <Archive size={20} />
           </HeaderGlobalAction>
           <HeaderGlobalAction aria-label={t('topbarSettings')} isActive={centerView === 'settings'} onClick={() => actions.openUserSettings()} tooltipAlignment="end">

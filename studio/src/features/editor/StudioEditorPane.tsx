@@ -213,8 +213,25 @@ export const StudioEditorPane = memo(function StudioEditorPane({
 
   const activeText = activeFile ? activeFile.content : '';
   const apple = appleKeyboard();
+  const resolvedRightPaneWidth = rightPaneWidth ?? PANEL_SIZE_BOUNDS.rightWideWidth.defaultValue;
+  const isCompactPane = resolvedRightPaneWidth <= 480;
+  const [compactBrowserOpen, setCompactBrowserOpen] = useState(() => !activePath);
+  const prevActivePathRef = useRef(activePath);
+  useEffect(() => {
+    const prev = prevActivePathRef.current;
+    prevActivePathRef.current = activePath;
+    if (isCompactPane && activePath && activePath !== prev) {
+      setCompactBrowserOpen(false);
+    }
+  }, [activePath, isCompactPane]);
+  const showFileBrowser = isCompactPane ? compactBrowserOpen : s.fileBrowserOpen;
+  const handleToggleFileBrowser = useCallback(() => {
+    if (isCompactPane) setCompactBrowserOpen((open) => !open);
+    else actions.toggleFileBrowser();
+  }, [actions, isCompactPane]);
+
   const browserBounds = PANEL_SIZE_BOUNDS.fileBrowserWidth;
-  const effectiveBrowserWidth = computeEffectiveFileBrowserWidth(fileBrowserWidth ?? browserBounds.defaultValue, rightPaneWidth ?? PANEL_SIZE_BOUNDS.rightWideWidth.defaultValue);
+  const effectiveBrowserWidth = computeEffectiveFileBrowserWidth(fileBrowserWidth ?? browserBounds.defaultValue, resolvedRightPaneWidth);
   const effectiveBrowserMax = Math.max(browserBounds.min, rightPaneWidth ? Math.min(browserBounds.max, Math.floor(rightPaneWidth - 200)) : browserBounds.max);
   const dirtyClosingPaths = closingQueue ? closingQueue.filter(isPathDirty) : [];
   const closingMessage = dirtyClosingPaths.length === 1 && dirtyClosingPaths[0]
@@ -272,7 +289,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
         onPointerUp={(e) => endTabDrag(e.pointerId)} onPointerCancel={(e) => endTabDrag(e.pointerId)} onLostPointerCapture={(e) => endTabDrag(e.pointerId)}
         onClickCapture={(e) => { if (justDraggedRef.current) { justDraggedRef.current = false; e.stopPropagation(); } }}
       >
-        <div className="cb-editor-tab-tool"><ToolBtn icon={OpenPanelLeft} label={t('browseWorkdirTitle')} isSelected={s.fileBrowserOpen} onClick={actions.toggleFileBrowser} /></div>
+        <div className="cb-editor-tab-tool"><ToolBtn icon={OpenPanelLeft} label={t('browseWorkdirTitle')} isSelected={showFileBrowser} onClick={handleToggleFileBrowser} /></div>
 
         {openTabs.map((tabPath) => {
           const base = basename(tabPath);
@@ -313,11 +330,17 @@ export const StudioEditorPane = memo(function StudioEditorPane({
         )}
       </div>
 
-      <div className="cb-editor-body">
-        {s.fileBrowserOpen && (
-          <div className="cb-browser-col" style={{ width: `${effectiveBrowserWidth}px` }}>
+      <div className={`cb-editor-body${isCompactPane ? ' is-compact' : ''}`}>
+        {showFileBrowser && isCompactPane && (
+          <div className="cb-browser-scrim" aria-hidden="true" onClick={() => setCompactBrowserOpen(false)} />
+        )}
+        {showFileBrowser && (
+          <div
+            className={`cb-browser-col${isCompactPane ? ' is-overlay' : ''}`}
+            style={isCompactPane ? undefined : { width: `${effectiveBrowserWidth}px` }}
+          >
             <FileBrowser thread={thread} files={s.files} activeFile={activePath} canTalk={s.canTalk} fontSize={fontSize} onZoom={zoomBy} marks={marks} />
-            {onFileBrowserWidthChange && (
+            {!isCompactPane && onFileBrowserWidthChange && (
               <PanelResizeHandle orientation="vertical" edge="right" value={effectiveBrowserWidth} min={browserBounds.min} max={effectiveBrowserMax} defaultValue={browserBounds.defaultValue} ariaLabel={t('resizeFileBrowserAria')} onChange={onFileBrowserWidthChange} />
             )}
           </div>
@@ -393,10 +416,10 @@ export const StudioEditorPane = memo(function StudioEditorPane({
                 {comparing && diffStats && <LineCounts added={diffStats[0]} removed={diffStats[1]} />}
                 <span className="cb-editor-status-gap" />
                 {fontSize !== DEFAULT_FONT_SIZE && <button type="button" className="cb-status-trigger" title={t('zoomResetTitle', { size: fontSize })} onClick={() => zoomBy(0)}>{fontSize}px</button>}
-                <span>{formatSize(utf8ByteLength(activeText))}</span>
-                <span>{indentation}</span>
-                <span>{eolLabel}</span>
-                <span>UTF-8</span>
+                <span className="cb-editor-status-detail">{formatSize(utf8ByteLength(activeText))}</span>
+                <span className="cb-editor-status-detail">{indentation}</span>
+                <span className="cb-editor-status-detail">{eolLabel}</span>
+                <span className="cb-editor-status-detail">UTF-8</span>
                 <LanguagePicker
                   name={highlightedLang}
                   chosen={chosenLanguage}
@@ -408,7 +431,7 @@ export const StudioEditorPane = memo(function StudioEditorPane({
             </>
           ) : (
             <div className="cb-editor-empty">
-              <NoDataEmptyState size="sm" illustrationTheme={dark ? 'dark' : 'light'} title={t('emptyEditorTitle')} subtitle={t('emptyEditorHint')} action={!s.fileBrowserOpen ? { text: t('openWorkdirFilesBtn'), kind: 'primary', onClick: actions.toggleFileBrowser } : undefined} />
+              <NoDataEmptyState size="sm" illustrationTheme={dark ? 'dark' : 'light'} title={t('emptyEditorTitle')} subtitle={t('emptyEditorHint')} action={!showFileBrowser ? { text: t('openWorkdirFilesBtn'), kind: 'primary', onClick: handleToggleFileBrowser } : undefined} />
             </div>
           )}
         </div>

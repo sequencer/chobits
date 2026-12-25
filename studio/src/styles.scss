@@ -109,7 +109,9 @@ html, body, #root {
   margin: 0;
   padding: 0;
   height: 100%;
+  height: 100dvh;
   min-height: 0;
+  overscroll-behavior: none;
   font-family: var(--sans);
   background: var(--cds-background);
   color: var(--cds-text-primary);
@@ -120,9 +122,19 @@ button, input, select, textarea { font-family: var(--sans); }
 code, pre, kbd, samp, .mono { font-family: var(--mono); }
 
 // 2. Carbon UI Shell Header, Content & 3-Pane Responsive Workbench Grid
+.cb-shell-frame {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
 .cb-shell-content {
   padding: 0;
-  height: calc(100vh - 3rem);
+  flex: 1;
+  min-height: 0;
   width: 100%;
   display: flex;
   flex-direction: column;
@@ -132,6 +144,7 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
 
 .cb-auth-screen {
   min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -164,8 +177,8 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
   min-height: 0;
   width: 100%;
   display: grid;
-  contain: layout style;
-  > * { contain: layout style; }
+  contain: style;
+  > * { contain: style; }
   grid-template-columns: var(--gl-left-width, 288px) minmax(280px, 1fr);
   grid-template-rows: minmax(0, 1fr);
   background: var(--cds-background);
@@ -186,7 +199,16 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
 .cb-grid-default { row-gap: $spacing-07; }
 .cb-grid-narrow { row-gap: $spacing-05; }
 
-.gl-mobile-backdrop { position: fixed; inset: 3rem 0 0 0; background: var(--cds-overlay); z-index: 6050; }
+.gl-mobile-backdrop { position: absolute; inset: 0; background: var(--cds-overlay); z-index: 6050; }
+.cb-mobile-nav-section {
+  display: none;
+  @media (max-width: 1055px) {
+    display: block;
+    padding-bottom: $spacing-03;
+    margin-bottom: $spacing-03;
+    border-bottom: 1px solid var(--cds-border-subtle-01);
+  }
+}
 .gl-mobile-sheet-bar {
   display: flex;
   align-items: center;
@@ -267,7 +289,7 @@ code, pre, kbd, samp, .mono { font-family: var(--mono); }
   gap: $spacing-03;
   flex-shrink: 0;
 }
-.cb-sidebar-scroll { flex: 1; min-height: 0; overflow: hidden auto; padding: $spacing-03 0; }
+.cb-sidebar-scroll { flex: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; padding: $spacing-03 0; }
 .cb-sidebar-section { margin-bottom: $spacing-04; }
 .cb-sidebar-section-head {
   display: flex;
@@ -531,8 +553,8 @@ $proj-colors: (
   overflow: hidden;
 }
 .gl-center { container-type: inline-size; container-name: gl-center; }
-.gl-dashboard { overflow-y: auto; }
-.gl-scroll { position: relative; flex: 1; min-height: 0; overflow: hidden auto; }
+.gl-dashboard { overflow-y: auto; overscroll-behavior: contain; }
+.gl-scroll { position: relative; flex: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; overflow-anchor: auto; }
 .gl-container { width: 100%; max-width: 980px; margin: 0 auto; padding: $spacing-06 $spacing-06 $spacing-07; }
 
 .gl-center {
@@ -563,6 +585,7 @@ $proj-colors: (
   flex: 1;
   min-height: 0;
   overflow: hidden auto;
+  overscroll-behavior: contain;
   padding: $spacing-04;
   display: flex;
   flex-direction: column;
@@ -870,8 +893,8 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
     grid-template-columns: minmax(0, 1fr) var(--rail-width);
   }
   .gl-shell > .gl-left {
-    position: fixed;
-    top: 3rem;
+    position: absolute;
+    top: 0;
     bottom: 0;
     left: 0;
     width: min(320px, 86vw);
@@ -881,10 +904,29 @@ html[data-theme='dark'] .chobits-streamdown-root [data-streamdown='code-block-bo
     box-shadow: var(--cds-shadow);
   }
   .gl-shell.mobile-nav-open > .gl-left { transform: translateX(0); transition-timing-function: motion(entrance, productive); }
-  .gl-shell > .gl-right { position: fixed; top: 3rem; bottom: 0; right: 0; width: min(440px, 92vw); z-index: 6100; box-shadow: var(--cds-shadow); }
-  .gl-shell.has-session-rail > .gl-right { right: var(--rail-width); width: min(440px, calc(100vw - var(--rail-width))); }
+  .gl-shell > .gl-right {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: min(440px, 92vw);
+    z-index: 6100;
+    box-shadow: var(--cds-shadow);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .gl-shell.has-session-rail > .gl-right { right: var(--rail-width); width: min(440px, calc(100% - var(--rail-width))); }
+  .gl-shell.mobile-right-open > .session-rail { z-index: 6110; }
+  .cb-sidebar-footer { padding-bottom: calc(#{$spacing-03} + env(safe-area-inset-bottom, 0px)); }
+  .session-rail { padding-bottom: calc(#{$spacing-03} + env(safe-area-inset-bottom, 0px)); }
   .gl-left > .gl-resize-handle, .gl-right > .gl-resize-handle { display: none; }
   .cb-hide-mobile { display: none !important; }
+}
+
+@media (max-width: 540px) {
+  .cb-hide-phone { display: none !important; }
+  .cb-header-brand { padding-inline: $spacing-03 $spacing-04; }
+  .cb-header-viewer { padding-inline: $spacing-03; border-left: none; }
+  .cb-header-reconnecting { padding-inline: $spacing-02; }
 }
 
 .cb-route-loading {

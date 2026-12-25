@@ -62,17 +62,26 @@ const VIEWPORT_LOAD_MARGIN = '420px 0px 420px 0px';
 const VIEWPORT_EVICT_MARGIN = '1800px 0px 1800px 0px';
 const CAN_OBSERVE_VIEWPORT = typeof window !== 'undefined' && typeof IntersectionObserver !== 'undefined';
 
-function estimateTurnHeight(entry: StreamPostEntry, hasRefRows: boolean, isSameSpeaker: boolean): number {
+function estimateTurnHeight(
+  entry: StreamPostEntry,
+  hasRefRows: boolean,
+  isSameSpeaker: boolean,
+  charsPerLine = 72,
+): number {
   const body = entry.extracted.displayBody;
   let lineBreaks = 0;
+  let visualUnits = 0;
   for (let i = 0; i < body.length; i += 1) {
-    if (body.charCodeAt(i) === 10) lineBreaks += 1;
+    const code = body.charCodeAt(i);
+    if (code === 10) lineBreaks += 1;
+    else visualUnits += code >= 0x2e80 ? 1.85 : 1;
   }
-  const approxLines = Math.max(1, Math.min(28, Math.ceil(body.length / 72) + Math.floor(lineBreaks * 0.65)));
+  const safeCpl = Math.max(20, charsPerLine);
+  const approxLines = Math.max(1, Math.min(48, Math.ceil(visualUnits / safeCpl) + Math.floor(lineBreaks * 0.7)));
   const fenceCount = body.includes('```') ? (body.match(/```/g)?.length ?? 0) >>> 1 : 0;
   const base = (isSameSpeaker ? 44 : 84) + (hasRefRows ? 30 : 0);
   const sub = entry.post.attachments.length * 40 + entry.holds.length * 108 + entry.runs.length * 52;
-  return Math.max(64, Math.min(960, base + approxLines * 22 + fenceCount * 68 + sub));
+  return Math.max(64, Math.min(1280, base + approxLines * 24 + fenceCount * 68 + sub));
 }
 
 interface ViewportTurnSlotProps {
@@ -588,6 +597,8 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
   const userScrolledUpRef = useRef(false);
   const lastScrollTopRef = useRef(0);
   const preRevealScrollHeightRef = useRef<number | null>(null);
+  const scrollAnchorRef = useRef<{ key: string; topOffset: number } | null>(null);
+  const [streamWidthBucket, setStreamWidthBucket] = useState(640);
 
   const [tailKeepCount, setTailKeepCount] = useState(DEFAULT_VISIBLE_TAIL_TURNS);
   const [expandAll, setExpandAll] = useState(false);
@@ -636,7 +647,49 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
     hydrationQueueRef.current.clear();
     userScrolledUpRef.current = false;
     preRevealScrollHeightRef.current = null;
+    scrollAnchorRef.current = null;
   }, [thread.id]);
+
+  useEffect(() => {
+    const el = timelineWrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const updateWidth = (w: number) => {
+      if (w <= 0) return;
+      const bucket = Math.max(192, Math.round(w / 48) * 48);
+      setStreamWidthBucket((prev) => (prev === bucket ? prev : bucket));
+    };
+    updateWidth(el.clientWidth);
+    const obs = new ResizeObserver((entries) => {
+      const nextW = entries[0]?.contentRect.width ?? el.clientWidth;
+      updateWidth(nextW);
+    });
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [thread.id]);
+
+  const estimatedCharsPerLine = Math.max(22, Math.min(72, Math.floor(Math.max(160, streamWidthBucket - 64) / 8.5)));
+
+  const captureScrollAnchor = useCallback(() => {
+    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+    if (!scroller || scroller.scrollTop <= 0) {
+      scrollAnchorRef.current = null;
+      return;
+    }
+    const scrollerTop = scroller.getBoundingClientRect().top;
+    let bestKey: string | null = null;
+    let bestTopOffset = Number.POSITIVE_INFINITY;
+    for (const [key, el] of slotElementsRef.current) {
+      if (el.dataset.lazyState !== 'hydrated') continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom < scrollerTop) continue;
+      const topOffset = rect.top - scrollerTop;
+      if (topOffset < bestTopOffset) {
+        bestTopOffset = topOffset;
+        bestKey = key;
+      }
+    }
+    scrollAnchorRef.current = bestKey !== null ? { key: bestKey, topOffset: bestTopOffset } : null;
+  }, []);
 
   useEffect(() => () => {
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
@@ -697,6 +750,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
         if (batch.length >= HYDRATE_BATCH_PER_FRAME) break;
       }
       if (batch.length > 0) {
+        captureScrollAnchor();
         startTransition(() => {
           setHydratedKeys((prev) => {
             let changed = false;
@@ -722,7 +776,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
       }
     };
     hydrationRafRef.current = window.requestAnimationFrame(drain);
-  }, []);
+  }, [captureScrollAnchor]);
 
   const registerSlot = useCallback((postKey: string, el: HTMLElement | null) => {
     const prev = slotElementsRef.current.get(postKey);
@@ -802,6 +856,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
           toEvict.push(key);
         }
         if (toEvict.length > 0) {
+          captureScrollAnchor();
           startTransition(() => {
             setHydratedKeys((prev) => {
               let changed = false;
@@ -834,7 +889,19 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
       if (evictObserverRef.current === evictObs) evictObserverRef.current = null;
       if (resizeObserverRef.current === resizeObs) resizeObserverRef.current = null;
     };
-  }, [scheduleHydrationDrain, shouldVirtualize, thread.id]);
+  }, [captureScrollAnchor, scheduleHydrationDrain, shouldVirtualize, thread.id]);
+
+  // Anchor reading position when above-viewport turns hydrate or evict.
+  useIsomorphicLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    scrollAnchorRef.current = null;
+    if (!anchor) return;
+    const scroller = timelineWrapRef.current?.closest<HTMLElement>('.gl-scroll') ?? null;
+    const el = slotElementsRef.current.get(anchor.key);
+    if (!scroller || !el) return;
+    const delta = (el.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - anchor.topOffset;
+    if (Math.abs(delta) >= 1) scroller.scrollTop += delta;
+  }, [hydratedKeys]);
 
   // Keep shared ResizeObserver synced with newly hydrated slots.
   useEffect(() => {
@@ -1261,7 +1328,7 @@ export const ThreadTimeline = memo(function ThreadTimeline({ thread }: ThreadTim
               const isLoading = !isHydrated && loadingKeys.has(post.id);
               const estimatedHeight =
                 measuredHeightsRef.current.get(post.id) ??
-                estimateTurnHeight(entry, isRef, isSameSpeakerContinuation);
+                estimateTurnHeight(entry, isRef, isSameSpeakerContinuation, estimatedCharsPerLine);
 
               return (
                 <ViewportTurnSlot

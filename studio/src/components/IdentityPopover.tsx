@@ -60,9 +60,11 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   const t = useSliceT(IDENTITY_MESSAGES);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const initialViewportWidthRef = useRef(typeof window !== 'undefined' ? window.innerWidth : 1024);
   const [copied, setCopied] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
   const [pos, setPos] = useState({ left: 24, top: 64 });
+  const [viewportTick, setViewportTick] = useState(0);
   const [edit, setEdit] = useState<AgentEditState | null>(null);
 
   const rawAddr = identityPopover.address.replace(/^@/, '');
@@ -78,6 +80,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
   }, [copied]);
 
   useEffect(() => {
+    initialViewportWidthRef.current = window.innerWidth;
     const close = () => actions.setIdentityPopover(null);
     const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
     const onPointerDown = (e: PointerEvent) => {
@@ -85,15 +88,19 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
       if ((popoverRef.current && el instanceof Node && popoverRef.current.contains(el)) || (el instanceof Element && el.closest('[data-identity-addr]'))) return;
       close();
     };
+    const onResize = () => {
+      if (Math.abs(window.innerWidth - initialViewportWidthRef.current) > 40) close();
+      else setViewportTick((n) => n + 1);
+    };
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('resize', close);
-    return () => { document.removeEventListener('keydown', onKeyDown, true); document.removeEventListener('pointerdown', onPointerDown); window.removeEventListener('resize', close); };
+    window.addEventListener('resize', onResize);
+    return () => { document.removeEventListener('keydown', onKeyDown, true); document.removeEventListener('pointerdown', onPointerDown); window.removeEventListener('resize', onResize); };
   }, [actions]);
 
   useLayoutEffect(() => {
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+    const vh = typeof window !== 'undefined' ? (window.visualViewport?.height ?? window.innerHeight) : 768;
     const popW = popoverRef.current?.offsetWidth ?? 520;
     const popH = popoverRef.current?.offsetHeight ?? 280;
     const rect = identityPopover.anchorRect;
@@ -101,7 +108,7 @@ const IdentityPopoverBody = memo(function IdentityPopoverBody({
     const fitsBelow = rect.bottom + 6 + popH <= vh - 12 || rect.top < popH + 16;
     const top = fitsBelow ? Math.min(rect.bottom + 6, Math.max(12, vh - popH - 12)) : Math.max(12, rect.top - popH - 6);
     setPos({ left: Math.round(left), top: Math.round(top) });
-  }, [identityPopover, edit]);
+  }, [identityPopover, edit, viewportTick]);
 
   if (!addr) return null;
 
