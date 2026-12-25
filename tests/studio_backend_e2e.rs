@@ -1584,12 +1584,16 @@ async fn e2e_studio_sse_hello_run_frames_rbac_filter_and_mcp_context() {
         .unwrap()
         .unwrap();
 
-    // Verify `build_turn_prompt` includes `<context>` & HTTP Thread API (never `chobits-thread://`),
+    // Verify `build_turn_prompt` includes `<context>` & `chobits-agent` CLI hint (never `chobits-thread://` or raw `agent_token`),
     // legacy unauthenticated `/fed/v1/mcp/{attempt_id}` is unmounted (404), and `claimed.agent_token` reads the Thread.
     let prompt = build_turn_prompt(&url, &claimed);
     let expected_wake_link = format!("chobits-thread://sse-site/{thread_id}#post-1");
     assert!(prompt.contains("<context>"), "{prompt}");
-    assert!(prompt.contains(&format!("GET {url}/fed/v1/threads/{thread_id}")), "{prompt}");
+    assert!(
+        prompt.contains("CLI: chobits-agent (thread, post, send, status, mailbox, harnesses, spawn, spawn-status, blob, secret; run `chobits-agent --help`)"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(&claimed.agent_token), "{prompt}");
     assert!(!prompt.contains("chobits-thread://"), "{prompt}");
     let mcp_status = http
         .post(format!("{url}/fed/v1/mcp/{}", claimed.attempt_id))
@@ -3476,10 +3480,22 @@ async fn user_secrets_crud_leased_capability_redemption_and_audit_e2e() {
 
     let prompt = build_turn_prompt(&agent_base, &claimed);
     let expected_url = format!("{agent_base}/fed/v1/secret-leases/{gitea_token}");
-    assert!(prompt.contains(&format!("$GITEA_TOKEN ({expected_url})")), "{prompt}");
+    assert!(
+        prompt.contains("clone using $GITEA_TOKEN and publish with $NPM_TOKEN."),
+        "{prompt}"
+    );
     assert!(prompt.contains("<secrets>"), "{prompt}");
-    assert!(prompt.contains(&format!("- $GITEA_TOKEN: GET {expected_url}")), "{prompt}");
+    assert!(
+        prompt.contains("- $GITEA_TOKEN (run: `chobits-agent secret GITEA_TOKEN`)"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- $NPM_TOKEN (run: `chobits-agent secret NPM_TOKEN`)"),
+        "{prompt}"
+    );
     assert!(!prompt.contains("chobits-secret://"), "{prompt}");
+    assert!(!prompt.contains("/fed/v1/secret-leases/"), "{prompt}");
+    assert!(!prompt.contains(&claimed.agent_token), "{prompt}");
 
     // 4. Unauthenticated curl and human x-auth-* headers MUST fail with 401 without burning usedCount!
     let unauth_resp = http.get(&expected_url).send().await.unwrap();
@@ -3799,10 +3815,15 @@ async fn e2e_split_post_secret_join_at_start_and_agent_pull_uri_rewrite() {
     assert!(prompt.contains("<participants>"), "{prompt}");
     assert!(prompt.contains("<thread_history omitted=\"0\">"), "{prompt}");
     assert!(prompt.contains("<post seq=\"1\" author=\"alice\">"), "{prompt}");
-    assert!(prompt.contains(&format!("$FORGEJO_CHOBITS_PAT ({expected_url})")), "{prompt}");
-    assert!(prompt.contains(&format!("- $FORGEJO_CHOBITS_PAT: GET {expected_url}")), "{prompt}");
+    assert!(prompt.contains("Clone repo using $FORGEJO_CHOBITS_PAT"), "{prompt}");
+    assert!(
+        prompt.contains("- $FORGEJO_CHOBITS_PAT (run: `chobits-agent secret FORGEJO_CHOBITS_PAT`)"),
+        "{prompt}"
+    );
     assert!(!prompt.contains("chobits-secret://"), "{prompt}");
+    assert!(!prompt.contains("/fed/v1/secret-leases/"), "{prompt}");
     assert!(!prompt.contains("chobits-thread://"), "{prompt}");
+    assert!(!prompt.contains(&claimed.agent_token), "{prompt}");
 
     // Agent pull API GET /fed/v1/threads/{id} also rewrites secret URI to direct HTTP URL!
     let agent_th: Value = http
@@ -4738,7 +4759,7 @@ async fn e2e_fuse_hardening_delayed_admission_discard_race_overlap_and_uri_redac
     .unwrap();
     assert!(backfilled_tid.is_some(), "delayed admission must backfill fuse draft turn_id");
 
-    // Claim Fuse Draft A -> verify <fuse_source> rewrites blob URI to HTTP and redacts secret URI to $DEPLOY_PAT!
+    // Claim Fuse Draft A -> verify <fuse_source> rewrites blob URI for CLI and redacts secret URI to $DEPLOY_PAT!
     let c_fuse_a = worker_client
         .claim(&ClaimTurnRequest {
             worker_id: "w-codex".into(),
@@ -4753,12 +4774,19 @@ async fn e2e_fuse_hardening_delayed_admission_discard_race_overlap_and_uri_redac
         .unwrap();
     let fuse_prompt = build_turn_prompt(&url, &c_fuse_a);
     assert!(
-        fuse_prompt.contains(&format!("{url}/fed/v1/blobs/{}", blob.sha256)),
-        "expected blob HTTP rewrite in fuse prompt: {fuse_prompt}"
+        fuse_prompt.contains(&format!("notes.txt (sha256:{})", &blob.sha256[..12])),
+        "expected CLI blob rewrite in fuse prompt: {fuse_prompt}"
     );
     assert!(
-        !fuse_prompt.contains("chobits-blob://"),
-        "raw blob URI must not leak in fuse prompt: {fuse_prompt}"
+        fuse_prompt.contains(&format!(
+            "sha256={}; run: `chobits-agent blob notes.txt`",
+            blob.sha256
+        )),
+        "expected CLI blob attachment hint in fuse prompt: {fuse_prompt}"
+    );
+    assert!(
+        !fuse_prompt.contains("chobits-blob://") && !fuse_prompt.contains("/fed/v1/blobs/"),
+        "raw blob URI or HTTP URL must not leak in fuse prompt: {fuse_prompt}"
     );
     assert!(
         fuse_prompt.contains("$DEPLOY_PAT"),
@@ -4767,6 +4795,10 @@ async fn e2e_fuse_hardening_delayed_admission_discard_race_overlap_and_uri_redac
     assert!(
         !fuse_prompt.contains("chobits-secret://") && !fuse_prompt.contains("/fed/v1/secret-leases/"),
         "secret lease URL must be redacted from <fuse_source>: {fuse_prompt}"
+    );
+    assert!(
+        !fuse_prompt.contains(&c_fuse_a.agent_token),
+        "raw agent token must not leak in fuse prompt: {fuse_prompt}"
     );
 
     // 2. Discard Draft A while its /btw turn is still running, then complete turn -> MUST NOT resurrect Draft A!
