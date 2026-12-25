@@ -1227,6 +1227,8 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
     "rate_limit_exceeded",
     "usage limit",
     "quota exceeded",
+    "quota limit",
+    "quota reached",
     "too many requests",
     "rate limit",
     "resource_exhausted",

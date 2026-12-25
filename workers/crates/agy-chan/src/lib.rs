@@ -21,8 +21,9 @@ use chobits_core::{
     validate_slot_id, which, wipe_dir_contents_safe,
 };
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
@@ -257,6 +258,11 @@ const AGY_MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROMPT_ENTER_SETTLE: Duration = Duration::from_millis(250);
 const PROMPT_ENTER_RETRY_AFTER: Duration = Duration::from_millis(2500);
 const CANCEL_ESCAPE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Hooks normally arrive within ~100ms of the TUI turning busy; past this, stream the transcript directly.
+const HOOKLESS_STREAM_AFTER: Duration = Duration::from_secs(5);
+const HOOKLESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long the TUI must stay idle before a turn without any hook is considered over.
+const HOOKLESS_IDLE_SETTLE: Duration = Duration::from_secs(3);
 
 fn agy_prompt_start_timeout() -> Duration {
     if let Ok(raw) = std::env::var("CHOBITS_AGY_PROMPT_START_TIMEOUT_MS")
@@ -1204,6 +1210,56 @@ fn handle_agy_startup_modals(
     }
 
     false
+}
+
+/// `agy` shows `esc to cancel` in its footer for the whole turn, including tool calls.
+/// Only the footer counts: the conversation above it may quote the same words.
+fn is_agy_busy(visible_text: &str) -> bool {
+    visible_text
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(2)
+        .any(|line| line.to_lowercase().contains("esc to cancel"))
+}
+
+fn agy_transcript_path(home: &Path, sid: &str) -> PathBuf {
+    home.join(".gemini/antigravity-cli/brain")
+        .join(sid)
+        .join(".system_generated/logs/transcript_full.jsonl")
+}
+
+/// Find the conversation `agy` created for `prompt` when no hook reported its id.
+fn find_new_agy_conversation(home: &Path, prompt: &str, since: SystemTime) -> Option<String> {
+    let needle = prompt.trim();
+    std::fs::read_dir(home.join(".gemini/antigravity-cli/brain"))
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let sid = entry.file_name().into_string().ok()?;
+            let path = agy_transcript_path(home, &sid);
+            if std::fs::metadata(&path).ok()?.modified().ok()? < since {
+                return None;
+            }
+            let mut first = String::new();
+            BufReader::new(std::fs::File::open(&path).ok()?)
+                .read_line(&mut first)
+                .ok()?;
+            let val: Value = serde_json::from_str(&first).ok()?;
+            let content = val.get("content").and_then(Value::as_str)?;
+            (is_user_input_record(&val) && content.contains(needle)).then_some(sid)
+        })
+}
+
+/// Best on-screen explanation for a turn that ended without a final response.
+fn agy_screen_error(screen: &str) -> String {
+    screen
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix('⚠'))
+        .map(|line| line.trim_start_matches('\u{fe0f}').trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .unwrap_or_else(|| "agy stopped without a final response".to_owned())
 }
 
 fn is_agy_prompt_ready(visible_text: &str, trust_handled: bool) -> bool {
@@ -2643,9 +2699,12 @@ impl AgyWorkerAdapter {
             }
         }
 
-        // 5. Snap transcript to EOF on warm reuse & install HookResponder for steering
+        // 5. Snap transcript to EOF (warm reuse or resumed history) & install HookResponder for steering
         {
             let mut tailer = lock_unpoisoned(&warm.transcript);
+            if is_fresh && is_resume {
+                tailer.set_path(agy_transcript_path(&plugin_home, &bound_sid));
+            }
             if tailer.path().is_some() {
                 tailer.snap_to_eof();
             }
@@ -2685,6 +2744,7 @@ impl AgyWorkerAdapter {
 
         // 6. Send sanitized prompt via bracketed paste + Enter
         let sanitized_prompt = sanitize_pty_prompt(&prompt);
+        let prompt_sent_wall = SystemTime::now();
         if let Err(err) = warm
             .pty
             .send_prompt_enter(&sanitized_prompt, PROMPT_ENTER_SETTLE)
@@ -2731,6 +2791,11 @@ impl AgyWorkerAdapter {
         let mut pending_tools = PendingTools::new();
         let mut last_planner_final_text: Option<String> = None;
         let mut thought_seq: u64 = 0;
+        // Whether the newest model record is the final answer (not a tool call or its output).
+        let ends_with_answer = Cell::new(false);
+        let mut busy_since: Option<Instant> = None;
+        let mut idle_since: Option<Instant> = None;
+        let mut next_hookless_poll = Instant::now();
 
         let drain_transcript = |parse_state: &mut TurnParseState,
                                 last_final: &mut Option<String>,
@@ -2742,7 +2807,11 @@ impl AgyWorkerAdapter {
                 parse_state.emit_or_hold(raw_line, out_frames);
                 if is_user_input_record(&val) {
                     *last_final = None;
+                    ends_with_answer.set(false);
                     continue;
+                }
+                if val.get("source").and_then(Value::as_str) == Some("MODEL") {
+                    ends_with_answer.set(false);
                 }
                 if is_planner_response_record(&val) {
                     if let Some(thinking) = val
@@ -2773,6 +2842,7 @@ impl AgyWorkerAdapter {
                         && !content.is_empty()
                     {
                         *last_final = Some(content.to_owned());
+                        ends_with_answer.set(true);
                     }
                 }
             }
@@ -2999,8 +3069,65 @@ impl AgyWorkerAdapter {
                 );
             }
 
+            // On a cold boot `agy` can start the turn before it finishes reloading plugin hooks, and then
+            // fires none for the whole turn. Follow the TUI footer and transcript instead of waiting forever.
+            if !saw_turn_hook && Instant::now() >= next_hookless_poll && warm.pty.is_alive() {
+                let now = Instant::now();
+                next_hookless_poll = now + HOOKLESS_POLL_INTERVAL;
+                if is_agy_busy(&warm.pty.visible_text()) {
+                    busy_since.get_or_insert(now);
+                    idle_since = None;
+                } else if busy_since.is_some() {
+                    idle_since.get_or_insert(now);
+                }
+                let turn_over = idle_since.is_some_and(|t| now - t >= HOOKLESS_IDLE_SETTLE);
+                if turn_over || busy_since.is_some_and(|t| now - t >= HOOKLESS_STREAM_AFTER) {
+                    if parse_state.observed_sid.is_empty()
+                        && let Some(sid) =
+                            find_new_agy_conversation(&plugin_home, &sanitized_prompt, prompt_sent_wall)
+                    {
+                        lock_unpoisoned(&warm.transcript).set_path(agy_transcript_path(&plugin_home, &sid));
+                        *lock_unpoisoned(&warm.observed_sid) = sid.clone();
+                        ctx.bind_session(&sid);
+                        parse_state.observed_sid = sid;
+                    }
+                    let (mut frames, mut statuses) = parse_state.confirm_resume();
+                    drain_transcript(
+                        &mut parse_state,
+                        &mut last_planner_final_text,
+                        &mut thought_seq,
+                        &mut frames,
+                        &mut statuses,
+                    );
+                    if !frames.is_empty() {
+                        ctx.emit_frames(&frames);
+                    }
+                    for status_ev in statuses {
+                        ctx.emit_status_event(status_ev);
+                    }
+                }
+                if turn_over {
+                    // Never pool this process: its hooks may stay silent.
+                    let sid = parse_state.observed_sid.clone();
+                    let binding = ctx.make_binding(&sid);
+                    if ends_with_answer.get() {
+                        cleanup.finish(make_release_key(&sid), TurnState::Completed, true);
+                        return TurnResult::completed(
+                            last_planner_final_text.unwrap_or_default(),
+                            "",
+                            binding,
+                        );
+                    }
+                    let summary = agy_screen_error(&warm.pty.full_text());
+                    Self::report_slot_error_if_needed(ctx, &summary);
+                    cleanup.finish(make_release_key(&sid), TurnState::Failed, true);
+                    return TurnResult::failed(summary, binding);
+                }
+            }
+
             // Handle late onboarding/trust modals, retry Enter once safely, and fail on prompt-start timeout.
-            if !saw_turn_hook && warm.pty.is_alive() {
+            // A busy TUI means the turn did start, only without hooks: the block above finishes it.
+            if !saw_turn_hook && busy_since.is_none() && warm.pty.is_alive() {
                 let vis = warm.pty.visible_text();
                 let _ = handle_agy_startup_modals(&vis, &warm.pty, &warm.handled_modals);
                 let vis_low = vis.to_lowercase();
@@ -5442,6 +5569,101 @@ post_hook("Stop", {{**common, "terminationReason": "NO_TOOL_CALL", "fullyIdle": 
         let st = lock_unpoisoned(&api.state);
         assert_eq!(st.checkpoints.last().unwrap()["final_text"], "trusted-ok");
         adapter.shutdown();
+    }
+
+    /// Fake `agy` that never posts a hook, like a cold boot losing the plugin reload race.
+    fn run_hookless_turn(sid: &str, tail: &str) -> Vec<Value> {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        let transcript = agy_transcript_path(&home, "sid-hookless");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        if !sid.is_empty() {
+            fs::write(
+                &transcript,
+                "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"old-history\"}\n",
+            )
+            .unwrap();
+        }
+        let cfg = make_cfg(root, None);
+        let api = MockWorkerApi::new();
+        let fake = write_fake_agy(
+            &root.join("fake-agy-hookless"),
+            &format!(
+                r#"{PY_HOOK_HELPER}
+import time
+set_noncanon()
+def screen(body, footer):
+    print("\x1b[2J\x1b[H" + body + "\n> \n" + footer, flush=True)
+def record(**kw):
+    with open({tp:?}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(kw) + "\n")
+screen("", "? for shortcuts")
+prompt = read_prompt(bytearray())
+record(source="USER_EXPLICIT", type="USER_INPUT", content="<USER_REQUEST>\n" + prompt)
+screen("quoting: esc to cancel", "esc to cancel")
+record(source="MODEL", type="PLANNER_RESPONSE", content="checking", tool_calls=[{{"name": "run_command"}}])
+record(source="MODEL", type="GENERIC", content="tool output")
+time.sleep(1.2)
+{tail}
+time.sleep(30)
+"#,
+                tp = transcript.to_string_lossy(),
+            ),
+        );
+        let adapter = Arc::new(AgyWorkerAdapter::new(cfg.clone(), fake.to_string_lossy()));
+        adapter.set_env_override_for_test(Some(pty_test_env(&home)));
+        // Shorter than the turn itself: a busy TUI must not count as "never started".
+        adapter.set_prompt_start_timeout_for_test(Some(Duration::from_millis(1500)));
+        execute_claimed_attempt(
+            &cfg,
+            Arc::clone(&api),
+            default_turn("a-hookless", sid, json!({})),
+            Arc::clone(&adapter),
+            None,
+            None,
+            Duration::from_millis(20),
+            CheckpointerOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(adapter.warm_pool.len(), 0, "a hookless process must not be reused");
+        adapter.shutdown();
+        let st = lock_unpoisoned(&api.state);
+        st.checkpoints.iter().cloned().collect()
+    }
+
+    const HOOKLESS_ANSWER: &str = r#"record(source="MODEL", type="PLANNER_RESPONSE", content="hookless-answer")
+screen("quoting: esc to cancel\nhookless-answer", "? for shortcuts")"#;
+
+    #[test]
+    fn pty_turn_without_hooks_completes_from_transcript() {
+        let cps = run_hookless_turn("sid-hookless", HOOKLESS_ANSWER);
+        let last = cps.last().unwrap();
+        assert_eq!(last["state"], "completed");
+        assert_eq!(last["final_text"], "hookless-answer");
+        let all = serde_json::to_string(&cps).unwrap();
+        assert!(all.contains("tool output"));
+        assert!(!all.contains("old-history"), "resumed history must not be replayed");
+    }
+
+    #[test]
+    fn pty_new_conversation_without_hooks_is_found_by_prompt() {
+        let cps = run_hookless_turn("", HOOKLESS_ANSWER);
+        let last = cps.last().unwrap();
+        assert_eq!(last["final_text"], "hookless-answer");
+        assert_eq!(last["harness_binding"]["session_id"], "sid-hookless");
+    }
+
+    #[test]
+    fn pty_turn_without_hooks_reports_quota_error() {
+        let cps = run_hookless_turn(
+            "sid-hookless",
+            r#"screen("⚠ You've reached your quota limit. Resets 1:32 PM.", "esc Close")"#,
+        );
+        let last = cps.last().unwrap();
+        assert_eq!(last["state"], "failed");
+        assert_eq!(last["summary"], "You've reached your quota limit. Resets 1:32 PM.");
     }
 
     #[test]
