@@ -11,8 +11,12 @@ Browser (Face ID / YubiKey)
               └─unix socket─► /run/chobits/proxy/http.sock (X-Auth-Issuer, X-Auth-Subject)
 ```
 
-- `chobits` listens on `/run/chobits/proxy/http.sock` (`2750 chobits:chobits-proxy`)—or an explicit TCP `proxyListenAddress` gated by `trustedProxies`—for human/Studio requests, and on `127.0.0.1:8787` strictly for workers (`CHOBITS_WORKER_TOKEN`) and per-turn `agent_token`s.
-- No shared proxy bearer token is needed on the Unix socket because the kernel restricts socket access to `chobits-proxy`, and `bubblewrap` masks `/run/chobits` from agent turns.
+The local proxy connects to `/run/chobits/proxy/http.sock` (mode `0660`).
+The NixOS module creates the parent directory with mode `2750` and group
+`chobits-proxy`. A TCP proxy can use `proxyListenAddress` with
+`trustedProxies`. The loopback worker listener at `127.0.0.1:8787` serves
+operator probes, workers, and the attempt-scoped agent bridge. Human
+identity headers are accepted only at the proxy boundary.
 
 ---
 

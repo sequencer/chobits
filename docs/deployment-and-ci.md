@@ -14,13 +14,13 @@ nix build .#chobits-site-package .#chobits-worker-package
 | Role | Package | `niks3` release pin | Contents |
 | --- | --- | --- | --- |
 | Site | `chobits-site-package` (`chobits`) | `chobits-site-package` | `chobits`, `chobits-directory`, and `$out/share/chobits/studio` SPA (`bin/chobits` is wrapped with `--set-default CHOBITS_STUDIO_DIST "$out/share/chobits/studio"`) |
-| Worker | `chobits-worker-package` | `chobits-worker-package` | `codex-chan`, `agy-chan`, `omp-chan` (`chobits-workers`) bundled with default `codex`, `agy` (`antigravity-cli`), and `omp` harness CLIs |
+| Worker | `chobits-worker-package` | `chobits-worker-package` | `codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan` (`chobits-workers`) bundled with default `codex`, `agy` (`antigravity-cli`), `omp`, and `claude` harness CLIs |
 
 Both `nixosModules.chobits` and `nixosModules.worker` assign matching UID/GID `974` by default (`chobits` on site hosts, `chobits` when co-located, or `chobits-worker` on standalone worker hosts) so `/var/lib/chobits` and `/var/lib/chobits/workspaces` share consistent ownership.
 
 ### Overriding bundled harnesses on a host
 
-`services.chobits.worker.workersPackage` defaults to `chobits-worker-package`, providing `codex`, `agy`, and `omp` out of the box. To override any harness CLI on the host (for example, to test or pin a newer `codex` build without rebuilding `chobits-worker-package`), set `services.chobits.worker.harnessPackages`:
+`services.chobits.worker.workersPackage` defaults to `chobits-worker-package`, providing `codex`, `agy`, `omp`, and `claude`. To override any harness CLI on the host (for example, to test or pin a newer `codex` build without rebuilding `chobits-worker-package`), set `services.chobits.worker.harnessPackages`:
 
 ```nix
 services.chobits.worker = {
@@ -30,13 +30,18 @@ services.chobits.worker = {
 };
 ```
 
-You can also override the package derivation directly with `chobits-worker-package.override { harnessPackages = [ ... ]; }` or set per-harness paths in `/etc/chobits/config.json` (`worker.codex.bin`, `worker.agy.bin`, `worker.omp.bin`).
+You can also override the package derivation directly with `chobits-worker-package.override { harnessPackages = [ ... ]; }` or set per-harness paths in `/etc/chobits/config.json` (`worker.codex.binary`, `worker.agy.binary`, `worker.omp.binary`, `worker.claude.binary`).
 
 ## Worker configuration and startup
 
-When `services.chobits.worker.instances` is left empty (`[ ]`), `chobits-worker@.service` is installed without auto-starting an adapter so operators can authenticate first (`runuser -u chobits-worker -- <codex|agy|omp> login` or via Studio's Account Pool Web PTY after starting `systemctl start chobits-worker@<codex|agy|omp>`).
+With `services.chobits.worker.instances = [ ]`, the module installs
+`chobits-worker@.service` without starting an adapter. Start the desired
+instance, for example `systemctl start chobits-worker@claude`, and configure
+its credentials in Studio's account pool. Instance names are harnesses.
+The [v3 agent catalog](worker-spec.md#45-discovering-and-requesting-agents)
+describes how agents select models and reasoning effort within a harness.
 
-Each worker adapter (`codex-chan`, `agy-chan`, `omp-chan`) discovers JSON configuration in the same order as `chobits`:
+Each worker adapter (`codex-chan`, `agy-chan`, `omp-chan`, and `claude-chan`) discovers JSON configuration in the same order as `chobits`:
 
 1. `CHOBITS_CONFIG_FILE`.
 2. XDG configuration (`$XDG_CONFIG_HOME/chobits/config.json` or `~/.config/chobits/config.json`).

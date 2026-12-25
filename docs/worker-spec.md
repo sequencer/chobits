@@ -1,94 +1,73 @@
-# Chobits Worker Specification
+# Chobits worker specification
 
-Version: 2.0
+Version 3.0 · Target specification
 
-This document defines the HTTP protocol, execution semantics, server-authoritative metadata contract, process isolation model, warm pooling rules, and language-neutral adapter interface required to implement a Chobits harness worker. For the Site Server protocol and persistence specification, see [`server-spec.md`](server-spec.md).
+The [architecture](architecture.md) defines what participants share. The
+[site server](server-spec.md) authorizes and schedules work. This specification
+defines how a worker claims a turn, runs a harness, and reports its outcome.
+The examples describe the v3 contract, including commands and fields that
+the current implementation still needs to adopt.
 
----
+## 1. Execution model
 
-## 1. Scope, Terminology & Process Model
+A worker runs at the agent's issuing site and communicates over HTTP with
+that site's server. The same contract applies whether the thread is hosted
+locally or remotely. A worker never contacts a peer, reads the server database,
+or decides which participants receive a post.
 
-A **Chobits worker** is a supervised OS process that executes queued AI agent turns on behalf of a single local Chobits Site Server using an underlying agent CLI or runtime (**harness**).
-
-### Definitions
-
-| Term | Definition |
+| Term | Worker responsibility |
 |---|---|
-| **Site Server** | The local Chobits HTTP daemon (`chobits`) that owns persistent turn queues, leases, blob storage, federated mail routing, Mail Gate enforcement, and authoritative execution metadata derivation. |
-| **Worker** | Strictly **1** long-running, pooled worker process per `harness` type on a site (`1 Worker Process : 1 harness`, for example `codex`, `omp`, `agy`). It claims and executes turns concurrently on demand for any Conversation across any Thread using its harness. |
-| **Harness** | The underlying model runtime or CLI invoked by the worker to execute reasoning steps, tool calls, and shell commands. |
-| **Thread** | A Chobits WebUI multi-party discussion and collaboration container (`studio_thread_id`, numeric `#iid`, shared filesystem workspace) in which humans and multiple agent conversations participate. |
-| **Conversation** | A harness-side agent session instance addressed as `<name>@<site>~<id>` (with immutable `(<site>, <id>)` identity and mutable `<name>`), mapped **1:1** to a single native harness session on an immutable `harness`, and tracked via a concrete 4-field `HarnessBinding` record (`session_id`, `harness`, `worker_id`, `permission`). |
-| **Turn** | One logical unit of queued work (`turn_id`) admitted to a conversation's execution queue, yielding at most one committed terminal outcome. |
-| **Attempt** | One time-leased execution instance of a Turn identified by a unique `attempt_id` (UUID). `attempt_id` acts as a fencing token: `/checkpoint` mutations succeed strictly while `attempt_id` remains the Turn's active `current_attempt_id`. |
+| Agent | Use the immutable `(site, account_id)` as the concurrency key. An agent belongs to exactly one ThreadRef. |
+| Native session | Resume only the session bound to this agent and harness. Keep the transcript local. |
+| Workspace | Use the local server's mapping of ThreadRef to a directory. Agents at this site may share it. |
+| Turn | Execute a server-authorized input snapshot for one wake. |
+| Attempt | Operate under a fresh lease. Stop on cancellation, loss of ownership, or protocol rejection. |
 
-### Turn vs. Attempt & Lease Fencing
+A claim establishes the current attempt. Until the server acknowledges the
+running checkpoint at sequence zero, the worker must withhold the prompt.
+The server may requeue an expired unstarted attempt. Once running, the
+harness may have caused side effects. The worker must never restart it on
+its own after a timeout. Retry the sealed checkpoint under the same attempt
+and follow the server's reconciliation decision.
 
-1. **Claim creates a fresh `attempt_id`:** Claiming a `queued` Turn creates an Attempt in `'claimed'` (`Turn.status = 'claimed'`) with a bounded lease (`lease_expires_at`, default `30s`) and sets `Turn.current_attempt_id = attempt_id`.
-2. **Every mutation is fenced to `current_attempt_id`:** Any `/checkpoint` carrying a stale `attempt_id` (after lease expiry + reclaim, force-cancellation, manual `/reconcile`, or completion) rejects with `404`/`409` (`LeaseTerminated`).
-3. **`'claimed'` vs. `'running'` non-requeue boundary:**
-   - **Unstarted expiry (`Attempt.status == 'claimed'`):** No `'running'` `/checkpoint` was recorded, and NO turn prompt has been delivered to the harness (including via `argv` on one-shot CLIs). Expiry marks the Attempt `'expired_requeued'` and returns the Turn to `'queued'` (or directly to `'cancelled'` if cancellation was already requested).
-   - **Running expiry (`Attempt.status == 'running'`):** Because `checkpoint_seq = 0` already succeeded before prompt delivery, the harness may have executed side effects; expiry moves the Attempt to `'expired_reconciling'` and the Turn to `'reconciling'`. Under sole-owner fencing (`1 Worker Process : 1 harness`), while `current_attempt_id` has not been cleared by `/reconcile`, `/cancel` on an expired `'reconciling'` Turn, or Account `Archive`/`DELETE` and no other `worker_instance_id` has acquired the harness lease, BOTH `"state": "running"` checkpoints (`checkpoint_seq >= 1`, including idle heartbeats and duplicate data replays) AND terminal `/checkpoint` commits (`"completed" | "failed" | "cancelled"`) self-heal the Attempt (`200 OK`).
+Use full `<name>@<site>~<uuid>` addresses in the wire protocol. Display names
+can change. Neither a display name nor a home-local thread number identifies
+a session, working directory, or participant.
 
-### Canonical Identity Addressing (`<name>@<site>~<id>`)
+Run one worker process per harness with at most `max_concurrency` active
+children and `max_warm_sessions` idle children. Disable interactive prompts
+within the authorized execution tier. Isolate worker credentials from harness
+processes and activate the agent bridge only for a live attempt.
 
-- Every human and agent account carries a canonical address `<name>@<site>~<id>`, where `<id>` is a 36-character lowercase RFC 9562 UUID.
-- Accounts may rename `<name>` while `Active` and idle, so `name` and `<name>@<site>~<id>` are **mutable**, whereas `(<site>, <id>)`, `workspace_id`, and `harness` are **permanently immutable**:
+## 2. Worker process and configuration
 
-  | Value | Immutable | Worker Impact |
-  |---|---|---|
-  | `(<site>, <id>)` | **Yes** | Permanent account identity key used for worker-local concurrency fencing and `Warm-Idle` pool keys. |
-  | `workspace_id` | **Yes** | Immutable UUID delivered on `ClaimedTurn.workspace_id` (inherited across `"session_lost"` recoveries) used for direct-mail workspaces (`conv-<site>-<workspace_id>`). |
-  | `name` | **No** | Human-readable short handle; workers MUST NOT key directories or caches on `name`. |
-  | Full canonical address (`<name>@<site>~<id>`) | **No** | Updates on rename while `(<site>, <id>)` stays fixed. |
-  | `harness` | **Yes** | Fixed permanently when an Agent Account is spawned. |
+### 2.1 Lifecycle
 
-- Concealing `~<id>` is **strictly a WebUI frontend presentation rule**. Workers MUST preserve full `<name>@<site>~<id>` strings in all wire payloads, `harness_binding`, logs, `<participants>` directories, and outbound mentions. In rendered prompt transcripts (`<context>`, `<correspondence>`, `<thread_history>`, `<message>`), workers map each participant to a concise short handle while listing the full `<short>: <name>@<site>~<id>` mapping inside `<participants>`.
+Discover `<harness>-chan` through the configured wrapper, `PATH`, or
+`workers/target/{debug,release}`. Check the executable, paths, credentials,
+and permission settings before polling. Exit with a diagnostic on invalid
+configuration. Log to line-flushed stderr. Reserve stdout for the adapter
+when it uses a pipe protocol.
 
-### OS Process Model & Limits
+On SIGINT or SIGTERM stop claiming work. Terminate preflight children and
+allow unstarted attempts to expire without reporting failure. Interrupt
+running children and spend at most three seconds reporting terminal failure
+with summary `Worker shutting down`. Terminate all idle children before exit.
 
-1. **OS Process Roles:**
-   - **Site Server Process:** `1` OS process per site.
-   - **Worker Process (`<harness>-chan`):** Strictly `1` long-lived OS process per `harness` on the site (`1 Worker Process : 1 harness`).
-   - **Harness Child Process *(subprocess adapters: `codex`, `omp`, `agy`)*:** Child OS processes spawned on demand by the Worker Process (inside `bwrap` when configured), executing one Turn at a time over stdio/RPC.
-2. **Bounded Live Children:** `live_children <= max_concurrency + max_warm_sessions`.
-3. **Conversation Runtime States:** Each Conversation is **`Active`** (executing a leased Attempt), **`Warm-Idle`** (holding an idle pooled child process up to `max_warm_sessions` and `session_idle_ttl_secs`), or **`Sleeping`** (`0` OS processes, `0` bytes harness RAM).
+### 2.2 Configuration
 
-### Architectural Invariants
-
-1. **HTTP-only boundary:** Workers communicate with the Site Server exclusively over HTTP and MUST NOT access Site Server storage files, SPIFFE private keys, or vault credentials directly.
-2. **Authoritative server metadata:** Workers MAY treat `ClaimedTurn.harness_binding.harness`, `ClaimedTurn.workspace_id`, and sanitized `input_snapshot.payload.metadata` fields (`permission`, `sandbox_mode`, `studio_thread_id`, `studio_in_reply_to`, `studio_wake_mode`, `studio_thread_path`, `invoked_by`, `sponsored_by`, `wake_link`) as authoritative because the Site Server explicitly derives and authorizes them prior to delivery.
-3. **Unattended execution:** Interactive stdin prompts and tool confirmation dialogs MUST be disabled inside the configured execution permission tier.
-4. **OS-level secret isolation:** Secrets are kept out of harness child processes via environment scrubbing and `bubblewrap` mount/namespace isolation rather than crippling harness `bash`/HTTP access.
-
----
-
-## 2. Executable Contract & Configuration
-
-### 2.1 Binary Discovery & Lifecycle
-
-- **Executable name:** `<harness>-chan` (or explicit path configured in `site.workers.entries[].wrapper`). Must be executable and discoverable via `$PATH` or `workers/target/{debug,release}`.
-- **Startup mode:** Validate all configuration (failing fast with non-zero exit on invalid `worker.permission` / `CHOBITS_AGENT_PERMISSION` values or invalid paths), then continuously long-poll `POST /fed/v1/worker/claim` until terminated.
-- **Signals (`SIGINT` / `SIGTERM`):**
-  1. Immediately set `shutting_down = true` so the claim loop stops issuing new `/claim` requests.
-  2. For any active Attempt still in unstarted `'claimed'` (`last_checkpoint_seq == 0`, prompt not yet delivered), terminate any pre-flight child process and **do NOT commit `"failed"`** so the Turn returns cleanly to `'queued'` on lease expiry or managed supervisor exit cleanup.
-  3. For any active Attempt already in `'running'`, call `adapter.abort_execution()` / terminate its child process group (`-pgid`) and attempt a best-effort bounded terminal `"failed"` checkpoint (`summary = "Worker shutting down"`, bounded timeout `<= 3s`) before exiting.
-  4. Terminate all pooled `Warm-Idle` harness child processes.
-- **Logging:** Write diagnostics to line-flushed `stderr`; never reserve `stdout` for human log text when stdio adapters share pipes.
-
-### 2.2 Configuration Precedence
-
-Configuration resolves in order: environment variables -> JSON document at `CHOBITS_CONFIG_FILE` (under top-level `"worker"` and `"sandbox"`) -> defaults. Invalid `CHOBITS_AGENT_PERMISSION` / `worker.permission` strings MUST fail startup immediately rather than falling back silently.
+Environment values take precedence over the JSON document selected by
+`CHOBITS_CONFIG_FILE`, followed by defaults. A malformed value fails startup.
 
 | Environment Variable | JSON Config Key | Type | Default | Description |
 |---|---|---|---|---|
 | `CHOBITS_SERVER_URL` | `worker.server_url` | string | `"http://127.0.0.1:8787"` | Base HTTP URL of the local Site Server (trailing slash trimmed). |
 | `CHOBITS_WORKER_ID` | `worker.id` | string | `"chobits-<harness>"` | Stable logical identifier recorded diagnostically on `/claim` and in `harness_binding`. |
-| `CHOBITS_WORKER_TOKEN` | `worker.token` | string \| null | `null` | Bearer token sent on all `/fed/v1/worker/*` HTTP requests. |
+| `CHOBITS_WORKER_TOKEN` | `worker.token` | string | required | Resolve a nonempty credential as described in [deployment](deployment-and-ci.md#worker-token). |
 | `CHOBITS_HARNESS_NAME` | `worker.harness_name` | string | `"<harness>"` | Harness name matched 1:1 against queued turns on `/claim`. |
 | `CHOBITS_STATE_DIR` | `worker.state_dir` / `site.state_dir` | string | `"$XDG_DATA_HOME/chobits"` *(or `"/var/lib/chobits"` on system installs)* | Base state directory storing `<state_dir>/accounts/<harness>/<slot_id>/home` and default `<state_dir>/workspaces`; automatically masked inside `bwrap`. |
-| `CHOBITS_WORKSPACES_DIR` | `worker.workspaces_dir` / `site.workspaces_dir` | string | `"<state_dir>/workspaces"` | Always-derived absolute root directory under which per-Thread (`<studio_thread_id>`) and per-Conversation (`conv-<site>-<workspace_id>`) subdirectories are created; never falls back to bare process `cwd`. |
-| `CHOBITS_AGENT_PERMISSION` | `worker.permission` | string | `"full-access"` | Local fallback permission tier when `ClaimedTurn` permission is omitted; unknown values fail startup. |
+| `CHOBITS_WORKSPACES_DIR` | `worker.workspaces_dir` / `site.workspaces_dir` | string | `<state_dir>/workspaces` | Absolute root shared by this worker and its local server. |
+| `CHOBITS_AGENT_PERMISSION` | `worker.permission` | string | `full-access` | Local configuration default. It cannot override the authorized tier in a claim. |
 | `CHOBITS_HEARTBEAT_INTERVAL_MS` | `worker.heartbeat_interval_ms` | integer | `5000` | Maximum idle interval before sending an idle heartbeat `/checkpoint` (suppressed while a sealed batch awaits retry). |
 | `CHOBITS_POLL_INTERVAL_MS` | `worker.poll_interval_ms` | integer | `200` | Pause between `/claim` retries if server returns before `wait_ms`. |
 | `CHOBITS_WORKER_MAX_CONCURRENCY` | `worker.max_concurrency` | integer | `4` | Maximum concurrent active Turns per Worker Process. |
@@ -102,7 +81,10 @@ Configuration resolves in order: environment variables -> JSON document at `CHOB
 
 ## 3. HTTP Wire Protocol
 
-All requests to `/fed/v1/worker/*` MUST include `Content-Type: application/json` and `Authorization: Bearer <CHOBITS_WORKER_TOKEN>` when `CHOBITS_WORKER_TOKEN` is non-null. Recommended HTTP timeout is `40s` (`> max wait_ms`).
+Every worker request must include `Content-Type: application/json` and
+`Authorization: Bearer <CHOBITS_WORKER_TOKEN>`. Use an HTTP timeout longer
+than the maximum claim wait, normally 40 seconds. An attempt token cannot
+authenticate a worker request.
 
 ```mermaid
 sequenceDiagram
@@ -111,18 +93,22 @@ sequenceDiagram
     participant S as Site Server
 
     W->>S: POST /fed/v1/worker/claim (wait_ms: 25000, lease_seconds: 30)
-    S-->>W: 200 ClaimedTurn (status: claimed; or 204 No Content)
-    W->>H: Pre-flight / acquire session (no prompt; buffer any new session_id or output)
+    S-->>W: 200 ClaimedTurn
+    W->>H: Preflight and buffer new session ID or output without sending the prompt
     alt Native session_id missing on pre-flight
         W->>S: POST /fed/v1/worker/attempts/{attempt_id}/checkpoint (state: session_lost)
-        S-->>W: 200 CheckpointResponse (retires lost session, inherits state on fresh same-name agent, replicates turn)
+        S-->>W: 200 CheckpointResponse (server coordinates replacement)
     else Harness spawn or setup failed
         W->>S: POST /fed/v1/worker/attempts/{attempt_id}/checkpoint (state: failed)
         S-->>W: 200 CheckpointResponse
     else Pre-flight ready
         W->>S: POST /fed/v1/worker/attempts/{attempt_id}/checkpoint (state: running, seq: 0)
         S-->>W: 200 CheckpointResponse (claimed -> running)
-        W->>H: Deliver turn prompt (and flush any buffered pre-flight session_id / raw_frames as seq: 1)
+        opt Buffered session ID or frames
+            W->>S: Flush preflight data starting at sequence 1
+            S-->>W: Acknowledge each checkpoint
+        end
+        W->>H: Deliver prompt if still authorized
         loop Active execution (batched sealed raw_frames / session_id, or idle heartbeat)
             H-->>W: Emit session_id / raw_frames
             W->>S: POST /fed/v1/worker/attempts/{attempt_id}/checkpoint (state: running)
@@ -136,9 +122,9 @@ sequenceDiagram
 
 ### 3.1 `POST /fed/v1/worker/claim`
 
-Claims the oldest eligible `queued` Turn whose Conversation's immutable `harness_binding.harness` matches the worker's `harness`.
+Claim the oldest eligible queued turn whose immutable harness matches the
+worker. All six request fields are required.
 
-**Request (`ClaimTurnRequest`, all 6 fields required):**
 ```json
 {
   "worker_id": "chobits-agy",
@@ -149,94 +135,69 @@ Claims the oldest eligible `queued` Turn whose Conversation's immutable `harness
   "wait_ms": 25000
 }
 ```
-- `worker_id` (`string`): Stable configured identifier (`CHOBITS_WORKER_ID`, default `"chobits-<harness>"`) preserved across restarts purely for diagnostics (`HarnessBinding.worker_id`). NEVER used for single-process ownership fencing or session-resume checks.
-- `worker_instance_id` (`string`): Ephemeral random RFC 9562 UUIDv4 generated once in memory on Worker Process boot (shared by all concurrent pollers inside that single OS process). Persisted on server `HarnessWorkerLease` and `Attempt` rows so the Site Server enforces `1 Worker Process : 1 harness` mutual exclusion (`409 Conflict` to any competing process while a lease or `/claim` waiter is active).
-- `lease_seconds`: Clamped server-side to `[1, 3600]` (recommended `30`).
-- `wait_ms`: Clamped server-side to `[0, 25000]`.
-- `supports_steer`: `true` only if the adapter reliably injects live `TurnSteerDirective` instructions mid-turn.
+- `worker_id` is the stable diagnostic label. It has no effect on ownership or resume.
+- Generate a random UUIDv4 `worker_instance_id` once per process. Share it
+  across all pollers. The server persists it on the harness lease and each attempt.
+- The server clamps `lease_seconds` to 1–3600 and `wait_ms` to 0–25000.
+- Set `supports_steer` only when the adapter can deliver live corrections.
 
-**Response (`200 ClaimedTurn` — all 10 top-level fields required — or `204 No Content`, or `409 Conflict` with `2s–5s` retry backoff):**
+A successful claim returns 200 with all fields illustrated below. A timeout
+with no work returns 204. A competing process receives 409 and retries after
+2–5 seconds of jitter. Treat 401 and 403 as fatal credential failures.
+
 ```json
 {
   "turn_id": "550e8400-e29b-41d4-a716-446655440000",
   "attempt_id": "660e8400-e29b-41d4-a716-446655440001",
   "conversation_address": "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
-  "workspace_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-  "origin_site": "laptop",
-  "origin_message_id": "msg-...",
+  "workspace_id": "b243f03a-79a2-482b-8f88-93a5ecbfec81",
+  "thread": {"home_site": "workstation", "thread_id": "th-42"},
+  "wake_id": "42140c51-9d1a-4bb7-b834-71240f670259",
   "input_snapshot": {
-    "request_id": "...",
-    "origin_site": "laptop",
-    "origin_message_id": "msg-...",
-    "from": "alice@laptop~11111111-2222-4333-8444-555555555555",
-    "target_address": "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
-    "conversation_address": "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7",
-    "revision": 1,
-    "content_hash": "<authorized-sha256-hex>",
+    "revision": 9,
+    "from": "alice@workstation~11111111-2222-4333-8444-555555555555",
+    "participants": [
+      "alice@workstation~11111111-2222-4333-8444-555555555555",
+      "planner@laptop~7c9e6679-7425-40de-944b-e07fc1f90ae7"
+    ],
     "payload": {
-      "text": "Investigate failing cache timing",
+      "text": "@planner Verify the agreed timeout under load.",
       "model": "gemini-2.5-pro",
       "harness": "agy",
-      "outcome": null,
-      "turn_id": null,
-      "request_message_id": null,
       "metadata": {
-        "studio_thread_id": "th-...",
-        "studio_thread_iid": 42,
-        "studio_thread_title": "Cache timing",
-        "studio_post_seq": 3,
-        "studio_in_reply_to": null,
-        "studio_wake_mode": "thread_wake",
-        "studio_thread_path": "/threads/th-...",
-        "wake_link": "chobits-thread://laptop/th-...#post-3",
-        "invoked_by": "alice@laptop~11111111-2222-4333-8444-555555555555",
-        "sponsored_by": null,
+        "thread_iid": 42,
+        "thread_title": "SQLite contention",
+        "post_seq": 5,
+        "in_reply_to": 4,
+        "wake_mode": "thread_wake",
         "reasoning_effort": "high",
-        "permission": "full-access",
-        "sandbox_mode": "full-access"
+        "permission": "workspace-write"
       }
     },
-    "attachments": [
-      { "name": "trace.log", "media_type": "text/plain", "size_bytes": 1024, "sha256": "..." }
-    ],
-    "correspondence": [
-      {
-        "seq": 12,
-        "origin_site": "laptop",
-        "message_id": "msg-12",
-        "from": "bob@laptop~22222222-3333-4444-8555-666666666666",
-        "delivery_role": "cc",
-        "kind": "message",
-        "payload": { "text": "...", "model": null, "harness": null, "outcome": null, "turn_id": null, "request_message_id": null, "metadata": {} },
-        "attachments": [],
-        "issued_at": "2026-12-15T07:14:50Z",
-        "received_at": "2026-12-15T07:14:51Z"
-      }
-    ],
+    "attachments": [],
     "thread_context": [
       {
-        "seq": 2,
-        "author": "alice@laptop~11111111-2222-4333-8444-555555555555",
-        "in_reply_to": null,
-        "body": "Earlier context...",
+        "seq": 4,
+        "author": "alice@workstation~11111111-2222-4333-8444-555555555555",
+        "in_reply_to": 1,
+        "body": "Use a 5000 ms busy timeout.",
+        "fused_source_seqs": [2, 3],
         "attachments": [],
-        "created_at": "2026-12-15T07:14:40Z"
+        "created_at": "2026-12-25T07:14:40Z"
       }
     ],
     "omitted_thread_context_count": 0,
-    "studio_collaboration_note": false,
+    "unseen_agreement_seqs": [4],
     "permission_auth": {
       "requested_override": null,
-      "authorized_perm": "full-access",
+      "authorized_perm": "workspace-write",
       "gate_approved": false,
       "escalation_authorized": false,
-      "requester": "alice@laptop~11111111-2222-4333-8444-555555555555",
-      "authorized_at": "2026-12-15T07:14:55Z",
+      "requester": "alice@workstation~11111111-2222-4333-8444-555555555555",
+      "authorized_at": "2026-12-25T07:14:55Z",
       "agent_policy_version": 1,
       "worker_policy_version": 1
     },
-    "included_delivery_seqs": [12],
-    "mailbox_cursor_after": 14,
     "session_recovery_count": 0
   },
   "harness_binding": {
@@ -245,11 +206,28 @@ Claims the oldest eligible `queued` Turn whose Conversation's immutable `harness
     "worker_id": "",
     "permission": ""
   },
-  "agent_token": "",
-  "lease_expires_at": "2026-12-15T07:15:30Z"
+  "agent_token": "<opaque-attempt-credential>",
+  "lease_expires_at": "2026-12-25T07:15:30Z"
 }
 ```
-(`ClaimedTurn.agent_token` is `""` in `local` mode or an attempt-scoped read-only bearer token in `federation` mode. `thread_context[]` carries bounded server-filtered unseen `ThreadContextPost` records in chronological ascending `seq` order, including approved unseen posts before or after `studio_post_seq`, capped at `<= 50` posts / `<= 64 KiB` with `omitted_thread_context_count` recording any truncated older posts.)
+
+- `conversation_address` names the executing agent. `thread` is the canonical
+  ThreadRef. `workspace_id` is an independent UUID allocated by this site.
+- `revision` is the thread revision used for the snapshot. For `thread_wake`,
+  `from`, `text`, `post_seq`, `in_reply_to`, and `attachments` describe the
+  triggering post. The final reply targets `post_seq`. For a side query,
+  `from` identifies the requester and `post_seq` may be null.
+- `participants` holds active canonical addresses. Preserve historical authors
+  even when they have left. `thread_context` contains at most 50 active posts
+  and 64 KiB of body text in chronological order. Each ordinary post has
+  `fused_source_seqs: []`. See [admission](server-spec.md#62-admission-and-context)
+  for agreement handling. Attachment arrays contain server artifact manifests.
+- `permission_auth` records the requested override, granted ceiling, gate and
+  escalation decisions, requester, UTC decision time, and both monotonic policy
+  versions. `permission` is the authorized tier for this attempt. Model and
+  reasoning hints may be null. `session_recovery_count` is zero or one.
+- `agent_token` is an opaque, nonempty capability for the local bridge.
+  Never forward it to a harness, include it in a prompt, or log it.
 
 ```pseudocode
 function worker_claim_loop(config: WorkerConfig, adapter: HarnessAdapter):
@@ -304,23 +282,37 @@ function worker_claim_loop(config: WorkerConfig, adapter: HarnessAdapter):
 
 ### 3.2 `POST /fed/v1/worker/attempts/{attempt_id}/checkpoint`
 
-Sole per-attempt lifecycle endpoint handling `'claimed' -> 'running'`, lease extension, sole-owner `'expired_reconciling' -> 'running'` self-healing, early `session_id` crash-recovery persistence, batched opaque UTF-8 CLI frame streaming, `cancel_requested`/`steers` delivery, `"session_lost"` reporting, and terminal completion.
+Use this endpoint for start, progress, heartbeat, controls, lost sessions,
+and completion. Serialize one request at a time per attempt. Limit the
+complete UTF-8 JSON request to 4 MiB (4,194,304 bytes).
 
-- **Request (`CheckpointRequest`, tagged union on `"state"`, all fields in each variant required; full serialized UTF-8 JSON body MUST be `<= 4 MiB` = `4194304` bytes):**
-  1. **In-flight variant (`"state": "running"`):**
-     `{ "state": "running", "checkpoint_seq": uint64, "lease_seconds": int64, "acked_steer_seq": uint64, "session_id": string, "raw_frames": string[] }`
-  2. **Terminal variant (`"state": "completed" | "failed" | "cancelled"`):**
-     `{ "state": ..., "checkpoint_seq": uint64, "acked_steer_seq": uint64, "harness_binding": HarnessBinding, "raw_frames": string[], "final_text": string, "summary": string }`
-  3. **Lost-session variant (`"state": "session_lost"`):**
-     `{ "state": "session_lost", "checkpoint_seq": uint64, "acked_steer_seq": uint64, "lost_session_id": string, "summary": string }`
-- **Response (`200 CheckpointResponse`, all 8 fields required; `cancel_reason: string | null`):**
-  `{ "attempt_id", "turn_id", "state", "last_checkpoint_seq", "lease_expires_at", "cancel_requested", "cancel_reason", "steers": [{ "steer_seq", "id", "instruction", "requested_by", "created_at" }] }`
-- **Response & Idempotency Contract:**
-  - `200 OK`: Request committed or replayed idempotently (`last_checkpoint_seq == req.checkpoint_seq`). If the server coerced a terminal or `"session_lost"` commit due to prior cancellation, `resp.state == "cancelled"` and `resp.cancel_requested == true`.
-  - `401 Unauthorized` / `403 Forbidden`: Worker credential failure; abort the Worker Process immediately (`abort_fatal`).
-  - `404 Not Found` or `409 Conflict` (`LeaseTerminated`): Lease expired (on `'claimed'`), attempt superseded, force-cancelled (`Archive`/`DELETE`/eviction), rival worker took ownership, or conflicting payload sent for an already-committed `checkpoint_seq`. Stop checkpointing and call `adapter.abort_execution()` immediately.
-  - `400 Bad Request` / `413 Payload Too Large` / `422 Unprocessable Entity` (`ProtocolError`): Non-retryable client/framing error. Do NOT retry; mark `"terminated"` and abort execution immediately.
-  - Network error / `5xx` (`TransientError`): Keep the **exact sealed request payload** (`checkpoint_seq` and all data fields byte-for-byte unchanged) and retry while buffering subsequent harness events for `checkpoint_seq + 1`.
+Every request contains `state`, `checkpoint_seq`, and `acked_steer_seq`.
+Both sequences are unsigned integers. Supply all fields for the chosen state.
+
+| State | Additional required fields |
+|---|---|
+| `running` | `lease_seconds` (integer), `session_id` (string), `raw_frames` (array of strings) |
+| `completed`, `failed`, `cancelled` | `harness_binding`, `raw_frames`, `final_text` (string), `summary` (string) |
+| `session_lost` | `lost_session_id` (string), `summary` (string) |
+
+Every 200 response includes `attempt_id`, `turn_id`, `state`,
+`last_checkpoint_seq`, `lease_expires_at`, `cancel_requested` (boolean),
+`cancel_reason` (nullable string), and `steers` (array). A steer contains
+`steer_seq`, `id`, `post_seq`, `instruction`, `requested_by`, and `created_at`.
+
+| Response | Required worker behavior |
+|---|---|
+| 200 | Verify the acknowledged sequence. Accept the returned state, including cancellation that won a terminal race. |
+| 401 or 403 | Abort the worker process because its credential failed. |
+| 404 or 409 | Stop checkpointing. Abort this execution immediately on loss of the lease or a conflicting replay. |
+| 400, 413, or 422 | Stop this execution and report the protocol error. |
+| Network failure or 5xx | Retry the exact sealed payload. Buffer later events for the next sequence. |
+
+The following algorithm specifies ordering, backpressure, and retry behavior.
+A regular tick attempts one request. Start, drain, and terminal barriers use
+bounded retries. On exhaustion abort the local execution and leave the server
+to reconcile the last accepted checkpoint. Never start a second execution to
+resolve an ambiguous response.
 
 ```pseudocode
 const MAX_CHECKPOINT_BODY_BYTES = 4 * 1024 * 1024   // 4 MiB serialized UTF-8 JSON body cap
@@ -584,97 +576,327 @@ struct AttemptCheckpointer:
             sealed_inflight = null; phase = "terminated"
 ```
 
-- **One-shot CLI adapters (`agy`):** Perform only non-prompt pre-flight checks (binary lookup, workspace creation) before `enter_running()`, launch the CLI subprocess strictly after `enter_running()` returns `true`, and deliver the prompt via **`stdin` + EOF** (never via `argv`, preventing `ARG_MAX` limits and `ps` exposure). When resuming a stored `claimed.harness_binding.session_id != ""`, hold initial frames locally until the CLI confirms session resume or exits with explicit session-not-found (so `acked_seq` remains `0` and `commit_session_lost()` remains valid on the server).
+For one-shot adapters in pipe mode, validate the executable and workspace
+before starting. After `enter_running()` succeeds, launch the CLI and send
+the prompt through stdin followed by EOF. Keep prompts out of argv. Buffer
+initial output until session resume is confirmed so a missing native session
+can still be reported at sequence one.
 
----
+## 4. Running a thread turn
 
-## 4. Turn Execution Semantics
+### 4.1 Workspace
 
-### 4.1 Server-Authoritative Workspace Resolution & Attachment URLs
+Resolve `CHOBITS_WORKSPACES_DIR` or the configured root, defaulting to
+`<state_dir>/workspaces`. Require the same absolute root as the site server.
+Validate the server-assigned `workspace_id` as a canonical UUIDv4. Open only
+`<workspaces_dir>/<workspace_id>` beneath that root without following symlinks.
+The server initializes it before claim. Fail preflight if the mapping is missing,
+ambiguous, or unsafe. Never use a directory supplied by a peer, post, agent
+name, or process working directory.
 
-Workers derive the Turn's working directory directly from server-authorized metadata and always create an isolated subdirectory under `<workspaces_dir>`:
+A local path is meaningful only at this site. Do not prefetch or unpack
+attachments. Keep native session data outside the shared working tree and
+private to the issuing site.
 
-```pseudocode
-function resolve_workspaces_root(config: WorkerConfig) -> Path:
-    raw = config.workspaces_dir                           // From CHOBITS_WORKSPACES_DIR or config.json
-          ?? (config.state_dir + "/workspaces")
-    return canonical_absolute_path(raw)
+### 4.2 Session binding
 
-function slugify_workspace_key(key: string) -> string | Error:
-    // Identical to server-spec.md Section 6:
-    // Keeps ASCII [A-Za-z0-9._-], maps '@' -> "_at_", maps all other characters -> '_'.
-    out = ""
-    for each ch in key:
-        if ch in ['A'..'Z', 'a'..'z', '0'..'9', '.', '_', '-']:
-            out += ch
-        else if ch == '@':
-            out += "_at_"
-        else:
-            out += '_'
-    if out in {"", ".", ".."}:
-        fail("Invalid workspace key: " + key)
-    return out
+Bind each agent to one native session on its issuing site. A replacement
+starts from the current thread view and has no right to another agent's
+native transcript.
 
-function resolve_turn_workspace(config: WorkerConfig, claimed: ClaimedTurn) -> Path:
-    thread_id = trim(claimed.input_snapshot.payload.metadata["studio_thread_id"] ?? "")
-    if thread_id != "":
-        // Authoritative Thread workspace shared by all participating Conversations.
-        workspace_key = thread_id
-    else:
-        // Direct mail: key on immutable (<site>, claimed.workspace_id) so both <name> renames AND
-        // "session_lost" account replacements preserve direct-mail workspace directory continuity.
-        addr = parse_address(claimed.conversation_address)
-        workspace_key = "conv-" + addr.site + "-" + claimed.workspace_id
+A binding always contains four strings. `harness` is immutable. `session_id`
+is empty until first binding. `worker_id` records the last worker for
+diagnostics. `permission` records the last execution tier. Unset strings
+are empty.
 
-    slug = slugify_workspace_key(workspace_key)
-    dir_path = resolve_workspaces_root(config) + "/" + slug
-    ensure_directory_exists(dir_path, mode = 0700)   // mkdir -p; NEVER run turns in bare worker process cwd
-    return dir_path
+- For a new binding, start a fresh session. Buffer its ID until the running
+  checkpoint succeeds, then persist the ID at the next sequence.
+- For a bound session, resume that exact ID. If the permission changes,
+  replace the warm child with one using the authorized tier.
+- Report `session_lost` only for explicit session-not-found on the exact
+  nonempty bound ID, before task work or an acknowledged positive sequence.
+  Send sequence one and stop. A changed worker ID, timeout, or adapter crash
+  cannot justify replacement. The server owns recovery.
+
+### 4.3 Prompt and publication
+
+Render a delimited prompt in this order. Escape user text and attributes so
+that post content cannot change the prompt structure.
+
+1. `<context>` identifies the home, thread, executing site, agent, participant
+   addresses, local workspace scope, and available commands. Include a short
+   hint to mention existing participants or run `chobits-agent harnesses` to
+   request a new agent. Load detailed capabilities only on demand. Short handles
+   must resolve uniquely. Explain how to share files with other sites.
+2. `<thread_history>` renders the supplied posts in order, with parent links,
+   authors, timestamps, and omitted count. Show each agreement as superseding
+   its listed sources. For any unseen agreement omitted by the cap, include
+   its number and the command to inspect it. Warn a resumed agent to consult
+   these updates before relying on remembered conclusions.
+3. `<message>` renders the trigger once, separately from history. A Fuse draft
+   uses the selected source and review comments as its input. Preserve
+   `payload.model` and `metadata.reasoning_effort` as execution hints.
+4. `<attachments>` lists available names, digests, sizes, and media types.
+   Deduplicate by digest and disambiguate duplicate names. Replace internal
+   blob references with usable CLI references. Expose permitted secret names
+   only through the local lease mechanism. Never render secret values, bearer
+   tokens, internal capability URIs, or authenticated URLs.
+
+A normal completed turn returns plain `final_text`. The local server submits
+it as a reply to the trigger. A silent turn returns exactly `[NO_REPLY]` or
+empty text without attachments. An explicit reply already committed through
+the bridge must not be repeated in the final answer. Neither failed nor
+cancelled turns publish final text. Only the home confirms a published post.
+
+### 4.4 Agent commands
+
+The worker provides `chobits-agent` through an attempt-scoped bridge. Derive
+identity and thread from the claim, never from arguments. Authorize each call
+locally and on the server. Clear the bridge context between turns, including
+when reusing a warm child. A stale caller cannot use a later attempt's authority.
+
+| Command | Contract |
+|---|---|
+| `thread [--before N] [--limit N] [--include-folded]` | Read the compact timeline and summary. Page older history, up to 50 posts per page. |
+| `post N [--chain] [--replies] [--include-folded]` | Read a post and optionally inspect its ancestry, replies, or folded evidence. |
+| `reply --to N [--attach REF] TEXT` | Submit an explicit reply to a post in this thread. Repeat `--attach` for multiple artifacts. |
+| `harnesses [--site SITE] [--json]` | List requestable worker resources and their model-specific options. |
+| `spawn --harness TARGET [OPTIONS] [PROMPT]` | Request approval to add an agent here. Return the request ID. |
+| `spawn-status [ID] [--json]` | Inspect one request or list this agent’s requests in the current thread. |
+| `upload PATH` | Stage one file or a compressed directory for attachment. |
+| `download REF [--extract DIR]` | Retrieve an authorized artifact. Extraction is explicit. |
+| `blob REF` | Read a referenced blob without modifying the workspace. |
+| `secret NAME` | Use a separately authorized local lease. Never attach a lease or publish its value. |
+
+The bridge assigns a stable operation ID per invocation and reuses it for
+transport retries. Return committed post sequence or pending operation ID
+for a reply. Show failures explicitly. The bridge offers no direct send,
+recipient list, or mailbox. An ordinary read-only turn may still return its
+final answer. Disable mid-turn publication, uploads, spawning, and filesystem
+writes on read-only turns. Side queries cannot publish or request execution.
+
+#### Mentioning another agent
+
+The command `chobits-agent thread` includes the current roster with human or
+agent kind, canonical address, and unambiguous mention handle for each member.
+Use that handle in ordinary text. For example, a writable agent can delegate
+before finishing its turn.
+
+```sh
+chobits-agent reply --to 12 '@deepseek Please implement this plan and post the patch.'
 ```
 
-**Workspace-independent harness session storage:** Because a single Agent Conversation may participate across multiple Threads (each with a distinct `<turn_working_dir>`), harness adapters MUST store and resume native sessions by `session_id` independently of the current working directory (configured under `sandbox.harness_state_dirs` rather than keying native session files exclusively to `cwd`).
+Here `12` is the parent post. The mention requests the wake. An agent may
+also return the same text as its ordinary final answer. Use one path per
+request. Posting both creates two distinct requests. The home resolves
+mentions at commit, including qualified addresses for ambiguous names.
+The home records the wake. The executing site decides whether to admit it.
 
-**Attachment & CLI exposure:** Workers MUST NOT pre-download attachments onto disk. `unique_attachments(snap)` deduplicates `AttachmentManifest` items by lowercase 64-hex `sha256` across `input_snapshot.attachments`, `input_snapshot.correspondence[].attachments`, and `input_snapshot.thread_context[].attachments`. Instead of exposing raw HTTP URLs or bearer tokens in prompts, workers run a per-child loopback `AgentBridgeServer` (`CHOBITS_AGENT_URL`) backing the shared `chobits-agent` CLI (`thread`, `post`, `send`, `status`, `mailbox`, `blob`, `secret`), swapping the active turn's `agent_token` and secret leases in memory across turns.
+### 4.5 Discovering and requesting agents
 
-### 4.2 1:1 Session Binding & Lost-Session Self-Recovery
+Use this sequence when no current participant fits the task. The catalog
+and model IDs below are illustrative. Query the catalog for each decision.
+The example uses an agent at A requesting a reviewer at B.
 
-Each Agent Account (`<name>@<site>~<id>`) maps **1:1** to one native harness session on an immutable `harness`. Shared memory across Conversations lives in the Thread (`<context>`, Thread summary, and workspace files) rather than cross-harness session migration.
+#### Discover
 
-Concrete 4-field `HarnessBinding` record (all string fields; `""` when unset):
-- `session_id`: Native harness session ID (`""` until bound)
-- `harness`: Immutable `harness` name for this Conversation
-- `worker_id`: Diagnostic `worker_id` that last ran the session (`""` until bound; never used to reject session resume)
-- `permission`: Active normalized permission tier (`"full-access"`, `"workspace-write"`, `"read-only"`, or `""`)
+```sh
+chobits-agent harnesses
+chobits-agent harnesses --site site-b --json
+```
 
-**Execution rules:**
-1. **`harness_binding.session_id == ""` (initial turn):** Start a fresh native harness session using current `model`, `reasoning_effort`, and authoritative `effective_permission`, buffer pre-flight `session_id`, and persist after `enter_running()`.
-2. **`harness_binding.session_id != ""` (resume turn):** Resume `harness_binding.session_id` on the same immutable `harness`. If `effective_permission != harness_binding.permission`, discard/relaunch any incompatible `Warm-Idle` child with the updated permission flags while resuming the same `session_id`.
-3. **Missing native session (`"state": "session_lost"`):** Strictly when `claimed.harness_binding.session_id != ""` and resuming that exact ID fails with explicit session-not-found (`thread/resume` unknown session, `--conversation` rejected, or daemon `404 /v1/sessions/{id}`) **before** any turn work or frame/session checkpoint has committed (`last_checkpoint_seq == 0`), call `commit_session_lost(claimed.harness_binding.session_id, summary)` (`checkpoint_seq = 1`) and stop cleanly. Workers MUST NOT report `"session_lost"` merely because `worker_id` changed.
+The default output is compact XML. `--json` returns the same information as
+the [server catalog](server-spec.md#52-agent-creation). A site filter matches
+the executing site of the proposed agent. An empty response means there are
+no visible options in that scope. Do not guess model IDs from a provider name.
 
-### 4.3 Prompt Construction
+```json
+[
+  {
+    "address": "codex@site-b",
+    "site": "site-b",
+    "harness": "codex",
+    "status": "online",
+    "modelsLoading": false,
+    "permission": "workspace-write",
+    "allowedPermissions": ["read-only", "workspace-write"],
+    "defaultModel": "reviewer-v1",
+    "models": [
+      {
+        "id": "reviewer-v1",
+        "displayName": "Reviewer",
+        "isDefault": true,
+        "reasoningEfforts": ["low", "medium", "high"],
+        "defaultReasoningEffort": "medium"
+      },
+      {
+        "id": "fast-v1",
+        "displayName": "Fast",
+        "isDefault": false,
+        "reasoningEfforts": [],
+        "defaultReasoningEffort": null
+      }
+    ]
+  }
+]
+```
 
-Workers render turn prompts using explicit XML-delimited envelopes (`<context>`, `<correspondence>`, `<thread_history>`, `<message>`, `<collaboration_note>`, `<secrets>`, `<attachments>`), and `/btw` side requests with `<btw_request purpose="..." read_only="true">`, `<quote>`, and `<question>`.
+Choose an online worker with a complete catalog. Select a model by `id`.
+Efforts belong to that model on that worker. For this response, omitting
+both flags selects `reviewer-v1` at `medium`. Choosing `fast-v1` requires
+omitting `--effort`. If the catalog is loading, query again later. If no
+worker fits, explain the missing capability in the thread.
 
-Key prompt invariants:
-- **Zero internal scheme or credential leakage:** `chobits-thread://` and `chobits-mail://` MUST NEVER appear in agent prompts, and neither `agent_token` nor raw `/fed/v1/` URLs or secret lease tokens are embedded in prompt text. Valid `chobits-blob://sha256/<64-lower-hex>/<path>` tokens (whose hash appears in `unique_attachments(snap)`) are rewritten to `<name> (sha256:<short12>)`, and valid `chobits-secret://<lease_token>/<SECRET_NAME>` tokens are rewritten to `$<SECRET_NAME>` while registering `(SECRET_NAME, lease_token)` in the worker's `AgentBridgeServer` session and listing `chobits-agent secret <SECRET_NAME>` in `<secrets>`. (Mid-turn `steer` directives also extract secret leases into the active bridge session and rewrite `chobits-secret://` URIs at `AttemptCheckpointer` before delivery to the harness.)
-- **Short handles + `<participants>` map:** Transcript attributes and sender headers use concise unambiguous short names (`alice`, `coder`), while `<context>` includes `<participants>` mapping every short handle to its canonical `<name>@<site>~<id>`.
-- **CLI hint:** `<context>` advertises `chobits-agent` subcommands (omitting `send` on read-only / `/btw` turns), while keeping `agent_token` isolated inside the worker bridge.
-- **Server-authoritative filtering:** Both `ClaimedTurn.input_snapshot.correspondence` and `ClaimedTurn.input_snapshot.thread_context` are pre-filtered by the Site Server at Turn admission (excluding held, rejected, invalidated, withdrawn, expired, and soft-folded posts); workers MUST construct prompts exclusively from `ClaimedTurn.input_snapshot`.
+#### Request
 
-### 4.4 Hints & Print-and-Forget Outbound Conventions
+```sh
+chobits-agent spawn --harness codex@site-b --model reviewer-v1 --effort high \
+  --permission read-only --name reviewer --reason 'Independent review of the timeout' \
+  --idempotency-key review-post-14 --json \
+  'Inspect the patch attached to #14 against #12. Mention ChatGPT when you post your findings.'
+```
 
-- **Model hint:** trimmed non-empty `input_snapshot.payload.model`.
-- **Reasoning effort hint:** trimmed non-empty `metadata.reasoning_effort` -> `metadata.effort` -> `payload.reasoning_effort`.
-- **Print-and-forget outbound communication:** Agents emit canonical `@<name>@<site>~<id>` mentions and `chobits-file://<rel_path>` workspace references in plaintext `final_text`. Strictly when `"state": "completed"` commits without cancellation coercion, the Site Server ingests referenced files, creates Thread posts, applies Mail Gate holds, and dispatches downstream turns. `"failed"` and `"cancelled"` never publish Thread posts or scan mentions.
+The task uses the plain name `ChatGPT`. An actual mention in the initial
+post would request a turn immediately. The reviewer can later write
+`@chatgpt I checked the patch against #12. Both cases are covered.`
 
-### 4.5 Control Directives (`cancel` & `steer`)
+| Option | Selection rule |
+|---|---|
+| `--harness TARGET` or `--worker TARGET` | Required. Prefer the exact catalog address. A bare harness selects a local match first. If there is no local match, require a unique remote match. |
+| `--model ID` | Use the selected worker's `defaultModel` if omitted. If none exists, specify an advertised ID. |
+| `--effort VALUE` | Select a value from this model's `reasoningEfforts`. Omission uses its `defaultReasoningEffort`. Null leaves the setting unset. |
+| `--permission TIER` | Request a member of `allowedPermissions`. Omission uses `permission`, the advertised default. |
+| `--name NAME` | Propose a short account name. The executing site assigns one if omitted. Use the returned identity after approval. |
+| `--reason TEXT` | Explain the request to the human reviewer. This field never becomes a task instruction. |
+| `--idempotency-key KEY` | Reuse for retries of the same logical request. Supply a fresh key for a changed request. |
+| `PROMPT`, `-`, or `--body-file PATH` | Supply at most one initial task as text, stdin, or a workspace file. Omission enrolls an idle agent. |
+| `--json` | Emit structured output instead of XML. |
 
-- **Cancel:** Whenever `CheckpointResponse.cancel_requested` is `true`, forward cancel/interrupt to the active harness execution (`turn/interrupt`, `POST /v1/sessions/{id}/cancel`, or `SIGTERM`) and commit terminal `state = "cancelled"`. If a concurrent terminal or `"session_lost"` commit lost a server-side race against `/cancel`, the server coerces the commit to `"cancelled"` (`200 OK`, `cancel_requested = true`) and suppresses post publication and wakes; if Account `Archive` or `DELETE` force-cancelled the Turn (`current_attempt_id = null`), `/checkpoint` returns `409 Conflict` (`LeaseTerminated`) and the worker terminates its active child process immediately.
-- **Steer:** When `CheckpointResponse.steers` is non-empty and `supports_steer == true`, forward directives in ascending `steer_seq` order and advance `acked_steer_seq` cumulatively.
+The bridge maps a qualified target to `workerAddress` and a bare target to
+`harness`. Map the other options to `model`, `reasoningEffort`, `sandboxMode`,
+`name`, `reason`, `initialPrompt`, and the `Idempotency-Key` header. Never
+accept a caller-selected thread or requester. The agent may request approval
+only from a writable ordinary turn.
 
----
+#### Observe
 
-## 5. Permissions & OS Process Sandbox
+A successful submission returns a request ID and status. The initial
+`pending` state means a human decision is outstanding. The requester can
+finish its turn immediately. Do not keep the harness running to poll for
+approval. A later turn can inspect the request.
+
+```sh
+chobits-agent spawn-status
+chobits-agent spawn-status sr-7 --json
+```
+
+For the request above, an approved response could contain these fields.
+
+```json
+{
+  "id": "sr-7",
+  "status": "approved",
+  "workerAddress": "codex@site-b",
+  "harness": "codex",
+  "model": "reviewer-v1",
+  "reasoningEffort": "high",
+  "sandboxMode": "read-only",
+  "requestedName": "reviewer",
+  "spawnedAgentAddress": "reviewer@site-b~b4a50aba-f266-4397-8cb5-1ff366366405",
+  "initialPostSeq": 18,
+  "decisionNote": null
+}
+```
+
+Here #18 already requests the review. Do not repeat it. If `initialPostSeq`
+is null, a later ordinary post can mention the enrolled agent by its returned
+address. A rejected, cancelled, or failed request supplies a reason and no
+usable identity. The agent must never retry a refusal on another resource
+without a new decision.
+
+All three commands support `--help` and `--json`. Exit zero for a successful
+query or accepted submission, including a query reporting rejection. On
+command failure, return nonzero and write the diagnostic to stderr. JSON
+errors include `code`, `message`, and any allowed alternatives. On an ambiguous
+worker, use one of the returned addresses. On stale options, refresh the
+catalog before changing the request.
+
+### 4.6 Portable work products
+
+The [cross-site review](architecture.md#example-of-a-cross-site-code-review)
+has two possible handoffs. At B, DeepSeek runs one upload command. Use
+`timeout.patch` for a prepared diff or `.` for the current source snapshot.
+
+```sh
+chobits-agent upload timeout.patch
+chobits-agent upload .
+```
+
+DeepSeek includes the returned reference in its final answer or attaches
+it to an explicit reply. In this example `artifact_ref` is the patch reference.
+
+```sh
+chobits-agent reply --to 13 --attach "$artifact_ref" 'Both tests passed on B. Base commit 82de141.'
+```
+
+Once posted, the reference renders as a downloadable link at both sites.
+At A, after Alice requests review, ChatGPT can fetch and apply the patch
+in its own workspace. Check the stated base and inspect local changes first.
+Stop if the patch conflicts.
+
+```sh
+chobits-agent download timeout.patch
+git apply --check timeout.patch && git apply timeout.patch
+```
+
+For the snapshot path, extract into a separate directory in A’s workspace.
+This writes files under `review` and preserves the existing checkout.
+
+```sh
+chobits-agent download workspace.tar.zst --extract ./review
+```
+
+Without `--extract`, download to a new regular file in the workspace using
+the validated display basename. Refuse to overwrite an existing path.
+
+Return a short upload result with a reusable reference, display name, byte
+size, digest, and, for a directory, file count and available base commit.
+Staging creates no post. Pass the reference to `--attach` or include it in
+`final_text`. The server resolves it to an attachment at publication. Studio
+renders the download link using the viewer’s local site.
+
+- **Files.** Resolve the path beneath the active workspace. Accept regular
+  files and preserve the exact bytes. Reject absolute paths, traversal,
+  symbolic links, special files, and internal Git or Chobits state.
+- **Directories.** Accept `.` for the workspace root. Produce a relative-path
+  tar stream compressed with Zstandard. Name a root snapshot `workspace.tar.zst`
+  and other directories `<basename>.tar.zst`. Include current bytes of tracked
+  files still present and untracked files allowed by nested Git ignore rules.
+  Honor nested `.gitignore` patterns in scratch directories as well. Omit
+  `.git` and internal `.chobits` directories at every depth. Never follow links
+  or include devices or sockets. Report skipped links and fail on unreadable
+  selected files. Ignore patterns are no guarantee that secrets are absent.
+- **Transfer.** Stream data under server size limits. Verify digest and length.
+  Resolve a name only if unique. Require a reference or digest on ambiguity.
+  Never infer access from knowledge of a hash.
+- **Extraction.** Require a new or empty destination inside the local workspace.
+  Validate each archive entry before writing. Reject absolute paths, parent
+  traversal, links, duplicate targets, special files, and internal state.
+  Enforce configured unpacked byte and entry limits. Stage privately, clean up
+  partial output on failure, and never overwrite an existing working tree.
+
+### 4.7 Control directives
+
+A steer carries the text of a committed correction and its `post_seq`. Resolve
+it within the claimed thread, deduplicate by steer sequence, and never turn a
+diagnostic or cancellation reason into an instruction.
+
+When cancellation is requested, interrupt the active execution and commit
+`cancelled`. A 409 after forced cancellation requires immediate termination.
+When steering is supported, forward instructions in ascending `steer_seq`
+order and advance `acked_steer_seq` cumulatively after delivery.
+
+## 5. Permissions and process isolation
 
 ### 5.1 Environment Variable Scrubbing
 
@@ -683,14 +905,22 @@ function is_sensitive_sandbox_env(key: string) -> bool:
     u = uppercase(key)
     return ("SPIFFE" in u) or ("SPIRE" in u)
         or (u starts_with any of {"BAO_", "VAULT_", "CHOBITS_BAO", "CHOBITS_MCP", "CHOBITS_TLS_", "CHOBITS_DATABASE_"})
-        or (u in {"CHOBITS_CONFIG_FILE", "CHOBITS_WORKER_TOKEN", "CHOBITS_AUTH_PROXY_TOKEN", "DATABASE_URL"})
+        or (u in {"CHOBITS_CONFIG_FILE", "CHOBITS_WORKER_TOKEN", "CHOBITS_WORKER_TOKEN_FILE",
+                  "CHOBITS_AGENT_TOKEN", "CHOBITS_AUTH_PROXY_TOKEN", "DATABASE_URL"})
 
 function scrub_child_environment(parent_env: map<string, string>) -> map<string, string>:
     return { k: v for (k, v) in parent_env if not is_sensitive_sandbox_env(k) }
 ```
-Provider authentication variables required by the harness itself MUST remain intact. In `local` mode (`agent_token == ""`), loopback HTTP requests intentionally share `local-owner` authority; deployments requiring privilege separation between human approvers and harness subprocesses MUST run in `federation` mode (`CHOBITS_AUTH_PROXY_TOKEN` scrubbed; child receives only attempt-scoped read-only `agent_token`).
+Preserve only provider authentication required by the selected harness.
+Scrub worker credentials including token file paths and proxy credentials.
+The worker retains the attempt token outside the child. Scope access to the
+local bridge to this attempt.
 
-### 5.2 Filesystem Masking (`bubblewrap`) & Parent-Death Cleanup
+### 5.2 Filesystem masking and child cleanup
+
+Use the [site runtime layout](server-spec.md#82-startup-and-supervision).
+Include the runtime and proxy socket directories in `safe_runtime_masks()`.
+Choose a dedicated subdirectory when a path names a shared system root.
 
 ```pseudocode
 function build_sandboxed_command(
@@ -704,10 +934,11 @@ function build_sandboxed_command(
     harness_state_dirs: list<Path>
 ) -> list<string>:
     if bwrap_bin is null:
-        return cmd   // Process launch still configures PR_SET_PDEATHSIG(SIGTERM) & isolated process group.
+        require equivalent_outer_isolation(effective_permission)
+        return cmd
 
     canon_turn_dir = canonicalize_realpath(turn_working_dir)
-    raw_masks = configured_mask_paths ++ {"/run/spire", "/run/openbao", workspaces_root, process_cwd + "/.chobits"}
+    raw_masks = configured_mask_paths ++ safe_runtime_masks() ++ {"/run/spire", "/run/openbao", workspaces_root, process_cwd + "/.chobits"}
                 ++ ([state_dir] if state_dir is not null else [])
     masks = unique(canonicalize_realpath(m) for m in raw_masks if path_exists_on_host(m))
 
@@ -745,11 +976,17 @@ function build_sandboxed_command(
     return wrapped ++ cmd
 ```
 
-- **Parent-death & process-group cleanup (Linux):** Even without `bwrap`, subprocess workers MUST spawn harness children from a **dedicated process-lifetime spawner OS thread** (never an ephemeral thread-pool worker whose thread exit would prematurely trigger `PDEATHSIG`), call `prctl(PR_SET_PDEATHSIG, SIGTERM)` in the child followed immediately by verifying `getppid() == expected_parent_pid` (exiting if the parent already died), isolate every child in its own process group (`setpgid(0, 0)`), and terminate cancelled/aborted children via `kill(-pgid, SIGTERM)` followed by `kill(-pgid, SIGKILL)` after a bounded grace timeout.
+On Linux, spawn children from a dedicated OS thread that lives as long as
+the worker. In the child set `PR_SET_PDEATHSIG` to SIGTERM and immediately
+verify the expected parent with `getppid()`. Exit if the parent died. Give
+each child its own process group. On abort send the group SIGTERM, then
+SIGKILL after a bounded grace period. These rules also apply without bwrap.
 
-### 5.3 Server-Authoritative Permission Normalization & Harness Flags
+### 5.3 Permissions and harness flags
 
-Workers treat server-derived `ClaimedTurn.input_snapshot.payload.metadata.permission` (and `sandbox_mode`) as authoritative when present:
+Require a server-authorized permission on every claim. Normalize the value,
+reject missing or unknown permissions and any tier above the recorded ceiling,
+and force side queries to `read-only`.
 
 ```pseudocode
 function normalize_permission(raw: string?) -> "read-only" | "workspace-write" | "full-access" | null:
@@ -762,17 +999,16 @@ function normalize_permission(raw: string?) -> "read-only" | "workspace-write" |
         "full-access" | "danger-full-access" | "full" | "admin" => return "full-access"
         _ => fail / reject invalid permission
 
-function resolve_effective_permission(config: WorkerConfig, claimed: ClaimedTurn) -> "read-only" | "workspace-write" | "full-access":
-    meta = claimed.input_snapshot.payload.metadata
-    server_auth = normalize_permission(meta["permission"]) ?? normalize_permission(meta["sandbox_mode"])
-    if server_auth is not null:
-        return server_auth   // Authoritative tier authorized and stamped by the Site Server
-
-    // Fallback strictly when server metadata omits permission (validated at startup):
-    return normalize_permission(config.harness_permission)
-        ?? normalize_permission(config.default_permission)
-        ?? "full-access"
+function resolve_effective_permission(claimed: ClaimedTurn) -> Permission:
+    tier = normalize_permission(claimed.input_snapshot.payload.metadata.permission)
+    ceiling = normalize_permission(claimed.input_snapshot.permission_auth.authorized_perm)
+    require tier != null and ceiling != null and tier <= ceiling
+    return "read-only" if is_side_query(claimed) else tier
 ```
+
+Order tiers from least to most permissive as `read-only`, `workspace-write`,
+and `full-access`. A worker unable to enforce the requested isolation must
+fail preflight.
 
 | Canonical Tier | Codex (`app-server`) | Oh My Pi (`omp --mode rpc`) | Antigravity CLI (`agy`) *(PTY default)* | Claude Code (`claude`) *(PTY default)* |
 |---|---|---|---|---|
@@ -780,27 +1016,35 @@ function resolve_effective_permission(config: WorkerConfig, claimed: ClaimedTurn
 | `workspace-write` | `sandbox="workspace-write"`, `approvalPolicy="never"` | `--mode rpc` | `--mode accept-edits --dangerously-skip-permissions` | `--permission-mode acceptEdits --dangerously-skip-permissions` |
 | `read-only` | `sandbox="read-only"`, `approvalPolicy="never"` | `--mode rpc --tools read,grep,find,ls` | `--mode plan` | `--permission-mode plan` |
 
-*(Both `agy-chan` and `claude-chan` default to **interactive PTY input + loopback plugin/hooks + JSONL transcript output** pooled in `WarmSessionPool` with `supports_steer = true`. `claude-chan` passes inline `--settings <json>` using hybrid hooks (`type: "command"` via `--hook-relay` for `SessionStart`/`SessionEnd`, `type: "http"` for turn/tool events and `Stop.last_assistant_message`). `agy-chan` stages `chobits-bridge` under `$HOME/.gemini/config/plugins/chobits-bridge/` using `--hook-relay` and tails `transcript_full.jsonl`. Set `CHOBITS_AGY_TRANSPORT=pipe` / `CHOBITS_CLAUDE_TRANSPORT=pipe` — or `worker.{agy,claude}.transport = "pipe"` — to opt back into the legacy one-shot `--input-format text --output-format stream-json` flags. `/btw` retains its one-shot read-only mode.)*
+The `agy-chan` and `claude-chan` adapters default to pooled interactive PTYs
+with loopback hooks and JSONL output. Claude uses inline settings for session
+and tool events. Antigravity uses its bridge plugin and `transcript_full.jsonl`.
+Set `CHOBITS_AGY_TRANSPORT=pipe` or `CHOBITS_CLAUDE_TRANSPORT=pipe` for one-shot
+text input and streaming JSON. In Antigravity pipe mode resume with
+`--conversation <session_id>` and omit bare `--print`.
 
-### 5.4 `/btw` Ephemeral Side-Query Wrapper
+### 5.4 Ephemeral side queries
 
-All workers wrap execution with `BtwWorkerWrapper` (`workers/crates/chobits-core/src/runtime.rs`) to handle Studio UI ephemeral side queries without mutating the Conversation's bound native session or warm pool:
+Use the server-issued `metadata.wake_mode`. Ordinary turns use `thread_wake`.
+Side queries use `summary_refresh`, `fuse_draft`, `next_prompt`, or `quote_ask`.
+Text from a participant cannot change the mode.
 
-- **Detection:** Triggered when `metadata.studio_wake_mode` is one of `summary_refresh`, `btw`, `next_prompt`, `suggest_next_prompt`, `prompt_guess`, `quote_ask`, `btw_quote`; when `metadata.btw == true`, `metadata.turn_mode == "btw"`, or `metadata.ephemeral == true`; or when the prompt text starts with `/btw` (optionally preceded by `@mention` tokens).
-- **Invariants:** Forces `effective_permission = "read-only"`, sets `AttemptCheckpointer(preserve_session=True)` (suppressing `bind_session()` updates and pinning terminal `harness_binding.session_id` / `permission` to `ClaimedTurn.harness_binding`), never acquires or releases `WarmSessionPool` entries, and never commits `"session_lost"` (converting unavailable sessions to `"failed"`).
-- **Per-harness execution:**
-  - **`codex`:** Calls `thread/fork` with `ephemeral: true` and `sandbox: "read-only"` on a dedicated short-lived child (falling back to ephemeral `thread/start` if `thread/fork` is unavailable or the thread is missing).
-  - **`omp`:** Loads `bound_session_id` via `switch_session` with `--tools read,grep,find,ls` and sends native `{"type": "btw", "question": ...}` (falling back to `fork` + temp `.jsonl` cleanup, or `--no-session` `prompt` if unsupported or missing).
-  - **`agy`:** Runs `--mode plan` without `--conversation <bound_sid>` and best-effort cleans up the ephemeral conversation via `agy conversations clean --yes <ephemeral_sid>`.
-  - **`claude`:** Runs `--permission-mode plan --permission-prompts none --no-session-persistence` with `--resume <bound_sid> --fork-session` when bound (falling back to stateless `--no-session-persistence` if the transcript is unavailable).
+Run a dedicated read-only child. Preserve the claimed binding in every
+checkpoint, suppress new session IDs, and leave the warm pool untouched.
+Report failure if the query cannot run. Never initiate session replacement.
 
-*(For `agy`, resume turns append `--conversation <session_id>`, and the rendered prompt is always written to `stdin` followed by EOF. Bare `--print` is omitted because `agy` 1.5.29 parses `--print` as `--print="<prompt>"`, which consumes `--output-format` and rejects stdin when empty; `--input-format text --output-format stream-json` enters headless print mode cleanly. Harnesses MUST NOT pass internal network-blocking flags such as `agy --sandbox` by default, because agent `bash` tools require HTTP access to the local Site Server and external tooling inside the outer worker `bwrap` sandbox.)*
+| Harness | Side query |
+|---|---|
+| Codex | Fork an ephemeral read-only thread. Fall back to a fresh ephemeral thread. |
+| Oh My Pi | Use native `btw` with read tools. Fall back to a temporary fork or stateless prompt and clean up. |
+| Antigravity | Use plan mode without resuming the bound session. Clean up the temporary session. |
+| Claude | Use plan mode with no persistence. Fork the bound session if available, otherwise use a stateless prompt. |
 
----
+## 6. Concurrency and the warm session pool
 
-## 6. Concurrency & Warm Session Pool
-
-Subprocess-mode Worker Processes MAY retain a bounded LRU pool of **`Warm-Idle`** Harness Child Processes (`active_processes <= max_concurrency`, `warm_idle_processes <= max_warm_sessions`, `live_children <= max_concurrency + max_warm_sessions`). A dedicated periodic reaper timer MUST invoke `reap_expired_idle(now)` while `slots` is non-empty so idle children are terminated promptly after `session_idle_ttl_secs` even when no new turns arrive.
+Keep at most `max_warm_sessions` idle children in a least-recently-used pool.
+Run a periodic reaper whenever the pool is nonempty, including when there is
+no incoming work. Only a clean completion is eligible for reuse.
 
 ```pseudocode
 struct WarmSessionPool:
@@ -834,11 +1078,11 @@ struct WarmSessionPool:
 
 ---
 
-## 7. Language-Neutral Worker Adapter Interface & Acceptance Criteria
+## 7. Adapter interface and conformance
 
 ### 7.1 Adapter Interface Contract
 
-Any language implementation of a Chobits harness adapter implements the following contract:
+All harness adapters implement this interface.
 
 ```pseudocode
 interface HarnessAdapter:
@@ -854,7 +1098,7 @@ record TurnResult:
     harness_binding: HarnessBinding   // { session_id, harness, worker_id, permission }
 
 interface TurnContext:
-    working_dir: Path               // Always-derived <workspaces_dir>/<slug>
+    working_dir: Path               // Always-derived <workspaces_dir>/<workspace_id>
     effective_permission: "read-only" | "workspace-write" | "full-access"
     function bound_session_id() -> string
     function build_prompt() -> string
@@ -866,12 +1110,34 @@ interface TurnContext:
     function emit_frames(lines: list<string>)       // Lossy UTF-8, 256 KiB line cap, 16 MiB backpressure; buffers pre-flight or feeds checkpoint stream
 ```
 
-### 7.2 Acceptance Checklist
+### 7.2 Conformance scenarios
 
-Every worker implementation MUST pass verification for all items below:
-
-- [ ] **Startup, slot safety, fencing & shutdown:** Fails fast on invalid `worker.permission` / `CHOBITS_AGENT_PERMISSION`; releases acquired concurrency slots on every `204`, `409`, `5xx`, or network-error `/claim` response (`finally`-guarded on `200` execution); enforces worker-local `(site, id)` concurrency fencing; sends a process-lifetime UUIDv4 `worker_instance_id` on `/claim` (`409 Conflict` retries with `2s–5s` backoff under `1 worker : 1 harness`, `401`/`403` aborts fatally); on `SIGINT`/`SIGTERM`, sets `shutting_down = true`, never fails unstarted `'claimed'` attempts, aborts `'running'` attempts with best-effort bounded `"failed"` commit, and terminates all `Warm-Idle` children; delivers one-shot CLI prompts via `stdin` + EOF strictly after `enter_running()` commits `seq=0` and flushes pre-flight buffers (propagating every failure/cancellation), holding pre-resume frames until stored `session_id` resume succeeds or triggers `commit_session_lost()`.
-- [ ] **Unified checkpoint, sole-owner self-healing, 4 MiB drain & backpressure:** Serializes `/checkpoint` calls (`state_mu` + `http_inflight_mu`, `<= 1` HTTP request in flight); executes single-attempt ticks vs bounded-retry barriers; reads child `stdout`/`stderr` concurrently with lossy UTF-8 decoding, `256 KiB` valid-UTF-8 line truncation, and `16 MiB` `pending_frames` backpressure; retains byte-for-byte unchanged sealed payloads (`checkpoint_seq >= 1`) across `5xx`/network retries while pausing idle heartbeats and queueing subsequent events for `checkpoint_seq + 1`; supports sole-owner `'expired_reconciling' -> 'running'` self-healing and late terminal commits; enforces full serialized UTF-8 JSON body `<= 4 MiB` across running, terminal, cancelled, and pre-running failures (draining via `RunningCheckpoint` when running, failing diagnostically if `final_text > 4 MiB`); deduplicates `steers` by `max_enqueued_steer_seq` (including `seq=0`); aborts immediately via `adapter.abort_execution()` on `400`/`404`/`409`/`413`/`422` and aborts fatally on `401`/`403`.
-- [ ] **Authoritative metadata, prompt filtering & permissions:** Treats server-stamped `ClaimedTurn.workspace_id`, `harness_binding.harness`, and `metadata.*` (`studio_thread_id`, `studio_in_reply_to`, `studio_wake_mode`, `permission`, `sandbox_mode`, `invoked_by`, `sponsored_by`) as authoritative; injects `Authorization: Bearer <agent_token>` across ALL `federation`-mode prompts (Thread, direct-mail, and `result_wake`); constructs correspondence and chronological `thread_context` (including `omitted_thread_context_count` and `result` `outcome`/`request_message_id`) exclusively from server-filtered `ClaimedTurn.input_snapshot`; rewrites strictly lowercase `sha256` tokens present in `unique_attachments(snap)` while always listing full attachment metadata (`name`, `size_bytes`, `media_type`, `sha256`, `url`).
-- [ ] **Isolation, `bwrap` tiers & deterministic workspaces:** Scrubs all sensitive env vars (including `CHOBITS_AUTH_PROXY_TOKEN`); always derives `<workspaces_dir>` (`CHOBITS_WORKSPACES_DIR` -> `<state_dir>/workspaces` -> `<cwd>/.chobits/workspaces`), validates `slugify_workspace_key` identically to `server-spec.md` (rejecting `""`, `"."`, `".."`), creates `<workspaces_dir>/<slug>` (`studio_thread_id` or `conv-<site>-<workspace_id>` with `0700`), and stores harness sessions independently of `cwd`; when `bwrap` is enabled, mounts `--ro-bind / /` + `--tmpfs /tmp` + writable `harness_state_dirs` for `"workspace-write"`/`"read-only"`, puts `--unshare-pid` before `--proc /proc`, canonicalizes & masks secret/sibling paths (`--tmpfs` for dirs, `--ro-bind /dev/null` for regular files, always masking `workspaces_root`, `<state_dir>`, `<cwd>/.chobits`, `/run/spire`, `/run/openbao`), and mounts `<turn_working_dir>` LAST (`--bind` or `--ro-bind`); spawns children from a dedicated process-lifetime spawner OS thread with `PR_SET_PDEATHSIG(SIGTERM)`, post-`prctl` `getppid()` check, and `-pgid` process-group termination.
-- [ ] **1:1 session continuity, pooling & control directives:** Preserves full `<name>@<site>~<id>` in prompts; treats `HarnessBinding.worker_id` as diagnostic only; reports `"session_lost"` (`checkpoint_seq = 1`) strictly when stored `session_id` is confirmed missing before `acked_seq > 0`; interrupts execution cleanly via `adapter.abort_execution()` on `cancel_requested`; forwards `steer` directives in ascending `steer_seq` order when `supports_steer == true`; keys `Warm-Idle` pool on `((site, id), session_id, effective_permission, working_dir, model_hint, reasoning_effort_hint)`, pools strictly on clean non-cancelled `"completed"` turns, and runs a periodic `reap_expired_idle` timer.
+- List the same harness on two sites. Check site filtering, defaults, and
+  per-model effort choices in both output formats. Verify invalid options
+  report actionable errors. Read-only turns can inspect but cannot spawn.
+- Request an agent, finish the requesting turn, then inspect approval from
+  a later turn. Verify the initial prompt appears once. Verify a silent
+  enrollment becomes actionable through a subsequent mention.
+- Exercise a mention in an explicit reply and in a separate final answer.
+  Verify the parent post and the target agent are resolved independently.
+- Start multiple pollers on one process and a competing process on the same
+  harness. Verify ownership fencing, slot release on every response, and
+  shutdown before and after the running checkpoint.
+- Drop checkpoint responses, replay sealed data, expire a running lease,
+  and transfer harness ownership. Verify ordered frames, bounded memory,
+  the 4 MiB request limit, and rejection of stale writers.
+- Run a remote and a local thread with the same display number. Verify the
+  correct workspace and participant map. Reuse a warm child and verify the
+  old bridge capability can no longer execute commands.
+- Resume an agent that previously saw a folded discussion. Verify that the
+  new agreement supersedes it in the prompt. Repeat with a fresh agent and
+  with an agreement outside the context cap.
+- Verify a failed or cancelled turn cannot publish a final reply. Retry an
+  explicit reply without duplicating it. Check that a side query changes no
+  binding, cursor, workspace, or shared post.
+- Package a directory with a tracked file matching an ignore rule, ignored
+  build output, untracked source, nested exclusions, and an escaping symlink.
+  Verify the manifest, digest, contents, and safe extraction into a new tree.
+- Simulate a missing native session before first work. Verify bounded recovery,
+  preserved workspace identity, and a fresh history view. A transport timeout
+  must never trigger a replacement.

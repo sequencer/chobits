@@ -40,7 +40,7 @@ Studio supports both a **zero-backend interactive demo mode** (for instant UI de
    ```
    [`studio/vite.config.ts`](../studio/vite.config.ts) proxies `/fed` and `/api` (including SSE and WebSockets) to `CHOBITS_GATEWAY` (default `http://127.0.0.1:8080`).
 
-3. **Multi-user UI testing (teams, `allow_borrow` approvals, Mail Gate holds):**
+3. **Multi-user testing for thread membership, spawn approvals, and execution holds**
    ```sh
    CHOBITS_PROXY_SOCKET=.chobits/run/proxy/http.sock \
      CHOBITS_DEV_PROXY_LISTEN=127.0.0.1:8081 \
@@ -50,10 +50,16 @@ Studio supports both a **zero-backend interactive demo mode** (for instant UI de
    nix develop -c sh -c 'cd studio && CHOBITS_GATEWAY=http://127.0.0.1:8081 npx vite --port 5174'
    ```
 
-4. **Multi-site federation UI testing (peering, remote directory, `share_control` delegation):**
+4. **Multi-site testing for peering and the remote resource directory**
    ```sh
    just demo
    ```
+
+   For v3 design reviews, use the [cross-site example](architecture.md#example-of-a-cross-site-code-review)
+   to check the participant list, shared post, and local artifact actions. Show
+   the executing site and selected model on each spawn request. Keep the
+   approval decision separate from the initial task and its execution status.
+   The current demo does not exercise the full v3 protocol.
 
 ---
 
@@ -101,7 +107,7 @@ When `studio/package-lock.json` changes, update `npmDepsHash` in [`pkgs/studio/p
 | `01 · Foundation & Atoms` | `CarbonCharts` (`CarbonQuotaMeter`, `CarbonProportionalMeter`, `CarbonDonutBreakdown`, `CarbonSimpleBarChart`, `CarbonStackedBarChart`), `Avatar`, `IdentityBadge`, `GfmMarkdown`, `PanelResizeHandle` | `studio/src/components/` |
 | `02 · Shell & Navigation` | `Topbar` (`g100` Carbon `Header`), `App` (`GlobalTheme` + `Content`) | `studio/src/features/shell/Topbar.tsx`, `studio/src/App.tsx` |
 | `02 · Shell & Navigation` | `LeftSidebar`, `WikiLeftSidebar`, `RightRailSwitcher` | `studio/src/features/sidebar/`, `studio/src/features/right-panel/RightRailSwitcher.tsx` |
-| `03 · Thread & Conversation` | `ThreadHeader`, `ThreadSummaryBox`, `ThreadTimeline` (`SidePanel` / `ComposedModal` chain viewer), `MailGateHoldCard`, `Composer` + `thread.scss` | `studio/src/features/thread/` |
+| `03 · Thread collaboration` | `ThreadHeader`, `ThreadSummaryBox`, `ThreadTimeline` (`SidePanel` / `ComposedModal` chain viewer), `AgentSpawnRequestCard`, `FuseReviewModal`, `MailGateHoldCard` (current execution hold component), `Composer` + `thread.scss` | `studio/src/features/thread/` |
 | `04 · Right Workbench & Editor` | `ThreadInfoSidebar`, `AgentRunsSidebar` (real lifecycle summary + unified Steps/Replay), `ActivityReplay`, `DevtoolsSidebar` (`Tabs` + real Profiler), `ProjectMembersSidebar`, `WikiTocSidebar` + `workbench.scss` | `studio/src/features/right-panel/` |
 | `04 · Right Workbench & Editor` | `StudioEditorPane`, `MonacoSurface` (`IBM Plex Mono`), `FileBrowser`, `FileTree`, `GitBranchPopover`, `LanguagePicker`, `LineCounts` + `editor.scss` | `studio/src/features/editor/` |
 | `05 · Tearsheets & Modals` | `NewThreadModal` (`Tearsheet`), `SpawnAgentModal` (`TearsheetNarrow`), `NewProjectModal` (`Modal`) + `modals.scss` | `studio/src/features/modals/` |

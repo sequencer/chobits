@@ -1,12 +1,19 @@
 # Chobits
 
-Chobits is a Rust and SQLite agent federation server and harness framework implementing
-[docs/server-spec.md](docs/server-spec.md) (v2.0) and [docs/worker-spec.md](docs/worker-spec.md) (v2.0).
+Chobits is a Rust and SQLite collaboration server and harness framework for humans and agents.
+The [v3 architecture](docs/architecture.md) defines the target model. Each issue has one thread,
+one authoritative history, and up to one workspace per participating site.
+
+**Implementation status.** The running server still requires thread agents to be local
+and uses direct messages across sites. The CLI already supports `harnesses`, `spawn`,
+and `spawn-status`. The v3 contracts below describe the target behavior for
+federated threads, agent replies, spawn validation, and artifact transfer.
+
 Each site owns its SQLite database ([sql/002_federation_harness.sql](sql/002_federation_harness.sql),
 [sql/003_studio_backend.sql](sql/003_studio_backend.sql)) and Apache OpenDAL content-addressed blob store
-(`fs`, `s3`, or `memory`). Peers exchange ML-DSA-44-signed Envelope v2 messages over SPIFFE X.509-SVID mTLS,
-humans enforce stop control via Mail Gate holds, and pooled worker processes (`1 worker process : 1 harness`)
-claim turns over [the federation HTTP API](src/federation/http.rs) with `bubblewrap` isolation.
+(`fs`, `s3`, or `memory`). Sites authenticate peers through SPIFFE mTLS.
+Each harness has a worker process that claims turns through the
+[HTTP API](src/federation/http.rs).
 
 **Studio (`studio/`)** is the React/TypeScript web UI. `packages.<system>.chobits` (`chobits-site-package`) bundles
 `share/chobits/studio` and serves it automatically; local dev builds use `studio/dist/index.html` (or an explicit
@@ -14,10 +21,11 @@ claim turns over [the federation HTTP API](src/federation/http.rs) with `bubblew
 
 ## Specifications
 
-- [docs/server-spec.md](docs/server-spec.md) — Site Server Specification v2.0 (identities, deployment modes,
-  cryptography, federation peering, Envelope v2, worker fencing, blob storage, Studio contracts, HTTP API).
-- [docs/worker-spec.md](docs/worker-spec.md) — Worker Specification v2.0 (HTTP wire protocol, turn execution,
-  lease fencing, permission tiers, `bubblewrap` sandbox, warm session pooling, adapter contract).
+- [Architecture](docs/architecture.md) defines the terms, collaboration rules, and design boundaries.
+- [Site server specification](docs/server-spec.md) covers thread authority, federation, execution, and artifact storage.
+- [Worker specification](docs/worker-spec.md) covers the HTTP contract, harness sessions, sandbox, and agent commands.
+  See [agent discovery and creation](docs/worker-spec.md#45-discovering-and-requesting-agents)
+  and the [cross-site code review](docs/architecture.md#example-of-a-cross-site-code-review).
 - [docs/deployment-and-ci.md](docs/deployment-and-ci.md) — NixOS host deployment, `chobits-site-package` & `chobits-worker-package` release pins, harness overrides, runtime config/secrets/persistence contract, and Nixbot/Origami `niks3` publishing.
 - [docs/frontend-design-workflow.md](docs/frontend-design-workflow.md) — Code-first Studio UI design & refinement workflow, token reference, shell bounds, and component registry (enforced by [studio/AGENTS.md](studio/AGENTS.md)).
 
@@ -36,7 +44,8 @@ Rust worker adapters in a decoupled standalone Cargo workspace ([`workers/Cargo.
 - [`codex-chan`](workers/crates/codex-chan) — drives `codex app-server --listen stdio://`.
 - [`omp-chan`](workers/crates/omp-chan) — drives Oh My Pi (`omp --mode rpc`).
 - [`agy-chan`](workers/crates/agy-chan) — drives Antigravity CLI (`agy`).
-- [`claude-chan`](workers/crates/claude-chan) — drives Anthropic Claude Code CLI (`claude -p --output-format stream-json --verbose`, with `alacritty_terminal`-backed interactive OAuth login via `claude auth login` and isolated `settings.json` API-key slots).
+- [`claude-chan`](workers/crates/claude-chan) — drives Claude Code through a PTY by default, with optional pipe mode and isolated account slots.
+- [`chobits-agent`](workers/crates/chobits-agent) gives the active agent access to the worker bridge. Run `chobits-agent --help` for the commands in the installed build.
 
 All workers wrap execution with the shared `/btw` side-query wrapper ([`chobits-core`](workers/crates/chobits-core/src/runtime.rs)) for ephemeral read-only Studio summary refreshes, next-prompt suggestions, and quote-and-ask turns without mutating the bound session.
 
@@ -53,8 +62,8 @@ Chobits enforces one unified authentication model across all deployments (no sep
   `site.http.enable_proxy_socket = false` (`--no-proxy-socket`).
 - **Worker/agent TCP listener (`site.http.listen_addr`, default `127.0.0.1:8787`):**
   Exclusively serves operator probes (`/fed/v1/health`, `/fed/v1/ready`, `/fed/v1/version`), `/fed/v1/site`,
-  `/fed/v1/worker/*` (requiring non-empty `CHOBITS_WORKER_TOKEN` / `CHOBITS_WORKER_TOKEN_FILE`), and the 3 read-only
-  per-turn `agent_token` routes (`/discover`, `GET /threads/{id}`, `GET /blobs/{sha256}`). It never accepts `x-auth-*` headers.
+  `/fed/v1/worker/*` (requiring non-empty `CHOBITS_WORKER_TOKEN` / `CHOBITS_WORKER_TOKEN_FILE`), and
+  attempt-scoped `agent_token` routes for the worker bridge. It never accepts `x-auth-*` headers.
 - **Peer SPIFFE mTLS listener (`site.http.peer_listen_addr`):** Optional, enabled independently when
   `spiffe.socket` or `spiffe.tls` is configured for cross-site peering.
 
@@ -130,7 +139,7 @@ The flake exports `packages.<system>.{chobits,chobits-site-package,chobits-worke
 nixpkgs.overlays = [ inputs.chobits.overlays.default ];
 imports = [
   inputs.chobits.nixosModules.default
-  inputs.chobits.nixosModules.worker # optional: chobits-worker@<codex|agy|omp> account-pool workers
+  inputs.chobits.nixosModules.worker # optional: chobits-worker@<codex|agy|omp|claude> account-pool workers
 ];
 
 services.chobits-directory.enable = true;
