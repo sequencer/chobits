@@ -102,6 +102,9 @@ pub struct TurnFramesResponse {
     pub frames: Vec<TurnFrameDto>,
 }
 
+const SUPERSEDED_WORKER_SUMMARY: &str =
+    "Worker was replaced before reporting a result. Outcome unknown; not replayed.";
+
 #[derive(Default)]
 struct PostCommitEffects {
     notify_outbox: bool,
@@ -1474,6 +1477,9 @@ impl FederationEngine {
                 .bind(&turn_id_str)
                 .execute(&mut *tx)
                 .await?;
+                if let Some(upd) = self.load_run_update_for_turn_tx(&mut *tx, turn_id).await? {
+                    effects.push_run_update(upd);
+                }
             }
 
             if self
@@ -2355,6 +2361,8 @@ impl FederationEngine {
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
+        self.finalize_superseded_reconciling_turns_tx(&mut *tx, harness, &inst_str, now, effects)
+            .await?;
         if newly_online {
             let in_managed_entries = self.config.worker_entries.iter().any(|e| {
                 let h = e.harness.as_deref().unwrap_or(&e.name);
@@ -5062,6 +5070,143 @@ impl FederationEngine {
         })
     }
 
+    /// Commit a terminal outcome for a `reconciling` Turn and admit the next request (§4.2).
+    /// Shared by operator `/reconcile` and dead-worker takeover (§5.1).
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_reconciling_turn_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        turn_id: Uuid,
+        attempt_id: Option<&str>,
+        request_id: Option<Uuid>,
+        snap: &InputSnapshot,
+        conv_addr: &Address,
+        outcome: TurnOutcome,
+        summary_text: &str,
+        now: DateTime<Utc>,
+        effects: &mut PostCommitEffects,
+    ) -> FedResult<()> {
+        let now_ms = dt_to_ms(now);
+        let turn_id_str = turn_id.hyphenated().to_string();
+        let eff_str = outcome.as_str();
+        if let Some(att_str) = attempt_id {
+            sqlx::query(
+                "UPDATE fed_turn_attempts
+                 SET status = $2, agent_token_hash = NULL, finished_at = $3
+                 WHERE id = $1",
+            )
+            .bind(att_str)
+            .bind(eff_str)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            "UPDATE fed_turns
+             SET status = $2, current_attempt_id = NULL, outcome_summary = $3,
+                 finished_at = $4, updated_at = $4
+             WHERE id = $1",
+        )
+        .bind(&turn_id_str)
+        .bind(eff_str)
+        .bind(summary_text)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(upd) = self
+            .finalize_active_thread_run_tx(&mut *tx, turn_id, eff_str, summary_text, None, now)
+            .await?
+        {
+            effects.push_run_update(upd);
+        }
+        if request_id.is_some() && !is_studio_turn(snap) {
+            self.emit_result_status_envelope_tx(
+                &mut *tx,
+                turn_id,
+                outcome,
+                "",
+                &[],
+                now,
+                effects,
+            )
+            .await?;
+        }
+        let _ = self
+            .admit_next_turn_with_effects_tx(&mut *tx, conv_addr, now, effects)
+            .await?;
+        effects.refresh_deadline = true;
+        Ok(())
+    }
+
+    /// Once `worker_instance_id` owns the harness lease, started attempts left by any other
+    /// instance are permanently fenced from self-healing. Close them as `uncertain` (never
+    /// replayed, since side effects may have happened) so they stop blocking the conversation.
+    async fn finalize_superseded_reconciling_turns_tx(
+        &self,
+        tx: &mut SqliteConnection,
+        harness: &str,
+        worker_instance_id: &str,
+        now: DateTime<Utc>,
+        effects: &mut PostCommitEffects,
+    ) -> FedResult<()> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.current_attempt_id, t.request_id, t.input_snapshot,
+                    t.conversation_address, t.cancel_requested_at, t.cancel_reason
+             FROM fed_turns t
+             JOIN fed_turn_attempts a ON a.id = t.current_attempt_id
+             WHERE t.site_id = $1
+               AND t.status = 'reconciling'
+               AND a.status = 'expired_reconciling'
+               AND a.harness = $2
+               AND a.worker_instance_id <> $3
+             ORDER BY t.created_at ASC",
+        )
+        .bind(self.site_id())
+        .bind(harness)
+        .bind(worker_instance_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for row in rows {
+            let turn_id = parse_uuid(row.get::<&str, _>(0))?;
+            let attempt_id: Option<String> = row.get(1);
+            let request_id = row
+                .get::<Option<String>, _>(2)
+                .as_deref()
+                .map(parse_uuid)
+                .transpose()?;
+            let snap: InputSnapshot =
+                serde_json::from_str(row.get::<&str, _>(3)).map_err(anyhow::Error::from)?;
+            let conv_addr = Address::from_str(row.get::<&str, _>(4))?;
+            let cancel_reason: Option<String> = row.get(6);
+            let (outcome, summary) = if row.get::<Option<i64>, _>(5).is_some() {
+                (
+                    TurnOutcome::Cancelled,
+                    cancel_reason.unwrap_or_else(|| "Cancelled by request".into()),
+                )
+            } else {
+                (TurnOutcome::Uncertain, SUPERSEDED_WORKER_SUMMARY.to_owned())
+            };
+            tracing::warn!(%turn_id, harness, outcome = outcome.as_str(), "Closing turn left by a replaced worker");
+            self.finalize_reconciling_turn_tx(
+                &mut *tx,
+                turn_id,
+                attempt_id.as_deref(),
+                request_id,
+                &snap,
+                &conv_addr,
+                outcome,
+                &summary,
+                now,
+                effects,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn reconcile_turn(
         &self,
         actor: &Actor,
@@ -5069,7 +5214,6 @@ impl FederationEngine {
         req: ReconcileTurnRequest,
     ) -> FedResult<ReconcileTurnResponse> {
         let now = Utc::now();
-        let now_ms = dt_to_ms(now);
         let turn_id_str = turn_id.hyphenated().to_string();
         let mut effects = PostCommitEffects::default();
         let mut tx = self.db.begin_write().await?;
@@ -5131,53 +5275,19 @@ impl FederationEngine {
             .filter(|s| !s.is_empty())
             .unwrap_or("Reconciled by operator");
 
-        if let Some(att_str) = att_id_str {
-            sqlx::query(
-                "UPDATE fed_turn_attempts
-                 SET status = $2, agent_token_hash = NULL, finished_at = $3
-                 WHERE id = $1",
-            )
-            .bind(&att_str)
-            .bind(eff_str)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        sqlx::query(
-            "UPDATE fed_turns
-             SET status = $2, current_attempt_id = NULL, outcome_summary = $3,
-                 finished_at = $4, updated_at = $4
-             WHERE id = $1",
+        self.finalize_reconciling_turn_tx(
+            &mut *tx,
+            turn_id,
+            att_id_str.as_deref(),
+            request_id,
+            &snap,
+            &conv_addr,
+            effective_outcome,
+            summary_text,
+            now,
+            &mut effects,
         )
-        .bind(&turn_id_str)
-        .bind(eff_str)
-        .bind(summary_text)
-        .bind(now_ms)
-        .execute(&mut *tx)
         .await?;
-
-        if let Some(upd) = self
-            .finalize_active_thread_run_tx(&mut *tx, turn_id, eff_str, summary_text, None, now)
-            .await?
-        {
-            effects.push_run_update(upd);
-        }
-        if request_id.is_some() && !is_studio_turn(&snap) {
-            self.emit_result_status_envelope_tx(
-                &mut *tx,
-                turn_id,
-                effective_outcome,
-                "",
-                &[],
-                now,
-                &mut effects,
-            )
-            .await?;
-        }
-        let _ = self
-            .admit_next_turn_with_effects_tx(&mut *tx, &conv_addr, now, &mut effects)
-            .await?;
 
         effects.refresh_deadline = true;
         tx.commit().await?;

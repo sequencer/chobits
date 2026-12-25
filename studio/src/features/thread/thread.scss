@@ -565,6 +565,7 @@
   &:focus-visible { @include focus-ring(-2px); }
 }
 .cb-live-run-text { flex: 1; min-width: 0; @include ellipsis; @include mono-xs(var(--cds-text-secondary)); }
+.cb-live-run-blocker { @include row($spacing-02); justify-content: flex-end; padding: 0 $spacing-04 $spacing-02; }
 .cb-live-steps-panel { @include col($spacing-02); border-top: 1px solid var(--cds-border-subtle-01); padding: $spacing-03 $spacing-04; background: var(--cds-layer-02); }
 .cb-live-step-row { @include row($spacing-03); @include mono-xs(var(--cds-text-primary)); line-height: 1.45; }
 .cb-live-step-label { font-weight: 600; flex-shrink: 0; }

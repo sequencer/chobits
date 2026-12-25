@@ -49,7 +49,7 @@ export function isStaleRunUpdate(
   next: Partial<Pick<ThreadRunItem, 'status' | 'attemptId' | 'claimedAt' | 'lastCheckpointSeq' | 'deliveryStage'>>,
 ): boolean {
   if (next.status === 'running' && current.status !== 'running') return true;
-  if (current.attemptId && !next.attemptId && next.deliveryStage === 'queued') return true;
+  if (current.attemptId && !next.attemptId && (next.deliveryStage === 'waiting' || next.deliveryStage === 'queued')) return true;
   if (current.attemptId && next.attemptId && current.attemptId !== next.attemptId) {
     return Boolean(current.claimedAt && next.claimedAt && Date.parse(next.claimedAt) < Date.parse(current.claimedAt));
   }

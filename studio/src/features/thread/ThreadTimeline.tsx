@@ -26,7 +26,7 @@ import {
 import { formatLocalDateTime } from '../../lib/localTime';
 import { InlineMentionText } from '../../lib/inlineMention';
 import { MarkdownBody } from '../../lib/markdownRenderer';
-import { formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
+import { findBlockingRun, formatEventDuration, resolveEventStatus, RUN_STATUS_INDICATOR, summarizeRunActivity } from '../../lib/runStatus';
 import {
   DEFAULT_VISIBLE_TAIL_TURNS, REVEAL_MORE_STEP, buildStreamUnits, buildThreadStreamData,
   computeIsolatedChainEntries, extractPlainSnippet, formatStructuredQuoteBlock,
@@ -206,6 +206,9 @@ const RunActivityItem = memo(function RunActivityItem({
   const { tc } = useI18n();
   const t = useSliceT(THREAD_MESSAGES);
   const [isExpanded, setIsExpanded] = useState(false);
+  const isWaiting = variant === 'live' && run.deliveryStage === 'waiting';
+  const blocker = useStudioSelector((s) => (isWaiting ? findBlockingRun(s.threads.find((th) => th.id === threadId)?.items, run) : undefined));
+  const isBlocked = blocker?.deliveryStage === 'reconciling';
 
   const activity = summarizeRunActivity(run);
   const hasSteps = activity.steps.length > 0;
@@ -237,7 +240,8 @@ const RunActivityItem = memo(function RunActivityItem({
 
   if (variant === 'live') {
     const stageText =
-      run.deliveryStage === 'queued' ? t('silentStageQueued')
+      isWaiting ? (blocker ? t(isBlocked ? 'silentStageBlockedRun' : 'silentStageWaitingRun', { runId: blocker.runId }) : t('silentStageWaiting'))
+      : run.deliveryStage === 'queued' ? t('silentStageQueued')
       : run.deliveryStage === 'claimed' ? t('silentStageClaimed')
       : run.deliveryStage === 'reconciling' ? t('silentStageReconciling')
       : activity.activeSummary ? prettifyPlainTextMentions(activity.activeSummary, { mode: 'name-only' })
@@ -250,13 +254,18 @@ const RunActivityItem = memo(function RunActivityItem({
           title={hasSteps ? (isExpanded ? t('collapseToolCalls') : t('expandToolCalls')) : t('inspectRun')}
           onClick={() => (hasSteps ? setIsExpanded((v) => !v) : actions.openRunInspector(run.runId, threadId))}
         >
-          <IconIndicator kind="in-progress" label={translateRunStatus(run.status, tc)} compact />
+          <IconIndicator kind={isBlocked ? 'caution-major' : isWaiting ? 'pending' : 'in-progress'} label={translateRunStatus(run.status, tc)} compact />
           <Avatar address={run.agent} size="xs" disablePopover />
           <IdentityBadge address={run.agent} disablePopover />
           <span className="cb-live-run-text">{stageText}</span>
           {activity.toolCount > 0 && <span className="cb-live-run-count mono">{t('liveToolCount', { count: activity.toolCount })}</span>}
           {hasSteps && (isExpanded ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />)}
         </button>
+        {blocker && (
+          <div className="cb-live-run-blocker">
+            <Button kind="ghost" size="sm" onClick={() => actions.openRunInspector(blocker.runId, threadId)}>{t(isBlocked ? 'resolveBlockingRun' : 'viewBlockingRun')}</Button>
+          </div>
+        )}
         {stepsPanel}
       </div>
     );

@@ -48,6 +48,7 @@ describe('attempt-local frame recovery', () => {
     expect(isStaleRunUpdate(run, { ...run, lastCheckpointSeq: 2 })).toBe(true);
     expect(isStaleRunUpdate({ ...run, status: 'completed' }, run)).toBe(true);
     expect(isStaleRunUpdate(run, { status: 'running', deliveryStage: 'queued' })).toBe(true);
+    expect(isStaleRunUpdate(run, { status: 'running', deliveryStage: 'waiting' })).toBe(true);
     expect(isStaleRunUpdate(run, {
       ...run, attemptId: 'old', claimedAt: '2026-12-21T00:00:00Z', lastCheckpointSeq: 99,
     })).toBe(true);

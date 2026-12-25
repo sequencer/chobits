@@ -18,10 +18,11 @@ import { tStore } from '../i18n/storeMessages';
 export const EMPTY_MAIL_GATE_POLICY: MailGatePolicy = { pausedSenders: {}, inboundHoldTargets: {} };
 export const EMPTY_HOLDS: MailGateHold[] = [];
 export const DELIVERY_STAGE_RANK: Record<NonNullable<ThreadRunItem['deliveryStage']>, number> = {
-  queued: 1,
-  claimed: 2,
-  running: 3,
-  reconciling: 4,
+  waiting: 1,
+  queued: 2,
+  claimed: 3,
+  running: 4,
+  reconciling: 5,
 };
 export const EXPIRY_DAYS: Partial<Record<ResourceSharePolicy, number>> = {
   '1d': 1,
@@ -79,7 +80,7 @@ export function mergeThreadPreservingLiveRuns(prevThread: Thread | undefined, ne
         mergedStage = prevRun.deliveryStage;
         preservedStaleMetadata = true;
       }
-      if (mergedRawFrames?.length && (mergedStage === 'queued' || mergedStage === 'claimed' || !mergedStage)) {
+      if (mergedRawFrames?.length && (mergedStage === 'waiting' || mergedStage === 'queued' || mergedStage === 'claimed' || !mergedStage)) {
         mergedStage = 'running';
       }
     }

@@ -1641,7 +1641,7 @@ fn project_delivery_stage(
         }
         Some("queued") => Some("queued".into()),
         None => match pr_status {
-            Some("waiting") => Some("queued".into()),
+            Some("waiting") => Some("waiting".into()),
             _ => Some("queued".into()),
         },
         _ => Some("queued".into()),
@@ -9312,7 +9312,7 @@ impl FederationEngine {
                             "triggeredBySeq": post_seq,
                             "turnId": turn_id_str,
                             "status": "running",
-                            "deliveryStage": "queued",
+                            "deliveryStage": if res.admitted_turn_id.is_some() || res.hold_id.is_some() { "queued" } else { "waiting" },
                             "turnStatus": if res.admitted_turn_id.is_some() { "queued" } else { "waiting" },
                         }),
                     ));

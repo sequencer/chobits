@@ -1,4 +1,4 @@
-import type { RunToolEvent, RunToolEventStatus, ThreadRunItem } from '../types/models';
+import type { RunToolEvent, RunToolEventStatus, ThreadRunItem, ThreadTimelineItem } from '../types/models';
 
 export type RunIndicatorKind =
   | 'failed'
@@ -55,6 +55,13 @@ export function resolveEventStatus(ev: RunToolEvent, runStatus: ThreadRunItem['s
     return ev.status === 'running' && runStatus !== 'running' ? (runStatus === 'completed' ? 'done' : 'error') : ev.status;
   }
   return runStatus === 'failed' || runStatus === 'cancelled' || runStatus === 'expired' ? 'error' : 'done';
+}
+
+/** The admitted run holding `run`'s agent in the same thread. Includes summary refreshes, which the message stream hides. */
+export function findBlockingRun(items: readonly ThreadTimelineItem[] | undefined, run: ThreadRunItem): ThreadRunItem | undefined {
+  return items?.find((it): it is ThreadRunItem =>
+    it.type === 'run' && it.runId !== run.runId && it.agent === run.agent && it.status === 'running'
+    && it.deliveryStage !== undefined && it.deliveryStage !== 'waiting');
 }
 
 export function summarizeRunActivity(run: ThreadRunItem): RunActivitySummary {

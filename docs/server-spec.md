@@ -1370,8 +1370,9 @@ function revalidate_turn_execution_metadata(snapshot: InputSnapshot, conv: Agent
      - `"reconciling"` when `Turn.status == "reconciling"` or *(inline read expiry projection)* `Turn.status == "running"` and `now >= current_attempt.lease_expires_at`;
      - `"running"` when `Turn.status == "running"` and `now < current_attempt.lease_expires_at`;
      - `"claimed"` when `Turn.status == "claimed"` and `now < current_attempt.lease_expires_at`;
-     - `"queued"` when `Turn.status == "queued"` (or `Turn.status == "claimed"` with `now >= current_attempt.lease_expires_at` and `cancel_requested_at == null`, or when `PendingRequest.status == "waiting"` prior to admission).
-     *(UI indicators MUST render `"reconciling"` as awaiting reconciliation / stalled rather than `"queued"`, because `"reconciling"` Turns keep `current_attempt_id != null` and cannot be claimed by workers.)*
+     - `"queued"` when `Turn.status == "queued"` (or `Turn.status == "claimed"` with `now >= current_attempt.lease_expires_at` and `cancel_requested_at == null`);
+     - `"waiting"` when `PendingRequest.status == "waiting"` prior to admission (an earlier Turn or unresolved causal ancestor holds the Conversation). UI indicators MUST NOT render it as delivery in progress, and SHOULD link the blocking run when it is visible in the same Thread.
+     *(UI indicators MUST render `"reconciling"` as awaiting reconciliation / stalled rather than `"queued"`, because `"reconciling"` Turns keep `current_attempt_id != null` and cannot be claimed by workers. They end by sole-owner self-healing, `/reconcile`, `/cancel`, or automatically as `"uncertain"` once another `worker_instance_id` acquires the harness lease ([Section 5.1](#51-harnessbinding-worker_id-vs-worker_instance_id--post-fedv1workerclaim)).)*
 
 ### 4.3 Turn Admission & Authoritative `input_snapshot`
 
@@ -1663,6 +1664,13 @@ function check_and_acquire_harness_lease(
         harness = harness, worker_instance_id = worker_instance_id,
         worker_id = worker_id, lease_expires_at = new_lease_until, updated_at = now
     )
+    // Attempts left in "expired_reconciling" by any other instance are now permanently fenced from self-healing.
+    // Close them without replay (side effects may have happened) so they never wedge the Conversation.
+    for each (turn, att) where turn.current_attempt_id == att.id and att.harness == harness
+                           and turn.status == "reconciling" and att.status == "expired_reconciling"
+                           and att.worker_instance_id != worker_instance_id:
+        outcome = "cancelled" if turn.cancel_requested_at is not null else "uncertain"
+        finalize_reconciling_turn(turn, att, outcome, now)   // Same terminal effects as reconcile_turn, incl. admit_next_turn
     return OK
 
 function claim_turn(req: ClaimTurnRequest, client_conn: HttpConnection, now: Timestamp) -> ClaimedTurn | NoContent | Conflict:

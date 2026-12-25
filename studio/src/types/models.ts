@@ -173,7 +173,7 @@ export interface ThreadRunItem {
   type: 'run'; id: string; runId: string; turnId?: string; attemptId?: string; kind?: string; hopDepth?: number;
   agent: string; triggeredBySeq: number;
   status: 'running' | 'completed' | 'failed' | 'cancelled' | 'session_lost' | 'uncertain' | 'expired';
-  deliveryStage?: 'queued' | 'claimed' | 'running' | 'reconciling';
+  deliveryStage?: 'waiting' | 'queued' | 'claimed' | 'running' | 'reconciling';
   turnStatus?: string; attemptStatus?: string; workerId?: string; harness?: string; sessionId?: string;
   lastCheckpointSeq?: number; startedAt: string; claimedAt?: string; finishedAt?: string;
   leaseExpiresAt?: string; cancelRequestedAt?: string; duration: string; summary: string; streamPreview?: string;

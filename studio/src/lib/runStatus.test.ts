@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ThreadRunItem } from '../types/models';
-import { formatEventDuration, resolveEventStatus, summarizeRunActivity } from './runStatus';
+import { findBlockingRun, formatEventDuration, resolveEventStatus, summarizeRunActivity } from './runStatus';
 
 function makeRun(overrides: Partial<ThreadRunItem> = {}): ThreadRunItem {
   return {
@@ -93,5 +93,25 @@ describe('runStatus', () => {
     const summary = summarizeRunActivity(run);
     expect(summary.activeStep).toBeNull();
     expect(summary.activeSummary).toBe('Steered by @alice: check edge cases');
+  });
+});
+
+const waitingRun = (runId: string, extra: Partial<ThreadRunItem> = {}): ThreadRunItem => ({
+  type: 'run', id: runId, runId, agent: 'a@local~1', triggeredBySeq: 1, status: 'running', deliveryStage: 'waiting',
+  startedAt: '2026-12-25T00:00:00Z', duration: '0s', summary: '', events: [], ...extra,
+});
+
+describe('findBlockingRun', () => {
+  it('finds a stalled summary refresh but ignores other agents, waiting and finished runs', () => {
+    const waiting = waitingRun('r-wait');
+    const others = [
+      waitingRun('r-other', { agent: 'b@local~2', deliveryStage: 'running' }),
+      waitingRun('r-wait2'),
+      waitingRun('r-done', { status: 'completed', deliveryStage: undefined }),
+    ];
+    const stalled = waitingRun('r-stalled', { kind: 'summary_refresh', deliveryStage: 'reconciling' });
+    expect(findBlockingRun([...others, stalled, waiting], waiting)).toBe(stalled);
+    expect(findBlockingRun([...others, waiting], waiting)).toBeUndefined();
+    expect(findBlockingRun(undefined, waiting)).toBeUndefined();
   });
 });

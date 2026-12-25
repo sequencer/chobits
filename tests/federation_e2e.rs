@@ -1586,6 +1586,63 @@ async fn e2e_single_site_lifecycle_restart_edit_withdraw_and_jit_expiry() {
     let st5 = engine2.get_message_status(&alice, &sub5.message_id).await.unwrap();
     assert_eq!(st5.deliveries[0].state, SenderState::Expired);
 
+    // Replaced worker: its started Turn closes as `uncertain` and the next request is admitted, without replay.
+    let claim_as = |instance| ClaimTurnRequest {
+        worker_id: "w-c".into(),
+        worker_instance_id: instance,
+        harness: "codex".into(),
+        supports_steer: true,
+        lease_seconds: 30,
+        wait_ms: 0,
+    };
+    let abandoned = worker_client2.claim(&claim_as(inst_c)).await.unwrap().expect("blocker claim");
+    let running = |checkpoint_seq| CheckpointRequest::Running {
+        checkpoint_seq,
+        lease_seconds: 30,
+        acked_steer_seq: 0,
+        session_id: "t-1".into(),
+        raw_frames: vec![],
+        status_events: vec![],
+        usage: None,
+    };
+    worker_client2.checkpoint(abandoned.attempt_id, &running(0)).await.unwrap();
+    engine2
+        .submit_message(
+            &alice,
+            SubmitMessageRequest {
+                idempotency_key: None,
+                to: vec![conv.clone()],
+                cc: vec![],
+                in_reply_to: None,
+                references: vec![],
+                expires_at: None,
+                kind: MessageKind::JobRequest,
+                payload: Payload { text: "Queued behind dead worker".into(), ..Default::default() },
+                attachments: vec![],
+                attachment_refs: vec![],
+                hold_outbound: false,
+                hold_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    for sql in [
+        "UPDATE fed_turn_attempts SET lease_expires_at = 0 WHERE status = 'running'",
+        "UPDATE fed_harness_worker_leases SET lease_expires_at = 0",
+    ] {
+        sqlx::query(sql).execute(engine2.db.pool()).await.unwrap();
+    }
+    let next = worker_client2.claim(&claim_as(Uuid::new_v4())).await.unwrap().expect("next request admitted");
+    assert_ne!(next.turn_id, abandoned.turn_id);
+    assert_eq!(next.input_snapshot.payload.text, "Queued behind dead worker");
+    let abandoned_status: String = sqlx::query_scalar("SELECT status FROM fed_turns WHERE id = $1")
+        .bind(abandoned.turn_id.to_string())
+        .fetch_one(engine2.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(abandoned_status, "uncertain");
+    assert!(worker_client2.checkpoint(abandoned.attempt_id, &running(1)).await.is_err());
+
     for h in handles2 {
         h.abort();
     }
